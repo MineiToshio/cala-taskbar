@@ -6,7 +6,7 @@ import Foundation
 // Tray item ids. One home for all of them so the plan below can be checked without AppKit.
 let trayKB = "__t_kb", trayWifi = "__t_wifi", trayBT = "__t_bt", trayBright = "__t_bright", trayVol = "__t_vol"
 let trayUsage = "__t_usage_combined", traySystem = "__t_system", trayDisk = "__t_disk"
-let trayDocker = "__t_docker", trayMail = "__t_mail"
+let trayDocker = "__t_docker", trayMail = "__t_mail", trayTasks = "__t_tasks"
 let trayBatt = "__t_batt", trayUser = "__t_user", trayDownloads = "__t_downloads", trayTrash = "__t_trash"
 let trayClock = "__t_clock", trayJoin = "__t_join", trayMore = "__t_more"
 
@@ -28,6 +28,8 @@ enum TrayService: String, CaseIterable {
     case usage
     /// IMAP sync, the network monitor and the warm message web view.
     case mail
+    /// Google Tasks sync: a background refresh every 10 minutes and on wake.
+    case tasks
     /// EventKit observers and the background refresh for the Join button.
     case calendar
 
@@ -40,12 +42,13 @@ enum TrayService: String, CaseIterable {
         case .docker: return [trayDocker]
         case .usage: return [trayUsage]
         case .mail: return [trayMail]
+        case .tasks: return [trayTasks]
         case .calendar: return [trayClock, trayJoin]
         }
     }
 
     /// Waits for the welcome to finish: it may show Keychain prompts.
-    var waitsForWelcome: Bool { self == .usage || self == .mail }
+    var waitsForWelcome: Bool { self == .usage || self == .mail || self == .tasks }
 }
 
 enum TrayServicePlan {

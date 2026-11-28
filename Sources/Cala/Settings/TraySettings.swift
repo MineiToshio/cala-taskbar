@@ -4,6 +4,7 @@ struct TrayPane: View {
     @ObservedObject var store: ConfigStore
     @ObservedObject var mail: MailService
     @ObservedObject private var usage = UsageService.shared
+    @ObservedObject private var tasks = TasksService.shared
     let open: (SettingsDetail) -> Void
     @Environment(\.settingsSnapshot) private var snapshot
     @State private var confirmReset = false
@@ -174,6 +175,7 @@ struct TrayPane: View {
         case traySystem: .cpuMemory
         case trayDisk: .disk
         case trayMail: .mail
+        case trayTasks: .tasks
         case trayUsage: .usage
         default: nil
         }
@@ -181,6 +183,10 @@ struct TrayPane: View {
 
     private func itemCaption(_ id: String) -> String? {
         if id == trayMail && !mail.accountsLoadFailed && mail.accounts.isEmpty { return tx("No accounts", "Sin cuentas") }
+        if id == trayTasks && !tasks.hasAccount { return tx("Not connected", "Sin conectar") }
+        if id == trayTasks && store.config.place(id) == .hidden {
+            return tx("Sync is paused while Tasks is hidden.", "La sincronización está en pausa mientras Tareas está oculto.")
+        }
         if id == trayMail && store.config.place(id) == .hidden {
             return tx("Sync is paused while Mail is hidden.", "La sincronización está en pausa mientras Correo está oculto.")
         }

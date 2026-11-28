@@ -63,6 +63,22 @@ if [[ -n "$keys_plist" ]]; then
   keys_plist="<key>CalaUpdatePublicKeys</key><array>$keys_plist</array>"
 fi
 
+# Google Tasks: the installed-app OAuth client (docs/tasks.md). Never committed: read from the environment or from
+# ~/.config/cala/google-oauth-client.json. Without it the build works and Tasks says it is unavailable.
+google_plist=
+google_file=${CALA_GOOGLE_OAUTH_FILE:-$HOME/.config/cala/google-oauth-client.json}
+if [[ -z "${CALA_GOOGLE_CLIENT_ID:-}" && -r "$google_file" ]]; then
+  CALA_GOOGLE_CLIENT_ID=$(/usr/bin/plutil -extract client_id raw -o - "$google_file")
+  CALA_GOOGLE_CLIENT_SECRET=$(/usr/bin/plutil -extract client_secret raw -o - "$google_file")
+fi
+if [[ -n "${CALA_GOOGLE_CLIENT_ID:-}" ]]; then
+  [[ "$CALA_GOOGLE_CLIENT_ID" =~ '^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$' ]] ||
+    { echo "Invalid Google OAuth client id" >&2; exit 1; }
+  [[ "${CALA_GOOGLE_CLIENT_SECRET:-}" =~ '^[A-Za-z0-9_-]{10,}$' ]] || { echo "Invalid Google OAuth client secret" >&2; exit 1; }
+  google_plist="<key>CalaGoogleClientID</key><string>$CALA_GOOGLE_CLIENT_ID</string>"
+  google_plist+="<key>CalaGoogleClientSecret</key><string>$CALA_GOOGLE_CLIENT_SECRET</string>"
+fi
+
 [[ "$BUNDLE_ID" =~ '^[A-Za-z0-9.-]+$' ]] || { echo "CALA_BUNDLE_ID must be letters, digits, dots and hyphens" >&2; exit 1; }
 [[ "$VERSION" =~ '^[0-9]+(\.[0-9]+){0,2}$' ]] || { echo "CALA_VERSION must look like 1.2.3" >&2; exit 1; }
 [[ "$BUILD_NUMBER" =~ '^[0-9]+$' ]] || { echo "CALA_BUILD_NUMBER must be an integer" >&2; exit 1; }
@@ -146,6 +162,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 ${DSN:+<key>CalaSentryDSN</key><string>$(xml "$DSN")</string>}
 <key>CalaUpdateFeedURL</key><string>$(xml "$FEED_URL")</string>
 $keys_plist
+$google_plist
 $update_test_plist
 <key>NSScreenCaptureUsageDescription</key><string>Cala draws thumbnails of your windows when you hover over an app. Your screen is never recorded or sent.</string>
 <key>NSAppleEventsUsageDescription</key><string>Cala asks Finder to count and empty the Trash, and to restart your Mac, only when you ask it to.</string>

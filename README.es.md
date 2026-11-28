@@ -36,6 +36,8 @@ Gratis · Código visible · No requiere una cuenta de Cala · macOS 14 o más n
 
 **Tu correo, en la bandeja.** Un sobre con el conteo de no leídos de tus cuentas de Gmail, iCloud o Yahoo; lee, archiva o elimina sin abrir el navegador. Mira [Correo](#correo).
 
+**Tus tareas, en la bandeja.** Las listas de Google Tasks que elijas (Personal, Trabajo…): añade, completa y pon fecha a tus tareas, sincronizadas con tu celular, Gmail y Calendar. Conéctalo en Configuración → Integraciones → Tareas.
+
 **¿Por qué mi Mac va lento?** El panel de CPU y memoria te dice qué app pesa más y te recomienda reiniciar cuando hace falta.
 
 **Zonas.** Arrastra una ventana, haz clic derecho o mantén Mayús, y suéltala en una zona: mitades, tercios, una cuadrícula o una distribución que dibujes, con una distinta en cada pantalla. Funciona con o sin la barra. Mira [Zonas](#zonas).

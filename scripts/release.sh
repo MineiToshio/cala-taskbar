@@ -155,6 +155,9 @@ key="$HOME/.config/cala/update-signing-key.json"
 [[ -n "$(tr -d '[:space:]' < "$keys")" && -f "$key" ]] ||
   { echo "Set up the release signing key first (docs/release.md)." >&2; exit 1; }
 
+[[ -n "${CALA_GOOGLE_CLIENT_ID:-}" || -r "${CALA_GOOGLE_OAUTH_FILE:-$HOME/.config/cala/google-oauth-client.json}" ]] ||
+  { echo "Missing the Google OAuth client: ~/.config/cala/google-oauth-client.json (docs/tasks.md)." >&2; exit 1; }
+
 export CALA_SIGN_IDENTITY=${CALA_SIGN_IDENTITY:--}
 [[ "$CALA_SIGN_IDENTITY" == "-" ]] && { echo "› free release: ad-hoc signed"; CALA_SKIP_NOTARIZE=1; }
 [[ -n "${CALA_SENTRY_DSN:-}" ]] || echo "warning: CALA_SENTRY_DSN is not set; 'Report a problem' will be off in this build" >&2

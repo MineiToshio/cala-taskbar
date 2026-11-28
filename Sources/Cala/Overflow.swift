@@ -14,6 +14,7 @@ extension TaskbarModel {
         case trayBright: return hasBright
         case trayDisk: return disk != nil
         case trayDocker: return MainActor.assumeIsolated { DockerService.shared.available }
+        case trayTasks: return MainActor.assumeIsolated { TasksService.shared.hasAccount }
         case trayBatt: return batt != nil
         case trayUsage: return usage.contains(where: \.available)
         default: return true
@@ -82,6 +83,8 @@ private func trayGlyphContent(id: String, model: TaskbarModel?) -> some View {
             else { DockerOverflowGlyph() }
         case trayDisk:
             Image(systemName: "internaldrive").font(.system(size: 14))
+        case trayTasks:
+            Image(systemName: "checklist").font(.system(size: 14))
         case trayBatt:
             Image(systemName: model?.batt.map(TaskbarModel.batterySymbol) ?? "battery.100").font(.system(size: 14))
         case trayUser:

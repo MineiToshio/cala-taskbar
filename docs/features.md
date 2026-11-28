@@ -178,6 +178,14 @@ Providers: Gmail (and Google Workspace when the admin allows IMAP and app passwo
 - **Keychain prompt:** for an account saved by an earlier Cala, macOS shows up to two windows (access list, then the Mac password) the first time the bundled helper `cala-keychain` reads it; the helper then copies the password into its own entry (account `v2:<email>`) and reads only that, so later launches and updates do not ask. Accounts added later go straight to the `v2:` entry. When Cala can tell from the old entry's access list that macOS will ask, a small notice window explains it first (one or two windows per account) and mail sync waits for "Got it"; when it predicts no window, or cannot tell, the notice only appears if a read is still waiting after a second (a macOS window is up) and closes by itself. The old entry is never deleted (macOS refuses); see [troubleshooting.md](troubleshooting.md) to remove it or add the helper to its Access Control by hand. If the helper refuses the caller, the account shows "Restart Cala to refresh its Keychain access." (or, Developer ID builds only, "macOS couldn't confirm…"); see [troubleshooting.md](troubleshooting.md).
 - **Tray panels and the auto-hide bar:** a panel opened with a left click stays open until a click outside, Esc or the same tray icon again; the pointer leaving never closes it, and the bar that owns an open panel stays visible (`PanelPolicy`).
 
+## Tasks
+
+Google Tasks in the tray. Connect in Settings → Integrations → Tasks: the browser opens to sign in with Google, and Cala keeps the sign-in in the Keychain. Then pick the lists Cala shows (each list is a topic, such as Personal or Work) or create one. Lists you leave off stay in Google Tasks.
+- **Tray:** a checklist icon with the number of pending tasks due today or overdue. It shows "!" when Google ended the sign-in.
+- **Panel:** list chips, an "Add a task" field with a due-date menu (Today, Tomorrow, Next week), pending tasks in Google's order with subtasks indented, colored due labels (overdue in red), a Completed section (last two weeks) and Open Google Tasks.
+- **Actions:** click the circle to complete or reopen. The ⋯ menu sets the date, renames, opens the task in Google Tasks or deletes it. Double-click a title to rename. Changes show at once and sync in the background. A failure puts the task back and says so.
+- **Sync:** every 10 minutes, on wake and when the panel opens. Everything syncs with Google Tasks on Android, iPhone, Gmail and Google Calendar. Details for maintainers: [tasks.md](tasks.md).
+
 ## Docker
 
 Click the whale to see local containers grouped by Compose project, inspect images and volumes, and open published ports. The panel works with Docker Desktop, Colima, OrbStack, Podman and Rancher Desktop. It can control the runtime when available and open logs or a shell in Terminal when the Docker CLI is installed.

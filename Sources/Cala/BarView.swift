@@ -316,6 +316,7 @@ struct TrayView: View {
     @ObservedObject private var advisor = RestartAdvisor.shared
     @ObservedObject private var mail = MailService.shared
     @ObservedObject private var docker = DockerService.shared
+    @ObservedObject private var tasks = TasksService.shared
     @Environment(\.colorScheme) private var scheme
 
     static func systemSymbol(_ metric: SystemMetric) -> String {
@@ -352,6 +353,7 @@ struct TrayView: View {
         switch id {
         case trayMail: return !mail.accounts.isEmpty
         case trayDocker: return docker.available
+        case trayTasks: return tasks.hasAccount
         default: return model.trayAvailable(id)
         }
     }
@@ -402,6 +404,13 @@ struct TrayView: View {
                 let title = mailTrayTitle(mail.unreadCount)
                 cell(nil, id: id, text: nil, custom: AnyView(MailTrayGlyph(unread: mail.unreadCount)), accessibilityTitle: title)
                     .help(title)
+            }
+        case trayTasks:
+            if tasks.hasAccount {
+                let needsSignIn = tasks.phase == .needsSignIn
+                let title = needsSignIn ? tx("Tasks · sign in again", "Tareas · vuelve a iniciar sesión") : tasksTrayTitle(tasks.attentionCount)
+                cell(nil, id: id, text: nil, custom: AnyView(TasksTrayGlyph(count: tasks.attentionCount, needsSignIn: needsSignIn)),
+                     accessibilityTitle: title).help(title)
             }
         case trayBatt:
             if let b = model.batt {

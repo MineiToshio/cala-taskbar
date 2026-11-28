@@ -36,6 +36,8 @@ Free · Source available · No Cala account required · macOS 14 or later · App
 
 **Your mail, in the tray.** An envelope with the unread count of your Gmail, iCloud or Yahoo accounts; read, archive or delete without opening a browser. See [Mail](#mail).
 
+**Your tasks, in the tray.** Google Tasks lists you choose (Personal, Work…): add, complete and date tasks, synced with your phone, Gmail and Calendar. Connect in Settings → Integrations → Tasks.
+
 **Why is my Mac slow?** The CPU and memory panel tells you which app weighs the most and recommends a restart when it is worth it.
 
 **Zones.** Drag a window, right-click or hold Shift, and drop it into a zone: halves, thirds, a grid or a layout you draw, with a different layout on each monitor. It works with or without the bar. See [Zones](#zones).

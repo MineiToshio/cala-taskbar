@@ -140,7 +140,7 @@ func expectServices(_ name: String, _ actual: Set<TrayService>, _ expected: Set<
 }
 
 let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayDocker, trayMail,
-                 trayBatt, trayUser, trayDownloads, trayTrash]
+                 trayTasks, trayBatt, trayUser, trayDownloads, trayTrash]
 func shown(hiding hidden: Set<String>, more: Set<String> = []) -> Set<String> {
     TrayServicePlan.visibleItems(placeable) { hidden.contains($0) ? .hidden : (more.contains($0) ? .more : .bar) }
 }
@@ -148,8 +148,10 @@ let everything = Set(TrayService.allCases)
 
 expectServices("Every service runs when every item is shown and the welcome is done",
                TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: true), everything)
-expectServices("Usage and mail wait for the welcome",
-               TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: false), everything.subtracting([.usage, .mail]))
+expectServices("Usage, mail and tasks wait for the welcome",
+               TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: false), everything.subtracting([.usage, .mail, .tasks]))
+expectServices("Hiding Tasks stops only tasks",
+               TrayServicePlan.wanted(visible: shown(hiding: [trayTasks]), welcomeDone: true), everything.subtracting([.tasks]))
 expectServices("Hiding Mail stops only mail",
                TrayServicePlan.wanted(visible: shown(hiding: [trayMail]), welcomeDone: true), everything.subtracting([.mail]))
 expectServices("Hiding Claude & Codex stops usage fetches and pace notifications",
@@ -166,7 +168,7 @@ expectServices("Hiding every placeable item keeps only the clock's calendar",
                TrayServicePlan.wanted(visible: shown(hiding: Set(placeable)), welcomeDone: true), [.calendar])
 expectServices("Hiding Wi-Fi, Battery, CPU and Disk stops their services",
                TrayServicePlan.wanted(visible: shown(hiding: [trayWifi, trayBatt, traySystem, trayDisk]), welcomeDone: true),
-               [.docker, .usage, .mail, .calendar])
+               [.docker, .usage, .mail, .tasks, .calendar])
 expectServices("Items without a service change nothing when hidden",
                TrayServicePlan.wanted(visible: shown(hiding: [trayKB, trayBT, trayBright, trayVol, trayUser, trayDownloads, trayTrash]),
                                       welcomeDone: true), everything)

@@ -1,15 +1,15 @@
 import SwiftUI
 
 enum SettingsDetail: String, Identifiable {
-    case cpuMemory, disk, mail, calendar, usage
+    case cpuMemory, disk, mail, tasks, calendar, usage
 
-    static let integrations: [Self] = [.mail, .calendar, .usage]
+    static let integrations: [Self] = [.mail, .tasks, .calendar, .usage]
     var id: String { rawValue }
 
     var home: SettingsPane {
         switch self {
         case .cpuMemory, .disk: .tray
-        case .mail, .calendar, .usage: .integrations
+        case .mail, .tasks, .calendar, .usage: .integrations
         }
     }
 
@@ -18,6 +18,7 @@ enum SettingsDetail: String, Identifiable {
         case .cpuMemory: tx("CPU and memory", "CPU y memoria")
         case .disk: tx("Disk", "Disco")
         case .mail: tx("Mail", "Correo")
+        case .tasks: tx("Tasks", "Tareas")
         case .calendar: tx("Calendar", "Calendario")
         case .usage: TrayItems.usage.title
         }
@@ -28,6 +29,7 @@ enum SettingsDetail: String, Identifiable {
         case .cpuMemory: "cpu"
         case .disk: "internaldrive"
         case .mail: "envelope.fill"
+        case .tasks: "checklist"
         case .calendar: "calendar"
         case .usage: TrayItems.usage.symbol
         }
@@ -36,6 +38,7 @@ enum SettingsDetail: String, Identifiable {
     var integrationDescription: String {
         switch self {
         case .mail: tx("Mail accounts and sync", "Cuentas de correo y sincronización")
+        case .tasks: tx("Google Tasks lists in the tray", "Listas de Google Tasks en la bandeja")
         case .calendar: tx("Upcoming events in the taskbar clock", "Próximos eventos en el reloj de la barra")
         case .usage: tx("Local sessions and quota alerts", "Sesiones locales y alertas de cuota")
         case .cpuMemory, .disk: ""
@@ -47,6 +50,9 @@ enum SettingsDetail: String, Identifiable {
         case .mail:
             tx("Connect Gmail, iCloud Mail, or Yahoo Mail with an app password stored in the Keychain. Google Workspace works if your administrator allows IMAP and app passwords. Cala doesn’t support Outlook or Hotmail.",
                "Conecta Gmail, Mail de iCloud o Yahoo Mail con una contraseña de aplicación guardada en el Llavero. Google Workspace funciona si tu administrador permite IMAP y las contraseñas de aplicación. Cala no admite Outlook ni Hotmail.")
+        case .tasks:
+            tx("Add, complete and plan your Google Tasks from the tray. They sync with Google Tasks on your phone, Gmail and Google Calendar.",
+               "Añade, completa y planifica tus Google Tasks desde la bandeja. Se sincronizan con Google Tasks en tu celular, Gmail y Google Calendar.")
         case .calendar:
             tx("Upcoming events from the calendars in the taskbar clock.", "Próximos eventos de los calendarios del reloj de la barra de tareas.")
         case .usage:
@@ -122,6 +128,7 @@ struct SettingsDetailPage: View {
         case .cpuMemory: CPUSettingsPane(store: store)
         case .disk: Card { DiskFolderSettings(store: store).padding(16) }
         case .mail: MailSettingsPane(service: snapshot?.mail ?? MailService.shared)
+        case .tasks: TasksSettingsPane(service: TasksService.shared)
         case .calendar: CalendarSettingsPane(store: store)
         case .usage: UsageSettingsPane(store: store)
         }

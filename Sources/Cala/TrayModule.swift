@@ -129,6 +129,7 @@ final class TrayModule: CalaModule {
                 MailService.shared.start(explainingKeychain: MailKeychainNoticeController.shared.show,
                                          dismissing: MailKeychainNoticeController.shared.dismiss)
             }
+        case .tasks: MainActor.assumeIsolated { TasksService.shared.start() }
         case .calendar: CalendarService.shared.start()
         }
     }
@@ -153,6 +154,7 @@ final class TrayModule: CalaModule {
                 MailKeychainNoticeController.shared.dismiss()
                 MailWebBody.cool()
             }
+        case .tasks: MainActor.assumeIsolated { TasksService.shared.stop() }
         case .calendar: CalendarService.shared.stop()
         }
     }

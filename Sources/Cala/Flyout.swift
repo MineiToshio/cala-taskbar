@@ -114,6 +114,7 @@ struct FlyoutView: View {
             case trayMail:
                 MailPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0),
                          readerHeight: fm.mailReaderSize.height - 36, reading: $fm.mailMessage)
+            case trayTasks: TasksPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0))
             case traySystem: SystemPane(maxHeight: Int(min(CGFloat(SystemPanelLayout.maxHeight), fm.availableHeight)))
             case trayMore: MailOverflowPane(fm: fm, model: model)
             case trayDownloads: DownloadsPane()
@@ -144,7 +145,7 @@ struct FlyoutView: View {
 
     private var paneWidth: CGFloat {
         if fm.kind == traySystem { return CGFloat(SystemPanelLayout.width) }
-        return fm.kind.hasPrefix("__t_usage_") || [trayClock, trayDisk, trayDocker, trayMail].contains(fm.kind) ? 380 : 316
+        return fm.kind.hasPrefix("__t_usage_") || [trayClock, trayDisk, trayDocker, trayMail, trayTasks].contains(fm.kind) ? 380 : 316
     }
 }
 

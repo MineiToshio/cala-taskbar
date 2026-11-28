@@ -50,6 +50,9 @@ Swift 5 language mode (`swift-tools-version: 5.9`), macOS 14+. SwiftPM executabl
 | `DockerCore.swift` | Foundation-only context and runtime rules, Engine API response models, HTTP and event framing, grouping, and crash detection |
 | `DockerService.swift` | Unix-socket HTTP client, tray lifecycle, event stream and reconnect watcher, panel reads, engine controls, Terminal actions |
 | `DockerViews.swift` | Whale glyph and the Containers, Images and Volumes tabs |
+| `TasksCore.swift` | Foundation-only Google Tasks models, due days, ordering, OAuth URLs and bodies, loopback parser and request builders |
+| `TasksService.swift` | Google sign-in (PKCE, loopback redirect), refresh token in the Keychain helper, sync and optimistic edits |
+| `TasksViews.swift` | Tasks tray glyph, panel and Settings → Integrations → Tasks |
 | `Usage.swift` | Claude/Codex usage detection, read-only fetches, local events, refresh policy and cache |
 | `Model.swift` | `TaskbarModel`: items, hover state, badges, tray state, pin toggling |
 | `Preview.swift` | Window preview panel and cards (`PreviewController`) |
@@ -110,9 +113,10 @@ Cala is four modules behind one protocol (`CalaModule`: `id`, `isRunning`, `star
 | `docker` | Docker | `DockerService` engine discovery, event stream and reconnect watcher (see [Docker](#docker)) | Requests, the event stream and timers are cancelled. Workspace observers are removed. |
 | `usage` | Claude & Codex | `UsageService` (fetches, file watchers, 5 s maintenance timer, wake observers, the history's delayed flush), `UsagePace` (forecasts, quota notifications), the tray's wake refresh and the bar's `$providers` subscription | All stopped, including a pending history write retry (`UsageQuotaHistory.cancelScheduledFlush`): no fetches, no notifications; Settings shows "Detection paused" |
 | `mail` | Mail | `MailService` IMAP sync, network path monitor, wake observer, Keychain notice, the warm message web view | Sync stopped, watched Keychain reads dropped, the warm web view released; **the cached bodies are kept**. Turning the tray off always calls `MailService.stop()` (closing a Settings sign-in socket even while Mail was hidden) and purges the bodies 3 s later (`purgeCache`); a tray start inside those 3 s cancels it (`cancelPendingPurge`) |
+| `tasks` | Tasks | `TasksService` 10-minute refresh timer and wake observer (see [tasks.md](tasks.md)) | Timer and observer removed, a refresh in flight cancelled, completed tasks dropped |
 | `calendar` | Clock, Join | `CalendarService` observers and the 60 s Join refresh | The clock cannot be hidden, so it runs while the tray runs |
 
-Usage and mail also wait for the welcome (they may ask for Keychain access). Items without a service of their own (Keyboard, Bluetooth, Brightness, Volume, User, Downloads, Trash) only had per-tick reads: `TaskbarModel.refreshTray` reads only the shown items (`shownTray`), so a hidden Volume, Bluetooth, Brightness, Keyboard or User (photo lookup) item is not read at all. Free space is read while Disk or CPU and memory is shown (the restart advisor uses it). A panel whose item is hidden while it is open closes, and a click that arrives for a hidden item opens nothing (`TrayServicePlan.acceptsClick`). A battery callback queued before Battery was hidden is dropped (one id per power watch).
+Usage, mail and tasks also wait for the welcome (they may ask for Keychain access). Items without a service of their own (Keyboard, Bluetooth, Brightness, Volume, User, Downloads, Trash) only had per-tick reads: `TaskbarModel.refreshTray` reads only the shown items (`shownTray`), so a hidden Volume, Bluetooth, Brightness, Keyboard or User (photo lookup) item is not read at all. Free space is read while Disk or CPU and memory is shown (the restart advisor uses it). A panel whose item is hidden while it is open closes, and a click that arrives for a hidden item opens nothing (`TrayServicePlan.acceptsClick`). A battery callback queued before Battery was hidden is dropped (one id per power watch).
 
 **To add an item with a service**, declare its ID and add a `TrayService` case that maps to it in `TrayServicePlan.swift`. Add the item to `TrayItems` in `TrayLayout.swift` and implement the service in both exhaustive switches in `TrayModule.start(_:)` and `stop(_:)`.
 
@@ -244,6 +248,7 @@ The check executables live outside the SwiftPM app target. `scripts/release.sh` 
 | `scripts/check-mail.sh` | Foundation-only MIME parser, IMAP client against scripted servers (wire pins for delete, archive and mark read; `.fast` transcripts), optimistic overlay and `MailService`, body cache, BODYSTRUCTURE, attachments, bulk actions, older pages, account and Keychain migration, calendar text helpers (`Checks/MailParsing`; about 660 checks, see [mail.md](mail.md#checks-limits-and-risks)) |
 | `scripts/check-modules.sh` | Foundation-only module plan, migration, ordering, permissions and welcome choices (`Checks/Modules`) |
 | `scripts/check-docker.sh` | Foundation-only Docker discovery, API models, HTTP and event framing, crash rules and shell quoting. Use `--transport` for a local test socket and `--live` for read-only ping and container-list requests through the app client. |
+| `scripts/check-tasks.sh` | Foundation-only Google Tasks due days, labels, ordering, JSON, OAuth URL and bodies, loopback parser, requests and HTTP outcomes (`Checks/Tasks`) |
 | `scripts/check-settings.sh` | 62 serialized keys (45 Settings, 3 elsewhere in the UI, 14 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
 | `scripts/check-statusline.sh` | Claude settings ownership, backups and concurrent edit handling (`Checks/ClaudeStatusLine`) |
 | `scripts/check-update.sh` | Build comparisons, relaunch blockers and login-item migration (`Checks/Update`) |
