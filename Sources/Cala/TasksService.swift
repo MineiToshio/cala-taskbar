@@ -369,6 +369,9 @@ final class TasksService: ObservableObject {
         guard !task.id.hasPrefix("local-") else { return }
         let next = TasksLogic.toggled(task, now: Date())
         if next.isCompleted {
+            // Completing a task completes its pending subtasks too, as Google's own apps do.
+            let children = (pending[listID] ?? []).filter { $0.parent == task.id && !$0.id.hasPrefix("local-") }
+            for child in children { toggle(child, listID: listID) }
             pending[listID]?.removeAll { $0.id == task.id }
             if completed[listID] != nil { completed[listID]?.insert(next, at: 0) }
         } else {

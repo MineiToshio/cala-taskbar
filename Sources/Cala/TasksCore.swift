@@ -91,19 +91,6 @@ enum TaskDueBucket: Equatable {
     case overdue, today, tomorrow, soon, later, none
 }
 
-enum TaskDueChoice: CaseIterable {
-    case today, tomorrow, nextWeek, none
-
-    func day(today: TaskDay, calendar: Calendar) -> TaskDay? {
-        switch self {
-        case .today: return today
-        case .tomorrow: return today.adding(days: 1, calendar: calendar)
-        case .nextWeek: return TasksLogic.nextMonday(after: today, calendar: calendar)
-        case .none: return nil
-        }
-    }
-}
-
 // MARK: - Logic
 
 enum TasksLogic {
@@ -116,14 +103,6 @@ enum TasksLogic {
         case 2...6: return .soon
         default: return .later
         }
-    }
-
-    /// The Monday after `today` (a week from today when today is Monday).
-    static func nextMonday(after today: TaskDay, calendar: Calendar) -> TaskDay? {
-        guard let date = today.date(in: calendar) else { return nil }
-        let weekday = calendar.component(.weekday, from: date) // 1 = Sunday … 7 = Saturday
-        let ahead = (9 - weekday) % 7
-        return today.adding(days: ahead == 0 ? 7 : ahead, calendar: calendar)
     }
 
     /// Pending tasks due today or earlier: the number on the tray icon.
@@ -162,6 +141,24 @@ enum TasksLogic {
         Array(tasks.filter { $0.isCompleted && $0.deleted != true }
             .sorted { ($0.completed ?? "") > ($1.completed ?? "") }
             .prefix(limit))
+    }
+
+    /// Completed tasks grouped like the pending ones: each completed task, then its completed subtasks
+    /// indented under it. A completed subtask whose parent is still pending stands alone and carries the
+    /// parent's title, so it never looks like a task of its own.
+    static func completedRows(_ done: [GTask], pending: [GTask]) -> [(task: GTask, depth: Int, parentTitle: String?)] {
+        let ids = Set(done.map(\.id))
+        var children: [String: [GTask]] = [:]
+        for task in done where task.parent != nil && ids.contains(task.parent!) {
+            children[task.parent!, default: []].append(task)
+        }
+        var out: [(GTask, Int, String?)] = []
+        for root in done where root.parent == nil || !ids.contains(root.parent!) {
+            let parentTitle = root.parent.flatMap { id in pending.first { $0.id == id }?.displayTitle }
+            out.append((root, 0, parentTitle))
+            for child in children[root.id] ?? [] { out.append((child, 1, nil)) }
+        }
+        return out
     }
 
     /// Shown lists in the user's order, dropping ids Google no longer has.
@@ -214,7 +211,8 @@ enum TasksText {
         case .today: return spanish ? "Hoy" : "Today"
         case .tomorrow: return spanish ? "Mañana" : "Tomorrow"
         case .soon:
-            let name = formatted("EEEE")
+            // The weekday with its day number ("Wed 2"), so it is never ambiguous.
+            let name = formatted("EEEd")
             return spanish ? name.prefix(1).uppercased() + name.dropFirst() : name
         case .later, .none:
             return formatted(sameYear ? "EEEdMMM" : "dMMMy")

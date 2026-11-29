@@ -405,7 +405,9 @@ final class FlyoutController {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
             guard let self, self.panel.isVisible else { return e }
             let kind: PanelPolicy.Press
-            if e.window === self.panel { kind = .inPanel }
+            // A popover opened from the panel (the task date picker) counts as the panel.
+            if e.window === self.panel || e.window?.parent === self.panel
+                || e.window.map({ String(describing: type(of: $0)).contains("Popover") }) == true { kind = .inPanel }
             // The bars and the hover thumbnails (status-bar level panels): the bar's own handler toggles or switches panels.
             else if let w = e.window as? NSPanel, w.level == .statusBar { kind = .onBar }
             else if let w = e.window, w.level.rawValue >= NSWindow.Level.popUpMenu.rawValue { kind = .onMenu }

@@ -47,21 +47,12 @@ expect("this week", TasksLogic.bucket(TaskDay(year: 2026, month: 12, day: 4), to
 expect("later", TasksLogic.bucket(TaskDay(year: 2026, month: 12, day: 5), today: today, calendar: lima) == .later)
 expect("no date", TasksLogic.bucket(nil, today: today, calendar: lima) == .none)
 
-expect("next week from Saturday is Monday", TasksLogic.nextMonday(after: today, calendar: lima)
-       == TaskDay(year: 2026, month: 11, day: 30))
-expect("next week from Monday is the Monday after", TasksLogic.nextMonday(after: TaskDay(year: 2026, month: 11, day: 30), calendar: lima)
-       == TaskDay(year: 2026, month: 12, day: 7))
-expect("next week from Sunday is the next day", TasksLogic.nextMonday(after: TaskDay(year: 2026, month: 11, day: 29), calendar: lima)
-       == TaskDay(year: 2026, month: 11, day: 30))
-expect("choices", TaskDueChoice.today.day(today: today, calendar: lima) == today
-       && TaskDueChoice.tomorrow.day(today: today, calendar: lima) == TaskDay(year: 2026, month: 11, day: 29)
-       && TaskDueChoice.none.day(today: today, calendar: lima) == nil)
-
 expect("label today es", TasksText.dueLabel(today, today: today, calendar: lima, spanish: true) == "Hoy")
 expect("label tomorrow en", TasksText.dueLabel(TaskDay(year: 2026, month: 11, day: 29), today: today, calendar: lima,
                                                 spanish: false) == "Tomorrow")
 expect("label weekday es is capitalized",
-       TasksText.dueLabel(TaskDay(year: 2026, month: 12, day: 2), today: today, calendar: lima, spanish: true) == "Miércoles")
+       { let l = TasksText.dueLabel(TaskDay(year: 2026, month: 12, day: 2), today: today, calendar: lima, spanish: true) ?? ""
+         return l.hasPrefix("Mié") && l.contains("2") }())
 expect("label overdue es names the day",
        TasksText.dueLabel(TaskDay(year: 2026, month: 11, day: 25), today: today, calendar: lima, spanish: true)?
         .hasPrefix("Vencida · 25") == true)
@@ -105,6 +96,17 @@ let done = TasksLogic.recentlyCompleted([
     task("open"),
 ], limit: 5)
 expect("completed newest first, pending left out", done.map(\.id) == ["new", "old"])
+
+let grouped = TasksLogic.completedRows([
+    task("c1", "child", status: "completed", parent: "P"),
+    task("P", "parent", status: "completed"),
+    task("c2", "orphan", status: "completed", parent: "open"),
+    task("solo", status: "completed"),
+], pending: [task("open", "Open parent")])
+expect("completed subtasks sit under their completed parent",
+       grouped.map { "\($0.task.id):\($0.depth)" } == ["P:0", "c1:1", "c2:0", "solo:0"])
+expect("a completed subtask of a pending task names its parent",
+       grouped.first { $0.task.id == "c2" }?.parentTitle == "Open parent" && grouped[0].parentTitle == nil)
 
 let lists = [GTaskList(id: "L1", title: "Personal"), GTaskList(id: "L2", title: "Trabajo")]
 expect("shown lists keep the chosen order and drop missing ids",
