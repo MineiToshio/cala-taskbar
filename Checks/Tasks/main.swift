@@ -200,6 +200,10 @@ expect("insert", insert.httpMethod == "POST" && insert.url?.path == "/tasks/v1/l
        && json(insert)["title"] as? String == "Llamar" && json(insert)["due"] as? String == "2026-11-28T00:00:00.000Z"
        && insert.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("application/json") == true)
 expect("insert without a date sends no due", json(TasksAPI.insert(list: "L", title: "x", due: nil))["due"] == nil)
+let sub = TasksAPI.insert(list: "L", title: "x", due: nil, notes: "n", parent: "P1")
+expect("subtask insert passes the parent in the query", sub.url?.absoluteString == TasksAPI.base + "/lists/L/tasks?parent=P1")
+expect("insert sends notes", json(sub)["notes"] as? String == "n")
+expect("insert without parent has no query", TasksAPI.insert(list: "L", title: "x", due: nil).url?.query == nil)
 let complete = TasksAPI.setCompleted(list: "L", task: "T", true)
 expect("complete is a PATCH of status", complete.httpMethod == "PATCH" && complete.url?.path == "/tasks/v1/lists/L/tasks/T"
        && json(complete)["status"] as? String == "completed")

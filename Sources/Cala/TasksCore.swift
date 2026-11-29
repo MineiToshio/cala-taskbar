@@ -363,11 +363,13 @@ enum TasksAPI {
         return get("/lists/\(escape(list))/tasks", query)
     }
 
-    static func insert(list: String, title: String, due: TaskDay?, notes: String? = nil) -> URLRequest {
+    /// `parent` makes it a subtask (Google allows one level), placed first under that task.
+    static func insert(list: String, title: String, due: TaskDay?, notes: String? = nil, parent: String? = nil) -> URLRequest {
         var body: [String: Any] = ["title": title]
         if let due { body["due"] = due.rfc3339 }
         if let notes, !notes.isEmpty { body["notes"] = notes }
-        return send("POST", "/lists/\(escape(list))/tasks", json: body)
+        let query = parent.map { "?parent=\(escape($0))" } ?? ""
+        return send("POST", "/lists/\(escape(list))/tasks" + query, json: body)
     }
 
     static func setCompleted(list: String, task: String, _ done: Bool) -> URLRequest {

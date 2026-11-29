@@ -47,13 +47,11 @@ struct TasksPane: View {
     @ObservedObject private var service = TasksService.shared
     @Environment(\.colorScheme) private var scheme
     @Environment(\.themeAccent) private var accent
-    @State private var draft = ""
-    @State private var draftDue: TaskDueChoice = .none
     @State private var showCompleted = false
+    @State private var listContentHeight: CGFloat = 0
     @State private var editing: String?
     @State private var newList = ""
     @State private var creatingList = false
-    @FocusState private var addFocused: Bool
     @FocusState private var newListFocused: Bool
 
     private var dark: Bool { scheme == .dark }
@@ -141,28 +139,30 @@ struct TasksPane: View {
         .padding(7).flyoutSection()
     }
 
-    // MARK: Lists, add field, tasks
+    // MARK: List picker, add, tasks (laid out like the Google Tasks side panel)
+
+    static let newTaskID = "new"
+    static func subtaskID(_ parent: String) -> String { "sub:" + parent }
 
     private var tasksBody: some View {
         let lists = service.shownLists
         let listID = service.currentListID ?? lists[0].id
         let rows = TasksLogic.ordered(service.pending[listID] ?? [])
-        let rowHeight: CGFloat = 40
-        let listHeight = min(max(80, availableHeight - 230), max(56, CGFloat(rows.count) * rowHeight))
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) { ForEach(lists) { chip($0, selected: $0.id == listID) } }
-                }
-                .scrollIndicators(.hidden)
-                listsMenu
-            }
+        // Like Mail: the list stops growing at about 8 rows; the rest scrolls.
+        let cap = min(max(80, availableHeight - 210), 330)
+        let measured = listContentHeight > 0 ? listContentHeight : CGFloat(rows.count) * 40
+        return VStack(alignment: .leading, spacing: 8) {
+            listPicker(lists, current: listID)
             if creatingList { newListField }
-            addField(listID: listID)
             if let notice = service.notice {
                 noticeLine(notice) { service.notice = nil }
             } else if let problem = service.syncProblem {
                 noticeLine(problem.message, dismiss: nil)
+            }
+            if editing == Self.newTaskID {
+                TaskDraftEditor(parent: nil, listID: listID, dark: dark) { editing = nil }
+            } else {
+                addButton
             }
             Divider()
             if rows.isEmpty {
@@ -175,13 +175,18 @@ struct TasksPane: View {
                 }
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 0) {
+                    VStack(spacing: 0) {
                         ForEach(rows, id: \.task.id) { row in
                             TaskRow(task: row.task, depth: row.depth, listID: listID, editing: $editing, dark: dark)
+                            if editing == Self.subtaskID(row.task.id) {
+                                TaskDraftEditor(parent: row.task.id, listID: listID, dark: dark) { editing = nil }
+                                    .padding(.leading, 22)
+                            }
                         }
                     }
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listContentHeight = $0 }
                 }
-                .frame(height: listHeight)
+                .frame(height: min(cap, max(40, measured)))
             }
             completedSection(listID: listID)
             Divider()
@@ -192,85 +197,47 @@ struct TasksPane: View {
         }
     }
 
-    /// Show or hide lists and create one, without leaving the panel.
-    private var listsMenu: some View {
-        Menu {
-            Section(tx("Lists shown in Cala", "Listas que muestra Cala")) {
-                ForEach(service.lists) { list in
-                    let shown = service.shownListIDs.contains(list.id)
-                    Button {
-                        // The last shown list stays: hiding it would leave the panel with nothing to show.
-                        if !(shown && service.shownListIDs.count == 1) { service.setShown(list.id, !shown) }
-                    } label: {
-                        if shown { Label(list.title, systemImage: "checkmark") } else { Text(list.title) }
-                    }
+    /// The list name with a menu to switch lists, as in Google Tasks. Only the lists turned on appear.
+    private func listPicker(_ lists: [GTaskList], current: String) -> some View {
+        let title = lists.first { $0.id == current }?.title ?? ""
+        return Menu {
+            ForEach(lists) { list in
+                Button {
+                    service.selectedListID = list.id
+                    showCompleted = false
+                    editing = nil
+                } label: {
+                    if list.id == current { Label(list.title, systemImage: "checkmark") } else { Text(list.title) }
                 }
             }
             Divider()
-            Button(tx("New list…", "Nueva lista…")) { creatingList = true; newListFocused = true }
+            Button(tx("Create new list…", "Crear nueva lista…")) { creatingList = true; newListFocused = true }
+            Button(tx("Show or hide lists…", "Mostrar u ocultar listas…"), action: tasksOpenSettings)
         } label: {
-            Image(systemName: "list.bullet").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24)
+            HStack(spacing: 4) {
+                Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(FlyoutStyle.secondary(dark: dark))
-        .help(tx("Choose lists", "Elegir listas"))
-        .accessibilityLabel(tx("Choose lists", "Elegir listas"))
+        .tint(.primary)
+        .help(tx("Switch list", "Cambiar de lista"))
+        .accessibilityLabel(tx("List: \(title)", "Lista: \(title)"))
     }
 
-    private func chip(_ list: GTaskList, selected: Bool) -> some View {
-        let count = TasksLogic.ordered(service.pending[list.id] ?? []).count
-        return Button {
-            service.selectedListID = list.id
-            showCompleted = false
-            editing = nil
-        } label: {
-            HStack(spacing: 5) {
-                Text(list.title).lineLimit(1)
-                if count > 0 { Text(String(count)).monospacedDigit().opacity(0.7) }
+    private var addButton: some View {
+        Button { editing = Self.newTaskID } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "plus.circle.fill").font(.system(size: 15)).frame(width: 18, height: 18)
+                Text(tx("Add a task", "Añadir una tarea")).font(.system(size: 12.5, weight: .medium))
+                Spacer(minLength: 0)
             }
-            .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
-            .padding(.horizontal, 9).frame(height: 24)
-            .background(Capsule().fill(selected ? accent.opacity(0.18) : Color.primary.opacity(0.06)))
-            .contentShape(Capsule())
+            .foregroundStyle(accent)
+            .padding(.vertical, 5).padding(.horizontal, 4)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func addField(listID: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "plus.circle").flyoutSecondary().accessibilityHidden(true)
-            TextField(tx("Add a task", "Añadir una tarea"), text: $draft)
-                .textFieldStyle(.plain).font(.system(size: 12.5))
-                .focused($addFocused)
-                .onSubmit {
-                    let calendar = Calendar.current
-                    let today = TaskDay(date: Date(), calendar: calendar)
-                    service.add(title: draft, due: draftDue.day(today: today, calendar: calendar), listID: listID)
-                    draft = ""
-                    draftDue = .none
-                    addFocused = true
-                }
-            Menu {
-                ForEach(TaskDueChoice.allCases, id: \.self) { choice in
-                    Button { draftDue = choice } label: {
-                        if choice == draftDue { Label(dueChoiceTitle(choice), systemImage: "checkmark") }
-                        else { Text(dueChoiceTitle(choice)) }
-                    }
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "calendar")
-                    if draftDue != .none { Text(dueChoiceTitle(draftDue)) }
-                }
-                .font(.system(size: 11.5))
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .tint(draftDue == .none ? FlyoutStyle.secondary(dark: dark) : accent)
-            .help(tx("Due date", "Fecha"))
-            .accessibilityLabel(tx("Due date", "Fecha"))
-        }
-        .padding(7).flyoutSection()
+        .keyboardShortcut("n", modifiers: .command)
     }
 
     @ViewBuilder private func completedSection(listID: String) -> some View {
@@ -354,6 +321,90 @@ func dueChoiceTitle(_ choice: TaskDueChoice) -> String {
     }
 }
 
+private enum TaskField { case title, notes }
+
+/// The date chip: today, tomorrow, next week or none.
+private struct TaskDueMenu: View {
+    let label: String?
+    let dark: Bool
+    let pick: (TaskDueChoice) -> Void
+    @Environment(\.themeAccent) private var accent
+
+    var body: some View {
+        Menu {
+            ForEach(TaskDueChoice.allCases, id: \.self) { choice in
+                Button(dueChoiceTitle(choice)) { pick(choice) }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "calendar")
+                Text(label ?? tx("Date", "Fecha"))
+            }
+            .font(.system(size: 11))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .tint(label == nil ? FlyoutStyle.secondary(dark: dark) : accent)
+        .help(tx("Due date", "Fecha"))
+        .accessibilityLabel(tx("Due date", "Fecha"))
+    }
+}
+
+/// A new task or subtask: title, details and date. Return adds it and starts the next one; Esc closes.
+private struct TaskDraftEditor: View {
+    let parent: String?
+    let listID: String
+    let dark: Bool
+    let close: () -> Void
+    @ObservedObject private var service = TasksService.shared
+    @State private var title = ""
+    @State private var notes = ""
+    @State private var due: TaskDueChoice = .none
+    @FocusState private var focus: TaskField?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "circle").font(.system(size: 15))
+                .foregroundStyle(FlyoutStyle.tertiary(dark: dark)).frame(width: 18, height: 18)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                TextField(parent == nil ? tx("Title", "Título") : tx("Subtask", "Subtarea"), text: $title)
+                    .textFieldStyle(.plain).font(.system(size: 12.5))
+                    .focused($focus, equals: .title)
+                    .onSubmit(save)
+                    .onExitCommand(perform: close)
+                TextField(tx("Details", "Detalles"), text: $notes, axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 11.5)).lineLimit(1...5)
+                    .foregroundStyle(FlyoutStyle.secondary(dark: dark))
+                    .focused($focus, equals: .notes)
+                    .onExitCommand(perform: close)
+                HStack(spacing: 8) {
+                    TaskDueMenu(label: due == .none ? nil : dueChoiceTitle(due), dark: dark) { due = $0 }
+                    Spacer(minLength: 4)
+                    Button(tx("Cancel", "Cancelar"), action: close)
+                        .buttonStyle(.plain).font(.system(size: 11)).flyoutSecondary()
+                    Button(tx("Add", "Añadir"), action: save)
+                        .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))
+                        .disabled(TasksLogic.cleanTitle(title) == nil)
+                }
+            }
+        }
+        .padding(.vertical, 6).padding(.horizontal, 4)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.05)))
+        .onAppear { focus = .title }
+    }
+
+    private func save() {
+        guard TasksLogic.cleanTitle(title) != nil else { return }
+        let calendar = Calendar.current
+        let day = due.day(today: TaskDay(date: Date(), calendar: calendar), calendar: calendar)
+        service.add(title: title, due: day, notes: notes, parent: parent, listID: listID)
+        title = ""; notes = ""; due = .none
+        focus = .title
+    }
+}
+
+/// One task. Click it to edit the title and details in place, as in Google Tasks; the edit saves when
+/// you press Return, click another task or close the panel. Esc discards it.
 private struct TaskRow: View {
     let task: GTask
     let depth: Int
@@ -364,7 +415,12 @@ private struct TaskRow: View {
     @Environment(\.themeAccent) private var accent
     @State private var hover = false
     @State private var title = ""
-    @FocusState private var focused: Bool
+    @State private var notes = ""
+    @State private var settled = true
+    @FocusState private var focus: TaskField?
+
+    private var local: Bool { task.id.hasPrefix("local-") }
+    private var isEditing: Bool { editing == task.id }
 
     var body: some View {
         let calendar = Calendar.current
@@ -372,10 +428,9 @@ private struct TaskRow: View {
         let due = task.dueDay
         let bucket = TasksLogic.bucket(due, today: today, calendar: calendar)
         let label = TasksText.dueLabel(due, today: today, calendar: calendar, spanish: tx("en", "es") == "es")
-        let local = task.id.hasPrefix("local-")
         HStack(alignment: .top, spacing: 8) {
             Button { service.toggle(task, listID: listID) } label: {
-                Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
+                Image(systemName: task.isCompleted ? "checkmark.circle.fill" : (hover && !isEditing ? "checkmark.circle" : "circle"))
                     .font(.system(size: 15))
                     .foregroundStyle(task.isCompleted ? accent : FlyoutStyle.secondary(dark: dark))
                     .frame(width: 18, height: 18)
@@ -385,44 +440,88 @@ private struct TaskRow: View {
             .disabled(local)
             .help(task.isCompleted ? tx("Mark as not done", "Marcar como pendiente") : tx("Mark as done", "Marcar como hecha"))
             .accessibilityLabel(task.isCompleted ? tx("Mark as not done", "Marcar como pendiente") : tx("Mark as done", "Marcar como hecha"))
-            VStack(alignment: .leading, spacing: 2) {
-                if editing == task.id {
-                    TextField(tx("Task", "Tarea"), text: $title)
+            if isEditing {
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField(tx("Title", "Título"), text: $title)
                         .textFieldStyle(.plain).font(.system(size: 12.5))
-                        .focused($focused)
-                        .onAppear { title = task.displayTitle; focused = true }
-                        .onSubmit { service.rename(task, to: title, listID: listID); editing = nil }
-                        .onExitCommand { editing = nil }
-                } else {
+                        .focused($focus, equals: .title)
+                        .onSubmit { editing = nil }
+                        .onExitCommand(perform: discard)
+                    TextField(tx("Details", "Detalles"), text: $notes, axis: .vertical)
+                        .textFieldStyle(.plain).font(.system(size: 11.5)).lineLimit(1...6)
+                        .foregroundStyle(FlyoutStyle.secondary(dark: dark))
+                        .focused($focus, equals: .notes)
+                        .onExitCommand(perform: discard)
+                    HStack(spacing: 8) {
+                        TaskDueMenu(label: label, dark: dark) { choice in
+                            service.setDue(task, choice.day(today: today, calendar: calendar), listID: listID)
+                        }
+                        if depth == 0 && task.parent == nil {
+                            Button { editing = TasksPane.subtaskID(task.id) } label: {
+                                Label(tx("Subtask", "Subtarea"), systemImage: "arrow.turn.down.right")
+                            }
+                            .buttonStyle(.plain).font(.system(size: 11)).flyoutSecondary()
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .onAppear { focus = .title }
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(task.displayTitle.isEmpty ? tx("(No title)", "(Sin título)") : task.displayTitle)
                         .font(.system(size: 12.5))
                         .strikethrough(task.isCompleted)
                         .foregroundStyle(task.isCompleted ? FlyoutStyle.tertiary(dark: dark) : .primary)
                         .lineLimit(2)
                         .opacity(local ? 0.6 : 1)
-                        .onTapGesture(count: 2) { if !task.isCompleted && !local { editing = task.id } }
-                }
-                if let label, !task.isCompleted || bucket != .none {
-                    HStack(spacing: 3) {
-                        Image(systemName: "calendar").font(.system(size: 9))
-                        Text(label)
+                    if let notes = task.trimmedNotes {
+                        Text(notes).font(.system(size: 11)).foregroundStyle(FlyoutStyle.tertiary(dark: dark)).lineLimit(2)
                     }
-                    .font(.system(size: 10.5, weight: bucket == .overdue || bucket == .today ? .semibold : .regular))
-                    .foregroundStyle(dueColor(bucket))
+                    if let label, !task.isCompleted || bucket != .none {
+                        HStack(spacing: 3) {
+                            Image(systemName: "calendar").font(.system(size: 9))
+                            Text(label)
+                        }
+                        .font(.system(size: 10.5, weight: bucket == .overdue || bucket == .today ? .semibold : .regular))
+                        .foregroundStyle(dueColor(bucket))
+                    }
                 }
-                if let notes = task.trimmedNotes {
-                    Text(notes).font(.system(size: 10.5)).foregroundStyle(FlyoutStyle.tertiary(dark: dark)).lineLimit(1)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: beginEdit)
             }
-            Spacer(minLength: 4)
-            if !local && (hover || editing == task.id) { actions }
+            if !local && hover && !isEditing { actions }
         }
         .padding(.leading, CGFloat(depth) * 22)
         .padding(.vertical, 6).padding(.horizontal, 4)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(hover ? 0.06 : 0)))
-        .contentShape(Rectangle())
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(isEditing ? 0.05 : (hover ? 0.06 : 0))))
         .onHover { hover = $0 }
+        .onChange(of: editing) { old, new in
+            if old == task.id && new != task.id { commit() }
+        }
+        .onDisappear { if isEditing { commit() } }
         .accessibilityElement(children: .contain)
+    }
+
+    private func beginEdit() {
+        guard !task.isCompleted, !local else { return }
+        title = task.displayTitle
+        notes = task.trimmedNotes ?? ""
+        settled = false
+        editing = task.id
+    }
+
+    /// Saves once per edit: the title (an empty one keeps the old title) and the details.
+    private func commit() {
+        guard !settled else { return }
+        settled = true
+        service.rename(task, to: title, listID: listID)
+        service.setNotes(task, notes, listID: listID)
+    }
+
+    private func discard() {
+        settled = true
+        editing = nil
     }
 
     private func dueColor(_ bucket: TaskDueBucket) -> Color {
@@ -438,15 +537,19 @@ private struct TaskRow: View {
         let today = TaskDay(date: Date(), calendar: calendar)
         return Menu {
             if !task.isCompleted {
+                Button(tx("Edit", "Editar"), action: beginEdit)
+                if depth == 0 && task.parent == nil {
+                    Button(tx("Add a subtask", "Añadir una subtarea")) { editing = TasksPane.subtaskID(task.id) }
+                }
+                Divider()
                 ForEach(TaskDueChoice.allCases, id: \.self) { choice in
                     Button(dueChoiceTitle(choice)) {
                         service.setDue(task, choice.day(today: today, calendar: calendar), listID: listID)
                     }
                 }
-                Divider()
-                Button(tx("Rename", "Cambiar nombre")) { editing = task.id }
             }
             if let link = task.webViewLink, let url = URL(string: link) {
+                Divider()
                 Button(tx("Open in Google Tasks", "Abrir en Google Tasks")) {
                     NotificationCenter.default.post(name: .flyoutHide, object: nil)
                     NSWorkspace.shared.open(url)

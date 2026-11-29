@@ -42,7 +42,7 @@ Access tokens refresh one minute before they expire. A 401 refreshes once and re
 - The `tasks` tray service (`TrayServicePlan`) runs while the Tasks item is in the bar or More, after the welcome. It refreshes on start, every 10 minutes, on wake and when the panel opens if the last sync is older than 30 s.
 - A refresh reads every list (pages of 100) and then the **pending** tasks of each shown list in parallel (`showCompleted=false`). Lists deleted elsewhere drop out of the shown set.
 - Completed tasks load only when the Completed section is opened: completed in the last 14 days, `showHidden=true`, because tasks completed in Google's own apps are hidden. The newest 30 are shown.
-- Edits are optimistic: add (a `local-` row until Google answers), complete or reopen, set or clear the due day, rename (double-click), delete (with its subtasks). A failure puts the row back and shows a notice under the add field.
+- Edits are optimistic: add a task or a subtask (`parent` query parameter, one level as in Google; a `local-` row until Google answers), complete or reopen, set or clear the due day, edit the title and details in place (click a task; saved once when the edit ends), delete (with its subtasks). Each edit starts from the stored copy of the task, so a title change and a details change in a row keep each other. A failure puts the row back and shows a notice under the add field.
 - Due dates are days only. Google ignores the time, so Cala writes midnight UTC and reads the first 10 characters (`TaskDay`). This keeps the same day in every time zone.
 - The tray number counts pending tasks due today or earlier across the shown lists.
 

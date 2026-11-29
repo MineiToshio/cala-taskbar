@@ -284,26 +284,22 @@ final class TasksService: ObservableObject {
     private func loadPending(listIDs: [String]) async -> Bool {
         let gen = generation
         var failure: Error?
-        await withTaskGroup(of: (String, Result<[GTask], Error>).self) { group in
-            for id in listIDs {
-                loadingLists.insert(id)
-                group.addTask { @MainActor in
-                    do { return (id, .success(try await self.allTasks(list: id, completedSince: nil))) }
-                    catch { return (id, .failure(error)) }
-                }
-            }
-            for await (id, result) in group {
-                guard gen == generation else { continue }
-                loadingLists.remove(id)
-                switch result {
-                case .success(let tasks):
-                    guard shownListIDs.contains(id) else { break }
-                    // Tasks added here and still on their way to Google stay on top.
-                    let inFlight = (pending[id] ?? []).filter { $0.id.hasPrefix("local-") }
-                    pending[id] = inFlight + tasks
-                case .failure(let error):
-                    failure = error
-                }
+        // One plain task per list, started together and awaited in order (a task group here never yielded its
+        // results on the main actor).
+        for id in listIDs { loadingLists.insert(id) }
+        let jobs = listIDs.map { id in (id, Task { try await self.allTasks(list: id, completedSince: nil) }) }
+        for (id, job) in jobs {
+            let result = await job.result
+            guard gen == generation else { continue }
+            loadingLists.remove(id)
+            switch result {
+            case .success(let tasks):
+                guard shownListIDs.contains(id) else { break }
+                // Tasks added here and still on their way to Google stay on top.
+                let inFlight = (pending[id] ?? []).filter { $0.id.hasPrefix("local-") }
+                pending[id] = inFlight + tasks
+            case .failure(let error):
+                failure = error
             }
         }
         guard gen == generation else { return false }
@@ -329,25 +325,34 @@ final class TasksService: ObservableObject {
     private func allTasks(list: String, completedSince: Date?) async throws -> [GTask] {
         var out: [GTask] = []
         var token: String?
+        var pages = 0
         repeat {
             let page: GPage<GTask> = try await call(TasksAPI.tasks(list: list, completedSince: completedSince, pageToken: token))
             out += page.items ?? []
+            pages += 1
+            // Google pages before filtering, so a list with many completed tasks can return empty pages; stop at a
+            // sane bound, and never follow a token that does not move.
+            if page.nextPageToken == token { break }
             token = page.nextPageToken
-        } while token != nil && out.count < 2000
+        } while token != nil && out.count < 2000 && pages < 20
+        if pages > 1 { log("tasks: list read in \(pages) pages, \(out.count) tasks") }
         return out
     }
 
     // MARK: Edits (optimistic; a failure puts the list back and says so)
 
-    func add(title: String, due: TaskDay?, listID: String) {
+    func add(title: String, due: TaskDay?, notes: String? = nil, parent: String? = nil, listID: String) {
         guard let title = TasksLogic.cleanTitle(title) else { return }
-        let temp = GTask(id: "local-" + UUID().uuidString, title: title, status: "needsAction", due: due?.rfc3339,
+        let notes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var temp = GTask(id: "local-" + UUID().uuidString, title: title, status: "needsAction", due: due?.rfc3339,
                          position: "")
+        temp.notes = notes?.isEmpty == false ? notes : nil
+        temp.parent = parent
         pending[listID, default: []].insert(temp, at: 0)
         let gen = generation
         Task {
             do {
-                let created: GTask = try await call(TasksAPI.insert(list: listID, title: title, due: due))
+                let created: GTask = try await call(TasksAPI.insert(list: listID, title: title, due: due, notes: temp.notes, parent: parent))
                 guard gen == generation else { return }
                 if !replace(temp.id, in: listID, with: created), !(pending[listID] ?? []).contains(where: { $0.id == created.id }) {
                     pending[listID, default: []].insert(created, at: 0)
@@ -437,7 +442,9 @@ final class TasksService: ObservableObject {
     private func edit(_ task: GTask, listID: String, request: URLRequest, change: (inout GTask) -> Void,
                       revert: @escaping (inout GTask) -> Void) {
         guard !task.id.hasPrefix("local-") else { return }
-        var next = task
+        // Start from the stored copy, so two edits in a row (title, then details) keep each other.
+        var next = (pending[listID] ?? []).first(where: { $0.id == task.id })
+            ?? (completed[listID] ?? []).first(where: { $0.id == task.id }) ?? task
         change(&next)
         replace(task.id, in: listID, with: next)
         let gen = generation
@@ -488,7 +495,10 @@ final class TasksService: ObservableObject {
 
     private func call<T: Decodable>(_ request: URLRequest) async throws -> T {
         let data = try await authorized(request)
-        do { return try JSONDecoder().decode(T.self, from: data) } catch { throw TasksError.badResponse }
+        do { return try JSONDecoder().decode(T.self, from: data) } catch {
+            log("tasks: decode \(T.self) failed: \(error)")
+            throw TasksError.badResponse
+        }
     }
 
     private func callEmpty(_ request: URLRequest) async throws {
@@ -501,8 +511,13 @@ final class TasksService: ObservableObject {
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 20
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw TasksError.offline }
+        let started = Date()
+        do { (data, response) = try await URLSession.shared.data(for: request) } catch {
+            log("tasks: \(request.httpMethod ?? "GET") \(request.url?.path ?? "") failed \(error.localizedDescription)")
+            throw TasksError.offline
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        log("tasks: \(request.httpMethod ?? "GET") \(request.url?.path ?? "") \(status) \(Int(Date().timeIntervalSince(started) * 1000)) ms \(data.count) B")
         switch TasksHTTPOutcome.of(status: status, body: data) {
         case .ok: return data
         case .unauthorized:

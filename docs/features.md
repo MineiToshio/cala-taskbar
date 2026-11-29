@@ -182,8 +182,8 @@ Providers: Gmail (and Google Workspace when the admin allows IMAP and app passwo
 
 Google Tasks in the tray. Connect in Settings → Integrations → Tasks: the browser opens to sign in with Google, and Cala keeps the sign-in in the Keychain. Then pick the lists Cala shows (each list is a topic, such as Personal or Work) or create one. Lists you leave off stay in Google Tasks.
 - **Tray:** a checklist icon with the number of pending tasks due today or overdue. It shows "!" when Google ended the sign-in.
-- **Panel:** list chips, an "Add a task" field with a due-date menu (Today, Tomorrow, Next week), pending tasks in Google's order with subtasks indented, colored due labels (overdue in red), a Completed section (last two weeks) and Open Google Tasks.
-- **Actions:** click the circle to complete or reopen. The ⋯ menu sets the date, renames, opens the task in Google Tasks or deletes it. Double-click a title to rename. Changes show at once and sync in the background. A failure puts the task back and says so.
+- **Panel:** laid out like the Google Tasks side panel. The list name at the top switches between the lists you turned on, and its menu creates a list or opens the settings to show or hide lists. "Add a task" (⌘N) opens a new task with title, details and date; Return adds it and starts the next one. Pending tasks follow Google's order with subtasks indented, and the list scrolls after about eight tasks. Colored due labels (overdue in red), a Completed section (last two weeks) and Open Google Tasks.
+- **Actions:** click the circle to complete or reopen. Click a task to edit its title, details and date in place; it saves on Return, when you click another task or when the panel closes, and Esc discards it. The ⋯ menu edits, adds a subtask, sets the date, opens the task in Google Tasks or deletes it. Changes show at once and sync in the background. A failure puts the task back and says so.
 - **Sync:** every 10 minutes, on wake and when the panel opens. Everything syncs with Google Tasks on Android, iPhone, Gmail and Google Calendar. Details for maintainers: [tasks.md](tasks.md).
 
 ## Docker
