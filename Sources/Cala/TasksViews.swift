@@ -53,8 +53,8 @@ struct TasksPane: View {
     @State private var listContentHeight: CGFloat = 0
     @State private var dragging: String?
     @State private var dropTarget: String?
-    /// Tasks whose subtasks are folded away, kept across launches.
-    @AppStorage("tasks.collapsed") private var collapsedRaw = ""
+    /// The one task whose subtasks show, like an accordion. Everything starts folded.
+    @State private var expandedID: String?
     @State private var editing: String?
     @State private var newList = ""
     @State private var creatingList = false
@@ -91,8 +91,8 @@ struct TasksPane: View {
             }
         }
         .onAppear { service.panelOpened() }
-        .onChange(of: service.currentListID) { _, _ in showCompleted = false; editing = nil }
-        .onDisappear { service.panelClosed(); editing = nil }
+        .onChange(of: service.currentListID) { _, _ in showCompleted = false; editing = nil; expandedID = nil }
+        .onDisappear { service.panelClosed(); editing = nil; expandedID = nil }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
             NotificationCenter.default.post(name: .flyoutRefit, object: nil)
         }
@@ -148,12 +148,6 @@ struct TasksPane: View {
             Divider()
             Button(tx("New List…", "Nueva lista…")) { creatingList = true; newListFocused = true }
             Button(tx("Show or Hide Lists…", "Mostrar u ocultar listas…"), action: tasksOpenSettings)
-            let parents = Set((service.pending[current] ?? []).compactMap(\.parent))
-            if !parents.isEmpty {
-                Divider()
-                Button(tx("Collapse All Subtasks", "Contraer todas las subtareas")) { setCollapsed(collapsed.union(parents)) }
-                Button(tx("Expand All Subtasks", "Expandir todas las subtareas")) { setCollapsed(collapsed.subtracting(parents)) }
-            }
         } label: {
             HStack(spacing: 4) {
                 Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
@@ -221,22 +215,34 @@ struct TasksPane: View {
                     emptyState
                 }
             } else {
-                ScrollView {
-                    VStack(spacing: 1) {
-                        ForEach(listItems(rows), id: \.id) { item in
-                            switch item {
-                            case .task(let row, let count, let siblings):
-                                taskRow(row, subtasks: count, siblings: siblings, listID: listID)
-                            case .composer(let parent):
-                                TaskComposer(parent: parent, listID: listID, dark: dark) { editing = nil }
-                                    .padding(.leading, 26)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 1) {
+                            ForEach(listItems(rows), id: \.id) { item in
+                                switch item {
+                                case .task(let row, let count, let siblings):
+                                    taskRow(row, subtasks: count, siblings: siblings, listID: listID).id(item.id)
+                                case .composer(let parent):
+                                    TaskComposer(parent: parent, listID: listID, dark: dark) { editing = nil }
+                                        .padding(.leading, 26)
+                                        .id(item.id)
+                                }
                             }
                         }
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listContentHeight = $0 }
                     }
-                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listContentHeight = $0 }
+                    .scrollIndicators(.automatic)
+                    .frame(height: min(cap, max(34, measured)))
+                    .onChange(of: editing) { _, new in
+                        follow(editing: new, listID: listID)
+                        // Bring the opened task or the new-subtask field into view once it is laid out.
+                        guard let new, new != Self.newTaskID else { return }
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(60))
+                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(new, anchor: nil) }
+                        }
+                    }
                 }
-                .scrollIndicators(.automatic)
-                .frame(height: min(cap, max(34, measured)))
             }
             completedSection(listID: listID)
             Divider()
@@ -249,14 +255,12 @@ struct TasksPane: View {
 
     // MARK: Collapse, subtask composer place, drag and drop
 
-    private var collapsed: Set<String> { Set(collapsedRaw.split(separator: ",").map(String.init)) }
-
-    private func setCollapsed(_ ids: Set<String>) { collapsedRaw = ids.sorted().joined(separator: ",") }
-
-    private func toggleCollapsed(_ id: String) {
-        var ids = collapsed
-        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
-        setCollapsed(ids)
+    /// Opening a task, or adding a subtask to it, unfolds that task and folds the one before.
+    private func follow(editing id: String?, listID: String) {
+        guard let id else { return }
+        if id.hasPrefix("sub:") { expandedID = String(id.dropFirst(4)); return }
+        guard id != Self.newTaskID, let task = service.pending[listID]?.first(where: { $0.id == id }) else { return }
+        expandedID = task.parent ?? task.id
     }
 
     private enum ListItem {
@@ -273,7 +277,6 @@ struct TasksPane: View {
     /// The rows to show: subtasks of folded tasks are left out, and the new-subtask field sits after the
     /// task's last subtask, where the new subtask will land.
     private func listItems(_ rows: [(task: GTask, depth: Int)]) -> [ListItem] {
-        let folded = collapsed
         let roots = rows.filter { $0.depth == 0 }.map(\.task.id)
         var children: [String: [String]] = [:]
         for row in rows where row.depth == 1 { children[row.task.parent ?? "", default: []].append(row.task.id) }
@@ -287,7 +290,7 @@ struct TasksPane: View {
                 if let root = currentRoot { composerAfter(root) }
                 currentRoot = row.task.id
                 items.append(.task(row: row, subtasks: children[row.task.id]?.count ?? 0, siblings: roots))
-            } else if !folded.contains(row.task.parent ?? "") {
+            } else if expandedID != nil && row.task.parent == expandedID {
                 items.append(.task(row: row, subtasks: 0, siblings: children[row.task.parent ?? ""] ?? []))
             }
         }
@@ -303,9 +306,9 @@ struct TasksPane: View {
             return from < to ? .bottom : .top
         }()
         return TaskRow(task: row.task, depth: row.depth, listID: listID, editing: $editing, dark: dark,
-                       subtaskCount: subtasks, isCollapsed: collapsed.contains(id), dropEdge: edge,
-                       toggleCollapse: subtasks > 0 ? { toggleCollapsed(id) } : nil,
-                       addSubtask: { var ids = collapsed; ids.remove(id); setCollapsed(ids); editing = Self.subtaskID(id) },
+                       subtaskCount: subtasks, isCollapsed: expandedID != id, dropEdge: edge,
+                       toggleCollapse: subtasks > 0 ? { withAnimation(.easeOut(duration: 0.15)) { expandedID = expandedID == id ? nil : id } } : nil,
+                       addSubtask: { expandedID = id; editing = Self.subtaskID(id) },
                        dragStarted: { dragging = id.hasPrefix("local-") ? nil : id })
             .onDrop(of: [.text], delegate: TaskDropDelegate(target: id, siblings: siblings, dragging: $dragging,
                                                             dropTarget: $dropTarget) { moving in
