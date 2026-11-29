@@ -109,6 +109,7 @@ final class TrayModule: CalaModule {
         case .system: SystemMonitor.shared.start()
         case .disk: break // The folder scan runs when the Disk panel opens.
         case .docker: MainActor.assumeIsolated { DockerService.shared.start() }
+        case .servers: MainActor.assumeIsolated { ServersService.shared.start() }
         case .usage:
             let visible = usageVisible
             UsageService.shared.start(store: store, visible: visible)
@@ -141,6 +142,7 @@ final class TrayModule: CalaModule {
         case .system: SystemMonitor.shared.stop()
         case .disk: DiskService.shared.stop()
         case .docker: MainActor.assumeIsolated { DockerService.shared.stop() }
+        case .servers: MainActor.assumeIsolated { ServersService.shared.stop() }
         case .usage:
             if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
             wakeObserver = nil

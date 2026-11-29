@@ -85,6 +85,8 @@ private func trayGlyphContent(id: String, model: TaskbarModel?) -> some View {
             Image(systemName: "internaldrive").font(.system(size: 14))
         case trayTasks:
             Image(systemName: "checklist").font(.system(size: 14))
+        case trayServers:
+            Image(systemName: "server.rack").font(.system(size: 13))
         case trayBatt:
             Image(systemName: model?.batt.map(TaskbarModel.batterySymbol) ?? "battery.100").font(.system(size: 14))
         case trayUser:

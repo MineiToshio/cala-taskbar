@@ -74,6 +74,7 @@ struct MailOverflowPane: View {
         switch info.id {
         case trayMail: title = mailTrayTitle(service.unreadCount)
         case trayDocker: title = dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
+        case trayServers: title = MainActor.assumeIsolated { serversTrayTitle(ServersService.shared.count) }
         default: title = info.title
         }
         return Button {

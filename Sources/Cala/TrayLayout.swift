@@ -34,6 +34,8 @@ enum TrayItems {
         TrayItemInfo(id: traySystem, englishTitle: "CPU and memory", spanishTitle: "CPU y memoria", symbol: "cpu", defaultPlace: .bar),
         TrayItemInfo(id: trayDisk, englishTitle: "Disk", spanishTitle: "Disco", symbol: "internaldrive", defaultPlace: .bar),
         TrayItemInfo(id: trayDocker, englishTitle: "Docker", symbol: "", defaultPlace: .bar),
+        TrayItemInfo(id: trayServers, englishTitle: "Local servers", spanishTitle: "Servidores locales", symbol: "server.rack",
+                     defaultPlace: .bar),
         TrayItemInfo(id: trayMail, englishTitle: "Mail", spanishTitle: "Correo", symbol: "envelope", defaultPlace: .bar),
         TrayItemInfo(id: trayTasks, englishTitle: "Tasks", spanishTitle: "Tareas", symbol: "checklist", defaultPlace: .bar),
         TrayItemInfo(id: trayBatt, englishTitle: "Battery", spanishTitle: "Batería", symbol: "battery.75", defaultPlace: .bar),

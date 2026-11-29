@@ -139,7 +139,7 @@ func expectServices(_ name: String, _ actual: Set<TrayService>, _ expected: Set<
     print("PASS \(name)")
 }
 
-let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayDocker, trayMail,
+let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayDocker, trayServers, trayMail,
                  trayTasks, trayBatt, trayUser, trayDownloads, trayTrash]
 func shown(hiding hidden: Set<String>, more: Set<String> = []) -> Set<String> {
     TrayServicePlan.visibleItems(placeable) { hidden.contains($0) ? .hidden : (more.contains($0) ? .more : .bar) }
@@ -156,6 +156,8 @@ expectServices("Hiding Mail stops only mail",
                TrayServicePlan.wanted(visible: shown(hiding: [trayMail]), welcomeDone: true), everything.subtracting([.mail]))
 expectServices("Hiding Claude & Codex stops usage fetches and pace notifications",
                TrayServicePlan.wanted(visible: shown(hiding: [trayUsage]), welcomeDone: true), everything.subtracting([.usage]))
+expectServices("Hiding Local servers stops only the port scan",
+               TrayServicePlan.wanted(visible: shown(hiding: [trayServers]), welcomeDone: true), everything.subtracting([.servers]))
 expectServices("Hiding Docker stops only docker",
                TrayServicePlan.wanted(visible: shown(hiding: [trayDocker]), welcomeDone: true), everything.subtracting([.docker]))
 expectServices("Docker in More keeps its service",
@@ -168,7 +170,7 @@ expectServices("Hiding every placeable item keeps only the clock's calendar",
                TrayServicePlan.wanted(visible: shown(hiding: Set(placeable)), welcomeDone: true), [.calendar])
 expectServices("Hiding Wi-Fi, Battery, CPU and Disk stops their services",
                TrayServicePlan.wanted(visible: shown(hiding: [trayWifi, trayBatt, traySystem, trayDisk]), welcomeDone: true),
-               [.docker, .usage, .mail, .tasks, .calendar])
+               [.docker, .servers, .usage, .mail, .tasks, .calendar])
 expectServices("Items without a service change nothing when hidden",
                TrayServicePlan.wanted(visible: shown(hiding: [trayKB, trayBT, trayBright, trayVol, trayUser, trayDownloads, trayTrash]),
                                       welcomeDone: true), everything)

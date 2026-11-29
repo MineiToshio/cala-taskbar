@@ -196,6 +196,16 @@ Google Tasks in the tray. Connect in Settings → Integrations → Tasks: the br
 
 Click the whale to see local containers grouped by Compose project, inspect images and volumes, and open published ports. The panel works with Docker Desktop, Colima, OrbStack, Podman and Rancher Desktop. It can control the runtime when available and open logs or a shell in Terminal when the Docker CLI is installed.
 
+## Local servers
+The **Local servers** item (a server rack icon with a count) lists what is listening on a port on your Mac, grouped by project: Next.js, Vite, Django, Postgres, Redis and more.
+- Each row shows what it is, its command, its memory and how long it has been running. A Wi-Fi mark means other devices on your network can reach it.
+- Click the port to open `localhost` in the browser. For a database, the click copies its address (`postgresql://localhost:5432`).
+- The stop button sends a normal quit to the server and to the `npm run dev` above it, so the terminal returns to its prompt. If it does not stop within a few seconds, the row offers Force Quit. **Stop all** asks before stopping every server.
+- The ⋯ menu of a project and the right-click menu of a row open its folder in your code editor (Cursor, VS Code, Zed or Windsurf), Terminal or Finder.
+- The project is the folder's git repository, or its closest package folder. Servers outside a project (a Homebrew database) appear under Services.
+- macOS services, desktop app helpers, AI agents and Docker (which has its own panel) are left out.
+- It reads only your own processes with libproc: no admin password, no `lsof`. It scans every 10 seconds, and every 2 seconds while the panel is open. Hiding the item stops the scan.
+
 ## Tray layout and the "^" panel
 Press and drag a tray icon in the bar to change its saved order. Right-click or Control-click an item in the bar for **Move to More** or **Hide**, or an item in More (⌃) for **Move to bar** or **Hide**. Both menus include **Tray settings…**. Right-clicking the More or join-call button opens the bar’s general menu.
 

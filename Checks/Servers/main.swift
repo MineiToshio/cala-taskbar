@@ -1,0 +1,108 @@
+import Foundation
+
+var failures = 0
+func expect<T: Equatable>(_ name: String, _ actual: T, _ expected: T) {
+    if actual == expected { print("PASS \(name)") } else { print("FAIL \(name): \(actual) != \(expected)"); failures += 1 }
+}
+
+func proc(_ pid: Int32, parent: Int32 = 1, _ name: String, path: String? = nil, args: [String] = [], dir: String? = nil,
+          ports: [Int] = [], exposed: Bool = false, memory: UInt64 = 100 << 20) -> ServerProcess {
+    ServerProcess(pid: pid, parent: parent, name: name, path: path ?? "/opt/homebrew/bin/\(name)", arguments: args,
+                  directory: dir, started: Date(timeIntervalSince1970: 0), memory: memory,
+                  listeners: ports.map { ServerListener(port: $0, exposed: exposed) })
+}
+
+let files: Set<String> = [
+    "/Users/Shared/Proyectos/funko/.git", "/Users/Shared/Proyectos/funko/package.json",
+    "/Users/Shared/Proyectos/mono/.git", "/Users/Shared/Proyectos/mono/apps/web/package.json",
+    "/Users/me/code/loose/package.json",
+]
+let exists: (String) -> Bool = { files.contains($0) }
+let home = "/Users/me"
+
+// MARK: Kind
+expect("next dev is Next.js", ServersLogic.kind(name: "node", arguments: ["node", "/x/node_modules/.bin/next", "dev"]).label, "Next.js")
+expect("next-server title is Next.js", ServersLogic.kind(name: "node", arguments: ["next-server (v15.1.0)"]).label, "Next.js")
+expect("vite", ServersLogic.kind(name: "node", arguments: ["node", "/x/node_modules/vite/bin/vite.js"]).label, "Vite")
+expect("export is not Expo", ServersLogic.kind(name: "node", arguments: ["node", "export.js"]).label, "Node.js")
+expect("postgres is a database", ServersLogic.kind(name: "postgres", arguments: ["postgres", "-D", "/d"]).web, false)
+expect("postgres scheme", ServersLogic.kind(name: "postgres", arguments: []).scheme, "postgresql")
+expect("django", ServersLogic.kind(name: "python3.12", arguments: ["python3", "manage.py", "runserver"]).label, "Django")
+expect("plain node is generic", ServersLogic.kind(name: "node", arguments: ["node", "server.js"]).known, false)
+
+// MARK: Command
+expect("short next dev", ServersLogic.shortCommand(name: "node", arguments: ["node", "/x/node_modules/.bin/next", "dev"]), "next dev")
+expect("short vite", ServersLogic.shortCommand(name: "node", arguments: ["node", "/x/node_modules/vite/bin/vite.js", "--port", "5173"]), "vite")
+expect("short title", ServersLogic.shortCommand(name: "node", arguments: ["next-server (v15.1.0)"]), "next-server (v15.1.0)")
+expect("short postgres keeps the data folder",
+       ServersLogic.shortCommand(name: "postgres", arguments: ["/opt/x/bin/postgres", "-D", "/Users/me/.local/share/funko-pg", "-p", "4032"]),
+       "postgres funko-pg")
+expect("short python -m", ServersLogic.shortCommand(name: "python3", arguments: ["python3", "-m", "http.server", "8000"]), "http.server")
+
+// MARK: Project
+expect("git root wins", ServersLogic.project(of: "/Users/Shared/Proyectos/mono/apps/web", home: home, exists: exists)?.name, "mono")
+expect("subpath inside the repo", ServersLogic.project(of: "/Users/Shared/Proyectos/mono/apps/web", home: home, exists: exists)?.subpath, "apps/web")
+expect("root has no subpath", ServersLogic.project(of: "/Users/Shared/Proyectos/funko", home: home, exists: exists)?.subpath, nil)
+expect("package folder without git", ServersLogic.project(of: "/Users/me/code/loose/src", home: home, exists: exists)?.name, "loose")
+expect("home is not a project", ServersLogic.project(of: "/Users/me", home: home, exists: { _ in true })?.name, nil)
+expect("root is not a project", ServersLogic.project(of: "/", home: home, exists: { _ in true })?.name, nil)
+
+// MARK: Build
+let table = [
+    proc(10, "zsh", args: ["-zsh"]),
+    proc(11, parent: 10, "npm", args: ["npm", "run", "dev"]),
+    proc(12, parent: 11, "sh", args: ["sh", "-c", "next dev"]),
+    proc(13, parent: 12, "node", args: ["node", "/x/.bin/next", "dev"], dir: "/Users/Shared/Proyectos/funko", ports: [3000], exposed: true),
+    proc(14, parent: 13, "node", args: ["next-server (v15.1.0)"], dir: "/Users/Shared/Proyectos/funko", ports: [53001]),
+    proc(20, "postgres", args: ["postgres", "-D", "/Users/me/.local/share/funko-pg"], dir: "/Users/me/.local/share/funko-pg", ports: [5432, 5432]),
+    proc(30, "ControlCenter", path: "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", dir: "/", ports: [5000]),
+    proc(31, "claude", path: "/Users/me/Library/Application Support/Claude/claude.app/Contents/MacOS/claude",
+         dir: "/Users/Shared/Proyectos/funko", ports: [50005]),
+    proc(32, "node", args: ["node", "helper.js"], dir: "/", ports: [4000]),
+    proc(33, "node", args: ["node", "server.js"], dir: "/Users/me/code/loose", ports: [8080]),
+    proc(34, "figma_agent", path: "/Users/me/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent", dir: "/", ports: [44950]),
+    proc(35, "com.docker.backend", path: "/Applications/Docker.app/Contents/MacOS/com.docker.backend", dir: "/", ports: [6379]),
+    proc(99, "Cala", path: "/Applications/Cala.app/Contents/MacOS/Cala", dir: "/", ports: [9999]),
+]
+let servers = ServersLogic.servers(table, ownPID: 99, home: home, exists: exists)
+expect("only real servers", servers.map(\.pid), [13, 20, 33])
+let next = servers.first { $0.pid == 13 }
+expect("next-server folds into next dev", next?.members, [13, 14])
+expect("folded ports", next?.ports, [3000, 53001])
+expect("main port is the lowest", next?.port, 3000)
+expect("folded kind", next?.kind.label, "Next.js")
+expect("folded memory", next?.memory, 200 << 20)
+expect("exposed", next?.exposed, true)
+expect("project", next?.project, "funko")
+expect("url", next?.url?.absoluteString, "http://localhost:3000")
+let pg = servers.first { $0.pid == 20 }
+expect("duplicate v4/v6 ports collapse", pg?.ports, [5432])
+expect("database has no browser url", pg?.url, nil)
+expect("database address", pg?.address, "postgresql://localhost:5432")
+expect("loose database keeps its folder", pg?.directory, "/Users/me/.local/share/funko-pg")
+expect("generic node inside a project counts", servers.first { $0.pid == 33 }?.kind.label, "Node.js")
+
+// MARK: Groups
+let groups = ServersLogic.groups(servers)
+expect("groups by project, services last", groups.map(\.project), ["funko", "loose", nil])
+
+// MARK: Stop targets
+let names = Dictionary(uniqueKeysWithValues: table.map { ($0.pid, (parent: $0.parent, name: $0.name)) })
+expect("stop walks up runners, never the shell", next.map { ServersLogic.stopTargets($0, table: names) }, [14, 13, 12, 11])
+expect("database stops alone", pg.map { ServersLogic.stopTargets($0, table: names) }, [20])
+let vscodeShell = [Int32(40): (parent: Int32(1), name: "zsh"), 41: (parent: 40, name: "sh"), 42: (parent: 41, name: "node")]
+let lone = LocalServer(pid: 42, members: [42], kind: .runtime("Node.js"), ports: [1], exposed: false, project: nil,
+                       projectPath: nil, subpath: nil, directory: nil, command: "", memory: 0, started: nil)
+expect("a shell not run by a runner stays", ServersLogic.stopTargets(lone, table: vscodeShell), [42])
+
+// MARK: Text
+expect("memory MB", ServersLogic.memoryText(412 << 20), "412 MB")
+expect("memory GB", ServersLogic.memoryText(3 << 29), "1.5 GB")
+let now = Date(timeIntervalSince1970: 100_000)
+expect("uptime s", ServersLogic.uptimeText(since: now.addingTimeInterval(-45), now: now), "45 s")
+expect("uptime min", ServersLogic.uptimeText(since: now.addingTimeInterval(-720), now: now), "12 min")
+expect("uptime h", ServersLogic.uptimeText(since: now.addingTimeInterval(-3 * 3600 - 5), now: now), "3 h")
+expect("uptime d", ServersLogic.uptimeText(since: now.addingTimeInterval(-2 * 86_400), now: now), "2 d")
+
+if failures > 0 { print("\(failures) failed"); exit(1) }
+print("All servers checks passed")

@@ -6,7 +6,7 @@ import Foundation
 // Tray item ids. One home for all of them so the plan below can be checked without AppKit.
 let trayKB = "__t_kb", trayWifi = "__t_wifi", trayBT = "__t_bt", trayBright = "__t_bright", trayVol = "__t_vol"
 let trayUsage = "__t_usage_combined", traySystem = "__t_system", trayDisk = "__t_disk"
-let trayDocker = "__t_docker", trayMail = "__t_mail", trayTasks = "__t_tasks"
+let trayDocker = "__t_docker", trayServers = "__t_servers", trayMail = "__t_mail", trayTasks = "__t_tasks"
 let trayBatt = "__t_batt", trayUser = "__t_user", trayDownloads = "__t_downloads", trayTrash = "__t_trash"
 let trayClock = "__t_clock", trayJoin = "__t_join", trayMore = "__t_more"
 
@@ -24,6 +24,8 @@ enum TrayService: String, CaseIterable {
     case disk
     /// Docker engine discovery, event stream and reconnect watcher.
     case docker
+    /// The libproc scan of listening ports for the Local servers panel.
+    case servers
     /// Claude and Codex quota fetches, their file watchers and the pace notifications.
     case usage
     /// IMAP sync, the network monitor and the warm message web view.
@@ -40,6 +42,7 @@ enum TrayService: String, CaseIterable {
         case .system: return [traySystem]
         case .disk: return [trayDisk]
         case .docker: return [trayDocker]
+        case .servers: return [trayServers]
         case .usage: return [trayUsage]
         case .mail: return [trayMail]
         case .tasks: return [trayTasks]

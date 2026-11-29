@@ -1,0 +1,353 @@
+import Foundation
+
+// Pure local-servers logic (Foundation only, checked by scripts/check-servers.sh). It turns the raw listening
+// processes that `ServersService` reads with libproc into the servers the panel shows: what each one is (Next.js,
+// Postgres…), which project it belongs to, which ports it uses, and which processes to signal to stop it.
+
+/// One listening TCP socket. `exposed` is true when it accepts connections from other devices (not loopback only).
+struct ServerListener: Equatable {
+    let port: Int
+    let exposed: Bool
+}
+
+/// A process of this user, as read from libproc. `listeners` is empty for processes that only matter as parents.
+struct ServerProcess: Equatable {
+    let pid: Int32
+    let parent: Int32
+    /// Executable file name (`node`, `postgres`).
+    let name: String
+    /// Executable path.
+    let path: String
+    /// argv. A process may rewrite it (Next.js shows `next-server (v15.1.0)`).
+    let arguments: [String]
+    /// Working directory.
+    let directory: String?
+    let started: Date?
+    /// Physical footprint in bytes.
+    let memory: UInt64
+    var listeners: [ServerListener]
+}
+
+/// What a server is, for its icon, its name and how to reach it.
+struct ServerKind: Equatable {
+    let label: String
+    let symbol: String
+    /// Serves HTTP, so it can open in the browser.
+    let web: Bool
+    /// URL scheme for "Copy address" (`http`, `postgresql`…).
+    let scheme: String
+    /// A known server. A generic runtime (plain `node`, `python`) only counts when it runs inside a project.
+    let known: Bool
+
+    static func web(_ label: String, _ symbol: String = "globe") -> ServerKind {
+        ServerKind(label: label, symbol: symbol, web: true, scheme: "http", known: true)
+    }
+    static func database(_ label: String, _ scheme: String) -> ServerKind {
+        ServerKind(label: label, symbol: "cylinder.split.1x2", web: false, scheme: scheme, known: true)
+    }
+    static func runtime(_ label: String) -> ServerKind {
+        ServerKind(label: label, symbol: "terminal", web: true, scheme: "http", known: false)
+    }
+}
+
+struct LocalServer: Identifiable, Equatable {
+    var id: Int32 { pid }
+    let pid: Int32
+    /// Every listening process folded into this one (the main pid first).
+    let members: [Int32]
+    let kind: ServerKind
+    /// Sorted, without duplicates. Never empty.
+    let ports: [Int]
+    let exposed: Bool
+    /// Project folder name (the git root, or the nearest package folder).
+    let project: String?
+    let projectPath: String?
+    /// Where it runs inside the project when that is not the root (`apps/web`).
+    let subpath: String?
+    /// The folder it runs in, for servers outside a project (a database's data folder).
+    let directory: String?
+    /// Short command line, like `next dev` or `postgres -D funko-pg`.
+    let command: String
+    let memory: UInt64
+    let started: Date?
+
+    var port: Int { ports[0] }
+    var address: String { "\(kind.scheme)://localhost:\(port)" }
+    var url: URL? { kind.web ? URL(string: "http://localhost:\(port)") : nil }
+    /// The folder to show in Finder or open in Terminal.
+    var folder: String? {
+        guard let projectPath else { return directory }
+        return subpath.map { "\(projectPath)/\($0)" } ?? projectPath
+    }
+}
+
+struct ServerGroup: Identifiable, Equatable {
+    /// nil for servers outside any project (databases started by Homebrew, for example).
+    let project: String?
+    let path: String?
+    let servers: [LocalServer]
+    var id: String { path ?? "" }
+}
+
+enum ServersLogic {
+    /// Files that mark the root of a package.
+    static let markers = ["package.json", "pyproject.toml", "requirements.txt", "manage.py", "Gemfile", "go.mod",
+                          "Cargo.toml", "composer.json", "deno.json", "pom.xml", "build.gradle"]
+
+    /// Runners that sit between the terminal and the server (`npm run dev` → `node next dev`). Stopping a server
+    /// also stops them, so the terminal returns to its prompt instead of npm restarting or hanging.
+    static let runners: Set<String> = ["npm", "npx", "pnpm", "yarn", "bun", "bunx", "node", "nodemon", "tsx",
+                                       "ts-node", "vite", "next", "deno"]
+    static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish"]
+
+    // MARK: Kind
+
+    static func kind(name: String, arguments: [String]) -> ServerKind {
+        let exe = name.lowercased()
+        let words = arguments.map { ($0 as NSString).lastPathComponent.lowercased() }
+        let line = ([exe] + words).joined(separator: " ")
+        func has(_ needle: String) -> Bool { line.contains(needle) }
+        /// A whole word, or one with a version or extension (`vite`, `vite.js`, `astro@4`).
+        func word(_ w: String) -> Bool {
+            words.contains { $0 == w || $0.hasPrefix(w + ".") || $0.hasPrefix(w + "-") || $0.hasPrefix(w + "@") }
+        }
+
+        // Databases and services first: their names are exact.
+        if exe == "postgres" || exe == "postmaster" { return .database("PostgreSQL", "postgresql") }
+        if exe == "mysqld" || exe == "mariadbd" { return .database(exe == "mysqld" ? "MySQL" : "MariaDB", "mysql") }
+        if exe == "redis-server" || exe == "valkey-server" { return .database(exe == "redis-server" ? "Redis" : "Valkey", "redis") }
+        if exe == "mongod" { return .database("MongoDB", "mongodb") }
+        if exe == "memcached" { return .database("Memcached", "memcached") }
+        if exe == "ollama" { return ServerKind(label: "Ollama", symbol: "brain", web: false, scheme: "http", known: true) }
+        if has("prisma") && has("studio") { return .web("Prisma Studio", "cylinder.split.1x2") }
+        if has("drizzle-kit") && has("studio") { return .web("Drizzle Studio", "cylinder.split.1x2") }
+
+        // Front-end and full-stack frameworks.
+        if has("next-server") || has("next dev") || has("next start") || words.contains("next") { return .web("Next.js") }
+        if has("storybook") { return .web("Storybook", "book") }
+        if word("astro") { return .web("Astro") }
+        if word("nuxt") { return .web("Nuxt") }
+        if has("remix") || has("react-router") { return .web("Remix") }
+        if has("svelte-kit") { return .web("SvelteKit") }
+        if word("vite") { return .web("Vite", "bolt") }
+        if word("webpack") { return .web("webpack") }
+        if word("expo") || word("metro") { return .web("Expo", "iphone") }
+        if word("wrangler") { return .web("Wrangler") }
+        if has("vercel") && has("dev") { return .web("Vercel dev") }
+        if has("firebase") && has("emulators") { return .web("Firebase emulators") }
+        if has("supabase") { return .web("Supabase") }
+        if word("jupyter") { return .web("Jupyter", "book") }
+
+        // Back-end frameworks.
+        if has("manage.py") && has("runserver") { return .web("Django") }
+        if word("uvicorn") || has("fastapi") { return .web("Uvicorn") }
+        if word("gunicorn") { return .web("Gunicorn") }
+        if word("flask") { return .web("Flask") }
+        if has("http.server") { return .web("Python HTTP") }
+        if word("rails") || word("puma") { return .web("Rails") }
+        if exe == "php" || exe.hasPrefix("php-") { return .web("PHP") }
+        if exe == "hugo" { return .web("Hugo") }
+        if exe == "caddy" { return .web("Caddy") }
+        if exe == "nginx" { return .web("nginx") }
+        if exe == "httpd" { return .web("Apache") }
+
+        // Generic runtimes.
+        if exe == "node" || exe.hasPrefix("node-") { return .runtime("Node.js") }
+        if exe == "bun" { return .runtime("Bun") }
+        if exe == "deno" { return .runtime("Deno") }
+        if exe.hasPrefix("python") { return .runtime("Python") }
+        if exe == "ruby" { return .runtime("Ruby") }
+        if exe == "java" { return .runtime("Java") }
+        if exe == "dotnet" { return .runtime(".NET") }
+        return .runtime(name.isEmpty ? "?" : name)
+    }
+
+    /// Apps and tools that listen on a port but are not servers you started: macOS services, Docker (it has its own
+    /// panel), AI agents and helpers of desktop apps.
+    static func isIgnored(_ process: ServerProcess, kind: ServerKind, ownPID: Int32) -> Bool {
+        if process.pid == ownPID || process.pid <= 1 { return true }
+        let path = process.path
+        let line = ([process.name] + process.arguments).joined(separator: " ").lowercased()
+        if path.contains("/Docker.app/") || process.name.hasPrefix("com.docker") || process.name == "vpnkit" { return true }
+        if line.contains("claude-code") || line.contains("@openai/codex") { return true }
+        if ["claude", "codex", "Cala"].contains(process.name) { return true }
+        if kind.known { return false }
+        // A known database or framework may live inside an app bundle (Postgres.app); anything else there is an app.
+        let system = ["/System/", "/usr/libexec/", "/usr/sbin/", "/Library/Application Support/", "/Library/Printers/"]
+        if system.contains(where: path.contains) { return true }
+        if path.contains(".app/Contents/") { return true }
+        return false
+    }
+
+    // MARK: Command
+
+    /// A short command for the row: the script or subcommand without paths and flags (`next dev`, `vite`).
+    static func shortCommand(name: String, arguments: [String]) -> String {
+        var args = arguments
+        guard !args.isEmpty else { return name }
+        // A rewritten title (`next-server (v15.1.0)`) arrives as one argument with spaces.
+        if args.count == 1, args[0].contains(" ") { return String(args[0].prefix(48)) }
+        let interpreters = ["node", "bun", "deno", "ruby", "php", "java"]
+        let first = (args[0] as NSString).lastPathComponent
+        if (interpreters.contains(first) || first.hasPrefix("python") || first.hasPrefix("node")), args.count > 1 {
+            args.removeFirst()
+            while let next = args.first, next.hasPrefix("-") {
+                args.removeFirst()
+                if next == "-m", let module = args.first { args[0] = module; break }
+            }
+        }
+        guard let head = args.first else { return name }
+        var parts = [clean(head)]
+        for arg in args.dropFirst() {
+            if parts.count >= 3 { break }
+            // Flags and bare numbers (ports) say less than the data folder or subcommand next to them.
+            if arg.hasPrefix("-") || arg.contains("=") || arg.allSatisfy(\.isNumber) { continue }
+            parts.append(arg.contains("/") ? (arg as NSString).lastPathComponent : arg)
+        }
+        let text = parts.joined(separator: " ")
+        return text.count > 48 ? String(text.prefix(47)) + "…" : text
+    }
+
+    private static func clean(_ arg: String) -> String {
+        var base = (arg as NSString).lastPathComponent
+        for ext in [".js", ".mjs", ".cjs", ".ts", ".py", ".rb"] where base.hasSuffix(ext) {
+            base.removeLast(ext.count)
+        }
+        // `node_modules/next/dist/bin/next` → `next`; `…/vite/bin/vite.js` → `vite`.
+        return base
+    }
+
+    // MARK: Project
+
+    /// The project a folder belongs to: the closest git root, else the closest package folder.
+    /// `exists(path)` reports whether a file or folder exists. Stops at `/`, `/Users` and the home folder.
+    static func project(of directory: String, home: String, exists: (String) -> Bool)
+        -> (name: String, path: String, subpath: String?)? {
+        var path = (directory as NSString).standardizingPath
+        guard path.hasPrefix("/"), path != "/" else { return nil }
+        let stops: Set<String> = ["/", "/Users", "/Users/Shared", "/private", "/private/tmp", "/tmp", "/opt", "/opt/homebrew",
+                                  "/usr", "/usr/local", (home as NSString).standardizingPath]
+        var package: String?
+        while !stops.contains(path) {
+            if exists(path + "/.git") { return entry(root: path, from: directory) }
+            if package == nil, markers.contains(where: { exists(path + "/" + $0) }) { package = path }
+            let parent = (path as NSString).deletingLastPathComponent
+            if parent == path { break }
+            path = parent
+        }
+        return package.map { entry(root: $0, from: directory) }
+    }
+
+    private static func entry(root: String, from directory: String) -> (name: String, path: String, subpath: String?) {
+        let full = (directory as NSString).standardizingPath
+        let sub = full.count > root.count ? String(full.dropFirst(root.count + 1)) : nil
+        return ((root as NSString).lastPathComponent, root, sub?.isEmpty == true ? nil : sub)
+    }
+
+    // MARK: Build
+
+    /// The servers among `processes`. Listening children of a listening process fold into it (Next.js starts a
+    /// `next-server` under `next dev`; a worker pool listens on the same port), so each server shows once.
+    static func servers(_ processes: [ServerProcess], ownPID: Int32, home: String,
+                        exists: (String) -> Bool) -> [LocalServer] {
+        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        var candidates: [Int32: (ServerProcess, ServerKind)] = [:]
+        for process in processes where !process.listeners.isEmpty {
+            let kind = kind(name: process.name, arguments: process.arguments)
+            if !isIgnored(process, kind: kind, ownPID: ownPID) { candidates[process.pid] = (process, kind) }
+        }
+        // The topmost listening ancestor owns each candidate.
+        func owner(_ pid: Int32) -> Int32 {
+            var top = pid, current = byPID[pid]?.parent ?? 0, hops = 0
+            while current > 1, hops < 8 {
+                if candidates[current] != nil { top = current }
+                current = byPID[current]?.parent ?? 0
+                hops += 1
+            }
+            return top
+        }
+        var families: [Int32: [Int32]] = [:]
+        for pid in candidates.keys { families[owner(pid), default: []].append(pid) }
+
+        var out: [LocalServer] = []
+        for (main, pids) in families {
+            guard let (process, mainKind) = candidates[main] else { continue }
+            let members = [main] + pids.filter { $0 != main }.sorted()
+            let listeners = members.flatMap { candidates[$0]?.0.listeners ?? [] }
+            // A specific kind from a child (next-server under node) beats a generic runtime on the parent.
+            let kind = mainKind.known ? mainKind
+                : members.compactMap { candidates[$0]?.1 }.first(where: \.known) ?? mainKind
+            let directory = process.directory ?? members.lazy.compactMap { candidates[$0]?.0.directory }.first
+            let found = directory.flatMap { project(of: $0, home: home, exists: exists) }
+            if !kind.known && found == nil { continue }
+            let ports = Array(Set(listeners.map(\.port))).sorted()
+            guard !ports.isEmpty else { continue }
+            let commandSource = members.compactMap { candidates[$0]?.0 }
+                .first { kind.known ? self.kind(name: $0.name, arguments: $0.arguments) == kind : true } ?? process
+            out.append(LocalServer(
+                pid: main, members: members, kind: kind, ports: ports,
+                exposed: listeners.contains(where: \.exposed),
+                project: found?.name, projectPath: found?.path, subpath: found?.subpath,
+                directory: found == nil ? directory.flatMap { $0 == "/" ? nil : $0 } : nil,
+                command: shortCommand(name: commandSource.name, arguments: commandSource.arguments),
+                memory: members.reduce(0) { $0 + (candidates[$1]?.0.memory ?? 0) },
+                started: process.started))
+        }
+        return out.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
+    }
+
+    /// Servers by project, projects in name order and loose servers ("Services") last.
+    static func groups(_ servers: [LocalServer]) -> [ServerGroup] {
+        let grouped = Dictionary(grouping: servers) { $0.projectPath ?? "" }
+        return grouped.map { path, list in
+            ServerGroup(project: path.isEmpty ? nil : list[0].project, path: path.isEmpty ? nil : path,
+                        servers: list.sorted { $0.port < $1.port })
+        }
+        .sorted { a, b in
+            switch (a.project, b.project) {
+            case (nil, _): return false
+            case (_, nil): return true
+            case let (x?, y?): return x.localizedStandardCompare(y) == .orderedAscending
+            }
+        }
+    }
+
+    // MARK: Stop
+
+    /// The processes to signal to stop `server`, children first: its listening members, then the runners above it
+    /// (`node next dev`, the `sh -c` npm uses for scripts, npm itself). The terminal's shell is never included.
+    static func stopTargets(_ server: LocalServer, table: [Int32: (parent: Int32, name: String)]) -> [Int32] {
+        var out = Array(server.members.reversed())
+        var current = table[server.pid]?.parent ?? 0
+        var hops = 0
+        while current > 1, hops < 6, let entry = table[current] {
+            let name = entry.name.lowercased()
+            let parentName = table[entry.parent]?.name.lowercased() ?? ""
+            if runners.contains(name) || (shells.contains(name) && runners.contains(parentName)) {
+                out.append(current)
+            } else {
+                break
+            }
+            current = entry.parent
+            hops += 1
+        }
+        return out
+    }
+
+    // MARK: Text
+
+    static func memoryText(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / 1_048_576
+        if mb >= 1024 { return String(format: "%.1f GB", mb / 1024) }
+        return "\(Int(mb.rounded())) MB"
+    }
+
+    /// Compact time since start: `45 s`, `12 min`, `3 h`, `2 d`.
+    static func uptimeText(since start: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        if seconds < 60 { return "\(seconds) s" }
+        if seconds < 3600 { return "\(seconds / 60) min" }
+        if seconds < 86_400 { return "\(seconds / 3600) h" }
+        return "\(seconds / 86_400) d"
+    }
+}

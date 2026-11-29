@@ -317,6 +317,7 @@ struct TrayView: View {
     @ObservedObject private var mail = MailService.shared
     @ObservedObject private var docker = DockerService.shared
     @ObservedObject private var tasks = TasksService.shared
+    @ObservedObject private var servers = ServersService.shared
     @Environment(\.colorScheme) private var scheme
 
     static func systemSymbol(_ metric: SystemMetric) -> String {
@@ -399,6 +400,10 @@ struct TrayView: View {
                 cell(nil, id: id, text: nil, custom: AnyView(DockerTrayMark(state: docker.glyph, showCount: true)),
                      accessibilityTitle: title).help(title)
             }
+        case trayServers:
+            let title = serversTrayTitle(servers.count)
+            cell(nil, id: id, text: nil, custom: AnyView(ServersTrayGlyph(count: servers.count)), accessibilityTitle: title)
+                .help(title)
         case trayMail:
             if !mail.accounts.isEmpty {
                 let title = mailTrayTitle(mail.unreadCount)
