@@ -467,6 +467,8 @@ private struct TaskPill: View {
 /// The date button. It opens a small floating picker: Today, Tomorrow, a calendar for any day, and Remove.
 private struct TaskDateButton: View {
     let day: TaskDay?
+    /// Opens the picker as soon as it shows (Choose Date… in the right-click menu).
+    var startOpen = false
     let pick: (TaskDay?) -> Void
     @State private var open = false
 
@@ -482,81 +484,152 @@ private struct TaskDateButton: View {
                 }
             }
             .help(tx("Due date", "Fecha"))
+            .onAppear {
+                guard startOpen else { return }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    open = true
+                }
+            }
     }
 }
 
 private struct TaskDatePicker: View {
     let day: TaskDay?
     let pick: (TaskDay?) -> Void
-    @State private var date: Date
-
-    init(day: TaskDay?, pick: @escaping (TaskDay?) -> Void) {
-        self.day = day
-        self.pick = pick
-        _date = State(initialValue: day?.date(in: .current) ?? Date())
-    }
 
     var body: some View {
         let calendar = Calendar.current
         let today = TaskDay(date: Date(), calendar: calendar)
         let tomorrow = today.adding(days: 1, calendar: calendar) ?? today
-        VStack(alignment: .leading, spacing: 2) {
-            option("sun.max", tx("Today", "Hoy"), today)
-            option("sunrise", tx("Tomorrow", "Mañana"), tomorrow)
-            Divider().padding(.vertical, 4)
-            DatePicker("", selection: $date, displayedComponents: .date)
-                .datePickerStyle(.graphical).labelsHidden()
-                .onChange(of: date) { _, new in pick(TaskDay(date: new, calendar: calendar)) }
-            if day != nil {
-                Divider().padding(.vertical, 4)
-                TaskMenuRow(icon: "xmark.circle", title: tx("Remove date", "Quitar fecha"), detail: nil,
-                            selected: false, destructive: true) { pick(nil) }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                TaskPill(icon: "sun.max", title: tx("Today", "Hoy"), active: day == today) { pick(today) }
+                TaskPill(icon: "sunrise", title: tx("Tomorrow", "Mañana"), active: day == tomorrow) { pick(tomorrow) }
+                Spacer(minLength: 0)
+                if day != nil {
+                    TaskPill(icon: "xmark", title: tx("Remove", "Quitar")) { pick(nil) }
+                        .help(tx("Remove date", "Quitar fecha"))
+                }
+            }
+            TaskMonthCalendar(selected: day, today: today) { pick($0) }
+        }
+        .padding(12)
+        .frame(width: 260)
+    }
+}
+
+/// A month grid drawn by Cala: full width, no focus ring, today ringed, the chosen day filled.
+private struct TaskMonthCalendar: View {
+    let selected: TaskDay?
+    let today: TaskDay
+    let pick: (TaskDay) -> Void
+    @Environment(\.themeAccent) private var accent
+    @State private var month: Date
+
+    init(selected: TaskDay?, today: TaskDay, pick: @escaping (TaskDay) -> Void) {
+        self.selected = selected
+        self.today = today
+        self.pick = pick
+        let calendar = Calendar.current
+        let base = (selected ?? today).date(in: calendar) ?? Date()
+        _month = State(initialValue: calendar.date(from: calendar.dateComponents([.year, .month], from: base)) ?? base)
+    }
+
+    var body: some View {
+        let calendar = Calendar.current
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
+        VStack(spacing: 6) {
+            HStack {
+                Text(monthTitle).font(.system(size: 13, weight: .semibold))
+                Spacer()
+                arrow("chevron.left", tx("Previous month", "Mes anterior"), -1)
+                arrow("chevron.right", tx("Next month", "Mes siguiente"), 1)
+            }
+            .padding(.horizontal, 4)
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(Array(weekdaySymbols.enumerated()), id: \.offset) { _, symbol in
+                    Text(symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
+                        .frame(height: 18)
+                }
+                ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
+                    if let cell { dayButton(cell, calendar: calendar) } else { Color.clear.frame(height: 30) }
+                }
             }
         }
-        .padding(8)
-        .frame(width: 236)
     }
 
-    private func option(_ icon: String, _ title: String, _ value: TaskDay) -> some View {
-        TaskMenuRow(icon: icon, title: title, detail: shortDate(value), selected: day == value) { pick(value) }
+    private func dayButton(_ day: TaskDay, calendar: Calendar) -> some View {
+        let isSelected = day == selected
+        let isToday = day == today
+        let past = (day.days(from: today, calendar: calendar) ?? 0) < 0
+        return Button { pick(day) } label: {
+            Text(String(day.day))
+                .font(.system(size: 12, weight: isSelected || isToday ? .semibold : .regular)).monospacedDigit()
+                .foregroundStyle(isSelected ? Color.white : isToday ? accent : past ? Color.secondary : Color.primary)
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(isSelected ? accent : Color.clear))
+                .overlay(Circle().strokeBorder(accent.opacity(isToday && !isSelected ? 0.8 : 0), lineWidth: 1.2))
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TaskDayButtonStyle())
+        .accessibilityLabel(accessibleDate(day))
     }
 
-    private func shortDate(_ value: TaskDay) -> String {
-        guard let date = value.date(in: .current) else { return "" }
+    private func arrow(_ icon: String, _ label: String, _ step: Int) -> some View {
+        Button {
+            month = Calendar.current.date(byAdding: .month, value: step, to: month) ?? month
+        } label: {
+            Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+                .frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .help(label).accessibilityLabel(label)
+    }
+
+    private var monthTitle: String {
         let f = DateFormatter()
         f.locale = Locale(identifier: tx("en", "es"))
-        f.setLocalizedDateFormatFromTemplate("EEEdMMM")
+        f.setLocalizedDateFormatFromTemplate("MMMMy")
+        let text = f.string(from: month)
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
+    /// Short weekday letters starting on the user's first weekday.
+    private var weekdaySymbols: [String] {
+        var calendar = Calendar.current
+        calendar.locale = Locale(identifier: tx("en", "es"))
+        let symbols = calendar.veryShortStandaloneWeekdaySymbols
+        let first = Calendar.current.firstWeekday - 1
+        return Array(symbols[first...] + symbols[..<first])
+    }
+
+    /// The month's days, padded with nils so the first day sits under its weekday.
+    private var cells: [TaskDay?] {
+        let calendar = Calendar.current
+        guard let range = calendar.range(of: .day, in: .month, for: month) else { return [] }
+        let weekday = calendar.component(.weekday, from: month)
+        let lead = (weekday - calendar.firstWeekday + 7) % 7
+        let first = TaskDay(date: month, calendar: calendar)
+        let days = (0..<range.count).map { offset in first.adding(days: offset, calendar: calendar) }
+        return Array(repeating: nil, count: lead) + days
+    }
+
+    private func accessibleDate(_ day: TaskDay) -> String {
+        guard let date = day.date(in: .current) else { return String(day.day) }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: tx("en", "es"))
+        f.dateStyle = .full
         return f.string(from: date)
     }
 }
 
-/// One row of the date picker: icon, title, the date it means, a check when chosen.
-private struct TaskMenuRow: View {
-    let icon: String
-    let title: String
-    let detail: String?
-    let selected: Bool
-    var destructive = false
-    let action: () -> Void
-    @Environment(\.themeAccent) private var accent
-    @State private var hover = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: icon).font(.system(size: 12)).frame(width: 16)
-                    .foregroundStyle(destructive ? Color.red : accent)
-                Text(title).font(.system(size: 12.5)).foregroundStyle(destructive ? Color.red : Color.primary)
-                Spacer(minLength: 6)
-                if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary) }
-                if selected { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(accent) }
-            }
-            .padding(.horizontal, 8).frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(hover ? 0.08 : 0)))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
+private struct TaskDayButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0)).frame(width: 28, height: 28))
     }
 }
 
@@ -705,6 +778,7 @@ private struct TaskRow: View {
     @State private var title = ""
     @State private var notes = ""
     @State private var settled = true
+    @State private var pickDate = false
     @FocusState private var focus: TaskField?
 
     private var local: Bool { task.id.hasPrefix("local-") }
@@ -787,6 +861,7 @@ private struct TaskRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
+        .contextMenu { if !task.isCompleted && !local { contextItems } }
         .onDrag {
             dragStarted?()
             return NSItemProvider(object: task.id as NSString)
@@ -801,7 +876,8 @@ private struct TaskRow: View {
                 .onSubmit { editing = nil }
             TaskDetailsEditor(text: $notes, focus: $focus)
             HStack(spacing: 6) {
-                TaskDateButton(day: task.dueDay) { service.setDue(task, $0, listID: listID) }
+                TaskDateButton(day: task.dueDay, startOpen: pickDate) { service.setDue(task, $0, listID: listID) }
+                    .onAppear { pickDate = false }
                 if canHaveSubtasks {
                     TaskPill(icon: "plus", title: tx("Subtask", "Subtarea")) {
                         if let addSubtask { addSubtask() } else { editing = TasksPane.subtaskID(task.id) }
@@ -834,6 +910,35 @@ private struct TaskRow: View {
         }
         .onExitCommand(perform: discard)
         .onAppear { focus = .title }
+    }
+
+    /// The right-click menu of a pending task.
+    @ViewBuilder private var contextItems: some View {
+        let calendar = Calendar.current
+        let today = TaskDay(date: Date(), calendar: calendar)
+        if canHaveSubtasks {
+            Button(tx("Add Subtask", "Añadir subtarea")) {
+                if let addSubtask { addSubtask() } else { editing = TasksPane.subtaskID(task.id) }
+            }
+        }
+        Menu(tx("Date", "Fecha")) {
+            Button(tx("Today", "Hoy")) { service.setDue(task, today, listID: listID) }
+            Button(tx("Tomorrow", "Mañana")) { service.setDue(task, today.adding(days: 1, calendar: calendar), listID: listID) }
+            Button(tx("Choose Date…", "Elegir fecha…")) { pickDate = true; open() }
+            if task.dueDay != nil {
+                Divider()
+                Button(tx("Remove Date", "Quitar fecha")) { service.setDue(task, nil, listID: listID) }
+            }
+        }
+        Button(tx("Edit", "Editar"), action: open)
+        if let link = task.webViewLink, let url = URL(string: link) {
+            Button(tx("Open in Google Tasks", "Abrir en Google Tasks")) {
+                NotificationCenter.default.post(name: .flyoutHide, object: nil)
+                NSWorkspace.shared.open(url)
+            }
+        }
+        Divider()
+        Button(tx("Delete Task", "Eliminar tarea"), role: .destructive) { service.delete(task, listID: listID) }
     }
 
     private func open() {
