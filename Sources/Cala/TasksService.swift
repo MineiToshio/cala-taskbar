@@ -344,15 +344,20 @@ final class TasksService: ObservableObject {
     func add(title: String, due: TaskDay?, notes: String? = nil, parent: String? = nil, listID: String) {
         guard let title = TasksLogic.cleanTitle(title) else { return }
         let notes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A task goes first; a subtask goes last under its task, so subtasks read in the order they were written.
+        let previous = parent.flatMap { id in
+            TasksLogic.ordered(pending[listID] ?? []).last { $0.task.parent == id && !$0.task.id.hasPrefix("local-") }?.task.id
+        }
         var temp = GTask(id: "local-" + UUID().uuidString, title: title, status: "needsAction", due: due?.rfc3339,
-                         position: "")
+                         position: parent == nil ? "" : "~")
         temp.notes = notes?.isEmpty == false ? notes : nil
         temp.parent = parent
         pending[listID, default: []].insert(temp, at: 0)
         let gen = generation
         Task {
             do {
-                let created: GTask = try await call(TasksAPI.insert(list: listID, title: title, due: due, notes: temp.notes, parent: parent))
+                let created: GTask = try await call(TasksAPI.insert(list: listID, title: title, due: due, notes: temp.notes, parent: parent,
+                                                                       previous: previous))
                 guard gen == generation else { return }
                 if !replace(temp.id, in: listID, with: created), !(pending[listID] ?? []).contains(where: { $0.id == created.id }) {
                     pending[listID, default: []].insert(created, at: 0)
@@ -412,6 +417,28 @@ final class TasksService: ObservableObject {
         guard clean != (task.trimmedNotes ?? "") else { return }
         edit(task, listID: listID, request: TasksAPI.setNotes(list: listID, task: task.id, notes: clean),
              change: { $0.notes = clean.isEmpty ? nil : clean }, revert: { $0.notes = task.notes })
+    }
+
+    /// Drag and drop: moves `task` onto `target`'s place among `siblings` (the ids in their shown order,
+    /// all sharing `parent`). The new order shows at once; then the list reloads with Google's positions.
+    func move(_ task: GTask, onto target: String, siblings: [String], parent: String?, listID: String) {
+        guard !task.id.hasPrefix("local-"), let result = TasksLogic.moved(siblings, task.id, onto: target) else { return }
+        for (index, id) in result.order.enumerated() {
+            if let i = pending[listID]?.firstIndex(where: { $0.id == id }) {
+                pending[listID]?[i].position = String(format: "%020d", index)
+            }
+        }
+        let gen = generation
+        Task {
+            do {
+                let _: GTask = try await call(TasksAPI.move(list: listID, task: task.id, parent: parent, previous: result.previous))
+            } catch {
+                guard gen == generation else { return }
+                report(error, tx("Couldn’t move “\(task.displayTitle)”.", "No se pudo mover «\(task.displayTitle)»."))
+            }
+            guard gen == generation else { return }
+            _ = await loadPending(listIDs: [listID])
+        }
     }
 
     func delete(_ task: GTask, listID: String) {

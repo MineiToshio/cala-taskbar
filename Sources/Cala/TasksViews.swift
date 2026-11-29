@@ -51,6 +51,10 @@ struct TasksPane: View {
     @Environment(\.themeAccent) private var accent
     @State private var showCompleted = false
     @State private var listContentHeight: CGFloat = 0
+    @State private var dragging: String?
+    @State private var dropTarget: String?
+    /// Tasks whose subtasks are folded away, kept across launches.
+    @AppStorage("tasks.collapsed") private var collapsedRaw = ""
     @State private var editing: String?
     @State private var newList = ""
     @State private var creatingList = false
@@ -144,6 +148,12 @@ struct TasksPane: View {
             Divider()
             Button(tx("New List…", "Nueva lista…")) { creatingList = true; newListFocused = true }
             Button(tx("Show or Hide Lists…", "Mostrar u ocultar listas…"), action: tasksOpenSettings)
+            let parents = Set((service.pending[current] ?? []).compactMap(\.parent))
+            if !parents.isEmpty {
+                Divider()
+                Button(tx("Collapse All Subtasks", "Contraer todas las subtareas")) { setCollapsed(collapsed.union(parents)) }
+                Button(tx("Expand All Subtasks", "Expandir todas las subtareas")) { setCollapsed(collapsed.subtracting(parents)) }
+            }
         } label: {
             HStack(spacing: 4) {
                 Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
@@ -213,10 +223,12 @@ struct TasksPane: View {
             } else {
                 ScrollView {
                     VStack(spacing: 1) {
-                        ForEach(rows, id: \.task.id) { row in
-                            TaskRow(task: row.task, depth: row.depth, listID: listID, editing: $editing, dark: dark)
-                            if editing == Self.subtaskID(row.task.id) {
-                                TaskComposer(parent: row.task.id, listID: listID, dark: dark) { editing = nil }
+                        ForEach(listItems(rows), id: \.id) { item in
+                            switch item {
+                            case .task(let row, let count, let siblings):
+                                taskRow(row, subtasks: count, siblings: siblings, listID: listID)
+                            case .composer(let parent):
+                                TaskComposer(parent: parent, listID: listID, dark: dark) { editing = nil }
                                     .padding(.leading, 26)
                             }
                         }
@@ -233,6 +245,74 @@ struct TasksPane: View {
                 NSWorkspace.shared.open(URL(string: "https://tasks.google.com/")!)
             }
         }
+    }
+
+    // MARK: Collapse, subtask composer place, drag and drop
+
+    private var collapsed: Set<String> { Set(collapsedRaw.split(separator: ",").map(String.init)) }
+
+    private func setCollapsed(_ ids: Set<String>) { collapsedRaw = ids.sorted().joined(separator: ",") }
+
+    private func toggleCollapsed(_ id: String) {
+        var ids = collapsed
+        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+        setCollapsed(ids)
+    }
+
+    private enum ListItem {
+        case task(row: (task: GTask, depth: Int), subtasks: Int, siblings: [String])
+        case composer(parent: String)
+        var id: String {
+            switch self {
+            case .task(let row, _, _): row.task.id
+            case .composer(let parent): TasksPane.subtaskID(parent)
+            }
+        }
+    }
+
+    /// The rows to show: subtasks of folded tasks are left out, and the new-subtask field sits after the
+    /// task's last subtask, where the new subtask will land.
+    private func listItems(_ rows: [(task: GTask, depth: Int)]) -> [ListItem] {
+        let folded = collapsed
+        let roots = rows.filter { $0.depth == 0 }.map(\.task.id)
+        var children: [String: [String]] = [:]
+        for row in rows where row.depth == 1 { children[row.task.parent ?? "", default: []].append(row.task.id) }
+        var items: [ListItem] = []
+        func composerAfter(_ parent: String) {
+            if editing == Self.subtaskID(parent) { items.append(.composer(parent: parent)) }
+        }
+        var currentRoot: String?
+        for row in rows {
+            if row.depth == 0 {
+                if let root = currentRoot { composerAfter(root) }
+                currentRoot = row.task.id
+                items.append(.task(row: row, subtasks: children[row.task.id]?.count ?? 0, siblings: roots))
+            } else if !folded.contains(row.task.parent ?? "") {
+                items.append(.task(row: row, subtasks: 0, siblings: children[row.task.parent ?? ""] ?? []))
+            }
+        }
+        if let root = currentRoot { composerAfter(root) }
+        return items
+    }
+
+    private func taskRow(_ row: (task: GTask, depth: Int), subtasks: Int, siblings: [String], listID: String) -> some View {
+        let id = row.task.id
+        let edge: Edge? = {
+            guard let dragging, dropTarget == id, dragging != id,
+                  let from = siblings.firstIndex(of: dragging), let to = siblings.firstIndex(of: id) else { return nil }
+            return from < to ? .bottom : .top
+        }()
+        return TaskRow(task: row.task, depth: row.depth, listID: listID, editing: $editing, dark: dark,
+                       subtaskCount: subtasks, isCollapsed: collapsed.contains(id), dropEdge: edge,
+                       toggleCollapse: subtasks > 0 ? { toggleCollapsed(id) } : nil,
+                       addSubtask: { var ids = collapsed; ids.remove(id); setCollapsed(ids); editing = Self.subtaskID(id) },
+                       dragStarted: { dragging = id.hasPrefix("local-") ? nil : id })
+            .onDrop(of: [.text], delegate: TaskDropDelegate(target: id, siblings: siblings, dragging: $dragging,
+                                                            dropTarget: $dropTarget) { moving in
+                guard let task = service.pending[listID]?.first(where: { $0.id == moving }) else { return }
+                service.move(task, onto: id, siblings: siblings, parent: row.depth == 0 ? nil : row.task.parent,
+                             listID: listID)
+            })
     }
 
     private var emptyState: some View {
@@ -277,7 +357,7 @@ struct TasksPane: View {
                             VStack(spacing: 1) {
                                 ForEach(rows, id: \.task.id) { row in
                                     TaskRow(task: row.task, depth: row.depth, parentTitle: row.parentTitle,
-                                            listID: listID, editing: $editing, dark: dark)
+                                            listID: listID, editing: $editing, dark: dark, dragStarted: { dragging = nil })
                                 }
                             }
                         }
@@ -365,11 +445,11 @@ private struct TaskPill: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 10, weight: .semibold))
-                Text(title).lineLimit(1)
+                if !title.isEmpty { Text(title).lineLimit(1) }
             }
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(prominent ? Color.white : active ? accent : Color.primary.opacity(0.75))
-            .padding(.horizontal, 9).frame(height: 24)
+            .padding(.horizontal, title.isEmpty ? 7 : 9).frame(height: 24)
             .background(Capsule().fill(prominent ? accent
                                        : active ? accent.opacity(hover ? 0.22 : 0.15)
                                        : Color.primary.opacity(hover ? 0.12 : 0.07)))
@@ -479,6 +559,32 @@ private struct TaskMenuRow: View {
 
 private enum TaskField { case title, notes }
 
+/// Drop onto a sibling task: shows the drop line while hovering and moves the task on release.
+private struct TaskDropDelegate: DropDelegate {
+    let target: String
+    let siblings: [String]
+    @Binding var dragging: String?
+    @Binding var dropTarget: String?
+    let move: (String) -> Void
+
+    private var valid: Bool {
+        guard let dragging else { return false }
+        return dragging != target && siblings.contains(dragging)
+    }
+
+    func validateDrop(info: DropInfo) -> Bool { valid }
+    func dropEntered(info: DropInfo) { if valid { dropTarget = target } }
+    func dropExited(info: DropInfo) { if dropTarget == target { dropTarget = nil } }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: valid ? .move : .forbidden) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        defer { dragging = nil; dropTarget = nil }
+        guard valid, let dragging else { return false }
+        move(dragging)
+        return true
+    }
+}
+
 /// The details box: a real text editor, so Return starts a new line. It grows with the text up to 8 lines.
 private struct TaskDetailsEditor: View {
     @Binding var text: String
@@ -536,13 +642,16 @@ private struct TaskComposer: View {
                 HStack(spacing: 6) {
                     TaskDateButton(day: day) { day = $0 }
                     if !showNotes {
-                        TaskPill(icon: "text.alignleft", title: tx("Details", "Detalles")) {
+                        // A subtask's field is indented, so there the button keeps only its icon to fit.
+                        TaskPill(icon: "text.alignleft", title: parent == nil ? tx("Details", "Detalles") : "") {
                             showNotes = true
                             focus = .notes
                         }
+                        .help(tx("Add details", "Añadir detalles"))
                     }
                     Spacer(minLength: 4)
-                    TaskPill(icon: "xmark", title: tx("Cancel", "Cancelar"), action: close)
+                    TaskPill(icon: "xmark", title: "", action: close)
+                        .help(tx("Cancel (Esc)", "Cancelar (Esc)")).accessibilityLabel(tx("Cancel", "Cancelar"))
                     TaskPill(icon: "plus", title: tx("Add", "Añadir"), prominent: true, action: save)
                         .opacity(TasksLogic.cleanTitle(title) == nil ? 0.45 : 1)
                         .disabled(TasksLogic.cleanTitle(title) == nil)
@@ -579,6 +688,14 @@ private struct TaskRow: View {
     let listID: String
     @Binding var editing: String?
     let dark: Bool
+    var subtaskCount = 0
+    var isCollapsed = false
+    /// Where the drop line shows while another task is dragged over this one.
+    var dropEdge: Edge? = nil
+    var toggleCollapse: (() -> Void)? = nil
+    var addSubtask: (() -> Void)? = nil
+    /// Set for pending tasks: the closed row can be dragged to reorder.
+    var dragStarted: (() -> Void)? = nil
     @ObservedObject private var service = TasksService.shared
     @Environment(\.themeAccent) private var accent
     @State private var hover = false
@@ -609,6 +726,14 @@ private struct TaskRow: View {
         .padding(.leading, CGFloat(depth) * 26)
         .padding(.vertical, isOpen ? 9 : 6).padding(.horizontal, 8)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(isOpen || hover ? 0.05 : 0)))
+        .overlay(alignment: dropEdge == .top ? .top : .bottom) {
+            if dropEdge != nil {
+                Capsule().fill(accent).frame(height: 2)
+                    .padding(.leading, CGFloat(depth) * 26 + 8)
+                    .offset(y: dropEdge == .top ? -1 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
         .onHover { hover = $0 }
         .onChange(of: editing) { old, new in
             if old == task.id && new != task.id { commit() }
@@ -637,10 +762,32 @@ private struct TaskRow: View {
             }
             Spacer(minLength: 4)
             TaskDueChip(task: task, dark: dark)
+            if let toggleCollapse, subtaskCount > 0 {
+                Button(action: toggleCollapse) {
+                    HStack(spacing: 3) {
+                        Text(String(subtaskCount)).monospacedDigit()
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                            .rotationEffect(.degrees(isCollapsed ? -90 : 0))
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(FlyoutStyle.secondary(dark: dark))
+                    .padding(.horizontal, 6).frame(height: 17)
+                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(isCollapsed ? tx("Show subtasks", "Mostrar subtareas") : tx("Hide subtasks", "Ocultar subtareas"))
+                .accessibilityLabel(isCollapsed ? tx("Show \(subtaskCount) subtasks", "Mostrar \(subtaskCount) subtareas")
+                                                : tx("Hide \(subtaskCount) subtasks", "Ocultar \(subtaskCount) subtareas"))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
+        .onDrag {
+            dragStarted?()
+            return NSItemProvider(object: task.id as NSString)
+        }
     }
 
     private var editor: some View {
@@ -653,7 +800,9 @@ private struct TaskRow: View {
             HStack(spacing: 6) {
                 TaskDateButton(day: task.dueDay) { service.setDue(task, $0, listID: listID) }
                 if canHaveSubtasks {
-                    TaskPill(icon: "plus", title: tx("Subtask", "Subtarea")) { editing = TasksPane.subtaskID(task.id) }
+                    TaskPill(icon: "plus", title: tx("Subtask", "Subtarea")) {
+                        if let addSubtask { addSubtask() } else { editing = TasksPane.subtaskID(task.id) }
+                    }
                         .help(tx("Add a subtask", "Añadir una subtarea"))
                 }
                 Spacer(minLength: 4)

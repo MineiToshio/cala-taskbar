@@ -108,6 +108,20 @@ expect("completed subtasks sit under their completed parent",
 expect("a completed subtask of a pending task names its parent",
        grouped.first { $0.task.id == "c2" }?.parentTitle == "Open parent" && grouped[0].parentTitle == nil)
 
+let down = TasksLogic.moved(["a", "b", "c", "d"], "a", onto: "c")
+expect("dragging down lands after the target", down?.order == ["b", "c", "a", "d"] && down?.previous == "c")
+let up = TasksLogic.moved(["a", "b", "c", "d"], "d", onto: "b")
+expect("dragging up lands before the target", up?.order == ["a", "d", "b", "c"] && up?.previous == "a")
+let first = TasksLogic.moved(["a", "b", "c"], "c", onto: "a")
+expect("dragging to the top has no previous", first?.order == ["c", "a", "b"] && first?.previous == nil)
+expect("dropping on itself does nothing", TasksLogic.moved(["a", "b"], "a", onto: "a") == nil)
+let moveReq = TasksAPI.move(list: "L", task: "T", parent: "P", previous: "S")
+expect("move request", moveReq.httpMethod == "POST"
+       && moveReq.url?.absoluteString == TasksAPI.base + "/lists/L/tasks/T/move?parent=P&previous=S")
+expect("move to the top level and first has no query", TasksAPI.move(list: "L", task: "T", parent: nil, previous: nil).url?.query == nil)
+expect("subtask insert at the end names the previous sibling",
+       TasksAPI.insert(list: "L", title: "x", due: nil, parent: "P", previous: "S").url?.query == "parent=P&previous=S")
+
 let lists = [GTaskList(id: "L1", title: "Personal"), GTaskList(id: "L2", title: "Trabajo")]
 expect("shown lists keep the chosen order and drop missing ids",
        TasksLogic.shownLists(lists, shownIDs: ["L2", "gone", "L1"]).map(\.id) == ["L2", "L1"])

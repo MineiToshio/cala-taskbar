@@ -143,6 +143,17 @@ enum TasksLogic {
             .prefix(limit))
     }
 
+    /// Drag and drop among siblings: `id` lands on `target`'s place. Dragged down it goes after the target,
+    /// dragged up before it. Returns the new order and the sibling it now follows (nil when first).
+    static func moved(_ ids: [String], _ id: String, onto target: String) -> (order: [String], previous: String?)? {
+        guard id != target, let from = ids.firstIndex(of: id), let to = ids.firstIndex(of: target) else { return nil }
+        var order = ids
+        order.remove(at: from)
+        let at = order.firstIndex(of: target)! + (from < to ? 1 : 0)
+        order.insert(id, at: at)
+        return (order, at == 0 ? nil : order[at - 1])
+    }
+
     /// Completed tasks grouped like the pending ones: each completed task, then its completed subtasks
     /// indented under it. A completed subtask whose parent is still pending stands alone and carries the
     /// parent's title, so it never looks like a task of its own.
@@ -361,13 +372,24 @@ enum TasksAPI {
         return get("/lists/\(escape(list))/tasks", query)
     }
 
-    /// `parent` makes it a subtask (Google allows one level), placed first under that task.
-    static func insert(list: String, title: String, due: TaskDay?, notes: String? = nil, parent: String? = nil) -> URLRequest {
+    /// `parent` makes it a subtask (Google allows one level). `previous` places it right after that sibling;
+    /// without it Google puts the task first.
+    static func insert(list: String, title: String, due: TaskDay?, notes: String? = nil, parent: String? = nil,
+                       previous: String? = nil) -> URLRequest {
         var body: [String: Any] = ["title": title]
         if let due { body["due"] = due.rfc3339 }
         if let notes, !notes.isEmpty { body["notes"] = notes }
-        let query = parent.map { "?parent=\(escape($0))" } ?? ""
-        return send("POST", "/lists/\(escape(list))/tasks" + query, json: body)
+        return send("POST", "/lists/\(escape(list))/tasks" + placement(parent: parent, previous: previous), json: body)
+    }
+
+    /// Moves a task among its siblings: after `previous`, or first when it is nil.
+    static func move(list: String, task: String, parent: String?, previous: String?) -> URLRequest {
+        send("POST", "/lists/\(escape(list))/tasks/\(escape(task))/move" + placement(parent: parent, previous: previous), json: nil)
+    }
+
+    private static func placement(parent: String?, previous: String?) -> String {
+        let items = [parent.map { "parent=\(escape($0))" }, previous.map { "previous=\(escape($0))" }].compactMap { $0 }
+        return items.isEmpty ? "" : "?" + items.joined(separator: "&")
     }
 
     static func setCompleted(list: String, task: String, _ done: Bool) -> URLRequest {
