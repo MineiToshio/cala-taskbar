@@ -552,7 +552,14 @@ private struct TaskComposer: View {
         .padding(.vertical, 9).padding(.horizontal, 8)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
         .onExitCommand(perform: close)
-        .onAppear { focus = .title }
+        .onAppear {
+            focus = .title
+            // Opened from a task being edited, that task's field still holds focus for a moment; take it after.
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(80))
+                focus = .title
+            }
+        }
     }
 
     private func save() {
