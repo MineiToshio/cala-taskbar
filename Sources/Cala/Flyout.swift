@@ -49,7 +49,7 @@ struct Row: View {
             .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(hover ? 0.09 : 0)))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plainPointer)
         .onHover { hover = $0 }
     }
 }
@@ -99,7 +99,7 @@ struct FlyoutView: View {
             if fm.fromMore && fm.kind != trayMore && !readingMail {
                 Button { fm.fromMore = false; fm.kind = trayMore; fm.token += 1 } label: {
                     Label(tx("More", "Más"), systemImage: "chevron.left").font(.system(size: 11.5, weight: .medium))
-                }.buttonStyle(.plain).flyoutSecondary()
+                }.buttonStyle(.plainPointer).flyoutSecondary()
             }
             Group {
             switch fm.kind {
@@ -129,6 +129,8 @@ struct FlyoutView: View {
             }
         }
         .id(fm.token)
+        // Buttons with no style of their own still show the pointing hand (FlyoutPointer).
+        .buttonStyle(.automaticPointer)
         .padding(18)
         .frame(width: readingMail ? fm.mailReaderSize.width : paneWidth)
         .frame(minHeight: fm.kind == trayMail ? 0 : fm.minHeight, alignment: .top)
@@ -137,10 +139,10 @@ struct FlyoutView: View {
         .fixedSize()
         .coordinateSpace(name: "flyout")
         .onPreferenceChange(FramesKey.self, perform: onTrayFrames)
+        // The panel follows its content's size. Measuring it on every tick instead kept the main thread busy and made
+        // hover and drags in the panels stutter.
         .onGeometryChange(for: CGSize.self, of: { $0.size }) { _ in
-            if fm.kind == trayMail {
-                NotificationCenter.default.post(name: .flyoutRefit, object: nil)
-            }
+            NotificationCenter.default.post(name: .flyoutRefit, object: nil)
         }
     }
 
@@ -344,6 +346,7 @@ final class FlyoutController {
     private var observers: [NSObjectProtocol] = []
     private var kindObserver: AnyCancellable?
     private var isRunning = true
+    private var refitQueued = false
 
     init(model: TaskbarModel, onTrayContextMenu: @escaping (String, NSPoint) -> Void) {
         let flyoutPanel = FlyoutPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -372,7 +375,10 @@ final class FlyoutController {
         panel.contentView = host
         for name in [Notification.Name.flyoutRefit] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                DispatchQueue.main.async { self?.refit() }
+                // Several size changes in one pass measure the panel once.
+                guard let self, !self.refitQueued else { return }
+                self.refitQueued = true
+                DispatchQueue.main.async { self.refitQueued = false; self.refit() }
             })
         }
         observers.append(NotificationCenter.default.addObserver(forName: .flyoutHide, object: nil, queue: .main) { [weak self] _ in self?.hide() })
@@ -491,6 +497,8 @@ final class FlyoutController {
         fm.mailMessage = nil
         fm.dockerConfirmation = nil
         trayFrames = [:]
+        FlyoutPointer.over = nil
+        FlyoutPointer.grabbing = false
         removeMonitors()
         panel.orderOut(nil)
     }
@@ -620,7 +628,7 @@ struct CalendarPane: View {
 
     func nav(_ icon: String, _ a: @escaping () -> Void) -> some View {
         Button(action: a) { Image(systemName: icon).font(.system(size: 11, weight: .semibold)).frame(width: 26, height: 22) }
-            .buttonStyle(.plain)
+            .buttonStyle(.plainPointer)
     }
 }
 
@@ -749,7 +757,7 @@ struct UsagePane: View {
                     Label(retry > 0 ? tx("Retry in \(retry)s", "Reintentar en \(retry) s") : (state.fetching ? tx("Refreshing…", "Actualizando…") : tx("Refresh", "Actualizar")), systemImage: "arrow.clockwise")
                         .font(.system(size: 10.5, weight: .medium))
                 }
-                .buttonStyle(.plain).foregroundStyle(brand)
+                .buttonStyle(.plainPointer).foregroundStyle(brand)
                 .padding(.horizontal, 8).padding(.vertical, 6)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
                 .disabled(retry > 0 || state.fetching)

@@ -309,7 +309,7 @@ struct DiskPane: View {
             .frame(height: rowHeight)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plainPointer)
         .help(f.path.isEmpty ? tx("macOS, system data, the Trash and anything not in the list", "macOS, datos del sistema, la Papelera y lo que no está en la lista") : f.partial ? f.path + tx(" — some files can't be read; the real size is larger", " — hay archivos sin permiso de lectura; el tamaño real es mayor") : f.path)
     }
 }

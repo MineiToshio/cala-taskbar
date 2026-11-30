@@ -225,3 +225,7 @@ expect("More drag up to the first slot", moreDrag("e", 5, 5) ?? [], ["e", "a", "
 expect("More drag past the last item goes to the end", moreDrag("b", 110, 45) ?? [], ["a", "c", "d", "e", "b"])
 guard moreDrag("c", 90, 10) == nil else { fatalError("FAIL More drag over itself changes nothing") }
 print("PASS More drag over itself changes nothing")
+let uOrigin = trayMoreSlotOrigin(["a", "b", "u", "c", "d"], of: "c", columns: 3, slot: 40, rowHeight: 30, span: moreSpan)
+guard uOrigin == CGPoint(x: 80, y: 30) else { fatalError("FAIL More slot origin after a two-slot item, got \(String(describing: uOrigin))") }
+guard trayMoreSlotOrigin(["a"], of: "z", columns: 3, slot: 40, rowHeight: 30, span: moreSpan) == nil else { fatalError("FAIL More slot origin of a missing item") }
+print("PASS More slot origin follows the grid, two-slot items included")

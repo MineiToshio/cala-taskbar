@@ -329,7 +329,7 @@ struct TasksPane: View {
             .frame(maxWidth: .infinity).padding(14)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plainPointer)
     }
 
     @ViewBuilder private func completedSection(listID: String) -> some View {
@@ -348,7 +348,7 @@ struct TasksPane: View {
                 .font(.system(size: 11.5, weight: .medium)).flyoutSecondary()
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plainPointer)
             if showCompleted {
                 if let done {
                     if done.isEmpty {
@@ -380,7 +380,7 @@ struct TasksPane: View {
             Spacer(minLength: 4)
             if let dismiss {
                 Button(action: dismiss) { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
-                    .buttonStyle(.plain).flyoutSecondary().help(tx("Dismiss", "Cerrar"))
+                    .buttonStyle(.plainPointer).flyoutSecondary().help(tx("Dismiss", "Cerrar"))
             }
         }
         .padding(8).flyoutSection()
@@ -403,7 +403,7 @@ struct TasksPane: View {
             Image(systemName: icon).font(.system(size: 12, weight: .medium))
                 .frame(width: 26, height: 26).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).flyoutSecondary().help(label).accessibilityLabel(label)
+        .buttonStyle(.plainPointer).flyoutSecondary().help(label).accessibilityLabel(label)
     }
 }
 
@@ -458,7 +458,7 @@ private struct TaskPill: View {
                                        : Color.primary.opacity(hover ? 0.12 : 0.07)))
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plainPointer)
         .fixedSize()
         .onHover { hover = $0 }
     }
@@ -585,7 +585,7 @@ private struct TaskMonthCalendar: View {
             Image(systemName: icon).font(.system(size: 11, weight: .semibold))
                 .frame(width: 24, height: 24).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .buttonStyle(.plainPointer).foregroundStyle(.secondary)
         .help(label).accessibilityLabel(label)
     }
 
@@ -630,6 +630,7 @@ private struct TaskDayButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0)).frame(width: 28, height: 28))
+            .pointerOnHover()
     }
 }
 
@@ -794,7 +795,7 @@ private struct TaskRow: View {
                     .frame(width: 18, height: 18)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plainPointer)
             .disabled(local)
             .help(task.isCompleted ? tx("Mark as not done", "Marcar como pendiente") : tx("Mark as done", "Marcar como hecha"))
             .accessibilityLabel(task.isCompleted ? tx("Mark as not done", "Marcar como pendiente") : tx("Mark as done", "Marcar como hecha"))
@@ -852,7 +853,7 @@ private struct TaskRow: View {
                     .background(Capsule().fill(Color.primary.opacity(0.07)))
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.plainPointer)
                 .help(isCollapsed ? tx("Show subtasks", "Mostrar subtareas") : tx("Hide subtasks", "Ocultar subtareas"))
                 .accessibilityLabel(isCollapsed ? tx("Show \(subtaskCount) subtasks", "Mostrar \(subtaskCount) subtareas")
                                                 : tx("Hide \(subtaskCount) subtasks", "Ocultar \(subtaskCount) subtareas"))
@@ -861,6 +862,7 @@ private struct TaskRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
+        .pointerOnHover()
         .contextMenu { if !task.isCompleted && !local { contextItems } }
         .onDrag {
             dragStarted?()

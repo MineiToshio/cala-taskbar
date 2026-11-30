@@ -265,7 +265,7 @@ struct DockerPane: View {
                                     in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.plainPointer)
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
@@ -352,7 +352,7 @@ struct DockerPane: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.plainPointer)
                 .accessibilityHint(closed ? tx("Expand project", "Expandir proyecto") : tx("Collapse project", "Contraer proyecto"))
                 if busy {
                     ProgressView().controlSize(.small).frame(width: 22)
@@ -396,7 +396,7 @@ struct DockerPane: View {
                                 .foregroundStyle(.primary).background(accent.opacity(0.14), in: Capsule())
                                 .fixedSize()
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.plainPointer)
                             .help(tx("Open port \(String(port)) in browser", "Abrir el puerto \(String(port)) en el navegador"))
                         }
                         containerActions(container, shown: shown)
@@ -682,7 +682,7 @@ struct DockerPane: View {
                             .foregroundStyle(.white).padding(.horizontal, 12).padding(.vertical, 6)
                             .background(FlyoutStyle.controlAccent(dark: dark), in: RoundedRectangle(cornerRadius: 7))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plainPointer)
                     .disabled(service.switchingContext)
                 } else {
                     Text(tx("Start your Docker engine (e.g. colima start).", "Inicia el motor de Docker (por ejemplo, colima start)."))
@@ -746,7 +746,7 @@ struct DockerPane: View {
             Image(systemName: icon).font(.system(size: 11, weight: .medium))
                 .frame(width: 21, height: 23).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).flyoutSecondary().help(label).accessibilityLabel(label)
+        .buttonStyle(.plainPointer).flyoutSecondary().help(label).accessibilityLabel(label)
     }
 
     private func askToRemove(_ key: String, shown: DockerListing?) {
@@ -781,11 +781,11 @@ struct DockerPane: View {
             Button { confirmation = nil } label: {
                 Text(tx("Cancel", "Cancelar")).frame(minHeight: 24).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).flyoutSecondary().keyboardShortcut(.cancelAction).fixedSize()
+            .buttonStyle(.plainPointer).flyoutSecondary().keyboardShortcut(.cancelAction).fixedSize()
             Button { confirmation = nil; remove() } label: {
                 Text(tx("Remove", "Eliminar")).frame(minHeight: 24).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).foregroundStyle(critical).fixedSize()
+            .buttonStyle(.plainPointer).foregroundStyle(critical).fixedSize()
         }
         .font(.system(size: 11, weight: .semibold))
     }

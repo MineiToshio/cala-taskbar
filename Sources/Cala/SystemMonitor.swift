@@ -1039,7 +1039,7 @@ struct SystemPanelView: View {
                                isExpanded: isExpanded, height: height)
         if row.expandable {
             Button { onExpand(row) } label: { view.contentShape(Rectangle()) }
-                .buttonStyle(.plain)
+                .buttonStyle(.plainPointer)
                 .accessibilityHint(isExpanded ? calendarText("Collapse breakdown", "Plegar desglose")
                                    : calendarText("Expand breakdown", "Expandir desglose"))
         } else {
@@ -1068,7 +1068,7 @@ struct SystemPanelView: View {
                         Button(SystemRules.actionLabel(action, lang: appLanguage)) {
                             onDetailAction(action)
                         }
-                        .buttonStyle(.plain).foregroundStyle(Color.accentColor).lineLimit(1)
+                        .buttonStyle(.plainPointer).foregroundStyle(Color.accentColor).lineLimit(1)
                     }
                     Text(label)
                         .monospacedDigit().frame(minWidth: 42, alignment: .trailing)
@@ -1098,12 +1098,12 @@ struct SystemPanelView: View {
         HStack {
             Button { onAction(.openActivityMonitor) } label: {
                 Label(calendarText("Activity Monitor", "Monitor de Actividad"), systemImage: "gauge.with.dots.needle.67percent")
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plainPointer)
             Spacer()
             Button(action: openDetails) {
                 Label(calendarText("Details", "Detalles"), systemImage: "chevron.right")
                     .labelStyle(TrailingChevron())
-            }.buttonStyle(.plain).flyoutSecondary()
+            }.buttonStyle(.plainPointer).flyoutSecondary()
         }
         .font(.system(size: 11.5))
         .frame(height: 18)
@@ -1217,7 +1217,7 @@ struct MeterRow: View {
             .frame(width: Self.width, height: height)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plainPointer)
         .overlay(alignment: .bottom) {
             if separated { Divider().opacity(0.6).accessibilityHidden(true) }
         }
@@ -1330,7 +1330,7 @@ struct MaintenanceRow: View {
             .frame(height: CGFloat(SystemPanelLayout.maintenanceHeight - 8))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plainPointer)
         .accessibilityLabel(calendarText("Maintenance: \(text)", "Mantenimiento: \(text)"))
         .accessibilityValue(more > 0 ? calendarText("\(more) more", "\(more) más") : "")
     }

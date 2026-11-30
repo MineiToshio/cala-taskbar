@@ -225,10 +225,10 @@ struct DownloadsPane: View {
                     }
                     Spacer(minLength: 4)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plainPointer)
             Button { NSWorkspace.shared.activateFileViewerSelecting([f.url]) } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 11)).frame(width: 22, height: 22)
-            }.buttonStyle(.plain).help(tx("Show in Finder", "Mostrar en Finder"))
+            }.buttonStyle(.plainPointer).help(tx("Show in Finder", "Mostrar en Finder"))
         }
         .padding(.vertical, 3).padding(.horizontal, 4)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(hover == f.id ? 0.09 : 0)))
@@ -353,6 +353,9 @@ struct TrayMoreCells: View {
     /// While an icon is dragged: it and the order the grid previews.
     @State private var dragged: String?
     @State private var dragOrder: [String]?
+    /// Pointer in the grid and where it grabbed the icon, so the icon follows it.
+    @State private var pointer: CGPoint = .zero
+    @State private var grab: CGSize = .zero
 
     /// Every slot has the same width, so the icons line up in columns. Wide enough for the widest single item
     /// ("100%" under the battery or disk).
@@ -368,7 +371,6 @@ struct TrayMoreCells: View {
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.15), value: dragOrder)
         .frame(width: CGFloat(columns) * Self.slot, alignment: .leading)
         .coordinateSpace(name: "moreGrid")
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -379,25 +381,49 @@ struct TrayMoreCells: View {
         id == trayUsage ? max(1, min(2, model.usage.filter(\.available).count)) : 1
     }
 
-    /// Drag an icon to reorder More, like the bar. The order saves on release.
+    /// Drag an icon to reorder More, like the bar: it follows the pointer, the others make room, and the order saves
+    /// on release.
     private func drag(_ id: String, columns: Int) -> some Gesture {
-        DragGesture(minimumDistance: 4, coordinateSpace: .named("moreGrid"))
+        DragGesture(minimumDistance: 3, coordinateSpace: .named("moreGrid"))
             .onChanged { value in
-                if dragged == nil { dragged = id; dragOrder = ids }
-                guard let current = dragOrder,
-                      let next = trayMoreDragOrder(current, moving: id, to: value.location, columns: columns, slot: Self.slot,
-                                                   rowHeight: store.barHeight, span: span) else { return }
-                dragOrder = next
+                if dragged != id {
+                    let origin = origin(of: id, in: ids, columns: columns)
+                    grab = CGSize(width: value.startLocation.x - origin.x, height: value.startLocation.y - origin.y)
+                    dragOrder = ids
+                    dragged = id
+                    FlyoutPointer.grabbing = true
+                }
+                pointer = value.location
+                if let current = dragOrder,
+                   let next = trayMoreDragOrder(current, moving: id, to: value.location, columns: columns, slot: Self.slot,
+                                                rowHeight: store.barHeight, span: span) {
+                    withAnimation(.easeOut(duration: 0.12)) { dragOrder = next }
+                }
             }
             .onEnded { _ in
-                if let order = dragOrder, order != ids {
-                    var config = store.config
-                    config.trayOrder = mergingTrayOrder(config.orderedTrayIDs, with: order)
-                    store.config = config
+                FlyoutPointer.grabbing = false
+                let order = dragOrder
+                withAnimation(.easeOut(duration: 0.12)) {
+                    dragged = nil
+                    dragOrder = nil
+                    if let order, order != ids {
+                        var config = store.config
+                        config.trayOrder = mergingTrayOrder(config.orderedTrayIDs, with: order)
+                        store.config = config
+                    }
                 }
-                dragged = nil
-                dragOrder = nil
             }
+    }
+
+    private func origin(of id: String, in order: [String], columns: Int) -> CGPoint {
+        trayMoreSlotOrigin(order, of: id, columns: columns, slot: Self.slot, rowHeight: store.barHeight, span: span) ?? .zero
+    }
+
+    /// How far the dragged icon sits from its slot so it stays under the pointer.
+    private func liftOffset(_ id: String, columns: Int) -> CGSize {
+        guard dragged == id, let order = dragOrder else { return .zero }
+        let slot = origin(of: id, in: order, columns: columns)
+        return CGSize(width: pointer.x - grab.width - slot.x, height: pointer.y - grab.height - slot.y)
     }
 
     private func cell(_ id: String, columns: Int) -> some View {
@@ -410,11 +436,15 @@ struct TrayMoreCells: View {
                 .foregroundStyle(.primary.opacity(0.85))
                 .frame(width: CGFloat(span(id)) * Self.slot, height: store.barHeight)
                 .background(TrayHighlight(hovering: lifted || (dragged == nil && hover == id)))
-                .scaleEffect(lifted ? 1.08 : 1)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plainPointer)
         .highPriorityGesture(drag(id, columns: columns))
+        .scaleEffect(lifted ? 1.08 : 1)
+        .shadow(color: .black.opacity(lifted ? 0.18 : 0), radius: 6, y: 2)
+        .offset(liftOffset(id, columns: columns))
+        // The lifted icon tracks the pointer with no lag; only the others animate into place.
+        .transaction { if lifted { $0.animation = nil } }
         .zIndex(lifted ? 1 : 0)
         .help(title)
         .accessibilityLabel(title)

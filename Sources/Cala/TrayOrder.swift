@@ -172,3 +172,16 @@ func trayMoreDragOrder(_ order: [String], moving id: String, to point: CGPoint, 
     moved.insert(id, at: to)
     return moved
 }
+
+/// Top-left corner of `id`'s slot in the More grid laid out in `order`, or nil when it is not there.
+func trayMoreSlotOrigin(_ order: [String], of id: String, columns: Int, slot: CGFloat, rowHeight: CGFloat,
+                        span: (String) -> Int) -> CGPoint? {
+    for (r, row) in trayMoreRows(order, columns: columns, span: span).enumerated() {
+        var x: CGFloat = 0
+        for item in row {
+            if item == id { return CGPoint(x: x, y: CGFloat(r) * rowHeight) }
+            x += CGFloat(min(columns, max(1, span(item)))) * slot
+        }
+    }
+    return nil
+}

@@ -27,7 +27,7 @@ struct CalendarPermissionView: View {
 
     @ViewBuilder private func permissionButton(_ title: String, action: @escaping () -> Void) -> some View {
         if inSettings {
-            Button(title, action: action).buttonStyle(.borderedProminent)
+            Button(title, action: action).buttonStyle(.prominentPointer)
         } else {
             Button(title, action: action).font(.system(size: 11))
         }
@@ -124,11 +124,11 @@ struct CalendarEventRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plainPointer)
             .help(calendarText("Open in Calendar", "Abrir en Calendario"))
             if let url = event.joinURL {
                 Button(calendarText("Join", "Unirse")) { NSWorkspace.shared.open(url) }
-                    .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))
+                    .buttonStyle(.plainPointer).font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 8).padding(.vertical, 6)
                     .background(RoundedRectangle(cornerRadius: 6).fill(accent.opacity(0.14)))
                     .help(calendarText("Join meeting at ", "Unirse a la reunión en ") + (url.host ?? calendarText("video link", "enlace de vídeo")))

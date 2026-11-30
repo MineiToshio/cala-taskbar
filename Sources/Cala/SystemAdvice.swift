@@ -78,12 +78,12 @@ struct StatusCard: View {
                         if let action = message.primary, let label = text.primary {
                             Button { onAction(action) } label: {
                                 Text(label).lineLimit(1).minimumScaleFactor(0.85)
-                            }.buttonStyle(.borderedProminent).controlSize(.small)
+                            }.buttonStyle(.prominentPointer).controlSize(.small)
                         }
                         if let action = message.secondary, let label = text.secondary {
                             Button { onAction(action) } label: {
                                 Text(label).font(.system(size: 11.5)).lineLimit(1).minimumScaleFactor(0.85)
-                            }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                            }.buttonStyle(.plainPointer).foregroundStyle(Color.accentColor)
                         }
                     }
                     .frame(height: 20)

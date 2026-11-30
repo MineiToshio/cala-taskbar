@@ -259,3 +259,53 @@ extension View {
     func flyoutSecondary() -> some View { modifier(FlyoutSecondary()) }
     func flyoutTertiary() -> some View { modifier(FlyoutTertiary()) }
 }
+
+/// The cursor over a tray panel. Our panels never become active, so SwiftUI cannot set it; the bar's tick reads this
+/// instead: a pointing hand only over something you can click, a closed hand while an icon is dragged, else an arrow.
+enum FlyoutPointer {
+    // Touched only on the main thread (SwiftUI hover and gestures, the bar tick).
+    nonisolated(unsafe) static var over: UUID?
+    nonisolated(unsafe) static var grabbing = false
+}
+
+/// Marks a view as clickable for the panel cursor.
+struct PointerOnHover: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @State private var token = UUID()
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                if inside && enabled { FlyoutPointer.over = token }
+                else if FlyoutPointer.over == token { FlyoutPointer.over = nil }
+            }
+            .onDisappear { if FlyoutPointer.over == token { FlyoutPointer.over = nil } }
+    }
+}
+
+extension View {
+    func pointerOnHover() -> some View { modifier(PointerOnHover()) }
+}
+
+/// Any button style plus the pointing hand on hover.
+struct PointerButtonStyle<Base: PrimitiveButtonStyle>: PrimitiveButtonStyle {
+    let base: Base
+    func makeBody(configuration: Configuration) -> some View {
+        Button(configuration).buttonStyle(base).pointerOnHover()
+    }
+}
+
+extension PrimitiveButtonStyle where Self == PointerButtonStyle<PlainButtonStyle> {
+    static var plainPointer: Self { .init(base: .plain) }
+}
+extension PrimitiveButtonStyle where Self == PointerButtonStyle<BorderedButtonStyle> {
+    static var borderedPointer: Self { .init(base: .bordered) }
+}
+extension PrimitiveButtonStyle where Self == PointerButtonStyle<BorderedProminentButtonStyle> {
+    static var prominentPointer: Self { .init(base: .borderedProminent) }
+}
+extension PrimitiveButtonStyle where Self == PointerButtonStyle<BorderlessButtonStyle> {
+    static var borderlessPointer: Self { .init(base: .borderless) }
+}
+extension PrimitiveButtonStyle where Self == PointerButtonStyle<DefaultButtonStyle> {
+    static var automaticPointer: Self { .init(base: .automatic) }
+}

@@ -85,7 +85,7 @@ struct ServersPane: View {
                 Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .medium))
                     .frame(width: 22, height: 22).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).flyoutSecondary()
+            .buttonStyle(.plainPointer).flyoutSecondary()
             .help(tx("Refresh", "Actualizar")).accessibilityLabel(tx("Refresh", "Actualizar"))
         }
         .frame(minHeight: 22)
@@ -157,7 +157,7 @@ struct ServersPane: View {
                     ProgressView().controlSize(.small).frame(width: 22)
                 } else if stubborn {
                     Button(tx("Force Quit", "Forzar")) { service.forceQuit(server) }
-                        .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))
+                        .buttonStyle(.plainPointer).font(.system(size: 11, weight: .semibold))
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .foregroundStyle(.white)
                         .background(StatusColor.color(.critical, dark: dark), in: Capsule())
@@ -167,7 +167,7 @@ struct ServersPane: View {
                         Image(systemName: "stop.fill").font(.system(size: 10, weight: .medium))
                             .frame(width: 22, height: 23).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).flyoutSecondary()
+                    .buttonStyle(.plainPointer).flyoutSecondary()
                     .help(tx("Stop", "Detener")).accessibilityLabel(tx("Stop \(server.name)", "Detener \(server.name)"))
                 }
                 rowMenu(server, visible: hovered)
@@ -202,12 +202,12 @@ struct ServersPane: View {
         let ports = server.ports.map(String.init).joined(separator: ", ")
         if server.url != nil {
             Button { act { service.open(server) } } label: { label }
-                .buttonStyle(.plain)
+                .buttonStyle(.plainPointer)
                 .help(tx("Open localhost:\(String(server.port)) · ports \(ports)",
                          "Abrir localhost:\(String(server.port)) · puertos \(ports)"))
         } else {
             Button { service.copyAddress(server) } label: { label }
-                .buttonStyle(.plain)
+                .buttonStyle(.plainPointer)
                 .help(tx("Copy \(server.address) · ports \(ports)", "Copiar \(server.address) · puertos \(ports)"))
         }
     }
@@ -238,15 +238,15 @@ struct ServersPane: View {
                 Text(tx("Stop all \(servers.count)?", "¿Detener los \(servers.count)?")).font(.system(size: 12))
                 Spacer()
                 Button(tx("Cancel", "Cancelar")) { confirmStopAll = false }
-                    .buttonStyle(.plain).font(.system(size: 12)).flyoutSecondary()
+                    .buttonStyle(.plainPointer).font(.system(size: 12)).flyoutSecondary()
                 Button(tx("Stop all", "Detener todos")) { confirmStopAll = false; service.stopAll() }
-                    .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
+                    .buttonStyle(.plainPointer).font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(StatusColor.color(.critical, dark: dark))
             } else {
                 Button { confirmStopAll = true } label: {
                     Label(tx("Stop all", "Detener todos"), systemImage: "stop.circle").font(.system(size: 12))
                 }
-                .buttonStyle(.plain).flyoutSecondary()
+                .buttonStyle(.plainPointer).flyoutSecondary()
                 Spacer()
             }
         }

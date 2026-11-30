@@ -103,7 +103,7 @@ struct SystemDetailsView: View {
                 Button(action: back) {
                     Label(calendarText("System", "Sistema"), systemImage: "chevron.left")
                         .font(.system(size: 11.5, weight: .medium))
-                }.buttonStyle(.plain).flyoutSecondary()
+                }.buttonStyle(.plainPointer).flyoutSecondary()
                 Spacer()
                 Text(calendarText("Details", "Detalles")).font(.system(size: 14, weight: .semibold))
             }
@@ -116,7 +116,7 @@ struct SystemDetailsView: View {
             Button(action: openActivityMonitor) {
                 Label(calendarText("Activity Monitor", "Monitor de Actividad"), systemImage: "gauge.with.dots.needle.67percent")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plainPointer)
             .font(.system(size: 11.5))
             .flyoutSecondary()
             .frame(height: 18)

@@ -602,7 +602,7 @@ struct CleanupView: View {
                 Button(model.selectionMeasured && model.selectedBytes > 0
                        ? tx("Review and delete selected (\(diskBytes(model.selectedBytes)))…", "Revisar y eliminar lo seleccionado (\(diskBytes(model.selectedBytes)))…")
                        : tx("Review and delete selected…", "Revisar y eliminar lo seleccionado…")) { model.removeSelected() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.prominentPointer)
                     .disabled(model.working || (model.selectedGroups.isEmpty && model.selectedCaches.isEmpty && !model.trashSelected))
             }
             .padding(14)

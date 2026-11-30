@@ -111,6 +111,7 @@ final class BarController {
     private var lastTick = ProcessInfo.processInfo.systemUptime
     static let edgeConfig = EdgeIntent.Config()
     private var timer: Timer?
+    private var lastFlyoutRefit: TimeInterval = 0
     private var screenUpdate: DispatchWorkItem?
     private var dragCleanup: DispatchWorkItem?
     private var desktopTask: Task<Void, Never>?
@@ -476,7 +477,13 @@ final class BarController {
         let flyout = tray?.flyout
         let overFlyout = flyout?.contains(m) == true
         let overPreview = preview.contains(m) || overFlyout
-        if flyout?.isVisible == true { flyout?.refit() }
+        // The panel refits when its content changes size (FlyoutView). This slow pass is only a safety net, and it
+        // waits while a button is held so a drag inside the panel never pays for a full measure.
+        if flyout?.isVisible == true, NSEvent.pressedMouseButtons == 0,
+           ProcessInfo.processInfo.systemUptime - lastFlyoutRefit > 1 {
+            lastFlyoutRefit = ProcessInfo.processInfo.systemUptime
+            flyout?.refit()
+        }
 
         if store.config.autoHide {
             let now = ProcessInfo.processInfo.systemUptime
@@ -525,8 +532,13 @@ final class BarController {
         // Our panels never become key, so the cursor has to be set by hand.
         if dragging {
             NSCursor.closedHand.set()
+        } else if overFlyout {
+            // Mail keeps its own cursor. Elsewhere the hand shows only over what you can click.
+            if flyout?.kind != trayMail {
+                (FlyoutPointer.grabbing ? NSCursor.closedHand : FlyoutPointer.over != nil ? NSCursor.pointingHand : NSCursor.arrow).set()
+            }
         } else if overPreview {
-            if !(overFlyout && flyout?.kind == trayMail) { NSCursor.pointingHand.set() }
+            NSCursor.pointingHand.set()
         } else if let hi {
             (hi.id != nil ? NSCursor.pointingHand : NSCursor.arrow).set()
         }
