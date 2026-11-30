@@ -110,6 +110,7 @@ struct MorePane: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var docker = DockerService.shared
+    @ObservedObject private var servers = ServersService.shared
     @State private var hover: String?
 
     var body: some View {
@@ -124,13 +125,13 @@ struct MorePane: View {
                         if let info = TrayItems.info(id) {
                             let title = id == trayDocker
                                 ? dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
-                                : info.title
+                                : id == trayServers ? serversTrayTitle(servers.count) : info.title
                             Button {
                                 fm.fromMore = true; fm.kind = id; fm.token += 1
                             } label: {
                                 VStack(spacing: 6) {
                                     TrayGlyph(id: id, model: model).scaleEffect(1.3).frame(height: 26)
-                                    Text(info.title).font(.system(size: 11)).lineLimit(1)
+                                    Text(trayTileTitle(info)).font(.system(size: 11)).lineLimit(1)
                                 }
                                 .frame(maxWidth: .infinity).frame(height: 66)
                                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(hover == id ? 0.12 : 0.06)))
@@ -363,4 +364,9 @@ struct TrashPane: View {
         }
         .onAppear { model.refresh() }
     }
+}
+
+/// The name under an item's tile in the More panel, shorter where the full name does not fit.
+func trayTileTitle(_ info: TrayItemInfo) -> String {
+    info.id == trayServers ? tx("Servers", "Servidores") : info.title
 }

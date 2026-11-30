@@ -89,7 +89,7 @@ struct MailOverflowPane: View {
                     }
                 }
                 .frame(height: 26)
-                Text(info.id == trayServers ? tx("Servers", "Servidores") : info.title).font(.system(size: 11)).lineLimit(1)
+                Text(trayTileTitle(info)).font(.system(size: 11)).lineLimit(1)
             }
             .frame(maxWidth: .infinity).frame(height: 66)
             .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(hover == info.id ? 0.12 : 0.06)))
