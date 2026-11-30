@@ -362,17 +362,26 @@ struct TrayMoreCells: View {
 
     var body: some View {
         let columns = max(1, store.config.moreColumns)
-        let rows = trayMoreRows(dragOrder ?? ids, columns: columns, span: span)
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(rows, id: \.self) { row in
-                HStack(spacing: 0) {
-                    ForEach(row, id: \.self) { cell($0, columns: columns) }
-                }
+        let order = dragOrder ?? ids
+        let rowCount = trayMoreRows(order, columns: columns, span: span).count
+        // One flat list placed on the grid, so an icon keeps its identity while it changes row. Rows built as nested
+        // ForEach rebuilt the dragged icon mid-drag, which dropped the gesture and left it stuck.
+        ZStack(alignment: .topLeading) {
+            ForEach(order, id: \.self) { id in
+                let slot = origin(of: id, in: order, columns: columns)
+                cell(id, columns: columns)
+                    .alignmentGuide(.leading) { _ in -slot.x }
+                    .alignmentGuide(.top) { _ in -slot.y }
             }
         }
-        .frame(width: CGFloat(columns) * Self.slot, alignment: .leading)
+        .frame(width: CGFloat(columns) * Self.slot, height: CGFloat(rowCount) * store.barHeight, alignment: .topLeading)
         .coordinateSpace(name: "moreGrid")
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onDisappear {
+            dragged = nil
+            dragOrder = nil
+            FlyoutPointer.grabbing = false
+        }
     }
 
     /// Slots an item takes: Claude and Codex together take two, one per service.
