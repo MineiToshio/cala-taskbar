@@ -111,7 +111,6 @@ struct MorePane: View {
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var docker = DockerService.shared
     @ObservedObject private var servers = ServersService.shared
-    @State private var hover: String?
 
     var body: some View {
         let ids = store.config.moreTrayIDs.filter { $0 == trayDocker ? docker.available : model.trayAvailable($0) }
@@ -435,10 +434,10 @@ struct TrayMoreCells: View {
             TrayItemFace(id: id, model: model, slot: Self.slot)
                 .foregroundStyle(.primary.opacity(0.85))
                 .frame(width: CGFloat(span(id)) * Self.slot, height: store.barHeight)
-                .background(TrayHighlight(hovering: lifted || (dragged == nil && hover == id)))
+                .background(TrayHighlight(hovering: lifted || (dragged == nil && fm.moreHover == id)))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plainPointer)
+        .buttonStyle(.plain)
         .highPriorityGesture(drag(id, columns: columns))
         .scaleEffect(lifted ? 1.08 : 1)
         .shadow(color: .black.opacity(lifted ? 0.18 : 0), radius: 6, y: 2)
@@ -448,7 +447,6 @@ struct TrayMoreCells: View {
         .zIndex(lifted ? 1 : 0)
         .help(title)
         .accessibilityLabel(title)
-        .onHover { hover = $0 ? id : (hover == id ? nil : hover) }
         .reportFrame(id, in: "flyout")
     }
 }

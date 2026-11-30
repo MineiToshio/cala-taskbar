@@ -17,6 +17,9 @@ final class FlyoutModel: ObservableObject {
     /// Tallest height this pane has had since it was opened. The panel keeps it, so switching to a shorter page does
     /// not pull the panel out from under the pointer (that made the bar auto-hide and the panel vanish).
     @Published var minHeight: CGFloat = 0
+    /// The More icon under the pointer. The bar's tick sets it, as it does for the bar's own icons: SwiftUI hover
+    /// lags in a panel of an app that is not active.
+    @Published var moreHover: String?
 }
 
 struct Row: View {
@@ -443,7 +446,13 @@ final class FlyoutController {
         return trayFrames.first { $0.value.contains(fromTop) }?.key
     }
 
-    func contains(_ p: NSPoint) -> Bool {
+    /// The More icon at a screen point, or nil.
+    func moreItem(atScreen p: NSPoint) -> String? {
+        guard panel.isVisible, panel.frame.contains(p) else { return nil }
+        return trayItem(at: panel.convertPoint(fromScreen: p))
+    }
+
+        func contains(_ p: NSPoint) -> Bool {
         guard panel.isVisible else { return false }
         if p == pointerAfterMailReader { return true }
         pointerAfterMailReader = nil
@@ -497,6 +506,7 @@ final class FlyoutController {
         fm.mailMessage = nil
         fm.dockerConfirmation = nil
         trayFrames = [:]
+        fm.moreHover = nil
         FlyoutPointer.over = nil
         FlyoutPointer.grabbing = false
         removeMonitors()

@@ -528,6 +528,10 @@ final class BarController {
             lastTick = now
         }
 
+        // Hover in More comes from here, like the bar's icons, so it follows the pointer without lag.
+        let moreHover = overFlyout && flyout?.kind == trayMore && !FlyoutPointer.grabbing ? flyout?.moreItem(atScreen: m) : nil
+        if let flyout, flyout.fm.moreHover != moreHover { flyout.fm.moreHover = moreHover }
+
         let hi = hitInfo(m)
         // Our panels never become key, so the cursor has to be set by hand.
         if dragging {
@@ -535,7 +539,8 @@ final class BarController {
         } else if overFlyout {
             // Mail keeps its own cursor. Elsewhere the hand shows only over what you can click.
             if flyout?.kind != trayMail {
-                (FlyoutPointer.grabbing ? NSCursor.closedHand : FlyoutPointer.over != nil ? NSCursor.pointingHand : NSCursor.arrow).set()
+                (FlyoutPointer.grabbing ? NSCursor.closedHand
+                    : FlyoutPointer.over != nil || moreHover != nil ? NSCursor.pointingHand : NSCursor.arrow).set()
             }
         } else if overPreview {
             NSCursor.pointingHand.set()
