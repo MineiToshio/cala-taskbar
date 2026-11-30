@@ -497,7 +497,10 @@ struct TrayItemFace: View {
         return dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
     case trayServers: return serversTrayTitle(ServersService.shared.count)
     case trayProjects:
-        let title = ProjectsCore.trayTitle(ProjectsService.shared.snapshot?.attentionCount ?? 0)
+        let service = ProjectsService.shared
+        let now = Date()
+        let title = ProjectsCore.trayTitle(service.snapshot.attentionCount,
+                                          partial: service.hasPartialSources(now: now))
         return tx(title.english, title.spanish)
     case trayMail: return mailTrayTitle(MailService.shared.unreadCount)
     case trayTasks:

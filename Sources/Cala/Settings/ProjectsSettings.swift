@@ -37,6 +37,20 @@ struct ProjectsSettingsPane: View {
         }
 
         Card {
+            SettingRow(title: tx("Code editor", "Editor de código"),
+                       caption: tx("Used to open local clones and server folders.", "Se usa para abrir clones locales y carpetas de servidores.")) {
+                Picker(tx("Code editor", "Editor de código"), selection: $store.config.preferredCodeEditor) {
+                    Text(tx("Automatic", "Automático")).tag("")
+                    ForEach(ProjectsEditor.allCases, id: \.rawValue) { editor in
+                        Text(editor.name).tag(editor.rawValue)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 170)
+            }
+        }
+
+        Card {
             SettingRow(title: tx("Notify me when something fails", "Avisarme cuando algo falle"),
                        caption: tx("Pull request checks, default branch checks and production deploys.",
                                    "Comprobaciones de PRs y de la rama principal, y despliegues de producción.")) {

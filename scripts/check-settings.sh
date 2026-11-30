@@ -18,7 +18,7 @@ settings = {
         hideMenuBar restoreMenuBarOnQuit menuBarHiddenIcons
     """,
     "Settings/TraySettings.swift": "trayLayout trayOrder moreColumns monitorBarMetric diskFolders restartAdvice",
-    "Settings/ProjectsSettings.swift": "projectsNotify",
+    "Settings/ProjectsSettings.swift": "projectsNotify preferredCodeEditor",
     "Settings/UsageSettings.swift": """
         usageEnabled usageClaudeEnabled usageCodexEnabled usageClaudeConfigDir usageCodexHome
         usageClaudeStatusLine usageAlertsEnabled usageAlertThreshold
@@ -30,6 +30,7 @@ settings = {
 }
 other_ui = {
     "Model.swift": "pinned order",
+    "ProjectsService.swift": "projectsPinned projectsSnoozed",
     "Zones/ZoneEditor.swift": "zonesEditorGrid",
 }
 internal = {
@@ -61,8 +62,8 @@ hidden = keys_in(internal)
 all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
-if (len(direct), len(external), len(hidden), len(all_keys)) != (47, 3, 14, 64):
-    fail("expected 47 Settings controls, 3 controls elsewhere, and 14 internal keys")
+if (len(direct), len(external), len(hidden), len(all_keys)) != (48, 5, 14, 67):
+    fail("expected 48 Settings keys, 5 elsewhere in the UI, and 14 internal keys")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 
@@ -79,7 +80,7 @@ for file in settings:
         if re.search(rf"\bconfig\.{key}\b", source):
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
-print("PASS settings audit: 64/64 keys (47 Settings, 3 other UI, 14 internal)")
+print("PASS settings audit: 67/67 keys (48 Settings, 5 other UI, 14 internal)")
 PY
 
 plan=Sources/Cala/TrayServicePlan.swift

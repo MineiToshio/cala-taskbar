@@ -18,11 +18,11 @@ enum Git {
     }()
 
     /// Runs /usr/bin/git without ever prompting or taking optional locks. Off-main only.
-    static func run(_ args: [String], timeout: TimeInterval = 180) -> Result {
+    static func run(_ args: [String], timeout: TimeInterval = 180, environment: [String: String]? = nil) -> Result {
         let p = Process(), o = Pipe(), e = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         p.arguments = args
-        var env = ProcessInfo.processInfo.environment
+        var env = environment ?? ProcessInfo.processInfo.environment
         env["GIT_TERMINAL_PROMPT"] = "0"; env["GIT_OPTIONAL_LOCKS"] = "0"; env["LC_ALL"] = "C"
         p.environment = env
         p.standardOutput = o; p.standardError = e; p.standardInput = FileHandle.nullDevice
@@ -153,12 +153,7 @@ enum Cleanup {
             let range = NSRange(toml.startIndex..., in: toml)
             for m in regex.matches(in: toml, range: range) { if let r = Range(m.range(at: 1), in: toml) { out.append(String(toml[r])) } }
         }
-        for e in extra {
-            let root = (e.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
-            guard !root.isEmpty else { continue }
-            out.append(root)
-            for child in (try? fm.contentsOfDirectory(atPath: root)) ?? [] where !child.hasPrefix(".") { out.append(root + "/" + child) }
-        }
+        out += ProjectsCore.configuredCloneCandidates(extra)
         var seen = Set<String>()
         return out.filter { p in
             var isDir: ObjCBool = false

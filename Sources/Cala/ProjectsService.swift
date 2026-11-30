@@ -5,7 +5,10 @@ import Foundation
 enum ProjectsConnection: Equatable, Sendable {
     case checking, disconnected, saved, connected, partial([ProjectsScope: ProjectsProblem]), failed(ProjectsProblem)
 
-    var clearsData: Bool { self == .disconnected || self == .failed(.invalidToken) }
+    var clearsData: Bool {
+        if case .failed(let problem) = self { return problem.invalidatesScope }
+        return self == .disconnected
+    }
 
     var canDisconnect: Bool {
         switch self {
@@ -15,24 +18,71 @@ enum ProjectsConnection: Equatable, Sendable {
     }
 }
 
+enum ProjectsSource: String, CaseIterable, Identifiable {
+    case github = "GitHub", vercel = "Vercel", sentry = "Sentry"
+
+    var id: Self { self }
+}
+
 @MainActor
 final class ProjectsService: ObservableObject {
     static let shared = ProjectsService()
 
     private struct Display {
         var status: ProjectsGitHubStatus = .checking
-        var snapshot: ProjectsSnapshot?
         var updatedAt: Date?
     }
 
     @Published private var display = Display()
     var githubStatus: ProjectsGitHubStatus { display.status }
-    var snapshot: ProjectsSnapshot? { display.snapshot }
-    var updatedAt: Date? { display.updatedAt }
+    @Published private(set) var snapshot = ProjectsSnapshot()
+    var updatedAt: Date? {
+        ([display.updatedAt].compactMap { $0 } + providerReads.values).min()
+    }
     @Published private(set) var connections: [ProjectsProvider: ProjectsConnection] = [:]
     @Published private(set) var refreshing = false
+    @Published private var providerReads: [ProjectsProvider: Date] = [:]
+    private var pinned = Set<String>()
+    private var snoozes: [String: Date] = [:]
+    private var presentation = ProjectsSnapshotCache()
+    private var presentationTask: Task<Void, Never>?
+    private var githubAlertPending = false
+    private var pendingDeployAlerts: [ProjectFailure] = []
 
-    var available: Bool { githubStatus != .missing && githubStatus != .checking }
+    var available: Bool {
+        (githubStatus != .missing && githubStatus != .checking) || connections.values.contains(where: \.canDisconnect)
+    }
+
+    func sourceState(_ source: ProjectsSource, now: Date) -> ProjectsSourceState {
+        func freshness(_ date: Date?) -> ProjectsSourceState {
+            guard let date else { return .loading }
+            return now.timeIntervalSince(date) <= ProjectsCore.freshnessWindow ? .current : .stale
+        }
+
+        if source == .github {
+            switch githubStatus {
+            case .checking: return .loading
+            case .missing, .signedOut, .failed: return .partial
+            case .connected:
+                if github?.moreOwn == true || github?.moreReviews == true || github?.checkDetailsIncomplete == true { return .partial }
+                return freshness(display.updatedAt)
+            }
+        }
+        let provider: ProjectsProvider = source == .vercel ? .vercel : .sentry
+        switch connection(provider) {
+        case .checking, .saved: return .loading
+        case .disconnected: return .disconnected
+        case .failed, .partial: return .partial
+        case .connected: return freshness(providerReads[provider])
+        }
+    }
+
+    func hasPartialSources(now: Date) -> Bool {
+        snapshot.uncertainProductionTiming || ProjectsSource.allCases.contains { source in
+            let state = sourceState(source, now: now)
+            return state == .partial || state == .stale
+        }
+    }
 
     private var store: ConfigStore?
     private var runID: UUID?
@@ -47,6 +97,7 @@ final class ProjectsService: ObservableObject {
     private var verifiedLogin: String?
     private var githubFailures: [ProjectFailure]?
     private var deployAlerts = ProjectsDeployAlertHistory()
+    private var deploymentTimes = ProjectsDeploymentTimes()
 
     func start(store: ConfigStore) {
         guard self.store == nil else { return }
@@ -67,6 +118,12 @@ final class ProjectsService: ObservableObject {
         timer?.cancel()
         timer = nil
         cancelRefresh()
+        presentationTask?.cancel()
+        presentationTask = nil
+        presentation = ProjectsSnapshotCache()
+        snapshot = ProjectsSnapshot()
+        pendingDeployAlerts.removeAll()
+        githubAlertPending = false
         store = nil
         runID = nil
         github = nil
@@ -74,8 +131,12 @@ final class ProjectsService: ObservableObject {
         deployments.removeAll()
         sentry.removeAll()
         connections.removeAll()
+        providerReads.removeAll()
+        pinned = []
+        snoozes = [:]
         githubFailures = nil
         deployAlerts = ProjectsDeployAlertHistory()
+        deploymentTimes = ProjectsDeploymentTimes()
         lastAttempt = .distantPast
     }
 
@@ -95,25 +156,18 @@ final class ProjectsService: ObservableObject {
         }
         refreshTask = Task {
             await withTaskCancellationHandler {
-                var githubFresh = false
-                var vercelFresh: ProjectsScopes<ProjectDeployment>?
                 for await event in events {
                     guard !Task.isCancelled else { return }
                     MenuTracking.noteSource("projects.result")
                     switch event {
                     case .github(let path, let result):
                         applyGitHub(result, path: path)
-                        githubFresh = result.data != nil
                     case .vercel(let result):
                         applyVercel(result)
-                        vercelFresh = result.data
                     case .sentry(let result):
                         applySentry(result)
                     }
-                    if githubFresh, let refresh = vercelFresh, let github {
-                        notify(deployAlerts.update(refresh, github: github, now: Date()))
-                        vercelFresh = nil
-                    }
+                    invalidateSnapshot()
                 }
             } onCancel: { worker.cancel() }
             guard !Task.isCancelled else { return }
@@ -124,6 +178,75 @@ final class ProjectsService: ObservableObject {
 
     func connection(_ provider: ProjectsProvider) -> ProjectsConnection {
         connections[provider] ?? .checking
+    }
+
+    func togglePin(_ id: String) {
+        guard let store, let login = github?.login.lowercased() else { return }
+        var next = pinned
+        if !next.insert(id).inserted { next.remove(id) }
+        store.config.projectsPinned[login] = next.sorted()
+        pinned = next
+        invalidateSnapshot()
+    }
+
+    func snoozeReview(_ id: String, now: Date = Date()) {
+        guard let store, let login = github?.login.lowercased() else { return }
+        let next = ProjectsCore.snoozing(id, in: snoozes, now: now)
+        store.config.projectsSnoozed[login] = next
+        snoozes = next
+        invalidateSnapshot()
+    }
+
+    func restoreReview(_ id: String) {
+        guard let store, let login = github?.login.lowercased() else { return }
+        let next = ProjectsCore.undoSnooze(id, in: snoozes)
+        store.config.projectsSnoozed[login] = next
+        snoozes = next
+        invalidateSnapshot()
+    }
+
+    var hasMoreReviews: Bool { github?.moreReviews == true }
+
+    func emptyState(now: Date) -> ProjectsEmptyState {
+        var sources = ProjectsSource.allCases.map { sourceState($0, now: now) }
+        if !presentation.hasPublished { sources.append(.loading) }
+        return snapshot.emptyState(sources: sources)
+    }
+
+    func moreReviewChecks(_ pr: ProjectPullRequest) async throws -> [ProjectCheckDetail] {
+        guard let page = pr.checkPage, let gh else { return [] }
+        let login = github?.login
+        let worker = Task.detached(priority: .utility) { try ProjectsFetch.reviewChecks(page, gh: gh) }
+        let checks = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        try Task.checkCancellation()
+        guard login != nil, github?.login == login, github?.reviews.contains(where: { $0.id == pr.id && $0.checkPage == page }) == true
+        else { throw ProjectsProblem.response }
+        return checks.filter(\.failed)
+    }
+
+    func localClones() async -> [String: String] {
+        let serverPaths = ServersService.shared.servers?.compactMap(\.projectPath) ?? []
+        let diskFolders = store?.config.diskFolders ?? []
+        let worker = Task.detached(priority: .utility) {
+            let known = serverPaths + Cleanup.projectPaths(extra: diskFolders)
+            let paths = Set(known.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
+            var origins: [String: [String]] = [:]
+            for path in paths.sorted() {
+                guard !Task.isCancelled else { return [String: String]() }
+                if let clone = ProjectsFetch.localClone(path) { origins[clone.path] = [clone.origin] }
+            }
+            return ProjectsCore.uniqueClones(origins)
+        }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    }
+
+    func openEditor(repository: String, path: String) async throws {
+        let clone = await Task.detached(priority: .userInitiated) { ProjectsFetch.localClone(path) }.value
+        try Task.checkCancellation()
+        guard let clone, ProjectsCore.githubOrigin(clone.origin) == repository else {
+            throw ProjectsEditor.OpenError.unverifiedClone
+        }
+        try await ServersService.shared.openFolderInEditor(clone.path)
     }
 
     /// Settings can check setup even while the tray item is hidden.
@@ -157,12 +280,17 @@ final class ProjectsService: ObservableObject {
             refresh()
         }
         try await Task.detached(priority: .userInitiated) { try ProjectsKeychain.save(token, for: provider) }.value
-        connections[provider] = token == nil ? .disconnected : .saved
         switch provider {
-        case .vercel: deployments.removeAll(); deployAlerts = ProjectsDeployAlertHistory()
+        case .vercel:
+            deployments.removeAll()
+            pendingDeployAlerts.removeAll()
+            deployAlerts = ProjectsDeployAlertHistory()
+            deploymentTimes = ProjectsDeploymentTimes()
         case .sentry: sentry.removeAll()
         }
-        rebuild()
+        providerReads.removeValue(forKey: provider)
+        connections[provider] = token == nil ? .disconnected : .saved
+        invalidateSnapshot()
     }
 
     private func cancelRefresh() {
@@ -178,64 +306,108 @@ final class ProjectsService: ObservableObject {
                 display.status = result.status
                 return
             }
+            if github != nil { snapshot = ProjectsSnapshot() }
             github = nil
+            snoozes = [:]
+            pinned = []
+            githubAlertPending = false
             display = Display(status: result.status)
             if result.status == .signedOut || result.status == .missing {
                 verifiedLogin = nil
                 githubFailures = nil
-                deployAlerts = ProjectsDeployAlertHistory()
             }
             return
         }
         if verifiedLogin != fresh.login {
+            if github != nil { snapshot = ProjectsSnapshot() }
             verifiedLogin = fresh.login
             githubFailures = nil
-            deployAlerts = ProjectsDeployAlertHistory()
         }
         github = fresh
-        let snapshot = merged(fresh)
-        display = Display(status: result.status, snapshot: snapshot, updatedAt: Date())
-        let alerts = ProjectsCore.newlyFailed(previous: githubFailures, current: snapshot.githubFailures)
-        githubFailures = snapshot.githubFailures
-        notify(alerts)
+        let login = fresh.login.lowercased()
+        pinned = Set(store?.config.projectsPinned[login] ?? [])
+        snoozes = store?.config.projectsSnoozed[login] ?? [:]
+        display = Display(status: result.status, updatedAt: result.startedAt)
+        githubAlertPending = true
     }
 
     private func applyVercel(_ result: ProjectsFetch.Remote<ProjectDeployment>) {
-        connections[.vercel] = result.status
         if let data = result.data {
-            deployments = data.merging(previous: deployments)
+            let now = Date()
+            let reconciled = deploymentTimes.reconcile(data, now: now)
+            deployments = reconciled.merging(previous: deployments)
+            pendingDeployAlerts += deployAlerts.update(reconciled, now: now)
         } else if result.status.clearsData {
             deployments.removeAll()
+            pendingDeployAlerts.removeAll()
             deployAlerts = ProjectsDeployAlertHistory()
+            deploymentTimes = ProjectsDeploymentTimes()
         }
-        rebuild()
+        record(result.status, for: .vercel)
     }
 
     private func applySentry(_ result: ProjectsFetch.Remote<ProjectSentry>) {
-        connections[.sentry] = result.status
         if let data = result.data {
             sentry = data.merging(previous: sentry)
         } else if result.status.clearsData {
             sentry.removeAll()
         }
-        rebuild()
+        record(result.status, for: .sentry)
     }
 
-    private func merged(_ github: ProjectsGitHub) -> ProjectsSnapshot {
-        ProjectsCore.merge(github: github, deployments: deployments.values.flatMap { $0 },
-                           sentry: sentry.values.flatMap { $0 }, now: Date())
+    private func record(_ status: ProjectsConnection, for provider: ProjectsProvider) {
+        if status == .connected { providerReads[provider] = Date() }
+        else if status.clearsData { providerReads.removeValue(forKey: provider) }
+        connections[provider] = status
     }
 
-    private func rebuild() {
-        guard let github else { return }
-        display.snapshot = merged(github)
+    private func invalidateSnapshot() {
+        presentation.invalidate()
+        rebuildSnapshot()
+    }
+
+    private func rebuildSnapshot() {
+        let now = Date()
+        guard presentation.needsUpdate(at: now) else { return }
+        presentationTask?.cancel()
+        let revision = presentation.revision
+        let github = github, deployments = deployments, sentry = sentry, pinned = pinned, snoozes = snoozes
+        let githubReadAt = display.updatedAt
+        let reads = Array(providerReads.values)
+        let worker = Task.detached(priority: .utility) {
+            ProjectsCore.merge(github: github, deployments: deployments.values.flatMap { $0 },
+                               sentry: sentry.values.flatMap { $0 }, now: now, pinned: pinned, snoozes: snoozes,
+                               githubReadAt: githubReadAt, coverageReads: reads)
+        }
+        presentationTask = Task { [weak self] in
+            let built = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard let self, !Task.isCancelled, presentation.publish(built, revision: revision) else { return }
+            snapshot = built
+            var alerts = pendingDeployAlerts
+            pendingDeployAlerts.removeAll()
+            if githubAlertPending {
+                githubAlertPending = false
+                alerts += ProjectsCore.newlyFailed(previous: githubFailures, current: built.githubFailures)
+                githubFailures = built.githubFailures
+            }
+            notify(alerts)
+            if let next = built.nextUpdate {
+                // Re-evaluate after wake or a wall clock adjustment without rebuilding on UI reads.
+                while next > Date() {
+                    do { try await Task.sleep(for: .seconds(min(next.timeIntervalSinceNow, 120))) }
+                    catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                rebuildSnapshot()
+            }
+        }
     }
 
     private func notify(_ alerts: [ProjectFailure]) {
         guard let runID, !alerts.isEmpty, store?.config.projectsNotify == true else { return }
         CalaNotifications.authorized { [weak self] center in
-            guard let self, self.runID == runID, self.store?.config.projectsNotify == true,
-                  let snapshot = self.snapshot else { return }
+            guard let self, self.runID == runID, self.store?.config.projectsNotify == true else { return }
+            let snapshot = self.snapshot
             let current = Set((snapshot.githubFailures + snapshot.deployFailures).map(\.notificationID))
             for alert in alerts where current.contains(alert.notificationID) {
                 let title: String
@@ -264,12 +436,15 @@ private enum ProjectsFetch {
 
     static func refresh(cachedGH: String?, publish: @Sendable (Event) -> Void) async {
         let path = findGH(cached: cachedGH)
-        await withTaskGroup(of: Event.self) { group in
-            group.addTask { .github(path, github(path)) }
-            group.addTask { .vercel(await remote(.vercel, enabled: path != nil, fetch: vercel)) }
-            group.addTask { .sentry(await remote(.sentry, enabled: path != nil, fetch: sentry)) }
-            for await event in group where !Task.isCancelled { publish(event) }
-        }
+        let read = Task { github(path) }
+        await withTaskCancellationHandler {
+            await withTaskGroup(of: Event.self) { group in
+                group.addTask { .github(path, await read.value) }
+                group.addTask { .vercel(await remote(.vercel) { try await vercel($0, github: read) }) }
+                group.addTask { .sentry(await remote(.sentry, fetch: sentry)) }
+                for await event in group where !Task.isCancelled { publish(event) }
+            }
+        } onCancel: { read.cancel() }
     }
 
     static func findGH(cached: String?) -> String? {
@@ -288,6 +463,21 @@ private enum ProjectsFetch {
         guard let path else { return ProjectsGitHubRead(status: .missing) }
         return ProjectsCore.refreshGitHub(now: Date()) { arguments, includeErrors in
             try command(path, arguments, includeErrors: includeErrors)
+        }
+    }
+
+    static func reviewChecks(_ page: ProjectsCheckPage, gh: String) throws -> [ProjectCheckDetail] {
+        try ProjectsCore.moreChecks(page) { arguments in
+            let result = try command(gh, arguments)
+            guard result.status == 0 else { throw ProjectsProblem.network }
+            return result.data
+        }
+    }
+
+    static func localClone(_ path: String) -> ProjectsCore.VerifiedClone? {
+        ProjectsCore.verifiedClone(path, environment: ProcessInfo.processInfo.environment) { arguments, environment in
+            let result = Git.run(arguments, timeout: 1, environment: environment)
+            return result.status == 0 ? result.out : nil
         }
     }
 
@@ -337,9 +527,8 @@ private enum ProjectsFetch {
         catch { return .failed(.keychain) }
     }
 
-    private static func remote<Value: Sendable>(_ provider: ProjectsProvider, enabled: Bool,
+    private static func remote<Value: Sendable>(_ provider: ProjectsProvider,
                                                 fetch: (String) async throws -> ProjectsScopes<Value>) async -> Remote<Value> {
-        guard enabled else { return Remote(status: saved(provider)) }
         do {
             try Task.checkCancellation()
             guard let token = try ProjectsKeychain.token(provider) else { return Remote(status: .disconnected) }
@@ -402,13 +591,15 @@ private enum ProjectsFetch {
         guard let http = response as? HTTPURLResponse else { throw ProjectsProblem.response }
         if http.statusCode == 401 { throw ProjectsProblem.invalidToken }
         if http.statusCode == 403 { throw ProjectsProblem.accessDenied }
+        if http.statusCode == 404 { throw ProjectsProblem.notFound }
         guard (200..<300).contains(http.statusCode) else { throw ProjectsProblem.response }
         return (data, http)
     }
 
     private static let vercelHost = "api.vercel.com"
 
-    private static func vercel(_ token: String) async throws -> ProjectsScopes<ProjectDeployment> {
+    private static func vercel(_ token: String, github: Task<ProjectsGitHubRead, Never>) async throws -> ProjectsScopes<ProjectDeployment> {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         let personal = ProjectsScope(id: "personal", label: nil)
         var targets: [ProjectsScope: String] = [personal: personal.id]
         var until: Int64?
@@ -424,25 +615,88 @@ private enum ProjectsFetch {
             until = page.pagination?.next
         } while until.map({ seen.insert($0).inserted }) == true
 
-        return await fetchScopes(targets) { scopeID in
-            try await vercelScope(team: scopeID == personal.id ? nil : scopeID, token: token)
+        return await withTaskGroup(of: (ProjectsScope, ProjectsVercelScopeRead).self) { group in
+            for (scope, id) in targets {
+                group.addTask {
+                    do { return (scope, try await vercelScope(team: id == personal.id ? nil : id, token: token, github: github,
+                                                               previewDeadline: deadline)) }
+                    catch { return (scope, ProjectsVercelScopeRead(outcome: .failed(ProjectsProblem(error)), completeProjects: [])) }
+                }
+            }
+            var result = ProjectsScopes<ProjectDeployment>(outcomes: [:])
+            for await (scope, read) in group {
+                result.outcomes[scope] = read.outcome
+                result.completeProjects[scope.id] = read.completeProjects
+            }
+            return result
         }
     }
 
-    private static func vercelScope(team: String?, token: String) async throws -> ProjectsScopes<ProjectDeployment>.Outcome {
+    private static func vercelScope(team: String?, token: String, github: Task<ProjectsGitHubRead, Never>,
+                                    previewDeadline: ContinuousClock.Instant) async throws -> ProjectsVercelScopeRead {
         let scope = team.map { [URLQueryItem(name: "teamId", value: $0)] } ?? []
         async let recent = vercelDeployments(limit: 100, scope: scope, scopeID: team, token: token)
-        async let ids = vercelProjectIDs(scope: scope, token: token)
-        let (head, directory) = try await (recent, ids)
-        return await ProjectsCore.vercelProjectDeployments(recent: head, directory: directory) { project, production in
-            var query = scope + [URLQueryItem(name: "projectId", value: project)]
-            if production { query.append(URLQueryItem(name: "target", value: "production")) }
-            return try await vercelDeployments(limit: 1, scope: query, scopeID: team, token: token)
+        async let projects = vercelProjects(scope: scope, token: token)
+        let (observations, directory) = try await (recent, projects)
+        let head = observations.map { deployment in
+            var deployment = deployment
+            deployment.publishedID = directory[deployment.projectID]?.publishedID
+            return deployment
+        }
+        let github = await github.value.data
+        let prs = (github?.own ?? []) + (github?.reviews ?? [])
+        let heads = Dictionary(grouping: prs, by: { $0.repository.lowercased() }).mapValues { Set($0.compactMap(\.head)) }
+        let observedLinks = Dictionary(grouping: head, by: \.projectID).mapValues { Set($0.compactMap(\.repository)) }
+        let ready = Dictionary(grouping: head.filter { $0.preview && $0.state == .ready && $0.siteURL != nil }, by: \.projectID)
+        let now = Date()
+        return await ProjectsCore.vercelProjectDeployments(recent: head, directory: Set(directory.keys), supplement: { project, items in
+            var result = ProjectsCore.VercelSupplement()
+            if let attempt = ProjectsCore.productionAttempt(items), attempt.state == .failed, attempt.finishedAt == nil,
+               attempt.createdAt >= now.addingTimeInterval(-ProjectsCore.deploymentTimingWindow), let id = attempt.deploymentID {
+                do {
+                    let (data, _) = try await request(host: vercelHost, path: "/v13/deployments/\(id)", query: scope, token: token)
+                    if let finished = try ProjectsCore.VercelDeploymentTiming.finish(data), finished >= attempt.createdAt {
+                        var timed = attempt
+                        timed.finishedAt = finished
+                        result.items.append(timed)
+                    }
+                } catch {
+                    // The list already confirms the failure. Core marks uncertain timing if no cached completion exists.
+                }
+            }
+            let observed = observedLinks[project, default: []]
+            guard let repository = directory[project]?.link?.repository ?? (observed.count == 1 ? observed.first : nil),
+                  let commits = heads[repository] else { return result }
+            let found = Set(ready[project, default: []].filter { $0.repository == repository }.compactMap(\.head))
+            let previews = await ProjectsCore.vercelPreviews(commits.subtracting(found).sorted(), deadline: previewDeadline) { sha in
+                let query = scope + [URLQueryItem(name: "projectId", value: project),
+                                     URLQueryItem(name: "target", value: "preview"),
+                                     URLQueryItem(name: "sha", value: sha),
+                                     URLQueryItem(name: "state", value: "READY")]
+                return try await vercelDeployments(limit: 10, scope: query, scopeID: team, token: token).filter {
+                    $0.repository == repository && $0.head == sha && $0.preview && $0.state == .ready
+                }
+            }
+            result.items += previews.items
+            result.problem = previews.problem
+            return result
+        }) { project, production in
+            let query = scope + [URLQueryItem(name: "projectId", value: project)]
+            guard production else { return try await vercelDeployments(limit: 1, scope: query, scopeID: team, token: token) }
+            let productionQuery = query + [URLQueryItem(name: "target", value: "production")]
+            var attempts = try await vercelDeployments(limit: 3, scope: productionQuery, scopeID: team, token: token)
+            if !attempts.isEmpty, !attempts.contains(where: { $0.state == .ready || $0.state == .failed }) {
+                attempts += try await vercelDeployments(limit: 1, scope: productionQuery + [
+                    URLQueryItem(name: "state", value: "READY,ERROR")
+                ], scopeID: team, token: token)
+            }
+            for index in attempts.indices { attempts[index].publishedID = directory[project]?.publishedID }
+            return attempts
         }
     }
 
-    private static func vercelProjectIDs(scope: [URLQueryItem], token: String) async throws -> Set<String> {
-        var ids = Set<String>()
+    private static func vercelProjects(scope: [URLQueryItem], token: String) async throws -> [String: ProjectsCore.VercelProjects.Project] {
+        var projects: [String: ProjectsCore.VercelProjects.Project] = [:]
         var until: Int64?
         var seen = Set<Int64>()
         repeat {
@@ -450,17 +704,22 @@ private enum ProjectsFetch {
             if let until { query.append(URLQueryItem(name: "until", value: String(until))) }
             let (data, _) = try await request(host: vercelHost, path: "/v9/projects", query: query, token: token)
             let page = try ProjectsCore.vercelProjects(data)
-            ids.formUnion(page.projects.map(\.id))
+            for project in page.projects { projects[project.id] = project }
             until = page.pagination?.next
         } while until.map({ seen.insert($0).inserted }) == true
-        return ids
+        return projects
     }
 
     private static func vercelDeployments(limit: Int, scope: [URLQueryItem], scopeID: String?, token: String)
         async throws -> [ProjectDeployment] {
-        let (data, _) = try await request(host: vercelHost, path: "/v6/deployments",
+        let (data, _) = try await request(host: vercelHost, path: "/v7/deployments",
                                          query: scope + [URLQueryItem(name: "limit", value: String(limit))], token: token)
-        return try ProjectsCore.vercel(data, scope: scopeID ?? "personal")
+        let now = Date()
+        return try ProjectsCore.vercel(data, scope: scopeID ?? "personal").map { observation in
+            var observation = observation
+            observation.observedAt = now
+            return observation
+        }
     }
 
     private static func sentry(_ token: String) async throws -> ProjectsScopes<ProjectSentry> {
@@ -475,6 +734,7 @@ private enum ProjectsFetch {
             async let issues: [ProjectsCore.SentryIssue] = sentryPages(
                 host: org.regionHost, path: base + "issues/", query: [
                     URLQueryItem(name: "query", value: "is:unresolved firstSeen:-24h"),
+                    URLQueryItem(name: "environment", value: "production"),
                     URLQueryItem(name: "statsPeriod", value: "24h"),
                     URLQueryItem(name: "limit", value: "100")
                 ], token: token)

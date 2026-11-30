@@ -139,20 +139,27 @@ final class ServersService: ObservableObject {
                                 configuration: NSWorkspace.OpenConfiguration())
     }
 
-    /// The first code editor installed, for "Open in …".
-    let editor: (name: String, url: URL)? = {
-        let ids = [("Cursor", "com.todesktop.230313mzl4w4u92"), ("Visual Studio Code", "com.microsoft.VSCode"),
-                   ("Zed", "dev.zed.Zed"), ("Windsurf", "com.exafunction.windsurf")]
-        for (name, id) in ids {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) { return (name, url) }
+    var editor: (name: String, url: URL)? {
+        ProjectsEditor.resolve(preference: ConfigStore.shared.config.preferredCodeEditor) {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
         }
-        return nil
-    }()
+    }
 
     func openInEditor(_ server: LocalServer) {
-        guard let editor, let folder = server.projectPath ?? server.folder else { return }
-        NSWorkspace.shared.open([URL(fileURLWithPath: folder, isDirectory: true)], withApplicationAt: editor.url,
-                                configuration: NSWorkspace.OpenConfiguration())
+        guard let folder = server.projectPath ?? server.folder else { return }
+        Task { try? await openFolderInEditor(folder) }
+    }
+
+    func openFolderInEditor(_ folder: String) async throws {
+        try await ProjectsEditor.openFolder(URL(fileURLWithPath: folder, isDirectory: true), editor: editor?.url) { folder, editor in
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                NSWorkspace.shared.open([folder], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration()) { app, error in
+                    if let error { completion.resume(throwing: error) }
+                    else if app == nil { completion.resume(throwing: ProjectsEditor.OpenError.unavailable) }
+                    else { completion.resume() }
+                }
+            }
+        }
     }
 }
 

@@ -52,7 +52,11 @@ let githubJSON = """
   "data": {
     "viewer": {"login":"sam","repositories":{"nodes":[
       {"name":"Cala","nameWithOwner":"sam/Cala","url":"https://github.com/sam/Cala","isPrivate":true,"pushedAt":"2026-11-29T09:00:00Z",
-        "defaultBranchRef":{"name":"main","target":{"statusCheckRollup":{"state":"FAILURE"}}}},
+        "defaultBranchRef":{"name":"main","target":{"oid":"head-main","statusCheckRollup":{"state":"FAILURE","contexts":{"nodes":[
+          {"name":"test / Node 22","conclusion":"FAILURE","completedAt":"2026-11-29T09:30:00Z",
+           "detailsUrl":"https://github.com/sam/Cala/actions/runs/123/job/456",
+           "checkSuite":{"workflowRun":{"url":"https://github.com/sam/Cala/actions/runs/123"}}}
+        ]}}}}},
       {"name":"Shop_Web","nameWithOwner":"Acme/Shop_Web","url":"https://github.com/Acme/Shop_Web","isPrivate":false,"pushedAt":"2026-11-28T09:00:00Z",
         "defaultBranchRef":{"name":"main","target":{"statusCheckRollup":{"state":"PENDING"}}}},
       {"name":"Old","nameWithOwner":"sam/Old","url":"https://github.com/sam/Old","isPrivate":false,"pushedAt":"2026-10-01T09:00:00Z",
@@ -68,7 +72,9 @@ let githubJSON = """
     "own": {"nodes":[
       {"number":1,"title":"Add badges","url":"https://github.com/sam/Cala/pull/1","isDraft":false,"reviewDecision":"CHANGES_REQUESTED",
         "createdAt":"2026-11-29T10:00:00Z","updatedAt":"2026-11-29T10:00:00Z","author":{"login":"sam"},
-        "repository":{"nameWithOwner":"sam/Cala"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"ERROR"}}}]}},
+        "repository":{"nameWithOwner":"sam/Cala"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"ERROR","contexts":{"nodes":[
+          {"context":"build","state":"ERROR","createdAt":"2026-11-29T10:20:00Z","targetUrl":"https://example.com/build/1"}
+        ]}}}}]}},
       {"number":2,"title":"Tweak the tray","url":"https://github.com/sam/Cala/pull/2","isDraft":true,"reviewDecision":"APPROVED",
         "createdAt":"2026-11-29T09:00:00Z","updatedAt":"2026-11-29T09:00:00Z","author":{"login":"sam"},
         "repository":{"nameWithOwner":"sam/Cala"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"EXPECTED"}}}]}},
@@ -102,7 +108,9 @@ let projectsJSON = """
 [{"id":"1","slug":"cala-landing","name":"Cala landing"},{"id":"2","slug":"shop-web"},{"id":"3","slug":"without-issues"}]
 """
 let issueJSON = """
-[{"id":"101","shortId":"CALA-1","project":{"id":"1","slug":"cala-landing"}},
+[{"id":"101","shortId":"CALA-1","title":"Session error","status":"unresolved","priority":"high","issueCategory":"error",
+  "firstSeen":"2026-12-03T00:00:00.000Z","lastSeen":"2026-12-03T16:00:00Z","count":"8","userCount":3,
+  "permalink":"https://sam.sentry.io/issues/101/","project":{"id":"1","slug":"cala-landing"}},
  {"id":"102","shortId":"CALA-2","project":{"id":"1","slug":"cala-landing"}},
  {"id":"102","shortId":"CALA-2","project":{"id":"1","slug":"cala-landing"}},
  {"id":"103","shortId":"SHOP-1","project":{"id":2,"slug":"shop-web"}}]
@@ -137,23 +145,23 @@ expect("Sentry regions, distinct issue counts, zeroes and project URLs",
 
 let merged = ProjectsCore.merge(github: github, deployments: deployments, sentry: sentry, now: now)
 expect("Recent repos match Vercel by meta and normalized name, then match Sentry",
-       merged.projects.map(\.id) == ["acme/shop_web", "sam/cala"]
-       && merged.projects.map { $0.deployment?.name } == ["shop-web", "Cala Landing"]
-       && merged.projects.map { $0.sentry?.slug } == ["shop-web", "cala-landing"]
-       && merged.projects[0].repository.actionsURL?.path == "/Acme/Shop_Web/actions")
+       merged.projects.map(\.id) == ["sam/cala", "acme/shop_web"]
+       && merged.projects.map { $0.deployment?.name } == ["Cala Landing", "shop-web"]
+       && merged.projects.map { $0.sentry?.slug } == ["cala-landing", "shop-web"]
+       && merged.projects[1].repository.actionsURL?.path == "/Acme/Shop_Web/actions")
 
 let previews = ProjectsCore.merge(github: github, deployments: deployments.filter { !$0.production }, sentry: [], now: now)
 expect("Production takes precedence, with preview fallback and no preview alerts",
-       merged.projects.map { $0.deployment?.state } == [.ready, .failed]
+       merged.projects.map { $0.deployment?.state } == [.failed, .ready]
        && previews.projects.allSatisfy { $0.deployment?.production == false }
        && previews.deployFailures.isEmpty
-       && merged.deployFailures.map(\.id) == ["sam/cala"])
+       && merged.deployFailures.map(\.id) == ["prj_cala"])
 
 expect("Attention counts each category once per item and localizes the tray title",
-       merged.attentionCount == 6 && merged.hasFailure
-       && ProjectsCore.trayTitle(6).english == "Projects · 6 need attention"
-       && ProjectsCore.trayTitle(6).spanish == "Proyectos · 6 pendientes"
-       && ProjectsCore.trayTitle(0).english == "Projects" && ProjectsCore.trayTitle(0).spanish == "Proyectos")
+       merged.attentionCount == 5 && merged.tone == .critical
+       && ProjectsCore.trayTitle(5).english == "Projects · 5 pending"
+       && ProjectsCore.trayTitle(5).spanish == "Proyectos · 5 pendientes"
+       && ProjectsCore.trayTitle(0, partial: true).spanish == "Proyectos · 0 pendientes · Lectura parcial")
 
 let green = try ProjectsCore.github(Data(githubJSON.replacingOccurrences(of: "\"ERROR\"", with: "\"SUCCESS\"")
     .replacingOccurrences(of: "\"FAILURE\"", with: "\"SUCCESS\"").utf8))
@@ -161,9 +169,9 @@ let healthy = ProjectsCore.merge(github: green, deployments: deployments.filter 
 let before = healthy.githubFailures + healthy.deployFailures
 let after = merged.githubFailures + merged.deployFailures
 expect("New failures alert once per PR, branch and production deploy after the first refresh",
-       !healthy.hasFailure && healthy.attentionCount == 1 && before.isEmpty
+       healthy.tone == .attention && healthy.attentionCount == 2 && before.isEmpty
        && ProjectsCore.newlyFailed(previous: nil, current: after).isEmpty
-       && ProjectsCore.newlyFailed(previous: before, current: after + after).map(\.kind) == [.pullRequest, .ci, .deploy]
+       && ProjectsCore.newlyFailed(previous: before, current: after + after).map(\.kind) == [.ci, .pullRequest, .deploy]
        && ProjectsCore.newlyFailed(previous: after, current: after).isEmpty
        && ProjectsCore.newlyFailed(previous: after, current: before).isEmpty
        && ProjectsCore.newlyFailed(previous: before, current: after).count == 3)
@@ -184,7 +192,8 @@ let relinkedByRepo = Dictionary(uniqueKeysWithValues: relinkedSnapshot.projects.
 expect("Vercel relinks preserve explicit repo metadata and omit ambiguous deployments",
        relinkedByRepo["sam/cala"]?.deployment?.siteURL?.host == "old-production.vercel.app"
        && relinkedByRepo["acme/shop_web"]?.deployment?.siteURL?.host == "new-preview.vercel.app"
-       && relinkedSnapshot.deployFailures.map(\.id) == ["sam/cala"])
+       && relinkedSnapshot.deployFailures.map(\.id) == ["prj_relinked"]
+       && relinkedSnapshot.incidents.contains { $0.deploy?.siteURL?.host == "unlinked.vercel.app" && $0.repository == nil })
 
 let secondCala = ProjectRepository(name: "cala", nameWithOwner: "other/cala", url: URL(string: "https://github.com/other/cala")!,
                                    pushedAt: github.repositories[0].pushedAt, branch: "main", checks: .none)
@@ -195,7 +204,7 @@ let uniquelyAssigned = ProjectsCore.merge(github: sameNameRepos, deployments: []
 let ambiguous = ProjectsCore.merge(github: sameNameRepos, deployments: [], sentry: [ambiguousMatch], now: now)
 expect("Sentry issues attach to the matching owner once and ambiguous slugs are omitted",
        uniquelyAssigned.projects.filter { $0.sentry != nil }.map(\.id) == ["sam/cala"]
-       && uniquelyAssigned.attentionCount == 2 && ambiguous.projects.allSatisfy { $0.sentry == nil })
+       && ambiguous.projects.allSatisfy { $0.sentry == nil })
 
 let personal = ProjectsScope(id: "personal", label: nil)
 let denied = ProjectsScope(id: "team_denied", label: "denied-team")
@@ -213,7 +222,7 @@ expect("A denied scope preserves fresh results and transient cache from other sc
        && Set(mergedScopes.keys) == [personal.id, slow.id]
        && mergedScopes[personal.id]?.map(\.state) == [.failed]
        && mergedScopes[slow.id]?.map(\.state) == [.ready]
-       && projectsAfterScopeFailure.deployFailures.map(\.id) == ["sam/cala"])
+       && projectsAfterScopeFailure.deployFailures.map(\.id) == ["prj_relinked"])
 
 let orgAllowed = ProjectsScope(id: "sam", label: "sam")
 let orgDenied = ProjectsScope(id: "acme", label: "acme")
@@ -233,19 +242,20 @@ func page(_ number: Int, login: String = "sam") throws -> Data {
     var viewer: JSON = ["login": login]
     if number <= 2 {
         let repos = number == 1 ? [fixtureRepos[0]] : [fixtureRepos[1], fixtureRepos[2]]
-        viewer["repositories"] = ["nodes": repos, "pageInfo": ["hasNextPage": true, "endCursor": "repos-\(number)"]]
+        viewer["repositories"] = ["nodes": repos, "pageInfo": ["hasNextPage": number == 1, "endCursor": "repos-\(number)"]]
     }
     var reviews: [JSON] = []
     var own: [JSON] = []
-    for index in 1...20 {
+    for index in 1...(number == 6 ? 1 : 20) {
         var review = sampleReview
         review["number"] = (number - 1) * 20 + index
+        if number == 6 { review["updatedAt"] = "2026-11-20T00:00:00Z" }
         reviews.append(review)
         own.append(review)
     }
     let payload: JSON = [
         "viewer": viewer,
-        "reviews": ["nodes": reviews, "pageInfo": ["hasNextPage": true, "endCursor": "reviews-\(number)"]],
+        "reviews": ["nodes": reviews, "pageInfo": ["hasNextPage": number < 6, "endCursor": "reviews-\(number)"]],
         "own": ["nodes": own, "pageInfo": ["hasNextPage": true, "endCursor": "own-\(number)"]]
     ]
     return try JSONSerialization.data(withJSONObject: ["data": payload])
@@ -254,15 +264,15 @@ func page(_ number: Int, login: String = "sam") throws -> Data {
 var requests = [[String]]()
 let paginated = try ProjectsCore.paginatedGitHub(now: now) { arguments in
     requests.append(arguments)
-    guard requests.count <= 5 else { throw ProjectsProblem.response }
+    guard requests.count <= 6 else { throw ProjectsProblem.response }
     return try page(requests.count)
 }
-expect("GitHub paginates both PR lists to 100 and stops repos at the 30-day cutoff",
-       paginated.reviews.count == 100 && paginated.own.count == 100 && requests.count == 5
-       && paginated.moreReviews && paginated.moreOwn
+expect("GitHub paginates PR lists and retains inactive repositories",
+       paginated.own.count == 100 && requests.count == 6
+       && !paginated.moreReviews && paginated.moreOwn
        && requests[1].contains("reposAfter=repos-1") && requests[1].contains("reviewsAfter=reviews-1")
        && requests[1].contains("ownAfter=own-1") && requests[2].contains { $0.hasPrefix("query=") && !$0.contains("repositories(first:") }
-       && Set(paginated.repositories.map(\.id)) == ["sam/cala", "acme/shop_web"])
+       && Set(paginated.repositories.map(\.id)) == ["sam/cala", "acme/shop_web", "sam/old"])
 
 var identityPages = 0
 do {
@@ -286,41 +296,24 @@ let unverifiedProduction = try ProjectsCore.vercel(Data(unverifiedProductionJSON
 let afterRelink = ProjectsCore.merge(github: github, deployments: unverifiedProduction, sentry: [], now: now)
 let shopAfterRelink = afterRelink.projects.first { $0.id == "acme/shop_web" }
 let unlinkedOnly = ProjectsCore.merge(github: github, deployments: [unverifiedProduction[0]], sentry: [], now: now)
-expect("A failed production deployment needs its own repository evidence after a relink",
-       afterRelink.deployFailures.isEmpty && shopAfterRelink?.deployment?.deploymentID == "dpl_new"
-       && unlinkedOnly.deployFailures.isEmpty && unlinkedOnly.projects.allSatisfy { $0.deployment == nil })
+expect("An unlinked production failure remains independent of the repo after a relink",
+       afterRelink.incidents.first?.repository == nil && shopAfterRelink?.deployment?.deploymentID == "dpl_new"
+       && unlinkedOnly.deployFailures.map(\.id) == ["prj_relinked"] && unlinkedOnly.projects.allSatisfy { $0.deployment == nil })
 
-func reposWithNamesake(more: Bool) throws -> ProjectsGitHub {
-    var inactive = fixtureRepos[2]
-    inactive["name"] = "shop-web"
-    inactive["nameWithOwner"] = "other/shop-web"
-    var repos = [fixtureRepos[1]]
-    if !more { repos.append(inactive) }
-    let payload: JSON = [
-        "viewer": ["login": "sam", "repositories": ["nodes": repos + (more ? [fixtureRepos[2]] : []),
-                                                     "pageInfo": ["hasNextPage": more, "endCursor": "next"]]],
-        "reviews": ["nodes": []],
-        "own": ["nodes": []]
-    ]
-    let data = try JSONSerialization.data(withJSONObject: ["data": payload])
-    var calls = 0
-    return try ProjectsCore.paginatedGitHub(now: now) { _ in
-        calls += 1
-        guard calls == 1 else { throw ProjectsProblem.response }
-        return data
-    }
-}
-let knownNamesake = try reposWithNamesake(more: false)
-let possibleNamesake = try reposWithNamesake(more: true)
+var inactiveNamesake = fixtureRepos[2]
+inactiveNamesake["name"] = "shop-web"
+inactiveNamesake["nameWithOwner"] = "other/shop-web"
+let namesakePage: JSON = ["data": [
+    "viewer": ["login": "sam", "repositories": ["nodes": [fixtureRepos[1], inactiveNamesake]]],
+    "reviews": ["nodes": []], "own": ["nodes": []]
+]]
+let knownNamesake = try ProjectsCore.github(JSONSerialization.data(withJSONObject: namesakePage))
 let shopByName = [deployments[2]]
 let hiddenByNamesake = ProjectsCore.merge(github: knownNamesake, deployments: shopByName, sentry: [], now: now)
-let hiddenByCutoff = ProjectsCore.merge(github: possibleNamesake, deployments: shopByName, sentry: [], now: now)
-expect("Name matching respects inactive namesakes and unexamined repositories past the cutoff",
-       knownNamesake.repositories.map(\.id) == ["acme/shop_web"]
-       && knownNamesake.inactiveRepositoryNames.contains("shopweb")
-       && possibleNamesake.repositoryNamesIncomplete
-       && hiddenByNamesake.projects.allSatisfy { $0.deployment == nil }
-       && hiddenByCutoff.projects.allSatisfy { $0.deployment == nil })
+expect("Name matching respects inactive namesakes without showing them in recent repos",
+       Set(knownNamesake.repositories.map(\.id)) == ["acme/shop_web", "other/shop-web"]
+       && hiddenByNamesake.projects.map(\.id) == ["acme/shop_web"]
+       && hiddenByNamesake.projects.allSatisfy { $0.deployment == nil })
 
 let buildingJSON = """
 {"deployments":[
@@ -342,21 +335,21 @@ let updatedDeploymentSnapshot = ProjectsCore.merge(github: github, deployments: 
                                                   sentry: [], now: now)
 expect("The later record for a deployment ID supplies the state and keeps that deployment's repo evidence",
        observations.count == 1 && observations.first?.state == .failed && observations.first?.repository == "sam/cala"
-       && updatedDeploymentSnapshot.deployFailures.map(\.id) == ["sam/cala"])
+       && updatedDeploymentSnapshot.deployFailures.map(\.id) == ["prj_refresh"])
 
 let team = ProjectsScope(id: "team_fixture", label: "fixture")
 let teamDeployments = await ProjectsCore.vercelProjectDeployments(recent: recentDeployments, directory: []) { project, _ in
     switch project {
     case "prj_forbidden": throw ProjectsProblem.accessDenied
-    case "prj_deleted": throw ProjectsProblem.response
+    case "prj_deleted": throw ProjectsProblem.notFound
     default: return laterDeployments
     }
 }
-let partiallyLoaded = ProjectsScopes(outcomes: [team: teamDeployments])
+let partiallyLoaded = ProjectsScopes(outcomes: [team: teamDeployments.outcome])
 let authorizedDeployments = partiallyLoaded.merging(previous: [:])[team.id]
 expect("A deleted or forbidden Vercel project leaves authorized project results in its team",
        partiallyLoaded.failures[ProjectsScope(id: "team_fixture/prj_forbidden", label: "fixture / prj_forbidden")] == .accessDenied
-       && partiallyLoaded.failures[ProjectsScope(id: "team_fixture/prj_deleted", label: "fixture / prj_deleted")] == .response
+       && partiallyLoaded.failures[ProjectsScope(id: "team_fixture/prj_deleted", label: "fixture / prj_deleted")] == .notFound
        && authorizedDeployments?.compactMap(\.deploymentID) == ["dpl_refresh"]
        && authorizedDeployments?.first?.state == .failed)
 
@@ -372,19 +365,19 @@ func deployRefresh(_ first: ProjectsScopes<ProjectDeployment>.Outcome, _ second:
     ProjectsScopes(outcomes: [team: first, allowed: .loaded(second)])
 }
 var alertHistory = ProjectsDeployAlertHistory()
-let launchAlerts = alertHistory.update(deployRefresh(.loaded([workingCala]), shopByName), github: github, now: now)
-let firstFailure = alertHistory.update(deployRefresh(.loaded([failedCala]), shopByName), github: github, now: now)
-let deniedAlerts = alertHistory.update(deployRefresh(.failed(.accessDenied), [shopFailure]), github: github, now: now)
-let restoredAlerts = alertHistory.update(deployRefresh(.loaded([failedCala]), [shopFailure]), github: github, now: now)
+let launchAlerts = alertHistory.update(deployRefresh(.loaded([workingCala]), shopByName), now: now)
+let firstFailure = alertHistory.update(deployRefresh(.loaded([failedCala]), shopByName), now: now)
+let deniedAlerts = alertHistory.update(deployRefresh(.failed(.accessDenied), [shopFailure]), now: now)
+let restoredAlerts = alertHistory.update(deployRefresh(.loaded([failedCala]), [shopFailure]), now: now)
 let missingProjectAlerts = alertHistory.update(deployRefresh(.partial([], ["prj_refresh": .accessDenied]), [shopFailure]),
-                                              github: github, now: now)
-let restoredProjectAlerts = alertHistory.update(deployRefresh(.loaded([failedCala]), [shopFailure]), github: github, now: now)
-let clearedAlerts = alertHistory.update(deployRefresh(.loaded([workingCala]), [shopFailure]), github: github, now: now)
-let newFailure = alertHistory.update(deployRefresh(.loaded([failedCala]), [shopFailure]), github: github, now: now)
+                                              now: now)
+let restoredProjectAlerts = alertHistory.update(deployRefresh(.loaded([failedCala]), [shopFailure]), now: now)
+let clearedAlerts = alertHistory.update(deployRefresh(.loaded([workingCala]), [shopFailure]), now: now)
+let newFailure = alertHistory.update(deployRefresh(.loaded([failedCala]), [shopFailure]), now: now)
 expect("Vercel access recovery keeps scope alert history while observed recovery permits a new alert",
-       launchAlerts.isEmpty && firstFailure.map(\.id) == ["sam/cala"] && deniedAlerts.map(\.id) == ["acme/shop_web"]
+       launchAlerts.isEmpty && firstFailure.map(\.id) == ["prj_refresh"] && deniedAlerts.map(\.id) == ["prj_shop"]
        && restoredAlerts.isEmpty && missingProjectAlerts.isEmpty && restoredProjectAlerts.isEmpty
-       && clearedAlerts.isEmpty && newFailure.map(\.id) == ["sam/cala"])
+       && clearedAlerts.isEmpty && newFailure.map(\.id) == ["prj_refresh"])
 
 func transientGitHub(verifiedLogin: String?) -> ProjectsGitHubRead {
     ProjectsCore.refreshGitHub(now: now) { arguments, _ in
@@ -421,3 +414,503 @@ let legacySignedOut = ProjectsCore.refreshGitHub(now: now) { arguments, _ in
 expect("Older GitHub CLI versions verify viewer and still load the repositories",
        legacyCommands.count == 3 && legacyCommands[1].contains("query={ viewer { login } }")
        && legacyUser.status == .connected("sam") && legacyUser.data?.own.count == 4 && legacySignedOut.status == .signedOut)
+
+let day: TimeInterval = 86_400
+
+func pr(_ number: Int, days: Double, checks: ProjectCheck = .none, review: ProjectReview? = nil,
+        mergeable: String? = nil, state: String? = nil, queued: Bool = false,
+        details: [ProjectCheckDetail] = []) -> ProjectPullRequest {
+    ProjectPullRequest(repository: "sam/Cala", number: number, title: "PR \(number)", author: "alex",
+                       url: URL(string: "https://github.com/sam/Cala/pull/\(number)")!,
+                       createdAt: now.addingTimeInterval(-6 * 365 * day), updatedAt: now.addingTimeInterval(-days * day),
+                       checks: checks, review: review, head: "current", branch: "feature",
+                       mergeable: mergeable, mergeState: state, inMergeQueue: queued, checkDetails: details)
+}
+
+func activity(reviews: [ProjectPullRequest] = [], own: [ProjectPullRequest] = [],
+              repos: [ProjectRepository] = [], deploys: [ProjectDeployment] = [], sentry: [ProjectSentry] = [],
+              snoozes: [String: Date] = [:], pinned: Set<String> = [], at date: Date = now,
+              githubReadAt: Date = now) -> ProjectsSnapshot {
+    ProjectsCore.merge(github: ProjectsGitHub(login: "sam", reviews: reviews, own: own, repositories: repos),
+                       deployments: deploys, sentry: sentry, now: date, pinned: pinned, snoozes: snoozes, githubReadAt: githubReadAt)
+}
+
+let oldest = pr(501, days: 14)
+let newest = pr(502, days: 0)
+let outOfWindow = pr(503, days: 14 + 1 / day)
+let ancient = pr(504, days: 6 * 365)
+let draftReview = pr(505, days: 2, review: .draft)
+let reviewFeed = activity(reviews: [newest, oldest, draftReview, ancient, outOfWindow, oldest])
+expect("Only recent direct non-draft reviews appear, inclusive at 14 days and oldest first",
+       reviewFeed.reviews.map(\.number) == [501, 502] && reviewFeed.attentionCount == 2
+       && reviewFeed.groups == [.reviews] && reviewFeed.tone == .neutral)
+expect("The GitHub review query is direct, recent and ordered, and old reviews have a separate search",
+       ProjectsCore.githubQuery.contains("user-review-requested:@me draft:false")
+       && ProjectsCore.githubQuery.contains("sort:updated-desc")
+       && ProjectsCore.olderReviewsURL(now: now)?.query?.contains("updated:%3C") == true)
+
+let confirmed = pr(510, days: 30, checks: .success, review: .approved, mergeable: "MERGEABLE", state: "CLEAN")
+let confirmedNoChecks = pr(511, days: 1, mergeable: "MERGEABLE", state: "CLEAN")
+let unknown = pr(512, days: 0, checks: .success, review: .approved, mergeable: "UNKNOWN", state: "UNKNOWN")
+let pending = pr(513, days: 1, checks: .pending, review: .approved, mergeable: "MERGEABLE", state: "CLEAN")
+let queued = pr(514, days: 2, mergeable: "MERGEABLE", state: "CLEAN", queued: true)
+let draft = pr(515, days: 0, checks: .success, review: .draft, mergeable: "MERGEABLE", state: "CLEAN")
+let requested = pr(516, days: 30, checks: .success, review: .changesRequested, mergeable: "MERGEABLE", state: "CLEAN")
+let conflict = pr(517, days: 1, mergeable: "CONFLICTING", state: "DIRTY")
+let oldConflict = pr(518, days: 30 + 1 / day, mergeable: "CONFLICTING", state: "DIRTY")
+let requiresReview = pr(519, days: 3, checks: .success, review: .required, mergeable: "MERGEABLE", state: "CLEAN")
+let ownFeed = activity(own: [requested, confirmed, unknown, pending, queued, confirmedNoChecks, draft, conflict, oldConflict, requiresReview])
+expect("Ready requires a clean mergeable current head, with no pending checks, review, draft or queue",
+       confirmed.ready && confirmedNoChecks.ready && !unknown.ready && !pending.ready && !queued.ready
+       && !draft.ready && !requested.ready && !conflict.ready && !requiresReview.ready
+       && ownFeed.attentionCount == 4 && ownFeed.tone == .attention)
+expect("Activity orders groups, blocked PRs, ready PRs, waiting PRs and drafts",
+       ownFeed.groups == [.attention, .own]
+       && ownFeed.incidents.compactMap { $0.pr?.number } == [517, 516]
+       && ownFeed.own.map(\.number) == [511, 510, 512, 513, 514, 519, 515]
+       && merged.incidents.map(\.kind) == [.deploy, .sentry, .ci, .pullRequest]
+       && merged.groups == [.attention, .reviews, .own])
+expect("Empty groups stay hidden, and green requires fresh sources and verified successful checks",
+       activity().groups.isEmpty && !activity().allGreen(sourcesCurrent: true)
+       && activity(repos: [green.repositories[0]]).allGreen(sourcesCurrent: true)
+       && !activity(repos: [green.repositories[0]]).allGreen(sourcesCurrent: false)
+       && !activity(repos: [green.repositories[0], github.repositories[1]]).allGreen(sourcesCurrent: true))
+
+let dedupPRs = activity(reviews: [confirmedNoChecks, confirmedNoChecks, conflict], own: [confirmedNoChecks, conflict, conflict])
+expect("PR identity counts once across groups and repeated source records",
+       dedupPRs.attentionCount == 2 && dedupPRs.groups == [.attention, .reviews]
+       && dedupPRs.reviews.map(\.number) == [511] && dedupPRs.incidents.compactMap { $0.pr?.number } == [517])
+
+var calendar = Calendar(identifier: .gregorian)
+calendar.timeZone = TimeZone(identifier: "America/New_York")!
+let beforeDST = ISO8601DateFormatter().date(from: "2026-03-07T18:00:00Z")!
+let localDeadline = ISO8601DateFormatter().date(from: "2026-03-08T13:00:00Z")!
+let snoozes = ProjectsCore.snoozing(oldest.id, in: ["expired": beforeDST], now: beforeDST, calendar: calendar)
+let persistedSnoozes = try JSONDecoder().decode([String: Date].self, from: JSONEncoder().encode(snoozes))
+let recentlyUpdated = pr(501, days: 1)
+let normalSnoozes = ProjectsCore.snoozing(recentlyUpdated.id, in: [:], now: now, calendar: calendar)
+let snoozed = activity(reviews: [recentlyUpdated], snoozes: normalSnoozes)
+let undone = activity(reviews: [recentlyUpdated], snoozes: ProjectsCore.undoSnooze(recentlyUpdated.id, in: normalSnoozes))
+let elapsed = activity(reviews: [recentlyUpdated], snoozes: normalSnoozes, at: normalSnoozes[recentlyUpdated.id]!)
+expect("Snoozing persists to tomorrow at 09:00 local time across DST and expires or can be undone",
+       persistedSnoozes == [oldest.id: localDeadline] && snoozed.groups.isEmpty && snoozed.attentionCount == 0
+       && snoozed.snoozed.map(\.id) == [recentlyUpdated.id] && !snoozed.allGreen(sourcesCurrent: true)
+       && undone.reviews.map(\.id) == [recentlyUpdated.id] && elapsed.reviews.map(\.id) == [recentlyUpdated.id])
+
+func deploy(_ id: String, project: String = "prj_fixture", days: Double, state: ProjectDeployState,
+            production: Bool = true, head: String = "current", finish: Date? = nil) -> ProjectDeployment {
+    ProjectDeployment(deploymentID: id, projectID: project, apiProjectID: project, name: "Cala",
+                      repository: "sam/cala", createdAt: now.addingTimeInterval(-days * day),
+                      production: production, state: state, siteURL: URL(string: "https://\(id).vercel.app"),
+                      inspectorURL: URL(string: "https://vercel.com/sam/cala/\(id)"),
+                      head: head, finishedAt: finish, observedAt: now)
+}
+
+let failed = deploy("dpl_failed", days: 8, state: .failed, finish: now.addingTimeInterval(-7 * day))
+let retry = deploy("dpl_retry", days: 1, state: .building)
+let deployed = deploy("dpl_recovered", days: 1, state: .ready)
+let vercelCheck = ProjectCheckDetail(name: "Vercel", failed: true, date: now.addingTimeInterval(-7 * day),
+                                     url: failed.inspectorURL, runURL: nil, deploymentID: failed.deploymentID)
+let independent = ProjectCheckDetail(name: "Unit tests", failed: true, date: now.addingTimeInterval(-7 * day),
+                                     url: URL(string: "https://github.com/sam/Cala/actions/runs/123/job/456"),
+                                     runURL: URL(string: "https://github.com/sam/Cala/actions/runs/123"), deploymentID: nil)
+var idleRepo = github.repositories[2]
+idleRepo = ProjectRepository(name: "Cala", nameWithOwner: "sam/Cala", url: github.repositories[0].url,
+                             pushedAt: idleRepo.pushedAt, branch: "main", checks: .failure, head: "current",
+                             checkDetails: [vercelCheck, independent])
+let checkPR = pr(520, days: 1, checks: .failure, details: [vercelCheck, independent])
+let operational = activity(own: [checkPR], repos: [idleRepo], deploys: [failed, retry])
+expect("Exact jobs and deploys coalesce across sources, while unrelated failures stay visible even on idle repos",
+       operational.attentionCount == 2 && operational.incidents.map(\.kind) == [.deploy, .ci]
+       && operational.incidents[0].retrying && operational.incidents[0].failedChecks.map(\.name) == ["Vercel"]
+       && operational.incidents[1].failedChecks.first?.url?.path.hasSuffix("/job/456") == true
+       && operational.projects.isEmpty && operational.own.isEmpty
+       && operational.githubFailures.count == 2 && operational.deployFailures.count == 1)
+expect("The 7-day failure cutoff is inclusive, uses completion, and a successful production attempt clears the older failure",
+       activity(repos: [idleRepo], deploys: [failed], at: now.addingTimeInterval(1)).incidents.isEmpty
+       && activity(deploys: [failed, deployed]).incidents.isEmpty
+       && activity(deploys: [failed]).incidents.map(\.date) == [now.addingTimeInterval(-7 * day)])
+expect("Repos respect the inclusive push cutoff and keep inactive pins",
+       activity(repos: [ProjectRepository(name: "Cala", nameWithOwner: "sam/Cala", url: idleRepo.url,
+                                          pushedAt: now.addingTimeInterval(-30 * day), branch: "main", checks: .none)]).projects.count == 1
+       && activity(repos: [github.repositories[2]]).projects.isEmpty
+       && activity(repos: [github.repositories[2], github.repositories[1]], pinned: ["sam/old"]).projects.map(\.id) == ["sam/old", "acme/shop_web"])
+expect("Sentry surfaces the exact high-priority unresolved production issue and expires it at 24 hours",
+       activity(sentry: sentry).incidents.map(\.kind) == [.sentry]
+       && sentry.first { $0.slug == "cala-landing" }.flatMap { group in group.issues.first { $0.id == "101" }?.url(in: group) }?.path == "/issues/101"
+       && activity(sentry: sentry, at: now.addingTimeInterval(1)).incidents.isEmpty)
+expect("Preview requires READY on the current commit and repo, independent of production attempts",
+       activity(own: [confirmedNoChecks], deploys: [
+        deploy("wrong-sha", days: 0, state: .ready, production: false, head: "old"),
+        deploy("building", days: 0, state: .building, production: false),
+        deploy("preview", days: 2, state: .ready, production: false), failed, deployed
+       ]).previews[confirmedNoChecks.id]?.host == "preview.vercel.app")
+expect("Freshness lasts exactly ten minutes",
+       ProjectsCore.recent(now.addingTimeInterval(-600), within: ProjectsCore.freshnessWindow, now: now)
+       && !ProjectsCore.recent(now.addingTimeInterval(-601), within: ProjectsCore.freshnessWindow, now: now))
+
+var cache = ProjectsSnapshotCache()
+let unpublished = cache.revision
+cache.invalidate()
+let currentRevision = cache.revision
+let cacheFeed = activity(own: [confirmedNoChecks])
+let publishedCache = cache.publish(cacheFeed, revision: currentRevision)
+let rejectedOldCache = !cache.publish(ProjectsSnapshot(), revision: unpublished)
+let staleBoundary = now.addingTimeInterval(600)
+expect("#1 One published snapshot serves repeated reads until an expiry or a new input revision",
+       publishedCache && rejectedOldCache && (0..<400).allSatisfy { _ in
+           !cache.needsUpdate(at: staleBoundary) && cache.snapshot.attentionCount == 1
+       } && cache.needsUpdate(at: staleBoundary.addingTimeInterval(1)))
+cache.invalidate()
+expect("#1 New reads invalidate the shared snapshot without replacing it before publication",
+       cache.needsUpdate(at: now) && cache.snapshot.attentionCount == 1)
+
+let lastReady = activity(own: [confirmedNoChecks], at: staleBoundary)
+let staleReady = activity(own: [confirmedNoChecks], at: staleBoundary.addingTimeInterval(1))
+expect("#2 Badge and count share the same ready IDs and expire together at ten minutes",
+       lastReady.readyIDs == [confirmedNoChecks.id] && lastReady.attentionCount == 1
+       && staleReady.readyIDs.isEmpty && staleReady.attentionCount == 0 && staleReady.own.map(\.id) == [confirmedNoChecks.id])
+
+var unlinked = failed
+unlinked.repository = nil
+let inspectorOnly = ProjectCheckDetail(name: "Vercel", failed: true, date: vercelCheck.date, url: failed.inspectorURL,
+                                       runURL: nil, deploymentID: nil)
+let idOnly = ProjectCheckDetail(name: "Vercel", failed: true, date: vercelCheck.date, url: nil,
+                                runURL: nil, deploymentID: failed.deploymentID)
+expect("#3 A unique inspector or deployment ID coalesces CI with a deploy even without repository metadata",
+       [inspectorOnly, idOnly].allSatisfy { check in
+           let feed = activity(own: [pr(521, days: 1, checks: .failure, details: [check])], deploys: [unlinked])
+           return feed.attentionCount == 1 && feed.incidents.first?.kind == .deploy && feed.incidents.first?.failedChecks.count == 1
+       })
+
+let timedOutProject = await ProjectsCore.vercelProjectDeployments(recent: [failed], directory: [failed.projectID]) { _, _ in
+    throw ProjectsProblem.timeout
+}
+let timedOutDeploys = ProjectsScopes(outcomes: [team: timedOutProject.outcome])
+expect("#4 The general list survives a project timeout and the project stays marked partial",
+       timedOutDeploys.failures.values.first == .timeout
+       && activity(deploys: timedOutDeploys.merging(previous: [:])[team.id] ?? []).attentionCount == 1
+       && timedOutProject.completeProjects.isEmpty)
+
+var unsafeCheckRepo = fixtureRepos[0]
+unsafeCheckRepo["defaultBranchRef"] = ["name": "main", "target": [
+    "oid": "head-main", "statusCheckRollup": ["state": "FAILURE", "contexts": ["nodes": [
+        ["context": "external", "state": "ERROR", "targetUrl": "https://ci.example/job?%74oken=fixture"],
+        ["name": "Actions", "conclusion": "FAILURE",
+         "detailsUrl": "https://github.com/sam/Cala/actions/runs/123/job/456?token=fixture",
+         "permalink": "https://github.com/sam/Cala/actions/runs/123/job/456?check_suite_focus=true"]
+    ]]]
+]]
+let unsafePayload: JSON = ["data": ["viewer": ["login": "sam", "repositories": ["nodes": [unsafeCheckRepo]]]]]
+let safeChecks = try ProjectsCore.github(JSONSerialization.data(withJSONObject: unsafePayload)).repositories[0].checkDetails
+expect("#5 Reject credential-bearing query strings and favor a canonical Actions job permalink",
+       safeChecks[0].url == nil && safeChecks[1].url?.absoluteString == "https://github.com/sam/Cala/actions/runs/123/job/456"
+       && ProjectsCore.webURL("https://ci.example/job?X-Amz-Signature=fixture") == nil
+       && ProjectsCore.webURL("https://ci.example/job?page=2") != nil)
+
+var skippedRepo = fixtureRepos[0]
+skippedRepo["defaultBranchRef"] = ["name": "main", "target": [
+    "oid": "head-main", "statusCheckRollup": ["state": "SUCCESS", "contexts": ["nodes": [
+        ["name": "skipped", "conclusion": "SKIPPED", "completedAt": "2026-11-29T09:30:00Z"]
+    ]]]
+]]
+let skippedPayload: JSON = ["data": ["viewer": ["login": "sam", "repositories": ["nodes": [skippedRepo]]]]]
+let skipped = try ProjectsCore.github(JSONSerialization.data(withJSONObject: skippedPayload)).repositories[0]
+expect("#6 Green requires a genuinely successful check and no production build in progress",
+       skipped.checks == .success && !activity(repos: [skipped]).allGreen(sourcesCurrent: true)
+       && !activity(repos: [green.repositories[0]], deploys: [retry]).allGreen(sourcesCurrent: true)
+       && activity(repos: [green.repositories[0]]).allGreen(sourcesCurrent: true))
+
+expect("#7 A first read in progress and a failed or stale read use distinct empty states",
+       activity().emptyState(sources: [.current, .disconnected, .loading]) == .loading
+       && activity().emptyState(sources: [.partial, .disconnected, .loading]) == .incomplete
+       && activity().emptyState(sources: [.stale, .current, .disconnected]) == .incomplete
+       && activity().emptyState(sources: [.current, .disconnected]) == .quiet)
+
+let fiveMinutes: TimeInterval = 300
+let boundaryDeploy = deploy("dpl_near_boundary", days: 7 + fiveMinutes / day, state: .failed,
+                            finish: now.addingTimeInterval(-7 * day + fiveMinutes))
+var noFinish = boundaryDeploy
+noFinish.finishedAt = nil
+var knownDeploymentTimes = ProjectsDeploymentTimes()
+_ = knownDeploymentTimes.reconcile(ProjectsScopes(outcomes: [team: .loaded([boundaryDeploy])]), now: now)
+let preservedFinish = knownDeploymentTimes.reconcile(ProjectsScopes(outcomes: [team: .loaded([noFinish])]), now: now)
+    .merging(previous: [:])[team.id] ?? []
+expect("#8 A failed detail read keeps the same deployment's known completion or flags uncertainty",
+       activity(deploys: preservedFinish).incidents.first?.date == boundaryDeploy.finishedAt
+       && !activity(deploys: preservedFinish).uncertainProductionTiming
+       && activity(deploys: [noFinish]).uncertainProductionTiming
+       && activity(deploys: [noFinish]).emptyState(sources: [.current]) == .incomplete)
+
+let qaJSON = """
+{"deployments":[{"uid":"dpl_qa","projectId":"prj_fixture","name":"Cala","url":"qa.vercel.app",
+"created":\(now.timeIntervalSince1970 * 1000),"target":null,"state":"READY","customEnvironment":{"slug":"qa","id":"env_qa"},
+"meta":{"githubCommitOrg":"sam","githubCommitRepo":"Cala","githubCommitSha":"current"}}]}
+"""
+var qa = try ProjectsCore.vercel(Data(qaJSON.utf8))[0]
+qa.observedAt = now
+expect("#9 A custom Vercel environment cannot become a preview even with matching SHA and null target",
+       !qa.preview && activity(own: [confirmedNoChecks], deploys: [qa]).previews.isEmpty)
+
+let readyPreview = deploy("dpl_preview", days: 1, state: .ready, production: false)
+let mixedPreviewRead = ProjectsScopes(outcomes: [team: .partial([readyPreview], ["different-project": .accessDenied])])
+let mixedPreviewDeploys = mixedPreviewRead.merging(previous: [:])[team.id] ?? []
+let stalePreview = activity(own: [confirmedNoChecks], deploys: mixedPreviewDeploys, at: now.addingTimeInterval(601),
+                            githubReadAt: now.addingTimeInterval(600))
+expect("#10 An unrelated denial cannot hide a fresh matching preview, and a stale observation cannot authorize it",
+       activity(own: [confirmedNoChecks], deploys: mixedPreviewDeploys).previews[confirmedNoChecks.id] == readyPreview.siteURL
+       && stalePreview.previews.isEmpty)
+
+var redReview = sampleReview
+redReview["headRefOid"] = "head-review"
+redReview["commits"] = ["nodes": [["commit": ["oid": "head-review", "statusCheckRollup": [
+    "id": "review-rollup", "state": "FAILURE", "contexts": [
+        "pageInfo": ["hasNextPage": true, "endCursor": "next-check"],
+        "nodes": [["name": "First failure", "conclusion": "FAILURE", "url": "https://github.com/sam/Cala/actions/runs/123/job/456"]]
+    ]
+]]]]]
+let redReviewPayload: JSON = ["data": ["viewer": ["login": "sam"], "reviews": ["nodes": [redReview]]]]
+let redPR = try ProjectsCore.github(JSONSerialization.data(withJSONObject: redReviewPayload)).reviews[0]
+let checkPageJSON = """
+{"data":{"node":{"id":"review-rollup","state":"FAILURE","commit":{"oid":"head-review"},
+"contexts":{"nodes":[{"name":"Another failure","conclusion":"FAILURE","permalink":"https://github.com/sam/Cala/actions/runs/123/job/789"}]}}}}
+"""
+var checkCalls = 0
+let reviewDetails = try ProjectsCore.moreChecks(redPR.checkPage!) { arguments in
+    checkCalls += 1
+    expect("#11 Review expansion requests the missing contexts for its current rollup",
+           arguments.contains("id=review-rollup") && arguments.contains("after=next-check"))
+    return Data(checkPageJSON.utf8)
+}
+expect("#11 Review details include the visible and lazily loaded failed jobs, and reject a changed commit",
+       checkCalls == 1 && (redPR.failedChecks + reviewDetails).map { $0.url?.lastPathComponent } == ["456", "789"]
+       && (try? ProjectsCore.moreChecks(redPR.checkPage!) { _ in
+           Data(checkPageJSON.replacingOccurrences(of: "head-review", with: "other-head").utf8)
+       }) == nil)
+
+var independentHistory = ProjectsDeployAlertHistory()
+let observedHealthy = ProjectsScopes(outcomes: [team: ProjectsScopes<ProjectDeployment>.Outcome.loaded([])],
+                                    completeProjects: [team.id: [failed.projectID]])
+let firstVercelRead = independentHistory.update(observedHealthy, now: now)
+let failingVercelRead = independentHistory.update(ProjectsScopes(outcomes: [team: .loaded([unlinked])]), now: now)
+expect("#12 A Vercel project with no GitHub connection can alert after its own successful baseline",
+       firstVercelRead.isEmpty && failingVercelRead.map(\.id) == [failed.projectID]
+       && ProjectsCore.merge(github: nil, deployments: [unlinked], sentry: [], now: now).deployFailures == failingVercelRead)
+
+var partialHistory = ProjectsDeployAlertHistory()
+let firstPartial = partialHistory.update(ProjectsScopes(outcomes: [team: .partial([unlinked], [failed.projectID: .timeout])]), now: now)
+let firstSuccessful = partialHistory.update(ProjectsScopes(outcomes: [team: .loaded([unlinked])]), now: now)
+let recoveredHealthy = partialHistory.update(observedHealthy, now: now)
+let observedTransition = partialHistory.update(ProjectsScopes(outcomes: [team: .loaded([unlinked])]), now: now)
+expect("#13 A partial first read cannot fabricate a transition when the project first becomes readable",
+       firstPartial.isEmpty && firstSuccessful.isEmpty && recoveredHealthy.isEmpty
+       && observedTransition.map(\.id) == [failed.projectID])
+
+let nearReviewCutoff = pr(525, days: 14 - 1 / day)
+let activeDeferral = ProjectsCore.snoozing(nearReviewCutoff.id, in: [:], now: now, calendar: calendar)
+let afterReviewCutoff = now.addingTimeInterval(2)
+let pastCutoff = activity(snoozes: activeDeferral, at: afterReviewCutoff)
+expect("#14 An active deferral stays undoable after a review ages out and drops off the fetch",
+       pastCutoff.reviews.isEmpty && pastCutoff.snoozed.map(\.id) == [nearReviewCutoff.id]
+       && activity(snoozes: ProjectsCore.undoSnooze(nearReviewCutoff.id, in: activeDeferral), at: afterReviewCutoff).snoozed.isEmpty)
+
+expect("#15 Clone paths match unique GitHub origins by owner and repo, and reject ambiguous remotes",
+       ProjectsCore.uniqueClones([
+        "/Projects/different-name": ["git@github.com:Sam/Cala.git"],
+        "/Projects/duplicate-a": ["https://github.com/other/Cala.git"],
+        "/Projects/duplicate-b": ["ssh://git@github.com/other/cala.git"],
+        "/Projects/elsewhere": ["https://example.com/sam/cala.git"],
+        "/Projects/ambiguous": ["https://github.com/sam/other.git", "https://github.com/sam/cala.git"]
+       ]) == ["sam/cala": "/Projects/different-name"]
+       && ProjectsCore.githubOrigin("https://fixture@github.com/sam/cala.git") == nil)
+
+expect("#16 101 recent reviews include the oldest one in Activity and expose the recent search if capped",
+       paginated.reviews.count == 101 && activity(reviews: paginated.reviews).reviews.first?.number == 101
+       && requests[5].contains("reviewsAfter=reviews-5")
+       && ProjectsCore.reviewsURL(now: now, older: false)?.query?.contains("updated:%3E%3D") == true)
+
+let performanceJSON = issueJSON.replacingOccurrences(of: "\"issueCategory\":\"error\"", with: "\"issueCategory\":\"performance\"")
+let performanceIssues = try ProjectsCore.sentryPage(Data(performanceJSON.utf8), as: ProjectsCore.SentryIssue.self)
+expect("#17 Sentry counts high-priority production errors and excludes performance issues",
+       activity(sentry: sentry).attentionCount == 1
+       && activity(sentry: ProjectsCore.sentry(performanceIssues, projects: directory, org: orgs[0])).attentionCount == 0)
+
+let readyFixtureOwn = ((fixtureData["own"] as! JSON)["nodes"] as! [JSON])[2]
+var firstPageReady = readyFixtureOwn
+firstPageReady["headRefOid"] = "head"
+firstPageReady["mergeable"] = "MERGEABLE"
+firstPageReady["mergeStateStatus"] = "CLEAN"
+firstPageReady["commits"] = ["nodes": [["commit": ["oid": "head", "statusCheckRollup": ["state": "SUCCESS"]]]]]
+let firstPageReadyJSON: JSON = ["data": [
+    "viewer": ["login": "sam", "repositories": ["nodes": []]],
+    "reviews": ["nodes": [], "pageInfo": ["hasNextPage": true, "endCursor": "later"]],
+    "own": ["nodes": [firstPageReady]]
+]]
+let firstPageReadyData = try JSONSerialization.data(withJSONObject: firstPageReadyJSON)
+let laterPageReadyData = Data(#"{"data":{"viewer":{"login":"sam"},"reviews":{"nodes":[]}}}"#.utf8)
+let startOfRead = now
+let endOfRead = now.addingTimeInterval(120)
+let delayedGitHub = ProjectsCore.refreshGitHub(now: startOfRead) { arguments, _ in
+    if arguments.first == "auth" { return (0, Data()) }
+    return (0, arguments.contains("reviewsAfter=later") ? laterPageReadyData : firstPageReadyData)
+}
+let elevenMinutes = now.addingTimeInterval(660)
+let delayedFeed = ProjectsCore.merge(github: delayedGitHub.data, deployments: [], sentry: [],
+                                     now: elevenMinutes, githubReadAt: delayedGitHub.startedAt)
+expect("R2 #2 Even a multi-page GitHub read expires from its start, including the first page's ready count and badge",
+       delayedGitHub.startedAt == startOfRead && delayedGitHub.data?.own.first?.ready == true
+       && ProjectsCore.recent(endOfRead, within: 600, now: elevenMinutes)
+       && delayedFeed.readyIDs.isEmpty && delayedFeed.attentionCount == 0)
+
+let privateLinksJSON = String(decoding: try JSONSerialization.data(withJSONObject: unsafePayload), as: UTF8.self)
+    .replacingOccurrences(of: "%74oken=fixture", with: "session_id=fixture")
+    .replacingOccurrences(of: "check_suite_focus=true", with: "session_id=fixture")
+let privateLinks = try ProjectsCore.github(Data(privateLinksJSON.utf8))
+expect("R2 #5 CI rejects unknown query strings and strips a query from a canonical Actions job",
+       privateLinks.repositories[0].checkDetails[0].url == nil
+       && privateLinks.repositories[0].checkDetails[1].url?.absoluteString == "https://github.com/sam/Cala/actions/runs/123/job/456")
+
+let skippedSecondRepo = ProjectRepository(name: "Other", nameWithOwner: "sam/Other", url: skipped.url,
+                                          pushedAt: now, branch: "main", checks: skipped.checks, checkDetails: skipped.checkDetails)
+let newerCanceled = deploy("dpl_new_cancel", days: 0, state: .canceled)
+let productionCanceledEarlier = activity(repos: [green.repositories[0]], deploys: [retry, newerCanceled])
+expect("R2 #6 Every monitored repo needs a success and a canceled attempt cannot hide an ongoing production build",
+       !activity(repos: [green.repositories[0], skippedSecondRepo]).allGreen(sourcesCurrent: true)
+       && productionCanceledEarlier.productionBuilding && !productionCanceledEarlier.allGreen(sourcesCurrent: true))
+
+let briefGap = now.addingTimeInterval(30)
+let reappearedAt = now.addingTimeInterval(60)
+_ = knownDeploymentTimes.reconcile(ProjectsScopes(outcomes: [team: .partial([], [boundaryDeploy.projectID: .timeout])]), now: briefGap)
+_ = knownDeploymentTimes.reconcile(ProjectsScopes(outcomes: [:]), now: briefGap)
+let reappeared = knownDeploymentTimes.reconcile(ProjectsScopes(outcomes: [team: .partial([noFinish], [boundaryDeploy.projectID: .timeout])]),
+                                                now: reappearedAt).merging(previous: [:])[team.id] ?? []
+let cachedDatesFeed = activity(deploys: reappeared, at: reappearedAt)
+let outsideRetention = now.addingTimeInterval(2 * day)
+let expiredTiming = knownDeploymentTimes.reconcile(ProjectsScopes(outcomes: [team: .loaded([noFinish])]), now: outsideRetention)
+    .merging(previous: [:])[team.id] ?? []
+expect("R2 #8 Confirmed completion survives a missing partial row and expires with the timing window",
+       cachedDatesFeed.incidents.count == 1 && cachedDatesFeed.incidents.first?.date == boundaryDeploy.finishedAt
+       && expiredTiming.first?.finishedAt == nil)
+
+var recentListHistory = ProjectsDeployAlertHistory()
+let beforeListFailure = deploy("dpl_list_ready", days: 3, state: .ready)
+let listFailure = deploy("dpl_list_failure", days: 2, state: .failed)
+let recoveredList = deploy("dpl_list_recovered", days: 1, state: .ready)
+let baselineFromScopedRead = recentListHistory.update(ProjectsScopes(outcomes: [team: .loaded([beforeListFailure])]), now: now)
+let listTimeout = ProjectsScopes(outcomes: [team: .partial([listFailure], [listFailure.projectID: .timeout])])
+let alertFromList = recentListHistory.update(listTimeout, now: now)
+let alertFromDuplicate = recentListHistory.update(listTimeout, now: now)
+let recoveredWithList = recentListHistory.update(ProjectsScopes(outcomes: [team: .loaded([recoveredList])]), now: now)
+let alertFromOlderList = recentListHistory.update(listTimeout, now: now)
+expect("R2 #12 Vercel-only list failure after a known healthy read alerts once despite a project timeout",
+       baselineFromScopedRead.isEmpty && alertFromList.map(\.id) == [listFailure.projectID]
+       && alertFromDuplicate.isEmpty && recoveredWithList.isEmpty && alertFromOlderList.isEmpty)
+
+let fixtureDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-projects-r2-\(UUID())", isDirectory: true)
+try FileManager.default.createDirectory(at: fixtureDirectory, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+let cloneA = fixtureDirectory.appendingPathComponent("ConfiguredClone", isDirectory: true)
+let cloneB = fixtureDirectory.appendingPathComponent("SecondClone", isDirectory: true)
+let vscode = URL(fileURLWithPath: "/Applications/Visual Studio Code.app")
+let cursor = URL(fileURLWithPath: "/Applications/Cursor.app")
+let availableEditors = [ProjectsEditor.cursor.rawValue: cursor, ProjectsEditor.vscode.rawValue: vscode]
+func gitFixture(_ arguments: [String], _ environment: [String: String]) -> String? {
+    let process = Process()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    process.arguments = arguments
+    process.environment = environment
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return nil }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
+}
+let fixtureEnvironment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+for (clone, origin) in [(cloneA, "https://github.com/sam/Cala.git"), (cloneB, "https://github.com/other/Cala.git")] {
+    expect("R2 disposable Git fixture initializes",
+           gitFixture(["init", "-q", clone.path], fixtureEnvironment) != nil
+           && gitFixture(["-C", clone.path, "config", "--local", "remote.origin.url", origin], fixtureEnvironment) != nil)
+}
+let discoveredClone = ProjectsCore.configuredCloneCandidates([fixtureDirectory.path])
+    .compactMap { ProjectsCore.verifiedClone($0, environment: fixtureEnvironment, run: gitFixture) }
+    .first { ProjectsCore.githubOrigin($0.origin) == "sam/cala" }
+expect("R2 #15 A Disk root reveals its verified clone and a preferred VS Code outranks installed Cursor",
+       discoveredClone?.path == cloneA.resolvingSymlinksInPath().path
+       && ProjectsEditor.resolve(preference: ProjectsEditor.vscode.rawValue, installed: { availableEditors[$0] })?.url == vscode
+       && ProjectsEditor.resolve(preference: "", installed: { availableEditors[$0] })?.url == cursor
+       && ProjectsEditor.resolve(preference: ProjectsEditor.zed.rawValue, installed: { availableEditors[$0] }) == nil)
+
+let conflictingGit = fixtureEnvironment.merging([
+    "GIT_DIR": cloneB.appendingPathComponent(".git").path,
+    "GIT_WORK_TREE": cloneB.path,
+    "GIT_INDEX_FILE": cloneB.appendingPathComponent(".git/index").path
+]) { _, conflict in conflict }
+let isolatedClone = ProjectsCore.verifiedClone(cloneA.path, environment: conflictingGit, run: gitFixture)
+var askedForWrongRemote = false
+let inconsistentRoot = ProjectsCore.verifiedClone(cloneA.path, environment: fixtureEnvironment) { arguments, _ in
+    if arguments.contains("--show-toplevel") { return cloneB.path + "\n" }
+    askedForWrongRemote = true
+    return "https://github.com/sam/Cala.git\0"
+}
+expect("R2 folder isolation ignores GIT_DIR and refuses a canonical worktree mismatch before reading its remote",
+       ProjectsCore.githubOrigin(isolatedClone?.origin ?? "") == "sam/cala"
+       && isolatedClone?.path == cloneA.resolvingSymlinksInPath().path
+       && inconsistentRoot == nil && !askedForWrongRemote)
+
+actor PreviewCalls {
+    var ids: [String] = []
+    func record(_ id: String) { ids.append(id) }
+}
+let previewCalls = PreviewCalls()
+let boundedPreview = await ProjectsCore.vercelPreviews(["slow", "skipped"], deadline: .now.advanced(by: .milliseconds(50)),
+                                                       requestLimit: .seconds(2)) { sha in
+    await previewCalls.record(sha)
+    try await Task.sleep(for: .seconds(2))
+    return []
+}
+let timedPreviewCalls = await previewCalls.ids
+let repeatedCalls = PreviewCalls()
+let failuresPreview = await ProjectsCore.vercelPreviews(["valid", "fault1", "fault2", "skipped"], deadline: .now.advanced(by: .seconds(10))) { sha in
+    await repeatedCalls.record(sha)
+    if sha == "valid" { return [readyPreview] }
+    throw ProjectsProblem.network
+}
+let repeatedPreviewCalls = await repeatedCalls.ids
+expect("R2 preview budget cancels an in-flight request and repeated errors stop the project while keeping valid previews",
+       boundedPreview.problem == .timeout && timedPreviewCalls == ["slow"]
+       && failuresPreview.problem == .network && repeatedPreviewCalls == ["valid", "fault1", "fault2"]
+       && failuresPreview.items.first?.siteURL == readyPreview.siteURL)
+
+let scope404 = ProjectsScopes(outcomes: [team: ProjectsScopes<ProjectDeployment>.Outcome.failed(.notFound)])
+let deniedPreview = scope404.merging(previous: [team.id: [readyPreview]])
+expect("R2 preview scope 404 removes the team's previously cached ready deployment",
+       deniedPreview.isEmpty && activity(own: [confirmedNoChecks], deploys: deniedPreview.values.flatMap { $0 }).previews.isEmpty)
+
+var launchCompleted = false
+var launchErrorPropagated = false
+do {
+    try await ProjectsEditor.openFolder(cloneA, editor: vscode) { _, _ in
+        await Task.yield()
+        launchCompleted = true
+        throw CocoaError(.fileNoSuchFile)
+    }
+} catch {
+    launchErrorPropagated = (error as? CocoaError)?.code == .fileNoSuchFile
+}
+expect("R2 editor opening waits for and propagates the launch error",
+       launchCompleted && launchErrorPropagated)
+
+let pagedReviewPayload: JSON = ["data": ["viewer": ["login": "sam", "repositories": ["nodes": []]],
+                                           "reviews": ["nodes": [redReview]], "own": ["nodes": []]]]
+let pagedReviewData = try JSONSerialization.data(withJSONObject: pagedReviewPayload)
+let beforeJobRefresh = try ProjectsCore.paginatedGitHub(now: now) { _ in pagedReviewData }.reviews[0].checkPage!
+let afterJobRefresh = try ProjectsCore.paginatedGitHub(now: now) { _ in pagedReviewData }.reviews[0].checkPage!
+let changedJobs = try ProjectsCore.moreChecks(afterJobRefresh) { _ in
+    Data(checkPageJSON.replacingOccurrences(of: "/job/789", with: "/job/999").utf8)
+}
+expect("R2 an open review reloads job details on a new GitHub read even when the SHA, cursor and rollup match",
+       beforeJobRefresh.id == afterJobRefresh.id && beforeJobRefresh.head == afterJobRefresh.head
+       && beforeJobRefresh.state == afterJobRefresh.state && beforeJobRefresh.cursor == afterJobRefresh.cursor
+       && beforeJobRefresh != afterJobRefresh && changedJobs.first?.url?.lastPathComponent == "999")
