@@ -427,6 +427,8 @@ struct TrayView: View {
 struct TrayItemFace: View {
     let id: String
     @ObservedObject var model: TaskbarModel
+    /// The More panel's column width; nil on the bar.
+    var slot: CGFloat? = nil
     @ObservedObject private var monitor = SystemMonitor.shared
     @ObservedObject private var advisor = RestartAdvisor.shared
     @ObservedObject private var mail = MailService.shared
@@ -440,7 +442,7 @@ struct TrayItemFace: View {
         case trayKB:
             Text(model.kbCode).font(.system(size: 11))
         case trayUsage:
-            UsageFace(model: model)
+            UsageFace(model: model, slot: slot)
         case traySystem:
             let metric = monitor.shownMetric
             VStack(spacing: 3) {
@@ -503,9 +505,11 @@ struct TrayItemFace: View {
 struct UsageFace: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var model: TaskbarModel
+    /// In the More panel each service fills one slot, so it lines up with the icons above and below.
+    var slot: CGFloat?
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(spacing: 10) {
+            HStack(spacing: slot == nil ? 10 : 0) {
                 ForEach(model.usage.filter(\.available)) { state in
                     let remaining = state.remaining(context.date)
                     VStack(spacing: 3) {
@@ -514,6 +518,7 @@ struct UsageFace: View {
                             .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
                     }
                     .foregroundStyle(usageColor(remaining, dark: scheme == .dark))
+                    .frame(width: slot)
                 }
             }
             .fixedSize(horizontal: true, vertical: false)

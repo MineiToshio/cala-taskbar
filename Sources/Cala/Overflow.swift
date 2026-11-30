@@ -391,7 +391,7 @@ struct TrayMoreCells: View {
         return Button {
             fm.fromMore = true; fm.kind = id; fm.token += 1
         } label: {
-            TrayItemFace(id: id, model: model)
+            TrayItemFace(id: id, model: model, slot: Self.slot)
                 .foregroundStyle(.primary.opacity(0.85))
                 .frame(width: CGFloat(span(id)) * Self.slot, height: store.barHeight)
                 .background(TrayHighlight(hovering: hover == id))
