@@ -43,9 +43,10 @@ struct ServersPane: View {
                     empty
                 } else {
                     ScrollView {
-                        VStack(spacing: 8) {
-                            ForEach(ServersLogic.groups(servers)) { group($0) }
+                        VStack(spacing: 1) {
+                            ForEach(ServersLogic.ordered(servers)) { row($0) }
                         }
+                        .padding(5).flyoutSection()
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listHeight = $0 }
@@ -96,31 +97,16 @@ struct ServersPane: View {
         .frame(maxWidth: .infinity).padding(14).flyoutSection()
     }
 
-    private func group(_ group: ServerGroup) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 6) {
-                Image(systemName: group.project == nil ? "gearshape.2" : "folder")
-                    .font(.system(size: 11)).flyoutSecondary().frame(width: 16)
-                Text(group.project ?? tx("Services", "Servicios"))
-                    .font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                Spacer(minLength: 0)
-                if group.project != nil, let first = group.servers.first { projectMenu(first) }
-            }
-            .padding(.horizontal, 5).padding(.top, 2).frame(minHeight: 24)
-            ForEach(group.servers) { row($0) }
-        }
-        .padding(5).flyoutSection()
-    }
-
-    private func projectMenu(_ server: LocalServer) -> some View {
+    private func rowMenu(_ server: LocalServer, visible: Bool) -> some View {
         Menu {
-            folderItems(server)
+            contextItems(server)
         } label: {
-            Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).frame(width: 22, height: 22)
+            Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).frame(width: 20, height: 22)
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 22, height: 22)
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 20, height: 22)
         .tint(FlyoutStyle.secondary(dark: dark))
-        .help(tx("Project", "Proyecto")).accessibilityLabel(tx("Project actions", "Acciones del proyecto"))
+        .opacity(visible ? 1 : 0)
+        .help(tx("More", "Más")).accessibilityLabel(tx("More actions", "Más acciones"))
     }
 
     @ViewBuilder private func folderItems(_ server: LocalServer) -> some View {
@@ -134,22 +120,24 @@ struct ServersPane: View {
     private func row(_ server: LocalServer) -> some View {
         let stopping = service.stopping.contains(server.pid)
         let stubborn = service.stubborn.contains(server.pid)
-        return ServersHoverRow {
+        return ServersHoverRow { hovered in
             HStack(spacing: 8) {
                 Image(systemName: server.kind.symbol).font(.system(size: 12))
                     .foregroundStyle(server.kind.known ? accent : FlyoutStyle.secondary(dark: dark))
                     .frame(width: 18).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
-                        Text(server.kind.label).font(.system(size: 13)).lineLimit(1)
+                        Text(server.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
                         if server.exposed {
                             Image(systemName: "wifi").font(.system(size: 9, weight: .semibold)).flyoutSecondary()
                                 .help(tx("Reachable from other devices on your network",
                                          "Accesible desde otros dispositivos de tu red"))
                         }
                     }
-                    Text(subtitle(server)).font(.system(size: 11)).flyoutSecondary().lineLimit(1).truncationMode(.middle)
+                    Text(subtitle(server)).font(.system(size: 11)).flyoutSecondary().lineLimit(1).truncationMode(.tail)
                 }
+                .layoutPriority(1)
+                .help(details(server))
                 Spacer(minLength: 4)
                 portPill(server)
                 if stopping {
@@ -167,8 +155,9 @@ struct ServersPane: View {
                             .frame(width: 22, height: 23).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).flyoutSecondary()
-                    .help(tx("Stop", "Detener")).accessibilityLabel(tx("Stop \(server.kind.label)", "Detener \(server.kind.label)"))
+                    .help(tx("Stop", "Detener")).accessibilityLabel(tx("Stop \(server.name)", "Detener \(server.name)"))
                 }
+                rowMenu(server, visible: hovered)
             }
         }
         .contextMenu { contextItems(server) }
@@ -211,13 +200,23 @@ struct ServersPane: View {
     }
 
     private func subtitle(_ server: LocalServer) -> String {
-        var parts = [server.command]
-        if let sub = server.subpath { parts.insert(sub, at: 0) }
-        else if server.project == nil, let dir = server.directory { parts.append((dir as NSString).lastPathComponent) }
-        if server.memory > 0 { parts.append(ServersLogic.memoryText(server.memory)) }
+        var parts = [server.context]
         if let started = server.started { parts.append(ServersLogic.uptimeText(since: started, now: Date())) }
-        var seen = Set<String>()
-        return parts.filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: " · ")
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Everything else, on hover: the command, the folder, memory and every port.
+    private func details(_ server: LocalServer) -> String {
+        var lines = [server.command]
+        if let folder = server.folder { lines.append((folder as NSString).abbreviatingWithTildeInPath) }
+        if let data = server.directory, !server.kind.web, data != server.folder {
+            lines.append(tx("Data: ", "Datos: ") + (data as NSString).abbreviatingWithTildeInPath)
+        }
+        var usage: [String] = []
+        if server.memory > 0 { usage.append(ServersLogic.memoryText(server.memory)) }
+        usage.append(tx("ports ", "puertos ") + server.ports.map(String.init).joined(separator: ", "))
+        lines.append(usage.joined(separator: " · "))
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     private func footer(_ servers: [LocalServer]) -> some View {
@@ -250,10 +249,10 @@ struct ServersPane: View {
 
 private struct ServersHoverRow<Content: View>: View {
     @State private var hovered = false
-    @ViewBuilder var content: () -> Content
+    @ViewBuilder var content: (Bool) -> Content
 
     var body: some View {
-        content()
+        content(hovered)
             .padding(.horizontal, 5).padding(.vertical, 5)
             .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(hovered ? 0.09 : 0)))

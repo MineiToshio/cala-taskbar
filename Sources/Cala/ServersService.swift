@@ -16,6 +16,16 @@ final class ServersService: ObservableObject {
     /// Servers that ignored SIGTERM: the panel offers Force Quit.
     @Published private(set) var stubborn: Set<Int32> = []
 
+    /// Folders where this user keeps projects: the parents of every project a server ran in, remembered across
+    /// launches, plus the usual names. A database whose data lives elsewhere links to a project here by name.
+    private var roots: [String] = {
+        let home = NSHomeDirectory()
+        let usual = ["Projects", "Proyectos", "Developer", "Code", "code", "dev", "src", "repos", "work", "GitHub",
+                     "Documents/GitHub", "Documents/Projects"].map { "\(home)/\($0)" }
+        let saved = UserDefaults.standard.stringArray(forKey: "ServersProjectRoots") ?? []
+        let fm = FileManager.default
+        return saved + usual.filter { !saved.contains($0) && fm.fileExists(atPath: $0) }
+    }()
     private var loop: Task<Void, Never>?
     private var panelOpen = false
     private var scanning = false
@@ -54,12 +64,24 @@ final class ServersService: ObservableObject {
         guard !scanning else { return }
         scanning = true
         defer { scanning = false }
-        let found = await Task.detached(priority: .utility) { ServersScan.servers() }.value
+        let roots = roots
+        let found = await Task.detached(priority: .utility) { ServersScan.servers(roots: roots) }.value
         guard loop != nil || panelOpen else { return }
+        learnRoots(found)
         let alive = Set(found.flatMap(\.members))
         stopping = stopping.filter(alive.contains)
         stubborn = stubborn.filter(alive.contains)
         if servers != found { servers = found }
+    }
+
+    private func learnRoots(_ found: [LocalServer]) {
+        let seen = found.filter(\.kind.web).compactMap(\.projectPath).map { ($0 as NSString).deletingLastPathComponent }
+        let new = seen.filter { !roots.contains($0) && $0 != NSHomeDirectory() && $0 != "/" }
+        guard !new.isEmpty else { return }
+        roots.insert(contentsOf: Set(new), at: 0)
+        var saved = UserDefaults.standard.stringArray(forKey: "ServersProjectRoots") ?? []
+        saved = Array((Array(Set(new)) + saved.filter { !new.contains($0) }).prefix(12))
+        UserDefaults.standard.set(saved, forKey: "ServersProjectRoots")
     }
 
     /// Sends SIGTERM to the server and the runners above it (npm, `node next dev`). If it is still there after
@@ -136,7 +158,7 @@ final class ServersService: ObservableObject {
 
 /// libproc reads. Every call only sees this user's processes, which is what the panel shows.
 enum ServersScan {
-    static func servers() -> [LocalServer] {
+    static func servers(roots: [String]) -> [LocalServer] {
         let me = getuid()
         var processes: [ServerProcess] = []
         for pid in allPIDs() {
@@ -160,7 +182,7 @@ enum ServersScan {
                 memory: footprint(pid), listeners: listening))
         }
         let fm = FileManager.default
-        return ServersLogic.servers(processes, ownPID: getpid(), home: NSHomeDirectory(),
+        return ServersLogic.servers(processes, ownPID: getpid(), home: NSHomeDirectory(), roots: roots,
                                     exists: { fm.fileExists(atPath: $0) })
     }
 

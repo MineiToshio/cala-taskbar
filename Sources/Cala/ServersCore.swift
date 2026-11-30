@@ -79,14 +79,23 @@ struct LocalServer: Identifiable, Equatable {
         guard let projectPath else { return directory }
         return subpath.map { "\(projectPath)/\($0)" } ?? projectPath
     }
-}
 
-struct ServerGroup: Identifiable, Equatable {
-    /// nil for servers outside any project (databases started by Homebrew, for example).
-    let project: String?
-    let path: String?
-    let servers: [LocalServer]
-    var id: String { path ?? "" }
+    /// The row's title: what you would call it. The app folder in a monorepo (`mission-control`), else the
+    /// project (`funko-tracker`, also for its database), else what it is (`PostgreSQL`).
+    var name: String {
+        if let subpath { return (subpath as NSString).lastPathComponent }
+        if let project { return project }
+        return kind.known || command.isEmpty ? kind.label : command
+    }
+
+    /// The row's second line: what it is, and where when the title does not say it.
+    var context: String {
+        var parts = [kind.label]
+        if subpath != nil, let project { parts.append(project) }
+        else if project == nil, let directory { parts.append((directory as NSString).lastPathComponent) }
+        if name == kind.label, parts.count == 1 { return kind.label }
+        return parts.filter { $0 != name }.joined(separator: " · ")
+    }
 }
 
 enum ServersLogic {
@@ -248,7 +257,7 @@ enum ServersLogic {
 
     /// The servers among `processes`. Listening children of a listening process fold into it (Next.js starts a
     /// `next-server` under `next dev`; a worker pool listens on the same port), so each server shows once.
-    static func servers(_ processes: [ServerProcess], ownPID: Int32, home: String,
+    static func servers(_ processes: [ServerProcess], ownPID: Int32, home: String, roots: [String] = [],
                         exists: (String) -> Bool) -> [LocalServer] {
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
         var candidates: [Int32: (ServerProcess, ServerKind)] = [:]
@@ -278,7 +287,11 @@ enum ServersLogic {
             let kind = mainKind.known ? mainKind
                 : members.compactMap { candidates[$0]?.1 }.first(where: \.known) ?? mainKind
             let directory = process.directory ?? members.lazy.compactMap { candidates[$0]?.0.directory }.first
-            let found = directory.flatMap { project(of: $0, home: home, exists: exists) }
+            var found = directory.flatMap { project(of: $0, home: home, exists: exists) }
+            if found == nil, !kind.web, let directory, let linked = linkedProject(dataFolder: directory, home: home,
+                                                                                 roots: roots, exists: exists) {
+                found = (linked.name, linked.path, nil)
+            }
             if !kind.known && found == nil { continue }
             let ports = Array(Set(listeners.map(\.port))).sorted()
             guard !ports.isEmpty else { continue }
@@ -288,7 +301,7 @@ enum ServersLogic {
                 pid: main, members: members, kind: kind, ports: ports,
                 exposed: listeners.contains(where: \.exposed),
                 project: found?.name, projectPath: found?.path, subpath: found?.subpath,
-                directory: found == nil ? directory.flatMap { $0 == "/" ? nil : $0 } : nil,
+                directory: found == nil || !kind.web ? directory.flatMap { $0 == "/" ? nil : $0 } : nil,
                 command: shortCommand(name: commandSource.name, arguments: commandSource.arguments),
                 memory: members.reduce(0) { $0 + (candidates[$1]?.0.memory ?? 0) },
                 started: process.started))
@@ -296,20 +309,40 @@ enum ServersLogic {
         return out.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
     }
 
-    /// Servers by project, projects in name order and loose servers ("Services") last.
-    static func groups(_ servers: [LocalServer]) -> [ServerGroup] {
-        let grouped = Dictionary(grouping: servers) { $0.projectPath ?? "" }
-        return grouped.map { path, list in
-            ServerGroup(project: path.isEmpty ? nil : list[0].project, path: path.isEmpty ? nil : path,
-                        servers: list.sorted { $0.port < $1.port })
+    /// Panel order: by name, so a project's app and its database sit together (the app first); servers that
+    /// belong to no project go last.
+    static func ordered(_ servers: [LocalServer]) -> [LocalServer] {
+        servers.sorted { a, b in
+            if (a.project == nil) != (b.project == nil) { return a.project != nil }
+            let byName = a.name.localizedStandardCompare(b.name)
+            if byName != .orderedSame { return byName == .orderedAscending }
+            if a.kind.web != b.kind.web { return a.kind.web }
+            return a.port < b.port
         }
-        .sorted { a, b in
-            switch (a.project, b.project) {
-            case (nil, _): return false
-            case (_, nil): return true
-            case let (x?, y?): return x.localizedStandardCompare(y) == .orderedAscending
+    }
+
+    /// Suffixes a database's data folder adds to the project's name (`funko-tracker-pg`, `shop_data`).
+    static let dataSuffixes = ["postgresql", "postgres", "database", "mongodb", "mongo", "mysql", "redis", "data",
+                               "pgdata", "pg", "db"]
+
+    /// The project a database belongs to when its data folder lives outside it, by name: `funko-tracker-pg` in
+    /// `~/.local/share` belongs to `funko-tracker` in a folder where your other projects live (`roots`).
+    static func linkedProject(dataFolder: String, home: String, roots: [String], exists: (String) -> Bool)
+        -> (name: String, path: String)? {
+        var name = (dataFolder as NSString).lastPathComponent
+        for suffix in dataSuffixes {
+            for separator in ["-", "_", "."] where name.lowercased().hasSuffix(separator + suffix) {
+                name = String(name.dropLast(suffix.count + 1))
             }
         }
+        guard !name.isEmpty else { return nil }
+        for root in roots {
+            let candidate = (root as NSString).appendingPathComponent(name)
+            if let found = project(of: candidate, home: home, exists: exists), found.path == candidate {
+                return (found.name, found.path)
+            }
+        }
+        return nil
     }
 
     // MARK: Stop

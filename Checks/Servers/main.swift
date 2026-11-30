@@ -64,7 +64,7 @@ let table = [
     proc(35, "com.docker.backend", path: "/Applications/Docker.app/Contents/MacOS/com.docker.backend", dir: "/", ports: [6379]),
     proc(99, "Cala", path: "/Applications/Cala.app/Contents/MacOS/Cala", dir: "/", ports: [9999]),
 ]
-let servers = ServersLogic.servers(table, ownPID: 99, home: home, exists: exists)
+let servers = ServersLogic.servers(table, ownPID: 99, home: home, roots: ["/Users/Shared/Proyectos"], exists: exists)
 expect("only real servers", servers.map(\.pid), [13, 20, 33])
 let next = servers.first { $0.pid == 13 }
 expect("next-server folds into next dev", next?.members, [13, 14])
@@ -79,12 +79,29 @@ let pg = servers.first { $0.pid == 20 }
 expect("duplicate v4/v6 ports collapse", pg?.ports, [5432])
 expect("database has no browser url", pg?.url, nil)
 expect("database address", pg?.address, "postgresql://localhost:5432")
-expect("loose database keeps its folder", pg?.directory, "/Users/me/.local/share/funko-pg")
+expect("database keeps its data folder", pg?.directory, "/Users/me/.local/share/funko-pg")
+expect("database links to its project by folder name", pg?.project, "funko")
+expect("linked database opens the project folder", pg?.folder, "/Users/Shared/Proyectos/funko")
+expect("linked database title is the project", pg?.name, "funko")
+expect("linked database line says what it is", pg?.context, "PostgreSQL")
+let unlinked = ServersLogic.servers(table, ownPID: 99, home: home, exists: exists).first { $0.pid == 20 }
+expect("without project roots it stays loose", unlinked?.project, nil)
+expect("loose database title is what it is", unlinked?.name, "PostgreSQL")
+expect("loose database line shows its folder", unlinked?.context, "funko-pg")
+expect("strip data suffixes", ServersLogic.linkedProject(dataFolder: "/d/funko_db", home: home,
+       roots: ["/Users/Shared/Proyectos"], exists: exists)?.name, "funko")
+expect("no project of that name", ServersLogic.linkedProject(dataFolder: "/d/shop-pg", home: home,
+       roots: ["/Users/Shared/Proyectos"], exists: exists)?.name, nil)
+let mono = LocalServer(pid: 50, members: [50], kind: .web("Next.js"), ports: [3000], exposed: false, project: "mono",
+                       projectPath: "/Users/Shared/Proyectos/mono", subpath: "apps/web", directory: nil, command: "next dev",
+                       memory: 0, started: nil)
+expect("monorepo app title is its folder", mono.name, "web")
+expect("monorepo app line names the repo", mono.context, "Next.js · mono")
 expect("generic node inside a project counts", servers.first { $0.pid == 33 }?.kind.label, "Node.js")
 
-// MARK: Groups
-let groups = ServersLogic.groups(servers)
-expect("groups by project, services last", groups.map(\.project), ["funko", "loose", nil])
+// MARK: Order
+expect("by name, app before its database", ServersLogic.ordered(servers).map(\.pid), [13, 20, 33])
+expect("loose servers last", ServersLogic.ordered(ServersLogic.servers(table, ownPID: 99, home: home, exists: exists)).map(\.pid), [13, 33, 20])
 
 // MARK: Stop targets
 let names = Dictionary(uniqueKeysWithValues: table.map { ($0.pid, (parent: $0.parent, name: $0.name)) })
