@@ -96,7 +96,7 @@ Why fractions:
 
 **Usable area.** `usable = visibleFrame`, which already excludes the macOS menu bar (taller on notched screens) and a Dock that is currently showing, **minus Cala's bar strip when the bar is running and does not auto-hide**.
 - The bar is a floating panel and does not change `visibleFrame`, so it is subtracted explicitly: the strip is `iconSize + 20` pt from the bottom of **every** monitor (there is a bar on each one). A snapped window therefore never sits under Cala's bar.
-- With **auto-hide** on (the default) the bar only appears when you touch the bottom edge and overlays windows by design, exactly as it does for any maximized window, so the usable area is the whole `visibleFrame`. Subtracting a permanent strip would leave an empty band.
+- With **auto-hide** on (the default) the bar overlays windows when it appears, so the usable area is the whole `visibleFrame`. Subtracting a permanent strip would leave an empty band.
 - With the Bar module off there is no strip.
 - The usable area is **never cached**: it is recomputed whenever zones mode starts and whenever the editor opens or the screens change. If you toggle the Dock's auto-hide, Cala's auto-hide or the Bar module, zones rescale accordingly (a snapped window already in place is not moved).
 

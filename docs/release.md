@@ -1,6 +1,6 @@
 # Release: publicar una versión
 
-Cala se reparte **gratis y sin firma de Apple**. Los usuarios la desbloquean una vez al abrirla por primera vez, y el README (inglés, `README.md`, y español, `README.es.md`) explica cómo. Si algún día quieres quitar ese paso, la firma con Developer ID está más abajo (cuesta 99 USD al año).
+Cala se reparte **gratis**. El empaquetado usa firma ad hoc por defecto y admite firma con Developer ID y notarización. Si macOS bloquea Cala al abrirla por primera vez, el README (inglés, `README.md`, y español, `README.es.md`) explica cómo autorizarla.
 
 ## Publicar una versión gratuita (el camino normal)
 
@@ -89,7 +89,7 @@ Las contraseñas de Correo solo las toca `Cala.app/Contents/Helpers/cala-keychai
 
 ### Por qué y cuánto cuesta
 
-Sin firma Developer ID y notarización, cualquier Mac que descargue Cala de una web la bloquea al abrirla (Gatekeeper). En macOS 15 o más nuevo no hay forma rápida de saltarlo: el usuario tiene que ir a Ajustes del Sistema → Privacidad y seguridad → **Abrir igualmente** y escribir su contraseña. Casi nadie lo hace solo. Con firma y notarización, solo ve el aviso normal de "descargada de internet, ¿abrir?".
+Si Gatekeeper bloquea una descarga al abrir Cala por primera vez, sigue los pasos del README para tu versión de macOS. Para confirmar la firma y la notarización de una versión, comprueba el DMG publicado.
 
 | Qué | Costo |
 |---|---|
@@ -101,7 +101,7 @@ Sin firma Developer ID y notarización, cualquier Mac que descargue Cala de una 
 
 Si dejas de pagar la membresía, las versiones ya publicadas siguen abriendo (la firma lleva sello de tiempo y la notarización queda registrada), pero no puedes firmar versiones nuevas.
 
-Comprobado en la máquina de desarrollo: `spctl` rechaza el build ad-hoc y su DMG ("rejected, no usable signature"), que es exactamente lo que verá otra Mac. En la propia Mac de desarrollo el bloqueo no aparece aunque el archivo esté marcado como descargado, porque macOS recuerda que los archivos se crearon ahí. Por eso **la prueba final se hace siempre en otra Mac u otra cuenta de usuario**, descargando el DMG publicado.
+En una prueba en la máquina de desarrollo, `spctl` rechazó el build ad hoc y su DMG ("rejected, no usable signature"). Para comprobar la primera apertura, descarga el DMG publicado en otra Mac u otra cuenta de usuario.
 
 ### Una sola vez
 
@@ -136,7 +136,7 @@ export CALA_SENTRY_DSN="https://…@….ingest.sentry.io/…"   # opcional
 ./scripts/ship.sh minor
 ```
 
-La publicación incluye el DMG notarizado, su `.sha256` y `latest.json`.
+La publicación incluye el DMG, su `.sha256` y `latest.json`. El DMG se notariza si se ejecuta ese paso. Para confirmar la notarización de una versión concreta, comprueba el DMG publicado. El actualizador verifica por separado la firma de `latest.json`.
 
 Para probar la firma antes de tener las credenciales de notarización:
 ```bash
@@ -148,7 +148,7 @@ CALA_SKIP_NOTARIZE=1 ./scripts/release.sh
 - Ejecuta todos los `scripts/check-*.sh` antes del build y se detiene si falla alguno. Con `ship.sh`, los mismos checks se ejecutan antes del commit de versión y el build comprueba que el commit solo modificó `VERSION`. El checkout temporal contiene solo los archivos del commit, incluidos el código, la versión, las claves y las notas. [Inventario de checks](architecture.md#automated-checks)
 - Vía `build.sh`: que el ayudante del Llavero sea el del repo (SHA-256 y, en ad-hoc, cdhash) y que bundle id, identificadores de firma y Team ID cuadren.
 - Que la firma sea válida y que las entitlements estén puestas (`packaging/Cala.entitlements`: Apple Events para Finder, Calendario y Ubicación; nada más).
-- Que notarytool devuelva *Accepted*. Si no, imprime el `id` para pedir el log con `xcrun notarytool log <id> --keychain-profile cala-notary`.
+- Si se ejecuta la notarización, que notarytool devuelva *Accepted*. Si se rechaza el envío, el script imprime el identificador. Consulta el registro con `xcrun notarytool log <id>` y las mismas credenciales que usaste para enviarlo.
 - `spctl` sobre la app y el DMG cuando se ejecuta la notarización.
 - Que la versión supere el último tag numérico, que existan ambas notas y que el entorno no tenga ninguna variable `CALA_UPDATE_*`.
 - Que la firma de `latest.json` corresponda a una clave pública comprometida y que el tamaño y el SHA-256 correspondan al DMG. En el volumen montado verifica claves, URL, identidad, versión, build, hash del ayudante del Llavero y ausencia de ajustes de prueba.

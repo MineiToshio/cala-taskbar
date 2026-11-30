@@ -12,7 +12,7 @@ Run `./install.sh` from your own account. It builds and ad-hoc signs Cala with i
 `./build.sh` alone only produces `build/Cala.app`, which is the build output, not the copy you should run.
 
 To relaunch without rebuilding, quit normally from Settings → Help and diagnostics → Advanced options → Quit Cala → **Quit…**, then reopen `/Applications/Cala.app`.
-After a code change, run `./install.sh` again. The installer advances the build number above the installed version, even for rebuilds from the same commit. If you set `CALA_BUILD_NUMBER` explicitly, use a higher value for other sessions to detect the update.
+After a code change, run `./install.sh` again. The installer advances the build number above the installed build number, even for rebuilds from the same commit. If you set `CALA_BUILD_NUMBER` explicitly and keep the same version, use a higher build number so other sessions detect the update.
 
 ## Installation security
 **SECURITY.** Run `/Applications/Cala.app` from the shared `/Applications` directory (root:admin, writable by administrators). The app bundle has group/other write access removed. Another user could replace a bundle through a writable parent such as `/Users/Shared` and inherit its Accessibility or Screen Recording grants. Use the installed copy for permissions and login.
@@ -20,7 +20,7 @@ After a code change, run `./install.sh` again. The installer advances the build 
 **Re-grant after moving.** macOS ties Accessibility and Screen Recording grants to the app’s path and signature. In each account, add `/Applications/Cala.app` in System Settings → Privacy & Security and remove the entry for the previous path. If a grant looks on but fails, reset it with the `tccutil` command below and grant it again.
 
 ## Permissions (System Settings > Privacy & Security)
-The first launch shows a welcome that first asks "What do you want to use?" (Bar, Zones or both; nothing runs until you answer), then asks only for the permissions that choice needs (Bar: Accessibility and Screen Recording; Zones alone: Accessibility), each with its reason and a button to the exact pane; status updates live (PermissionCenter, `Sources/Cala/Permissions.swift`). Settings → **Permissions** shows the grant and the module or feature that uses it. Module pages also offer buttons for missing access. Opening a Settings page leaves permission requests to explicit buttons. You can replay the welcome from **Help and diagnostics**.
+The first launch shows a welcome that first asks "What do you want to use?" (Bar, Zones or both) to activate those modules, then asks only for the permissions that choice needs (Bar: Accessibility and Screen Recording; Zones alone: Accessibility), each with its reason and a button to the exact pane; status updates live (PermissionCenter, `Sources/Cala/Permissions.swift`). Settings → **Permissions** shows the grant and the module or feature that uses it. Module pages also offer buttons for missing access. Opening a Settings page leaves permission requests to explicit buttons. You can replay the welcome from **Help and diagnostics**.
 
 To test the welcome from scratch:
 ```bash
@@ -55,7 +55,7 @@ rm -rf "$HOME/Applications/Cala.app"
 open /Applications/Cala.app
 ```
 
-Once an account is running the shared copy with update detection, Cala checks for a newer build when the session becomes active, when the Mac wakes and about every five minutes. Cala checks for the same bundle ID and executable name, an executable file and a higher build number stable for five seconds. It defers while the session is inactive, a mouse button is held, zones mode is active, the Zones editor or welcome is open, Settings is visible or minimized, or there is a modal window or sheet. Cala then quits normally and opens the newer build in the same session.
+Once an account is running the shared copy with update detection, Cala checks for updates at launch, when the session becomes active, when the Mac wakes and about every five minutes. The copy on disk must have the same bundle ID and executable name and a runnable executable. Cala compares the version first and uses the build number to break ties. The same newer version and build must be detected at least five seconds apart. It defers while the session is inactive, a mouse button is held, zones mode is active, the Zones editor or welcome is open, Settings is visible or minimized, there is a modal window or sheet, the updater window is open, or an update is in progress. Cala then quits normally and opens the newer build in the same session.
 
 ## Crash and feedback reporting (optional)
 To let a build send reports to your Sentry project, pass its DSN when building: `CALA_SENTRY_DSN='https://<key>@<host>/<project>' ./install.sh`. The DSN goes into the bundle's Info.plist (`CalaSentryDSN`) and is not stored in the repository. Without it the report window still opens but Enviar stays disabled.

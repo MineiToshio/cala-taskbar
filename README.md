@@ -30,7 +30,7 @@ Free · Source available · No Cala account required · macOS 14 or later · App
 
 **Option + Tab** shows up to 20 windows, including minimized ones. Type to search them. Outside search, press W to close one, Q to quit its app, or M to minimize or restore it.
 
-**The tray on the right** has Wi‑Fi, Bluetooth, sound, brightness, battery, disk, keyboard, Downloads, Trash, and a clock with your upcoming events and a button to join the video call. Left-click a tray icon to open its panel. Right-click or Control-click an item in the bar for **Move to More** or **Hide**, or an item in More (⌃) for **Move to bar** or **Hide**. Both menus include **Tray settings…**. Right-click the More or join-call button for the bar menu.
+**The tray on the right** has Wi‑Fi, Bluetooth, sound, brightness, battery, disk, keyboard, Downloads, Trash, and a clock with your upcoming events and a button to join the video call. Left-click a tray icon to open its panel. Right-click or Control-click an item in the bar for **Move to More** or **Hide**, or an item in More (⌃) for **Move to bar** or **Hide**. Both menus include **Tray settings…**. Right-click **More** for the bar menu, or **Join** for **Hide for this meeting** and **Calendar settings…**.
 
 **Docker** appears in the tray when Cala detects a local setup. Click the whale to manage containers, images and volumes.
 
@@ -67,7 +67,7 @@ It downloads the latest version, checks that the file is the one published here 
 
 1. **Download** `Cala-x.y.z.dmg` from [Releases](https://github.com/MineiToshio/cala-taskbar/releases/latest).
 2. **Open it** and drag **Cala** to the **Applications** folder.
-3. **Open it the first time.** Cala is free and not signed by Apple (that costs 99 USD a year), so macOS blocks it **once**:
+3. **Open it the first time.** If macOS blocks Cala at first launch, approve it once:
 
    **macOS 15 (Sequoia) or later**
    1. Double-click **Cala** in Applications. You see *"Apple could not verify…"*: press **Done**.
@@ -95,7 +95,7 @@ xattr -dr com.apple.quarantine /Applications/Cala.app
 
 ## Mail
 
-Click the envelope in the tray to see the latest emails in your inbox, with filter chips when you have two or more accounts. Open one to read it inside Cala with its real formatting, then **Archive**, **Delete** or **Open in Gmail / iCloud Mail / Yahoo Mail**. Opening an email in Cala marks it as read on the server, and new mail arrives in real time.
+Click the envelope in the tray to see the latest emails in your inbox, with filter chips when you have two or more accounts. Open one to read it inside Cala with its real formatting, then **Archive**, **Delete** or **Open in Gmail / iCloud Mail / Yahoo Mail**. Opening an email in Cala marks it as read on the server. When your mail server can notify Cala of new messages, Cala can show them as they arrive. Otherwise it checks periodically. If the connection drops, Cala tries to reconnect.
 
 **Providers:** Gmail (also Google Workspace, if your company admin allows IMAP and app passwords), iCloud and Yahoo. Outlook and Hotmail are not supported: Microsoft requires an OAuth sign-in.
 
@@ -150,7 +150,7 @@ Only the permissions of the modules you use are requested: **Zones alone needs j
 
 ### The Keychain prompt (Mail)
 
-Once, after the update that brings Cala's Keychain helper, macOS may show **up to two windows** for each mail account saved by an earlier version: *"cala-keychain wants to access key "Cala Mail" in your keychain."* (buttons *Always Allow*, *Deny*, *Allow*) and one asking *"To allow this, enter the "login" keychain password."*, which is your **Mac password**. **Click** **Always Allow** in both: pressing Enter after typing the password chooses *Allow*, which only works this once. That password goes to macOS only: Cala never sees it. Cala is free and not signed with a paid Apple Developer ID, so macOS trusts a program by its exact fingerprint. Only the small helper `cala-keychain` inside Cala.app touches the Keychain, and it stays identical across updates. After reading an old entry it copies the password into its own entry (same "Cala Mail" service, account `v2:<your email>`), which macOS trusts without asking, so later launches and updates do not ask again. Accounts you add afterwards go straight into the helper's entry. Only an update that has to replace the helper (rare) asks once more.
+Once, after the update that brings Cala's Keychain helper, macOS may show **up to two windows** for each mail account saved by an earlier version: *"cala-keychain wants to access key "Cala Mail" in your keychain."* (buttons *Always Allow*, *Deny*, *Allow*) and one asking *"To allow this, enter the "login" keychain password."*, which is your **Mac password**. **Click** **Always Allow** in both: pressing Enter after typing the password chooses *Allow*, which only works this once. That password goes to macOS only: Cala never sees it. For a build signed ad hoc, macOS identifies the helper by its exact fingerprint. Only the small helper `cala-keychain` inside Cala.app touches the Keychain. Ad hoc updates normally reuse the same helper. After reading an old entry it copies the password into its own entry (same "Cala Mail" service, account `v2:<your email>`), which macOS trusts without asking, so later launches and updates do not ask again. Accounts you add afterwards go straight into the helper's entry. Only an update that has to replace the helper (rare) asks once more.
 
 The old entry (account = your email, without `v2:`) is left in place, because macOS does not let the helper delete it. You can delete it yourself in **Keychain Access** (search "Cala Mail") once the `v2:` entry exists, and also after removing an account in Cala. If the windows keep coming back on every launch, open that old entry in Keychain Access → **Access Control** → **+** and add `/Applications/Cala.app/Contents/Helpers/cala-keychain` (⌘⇧G to type the path), then **Save Changes**.
 
@@ -158,14 +158,14 @@ The old entry (account = your email, without `v2:`) is left in place, because ma
 
 ## Everyday use
 
-- **Settings**: right-click an empty part of the bar → *Settings…*, or click the Cala icon in the menu bar (shown when the bar is off or Zones is on), or open Cala again from Applications.
-- **Modules**: *Settings → General → What Cala does* shows switches, status and direct links for Zones, Taskbar, Window switcher and Tray. The same pages stay available when modules are off and offer an **Enable** action. Open **Integrations** for Mail, Calendar and Claude & Codex.
-- **Tray:** press and drag a tray icon in the bar to reorder it. In Settings, drag a handle within or between **In the bar**, **In More** and **Hidden** to set order and placement. Drop at the top of a group or into an empty one. The rows for CPU and memory, Disk, Mail and Claude & Codex open a detail with a back button when you click their chevron or anywhere outside the handle.
+- **Settings**: right-click an empty part of the bar → *Settings…*, click the Cala icon in the menu bar, or open Cala again from Applications. The icon always shows when the bar is off. With the bar on, it shows if Zones is active and its icon is enabled in *Settings → Zones*.
+- **Modules**: *Settings → General → What Cala does* shows switches, status and direct links for Zones, Taskbar, Window switcher and Tray. The same pages stay available when modules are off and offer an **Enable** action. Open **Integrations** for Mail, Tasks, Calendar and Claude & Codex.
+- **Tray:** press and drag a tray icon in the bar to reorder it. In Settings, drag a handle within or between **In the bar**, **In More** and **Hidden** to set order and placement. Drop at the top of a group or into an empty one. The rows for CPU and memory, Disk, Projects, Mail, Tasks and Claude & Codex open a detail with a back button when you click their chevron or anywhere outside the handle.
 - **Open at login**: chosen in the welcome or in *Settings → General*. It shows up in *System Settings → General → Login Items*.
 - **Language**: English or Spanish, following your Mac by default. Change it in *Settings → General → Language*.
 - **Taskbar**: *Settings → Taskbar* holds Dock and menu bar hiding, icon size, transparency, previews and alignment per display. To change the shared theme, open *General → Cala theme*.
 - **Window switcher**: *Settings → Window switcher* shows whether Option + Tab is ready, including when thumbnails are unavailable, plus the Command + Tab option and search instructions.
-- **Update**: run the Option 1 command again, or download the new DMG and replace Cala in Applications. Each account keeps its own settings. Accounts using `/Applications/Cala.app` share the installed copy. Other sessions already running that copy relaunch into a newer build when active and free of blockers such as an open Settings window or an ongoing drag.
+- **Update**: open *Settings → Help and diagnostics → Updates*. To install from Cala, keep the app named `Cala.app` in `/Applications` or `~/Applications`. Your account needs write access to the app, its `Contents` folder and the Applications folder it’s in. You can also run the Option 1 command again or replace Cala with the new DMG. Each account keeps its own settings. Accounts using `/Applications/Cala.app` share the installed copy. Cala compares the version first and the build number if the versions match. Sessions already running that copy restart when they’re active and free to restart, after seeing the same newer version and build on disk at least five seconds apart. An open Settings window or an ongoing drag can delay the restart.
 
 ## Uninstall
 
@@ -175,9 +175,9 @@ Permissions stay listed in *System Settings → Privacy & Security*; you can rem
 
 ## Privacy
 
-Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers, and Mail connects to the provider’s IMAP server and can load remote images. *Report a problem* previews the message, optional contact email and any text attachments. Cala redacts your home folder, user name, Mac name and email addresses from technical text. When sending through Cala, the report also includes structured context such as macOS version, Mac model and permission status. If the version you downloaded has no reporting destination set up, you can **copy the report** and paste it in an [issue](https://github.com/MineiToshio/cala-taskbar/issues).
+Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers, Tasks syncs with Google, and Cala can check GitHub for updates. *Report a problem* previews the message, optional contact email and any text attachments. Cala redacts your home folder, user name, Mac name and email addresses from technical text. When sending through Cala, the report also includes structured context such as macOS version, Mac model and permission status. If the version you downloaded has no reporting destination set up, you can **copy the report** and paste it in an [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 
-**Mail:** app passwords are stored in the macOS Keychain (service "Cala Mail"), and the content of your emails stays on your Mac. You can revoke access at any time by deleting the app password in your Google, Apple or Yahoo account.
+**Mail:** app passwords are stored in the macOS Keychain (service "Cala Mail"), and Cala uses your provider’s IMAP server to download mail and sync actions like marking a message as read. Cala can also load remote images. You can revoke access at any time by deleting the app password in your Google, Apple or Yahoo account.
 
 ## Troubleshooting
 

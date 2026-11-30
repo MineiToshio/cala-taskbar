@@ -1,6 +1,6 @@
 # Configuration
 
-In Settings, use **General** for the four module switches, language, login and the shared theme. **Zones**, **Taskbar**, **Window switcher** and **Tray** hold their own settings. **Integrations** contains **Mail**, **Calendar** and **Claude & Codex**. **Permissions** and **Help and diagnostics** have their own sidebar rows. These destinations stay available when modules are off. In **Tray**, drag item handles within or between **In the bar**, **In More** and **Hidden**. Drops work in the first slot and in empty groups. The four rows with chevrons open details for CPU and memory, Disk, Mail and Claude & Codex, with a back button to the originating page.
+In Settings, use **General** for the four module switches, language, login and the shared theme. **Zones**, **Taskbar**, **Window switcher** and **Tray** hold their own settings. **Integrations** contains **Mail**, **Tasks**, **Calendar** and **Claude & Codex**. **Permissions** and **Help and diagnostics** have their own sidebar rows. These destinations stay available when modules are off. In **Tray**, drag item handles within or between **In the bar**, **In More** and **Hidden**. Drops work in the first slot and in empty groups. The rows with chevrons open details for CPU and memory, Disk, Projects, Mail, Tasks and Claude & Codex, with a back button to the originating page.
 
 File: `~/Library/Application Support/Cala/config.json`. Created on first run and saved automatically whenever something changes in the Settings window or the quick menu. Saves use atomic replacement. Missing or mistyped keys fall back individually to defaults, so valid settings survive a bad field. The bar's numeric settings are clamped to the ranges below; the Dock backup values are never clamped. A file that cannot be decoded is preserved as `config.json.bad` when possible and defaults are used; if preservation fails, saving is disabled for that run to protect the original. Normally you never edit it by hand (Settings → Help and diagnostics → Advanced options → Configuration file); if you do, quit Cala normally before editing and reopen it afterward.
 
@@ -8,7 +8,7 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 |---|---|---|---|
 | `pinned` | array of bundle IDs | Finder, Safari, System Settings (`com.apple.finder`, `com.apple.Safari`, `com.apple.systempreferences`) | Pinned apps (any not installed are skipped) |
 | `order` | array of ids | `[]` | Custom icon order set by dragging (ids not listed keep their natural place) |
-| `autoHide` | bool | `true` | Hide the bar until the mouse touches the bottom edge |
+| `autoHide` | bool | `true` | Hide the bar until the pointer rests at the bottom edge or pushes against it where the pointer stops |
 | `iconSize` | number | `28` | Icon size in points, 20–44 (bar height = size + 20) |
 | `previewDelay` | seconds | `0.05` | Hover time before a preview appears (0–0.6) |
 | `previewWidth` | number | `420` | Thumbnail width, 300–560 |
@@ -60,7 +60,7 @@ The module keys and the Zones keys are in [Modules and Zones](#modules-and-zones
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `modulesChosen` | bool | `false` | The module keys below are final. `false` means Cala has not decided yet: an existing user is migrated (Bar, Tray and Switcher on as stored, Zones off) and a first-run user sees the welcome's "What do you want to use?" and nothing runs meanwhile |
+| `modulesChosen` | bool | `false` | The module keys below are final. `false` means Cala has not decided yet: an existing user is migrated (Bar and Tray on, Switcher as previously configured, Zones off) and a first-run user sees the welcome's "What do you want to use?" before any modules start |
 | `barEnabled` | bool | `true` | Bar module. Off: no bar, no reserved space, the macOS Dock and menu bar left alone, status item in the menu bar |
 | `trayEnabled` | bool | `true` | Tray module. Only effective while the Bar is on (the stored value is kept) |
 | `switcherEnabled` | bool | `true` | Switcher module (see the main table) |
