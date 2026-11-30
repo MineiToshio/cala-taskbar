@@ -48,11 +48,7 @@ struct MailOverflowPane: View {
                     Text(tx("Nothing here. Choose what to show in Settings → Tray.", "No hay nada aquí. Elige qué mostrar en Configuración → Bandeja."))
                         .font(.system(size: 12)).flyoutSecondary()
                 } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
-                        ForEach(ids, id: \.self) { id in
-                            if let info = TrayItems.info(id) { tile(info) }
-                        }
-                    }
+                    TrayMoreCells(ids: ids, fm: fm, model: model)
                 }
                 Divider()
                 Row(icon: "slider.horizontal.3", title: tx("Choose what to show…", "Elegir qué se muestra…")) {
@@ -68,21 +64,6 @@ struct MailOverflowPane: View {
         }
     }
 
-    private func tile(_ info: TrayItemInfo) -> some View {
-        let title = MainActor.assumeIsolated { trayItemTitle(info.id) } ?? info.title
-        return Button {
-            fm.fromMore = true; fm.kind = info.id; fm.token += 1
-        } label: {
-            TrayTileLabel(id: info.id, title: trayTileTitle(info), model: model)
-            .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(hover == info.id ? 0.12 : 0.06)))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 ? info.id : (hover == info.id ? nil : hover) }
-        .help(title)
-        .accessibilityLabel(title)
-        .reportFrame(info.id, in: "flyout")
-    }
 }
 
 private let mailColors: [Color] = [.blue, .purple, .pink, .orange, .green, .teal]

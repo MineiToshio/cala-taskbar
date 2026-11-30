@@ -120,25 +120,7 @@ struct MorePane: View {
             if ids.isEmpty {
                 Text(tx("Nothing here. Choose what to show in Settings → Tray.", "No hay nada aquí. Elige qué mostrar en Configuración → Bandeja.")).font(.system(size: 12)).flyoutSecondary()
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
-                    ForEach(ids, id: \.self) { id in
-                        if let info = TrayItems.info(id) {
-                            let title = trayItemTitle(id) ?? info.title
-                            Button {
-                                fm.fromMore = true; fm.kind = id; fm.token += 1
-                            } label: {
-                                TrayTileLabel(id: id, title: trayTileTitle(info), model: model)
-                                .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(hover == id ? 0.12 : 0.06)))
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(title)
-                            .accessibilityLabel(title)
-                            .onHover { hover = $0 ? id : (hover == id ? nil : hover) }
-                            .reportFrame(id, in: "flyout")
-                        }
-                    }
-                }
+                TrayMoreCells(ids: ids, fm: fm, model: model)
             }
             Divider()
             Row(icon: "slider.horizontal.3", title: tx("Choose what to show…", "Elegir qué se muestra…")) {
@@ -360,24 +342,75 @@ struct TrashPane: View {
     }
 }
 
-/// A More panel tile's face: the item exactly as the bar draws it (icon, number, color), with its name below.
-struct TrayTileLabel: View {
-    let id: String
-    let title: String
-    let model: TaskbarModel
+/// The More panel's items drawn exactly as on the bar: same icon, number, size, padding and hover highlight, no
+/// card and no name (the name shows on hover). They wrap into rows when they do not fit in one.
+struct TrayMoreCells: View {
+    let ids: [String]
+    @ObservedObject var fm: FlyoutModel
+    @ObservedObject var model: TaskbarModel
+    @ObservedObject private var store = ConfigStore.shared
+    @State private var hover: String?
 
     var body: some View {
-        VStack(spacing: 5) {
-            TrayItemFace(id: id, model: model)
-                .foregroundStyle(.primary.opacity(0.85))
-                .frame(height: 30)
-            Text(title).font(.system(size: 11)).lineLimit(1)
+        TrayFlowLayout {
+            ForEach(ids, id: \.self) { id in
+                let title = trayItemTitle(id) ?? TrayItems.info(id)?.title ?? ""
+                Button {
+                    fm.fromMore = true; fm.kind = id; fm.token += 1
+                } label: {
+                    TrayItemFace(id: id, model: model)
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .padding(.horizontal, id == trayUsage ? 9 : 8)
+                        .frame(height: store.barHeight)
+                        .background(TrayHighlight(hovering: hover == id))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(title)
+                .accessibilityLabel(title)
+                .onHover { hover = $0 ? id : (hover == id ? nil : hover) }
+                .reportFrame(id, in: "flyout")
+            }
         }
-        .frame(maxWidth: .infinity).frame(height: 70)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// The name under an item's tile in the More panel, shorter where the full name does not fit.
-func trayTileTitle(_ info: TrayItemInfo) -> String {
-    info.id == trayServers ? tx("Servers", "Servidores") : info.title
+/// Left-to-right rows that wrap, like the bar's tray when it runs out of room.
+struct TrayFlowLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
+        return CGSize(width: rows.map(\.width).max() ?? 0, height: rows.reduce(0) { $0 + $1.height })
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in arrange(width: bounds.width, subviews: subviews) {
+            var x = bounds.minX
+            for index in row.indices {
+                let size = subviews[index].sizeThatFits(.unspecified)
+                subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+                x += size.width
+            }
+            y += row.height
+        }
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> [(indices: [Int], width: CGFloat, height: CGFloat)] {
+        var rows: [(indices: [Int], width: CGFloat, height: CGFloat)] = []
+        var current: (indices: [Int], width: CGFloat, height: CGFloat) = ([], 0, 0)
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            if !current.indices.isEmpty, current.width + size.width > width {
+                rows.append(current)
+                current = ([], 0, 0)
+            }
+            current.indices.append(index)
+            current.width += size.width
+            current.height = max(current.height, size.height)
+        }
+        if !current.indices.isEmpty { rows.append(current) }
+        return rows
+    }
 }
+
