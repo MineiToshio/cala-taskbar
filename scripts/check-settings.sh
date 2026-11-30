@@ -17,7 +17,7 @@ settings = {
         autoHide attentionEdgeCue iconSize previewDelay previewWidth alignments barOpacity hideNativeDock restoreDockOnQuit
         hideMenuBar restoreMenuBarOnQuit menuBarHiddenIcons
     """,
-    "Settings/TraySettings.swift": "trayLayout trayOrder monitorBarMetric diskFolders restartAdvice",
+    "Settings/TraySettings.swift": "trayLayout trayOrder moreColumns monitorBarMetric diskFolders restartAdvice",
     "Settings/UsageSettings.swift": """
         usageEnabled usageClaudeEnabled usageCodexEnabled usageClaudeConfigDir usageCodexHome
         usageClaudeStatusLine usageAlertsEnabled usageAlertThreshold
@@ -60,8 +60,8 @@ hidden = keys_in(internal)
 all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
-if (len(direct), len(external), len(hidden), len(all_keys)) != (45, 3, 14, 62):
-    fail("expected 45 Settings controls, 3 controls elsewhere, and 14 internal keys")
+if (len(direct), len(external), len(hidden), len(all_keys)) != (46, 3, 14, 63):
+    fail("expected 46 Settings controls, 3 controls elsewhere, and 14 internal keys")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 
@@ -78,7 +78,7 @@ for file in settings:
         if re.search(rf"\bconfig\.{key}\b", source):
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
-print("PASS settings audit: 62/62 keys (45 Settings, 3 other UI, 14 internal)")
+print("PASS settings audit: 63/63 keys (46 Settings, 3 other UI, 14 internal)")
 PY
 
 plan=Sources/Cala/TrayServicePlan.swift
