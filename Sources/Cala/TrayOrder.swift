@@ -131,3 +131,44 @@ func resettingTrayItems(_ knownIDs: Set<String>, layout: [String: String], order
     -> (layout: [String: String], order: [String]) {
     (layout.filter { !knownIDs.contains($0.key) }, order.filter { !knownIDs.contains($0) })
 }
+
+// MARK: - More panel
+
+/// Rows of at most `columns` slots, in order. An item that does not fit in what is left of a row starts the next.
+func trayMoreRows(_ ids: [String], columns: Int, span: (String) -> Int) -> [[String]] {
+    var rows: [[String]] = [], current: [String] = [], used = 0
+    for id in ids {
+        let width = min(columns, max(1, span(id)))
+        if used + width > columns, !current.isEmpty { rows.append(current); current = []; used = 0 }
+        current.append(id); used += width
+    }
+    if !current.isEmpty { rows.append(current) }
+    return rows
+}
+
+/// Dragging `id` over the More panel's grid: the order with `id` moved to the item under `point`, or to the end
+/// past the last item. Slots are `slot` wide and rows `rowHeight` tall. nil when nothing changes.
+func trayMoreDragOrder(_ order: [String], moving id: String, to point: CGPoint, columns: Int, slot: CGFloat,
+                       rowHeight: CGFloat, span: (String) -> Int) -> [String]? {
+    guard let from = order.firstIndex(of: id), slot > 0, rowHeight > 0 else { return nil }
+    let rows = trayMoreRows(order, columns: columns, span: span)
+    let row = Int((point.y / rowHeight).rounded(.down))
+    var target: String?
+    if row >= rows.count || (row == rows.count - 1 && point.x >= CGFloat(rows[row].reduce(0) { $0 + span($1) }) * slot) {
+        target = order.last
+    } else if row >= 0, point.x >= 0 {
+        var x: CGFloat = 0
+        for item in rows[row] {
+            let width = CGFloat(min(columns, max(1, span(item)))) * slot
+            if point.x < x + width { target = item; break }
+            x += width
+        }
+    } else {
+        target = order.first
+    }
+    guard let target, target != id, let to = order.firstIndex(of: target) else { return nil }
+    var moved = order
+    moved.remove(at: from)
+    moved.insert(id, at: to)
+    return moved
+}

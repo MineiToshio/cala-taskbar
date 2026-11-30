@@ -209,3 +209,19 @@ guard !TrayServicePlan.acceptsClick(trayMail, shown: mailHidden, placeable: plac
     fatalError("FAIL a late click on a hidden item opens nothing; More, the clock and items in More still open")
 }
 print("PASS A late click on a hidden item opens nothing; More, the clock and items in More still open")
+
+// MARK: More panel grid and drag
+let moreSpan: (String) -> Int = { $0 == "u" ? 2 : 1 }
+let moreRows = trayMoreRows(["a", "b", "u", "c", "d"], columns: 3, span: moreSpan)
+guard moreRows == [["a", "b"], ["u", "c"], ["d"]] else { fatalError("FAIL More rows: a two-slot item that does not fit starts the next row, got \(moreRows)") }
+print("PASS More rows: a two-slot item that does not fit starts the next row")
+let moreOrder = ["a", "b", "c", "d", "e"]
+func moreDrag(_ id: String, _ x: CGFloat, _ y: CGFloat) -> [String]? {
+    trayMoreDragOrder(moreOrder, moving: id, to: CGPoint(x: x, y: y), columns: 3, slot: 40, rowHeight: 30, span: { _ in 1 })
+}
+expect("More drag onto a later item takes its place", moreDrag("a", 90, 10) ?? [], ["b", "c", "a", "d", "e"])
+expect("More drag to the next row", moreDrag("a", 10, 40) ?? [], ["b", "c", "d", "a", "e"])
+expect("More drag up to the first slot", moreDrag("e", 5, 5) ?? [], ["e", "a", "b", "c", "d"])
+expect("More drag past the last item goes to the end", moreDrag("b", 110, 45) ?? [], ["a", "c", "d", "e", "b"])
+guard moreDrag("c", 90, 10) == nil else { fatalError("FAIL More drag over itself changes nothing") }
+print("PASS More drag over itself changes nothing")

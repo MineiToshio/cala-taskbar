@@ -342,18 +342,6 @@ struct TrashPane: View {
     }
 }
 
-/// Rows of at most `columns` slots, in order. An item that does not fit in what is left of a row starts the next.
-func trayMoreRows(_ ids: [String], columns: Int, span: (String) -> Int) -> [[String]] {
-    var rows: [[String]] = [], current: [String] = [], used = 0
-    for id in ids {
-        let width = min(columns, max(1, span(id)))
-        if used + width > columns, !current.isEmpty { rows.append(current); current = []; used = 0 }
-        current.append(id); used += width
-    }
-    if !current.isEmpty { rows.append(current) }
-    return rows
-}
-
 /// The More panel's items drawn exactly as on the bar: same icon, number, size, padding and hover highlight, no
 /// card and no name (the name shows on hover). They wrap into rows when they do not fit in one.
 struct TrayMoreCells: View {
@@ -362,6 +350,9 @@ struct TrayMoreCells: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject private var store = ConfigStore.shared
     @State private var hover: String?
+    /// While an icon is dragged: it and the order the grid previews.
+    @State private var dragged: String?
+    @State private var dragOrder: [String]?
 
     /// Every slot has the same width, so the icons line up in columns. Wide enough for the widest single item
     /// ("100%" under the battery or disk).
@@ -369,15 +360,17 @@ struct TrayMoreCells: View {
 
     var body: some View {
         let columns = max(1, store.config.moreColumns)
-        let rows = trayMoreRows(ids, columns: columns, span: span)
+        let rows = trayMoreRows(dragOrder ?? ids, columns: columns, span: span)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(rows, id: \.self) { row in
                 HStack(spacing: 0) {
-                    ForEach(row, id: \.self) { cell($0) }
+                    ForEach(row, id: \.self) { cell($0, columns: columns) }
                 }
             }
         }
+        .animation(.easeInOut(duration: 0.15), value: dragOrder)
         .frame(width: CGFloat(columns) * Self.slot, alignment: .leading)
+        .coordinateSpace(name: "moreGrid")
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -386,18 +379,43 @@ struct TrayMoreCells: View {
         id == trayUsage ? max(1, min(2, model.usage.filter(\.available).count)) : 1
     }
 
-    private func cell(_ id: String) -> some View {
+    /// Drag an icon to reorder More, like the bar. The order saves on release.
+    private func drag(_ id: String, columns: Int) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named("moreGrid"))
+            .onChanged { value in
+                if dragged == nil { dragged = id; dragOrder = ids }
+                guard let current = dragOrder,
+                      let next = trayMoreDragOrder(current, moving: id, to: value.location, columns: columns, slot: Self.slot,
+                                                   rowHeight: store.barHeight, span: span) else { return }
+                dragOrder = next
+            }
+            .onEnded { _ in
+                if let order = dragOrder, order != ids {
+                    var config = store.config
+                    config.trayOrder = mergingTrayOrder(config.orderedTrayIDs, with: order)
+                    store.config = config
+                }
+                dragged = nil
+                dragOrder = nil
+            }
+    }
+
+    private func cell(_ id: String, columns: Int) -> some View {
         let title = trayItemTitle(id) ?? TrayItems.info(id)?.title ?? ""
+        let lifted = dragged == id
         return Button {
             fm.fromMore = true; fm.kind = id; fm.token += 1
         } label: {
             TrayItemFace(id: id, model: model, slot: Self.slot)
                 .foregroundStyle(.primary.opacity(0.85))
                 .frame(width: CGFloat(span(id)) * Self.slot, height: store.barHeight)
-                .background(TrayHighlight(hovering: hover == id))
+                .background(TrayHighlight(hovering: lifted || (dragged == nil && hover == id)))
+                .scaleEffect(lifted ? 1.08 : 1)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .highPriorityGesture(drag(id, columns: columns))
+        .zIndex(lifted ? 1 : 0)
         .help(title)
         .accessibilityLabel(title)
         .onHover { hover = $0 ? id : (hover == id ? nil : hover) }
