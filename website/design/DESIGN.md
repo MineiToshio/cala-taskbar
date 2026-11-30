@@ -1,6 +1,14 @@
-# Cala para Mac · Sistema de diseño web v7
+# Cala para Mac · Sistema de diseño web v8
 
-La referencia aprobada es [`index.html`](index.html). Ábrela directamente en un navegador. El HTML funciona por sí solo. [`tokens.css`](tokens.css) conserva las declaraciones reutilizables y su cascada. [`tokens.json`](tokens.json) ofrece el mismo inventario con tipos DTCG y metadatos de procedencia. Las ventanas, citas y lecturas de la demo son datos de ejemplo.
+El prototipo v8 está en [`index.html`](index.html) y abre directamente en el navegador. La referencia aprobada se conserva en [`archive/v7-index.html`](archive/v7-index.html). [`tokens.css`](tokens.css) conserva las declaraciones reutilizables y su cascada. [`tokens.json`](tokens.json) ofrece el mismo inventario con tipos DTCG y metadatos de procedencia. La demo usa ventanas, eventos y controles de ejemplo. Las escenas con lecturas de cuota, Sistema y disco esperan capturas reales con datos de prueba.
+
+## Cambios de v8 frente a v7
+
+- El hero conserva el titular y la barra interactiva, incorpora Zonas en la bajada y da prioridad a la descarga del DMG en GitHub. El recorrido muestra el orden de las apps y un encaje de ventana después del selector.
+- Funciones incorpora Zonas, organización de bandeja y herramientas de desarrollo. El selector de la demo abre la búsqueda con `/` o con un botón para teclado y tacto. Busca por app y título en la lista abierta. Más permite reordenar con arrastre o con un selector y botones. Calendario vuelve a hoy y comparte el rango y el vencimiento del evento con la tarjeta. El botón Unirse de la barra tiene su propio horario y menú.
+- La bandeja usa iconos sin porcentajes fijos. Las escenas de cuotas, Sistema y disco muestran marcadores para capturas. Sistema enumera procesador, memoria e impacto energético. La agenda identifica su evento ficticio.
+- Instalación presenta el DMG de GitHub, la guía de primer inicio por idioma y el enlace al script de la versión. El aviso de macOS es condicional. La ventana simulada de Terminal rotula una línea de salida y enlaza el script. La bienvenida explica la elección de módulos y las opciones de barra.
+- Privacidad describe las consultas automáticas, el acceso local y las conexiones de Mail, Google Tasks y Proyectos. Tasks y el envío de informes dependen de la cuenta o del paquete, respectivamente. La FAQ explica actualización, recuperación y desinstalación, y enlaza la licencia de la versión. Los textos del HTML y los dos catálogos comparten las mismas claves activas.
 
 ## 1. Dirección visual
 
@@ -26,9 +34,9 @@ La referencia aprobada es [`index.html`](index.html). Ábrela directamente en un
 | `--disk-purgeable` / `--disk-free` | Mezcla de 48 % de acento con tarjeta / `#728197` | Misma mezcla / `#9aa8bb` | Partes purgable y libre. La parte usada lleva el acento |
 
 - **Foco:** contorno de 2 px en acento con separación de 4 px. La barra usa su tinta temática y separación de −2 px. Los controles de las ventanas usan `--window-ink`.
-- **Confirmación y fallo:** copiar usa icono de check y texto en caso de éxito. Si falla, el estado indica cómo copiar manualmente. Comparten la superficie del aviso. El semáforo verde deshabilitado usa `#a0afc0`.
-- **Disco:** la app usa naranja bajo 20 % libre y rojo bajo 10 %. La demo conserva los umbrales y sus tintas de bandeja con contraste. Para disco, Swift usa colores semánticos de macOS. La paleta hexadecimal de cuota viene de `Theme.swift`. [Cuota](../../Sources/Cala/Theme.swift#L45) · [Disco](../../Sources/Cala/Disk.swift#L32)
-- **AA:** ≥4,5:1 para texto normal, ≥3:1 para texto grande e iconos informativos y límites que identifican controles. No comunicar estados solo con color. En la aceptación v7 se midieron 4,89:1 en hero y 6,79:1 en ventanas abiertas. La bandeja dio 4,72:1 en texto y 3,52:1 en iconos en su matriz de nueve temas. La última revisión de la sección inferior dio 4,98:1. Son mínimos de las muestras, no garantías para variantes futuras.
+- **Confirmación y fallo:** copiar usa icono de check y texto en caso de éxito. Si falla, el estado indica cómo copiar manualmente. Comparten la superficie del aviso. La confirmación de copia corresponde al enlace móvil de GitHub.
+- **Disco:** la app usa naranja bajo 20 % disponible y rojo bajo 10 %. El porcentaje disponible incluye el espacio purgable. CPU y Disco usan iconos sin cifras en la demo. Las lecturas esperan capturas de un equipo de prueba. La paleta hexadecimal de cuota viene de `Theme.swift`. [Cuota](../../Sources/Cala/Theme.swift#L45) · [Disco](../../Sources/Cala/Disk.swift#L32)
+- **AA:** ≥4,5:1 para texto normal, ≥3:1 para texto grande e iconos informativos y límites que identifican controles. No comunicar estados solo con color. En la aceptación v7 se midieron 4,89:1 en hero y 6,79:1 en ventanas abiertas. La bandeja dio 4,72:1 en texto y 3,52:1 en iconos en su matriz de nueve temas. La última revisión de la sección inferior de v7 dio 4,98:1. Son mínimos de las muestras, no garantías para variantes futuras.
 
 ## 3. Temas de la barra
 
@@ -48,7 +56,7 @@ Aplicar `data-theme` al escritorio o escena. La barra usa `--bar-paint` si exist
 
 ## 4. Tipografía
 
-Usar la pila `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif`. Mono para comando, prompt y lecturas de bandeja con `ui-monospace, "SF Mono", Menlo, monospace`. Los valores de abajo son CSS, con el peso efectivo de la regla de origen cuando está declarado.
+Usar la pila `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif`. Mono para la salida de Terminal de ejemplo, el reloj y las lecturas de captura con `ui-monospace, "SF Mono", Menlo, monospace`. Los valores de abajo son CSS, con el peso efectivo de la regla de origen cuando está declarado.
 
 | Nivel | Tamaño y tratamiento |
 | --- | --- |
@@ -58,7 +66,7 @@ Usar la pila `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans
 | H2 / H3 | H2 `clamp(32px, 4.1vw, 54px)`, 720, tracking −0,05 em. H3 base 22 px, tracking −0,025 em. Interlínea de encabezados 1,1 |
 | Cuerpo / entradilla | 16 px / 1,55. Entradilla escritorio 15–21 px según ancho y alto. Móvil 14 px / 1,4 |
 | Copia de funciones / permisos | 15 px / 14 px. Mantener límites de línea de cada tarjeta |
-| Rótulos, leyendas y comandos | Según componente, normalmente 10–13 px. Lecturas 11 px mono, 9 px en móvil. Comando de instalación inferior 13 px / 1,55 |
+| Rótulos, leyendas y comandos | Según componente, normalmente 10–13 px. La salida de Terminal de ejemplo usa el rol mono de la ventana |
 
 ## 5. Espaciado y rejilla
 
@@ -68,8 +76,8 @@ Usar la pila `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans
 | Escritorio | Dos columnas entre titular y ventanas, relación 1:1,04. El ancho adapta el texto y el alto ajusta el espacio del hero sin desplazar la barra del primer pantallazo entre 700 y 1100 px de alto |
 | Barra | 66 px escritorio y 99 px móvil desde el corte 767/768. Mosaico de app 34×34 px escritorio y 29×29 px móvil. Separar paneles 6 px. En móvil elegir espacio visible, abrir debajo si hace falta y cerrar cuando el ancla sale de pantalla |
 | Selector | Nueve puntos de 12 px en objetivos de 26×26 px según regla efectiva. Cerca de la barra, bajo ella en móvil. Mantiene nombres accesibles y tooltip |
-| Funciones | Dos columnas con gap `clamp(14px, 2vw, 26px)` y Temas a todo el ancho. Una columna hasta 700 px. Ajustes en 520 px para elementos de escena. FAQ a una columna hasta 670 px |
-| Instalación / permisos / privacidad | Instalación y permisos cambian distribución hasta 710 px. Privacidad ajusta su rejilla hasta 850 y 520 px. No tratar los umbrales de componentes como un único breakpoint de página |
+| Funciones | Dos columnas con gap `clamp(14px, 2vw, 26px)` y Herramientas de desarrollo y Temas a todo el ancho. Una columna hasta 700 px. Ajustes en 520 px para elementos de escena. FAQ a una columna hasta 670 px |
+| Instalación / permisos / privacidad | Instalación y permisos cambian distribución hasta 710 px. El diagrama de privacidad ajusta su rejilla hasta 850 y 520 px. Las filas de Código y descargas usan dos columnas a partir de 711 px. No tratar los umbrales de componentes como un único breakpoint de página |
 | Móvil y rangos de QA | Titular, controles de demo, barra, temas, CTA de instalación y una ventana visible. Barrer ancho 360–1920 px en ambos idiomas. Medir alto en escritorio con navegación incluida |
 
 Las media queries completas se enumeran en los tokens. Los umbrales se replican como constantes de consulta, ya que `var()` no se evalúa dentro de una media query nativa.
@@ -93,8 +101,8 @@ Las media queries completas se enumeran en los tokens. Los umbrales se replican 
 | Ventana al dock | 400 ms, `cubic-bezier(.55,.02,.41,1)`. El fantasma se encoge hacia el icono y desaparece. El estado cambia al minimizar |
 | Cambio de tema | Crossfade de pared 420 ms y barra 360 ms, `ease`. Conservar la legibilidad al cambiar de polaridad |
 | Paneles y copia | Panel en vivo 190 ms `ease-out` con retraso de 220 ms en recorrido. Check animado 240 ms de `ease-out`, confirmación vía texto y `aria-live` |
-| Recorrido | 14 pasos y unos 40 s. Aproximación 530 ms, cursor `transform` 550 ms con `cubic-bezier(.25,.8,.32,1)`, pulsación 230 ms. Lectura 2300 ms. En IA móvil, 1000 ms en Claude y el resto en Codex. Pausa, Cerrar, Esc y salida por Tab. Restaurar ventanas y tema inicial |
-| Revelado inferior | `IntersectionObserver` al 45 %, una vez. Panel 420 ms tras 240 ms, medidores 650 ms tras 480 ms con `cubic-bezier(.2,.7,.25,1)`. Puntero 600 ms `ease-out`. Resaltados por escena y apertura de disclosure en el CSS |
+| Recorrido | 16 pasos. Aproximación 530 ms, cursor `transform` 550 ms con `cubic-bezier(.25,.8,.32,1)`, pulsación 230 ms. Lectura 2300 ms. Pausa, Cerrar, Esc y salida por Tab. Restaurar ventanas, orden de apps, estado del calendario y tema inicial |
+| Revelado inferior | `IntersectionObserver` al 45 %, una vez. Panel 420 ms tras 240 ms y puntero 600 ms `ease-out` en las escenas que los muestran. Resaltados por escena y apertura de disclosure en el CSS |
 
 Priorizar `transform` y `opacity`; el halo y las capas se componen por separado. Con `prefers-reduced-motion` no hay entradas, crossfades ni minimización animada. El recorrido avanza con Siguiente, sin cursor simulado, y muestra Claude y Codex juntos. El salto desde Archivos es inmediato con movimiento reducido.
 
@@ -108,7 +116,7 @@ El [sprite SVG](icons.svg) es una copia exacta de las definiciones aprobadas, co
 | Más | [`chevron.up`](../../Sources/Cala/Overflow.swift#L77) | `i-more`, chevrón |
 | Wi‑Fi | [`wifi` y variantes](../../Sources/Cala/Overflow.swift#L24) | `i-wifi`, arcos y punto |
 | Claude / Codex | [`ProviderMark`, dibujos propios, sin SF Symbol](../../Sources/Cala/BarView.swift#L351) | `i-provider-spark` y `i-provider-prompt`. Estrella y símbolo de terminal en nube, idénticos en las dos escenas |
-| CPU / Disco | [`cpu` / `internaldrive`](../../Sources/Cala/Overflow.swift#L63) | `i-cpu` / `i-disk`, chip y unidad. Porcentajes de ejemplo |
+| CPU / Disco | [`cpu` / `internaldrive`](../../Sources/Cala/Overflow.swift#L63) | `i-cpu` / `i-disk`, chip y unidad. Lecturas pendientes de captura |
 | Batería / ahorro | [Familia `battery.*`](../../Sources/Cala/Overflow.swift#L29) · [`leaf.fill`](../../Sources/Cala/Flyout.swift#L371) | `i-battery`, `i-battery.100`, `i-leaf` |
 | Reloj / Calendario / Unirse | [Reloj textual](../../Sources/Cala/BarView.swift#L218-L219) · [`video.fill`](../../Sources/Cala/BarView.swift#L196) · [Controles del mes](../../Sources/Cala/Flyout.swift#L433) | Fecha y hora locales. `i-calendar` para escenas, `i-video` para la cita y chevrones para cambiar de mes |
 | Mostrar escritorio | [Franja al extremo](../../Sources/Cala/BarView.swift#L67) | Línea CSS y botón con nombre accesible, sin pictograma |
@@ -117,7 +125,7 @@ El [sprite SVG](icons.svg) es una copia exacta de las definiciones aprobadas, co
 | Perfiles / Descargas / Papelera | [`person.crop.circle`, `arrow.down.circle`, `trash`](../../Sources/Cala/TrayLayout.swift#L37) | `i-person`, `i-download-circle`, `i-trash` |
 | Buscar / Pantalla / Cerrar | [`magnifyingglass`](../../Sources/Cala/Overflow.swift#L224) · [`display`](../../Sources/Cala/Settings/BarSettings.swift#L106) · [`xmark`](../../Sources/Cala/Preview.swift#L67) | `i-search`, `i-display`, `i-close`. Los iconos de Archivos, Notas, Navegador y Terminal son mosaicos genéricos del prototipo |
 
-Orden visible de la demo: Más, Wi‑Fi, IA, CPU, Disco, Batería, Reloj y Mostrar escritorio. Más contiene Teclado, Bluetooth, Brillo, Sonido, Perfiles, Descargas y Papelera. Sonido viene visible por defecto en la app y puede moverse. El hover de la bandeja muestra tooltip y el clic abre el panel. [Configuración real](../../Sources/Cala/TrayLayout.swift#L25) · [Hover y clic nativos](../../Sources/Cala/BarModule.swift)
+Orden visible de la demo: Más, Wi‑Fi, cuotas, Sistema, Disco, Batería, Reloj, Unirse cuando corresponde y Mostrar escritorio. Más contiene Teclado, Bluetooth, Brillo, Sonido, Perfiles, Descargas y Papelera. Sonido viene visible por defecto en la app y puede moverse. El hover de la bandeja muestra tooltip y el clic abre el panel. [Configuración real](../../Sources/Cala/TrayLayout.swift#L25) · [Hover y clic nativos](../../Sources/Cala/BarModule.swift)
 
 ## 9. Componentes y mapeo a Next.js
 
@@ -135,9 +143,8 @@ components/hero/
   WindowSwitcher.tsx, ThemePicker.tsx C · Opción+Tab, radios y tema activo
   GuidedTour.tsx                     C · cursor, pasos, pausa y restauración
 components/sections/
-  Features.tsx, Installation.tsx     S · siete tarjetas y pasos terminal/DMG
+  Features.tsx, Installation.tsx     S · tarjetas de funciones, pasos del DMG y enlace al script
   FeatureScene.tsx                   C · reproducción al entrar en pantalla
-  InstallTerminal.tsx                C · semáforos, copiar y reabrir
   Permissions.tsx, Privacy.tsx       S · texto, flujos y consecuencias
   PermissionDemo.tsx                 C · switches de simulación
   Faq.tsx                            S · details/summary nativos
@@ -147,27 +154,41 @@ components/shared/CopyButton.tsx     C · Clipboard API, fallback y feedback
 | Componente | Anatomía, estados e interacción |
 | --- | --- |
 | Cabecera | Marca y enlaces, selector nativo de idioma. Skip link salta a `#main` |
-| Escritorio y ventanas | Título, cuerpo y rojo/amarillo/verde con nombres accesibles. Foco o clic trae al frente. Arrastre sobre título con puntero. Minimizada aparece en miniatura y selector. Cerrada pierde indicador y se reabre desde el dock. Archivos enfoca el H3 destino con `preventScroll` y después desplaza a la función |
+| Escritorio y ventanas | Título, cuerpo y rojo/amarillo/verde con nombres accesibles. Foco o clic trae al frente. Un clic en el icono de la app activa puede minimizar su ventana de ejemplo. Arrastre sobre título con puntero. Minimizada aparece en miniatura y selector. Cerrada pierde indicador y se reabre desde el dock. Archivos enfoca el H3 destino con `preventScroll` y después desplaza a la función |
 | Barra y paneles | Inicio, apps, indicadores y bandeja. Hover de app abre miniatura y clic abre/restaura. `aria-expanded` y `aria-controls` enlazan botones con panel. Esc cierra. Anclar al control y adaptar posición al viewport |
-| Selector y temas | Opción+Tab o botón Ventanas, flechas y Mayús+Tab; Enter o soltar Opción confirma, Esc cierra. Tema con radios nativos dentro de `radiogroup`, selección por flechas y punto indicado con anillo |
+| Selector y temas | Opción+Tab abre el selector con las flechas disponibles. Ventanas ofrece una alternativa a Opción+Tab. Activar `/` o el control Buscar ventanas abre el campo. Escribir filtra la lista recopilada por título o app. Las flechas permiten recorrer resultados. Con Opción se usa el mapa de teclado expuesto por el navegador. Si falta el mapa, el botón de búsqueda usa la entrada nativa. Intro confirma la selección y soltar Opción cierra el selector, con o sin coincidencias. El primer Esc limpia y sale de la búsqueda, el siguiente cierra. Tema con radios nativos dentro de `radiogroup`, selección por flechas y punto indicado con anillo |
 | Recorrido | Botón primario, leyenda anunciada, Pausar/Reanudar y Cerrar. En modo manual usa Siguiente. Tab fuera o interacción externa cancela |
-| Funciones | Escenas visuales y encabezados navegables. IDs `feature-thumbnails`, `feature-switcher`, `feature-ai-usage`, `feature-slow-mac`, `feature-disk`, `feature-calendar`, `feature-themes` |
-| Instalación | CTA DMG, Terminal con código seleccionable, minimizar/ancho/cerrar/reabrir y copiado. Verde `aria-disabled` cuando ya es ancho completo. El botón no cambia de modo en ese estado |
-| Permisos / privacidad / FAQ | Siete `switch` con `aria-checked`, consecuencia anunciada; diagrama y detalle técnico; FAQ con `details/summary`, apertura por Enter/Espacio |
+| Funciones | Escenas visuales y encabezados navegables. IDs `feature-thumbnails`, `feature-switcher`, `feature-zones`, `feature-ai-usage`, `feature-slow-mac`, `feature-disk`, `feature-calendar`, `feature-tray`, `feature-developer-tools`, `feature-themes` |
+| Instalación | CTA del DMG y enlaces descriptivos al script y a la guía del tag. La demo de Terminal indica que es una salida de ejemplo |
+| Permisos / privacidad / FAQ | Siete `switch` con `aria-checked` y consecuencia anunciada. Finder también cambia el ejemplo de Papelera. Los otros paneles usan muestras independientes; diagrama y detalle técnico; FAQ con `details/summary`, apertura por Enter/Espacio |
 | Estados transversales | Hover y activo visibles; `focus-visible` en acciones; abierto refleja estado ARIA; deshabilitado conserva lectura y bloquea la acción. Copiar anuncia éxito o alternativa manual |
+
+### Extensiones de componentes en v8
+
+| Nombre | Anatomía y tokens | Estados y adaptación |
+| --- | --- | --- |
+| Marcador de captura | Icono `i-display` y texto localizado en `data-pending-capture`. Usa `--card`, `--muted`, `--accent`, `--control-line`, `--r-control` y `--s2` a `--s4` | Visible mientras falte la captura. Dentro de una escena hereda su tema y queda centrado. Fuera de una escena usa la superficie de página y se alinea con el contenido. Ancho limitado y texto en varias líneas en móvil |
+| Encaje guiado de Zonas | Dos contornos sobre el escritorio de la demo. La zona de destino usa `--accent` translúcido. Usa `--control-line`, `--r-window` y `--s2` | Oculto fuera del paso. En escritorio, resalta una zona y encaja la ventana de ejemplo. En móvil, el texto del recorrido describe el gesto. Con movimiento reducido se avanza con Siguiente |
+| Búsqueda del selector | Lupa, campo nativo, tarjetas y aviso de búsqueda sin resultados. Usa `--card`, `--text`, `--muted`, `--control-line`, `--r-control` y `--s2` | La búsqueda empieza con `/` o su botón. Filtrado inmediato y foco en campo o tarjeta. El campo ocupa el ancho del panel. Las tarjetas mantienen la rejilla de dos columnas en móvil |
+| Unirse en la demo | Icono `i-video` junto al reloj, menú de opciones y enlace de agenda. Reusa la tinta y el foco de la barra. El rango de la cita procede de una sola muestra | En la barra aparece desde cinco minutos antes y se oculta al pulsarlo o descartarlo en su menú. Clic derecho, teclado y un botón contiguo dan acceso al menú. El enlace de agenda sigue disponible hasta que termina el evento. En móvil la bandeja reserva una columna para Unirse y sus opciones. Al vencer la cita, el foco pasa al mensaje de agenda vacía o al reloj. El recorrido renueva su cita si vence durante una pausa |
+| Panel de cuotas | Dos secciones con nombre de proveedor. Una muestra puede tener varias ventanas por proveedor. Cada fila usa su propio título, duración, cupo, reinicio y botón Actualizar. Usa `--surface`, `--text`, `--s1` y `--s2`. Los valores y el nombre accesible salen de la misma muestra | Con captura pendiente, cada proveedor muestra «Sin estimación por ahora». Una ventana con datos permite actualizar la presentación. Puede mostrar reinicio pendiente o en curso. Solo una observación vigente de una ventana de cinco horas o semanal puede mostrar estimación o riesgo. El panel admite varias líneas en móvil |
+| Panel de Sistema y Disco | Marcador y etiquetas de métricas o desglose. Usa las superficies, bordes y espacios de los paneles de v7 | Incorporar estados, cifras, apps y accesos cuando haya capturas de pruebas. Los rótulos de métricas heredan el tamaño de panel. El marcador usa el rol de texto de apoyo de 13 px y el pie usa el rol de panel |
+| Código y descargas | Una lista de definiciones con término `dt` seguido de su explicación `dd`, y enlaces donde corresponde. Usa `--line`, `--muted` y `--s1` a `--s4` | Conserva el orden término y explicación. Una columna hasta 710 px. Desde 711 px, dos columnas de proporción 1:3 |
+| Copia manual del enlace | Campo de solo lectura con la URL completa, texto de ayuda y botón Cerrar. Usa `--card`, `--text`, `--control-line`, `--r-control` y `--s2` | Si fallan ambas formas de copiar, enfocar y seleccionar la URL. Cerrar al copiar el enlace completo o pulsar Cerrar. El campo ocupa el ancho disponible en móvil |
+| Orden en Más | Cuadrícula del panel y selector nativo con botones Mover antes y Mover después. Usa `--card`, `--text`, `--control-line`, `--r-control`, `--s1` y `--s2` | Arrastre con puntero o selector y botones con teclado o tacto. El botón de un extremo queda deshabilitado. Los botones pueden saltar de línea. Clic secundario, Mayús+F10 o el botón Opciones abre las acciones del elemento y lo resalta. Descartar las opciones conserva el panel. Mover u ocultar el último elemento lo cierra. El menú de un elemento trasladado a la barra permite devolverlo a Más |
 
 ## 10. Contenido e i18n
 
-Los mensajes completos están en [`i18n/es.json`](i18n/es.json) y [`i18n/en.json`](i18n/en.json), con las mismas 370 claves que `strings` del prototipo, que almacena pares **[EN, ES]**. Conservan claves compartidas y prefijos `hero.*`, `demo.*` y `lower.*`, así como los marcadores de interpolación, etiquetas accesibles, estados y mensajes dinámicos. Cargar un JSON por ruta en Next.js y conservar la elección al navegar. Para la primera visita, el prototipo elige ES si `navigator.language` empieza por `es`, EN en los demás casos. Guarda la elección en `localStorage` con la clave `cala-website-language` y actualiza `lang`.
+Los mensajes completos están en [`i18n/es.json`](i18n/es.json) y [`i18n/en.json`](i18n/en.json), con las mismas 346 claves activas que `strings` del prototipo, que almacena pares **[EN, ES]**. Conservan claves compartidas y prefijos `hero.*`, `demo.*` y `lower.*`, así como los marcadores de interpolación, etiquetas accesibles, estados y mensajes dinámicos. Cargar un JSON por ruta en Next.js y conservar la elección al navegar. Para la primera visita, el prototipo elige ES si `navigator.language` empieza por `es`, EN en los demás casos. Guarda la elección en `localStorage` con la clave `cala-website-language` y actualiza `lang`.
 
 | Regla del calendario | ES | EN |
 | --- | --- | --- |
 | Primer día y rótulos de la semana | Lunes. L, M, X, J, V, S, D | Domingo. S, M, T, W, T, F, S |
 | Variante regional para reloj, fecha y mes | Si el idioma principal del navegador es `es`, conservar su variante. En otro caso, `es-PE` | Si el idioma principal del navegador es `en`, conservar su variante. En otro caso, `en-US` |
 
-Formatear reloj, fechas y mes con `Intl.DateTimeFormat` según esa variante. Usar fecha y hora locales del navegador tanto en la barra como en el panel. Mantener el inicio de semana según el idioma de la interfaz, independientemente de la variante usada para formatear. [Orden de la semana](index.html#L2689) · [Selección de variante](index.html#L3554)
+Formatear reloj, fechas, mes y rango del evento con `Intl.DateTimeFormat` según esa variante. Usar fecha y hora locales del navegador tanto en la barra como en el panel. Mantener el inicio de semana según el idioma de la interfaz, independientemente de la variante usada para formatear. [Agenda de ejemplo](index.html#feature-calendar) · [Cabecera con selector de idioma](index.html#top)
 
-El tono sigue el README, directo y amable. Ejemplos reales: «Una barra de tareas para tu Mac.», «Mira cómo funciona», «¿Por qué va lento mi Mac?» y «Consulta cuánto cupo te queda en Claude y Codex.».
+El tono sigue el README, directo y amable. Ejemplos reales: «Una barra de tareas para tu Mac.», «Mira cómo funciona», «¿Por qué mi Mac va lento?» / «Why is my Mac slow?» y «Cuotas de Claude y Codex» / «Claude and Codex quotas».
 
 ## 11. Accesibilidad
 
@@ -179,22 +200,21 @@ El tono sigue el README, directo y amable. Ejemplos reales: «Una barra de tarea
 - [ ] Reduced motion sin cursor, entrada ni zoom animados. Validar 360×740 y 390×844 con una ventana visible y panel contenido en pantalla.
 - [ ] La demo funciona con teclado y tacto, sin activar permisos reales ni consultar cuentas o calendarios.
 
-## 12. Implementación, assets y pendientes
+## 12. Discrepancias y pendientes
 
-- Usar [logo vectorial](../../branding/logo.svg), preparar favicon o imagen social a partir de [AppIcon.icns](../../branding/AppIcon.icns) cuando se confirme el formato. Reutilizar el [sprite aprobado](icons.svg). Preparar capturas 2× en ES/EN y claro/oscuro de escritorio, Opción+Tab, un ajuste de bandeja, Sistema y Calendario con Unirse. Usar datos de ejemplo. Confirmar URL pública y CTA móvil. La copia actual usa el enlace de GitHub para funcionar desde `file://`. Validar el primer arranque del DMG en macOS 14 y 15 o posterior.
-- **Calendario:** la web tiene cita fija y un ejemplo local de Unirse. Cala usa EventKit con permiso, agrupa eventos por día y abre su enlace. Marca hoy con un círculo, permite volver a hoy y abre Calendario/Ajustes. Reproducir la presentación con datos simulados y comunicar el alcance de cada acción. [EventKit](../../Sources/Cala/CalendarEvents.swift#L186) · [Agenda](../../Sources/Cala/CalendarViews.swift#L43) · [Panel](../../Sources/Cala/Flyout.swift#L400)
-- **Ventanas:** Los README indican el límite del selector y el de las vistas previas por app. Conservar en la web el máximo de 20 en Opción+Tab según lo que devuelve Accesibilidad y hasta seis miniaturas por app. Una minimizada sin caché puede mostrar solo el icono y elegir una ventana de otro Espacio puede cambiar de Espacio. [Comportamiento](../../docs/features.md#window-switcher-optiontab) · [Miniaturas](../../Sources/Cala/Preview.swift#L33)
-- **Privacidad y documentación de Cala:** Los README describen el alcance local de las funciones de ventanas y las conexiones de las integraciones. El indicador de cuota está activo por defecto y puede consultar `api.anthropic.com/api/oauth/usage` o `chatgpt.com/backend-api/wham/usage`, o usar `codex app-server` local. El envío automático de informes de cierre es opcional. [Bienvenida](../../Sources/Cala/Onboarding.swift#L127) · [Configuración](../../Sources/Cala/Config.swift#L52) · [Cuota](../../Sources/Cala/Usage.swift#L659) · [Informes automáticos](../../Sources/Cala/Feedback.swift#L186)
-- **Vista previa frente al envío:** en un informe ordinario, al desmarcar «Incluir información técnica», la vista previa muestra el mensaje y el correo opcional. Sentry recibe además contexto estructurado si el envío está configurado, incluido el modelo del Mac, la versión de macOS, los estados de Accesibilidad, grabación de pantalla y calendario, y algunos ajustes de Cala. Esos datos siguen en el envío aunque se quite el adjunto detallado. El informe de cierre enviado a mano siempre adjunta `crash.ips` y `diagnostics.txt`. [Contexto](../../Sources/Cala/Feedback.swift#L55) · [Adjuntos y composición de la vista previa](../../Sources/Cala/Feedback.swift#L265) · [Vista previa](../../Sources/Cala/Feedback.swift#L333) · [Envío](../../Sources/Cala/Feedback.swift#L375)
-
-### Consolidar en la implementación
-
-| Hallazgo | Evidencia del HTML aprobado |
+| Inventario | Estado en v8 |
 | --- | --- |
-| Texto y secundarios casi duplicados. Extraer roles efectivos antes de mapear componentes | [Base](index.html#L20) y [segunda declaración](index.html#L269). Oscuro `#f1f5fc → #f2f7ff`, `#acbbd0 → #b6c5d9`. Claro `#445670 → #425570` |
-| Anchos, secciones y altos históricos coexisten con sus reemplazos | Líneas 44–46 y 254–255 para contenedor. Líneas 314, 679, 699 y 951 para altura de barra. Conservar 66/99 px efectivos |
-| Menta y navy literales en CTA, wallpaper, Terminal y logo | Líneas 326–335, 747–762, 1300 y 1499–1503. Referenciar los tokens de marca cuando coincidan. Conservar alfas del halo |
-| Color de ayuda móvil, tinta del CTA y otros ajustes locales por contraste | Líneas 715, 748–750, 1033–1039 y 1323–1326. Evaluar roles separados para barra, panel y estado deshabilitado |
-| Radios 8/9/10/12/13/14/15 y sombras parecidas entre ventanas, paneles y tarjetas | Ventanas en líneas 467–470, paneles 592–601, CTA 742–755, tarjetas 1187–1193 y Terminal 1298–1315. Consolidar solo después de comparar visualmente |
+| §5 · Roles de texto duplicados | Abierto. Consolidar los roles después de comparar el texto efectivo de página, ventanas y barra en ambos modos |
+| §5 · Anchos, secciones y alturas de la cascada | Abierto. La maqueta conserva 66 px de barra en escritorio y 99 px en móvil |
+| §5 · Menta y navy literales | Abierto en CTA del recorrido, horizonte, Terminal y logo. Los controles añadidos toman los tokens existentes |
+| §5 · Ayuda móvil y contraste local | Abierto. Comparar fondo, texto de panel, foco y estado deshabilitado en los nueve temas |
+| §5 · Radios y sombras | Abierto. La consolidación requiere comparar las superficies renderizadas. Las adiciones usan los radios existentes |
+| §6 · Datos de ejemplo | Resuelto en la maqueta. Se quitaron las lecturas fijas de cuota, disco, CPU y batería. El evento ficticio se rotula y el reloj usa la hora del navegador |
+| §6 · Calendario y selector | La agenda y la barra comparten la cita y su vencimiento. El botón de barra y el enlace de agenda se comportan por separado. El selector busca tras `/` o el botón de búsqueda. Quedan las capturas y la prueba con teclado físico de distintas distribuciones |
+| §6 · Permisos, cuotas y Sistema | Los permisos ilustran consecuencias. Finder está conectado a Papelera y el resto de la barra usa muestras independientes. Cuotas, Sistema y Disco esperan lecturas y capturas de prueba para completar sus estados y accesos |
+| §6 · Privacidad e informes | Resuelto en el copy. La vista previa cubre mensaje, correo y adjuntos. El envío se describe según la disponibilidad del paquete. Queda por verificar el destino del paquete público |
+| §6 · Logo, sprite, favicon y tarjeta social | Abierto para implementación. Usar el [logo original](../../branding/logo.svg), el [sprite aprobado](icons.svg) y los derivados de [AppIcon.icns](../../branding/AppIcon.icns) |
+| §6 · Capturas, URL pública y verificación del DMG | Abierto. Ver destinos, condiciones de prueba y marcadores en [NOTES.md](NOTES.md) |
+| §6 · Accesibilidad | Las comprobaciones de ancho, idiomas, color e interacciones de la demo se registran en [NOTES.md](NOTES.md). Quedan la auditoría completa de contraste y la prueba con lector de pantalla en un Mac |
 
 El formato JSON usa tipos de [Design Tokens Community Group 2025.10](https://www.designtokens.org/tr/2025.10/format/) para valores representables. Clamps, shorthands, listas CSS, fórmulas de color, degradados compuestos, nombres localizados y keyframes conservan la forma exacta en `$extensions.com.cala.css`. Las entradas sin valor DTCG son grupos de extensión. Para generar Tailwind/CSS, usar sus valores literales y condiciones, o importar `tokens.css` directamente y mapear los nombres efectivos. Las propiedades abreviadas con variables se conservan completas cuando CSSOM deja vacías sus propiedades individuales. El botón usa `--layout-button-gap: var(--s2)` (8 px) y el punto de tema usa `--layout-theme-dot-background` con su degradado de 135°. El prototipo sigue siendo la referencia para el comportamiento y la apariencia.

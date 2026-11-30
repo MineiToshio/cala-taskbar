@@ -1,4 +1,4 @@
-/* Cala · v7 aprobada. Inventario de index.html, sin dependencias del prototipo.
+/* Cala · Tokens del prototipo v8, derivados de la v7 aprobada.
    CSS literal por contexto y nombres para reutilizar tamaños y movimiento en Next.js. */
 
 /* Marca, fondos, superficies, texto y estados para toda la página. */
@@ -1075,11 +1075,7 @@
   --behavior-cursor-press-duration: 230ms;
   --behavior-tour-approach: 530ms;
   --behavior-tour-hold: 2300ms;
-  --behavior-tour-mobile-claude: 1000ms;
-  --behavior-tour-mobile-codex: 1300ms;
   --behavior-tooltip-delay: 250ms;
-  --behavior-disk-warning-threshold: 20;
-  --behavior-disk-critical-threshold: 10;
   --behavior-quota-warning-threshold: 25;
   --behavior-quota-critical-threshold: 10;
 }
