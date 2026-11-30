@@ -342,6 +342,18 @@ struct TrashPane: View {
     }
 }
 
+/// Rows of at most `columns` slots, in order. An item that does not fit in what is left of a row starts the next.
+func trayMoreRows(_ ids: [String], columns: Int, span: (String) -> Int) -> [[String]] {
+    var rows: [[String]] = [], current: [String] = [], used = 0
+    for id in ids {
+        let width = min(columns, max(1, span(id)))
+        if used + width > columns, !current.isEmpty { rows.append(current); current = []; used = 0 }
+        current.append(id); used += width
+    }
+    if !current.isEmpty { rows.append(current) }
+    return rows
+}
+
 /// The More panel's items drawn exactly as on the bar: same icon, number, size, padding and hover highlight, no
 /// card and no name (the name shows on hover). They wrap into rows when they do not fit in one.
 struct TrayMoreCells: View {
@@ -351,9 +363,13 @@ struct TrayMoreCells: View {
     @ObservedObject private var store = ConfigStore.shared
     @State private var hover: String?
 
+    /// Every slot has the same width, so the icons line up in columns. Wide enough for the widest single item
+    /// ("100%" under the battery or disk).
+    static let slot: CGFloat = 42
+
     var body: some View {
         let columns = max(1, store.config.moreColumns)
-        let rows = stride(from: 0, to: ids.count, by: columns).map { Array(ids[$0..<min($0 + columns, ids.count)]) }
+        let rows = trayMoreRows(ids, columns: columns, span: span)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(rows, id: \.self) { row in
                 HStack(spacing: 0) {
@@ -361,7 +377,13 @@ struct TrayMoreCells: View {
                 }
             }
         }
+        .frame(width: CGFloat(columns) * Self.slot, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Slots an item takes: Claude and Codex together take two, one per service.
+    private func span(_ id: String) -> Int {
+        id == trayUsage ? max(1, min(2, model.usage.filter(\.available).count)) : 1
     }
 
     private func cell(_ id: String) -> some View {
@@ -371,8 +393,7 @@ struct TrayMoreCells: View {
         } label: {
             TrayItemFace(id: id, model: model)
                 .foregroundStyle(.primary.opacity(0.85))
-                .padding(.horizontal, id == trayUsage ? 9 : 8)
-                .frame(height: store.barHeight)
+                .frame(width: CGFloat(span(id)) * Self.slot, height: store.barHeight)
                 .background(TrayHighlight(hovering: hover == id))
                 .contentShape(Rectangle())
         }
