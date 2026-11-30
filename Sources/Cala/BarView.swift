@@ -383,65 +383,18 @@ struct TrayView: View {
 
     @ViewBuilder func item(_ id: String) -> some View {
         switch id {
-        case trayKB:
-            if !model.kbCode.isEmpty { cell(nil, id: trayKB, text: model.kbCode) }
-        case trayBright:
-            if model.hasBright { cell(nil, id: trayBright, text: nil, custom: AnyView(TrayGlyph(id: id, model: model))) }
         case trayUsage:
             UsageTrayView(model: model, hovering: hovering(id))
         case traySystem:
-            let snapshot = monitor.snapshot()
-            let metric = monitor.shownMetric
             let pending = advisor.visible ? RestartRules.summary(advisor.advice, lang: appLanguage)?.text : nil
-            cell(nil, id: traySystem, text: nil, custom: AnyView(VStack(spacing: 3) {
-                Image(systemName: Self.systemSymbol(metric)).font(.system(size: 14))
-                Text(SystemRules.trayValue(metric, snapshot)).font(.system(size: 9.5, weight: .medium)).monospacedDigit()
-                    .lineLimit(1).fixedSize()
-            }
-            .overlay(alignment: .topTrailing) { if advisor.strongVisible { Circle().fill(StatusColor.color(.pending, dark: scheme == .dark)).frame(width: 7, height: 7).offset(x: 5, y: -2) } }
-            .foregroundStyle(monitorTint(monitor, dark: scheme == .dark))))
-                .help(SystemRules.trayTooltip(snapshot, pending: pending))
-        case trayDisk:
-            if let d = model.disk {
-                cell(nil, id: trayDisk, text: nil, custom: AnyView(VStack(spacing: 3) {
-                    TrayGlyph(id: id, model: model)
-                    Text("\(d.freePercent)%").font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
-                }.foregroundStyle(diskTint(d))))
-            }
-        case trayDocker:
-            if docker.available {
-                let title = dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
-                cell(nil, id: id, text: nil, custom: AnyView(DockerTrayMark(state: docker.glyph, showCount: true)),
-                     accessibilityTitle: title).help(title)
-            }
-        case trayServers:
-            let title = serversTrayTitle(servers.count)
-            cell(nil, id: id, text: nil, custom: AnyView(ServersTrayGlyph(count: servers.count)), accessibilityTitle: title)
-                .help(title)
-        case trayMail:
-            if !mail.accounts.isEmpty {
-                let title = mailTrayTitle(mail.unreadCount)
-                cell(nil, id: id, text: nil, custom: AnyView(MailTrayGlyph(unread: mail.unreadCount)), accessibilityTitle: title)
-                    .help(title)
-            }
-        case trayTasks:
-            if tasks.hasAccount {
-                let needsSignIn = tasks.phase == .needsSignIn
-                let title = needsSignIn ? tx("Tasks · sign in again", "Tareas · vuelve a iniciar sesión") : tasksTrayTitle(tasks.attentionCount)
-                cell(nil, id: id, text: nil, custom: AnyView(TasksTrayGlyph(count: tasks.attentionCount, needsSignIn: needsSignIn)),
-                     accessibilityTitle: title).help(title)
-            }
-        case trayBatt:
-            if let b = model.batt {
-                cell(nil, id: trayBatt, text: nil, custom: AnyView(VStack(spacing: 3) {
-                    TrayGlyph(id: id, model: model)
-                    Text("\(b.pct)%").font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
-                }))
-            }
-        case trayWifi, trayBT, trayVol, trayUser, trayDownloads, trayTrash:
-            cell(nil, id: id, text: nil, custom: AnyView(TrayGlyph(id: id, model: model)))
+            cell(nil, id: id, text: nil, custom: AnyView(TrayItemFace(id: id, model: model)))
+                .help(SystemRules.trayTooltip(monitor.snapshot(), pending: pending))
         default:
-            EmptyView()
+            if available(id) {
+                let title = trayItemTitle(id)
+                cell(nil, id: id, text: nil, custom: AnyView(TrayItemFace(id: id, model: model)), accessibilityTitle: title)
+                    .help(title ?? "")
+            }
         }
     }
 
@@ -467,6 +420,106 @@ struct TrayView: View {
 }
 
 
+
+/// What a tray item shows on the bar, without the bar's padding and highlight: the icon and, for some items, a
+/// number under it (battery %, free disk, CPU, unread mail, running servers). The bar and the More panel both draw
+/// it, so an item looks the same wherever it sits.
+struct TrayItemFace: View {
+    let id: String
+    @ObservedObject var model: TaskbarModel
+    @ObservedObject private var monitor = SystemMonitor.shared
+    @ObservedObject private var advisor = RestartAdvisor.shared
+    @ObservedObject private var mail = MailService.shared
+    @ObservedObject private var docker = DockerService.shared
+    @ObservedObject private var tasks = TasksService.shared
+    @ObservedObject private var servers = ServersService.shared
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        switch id {
+        case trayKB:
+            Text(model.kbCode).font(.system(size: 11))
+        case trayUsage:
+            UsageFace(model: model)
+        case traySystem:
+            let metric = monitor.shownMetric
+            VStack(spacing: 3) {
+                Image(systemName: TrayView.systemSymbol(metric)).font(.system(size: 14))
+                Text(SystemRules.trayValue(metric, monitor.snapshot())).font(.system(size: 9.5, weight: .medium)).monospacedDigit()
+                    .lineLimit(1).fixedSize()
+            }
+            .overlay(alignment: .topTrailing) {
+                if advisor.strongVisible {
+                    Circle().fill(StatusColor.color(.pending, dark: scheme == .dark)).frame(width: 7, height: 7).offset(x: 5, y: -2)
+                }
+            }
+            .foregroundStyle(monitorTint(monitor, dark: scheme == .dark))
+        case trayDisk:
+            if let d = model.disk {
+                VStack(spacing: 3) {
+                    TrayGlyph(id: id, model: model)
+                    Text("\(d.freePercent)%").font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
+                }
+                .foregroundStyle(diskTint(d))
+            }
+        case trayDocker:
+            DockerTrayMark(state: docker.glyph, showCount: true)
+        case trayServers:
+            ServersTrayGlyph(count: servers.count)
+        case trayMail:
+            MailTrayGlyph(unread: mail.unreadCount)
+        case trayTasks:
+            TasksTrayGlyph(count: tasks.attentionCount, needsSignIn: tasks.phase == .needsSignIn)
+        case trayBatt:
+            if let b = model.batt {
+                VStack(spacing: 3) {
+                    TrayGlyph(id: id, model: model)
+                    Text("\(b.pct)%").font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
+                }
+            }
+        default:
+            TrayGlyph(id: id, model: model)
+        }
+    }
+}
+
+/// The live name of a tray item for its tooltip and VoiceOver, with its count where it has one.
+@MainActor func trayItemTitle(_ id: String) -> String? {
+    switch id {
+    case trayDocker:
+        let docker = DockerService.shared
+        return dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
+    case trayServers: return serversTrayTitle(ServersService.shared.count)
+    case trayMail: return mailTrayTitle(MailService.shared.unreadCount)
+    case trayTasks:
+        let tasks = TasksService.shared
+        return tasks.phase == .needsSignIn ? tx("Tasks · sign in again", "Tareas · vuelve a iniciar sesión")
+            : tasksTrayTitle(tasks.attentionCount)
+    default: return nil
+    }
+}
+
+/// Claude's and Codex's remaining plan, each mark over its percentage.
+struct UsageFace: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var model: TaskbarModel
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 10) {
+                ForEach(model.usage.filter(\.available)) { state in
+                    let remaining = state.remaining(context.date)
+                    VStack(spacing: 3) {
+                        ProviderMark(provider: state.provider).frame(width: 14, height: 14)
+                        Text(remaining.map { "\($0)%" } ?? tx("n/a", "n/d"))
+                            .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
+                    }
+                    .foregroundStyle(usageColor(remaining, dark: scheme == .dark))
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
 
 struct UsageTrayView: View {
     @Environment(\.colorScheme) private var scheme

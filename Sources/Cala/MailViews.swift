@@ -69,29 +69,11 @@ struct MailOverflowPane: View {
     }
 
     private func tile(_ info: TrayItemInfo) -> some View {
-        let isMail = info.id == trayMail
-        let title: String
-        switch info.id {
-        case trayMail: title = mailTrayTitle(service.unreadCount)
-        case trayDocker: title = dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
-        case trayServers: title = MainActor.assumeIsolated { serversTrayTitle(ServersService.shared.count) }
-        default: title = info.title
-        }
+        let title = MainActor.assumeIsolated { trayItemTitle(info.id) } ?? info.title
         return Button {
             fm.fromMore = true; fm.kind = info.id; fm.token += 1
         } label: {
-            VStack(spacing: 6) {
-                ZStack {
-                    if isMail {
-                        MailTrayGlyph(unread: service.unreadCount)
-                    } else {
-                        TrayGlyph(id: info.id, model: model).scaleEffect(1.3)
-                    }
-                }
-                .frame(height: 26)
-                Text(trayTileTitle(info)).font(.system(size: 11)).lineLimit(1)
-            }
-            .frame(maxWidth: .infinity).frame(height: 66)
+            TrayTileLabel(id: info.id, title: trayTileTitle(info), model: model)
             .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(hover == info.id ? 0.12 : 0.06)))
             .contentShape(Rectangle())
         }

@@ -123,17 +123,11 @@ struct MorePane: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
                     ForEach(ids, id: \.self) { id in
                         if let info = TrayItems.info(id) {
-                            let title = id == trayDocker
-                                ? dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
-                                : id == trayServers ? serversTrayTitle(servers.count) : info.title
+                            let title = trayItemTitle(id) ?? info.title
                             Button {
                                 fm.fromMore = true; fm.kind = id; fm.token += 1
                             } label: {
-                                VStack(spacing: 6) {
-                                    TrayGlyph(id: id, model: model).scaleEffect(1.3).frame(height: 26)
-                                    Text(trayTileTitle(info)).font(.system(size: 11)).lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity).frame(height: 66)
+                                TrayTileLabel(id: id, title: trayTileTitle(info), model: model)
                                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(hover == id ? 0.12 : 0.06)))
                                 .contentShape(Rectangle())
                             }
@@ -363,6 +357,23 @@ struct TrashPane: View {
                 .disabled(model.working || (model.count ?? 1) == 0 || model.denied)
         }
         .onAppear { model.refresh() }
+    }
+}
+
+/// A More panel tile's face: the item exactly as the bar draws it (icon, number, color), with its name below.
+struct TrayTileLabel: View {
+    let id: String
+    let title: String
+    let model: TaskbarModel
+
+    var body: some View {
+        VStack(spacing: 5) {
+            TrayItemFace(id: id, model: model)
+                .foregroundStyle(.primary.opacity(0.85))
+                .frame(height: 30)
+            Text(title).font(.system(size: 11)).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity).frame(height: 70)
     }
 }
 
