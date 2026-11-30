@@ -83,7 +83,7 @@ struct DockerTrayMark: View {
     }
 
     private func count(_ text: String) -> some View {
-        Text(text).font(.system(size: 9.5, weight: .medium)).monospacedDigit().foregroundStyle(tint)
+        Text(text).font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize().foregroundStyle(tint)
     }
 }
 

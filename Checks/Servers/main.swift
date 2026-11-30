@@ -100,8 +100,13 @@ expect("monorepo app line names the repo", mono.context, "Next.js · mono")
 expect("generic node inside a project counts", servers.first { $0.pid == 33 }?.kind.label, "Node.js")
 
 // MARK: Order
-expect("by name, app before its database", ServersLogic.ordered(servers).map(\.pid), [13, 20, 33])
-expect("loose servers last", ServersLogic.ordered(ServersLogic.servers(table, ownPID: 99, home: home, exists: exists)).map(\.pid), [13, 33, 20])
+func server(_ pid: Int32, web: Bool, started: TimeInterval, port: Int = 1) -> LocalServer {
+    LocalServer(pid: pid, members: [pid], kind: web ? .web("Vite") : .database("Redis", "redis"), ports: [port],
+                exposed: false, project: nil, projectPath: nil, subpath: nil, directory: nil, command: "", memory: 0,
+                started: Date(timeIntervalSince1970: started))
+}
+expect("apps first, newest first", ServersLogic.ordered([server(1, web: false, started: 9), server(2, web: true, started: 1),
+                                                          server(3, web: true, started: 5)]).map(\.pid), [3, 2, 1])
 
 // MARK: Stop targets
 let names = Dictionary(uniqueKeysWithValues: table.map { ($0.pid, (parent: $0.parent, name: $0.name)) })

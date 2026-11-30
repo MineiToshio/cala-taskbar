@@ -83,12 +83,36 @@ enum CalendarLogic {
     }
     /// The meeting to offer a "Join" button for: has a video link and is within `lead` seconds of starting, or is
     /// still running. If several qualify, the one whose start is closest to now.
-    static func joinCandidate(_ events: [UpcomingEvent], now: Date, lead: TimeInterval = 300) -> UpcomingEvent? {
-        events.filter { !$0.allDay && $0.joinURL != nil && $0.start.addingTimeInterval(-lead) <= now && $0.end > now }
+    /// Meetings in `dismissed` (joined from Cala or dismissed from the button's menu) are skipped.
+    static func joinCandidate(_ events: [UpcomingEvent], now: Date, lead: TimeInterval = 300,
+                              dismissed: Set<String> = JoinDismissals.shared.ids) -> UpcomingEvent? {
+        events.filter { !$0.allDay && $0.joinURL != nil && !dismissed.contains($0.id)
+                        && $0.start.addingTimeInterval(-lead) <= now && $0.end > now }
             .min { abs($0.start.timeIntervalSince(now)) < abs($1.start.timeIntervalSince(now)) }
     }
     static func nextID(_ events: [UpcomingEvent], now: Date) -> String? {
         events.first { !$0.allDay && $0.start > now }?.id
+    }
+}
+
+/// Meetings whose Join button should stay hidden: the owner already joined from Cala or dismissed it. Keyed by the
+/// occurrence id (calendar, event and start), so the next occurrence of a recurring meeting shows the button again.
+/// Kept across relaunches, capped to the most recent entries.
+final class JoinDismissals: ObservableObject {
+    static let shared = JoinDismissals()
+    private static let key = "calendarJoinDismissed"
+    @Published private(set) var ids: Set<String>
+    private var order: [String]
+
+    private init() {
+        order = UserDefaults.standard.stringArray(forKey: Self.key) ?? []
+        ids = Set(order)
+    }
+    func dismiss(_ id: String) {
+        guard !ids.contains(id) else { return }
+        order = Array((order + [id]).suffix(50))
+        ids = Set(order)
+        UserDefaults.standard.set(order, forKey: Self.key)
     }
 }
 

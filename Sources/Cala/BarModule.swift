@@ -718,8 +718,22 @@ final class BarController {
     func showTrayMenu(_ id: String, bar: Bar, at point: NSPoint? = nil) {
         guard isRunning, bars.contains(where: { $0 === bar }) else { return }
         closeFlyout()
-        let menu = TrayItems.info(id) == nil ? settingsMenu() : trayMenu(id)
+        let menu = id == trayJoin ? joinMenu() : TrayItems.info(id) == nil ? settingsMenu() : trayMenu(id)
         popUp(menu, x: point?.x ?? iconLeftX(bar, id), bar: bar, y: point?.y)
+    }
+
+    private func joinMenu() -> NSMenu {
+        let menu = NSMenu()
+        if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date()) {
+            menu.addItem(BlockItem(calendarText("Hide for this meeting", "Ocultar en esta reunión")) {
+                JoinDismissals.shared.dismiss(e.id)
+            })
+            menu.addItem(.separator())
+        }
+        menu.addItem(BlockItem(tx("Calendar settings…", "Configurar calendario…")) {
+            SettingsWindowController.shared.show(pane: .calendar)
+        })
+        return menu
     }
 
     private func trayMenu(_ id: String) -> NSMenu {

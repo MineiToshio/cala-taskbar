@@ -43,8 +43,14 @@ struct ServersPane: View {
                     empty
                 } else {
                     ScrollView {
-                        VStack(spacing: 1) {
-                            ForEach(ServersLogic.ordered(servers)) { row($0) }
+                        let ordered = ServersLogic.ordered(servers)
+                        let apps = ordered.filter(\.kind.web), databases = ordered.filter { !$0.kind.web }
+                        let both = !apps.isEmpty && !databases.isEmpty
+                        VStack(alignment: .leading, spacing: 1) {
+                            if both { caption(tx("Apps", "Apps"), first: true) }
+                            ForEach(apps) { row($0) }
+                            if both { caption(tx("Databases", "Bases de datos"), first: false) }
+                            ForEach(databases) { row($0) }
                         }
                         .padding(5).flyoutSection()
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -95,6 +101,13 @@ struct ServersPane: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity).padding(14).flyoutSection()
+    }
+
+    /// A quiet label between apps and databases, shown only when both are running.
+    private func caption(_ text: String, first: Bool) -> some View {
+        Text(text.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(0.4).flyoutTertiary()
+            .padding(.horizontal, 6).padding(.top, first ? 3 : 9).padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func rowMenu(_ server: LocalServer, visible: Bool) -> some View {

@@ -252,7 +252,20 @@ struct JoinPill: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject private var agenda = CalendarService.shared
     @ObservedObject private var store = ConfigStore.shared
+    @ObservedObject private var dismissals = JoinDismissals.shared
     @Environment(\.themeAccent) private var accent
+
+    /// Text on the accent fill: dark on light accents (Sunset, Lavender, Ocean, Midnight…), white on dark ones,
+    /// picked by WCAG relative luminance so the label always keeps its contrast whatever the theme.
+    private var label: Color {
+        guard let c = NSColor(accent).usingColorSpace(.sRGB) else { return .white }
+        func lin(_ v: CGFloat) -> CGFloat { v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        let l = 0.2126 * lin(c.redComponent) + 0.7152 * lin(c.greenComponent) + 0.0722 * lin(c.blueComponent)
+        // Contrast with white is 1.05/(l+0.05); with near-black it is (l+0.05)/0.056. White wins ties and any
+        // accent where it still reads well (≥ 4:1, e.g. the system blue), dark text takes the pale accents.
+        let onWhite = 1.05 / (l + 0.05), onDark = (l + 0.05) / 0.056
+        return onWhite >= 4 || onWhite >= onDark ? .white : Color(white: 0.07)
+    }
 
     private func subtitle(_ e: UpcomingEvent, _ now: Date) -> String {
         let title = e.title.count > 22 ? String(e.title.prefix(21)) + "…" : e.title
@@ -264,20 +277,21 @@ struct JoinPill: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 15)) { ctx in
             if store.config.calendarEnabled, store.config.calendarJoinEnabled,
-               let e = CalendarLogic.joinCandidate(agenda.events, now: ctx.date) {
+               let e = CalendarLogic.joinCandidate(agenda.events, now: ctx.date, dismissed: dismissals.ids) {
                 HStack(spacing: 7) {
                     Image(systemName: "video.fill").font(.system(size: 13))
                     VStack(alignment: .leading, spacing: 0) {
                         Text(calendarText("Join", "Unirse")).font(.system(size: 11.5, weight: .semibold))
-                        Text(subtitle(e, ctx.date)).font(.system(size: 9.5)).lineLimit(1).opacity(0.9)
+                        Text(subtitle(e, ctx.date)).font(.system(size: 9.5, weight: .medium)).lineLimit(1)
                     }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(label)
                 .padding(.horizontal, 11).padding(.vertical, 5)
                 .background(Capsule().fill(accent).opacity(model.trayHover == trayJoin ? 0.8 : 1))
                 .padding(.horizontal, 6)
                 .frame(maxHeight: .infinity)
                 .reportFrame(trayJoin)
+                .help(calendarText("Right-click to hide it for this meeting", "Clic derecho para ocultarlo en esta reunión"))
             }
         }
     }
@@ -391,7 +405,7 @@ struct TrayView: View {
             if let d = model.disk {
                 cell(nil, id: trayDisk, text: nil, custom: AnyView(VStack(spacing: 3) {
                     TrayGlyph(id: id, model: model)
-                    Text("\(d.freePercent)%").font(.system(size: 9.5, weight: .medium)).monospacedDigit()
+                    Text("\(d.freePercent)%").font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
                 }.foregroundStyle(diskTint(d))))
             }
         case trayDocker:
@@ -421,7 +435,7 @@ struct TrayView: View {
             if let b = model.batt {
                 cell(nil, id: trayBatt, text: nil, custom: AnyView(VStack(spacing: 3) {
                     TrayGlyph(id: id, model: model)
-                    Text("\(b.pct)%").font(.system(size: 9.5, weight: .medium))
+                    Text("\(b.pct)%").font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
                 }))
             }
         case trayWifi, trayBT, trayVol, trayUser, trayDownloads, trayTrash:
@@ -468,7 +482,7 @@ struct UsageTrayView: View {
                         VStack(spacing: 3) {
                             ProviderMark(provider: state.provider).frame(width: 14, height: 14)
                             Text(remaining.map { "\($0)%" } ?? tx("n/a", "n/d"))
-                                .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1)
+                                .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
                         }
                         .foregroundStyle(usageColor(remaining, dark: scheme == .dark))
                     }

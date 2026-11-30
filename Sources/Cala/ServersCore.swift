@@ -309,15 +309,13 @@ enum ServersLogic {
         return out.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
     }
 
-    /// Panel order: by name, so a project's app and its database sit together (the app first); servers that
-    /// belong to no project go last.
+    /// Panel order: apps first, then databases; newest first inside each, so the one you just started is on
+    /// top. Ties by port.
     static func ordered(_ servers: [LocalServer]) -> [LocalServer] {
         servers.sorted { a, b in
-            if (a.project == nil) != (b.project == nil) { return a.project != nil }
-            let byName = a.name.localizedStandardCompare(b.name)
-            if byName != .orderedSame { return byName == .orderedAscending }
             if a.kind.web != b.kind.web { return a.kind.web }
-            return a.port < b.port
+            let x = a.started ?? .distantPast, y = b.started ?? .distantPast
+            return x != y ? x > y : a.port < b.port
         }
     }
 

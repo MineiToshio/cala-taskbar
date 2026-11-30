@@ -17,7 +17,7 @@ struct TasksTrayGlyph: View {
                 Text("!").font(.system(size: 9.5, weight: .bold))
             } else if count > 0 {
                 Text(count > 99 ? "99+" : String(count))
-                    .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1)
+                    .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
             }
         }
         .accessibilityHidden(true)
