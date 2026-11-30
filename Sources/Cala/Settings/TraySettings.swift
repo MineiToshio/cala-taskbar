@@ -20,6 +20,17 @@ struct TrayPane: View {
                     "Arrastra desde el asa para ordenar los elementos o moverlos entre grupos."))
                 .font(.system(size: 11.5)).foregroundStyle(.secondary)
             itemList(groups)
+            Card {
+                SettingRow(title: tx("Icons per row in More", "Íconos por fila en Más"),
+                           caption: tx("The More panel is as wide as one row.", "El panel Más mide lo que una fila.")) {
+                    Stepper(value: $store.config.moreColumns, in: 3...10) {
+                        Text(verbatim: String(store.config.moreColumns)).font(.system(size: 13).monospacedDigit())
+                            .frame(minWidth: 18, alignment: .trailing)
+                    }
+                    .accessibilityLabel(tx("Icons per row in More", "Íconos por fila en Más"))
+                    .accessibilityValue(String(store.config.moreColumns))
+                }
+            }
             Button(tx("Reset order and placement…", "Restablecer orden y ubicación…")) { confirmReset = true }
                 .alert(tx("Reset tray order and placement?", "¿Restablecer orden y ubicación de la Bandeja?"), isPresented: $confirmReset) {
                     Button(tx("Reset", "Restablecer"), role: .destructive) {

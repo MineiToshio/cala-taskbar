@@ -90,6 +90,8 @@ struct Config: Codable, Equatable {
     var trayLayout: [String: String] = [:]
     /// Left-to-right order of the tray items.
     var trayOrder: [String] = []
+    /// Icons per row in the More panel (3–10). The panel is as wide as one row.
+    var moreColumns = 6
     var diskEnabled = true
     /// CPU / memory monitor in the tray with a "why is my Mac slow" panel.
     var monitorEnabled = true
@@ -109,7 +111,7 @@ struct Config: Codable, Equatable {
         case language
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
-        case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, monitorEnabled, monitorBarMetric, trayLayout, trayOrder
+        case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
         case dockBackupSaved, dockBackupAutohide, dockBackupDelay
         case dockOverridePending, dockBackupNoBouncingSaved, dockBackupNoBouncing
         case crashReports, relaunchOnCrash, updateChecks, updateAutoInstall, restartAdvice, menuBarHiddenIcons, menuBarIconBackupV2, hideMenuBar, restoreMenuBarOnQuit, menuBarBackupSaved, menuBarBackupOption, menuBarBackupHide, menuBarBackupFullscreen
@@ -194,6 +196,8 @@ extension Config {
         if !["cpu", "memory"].contains(monitorBarMetric) { monitorBarMetric = "cpu"; invalid = true }
         trayLayout = field([String: String].self, .trayLayout) ?? trayLayout
         trayOrder = field([String].self, .trayOrder) ?? trayOrder
+        moreColumns = field(Int.self, .moreColumns) ?? moreColumns
+        if !(3...10).contains(moreColumns) { moreColumns = 6; invalid = true }
         diskFolders = field([String].self, .diskFolders) ?? diskFolders
         calendarEnabled = field(Bool.self, .calendarEnabled) ?? calendarEnabled
         calendarJoinEnabled = field(Bool.self, .calendarJoinEnabled) ?? calendarJoinEnabled

@@ -144,7 +144,9 @@ struct FlyoutView: View {
         }
     }
 
-    private var paneWidth: CGFloat {
+    /// nil lets the panel fit its content (More is as wide as one row of icons).
+    private var paneWidth: CGFloat? {
+        if fm.kind == trayMore { return nil }
         if fm.kind == traySystem { return CGFloat(SystemPanelLayout.width) }
         return fm.kind.hasPrefix("__t_usage_") || [trayClock, trayDisk, trayDocker, trayServers, trayMail, trayTasks].contains(fm.kind) ? 380 : 316
     }

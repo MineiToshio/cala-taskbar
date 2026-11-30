@@ -352,65 +352,36 @@ struct TrayMoreCells: View {
     @State private var hover: String?
 
     var body: some View {
-        TrayFlowLayout {
-            ForEach(ids, id: \.self) { id in
-                let title = trayItemTitle(id) ?? TrayItems.info(id)?.title ?? ""
-                Button {
-                    fm.fromMore = true; fm.kind = id; fm.token += 1
-                } label: {
-                    TrayItemFace(id: id, model: model)
-                        .foregroundStyle(.primary.opacity(0.85))
-                        .padding(.horizontal, id == trayUsage ? 9 : 8)
-                        .frame(height: store.barHeight)
-                        .background(TrayHighlight(hovering: hover == id))
-                        .contentShape(Rectangle())
+        let columns = max(1, store.config.moreColumns)
+        let rows = stride(from: 0, to: ids.count, by: columns).map { Array(ids[$0..<min($0 + columns, ids.count)]) }
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(rows, id: \.self) { row in
+                HStack(spacing: 0) {
+                    ForEach(row, id: \.self) { cell($0) }
                 }
-                .buttonStyle(.plain)
-                .help(title)
-                .accessibilityLabel(title)
-                .onHover { hover = $0 ? id : (hover == id ? nil : hover) }
-                .reportFrame(id, in: "flyout")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    private func cell(_ id: String) -> some View {
+        let title = trayItemTitle(id) ?? TrayItems.info(id)?.title ?? ""
+        return Button {
+            fm.fromMore = true; fm.kind = id; fm.token += 1
+        } label: {
+            TrayItemFace(id: id, model: model)
+                .foregroundStyle(.primary.opacity(0.85))
+                .padding(.horizontal, id == trayUsage ? 9 : 8)
+                .frame(height: store.barHeight)
+                .background(TrayHighlight(hovering: hover == id))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .onHover { hover = $0 ? id : (hover == id ? nil : hover) }
+        .reportFrame(id, in: "flyout")
+    }
 }
 
-/// Left-to-right rows that wrap, like the bar's tray when it runs out of room.
-struct TrayFlowLayout: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
-        return CGSize(width: rows.map(\.width).max() ?? 0, height: rows.reduce(0) { $0 + $1.height })
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for row in arrange(width: bounds.width, subviews: subviews) {
-            var x = bounds.minX
-            for index in row.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
-                subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-                x += size.width
-            }
-            y += row.height
-        }
-    }
-
-    private func arrange(width: CGFloat, subviews: Subviews) -> [(indices: [Int], width: CGFloat, height: CGFloat)] {
-        var rows: [(indices: [Int], width: CGFloat, height: CGFloat)] = []
-        var current: (indices: [Int], width: CGFloat, height: CGFloat) = ([], 0, 0)
-        for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
-            if !current.indices.isEmpty, current.width + size.width > width {
-                rows.append(current)
-                current = ([], 0, 0)
-            }
-            current.indices.append(index)
-            current.width += size.width
-            current.height = max(current.height, size.height)
-        }
-        if !current.indices.isEmpty { rows.append(current) }
-        return rows
-    }
-}
 
