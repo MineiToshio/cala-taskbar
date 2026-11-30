@@ -20,6 +20,7 @@ final class FlyoutModel: ObservableObject {
     /// The More icon under the pointer. The bar's tick sets it, as it does for the bar's own icons: SwiftUI hover
     /// lags in a panel of an app that is not active.
     @Published var moreHover: String?
+    @Published var moreMenuItem: String?
 }
 
 struct Row: View {
@@ -137,7 +138,7 @@ struct FlyoutView: View {
         .buttonStyle(.automaticPointer)
         .padding(18)
         .frame(width: readingMail ? fm.mailReaderSize.width : paneWidth)
-        .frame(minHeight: fm.kind == trayMail ? 0 : fm.minHeight, alignment: .top)
+        .frame(minHeight: fm.kind == trayMail || fm.kind == trayMore ? 0 : fm.minHeight, alignment: .top)
         .flyoutControls()
         .themedPanel()
         .fixedSize()
@@ -325,6 +326,8 @@ final class FlyoutPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown || (event.type == .keyDown && event.keyCode == 53),
+           MenuTracking.ownsInput(at: event.timestamp) { return }
         if event.isSecondaryPress, trayContextMenu?(event) == true { return }
         if event.type == .keyDown, event.keyCode == 53 {
             if goBack?() == true { return }
@@ -338,6 +341,7 @@ final class FlyoutPanel: NSPanel {
 final class FlyoutController {
     let panel: NSPanel
     let fm = FlyoutModel()
+    private let model: TaskbarModel
     private var host: NSHostingView<FlyoutView>!
     private var barTop: CGFloat = 0
     private var centerX: CGFloat = 0
@@ -351,8 +355,10 @@ final class FlyoutController {
     private var kindObserver: AnyCancellable?
     private var isRunning = true
     private var refitQueued = false
+    private var refitDeferred = false
 
-    init(model: TaskbarModel, onTrayContextMenu: @escaping (String, NSPoint) -> Void) {
+    init(model: TaskbarModel, onTrayContextMenu: @escaping (FlyoutController, String, NSEvent) -> Void) {
+        self.model = model
         let flyoutPanel = FlyoutPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel = flyoutPanel
         flyoutPanel.goBack = { [weak fm] in
@@ -368,7 +374,7 @@ final class FlyoutController {
         flyoutPanel.dismiss = { [weak self] in self?.hide() }
         flyoutPanel.trayContextMenu = { [weak self] event in
             guard let self, let id = self.trayItem(at: event.locationInWindow) else { return false }
-            onTrayContextMenu(id, self.panel.convertPoint(toScreen: event.locationInWindow))
+            onTrayContextMenu(self, id, event)
             return true
         }
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
@@ -411,9 +417,11 @@ final class FlyoutController {
     /// The pointer leaving never closes it. The monitors live only while the panel is open, so they cannot leak.
     private func installMonitors() {
         guard globalMonitor == nil, localMonitor == nil else { return }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self, self.panel.isVisible, !self.panel.frame.contains(NSEvent.mouseLocation) else { return }
-            self.hide()
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, !self.panel.frame.contains(NSEvent.mouseLocation) else { return }
+            if PanelPolicy.pressClosesPanel(panelOpen: self.panel.isVisible, trackingContextMenu: MenuTracking.ownsInput(at: event.timestamp), .elsewhere) {
+                self.hide()
+            }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
             guard let self, self.panel.isVisible else { return e }
@@ -425,7 +433,9 @@ final class FlyoutController {
             else if let w = e.window as? NSPanel, w.level == .statusBar { kind = .onBar }
             else if let w = e.window, w.level.rawValue >= NSWindow.Level.popUpMenu.rawValue { kind = .onMenu }
             else { kind = .elsewhere }
-            if PanelPolicy.pressClosesPanel(panelOpen: true, kind) { self.hide() }
+            if PanelPolicy.pressClosesPanel(panelOpen: true, trackingContextMenu: MenuTracking.ownsInput(at: e.timestamp), kind) {
+                self.hide()
+            }
             return e
         }
     }
@@ -438,6 +448,20 @@ final class FlyoutController {
 
     var isVisible: Bool { panel.isVisible }
     var kind: String { fm.kind }
+    private var moreItems: [String] { model.availableMoreItems(in: ConfigStore.shared.config) }
+
+    /// Returns true when the menu's placement action emptied More and the bar should close it.
+    func finishMoreMenu() -> Bool {
+        guard fm.moreMenuItem != nil else { return false }
+        fm.moreMenuItem = nil
+        guard isVisible, kind == trayMore else { return false }
+        switch PanelPolicy.moreMenuResult(items: moreItems, refitDeferred: refitDeferred) {
+        case .close: return true
+        case .refit: refit()
+        case .keep: break
+        }
+        return false
+    }
 
     private func trayItem(at windowPoint: NSPoint) -> String? {
         guard panel.isVisible, kind == trayMore, let host else { return nil }
@@ -453,7 +477,7 @@ final class FlyoutController {
         return trayItem(at: panel.convertPoint(fromScreen: p))
     }
 
-        func contains(_ p: NSPoint) -> Bool {
+    func contains(_ p: NSPoint) -> Bool {
         guard panel.isVisible else { return false }
         if p == pointerAfterMailReader { return true }
         pointerAfterMailReader = nil
@@ -475,16 +499,31 @@ final class FlyoutController {
         fm.fromMore = false
         fm.minHeight = 0
         fm.kind = kind; fm.token += 1
-        refit()
+        fm.moreMenuItem = nil
+        fit()
         panel.makeKeyAndOrderFront(nil)
         installMonitors()
     }
 
     func refit() {
+        guard isVisible else { return }
+        if MenuTracking.isTracking || fm.moreMenuItem != nil {
+            refitDeferred = true
+            return
+        }
+        fit()
+    }
+
+    func resumeDeferredRefit() {
+        if refitDeferred && fm.moreMenuItem == nil { refit() }
+    }
+
+    private func fit() {
         guard isRunning, let host else { return }
+        refitDeferred = false
         host.layoutSubtreeIfNeeded()
         let s = host.fittingSize
-        if fm.kind != trayMail && s.height > fm.minHeight { fm.minHeight = s.height }
+        if fm.kind != trayMail && fm.kind != trayMore && s.height > fm.minHeight { fm.minHeight = s.height }
         var x = centerX - s.width / 2
         x = max(screenFrame.minX + 8, min(x, screenFrame.maxX - s.width - 8))
         let r = NSRect(x: x, y: barTop + 6, width: s.width, height: s.height)
@@ -508,6 +547,8 @@ final class FlyoutController {
         fm.dockerConfirmation = nil
         trayFrames = [:]
         fm.moreHover = nil
+        fm.moreMenuItem = nil
+        refitDeferred = false
         FlyoutPointer.over = nil
         FlyoutPointer.grabbing = false
         removeMonitors()

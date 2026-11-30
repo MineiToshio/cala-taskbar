@@ -39,6 +39,7 @@ final class AppAttention: ObservableObject {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now(), repeating: 0.3, leeway: .milliseconds(50))
         t.setEventHandler { [weak self] in
+            guard !MenuTracking.isTracking else { return }
             let wanting = Self.wanting(spi)
             DispatchQueue.main.async { self?.publish(wanting, gen: gen) }
         }
@@ -94,7 +95,7 @@ final class AppAttention: ObservableObject {
     }
 
     private func publish(_ wanting: Set<pid_t>, gen: Int) {
-        guard gen == generation else { return }
+        guard gen == generation, !MenuTracking.isTracking else { return }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let next = AttentionCue.update(&cue, wanting: wanting, frontmost: front, now: ProcessInfo.processInfo.systemUptime)
         guard next != pids else { return }

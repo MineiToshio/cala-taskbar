@@ -35,6 +35,7 @@ final class AttentionEdgeCue {
     }
 
     private func refresh() {
+        guard !MenuTracking.isTracking else { return }
         let next = AppAttention.shared.pids.isEmpty ? [] : targets()
         if next != shown { show(next) }
     }

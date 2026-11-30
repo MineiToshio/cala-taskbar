@@ -7,9 +7,14 @@ extension Notification.Name {
 }
 
 extension TaskbarModel {
+    func availableMoreItems(in config: Config) -> [String] {
+        config.moreTrayIDs.filter(trayAvailable)
+    }
+
     /// Whether a tray item has anything to show on this Mac right now.
     func trayAvailable(_ id: String) -> Bool {
         switch id {
+        case trayMail: return MainActor.assumeIsolated { !MailService.shared.accounts.isEmpty }
         case trayKB: return !kbCode.isEmpty
         case trayBright: return hasBright
         case trayDisk: return disk != nil
@@ -117,13 +122,7 @@ struct MorePane: View {
     @ObservedObject private var projects = ProjectsService.shared
 
     var body: some View {
-        let ids = store.config.moreTrayIDs.filter {
-            switch $0 {
-            case trayDocker: docker.available
-            case trayProjects: projects.available
-            default: model.trayAvailable($0)
-            }
-        }
+        let ids = model.availableMoreItems(in: store.config)
         VStack(alignment: .leading, spacing: 12) {
             Header(title: tx("More", "Más"))
             if ids.isEmpty {
@@ -359,7 +358,6 @@ struct TrayMoreCells: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var projects = ProjectsService.shared
-    @State private var hover: String?
     /// While an icon is dragged: it and the order the grid previews.
     @State private var dragged: String?
     @State private var dragOrder: [String]?
@@ -454,7 +452,7 @@ struct TrayMoreCells: View {
             TrayItemFace(id: id, model: model, slot: Self.slot)
                 .foregroundStyle(.primary.opacity(0.85))
                 .frame(width: CGFloat(span(id)) * Self.slot, height: store.barHeight)
-                .background(TrayHighlight(hovering: lifted || (dragged == nil && fm.moreHover == id)))
+                .background(TrayHighlight(hovering: lifted || (dragged == nil && (fm.moreMenuItem ?? fm.moreHover) == id)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

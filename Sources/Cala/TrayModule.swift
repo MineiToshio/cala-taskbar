@@ -210,9 +210,9 @@ final class TrayModule: CalaModule {
             }
             return
         }
-        let flyout = self.flyout ?? FlyoutController(model: controller.model) { [weak controller] id, point in
+        let flyout = self.flyout ?? FlyoutController(model: controller.model) { [weak controller] flyout, id, event in
             guard let controller, let bar = controller.flyoutBar else { return }
-            controller.showTrayMenu(id, bar: bar, at: point)
+            controller.showTrayMenu(id, bar: bar, event: event, from: flyout)
         }
         self.flyout = flyout
         if flyout.isVisible && flyout.kind == id { controller.closeFlyout(); return }

@@ -2,7 +2,8 @@ import Foundation
 
 /// The one rule for how an open tray panel and the auto-hiding bar interact. Pure on purpose: no AppKit, so
 /// `scripts/check-rules.sh` can run it. A panel opened with a click is never closed by the pointer leaving; only a
-/// click outside, Esc or the same tray item again closes it (see FlyoutController).
+/// click outside, Esc or the same tray item again closes it (see FlyoutController). When a context menu is open,
+/// its dismissal press belongs to the menu. A placement action can also close More by emptying the grid.
 enum PanelPolicy {
     /// What a mouse press means for an open panel.
     enum Press {
@@ -25,7 +26,17 @@ enum PanelPolicy {
     }
 
     /// Whether a mouse press closes the open panel.
-    static func pressClosesPanel(panelOpen: Bool, _ press: Press) -> Bool {
-        panelOpen && press == .elsewhere
+    static func pressClosesPanel(panelOpen: Bool, trackingContextMenu: Bool = false, _ press: Press) -> Bool {
+        panelOpen && !trackingContextMenu && press == .elsewhere
+    }
+
+    enum MoreMenuResult: Equatable {
+        case keep, refit, close
+    }
+
+    /// More follows its content size. Flush a size change held during tracking once the menu returns.
+    static func moreMenuResult(items: [String], refitDeferred: Bool) -> MoreMenuResult {
+        if items.isEmpty { return .close }
+        return refitDeferred ? .refit : .keep
     }
 }

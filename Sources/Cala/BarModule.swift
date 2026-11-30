@@ -244,7 +244,7 @@ final class BarController {
     /// CG uses global display coordinates with the origin at the top-left and y growing downward, so a positive
     /// deltaY is a move DOWN. It is the device delta, so it keeps reporting while the cursor is clamped at the edge.
     private func noteMove(_ e: NSEvent) {
-        guard isRunning, store.config.autoHide else { return }
+        guard isRunning, store.config.autoHide, !MenuTracking.isTracking else { return }
         let m = NSEvent.mouseLocation
         let buttons = NSEvent.pressedMouseButtons
         let now = ProcessInfo.processInfo.systemUptime // one clock with the polls (see notePress)
@@ -264,6 +264,7 @@ final class BarController {
         addMonitor([.leftMouseDown, .rightMouseDown]) { [weak self] e in
             self?.notePress(e)
             guard let self, let bar = self.bars.first(where: { $0.panel === e.window }) else { return e }
+            guard !MenuTracking.ownsInput(at: e.timestamp) else { return e }
             // Pressing the bar means it is in use: it gets the normal hide delay, not the quick one.
             bar.edge.engaged = true
             if e.type == .leftMouseDown, !e.isSecondaryPress, self.beginIconPress(e) { return nil }
@@ -410,10 +411,6 @@ final class BarController {
         LaunchFeedback.shared.play(item, center: center, size: CGFloat(store.config.iconSize))
     }
 
-    func iconLeftX(_ b: Bar, _ id: String) -> CGFloat {
-        b.panel.frame.minX + (b.frames[id]?.minX ?? 0)
-    }
-
     private struct IconPress {
         static let threshold: CGFloat = 5
         let id: String
@@ -471,8 +468,8 @@ final class BarController {
         return Set(currentOrder) == Set(order) ? drag.restingCenter(in: order) : nil
     }
 
-    func tick() {
-        guard isRunning else { return }
+    private func tick() {
+        guard isRunning, !MenuTracking.isTracking else { return }
         let m = NSEvent.mouseLocation
         let flyout = tray?.flyout
         let overFlyout = flyout?.contains(m) == true
@@ -593,6 +590,7 @@ final class BarController {
                     DispatchQueue.main.async {
                         guard let self, self.isRunning else { return }
                         self.windowsInFlight = false
+                        guard !MenuTracking.isTracking else { return }
                         if self.model.windowless != windowless { self.model.windowless = windowless }
                     }
                 }
@@ -604,6 +602,7 @@ final class BarController {
                     DispatchQueue.main.async {
                         guard let self, self.isRunning else { return }
                         self.badgesInFlight = false
+                        guard !MenuTracking.isTracking else { return }
                         if self.model.badges != b { self.model.badges = b }
                     }
                 }
@@ -620,7 +619,7 @@ final class BarController {
         }
         preview.hide()
         if let id, id.hasPrefix("__t_") {
-            if e.isSecondaryPress { showTrayMenu(id, bar: bar) }
+            if e.isSecondaryPress { showTrayMenu(id, bar: bar, event: e) }
             else { trayClick(id, bar: bar) }
             return
         }
@@ -628,7 +627,8 @@ final class BarController {
         let item = model.items.first { $0.id == id }
         if e.isSecondaryPress {
             let menu = item.map(itemMenu) ?? settingsMenu()
-            popUp(menu, x: id.map { iconLeftX(bar, $0) } ?? point.x, bar: bar)
+            popUpContextMenu(menu, event: e, view: bar.panel.contentView, origin: "bar")
+            bar.lastInside = ProcessInfo.processInfo.systemUptime
         } else if id == updateID {
             UpdateWindowController.shared.show()
         } else if id == deskID {
@@ -727,16 +727,39 @@ final class BarController {
         }
     }
 
-    func popUp(_ menu: NSMenu, x: CGFloat, bar: Bar, y: CGFloat? = nil) {
-        let top = y ?? (barFrame(bar, hidden: false).maxY + menu.size.height + 4)
-        menu.popUp(positioning: nil, at: NSPoint(x: x, y: top), in: nil)
+    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: String) {
+        guard let view, let sourceWindow = view.window, sourceWindow === event.window else { return }
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        MenuTracking.withMenu(origin: origin, eventTime: event.timestamp) {
+            NSMenu.popUpContextMenu(menu, with: event, for: view)
+        }
+        tray?.flyout?.resumeDeferredRefit()
     }
 
-    func showTrayMenu(_ id: String, bar: Bar, at point: NSPoint? = nil) {
-        guard isRunning, bars.contains(where: { $0 === bar }) else { return }
-        closeFlyout()
-        let menu = id == trayJoin ? joinMenu() : TrayItems.info(id) == nil ? settingsMenu() : trayMenu(id)
-        popUp(menu, x: point?.x ?? iconLeftX(bar, id), bar: bar, y: point?.y)
+    func showTrayMenu(_ id: String, bar: Bar, event: NSEvent, from flyout: FlyoutController? = nil) {
+        guard isRunning, !MenuTracking.isTracking, bars.contains(where: { $0 === bar }) else { return }
+        let previousHover = model.trayHover
+        if let flyout {
+            flyout.fm.moreMenuItem = id
+        } else {
+            closeFlyout()
+            model.trayHover = id
+        }
+
+        // Apply placement only once AppKit has finished tracking, so the source grid stays put throughout.
+        var destination: TrayPlace?
+        let menu = id == trayJoin ? joinMenu() : TrayItems.info(id) == nil ? settingsMenu()
+            : trayMenu(id) { destination = $0 }
+        let view = flyout == nil ? bar.panel.contentView : flyout?.panel.contentView
+        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? "bar" : "more")
+        bar.lastInside = ProcessInfo.processInfo.systemUptime
+        if let destination { moveTrayItem(id, to: destination) }
+        if let flyout {
+            if flyout.finishMoreMenu() { closeFlyout() }
+        } else if isRunning {
+            model.trayHover = previousHover
+        }
     }
 
     private func joinMenu() -> NSMenu {
@@ -753,7 +776,7 @@ final class BarController {
         return menu
     }
 
-    private func trayMenu(_ id: String) -> NSMenu {
+    private func trayMenu(_ id: String, move: @escaping (TrayPlace) -> Void) -> NSMenu {
         let menu = NSMenu()
         for place in store.config.place(id).menuDestinations {
             let title: String
@@ -762,10 +785,11 @@ final class BarController {
             case .more: title = tx("Move to More", "Mover a Más")
             case .hidden: title = tx("Hide", "Ocultar")
             }
-            menu.addItem(BlockItem(title) { [weak self] in self?.moveTrayItem(id, to: place) })
+            menu.addItem(BlockItem(title) { move(place) })
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
-        menu.addItem(BlockItem(tx("Tray settings…", "Configurar bandeja…")) {
+        menu.addItem(BlockItem(tx("Tray settings…", "Configurar bandeja…")) { [weak self] in
+            self?.closeFlyout()
             SettingsWindowController.shared.show(pane: .tray)
         })
         return menu

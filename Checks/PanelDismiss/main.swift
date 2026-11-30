@@ -25,5 +25,29 @@ check(!PanelPolicy.pressClosesPanel(panelOpen: true, .onBar), "bar press left to
 check(!PanelPolicy.pressClosesPanel(panelOpen: true, .onMenu), "menu press keeps")
 check(!PanelPolicy.pressClosesPanel(panelOpen: false, .elsewhere), "nothing open")
 
+// The press that cancels the More menu belongs to the menu, even outside the panel.
+check(!PanelPolicy.pressClosesPanel(panelOpen: true, trackingContextMenu: true, .elsewhere), "outside press during tracking keeps More")
+check(!PanelPolicy.pressClosesPanel(panelOpen: true, trackingContextMenu: true, .onMenu), "selecting a menu item keeps More during tracking")
+check(PanelPolicy.pressClosesPanel(panelOpen: true, trackingContextMenu: false, .elsewhere), "a subsequent outside press closes More")
+check(PanelPolicy.moreMenuResult(items: ["wifi", "battery"], refitDeferred: false) == .keep, "cancelling keeps the grid")
+check(PanelPolicy.moreMenuResult(items: ["battery"], refitDeferred: false) == .keep, "unchanged dimensions need no refit")
+check(PanelPolicy.moreMenuResult(items: ["battery"], refitDeferred: true) == .refit, "a pending size change refits More")
+check(PanelPolicy.moreMenuResult(items: [], refitDeferred: true) == .close, "moving the last visible item closes More")
+
+let click = ProcessInfo.processInfo.systemUptime
+var dismissal = click
+check(!MenuTracking.isTracking, "bar work starts enabled")
+MenuTracking.withMenu(origin: "more", eventTime: click) {
+    check(MenuTracking.isTracking, "bar work pauses inside the popup")
+    MenuTracking.withMenu(origin: "bar", eventTime: click) {
+        check(MenuTracking.isTracking, "nested menu keeps the pause")
+    }
+    check(MenuTracking.isTracking, "closing the nested menu keeps its parent paused")
+    dismissal = ProcessInfo.processInfo.systemUptime
+}
+check(!MenuTracking.isTracking, "bar work resumes on return")
+check(MenuTracking.ownsInput(at: dismissal), "late delivery of the dismissal still belongs to the menu")
+check(!MenuTracking.ownsInput(at: ProcessInfo.processInfo.systemUptime.nextUp), "the next press belongs to the panel")
+
 if failures > 0 { print("\(failures) panel policy check(s) failed"); exit(1) }
 print("panel policy checks passed")

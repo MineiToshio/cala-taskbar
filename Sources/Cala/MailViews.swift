@@ -32,17 +32,9 @@ struct MailOverflowPane: View {
     @ObservedObject private var service = MailService.shared
     @ObservedObject private var docker = DockerService.shared
     @ObservedObject private var projects = ProjectsService.shared
-    @State private var hover: String?
 
     var body: some View {
-        let ids = store.config.moreTrayIDs.filter {
-            switch $0 {
-            case trayMail: return !service.accounts.isEmpty
-            case trayDocker: return docker.available
-            case trayProjects: return projects.available
-            default: return model.trayAvailable($0)
-            }
-        }
+        let ids = model.availableMoreItems(in: store.config)
         if store.config.moreTrayIDs.contains(trayMail) {
             VStack(alignment: .leading, spacing: 12) {
                 Header(title: tx("More", "Más"))
