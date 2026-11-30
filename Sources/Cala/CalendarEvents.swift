@@ -149,8 +149,13 @@ final class CalendarService: ObservableObject {
         let run = UUID()
         runID = run
         for name in [Notification.Name.EKEventStoreChanged, NSApplication.didBecomeActiveNotification] {
-            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 guard let self, self.runID == run else { return }
+                // A tray context menu borrows activation; refreshing then would publish into the bar mid-menu.
+                if note.name == NSApplication.didBecomeActiveNotification, MenuTracking.isTracking {
+                    MenuTracking.noteSource("calendar.skippedActivation")
+                    return
+                }
                 self.refresh()
             })
         }

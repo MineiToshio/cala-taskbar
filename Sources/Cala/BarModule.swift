@@ -727,14 +727,54 @@ final class BarController {
         }
     }
 
-    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: String) {
+    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: String,
+                                  keepFocus: (() -> Bool)? = nil) {
         guard let view, let sourceWindow = view.window, sourceWindow === event.window else { return }
+        let beforePeek = preview.finishPeekBeforeMenu()
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
-        MenuTracking.withMenu(origin: origin, eventTime: event.timestamp) {
-            NSMenu.popUpContextMenu(menu, with: event, for: view)
+        let wasActive = NSApp.isActive
+        let previous = beforePeek ?? NSWorkspace.shared.frontmostApplication
+        let sourceWasKey = sourceWindow.isKeyWindow
+        let popup = {
+            MenuTracking.withMenu(origin: origin, eventTime: event.timestamp, wasActive: wasActive,
+                                  sourceWasKey: sourceWasKey) { probe in
+                // These menus are built once per click and have no other delegate.
+                menu.delegate = probe
+                defer { menu.delegate = nil }
+                NSMenu.popUpContextMenu(menu, with: event, for: view)
+            }
         }
+        if let keepFocus, let previous, !previous.isTerminated, previous != .current {
+            let focus = MenuFocus(activate: { NSApp.activate() }, calaIsFrontmost: {
+                NSApp.isActive && NSWorkspace.shared.frontmostApplication == .current
+            }, restore: { [weak sourceWindow] in
+                guard !previous.isTerminated else { return }
+                NSApp.yieldActivation(to: previous)
+                previous.activate(from: .current, options: [])
+                // Giving focus back takes key status from a nonactivating panel (More) that had it, and Esc
+                // closes More only while it is key. Take it back once the other app is in front.
+                if sourceWasKey, let sourceWindow { Self.restoreKey(sourceWindow, after: previous) }
+            })
+            focus.track(wasActive: wasActive, keepFocus: keepFocus, popup: popup)
+        } else {
+            popup()
+        }
+        model.resumeDeferredRebuild()
         tray?.flyout?.resumeDeferredRefit()
+    }
+
+    private static func restoreKey(_ window: NSWindow, after app: NSRunningApplication) {
+        let center = NSWorkspace.shared.notificationCenter
+        var token: NSObjectProtocol?
+        let finish = { if let t = token { center.removeObserver(t); token = nil } }
+        token = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak window] note in
+            let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard activated?.processIdentifier == app.processIdentifier else { return }
+            finish()
+            if let window, window.isVisible, !window.isKeyWindow { window.makeKey() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { finish() }
     }
 
     func showTrayMenu(_ id: String, bar: Bar, event: NSEvent, from flyout: FlyoutController? = nil) {
@@ -749,10 +789,23 @@ final class BarController {
 
         // Apply placement only once AppKit has finished tracking, so the source grid stays put throughout.
         var destination: TrayPlace?
-        let menu = id == trayJoin ? joinMenu() : TrayItems.info(id) == nil ? settingsMenu()
-            : trayMenu(id) { destination = $0 }
+        var settings: SettingsPane?
+        let menu: NSMenu
+        let placementOrJoin = id == trayJoin || TrayItems.info(id) != nil
+        if id == trayJoin {
+            menu = joinMenu { settings = .calendar }
+        } else if placementOrJoin {
+            menu = trayMenu(id, settings: { settings = .tray }, move: { destination = $0 })
+        } else {
+            menu = settingsMenu()
+        }
         let view = flyout == nil ? bar.panel.contentView : flyout?.panel.contentView
-        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? "bar" : "more")
+        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? "bar" : "more",
+                         keepFocus: placementOrJoin ? { settings != nil } : nil)
+        if let settings {
+            if settings == .tray { closeFlyout() }
+            SettingsWindowController.shared.show(pane: settings)
+        }
         bar.lastInside = ProcessInfo.processInfo.systemUptime
         if let destination { moveTrayItem(id, to: destination) }
         if let flyout {
@@ -762,7 +815,7 @@ final class BarController {
         }
     }
 
-    private func joinMenu() -> NSMenu {
+    private func joinMenu(settings: @escaping () -> Void) -> NSMenu {
         let menu = NSMenu()
         if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date()) {
             menu.addItem(BlockItem(calendarText("Hide for this meeting", "Ocultar en esta reunión")) {
@@ -770,13 +823,11 @@ final class BarController {
             })
             menu.addItem(.separator())
         }
-        menu.addItem(BlockItem(tx("Calendar settings…", "Configurar calendario…")) {
-            SettingsWindowController.shared.show(pane: .calendar)
-        })
+        menu.addItem(BlockItem(tx("Calendar settings…", "Configurar calendario…"), settings))
         return menu
     }
 
-    private func trayMenu(_ id: String, move: @escaping (TrayPlace) -> Void) -> NSMenu {
+    private func trayMenu(_ id: String, settings: @escaping () -> Void, move: @escaping (TrayPlace) -> Void) -> NSMenu {
         let menu = NSMenu()
         for place in store.config.place(id).menuDestinations {
             let title: String
@@ -788,10 +839,7 @@ final class BarController {
             menu.addItem(BlockItem(title) { move(place) })
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
-        menu.addItem(BlockItem(tx("Tray settings…", "Configurar bandeja…")) { [weak self] in
-            self?.closeFlyout()
-            SettingsWindowController.shared.show(pane: .tray)
-        })
+        menu.addItem(BlockItem(tx("Tray settings…", "Configurar bandeja…"), settings))
         return menu
     }
 

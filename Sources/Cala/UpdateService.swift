@@ -272,6 +272,7 @@ final class UpdateService: ObservableObject {
     func restartNow() { tryRestart(force: true) }
 
     private func tick() {
+        MenuTracking.noteSource("update.tick")
         guard let store, let site else { return }
         if pendingRestart {
             tryRestart()

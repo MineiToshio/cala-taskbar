@@ -83,3 +83,17 @@ Cala is distributed free and not notarized, so Gatekeeper blocks the first launc
 
 ## Cala froze at first launch (older builds)
 Builds before commit 3018657 could hang on a Mac where the Bluetooth permission had not been decided yet. Update to a current build.
+
+## Tray menu highlighting
+
+After closing a menu opened from the bar or More, run this in Terminal. The absolute path selects the macOS log utility in zsh.
+
+```sh
+/usr/bin/log show --last 30m --style compact --predicate 'subsystem == "local.cala" AND category == "MenuTracking"'
+```
+
+Each opening produces one notice. Compare a slow opening with a smooth one. `wasActive` and `sourceWasKey` describe the app and source window before the popup. `activeAtOpen` is sampled when AppKit opens the menu and `activeAtClose` when it closes. An activation request can still be pending at opening or macOS can decline it. [AppKit activation](https://developer.apple.com/documentation/appkit/nsapplication/activate%28%29)
+
+`highlights` counts native highlight callbacks, including changes from the keyboard and clearing the highlight. `movesAtHighlight` counts distinct mouse-moved events visible to Cala during those callbacks. AppKit can consume pointer events inside its tracking loop before local event monitors see them. [AppKit menu delegate](https://developer.apple.com/documentation/appkit/nsmenudelegate), [local event monitors](https://developer.apple.com/documentation/appkit/nsevent/addlocalmonitorforevents%28matching%3Ahandler%3A%29)
+
+`durationMs` includes time spent choosing. `longestMs`, `over16` and `over50` measure awake time per observed main-loop iteration, excluding waits for input. A zero `turns` count means no iterations were observed in the monitored modes. `longestSources` and `slowSources` count instrumented callbacks in the longest iteration and across iterations over 16 ms. A callback in the same iteration is a lead for investigation. A deferred rebuild or skipped poll records only the decision to postpone the work. Uninstrumented framework and app work can also contribute.

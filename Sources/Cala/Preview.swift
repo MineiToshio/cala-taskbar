@@ -186,6 +186,20 @@ final class PreviewController {
         }
     }
 
+    /// A pending peek restore would otherwise raise another app from inside the native menu loop.
+    func finishPeekBeforeMenu() -> NSRunningApplication? {
+        peekWork?.cancel()
+        restoreWork?.cancel()
+        guard let saved else { return nil }
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != saved.peekedPID,
+           front != saved.app {
+            commitPeek()
+            return front
+        }
+        restore()
+        return saved.app
+    }
+
     /// The user clicked a thumbnail: keep the peeked window.
     func commitPeek() {
         peekWork?.cancel(); restoreWork?.cancel()

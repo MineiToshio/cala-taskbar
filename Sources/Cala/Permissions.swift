@@ -124,7 +124,13 @@ final class PermissionCenter: NSObject, ObservableObject, CLLocationManagerDeleg
         watchers += 1
         refresh()
         guard timer == nil else { return }
-        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            if MenuTracking.isTracking {
+                MenuTracking.noteSource("permissions.skippedPoll")
+                return
+            }
+            self?.refresh()
+        }
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }

@@ -52,6 +52,7 @@ final class TaskbarModel: ObservableObject {
     let store: ConfigStore
     private let run: ModuleCancellation
     private var bag = Set<AnyCancellable>()
+    private var rebuildDeferred = false
     private var isRunning = true
     private var trayRunID: UUID?
     private var usageObserver: AnyCancellable?
@@ -157,9 +158,20 @@ final class TaskbarModel: ObservableObject {
         NSApp.windows.filter { !($0 is NSPanel) && $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized) }
     }
 
-    func rebuild() {
+    func resumeDeferredRebuild() {
+        if rebuildDeferred { rebuild() }
+    }
+
+    private func rebuild() {
         guard isRunning else { return }
-        frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        if MenuTracking.isTracking {
+            MenuTracking.noteSource("bar.rebuildDeferred")
+            rebuildDeferred = true
+            return
+        }
+        rebuildDeferred = false
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        if frontPID != pid { frontPID = pid }
         let me = ProcessInfo.processInfo.processIdentifier
         let running = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && $0.processIdentifier != me }

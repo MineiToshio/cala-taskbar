@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 var failures = 0
 func check(_ ok: Bool, _ name: String) {
@@ -37,9 +37,9 @@ check(PanelPolicy.moreMenuResult(items: [], refitDeferred: true) == .close, "mov
 let click = ProcessInfo.processInfo.systemUptime
 var dismissal = click
 check(!MenuTracking.isTracking, "bar work starts enabled")
-MenuTracking.withMenu(origin: "more", eventTime: click) {
+MenuTracking.withMenu(origin: "check.more", eventTime: click, wasActive: false, sourceWasKey: true) { _ in
     check(MenuTracking.isTracking, "bar work pauses inside the popup")
-    MenuTracking.withMenu(origin: "bar", eventTime: click) {
+    MenuTracking.withMenu(origin: "check.bar", eventTime: click, wasActive: false, sourceWasKey: true) { _ in
         check(MenuTracking.isTracking, "nested menu keeps the pause")
     }
     check(MenuTracking.isTracking, "closing the nested menu keeps its parent paused")
@@ -48,6 +48,56 @@ MenuTracking.withMenu(origin: "more", eventTime: click) {
 check(!MenuTracking.isTracking, "bar work resumes on return")
 check(MenuTracking.ownsInput(at: dismissal), "late delivery of the dismissal still belongs to the menu")
 check(!MenuTracking.ownsInput(at: ProcessInfo.processInfo.systemUptime.nextUp), "the next press belongs to the panel")
+
+// Exercise the same synchronous focus scope as the native popup without activating a real application.
+func focusEvents(active: Bool = false, settings: Bool = false, stillFrontmost: Bool = true,
+                 frontmostLater: Bool = false) -> [String] {
+    var events: [String] = []
+    var front = stillFrontmost
+    var focus = MenuFocus(activate: { events.append("activate") }, calaIsFrontmost: { front },
+                          restore: { events.append("restore") })
+    focus.later = { work in events.append("later"); front = frontmostLater; work() }
+    focus.track(wasActive: active, keepFocus: { settings }) { events.append("popup") }
+    return events
+}
+check(focusEvents() == ["activate", "popup", "restore"], "borrow focus before tracking and return it after dismissal")
+check(focusEvents(active: true) == ["popup"], "already active Cala keeps focus")
+check(focusEvents(settings: true) == ["activate", "popup"], "tray settings keeps focus")
+check(focusEvents(stillFrontmost: false) == ["activate", "popup", "later"], "switching apps while tracking wins")
+check(focusEvents(stillFrontmost: false, frontmostLater: true) == ["activate", "popup", "later", "restore"],
+      "an activation that lands after the menu closed is given back")
+
+var loop = MenuLoopStats()
+loop.wake(at: 0)
+loop.ran("timer")
+loop.sleep(at: 0.010)
+loop.wake(at: 5)
+loop.finish(at: 5.010)
+check(loop.over16 == 1 && loop.over50 == 0, "awake work on both sides of a five-second idle wait counts once")
+loop.wake(at: 5.010)
+loop.ran("callback")
+loop.ran("callback")
+loop.finish(at: 5.070)
+check(abs(loop.longest - 0.060) < 0.0001 && loop.over16 == 2 && loop.over50 == 1, "counts busy iterations without sleeping")
+check(loop.longestSources == ["callback": 2] && loop.slowSources == ["timer": 1, "callback": 2], "sources belong to the corresponding slow iterations")
+
+// Exercise the installed CF observers in the same nested run-loop mode without opening a window.
+let trackingMode = RunLoop.Mode.eventTracking
+var probe: MenuProbe?
+MenuTracking.withMenu(origin: "check.more", eventTime: click, wasActive: false, sourceWasKey: true) { session in
+    probe = session
+    let work = Timer(timeInterval: 0.01, repeats: false) { _ in
+        MenuTracking.noteSource("check.busy")
+        Thread.sleep(forTimeInterval: 0.06) // Simulate a blocking callback on the main thread.
+        CFRunLoopStop(CFRunLoopGetMain())
+    }
+    RunLoop.main.add(work, forMode: trackingMode)
+    CFRunLoopRunInMode(CFRunLoopMode(trackingMode.rawValue as CFString), 1, false)
+    work.invalidate()
+}
+check((probe?.loop.over50 ?? 0) > 0 && probe?.loop.slowSources["check.busy"] == 1,
+      "native event-tracking loop attributes a real 60 ms stall")
+check(!MenuTracking.isTracking, "nested native loop restored bar work")
 
 if failures > 0 { print("\(failures) panel policy check(s) failed"); exit(1) }
 print("panel policy checks passed")

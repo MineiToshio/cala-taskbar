@@ -99,6 +99,7 @@ final class ProjectsService: ObservableObject {
                 var vercelFresh: ProjectsScopes<ProjectDeployment>?
                 for await event in events {
                     guard !Task.isCancelled else { return }
+                    MenuTracking.noteSource("projects.result")
                     switch event {
                     case .github(let path, let result):
                         applyGitHub(result, path: path)
