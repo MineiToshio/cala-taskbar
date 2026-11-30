@@ -31,6 +31,7 @@ struct MailOverflowPane: View {
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var service = MailService.shared
     @ObservedObject private var docker = DockerService.shared
+    @ObservedObject private var projects = ProjectsService.shared
     @State private var hover: String?
 
     var body: some View {
@@ -38,6 +39,7 @@ struct MailOverflowPane: View {
             switch $0 {
             case trayMail: return !service.accounts.isEmpty
             case trayDocker: return docker.available
+            case trayProjects: return projects.available
             default: return model.trayAvailable($0)
             }
         }

@@ -1,14 +1,14 @@
 import SwiftUI
 
 enum SettingsDetail: String, Identifiable {
-    case cpuMemory, disk, mail, tasks, calendar, usage
+    case cpuMemory, disk, projects, mail, tasks, calendar, usage
 
     static let integrations: [Self] = [.mail, .tasks, .calendar, .usage]
     var id: String { rawValue }
 
     var home: SettingsPane {
         switch self {
-        case .cpuMemory, .disk: .tray
+        case .cpuMemory, .disk, .projects: .tray
         case .mail, .tasks, .calendar, .usage: .integrations
         }
     }
@@ -17,6 +17,7 @@ enum SettingsDetail: String, Identifiable {
         switch self {
         case .cpuMemory: tx("CPU and memory", "CPU y memoria")
         case .disk: tx("Disk", "Disco")
+        case .projects: tx("Projects", "Proyectos")
         case .mail: tx("Mail", "Correo")
         case .tasks: tx("Tasks", "Tareas")
         case .calendar: tx("Calendar", "Calendario")
@@ -28,6 +29,7 @@ enum SettingsDetail: String, Identifiable {
         switch self {
         case .cpuMemory: "cpu"
         case .disk: "internaldrive"
+        case .projects: "chevron.left.forwardslash.chevron.right"
         case .mail: "envelope.fill"
         case .tasks: "checklist"
         case .calendar: "calendar"
@@ -41,7 +43,7 @@ enum SettingsDetail: String, Identifiable {
         case .tasks: tx("Google Tasks lists in the tray", "Listas de Google Tasks en la bandeja")
         case .calendar: tx("Upcoming events in the taskbar clock", "Próximos eventos en el reloj de la barra")
         case .usage: tx("Local sessions and quota alerts", "Sesiones locales y alertas de cuota")
-        case .cpuMemory, .disk: ""
+        case .cpuMemory, .disk, .projects: ""
         }
     }
 
@@ -57,7 +59,7 @@ enum SettingsDetail: String, Identifiable {
             tx("Upcoming events from the calendars in the taskbar clock.", "Próximos eventos de los calendarios del reloj de la barra de tareas.")
         case .usage:
             tx("Claude and Codex plan usage in one tray control.", "El uso de tus planes de Claude y Codex en un solo control de la bandeja.")
-        case .cpuMemory, .disk: nil
+        case .cpuMemory, .disk, .projects: nil
         }
     }
 }
@@ -127,6 +129,7 @@ struct SettingsDetailPage: View {
         switch detail {
         case .cpuMemory: CPUSettingsPane(store: store)
         case .disk: Card { DiskFolderSettings(store: store).padding(16) }
+        case .projects: ProjectsSettingsPane(store: store)
         case .mail: MailSettingsPane(service: snapshot?.mail ?? MailService.shared)
         case .tasks: TasksSettingsPane(service: TasksService.shared)
         case .calendar: CalendarSettingsPane(store: store)

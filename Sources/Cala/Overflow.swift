@@ -14,6 +14,7 @@ extension TaskbarModel {
         case trayBright: return hasBright
         case trayDisk: return disk != nil
         case trayDocker: return MainActor.assumeIsolated { DockerService.shared.available }
+        case trayProjects: return MainActor.assumeIsolated { ProjectsService.shared.available }
         case trayTasks: return MainActor.assumeIsolated { TasksService.shared.hasAccount }
         case trayBatt: return batt != nil
         case trayUsage: return usage.contains(where: \.available)
@@ -87,6 +88,8 @@ private func trayGlyphContent(id: String, model: TaskbarModel?) -> some View {
             Image(systemName: "checklist").font(.system(size: 14))
         case trayServers:
             Image(systemName: "server.rack").font(.system(size: 13))
+        case trayProjects:
+            Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 14))
         case trayBatt:
             Image(systemName: model?.batt.map(TaskbarModel.batterySymbol) ?? "battery.100").font(.system(size: 14))
         case trayUser:
@@ -111,9 +114,16 @@ struct MorePane: View {
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var docker = DockerService.shared
     @ObservedObject private var servers = ServersService.shared
+    @ObservedObject private var projects = ProjectsService.shared
 
     var body: some View {
-        let ids = store.config.moreTrayIDs.filter { $0 == trayDocker ? docker.available : model.trayAvailable($0) }
+        let ids = store.config.moreTrayIDs.filter {
+            switch $0 {
+            case trayDocker: docker.available
+            case trayProjects: projects.available
+            default: model.trayAvailable($0)
+            }
+        }
         VStack(alignment: .leading, spacing: 12) {
             Header(title: tx("More", "Más"))
             if ids.isEmpty {
@@ -348,6 +358,7 @@ struct TrayMoreCells: View {
     @ObservedObject var fm: FlyoutModel
     @ObservedObject var model: TaskbarModel
     @ObservedObject private var store = ConfigStore.shared
+    @ObservedObject private var projects = ProjectsService.shared
     @State private var hover: String?
     /// While an icon is dragged: it and the order the grid previews.
     @State private var dragged: String?

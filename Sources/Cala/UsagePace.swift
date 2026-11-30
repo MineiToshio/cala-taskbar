@@ -77,7 +77,7 @@ struct UsageWindowObservation: Codable {
 }
 
 /// Coordinates learned quota forecasts. State and cache access stay on main; snapshots and replay run on a worker.
-final class UsagePace: NSObject, UNUserNotificationCenterDelegate {
+final class UsagePace {
     static let shared = UsagePace()
 
     struct Line {
@@ -182,7 +182,6 @@ final class UsagePace: NSObject, UNUserNotificationCenterDelegate {
     private var run: ModuleCancellation?
     private var pendingAlerts = Set<String>()
     private let firedKey = "usageAlertResetDates"
-    private var canNotify: Bool { Bundle.main.bundleURL.pathExtension == "app" }
 
     func start(store: ConfigStore) {
         guard self.store == nil else { return }
@@ -199,7 +198,6 @@ final class UsagePace: NSObject, UNUserNotificationCenterDelegate {
                 self.legacyHistory = UsageLegacyHistory(url: url, now: Date())
             }
         }
-        if canNotify { UNUserNotificationCenter.current().delegate = self }
 
         let service = UsageService.shared
         service.quotaEvents.receive(on: DispatchQueue.main).sink { [weak self] event in
@@ -237,10 +235,6 @@ final class UsagePace: NSObject, UNUserNotificationCenterDelegate {
         states.removeAll()
         sleeping = false
         refreshedAfter = .distantPast
-        if canNotify {
-            let center = UNUserNotificationCenter.current()
-            if center.delegate === self { center.delegate = nil }
-        }
         store = nil
     }
 
@@ -696,38 +690,58 @@ final class UsagePace: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func fire(_ context: AlertContext, kind: String, title: String, body: String, stillValid: @escaping () -> Bool) {
-        guard canNotify, let run, store?.config.usageAlertsEnabled == true else { return }
+        guard CalaNotifications.available, let run, store?.config.usageAlertsEnabled == true else { return }
         let defaults = UserDefaults.standard
         let id = context.id(kind)
         let fired = defaults.dictionary(forKey: firedKey) as? [String: Double] ?? [:]
         guard !context.wasFired(kind, recorded: fired), pendingAlerts.insert(id).inserted else { return }
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { [weak self] settings in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                guard !run.isCancelled, self.store?.config.usageAlertsEnabled == true,
-                      [.authorized, .provisional].contains(settings.authorizationStatus), stillValid() else {
-                    self.pendingAlerts.remove(id)
-                    return
-                }
-                let content = UNMutableNotificationContent()
-                content.title = title
-                content.body = body
-                content.sound = .default
-                center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        self.pendingAlerts.remove(id)
-                        guard error == nil else { return }
-                        let now = Date().timeIntervalSince1970
-                        let fired = defaults.dictionary(forKey: self.firedKey) as? [String: Double] ?? [:]
-                        var recent = fired.filter { $0.value > now - 10 * 86400 }
-                        recent[id] = context.cycle.reset.timeIntervalSince1970
-                        defaults.set(recent, forKey: self.firedKey)
-                        log("usage: alert \(id.split(separator: "|").last ?? "")")
-                    }
-                }
+        CalaNotifications.authorized(unavailable: { [weak self] in self?.pendingAlerts.remove(id) }) { [weak self] center in
+            guard let self else { return }
+            guard !run.isCancelled, self.store?.config.usageAlertsEnabled == true, stillValid() else {
+                self.pendingAlerts.remove(id)
+                return
             }
+            CalaNotifications.deliver(center, id: id, title: title, body: body) { [weak self] delivered in
+                guard let self else { return }
+                self.pendingAlerts.remove(id)
+                guard delivered else { return }
+                let now = Date().timeIntervalSince1970
+                let fired = defaults.dictionary(forKey: self.firedKey) as? [String: Double] ?? [:]
+                var recent = fired.filter { $0.value > now - 10 * 86400 }
+                recent[id] = context.cycle.reset.timeIntervalSince1970
+                defaults.set(recent, forKey: self.firedKey)
+                log("usage: alert \(id.split(separator: "|").last ?? "")")
+            }
+        }
+    }
+}
+
+/// Shared delivery for tray alerts, including banners while Cala is in front.
+final class CalaNotifications: NSObject, UNUserNotificationCenterDelegate {
+    private static let delegate = CalaNotifications()
+    static var available: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+
+    static func authorized(unavailable: @escaping () -> Void = {}, perform: @escaping (UNUserNotificationCenter) -> Void) {
+        guard available else { unavailable(); return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            let authorized = [.authorized, .provisional].contains(settings.authorizationStatus)
+            DispatchQueue.main.async {
+                guard authorized else { unavailable(); return }
+                center.delegate = delegate
+                perform(center)
+            }
+        }
+    }
+
+    static func deliver(_ center: UNUserNotificationCenter, id: String, title: String, body: String,
+                        completion: @escaping (Bool) -> Void = { _ in }) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
+            DispatchQueue.main.async { completion(error == nil) }
         }
     }
 

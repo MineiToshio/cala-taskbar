@@ -185,6 +185,7 @@ struct TrayPane: View {
         switch id {
         case traySystem: .cpuMemory
         case trayDisk: .disk
+        case trayProjects: .projects
         case trayMail: .mail
         case trayTasks: .tasks
         case trayUsage: .usage

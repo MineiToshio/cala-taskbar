@@ -92,6 +92,7 @@ struct Config: Codable, Equatable {
     var trayOrder: [String] = []
     /// Icons per row in the More panel (3–10). The panel is as wide as one row.
     var moreColumns = 6
+    var projectsNotify = true
     var diskEnabled = true
     /// CPU / memory monitor in the tray with a "why is my Mac slow" panel.
     var monitorEnabled = true
@@ -117,7 +118,7 @@ struct Config: Codable, Equatable {
         case crashReports, relaunchOnCrash, updateChecks, updateAutoInstall, restartAdvice, menuBarHiddenIcons, menuBarIconBackupV2, hideMenuBar, restoreMenuBarOnQuit, menuBarBackupSaved, menuBarBackupOption, menuBarBackupHide, menuBarBackupFullscreen
         case usageEnabled, usageClaudeEnabled, usageCodexEnabled, usageClaudeConfigDir, usageCodexHome, usageClaudeStatusLine
         case usageAlertsEnabled, usageAlertThreshold
-        case mailLoadsRemoteImages
+        case mailLoadsRemoteImages, projectsNotify
         case modulesChosen, barEnabled, trayEnabled, zonesEnabled, zonesActivation, zonesGap, zonesEditorGrid, zonesLayoutStrip, zonesStatusItem
     }
 }
@@ -196,6 +197,7 @@ extension Config {
         if !["cpu", "memory"].contains(monitorBarMetric) { monitorBarMetric = "cpu"; invalid = true }
         trayLayout = field([String: String].self, .trayLayout) ?? trayLayout
         trayOrder = field([String].self, .trayOrder) ?? trayOrder
+        projectsNotify = field(Bool.self, .projectsNotify) ?? projectsNotify
         moreColumns = field(Int.self, .moreColumns) ?? moreColumns
         if !(3...10).contains(moreColumns) { moreColumns = 6; invalid = true }
         diskFolders = field([String].self, .diskFolders) ?? diskFolders

@@ -332,6 +332,7 @@ struct TrayView: View {
     @ObservedObject private var docker = DockerService.shared
     @ObservedObject private var tasks = TasksService.shared
     @ObservedObject private var servers = ServersService.shared
+    @ObservedObject private var projects = ProjectsService.shared
     @Environment(\.colorScheme) private var scheme
 
     static func systemSymbol(_ metric: SystemMetric) -> String {
@@ -368,6 +369,7 @@ struct TrayView: View {
         switch id {
         case trayMail: return !mail.accounts.isEmpty
         case trayDocker: return docker.available
+        case trayProjects: return projects.available
         case trayTasks: return tasks.hasAccount
         default: return model.trayAvailable(id)
         }
@@ -468,6 +470,8 @@ struct TrayItemFace: View {
             DockerTrayMark(state: docker.glyph, showCount: true)
         case trayServers:
             ServersTrayGlyph(count: servers.count)
+        case trayProjects:
+            ProjectsTrayGlyph()
         case trayMail:
             MailTrayGlyph(unread: mail.unreadCount)
         case trayTasks:
@@ -492,6 +496,9 @@ struct TrayItemFace: View {
         let docker = DockerService.shared
         return dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
     case trayServers: return serversTrayTitle(ServersService.shared.count)
+    case trayProjects:
+        let title = ProjectsCore.trayTitle(ProjectsService.shared.snapshot?.attentionCount ?? 0)
+        return tx(title.english, title.spanish)
     case trayMail: return mailTrayTitle(MailService.shared.unreadCount)
     case trayTasks:
         let tasks = TasksService.shared
