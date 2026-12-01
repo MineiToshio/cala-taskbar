@@ -112,7 +112,12 @@ struct ServersPane: View {
 
     private func rowMenu(_ server: LocalServer, visible: Bool) -> some View {
         Menu {
-            contextItems(server)
+            ForEach(Array(actionGroups(server).enumerated()), id: \.offset) { groupIndex, group in
+                if groupIndex > 0 { Divider() }
+                ForEach(group, id: \.title) { item in
+                    Button(action: item.run) { Text(verbatim: item.title) }
+                }
+            }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).frame(width: 20, height: 22)
         }
@@ -120,14 +125,6 @@ struct ServersPane: View {
         .tint(FlyoutStyle.secondary(dark: dark))
         .opacity(visible ? 1 : 0)
         .help(tx("More", "Más")).accessibilityLabel(tx("More actions", "Más acciones"))
-    }
-
-    @ViewBuilder private func folderItems(_ server: LocalServer) -> some View {
-        if let editor = service.editor {
-            Button(tx("Open in \(editor.name)", "Abrir en \(editor.name)")) { act { service.openInEditor(server) } }
-        }
-        Button(tx("Open in Terminal", "Abrir en Terminal")) { act { service.openTerminal(server) } }
-        Button(tx("Show in Finder", "Mostrar en Finder")) { act { service.reveal(server) } }
     }
 
     private func row(_ server: LocalServer) -> some View {
@@ -173,21 +170,40 @@ struct ServersPane: View {
                 rowMenu(server, visible: hovered)
             }
         }
-        .contextMenu { contextItems(server) }
+        .accessibilityElement(children: .contain)
+        .widgetContextMenu { contextMenu(server) }
     }
 
-    @ViewBuilder private func contextItems(_ server: LocalServer) -> some View {
+    private func actionGroups(_ server: LocalServer) -> [[BlockItem]] {
+        var addressing: [BlockItem] = []
         if server.url != nil {
-            Button(tx("Open in Browser", "Abrir en el navegador")) { act { service.open(server) } }
+            addressing.append(BlockItem(tx("Open in Browser", "Abrir en el navegador")) { act { service.open(server) } })
         }
-        Button(tx("Copy Address", "Copiar dirección")) { service.copyAddress(server) }
+        addressing.append(BlockItem(tx("Copy Address", "Copiar dirección")) { service.copyAddress(server) })
+        var groups = [addressing]
         if server.folder != nil {
-            Divider()
-            folderItems(server)
+            var folder: [BlockItem] = []
+            if let editor = service.editor {
+                folder.append(BlockItem(tx("Open in \(editor.name)", "Abrir en \(editor.name)")) { act { service.openInEditor(server) } })
+            }
+            folder.append(BlockItem(tx("Open in Terminal", "Abrir en Terminal")) { act { service.openTerminal(server) } })
+            folder.append(BlockItem(tx("Show in Finder", "Mostrar en Finder")) { act { service.reveal(server) } })
+            groups.append(folder)
         }
-        Divider()
-        Button(tx("Stop", "Detener")) { service.stop(server) }
-        Button(tx("Force Quit", "Forzar cierre")) { service.forceQuit(server) }
+        groups.append([
+            BlockItem(tx("Stop", "Detener")) { service.stop(server) },
+            BlockItem(tx("Force Quit", "Forzar cierre")) { service.forceQuit(server) }
+        ])
+        return groups
+    }
+
+    private func contextMenu(_ server: LocalServer) -> NSMenu {
+        let menu = NSMenu()
+        for (index, group) in actionGroups(server).enumerated() {
+            if index > 0 { menu.addItem(.separator()) }
+            group.forEach(menu.addItem)
+        }
+        return menu
     }
 
     @ViewBuilder private func portPill(_ server: LocalServer) -> some View {

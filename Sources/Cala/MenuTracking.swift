@@ -618,9 +618,10 @@ enum MenuTracking {
         isTracking || lastInterval?.contains(timestamp) == true
     }
 
-    static func withMenu(_ menu: NSMenu, origin: MenuOrigin, event: NSEvent, sourceWasKey: Bool,
+    static func withMenu(_ menu: NSMenu, origin: MenuOrigin, event: NSEvent?, sourceWasKey: Bool,
                          _ popup: (MenuProbe) -> Void) {
-        let session = begin(origin: origin.rawValue, menu: menu, event: event, eventTime: event.timestamp,
+        let session = begin(origin: origin.rawValue, menu: menu, event: event,
+                            eventTime: event?.timestamp ?? ProcessInfo.processInfo.systemUptime,
                             wasActive: NSApp.isActive, sourceWasKey: sourceWasKey, native: false)
         defer { end(session) }
         popup(session)

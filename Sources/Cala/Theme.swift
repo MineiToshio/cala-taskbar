@@ -111,6 +111,7 @@ struct FlyoutSection: ViewModifier {
 
 /// Shared tray hover, including the combined usage target and clock.
 struct TrayHighlight: View {
+    static let verticalInset: CGFloat = 3
     @Environment(\.colorScheme) private var scheme
     let hovering: Bool
     var body: some View {
@@ -118,7 +119,7 @@ struct TrayHighlight: View {
         let shape = RoundedRectangle(cornerRadius: 6)
         shape.fill((dark ? Color.white : .black).opacity(hovering ? (dark ? 0.14 : 0.08) : 0))
             .overlay(shape.strokeBorder(Color.white.opacity(hovering && dark ? 0.10 : 0), lineWidth: 0.5))
-            .padding(.vertical, 3)
+            .padding(.vertical, Self.verticalInset)
     }
 }
 

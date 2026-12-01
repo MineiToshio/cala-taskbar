@@ -503,28 +503,32 @@ private struct MailMessageList: View {
                 let next = messages.indices.contains(index + 1) ? messages[index + 1] : nil
                 MailMessageRow(message: message, accountColor: accountColor(message),
                                showsDivider: next.map { !$0.unread && !message.unread } ?? false,
-                               selected: selection.contains(message.id), toggleSelection: { toggleSelection(message) }) {
+                               selected: selection.contains(message.id), toggleSelection: { toggleSelection(message) },
+                               makeMenu: { contextMenu(for: message) }) {
                     open(message)
-                }
-                .contextMenu {
-                    Button {
-                        actions(.toggleRead, message)
-                    } label: {
-                        Label(message.unread ? tx("Mark as read", "Marcar como leído") : tx("Mark as unread", "Marcar como no leído"),
-                              systemImage: message.unread ? "envelope.open" : "envelope.badge")
-                    }
-                    if canArchive(message) {
-                        Button { actions(.archive, message) } label: {
-                            Label(tx("Archive", "Archivar"), systemImage: "archivebox")
-                        }
-                    }
-                    Button(role: .destructive) { actions(.delete, message) } label: {
-                        Label(tx("Delete", "Eliminar"), systemImage: "trash")
-                    }
                 }
             }
             if let footer { footer }
         }
+    }
+
+    private func contextMenu(for message: MailMessage) -> NSMenu {
+        let menu = NSMenu()
+        let read = BlockItem(message.unread ? tx("Mark as read", "Marcar como leído") : tx("Mark as unread", "Marcar como no leído")) {
+            actions(.toggleRead, message)
+        }
+        read.image = NSImage(systemSymbolName: message.unread ? "envelope.open" : "envelope.badge", accessibilityDescription: nil)
+        menu.addItem(read)
+        if canArchive(message) {
+            let archive = BlockItem(tx("Archive", "Archivar")) { actions(.archive, message) }
+            archive.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: nil)
+            menu.addItem(archive)
+        }
+        let delete = BlockItem(tx("Delete", "Eliminar")) { actions(.delete, message) }
+        delete.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        delete.attributedTitle = NSAttributedString(string: delete.title, attributes: [.foregroundColor: NSColor.systemRed])
+        menu.addItem(delete)
+        return menu
     }
 }
 
@@ -641,6 +645,7 @@ private struct MailMessageRow: View {
     let showsDivider: Bool
     var selected = false
     var toggleSelection: () -> Void = {}
+    let makeMenu: () -> NSMenu
     let action: () -> Void
     @Environment(\.themeAccent) private var accent
     @Environment(\.colorScheme) private var scheme
@@ -688,6 +693,7 @@ private struct MailMessageRow: View {
             }
         }
         .buttonStyle(MailHoverStyle(radius: 9))
+        .widgetContextMenu(makeMenu)
         .overlay(alignment: .topLeading) {
             // Clicking the avatar selects the row (a checkmark replaces the initials); the rest of the row opens it.
             Button(action: toggleSelection) {

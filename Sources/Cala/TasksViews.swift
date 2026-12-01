@@ -818,6 +818,7 @@ private struct TaskRow: View {
         }
         .onDisappear { if isOpen { commit() } }
         .accessibilityElement(children: .contain)
+        .widgetContextMenu(enabled: !isOpen && !task.isCompleted && !local, contextMenu)
     }
 
     private var summary: some View {
@@ -863,7 +864,6 @@ private struct TaskRow: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
         .pointerOnHover()
-        .contextMenu { if !task.isCompleted && !local { contextItems } }
         .onDrag {
             dragStarted?()
             return NSItemProvider(object: task.id as NSString)
@@ -915,32 +915,43 @@ private struct TaskRow: View {
     }
 
     /// The right-click menu of a pending task.
-    @ViewBuilder private var contextItems: some View {
+    private func contextMenu() -> NSMenu {
+        let menu = NSMenu()
         let calendar = Calendar.current
         let today = TaskDay(date: Date(), calendar: calendar)
         if canHaveSubtasks {
-            Button(tx("Add Subtask", "Añadir subtarea")) {
+            menu.addItem(BlockItem(tx("Add Subtask", "Añadir subtarea")) {
                 if let addSubtask { addSubtask() } else { editing = TasksPane.subtaskID(task.id) }
-            }
+            })
         }
-        Menu(tx("Date", "Fecha")) {
-            Button(tx("Today", "Hoy")) { service.setDue(task, today, listID: listID) }
-            Button(tx("Tomorrow", "Mañana")) { service.setDue(task, today.adding(days: 1, calendar: calendar), listID: listID) }
-            Button(tx("Choose Date…", "Elegir fecha…")) { pickDate = true; open() }
-            if task.dueDay != nil {
-                Divider()
-                Button(tx("Remove Date", "Quitar fecha")) { service.setDue(task, nil, listID: listID) }
-            }
+        let date = NSMenu()
+        date.addItem(BlockItem(tx("Today", "Hoy")) { service.setDue(task, today, listID: listID) })
+        date.addItem(BlockItem(tx("Tomorrow", "Mañana")) {
+            service.setDue(task, today.adding(days: 1, calendar: calendar), listID: listID)
+        })
+        date.addItem(BlockItem(tx("Choose Date…", "Elegir fecha…")) {
+            pickDate = true
+            open()
+        })
+        if task.dueDay != nil {
+            date.addItem(.separator())
+            date.addItem(BlockItem(tx("Remove Date", "Quitar fecha")) { service.setDue(task, nil, listID: listID) })
         }
-        Button(tx("Edit", "Editar"), action: open)
+        let dateItem = NSMenuItem(title: tx("Date", "Fecha"), action: nil, keyEquivalent: "")
+        dateItem.submenu = date
+        menu.addItem(dateItem)
+        menu.addItem(BlockItem(tx("Edit", "Editar"), open))
         if let link = task.webViewLink, let url = URL(string: link) {
-            Button(tx("Open in Google Tasks", "Abrir en Google Tasks")) {
+            menu.addItem(BlockItem(tx("Open in Google Tasks", "Abrir en Google Tasks")) {
                 NotificationCenter.default.post(name: .flyoutHide, object: nil)
                 NSWorkspace.shared.open(url)
-            }
+            })
         }
-        Divider()
-        Button(tx("Delete Task", "Eliminar tarea"), role: .destructive) { service.delete(task, listID: listID) }
+        menu.addItem(.separator())
+        let delete = BlockItem(tx("Delete Task", "Eliminar tarea")) { service.delete(task, listID: listID) }
+        delete.attributedTitle = NSAttributedString(string: delete.title, attributes: [.foregroundColor: NSColor.systemRed])
+        menu.addItem(delete)
+        return menu
     }
 
     private func open() {

@@ -321,6 +321,7 @@ final class FlyoutPanel: NSPanel {
     var goBack: (() -> Bool)?
     var dismiss: (() -> Void)?
     var trayContextMenu: ((NSEvent) -> Bool)?
+    let widgetMenuAnchors = NSHashTable<WidgetContextMenuView>.weakObjects()
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -328,7 +329,10 @@ final class FlyoutPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown || event.type == .rightMouseDown || (event.type == .keyDown && event.keyCode == 53),
            MenuTracking.ownsInput(at: event.timestamp) { return }
-        if event.isSecondaryPress, trayContextMenu?(event) == true { return }
+        if event.isSecondaryPress {
+            if trayContextMenu?(event) == true { return }
+            if widgetMenuAnchors.allObjects.contains(where: { $0.showMenu(for: event) }) { return }
+        }
         if event.type == .keyDown, event.keyCode == 53 {
             if goBack?() == true { return }
             // Esc closes the panel, unless a text field is being edited (there it only cancels the edit).
@@ -471,6 +475,10 @@ final class FlyoutController {
         let fromTop = NSPoint(x: point.x - host.bounds.minX,
                               y: host.isFlipped ? point.y - host.bounds.minY : host.bounds.maxY - point.y)
         return trayFrames.first { $0.value.contains(fromTop) }?.key
+    }
+
+    func trayHoverFrame(for id: String) -> CGRect? {
+        trayFrames[id]?.insetBy(dx: 0, dy: TrayHighlight.verticalInset)
     }
 
     /// The More icon at a screen point, or nil.

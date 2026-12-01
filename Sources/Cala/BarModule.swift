@@ -660,7 +660,8 @@ final class BarController {
         let item = model.items.first { $0.id == id }
         if e.isSecondaryPress {
             let menu = item.map(itemMenu) ?? settingsMenu()
-            popUpContextMenu(menu, event: e, view: bar.panel.contentView, origin: item == nil ? .barSettings : .barApp)
+            popUpContextMenu(menu, event: e, view: bar.panel.contentView, frame: id.flatMap { bar.frames[$0] },
+                             origin: item == nil ? .barSettings : .barApp)
             bar.lastInside = ProcessInfo.processInfo.systemUptime
         } else if id == updateID {
             UpdateWindowController.shared.show()
@@ -763,18 +764,12 @@ final class BarController {
     /// The menu tracks with Cala inactive when another app is in front. Cala does not request activation for it:
     /// an agent app with nonactivating panels is not granted cooperative activation, and a request granted late
     /// lands while the menu tracks or after it closed.
-    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: MenuOrigin) {
+    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, frame: CGRect?, origin: MenuOrigin) {
         guard let view, let sourceWindow = view.window, sourceWindow === event.window else { return }
         preview.finishPeekBeforeMenu()
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
-        MenuTracking.withMenu(menu, origin: origin, event: event, sourceWasKey: sourceWindow.isKeyWindow) { probe in
-            // These menus are built once per click and have no other delegate.
-            menu.delegate = probe
-            defer { menu.delegate = nil }
-            NSMenu.popUpContextMenu(menu, with: event, for: view)
-            probe.sourceKeyAtReturn = sourceWindow.isKeyWindow
-        }
+        menu.popUpAbove(frame.map(view.rectFromTop) ?? view.bounds, in: view, event: event, origin: origin)
         resumeAfterMenu()
     }
 
@@ -808,7 +803,8 @@ final class BarController {
             menu = settingsMenu()
         }
         let view = flyout == nil ? bar.panel.contentView : flyout?.panel.contentView
-        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? .barTray : .more)
+        let frame = flyout == nil ? bar.frames[id] : flyout?.trayHoverFrame(for: id)
+        popUpContextMenu(menu, event: event, view: view, frame: frame, origin: flyout == nil ? .barTray : .more)
         if let settings {
             if settings == .tray { closeFlyout() }
             SettingsWindowController.shared.show(pane: settings)
