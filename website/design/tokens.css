@@ -1,4 +1,4 @@
-/* Cala v9 · CSS de referencia para la web y las réplicas. */
+/* Cala v10 · CSS de referencia para la web y las réplicas. */
 
 :root {
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
@@ -149,12 +149,6 @@ body {
   .lower-dmg-steps {
     grid-template-columns: repeat(2, minmax(0px, 1fr));
   }
-}
-
-.hero-head h1 {
-  font-size: clamp(42px, 7.2vw, 100px);
-  font-weight: 750;
-  letter-spacing: -0.03em;
 }
 
 .v9-chapter {
@@ -344,6 +338,10 @@ body {
   width: 10px;
 }
 
+.join-pill small {
+  font-size: 9.5px;
+}
+
 .native-shell {
   border-top-left-radius: 18px;
   border-top-right-radius: 18px;
@@ -519,11 +517,6 @@ body {
 .guide-pointer {
   width: 18px;
   height: 24px;
-  transition-behavior: normal;
-  transition-duration: 0.55s;
-  transition-timing-function: cubic-bezier(0.25, 0.8, 0.32, 1);
-  transition-delay: 0s;
-  transition-property: transform;
   position: absolute;
   z-index: 39;
 }
@@ -565,12 +558,21 @@ body {
   height: 30px;
 }
 
+.agenda-event .native-badge {
+  font-size: 9px;
+}
+
+.replica .agenda-event button {
+  border-top-left-radius: 6px;
+  font-size: 11px;
+}
+
 .peek-empty .app-image {
   --app-size: 22px;
 }
 
-.hero-head h1 {
-  font-size: clamp(40px, 6vw, 84px);
+.desktop-windows {
+  pointer-events: none;
 }
 
 .replica .native-bar .tray-face:not(.join-pill) .icon {
@@ -581,6 +583,159 @@ body {
   --bar-start: #f1f3f6;
   --bar-end: #3a3d44;
   --theme-accent: var(--control);
+}
+
+.hero-stage {
+  --box-left: max(0px,(100% - 1600px)/2);
+  --hero-left: clamp(32px,5vw,96px);
+  --hero-col: clamp(340px,29vw,420px);
+  position: relative;
+}
+
+.hero-copy h1 {
+  font-size: clamp(44px, 4.4vw, 64px);
+  font-weight: 750;
+  letter-spacing: -0.03em;
+}
+
+.hero-action-cell {
+  height: 88px;
+  position: relative;
+}
+
+.hero-stage .desktop-windows {
+  bottom: 48px;
+}
+
+@media (min-width: 1024px) {
+  .hero-stage {
+    height: max(560px, -65px + 100svh);
+  }
+}
+
+@media (min-width: 1024px) {
+  .hero-stage .desktop-windows {
+    left: calc(var(--box-left) + var(--hero-left) + var(--hero-col) + 32px);
+    right: calc(var(--box-left) + 24px);
+  }
+}
+
+@media (max-width: 1023px) {
+  .hero-stage {
+    --stack-copy: 254px;
+    --stage-gutter: 32px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .hero-copy h1 {
+    font-size: 34px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .hero-action-cell {
+    height: 80px;
+  }
+}
+
+@media (max-width: 767px) {
+  .hero-stage {
+    --stage-gutter: 0px;
+  }
+}
+
+@media (max-width: 1023px) and (max-height: 699px) {
+  .hero-stage {
+    --stack-copy: 193px;
+  }
+}
+
+@media (max-width: 1023px) and (max-height: 699px) {
+  .hero-copy h1 {
+    font-size: 30px;
+  }
+}
+
+.tour-pointer {
+  transform-origin: 2px 1px;
+}
+
+.features-wrap {
+  --wrap: 1240px;
+}
+
+.widgets-wrap {
+  --wrap: 1240px;
+}
+
+.more-grid {
+  grid-template-columns: repeat(var(--more-cols,6),42px);
+}
+
+.tray-settings {
+  max-width: 680px;
+  padding-top: 20px;
+  row-gap: 10px;
+}
+
+.settings-list h4 {
+  height: 36px;
+}
+
+.settings-item {
+  height: 44px;
+}
+
+.replica .settings-handle {
+  width: 42px;
+  height: 42px;
+}
+
+@media (max-width: 1023px) {
+  .tray-settings {
+    padding-top: 12px;
+  }
+}
+
+.replica {
+  --win-bg: #1f1f21;
+  --win-ink: #e8e8ea;
+  --win-muted: #9d9da3;
+  --win-title: #2d2d30;
+  --win-title-ink: #d6d6d9;
+  --win-line: #38383b;
+  --win-side: #28282b;
+  --win-field: #3a3a3d;
+  --win-off: #505053;
+  --win-paper: #2a2a2d;
+  --win-sheet: #e9e9ec;
+  --win-select: #0a5ccf;
+  --win-accent: #4c9cf5;
+}
+
+@media (prefers-color-scheme: light) {
+  .replica {
+    --win-bg: #fcfcfc;
+    --win-ink: #282828;
+    --win-muted: #6e6e73;
+    --win-title: #ebebeb;
+    --win-title-ink: #3a3a3c;
+    --win-line: #e6e6e8;
+    --win-side: #eef1f4;
+    --win-field: #ffffff;
+    --win-off: #dddddd;
+    --win-paper: #e4e4e7;
+    --win-sheet: #ffffff;
+    --win-select: #0a64d8;
+    --win-accent: #1f6fd1;
+  }
+}
+
+@media (min-width: 1024px) {
+  .hero-action-cell {
+    height: auto;
+  }
 }
 
 :root {
@@ -653,7 +808,10 @@ body {
   --behavior-joinRefresh-swift: 15000;
   --behavior-agendaRefresh: 60000;
   --behavior-agendaRefresh-swift: 60000;
-  --behavior-guideTravel: 550;
+  --behavior-travel-min: 320;
+  --behavior-travel-base: 200;
+  --behavior-travel-perPx: 0.45;
+  --behavior-travel-max: 750;
   --behavior-quota-critical: 10;
   --behavior-quota-critical-swift: 10;
   --behavior-quota-attention: 25;
@@ -663,10 +821,15 @@ body {
   --media-3: "(max-width: 710px)";
   --media-4: "(max-width: 767px)";
   --media-5: "(max-width: 850px)";
-  --media-6: "(min-width: 711px)";
-  --media-7: "(pointer: coarse), (max-width: 767px)";
-  --media-8: "(prefers-color-scheme: light)";
-  --media-9: "(prefers-reduced-motion: reduce)";
+  --media-6: "(max-width: 419px)";
+  --media-7: "(min-width: 711px)";
+  --media-8: "(min-width: 1024px)";
+  --media-9: "(max-width: 1023px)";
+  --media-10: "(max-width: 1023px) and (max-height: 699px)";
+  --media-11: "(max-width: 359px)";
+  --media-12: "(prefers-color-scheme: light)";
+  --media-13: "(prefers-reduced-motion: reduce)";
+  --media-14: "(prefers-reduced-motion: no-preference)";
 }
 
 @keyframes lower-disclose {
@@ -685,4 +848,14 @@ body {
 
 @keyframes dwell {
   100% { stroke-dashoffset: 0; }
+}
+
+@keyframes v10-launch {
+  0% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0.55; transform: scale(0.86); }
+}
+
+@keyframes v10-wallpaper {
+  0% { transform: translateY(16px) scale(1.08); }
+  100% { transform: translateY(-16px) scale(1.08); }
 }

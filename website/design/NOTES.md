@@ -1,4 +1,127 @@
-# Cala · Notas del prototipo v9
+# Cala · Notas del prototipo v10
+
+La [v9 archivada](archive/v9-index.html) conserva el estado de `b7cce95`. Sus PNG se resuelven desde `../assets/` y el diccionario sigue embebido.
+
+## Pulido final de v10
+
+Segunda pasada del red team, con veredicto «OK con cambios». Se trabaja en `src/` y se prueba en `tests/`.
+
+| Pedido | Estado | Cambio y prueba |
+| --- | --- | --- |
+| 1 · Movimiento al llegar | Corregido | 1,4 s después de cargar, el puntero entra, se desliza unos 1,5 s hasta Finder y se desvanece. Ocurre una vez y no pulsa. No aparece con movimiento reducido, con la página desplazada ni tras un gesto del visitante. La visita sigue empezando solo al pulsar. `tour-pace.cjs` lo comprueba. |
+| 2 · Tiempo de reloj | Corregido | `Tour.clock()` usa `performance.now()` menos el tiempo en pausa. Cada espera termina en el siguiente fotograma o en su plazo, lo que llegue antes. A 2 fps la visita dura 11,1 s, y una pausa de 1,5 s la alarga 1,5 s. `verify-tokens.cjs` mide una espera de 1200 ms y una pausa de 400 ms a 2 fps (`tourPace.clock`). La mutación «reloj por fotograma» falla. |
+| 3 · «Lecturas de ejemplo» bajo la etiqueta a 375 | Corregido | La nota se oculta mientras se ve la etiqueta de Finder. `tour-pace.cjs` comprueba que no se solapen. |
+| 4 · Contraste de la descripción en oscuro | Corregido | Las descripciones ocultas usan `visibility:hidden` en lugar de opacidad 0. La descripción desplegada se ve con 10,4:1 en oscuro y 9,6:1 en claro. |
+| 5 · Notas reaparece en el arrastre guiado | Corregido | La ventana de Notas del hero empieza minimizada en todos los anchos, con su punto en la barra. Ninguna ventana aparece al mover Documentos. Se mide en reposo y durante toda la visita. |
+
+## Ronda de corrección de v10
+
+Responde a los tres informes de la v10: red team, auditoría y WebKit. Todo se reconstruye desde `v10-tools/build.py` y `export-tokens.cjs`. Las capturas de los nueve recorridos están en `v10-shots/fix-round/`.
+
+| Hallazgo | Estado | Cambio y prueba |
+| --- | --- | --- |
+| RT1 · El selector del tour se dibuja bajo el copy | Corregido | El selector, la tira de Zonas y su aviso se centran en la zona de ventanas. `tour-pace.cjs` mide 0 fotogramas bajo el copy. |
+| RT2 · Tour demasiado rápido | Corregido | Ritmo `tourPace` de unos 11,3 s. El selector se ve unos 2,1 s con Opción mantenida y dos Tab. Zonas se ve 1,73 s antes del encaje y queda al menos 1 s tras cada resultado. Lo verifican `replica-contract.cjs` (`tourPace`) y `verify-tokens.cjs`. El paso 2 termina en Terminal, la ventana que eligen dos Tab. |
+| RT2 · El texto cambiaba a la variante de reserva | Corregido | El destino se vuelve a resolver al pulsar, así que un nuevo render de la barra no fuerza la reserva. |
+| RT3 · La etiqueta de arrastre tapa los semáforos | Corregido | Va a la derecha del título, encima o bajo la barra de título por la derecha. No vuelve tras la visita. Lo comprueba `tour-pace.cjs`. |
+| RT4 · El aviso de Inicio queda bajo la etiqueta | Corregido | La etiqueta se oculta mientras dura el aviso. |
+| RT5 · Control y resultado no caben a la vez | Corregido | Cada capítulo es una tarjeta v7 con cabecera de controles y escenario a sangre. A 1280 × 800 miden entre 528 y 678 px. Si el escenario está cortado, los controles y «Ver demostración» lo desplazan antes de actuar. Lo comprueba `features-fit.cjs`. |
+| RT6 · El capítulo 1 copia el hero | Corregido | Escena propia con dos ventanas de Safari (Biblioteca de componentes y Diario) y Notas, sin la escena de Finder. Peek y ocultación automática siguen en este capítulo. |
+| RT7 · Catálogo pesado y Calendario cortado | Corregido | Una línea por widget, con beneficio al pasar, enfocar o elegir. El visor mide hasta 760 px y escala el panel hasta 0,8. Configurar Calendario y Notificaciones quedan visibles. |
+| RT8 · Reunión a medianoche | Corregido | `dayMeeting` mantiene los 30 minutos dentro del mismo día. V10-16. |
+| RT9 · Ventanas claras en modo oscuro | Corregido | Variables `--win-*` por esquema en ventanas, miniaturas y selector. |
+| RT10 · Detalles | Corregido | «Lecturas de ejemplo» va bajo el copy en escritorio y detrás de las ventanas en móvil. La cabecera móvil usa EN/ES y oculta FAQ por debajo de 420 px. La narración móvil limita el texto a dos líneas sobre los botones. Se quita la barra de menús falsa de Zonas. |
+| RT · Arrastrar el cuerpo selecciona texto | Corregido | El contenido de las ventanas no es seleccionable y usa el cursor por defecto. |
+| RT · Semana desde lunes frente a domingo | Se mantiene | Cala usa `Calendar.current.firstWeekday` (`Flyout.swift:620–625`). La muestra usa la región del navegador. REF se generó con una región que empieza en domingo. V10-15. |
+| RT · Más con 7 iconos frente a 9 | Corregido | La muestra inicial copia REF `tray-more-*`: nueve en Más y Correo oculto. V10-13. |
+| RT · Unirse sin cara de Correo | Se mantiene | Correo sigue oculto, como en REF `tray-more-*` y `settings-tray-all-*`. Unirse depende de la reunión. |
+| RT · Correo y Vista Previa genéricos | Corregido | Buzón de tres columnas con mensajes de muestra, PDF con miniaturas, Notas en dos paneles y cuadrícula de componentes. |
+| Panel de Tareas frente a REF | Corregido | Cápsulas de fecha, «1 ›» con subtarea, chevron en Completadas y flecha de salida. V10-14. Papelera ya coincidía. |
+| AU · Duración del puntero sin contrato | Corregido | `requiredUses` incluye la fórmula y `{duration,easing:…}`. Las mutaciones de 400 ms y ×2 fallan. |
+| AU · `calendarLead` sin «mientras dura» | Corregido | Nuevo texto en EN y ES. |
+| AU · V10-08 sin el matiz de escenografía | Corregido | Se añade «comportamiento de macOS, no funciones de Cala», el doble clic y elevar. |
+| AU · Citas de `trayOn`, `trayOff`, V10-03 y V10-11 | Corregido | `ModuleSettings.swift:226` y `:181,184`, `BarModule.swift:634–635` y `TasksService.swift:61`. |
+| AU · «Zonas está activado» | Corregido | «Las Zonas están activadas en este ejemplo». |
+| WK · Foco en Safari al pulsar | Corregido | El hero enfoca la app pulsada. `webkit-locked.cjs` lo confirma con un clic sintético. |
+| WK · 8 px de desbordamiento a 320 px | Corregido | Las filas del acordeón parten nombre y requisito. `matrix.cjs` pasa en WebKit. |
+| WK · Pruebas que asumían inglés | Corregido | Todas las pruebas fijan `locale:"en-US"` y eligen el idioma de la página. |
+
+**WebKit.** Durante esta ronda la pantalla del Mac estaba bloqueada (`CGSSessionScreenIsLocked=Yes`). WebKit de Playwright descarta entonces toda entrada sintética, incluso en una página con un solo botón. Con esa limitación pasan `matrix.cjs`, el bucle de medidas de `hero-frames.cjs` (7 tamaños × EN/ES con impactos), `tour-pace.cjs` y `features-fit.cjs` con `CALA_DOM_INPUT=1`, y `webkit-locked.cjs`. `windows`, `edges`, `tour`, `scroll`, `features` y `widgets` dependen del ratón del sistema. Quedan pendientes de una sesión desbloqueada.
+
+**D1** sigue abierta.
+
+## Decisiones provisionales de v10
+
+- **D1.** «Y no has puesto la…» · pendiente de decisión del owner. Se incluye el panel desplegable de Configuración → Bandeja. La celda de actualización queda reservada para la respuesta.
+- **D2.** El hero usa selección, arrastre y semáforos. Peek aparece en el capítulo Barra · pendiente de decisión del owner.
+- **D3.** Configuración → Bandeja muestra el panel de contenido · pendiente de decisión del owner.
+- **D4.** Se incluye el fantasma y el pulso al abrir Correo. Movimiento reducido muestra directamente el resultado · pendiente de decisión del owner.
+- **D5.** «Widgets», con Tu día, Desarrollo, Tu Mac y Controles rápidos · pendiente de decisión del owner.
+- **D6. Bloqueo de publicación.** Confirmar derechos y marcas de Apple, Google Chrome y Slack · pendiente de decisión del owner. Ambos iconos de terceros se usan en las muestras nativas de Sistema (`SystemFixtures.swift:45,66–67,122–127`). La alternativa de publicación son pictogramas propios de igual tamaño para apps ficticias.
+
+## Desviaciones y escenografía
+
+- El hero usa una zona arrastrable que empieza a la derecha del copy en escritorio. El zoom y el encaje respetan esa zona. En móvil la zona ocupa el ancho del escritorio.
+- La pose inicial de Opción + Tab muestra la tecla Opción retenida. En la muestra, reabrir Vista Previa siempre crea una ventana. En Cala es una solicitud a la app.
+- Los semáforos, el arrastre y el zoom ilustran el escritorio de macOS. Cada semáforo tiene un blanco de 20 × 20 px con una separación de centros de 20 px. Se puede cerrar desde el selector con W, minimizar desde la barra o con M en el selector y ampliar con doble clic en el título.
+- Las reuniones, lecturas, archivos y montajes son datos de ejemplo. Las operaciones que salen del navegador se representan con su destino. La distribución de inicio para la bandeja es la de REF (7/7/3). Restablecer usa el orden de Cala y conserva el número de columnas.
+- Las referencias 2× se usan en QA. El prototipo usa UI HTML y los ocho iconos provisionales de 64 px.
+
+## Registro por paso
+
+| Paso | Resultado |
+| --- | --- |
+| 0. Preparación | Línea base extraída de `b7cce95` con `git archive` para evitar escrituras de Git. Confirmados los PNG de Bandeja y Agenda con Unirse. Medición Chromium en frío con CPU 4× y red limitada, en `v10-baseline.json`. |
+| 1. Corte vertical | Chromium recuperó el primer clic y el arrastre capturado. Sistema abrió y los nodos de ventanas permanecieron estables. Pasaron las seis medidas y 1024 × 768 en EN/ES. El criterio de cambio de shell no se activó. |
+| 2. Gestor | Acciones de Finder, Correo, Vista Previa, zoom, semáforos, franja de escritorio, Inicio y Calendario. En el hero, pasar sobre Safari conserva el escritorio. |
+| 3. Visita | Tres resultados, puntero visible, pausa, cesión de control y avance reducido en español. Narración en la misma celda. |
+| 4. Scroll | Offset de 16 px. Se prueban enlace, alias, historial, enlace de Calendario con Unirse y estabilidad en ambos sentidos del acordeón. |
+| 5. Capítulos | Barra, selector, Zonas y Más con resultados manuales. Zonas tiene botón, toque y teclado. Parten de estados distintos. |
+| 6. Profundidad | Tarjetas con sombra y solape lateral corto en Barra. Parallax del fondo de capítulo de ±16 px en motores compatibles, con movimiento reducido excluido. El scroll no activa demostraciones. Paso por los centros de controles y CLS 0,0000 a 1024, 1440 y 1920 px. |
+| 7. Widgets | Catálogo antes del editor, visor de Calendario, 18 filas, cuatro grupos y ubicación compartida. Bandeja detrás de un desplegable y visor recolocable para el acordeón. |
+| 8. Contrato | Se añade el recorrido por distancia, medidas de hero y Bandeja y declaraciones de Unirse. Se conservan controles de media, script y fuentes Swift, más las mutaciones de Peek, cuota y cadencia. |
+| 9. Entrega | Respaldo V10-01 a V10-12 y mapa por clave. Secuencias FB1 a FB9 en `v10-shots/`. |
+
+## Repetición de la verificación
+
+Desde la raíz, con `python3 -m http.server 49435 --bind 127.0.0.1 --directory website/design` para las pruebas de navegador. Los scripts están en `/private/tmp/claude-501/-Users-sergio--claude-spares-spare-BH0A7t/fa4cc666-cb4c-4cec-a109-2243553c2d66/scratchpad/v10-tools/`.
+
+```sh
+CALA_PLAYWRIGHT_MODULE=/Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]' node website/design/verify-tokens.cjs
+```
+
+Para las pruebas Playwright y negativas:
+
+```sh
+export CALA_PLAYWRIGHT_MODULE=/Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright
+export CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]'
+cala_v10='/private/tmp/claude-501/-Users-sergio--claude-spares-spare-BH0A7t/fa4cc666-cb4c-4cec-a109-2243553c2d66/scratchpad'
+for suite in hero-frames windows edges tour tour-pace scroll features features-fit widgets matrix; do
+  node "$cala_v10/v10-tools/$suite.cjs" http://127.0.0.1:49435/ chromium "$cala_v10/v10-shots" || break
+done
+python3 "$cala_v10/v10-tools/verify-strings.py"
+python3 "$cala_v10/v10-tools/verify-mutations.py"
+```
+
+### Resultados de Chromium
+
+| Ventana | Cabecera | Área arrastrable X × Y | Barra Y |
+| --- | --- | --- | --- |
+| 1280 × 720 | 65 | 467–1256 × 65–672 | 672–720 |
+| 1366 × 768 | 65 | 496–1342 × 65–720 | 720–768 |
+| 1440 × 900 | 65 | 522–1416 × 65–852 | 852–900 |
+| 1920 × 1080 | 65 | 708–1736 × 65–1032 | 1032–1080 |
+| 1024 × 768 | 65 | 423–1000 × 65–720 | 720–768 |
+| 390 × 844 | 56 | 0–390 × 310–796 | 796–844 |
+| 375 × 667 | 56 | 0–375 × 249–619 | 619–667 |
+
+En las ocho combinaciones de idioma, tema y tamaño, 0 errores de consola y 0 desbordamientos. La paridad de v8 cubre elevar, arrastrar, minimizar, restaurar la posición, cerrar y devolver foco. El cambio de anchura al elevar una ventana de v8 pertenece a sus reglas de composición. Se midieron 0,86 px de deriva máxima al cambiar el acordeón y 0 px en Calendario y al iniciar el tour. Las capturas FB1–FB9 y 78 comparativas están en `v10-shots/`.
+
+El arrastre con CPU 4× dio p95 de 16,7 ms y 0 tareas largas de más de 50 ms. El informe en frío mide el gzip equivalente de los archivos solicitados por Chromium. V9 114 187 bytes, v10 123 441 bytes (+8,1 %). Los informes también registran la latencia al primer clic y los intervalos de fotogramas. No se hizo una pasada manual de VoiceOver.
+
+WebKit 27.2 (Playwright 2395) está en `v10-browsers/`. Se ejecuta con `CALA_WEBKIT=…/webkit-2395/pw_run.sh` y el argumento `webkit`. El estado de esta ronda figura en «Ronda de corrección de v10».
+
+## Historial de v9
 
 La [v8 revisada](archive/v8-index.html) quedó archivada íntegra antes de la iteración. La v9 usa las recomendaciones provisionales del brief y el respaldo de [INVENTORY-v8.md §13](INVENTORY-v8.md#13-filas-v9).
 
@@ -170,3 +293,25 @@ EN y ES tienen 509 claves, con cero ausentes y cero huérfanas. Se revisan las o
 | Visual · Bandeja | Corregido | El trazo de los SVG de la barra pasa de 2,35 a 2,12. Las lecturas de Atardecer y Lavanda son blanco opaco. |
 | Visual · Servidores locales | Corregido | La fila de PostgreSQL usa el cilindro dividido de la referencia. `ServersCore.swift:45–46,125`. |
 | Visual · Proyectos | Corregido | El selector incorpora un marco, relleno interior de 3 px y un segmento activo elevado de 25 px con borde propio. `ProjectsViews.swift:121–125,204–227`. |
+
+## How to build and test
+
+Sources live in `src/` (build inputs, including `brief-v9.md` and `native.tsv`); checks live in `tests/`. Run everything from the repo root. `src/build.py` reads `Sources/Cala` (via `git ls-files`) and `archive/v8-index.html`.
+
+```sh
+export CALA_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright
+export CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]'   # CALA_WEBKIT=<webkit executable> for WebKit runs
+
+python3 website/design/src/build.py            # writes index.html, i18n/{en,es}.json, src/native-evidence.md
+node website/design/src/export-tokens.cjs      # writes tokens.css, tokens.json (needs the new index.html)
+node website/design/verify-tokens.cjs          # expect 0 discrepancies
+
+python3 website/design/tests/verify-strings.py
+python3 website/design/tests/verify-mutations.py
+
+(cd website/design && python3 -m http.server 8765) &   # then stop it with kill %1
+node website/design/tests/matrix.cjs http://localhost:8765/index.html chromium
+# other browser checks take the same `<url> <chromium|webkit> [screenshot-dir]` arguments:
+# tests/{features,features-fit,hero-frames,scroll,tour,tour-pace,widgets,windows,edges}.cjs
+# tests/{depth,performance,references,v8-parity,baseline,webkit-locked}.cjs
+```

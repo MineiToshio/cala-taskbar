@@ -1,0 +1,264 @@
+wifi|Wi-Fi|Flyout.swift:171|Wi-Fi
+wifiSettings|Wi-Fi Settings…|Flyout.swift
+knownNetworks|Known networks|Flyout.swift
+otherNetworks|Other networks|Flyout.swift
+connected|Connected|Flyout.swift
+passwordProtected|Password protected|Flyout.swift
+sound|Sound|Flyout.swift
+soundSettings|Sound Settings…|Flyout.swift
+bluetooth|Bluetooth|Flyout.swift:223|Bluetooth
+bluetoothSettings|Bluetooth Settings…|Flyout.swift
+brightness|Brightness|Flyout.swift
+displaySettings|Display Settings…|Flyout.swift
+battery|Battery|Flyout.swift
+remainingTime|{hours} h {minutes} min remaining|Flyout.swift:568|{hours} h {minutes} min restantes
+lowPower|Low Power Mode|Flyout.swift
+batterySettings|Battery Settings…|Flyout.swift
+keyboardLanguage|Keyboard language|Flyout.swift
+keyboardSettings|Keyboard Settings…|Flyout.swift
+profiles|Profiles|Flyout.swift
+loginWindow|Login Window|Flyout.swift
+downloads|Downloads|Overflow.swift
+folder|Folder|Overflow.swift
+findInFinder|Show in Finder|Overflow.swift
+openDownloads|Open Downloads folder|Overflow.swift
+trash|Trash|Overflow.swift
+trashCount|{count} items|Overflow.swift:329|{count} elementos
+trashEmpty|The Trash is empty|Overflow.swift
+openTrash|Open Trash|Overflow.swift
+emptyTrash|Empty Trash…|Overflow.swift
+emptyTrashConfirm|Empty Trash|Overflow.swift
+cancel|Cancel|ServersViews.swift
+system|System|SystemMonitor.swift
+processor|Processor|SystemMonitor.swift
+memory|Memory|SystemMonitor.swift
+energy|Energy|SystemMonitor.swift
+normal|Normal|SystemRules.swift
+topConsumers|What uses the most|SystemMonitor.swift
+impact|impact|SystemMonitor.swift
+others|System and others|SystemRules.swift
+activityMonitor|Activity Monitor|SystemDetails.swift
+details|Details|SystemDetails.swift
+appsTasks|Apps and tasks|SystemDetails.swift
+macos|macOS|SystemDetails.swift:61|macOS
+capacity|Capacity|SystemDetails.swift
+cores|{count} cores|SystemDetails.swift:63|{count} núcleos
+inUse|In use|SystemDetails.swift
+apps|Apps|SystemDetails.swift
+reserved|Reserved by the system|SystemDetails.swift
+compressed|Compressed|SystemDetails.swift
+pressure|Pressure|SystemDetails.swift
+memoryOnDisk|Memory on disk|SystemDetails.swift
+memoryNote|The Mac uses the disk when it runs short of memory.|SystemDetails.swift
+macActivity|Mac activity|SystemDetails.swift
+timeOn|Time on|SystemDetails.swift
+unmeasured|Unmeasured|SystemDetails.swift
+processCount|{count} processes|SystemDetails.swift:91|{count} procesos
+otherAccounts|Other accounts|SystemDetails.swift
+activitiesNote|“System and others” includes background tasks and usage Cala can’t measure.|SystemDetails.swift
+storage|Storage|Disk.swift
+diskAvailable|{size} available|Disk.swift:227|{size} disponibles
+diskTotal|of {size} · {percent}% free|Disk.swift:228|de {size} · {percent}% libre
+used|Used|Disk.swift
+purgeable|Purgeable|Disk.swift
+free|Free|Disk.swift
+spaceGoes|Where the space goes|Disk.swift
+diskOthers|System and others (not measured)|Disk.swift
+reviewSpace|Review and free up space…|Disk.swift
+reviewSpaceNote|Only opens a list; deletes nothing|Disk.swift
+measureAgain|Measure again|Disk.swift
+storageSettings|Storage settings…|Disk.swift
+quotaTitle|AI plan usage|Flyout.swift
+remainingAllowance|Remaining allowance|Flyout.swift
+fiveHour|5-hour session|UsageJSON.swift:272|Sesión de 5 horas
+weekly|Weekly|UsageJSON.swift:273|Semanal
+left|left|Flyout.swift
+noEstimate|No estimate yet|UsagePace.swift
+updatedNow|Updated just now|Flyout.swift
+refresh|Refresh|ServersViews.swift
+previousMonth|Previous month|Flyout.swift
+nextMonth|Next month|Flyout.swift
+upcoming|Upcoming|CalendarViews.swift
+nextDays|Next {days} days|CalendarViews.swift:47|Próximos {days} días
+today|Today|CalendarViews.swift
+now|Now|CalendarViews.swift
+nowBar|now|BarView.swift
+next|Next|CalendarViews.swift
+inMinutes|in {count} min|BarView.swift:273|en {count} min
+join|Join|CalendarViews.swift
+openCalendar|Open Calendar|Flyout.swift
+configureCalendar|Configure Calendar…|Flyout.swift
+backToday|Back to today|Flyout.swift
+notificationSettings|Notification settings|Flyout.swift
+servers|Local servers|ServersViews.swift
+serverRunning|{count} running · {size}|ServersViews.swift:80|{count} en marcha · {size}
+databases|Databases|ServersViews.swift
+noServers|No servers running|ServersViews.swift
+serverHint|Start one with npm run dev or a database and it shows up here.|ServersViews.swift
+stop|Stop|ServersViews.swift
+stopAll|Stop all|ServersViews.swift
+openBrowser|Open in Browser|ServersViews.swift
+docker|Docker|DockerViews.swift
+running|Running|DockerViews.swift
+stopped|Stopped|DockerViews.swift
+start|Start container|DockerViews.swift
+dockerRunning|· {running} of {total} running|DockerViews.swift:220|· {running} de {total} en marcha
+dockerRam|· {size} RAM|DockerViews.swift:221|· {size} de RAM
+containers|Containers|DockerViews.swift
+images|Images|DockerViews.swift
+volumes|Volumes|DockerViews.swift
+dockerOff|Docker isn't running|DockerViews.swift
+startDocker|Start Docker|DockerViews.swift
+dockerSignIn|Sign in to Docker Hub…|DockerViews.swift
+dockerUsed|Docker uses {used} · {reclaimable} reclaimable|DockerViews.swift:720|Docker usa {used} · {reclaimable} recuperables
+openDocker|Open Docker Desktop|DockerViews.swift:724|Abrir Docker Desktop
+projects|Projects|ProjectsViews.swift
+projectSettings|Projects settings|ProjectsViews.swift
+activity|Activity|ProjectsViews.swift
+repos|Repos|ProjectsViews.swift
+ciPassed|CI passed|ProjectsViews.swift
+ciRunning|CI running|ProjectsViews.swift
+toReview|To review|ProjectsViews.swift
+yourPrs|Your PRs|ProjectsViews.swift
+viewCi|View CI run|ProjectsViews.swift
+secondsAgo|{count} sec. ago|ProjectsCore.swift:1562–1567 (formato macOS)|hace {count} s
+minutesAgo|{count} min. ago|ProjectsCore.swift:1562–1567 (formato macOS)|hace {count} min
+mail|Mail|MailViews.swift
+unread|{count} unread|MailViews.swift:371|{count} sin leer
+mailSettings|Mail Settings|MailViews.swift
+markAllRead|Mark all as read|MailViews.swift
+openGmail|Open Gmail|MailViews.swift:302|Abrir Gmail
+archive|Archive|MailViews.swift
+tasksToday|{count} today|TasksViews.swift:113|{count} hoy
+newTask|New task (⌘N)|TasksViews.swift
+tasksSettings|Tasks Settings|TasksViews.swift
+taskField|New task|TasksViews.swift
+add|Add|TasksViews.swift
+markDone|Mark as done|TasksViews.swift
+markNotDone|Mark as not done|TasksViews.swift
+tomorrow|Tomorrow|CalendarViews.swift
+completed|Completed|TasksViews.swift
+openTasks|Open Google Tasks|TasksViews.swift
+more|More|Overflow.swift
+moreEmpty|Nothing here. Choose what to show in Settings → Tray.|Overflow.swift
+chooseTray|Choose what to show…|Overflow.swift
+moveBar|Move to bar|BarModule.swift
+moveMore|Move to More|BarModule.swift
+hide|Hide|BarModule.swift
+traySettings|Tray settings…|BarModule.swift
+theme|Theme|BarModule.swift
+transparency|Transparency|BarModule.swift
+autoHide|Hide bar automatically|BarModule.swift
+settings|Settings…|BarModule.swift
+transNone|None|BarModule.swift
+transLight|Light|BarModule.swift
+transMedium|Medium|BarModule.swift
+transHigh|High|BarModule.swift
+transVeryHigh|Very high|BarModule.swift
+showDesktop|Show desktop|BarView.swift
+startMenu|All apps|BarView.swift
+closeWindow|Close window|Preview.swift:68 (botón de cierre; nombre accesible web)|Cerrar ventana
+typeSearch|Type to search…|Switcher.swift
+noMatches|No matches|Switcher.swift
+switchHint|W close · Q quit app · M minimize/restore · type to search|Switcher.swift
+zone.columns|Two columns|ZoneTemplates.swift
+zone.thirds|Three columns|ZoneTemplates.swift
+zone.grid|2 × 2 grid|ZoneTemplates.swift
+zone.mainSide|Main + side|ZoneTemplates.swift
+zone.sideMain|Side + main|ZoneTemplates.swift
+zone.rows|Two rows|ZoneTemplates.swift
+zone.stacked|Main + two stacked|ZoneTemplates.swift
+zone.wide|Wide center|ZoneTemplates.swift
+changeLayout|  ·  Change layout|ZoneLayoutStrip.swift:230|  ·  Cambiar distribución
+hideMeeting|Hide for this meeting|BarModule.swift
+spanishInput|Spanish|Flyout.swift:304 (nombre de fuente, macOS)|Español
+minutesDownload|{count} min ago|Overflow.swift:189|hace {count} min
+hoursDownload|{count} h ago|Overflow.swift:190|hace {count} h
+applications|Applications|Disk.swift
+developerTools|Xcode and simulators|Disk.swift
+caches|Caches|Disk.swift
+diskProjects|Projects|Disk.swift:97–100 (nombre de carpeta)|Projects
+appData|App data|Disk.swift
+taskTitle|Title|TasksViews.swift
+taskDone|Done|TasksViews.swift
+app.files|Finder|BarView.swift:38–53 (nombre del bundle macOS)|Finder
+app.browser|Safari|BarView.swift:38–53 (nombre del bundle macOS)|Safari
+app.mailApp|Mail|BarView.swift:38–53 (nombre del bundle macOS)|Mail
+app.notes|Notes|BarView.swift:38–53 (nombre del bundle macOS)|Notas
+app.terminal|Terminal|BarView.swift:38–53 (nombre del bundle macOS)|Terminal
+app.previewApp|Preview|BarView.swift:38–53 (nombre del bundle macOS)|Vista Previa
+app.chrome|Google Chrome|SystemMonitor.swift:1005–1013 (nombre del bundle)|Google Chrome
+app.slack|Slack|SystemMonitor.swift:1005–1013 (nombre del bundle)|Slack
+app.xcode|Xcode|SystemMonitor.swift:1005–1013 (nombre del bundle)|Xcode
+memoryOf|of {total}|SystemMonitor.swift:931|de {total}
+memoryUsed|{used} of {total}|SystemDetails.swift:67|{used} de {total}
+trashDenied|No permission|Overflow.swift
+trashMeasuring|Measuring…|Overflow.swift
+trashPermission|Cala needs permission to control Finder so it can count and empty the Trash.|Overflow.swift
+openAutomation|Open Automation…|Overflow.swift
+emptyTrashQuestion|Empty the Trash?|Overflow.swift
+trashPermanent|{count} item(s) will be permanently deleted.|Overflow.swift:308|Se eliminarán {count} elemento(s) de forma definitiva.
+cannotUndo|This can't be undone.|Overflow.swift
+calendarSettings|Calendar settings…|BarModule.swift
+updatedSeconds|Updated {count} s ago|Flyout.swift:726|Actualizado hace {count} s
+updatedMinutes|Updated {count} min ago|Flyout.swift:727|Actualizado hace {count} min
+updatedHours|Updated {count} h ago|Flyout.swift:728|Actualizado hace {count} h
+updatedDays|Updated {count} d ago|Flyout.swift:729|Actualizado hace {count} d
+resetAt|Resets {date} · in {relative}|Flyout.swift:731–738, UsageWindow.swift:94–102|Se reinicia {date} · en {relative}
+resetting|Resetting…|Flyout.swift
+stopAllQuestion|Stop all {count}?|ServersViews.swift:238|¿Detener los {count}?
+copyAddress|Copy Address|ServersViews.swift
+stopContainer|Stop container|DockerViews.swift
+restartContainer|Restart container|DockerViews.swift
+dockerActions|More actions|DockerViews.swift:730–739 (nombre accesible web)|Más acciones
+motorOff|Off|DockerViews.swift
+volumeUsed|Used by {names}|DockerViews.swift:602|En uso por {names}
+unused|Unused|DockerViews.swift
+viewDiff|View diff|ProjectsViews.swift
+openPr|Open PR|ProjectsViews.swift
+selectedOne|1 selected|MailViews.swift
+selectedCount|{count} selected|MailViews.swift:579|{count} seleccionados
+deleteMail|Delete|MailViews.swift
+readMail|Mark as read|MailViews.swift
+unreadMail|Mark as unread|MailViews.swift
+clearMail|Clear selection|MailViews.swift
+switchList|Switch list|TasksViews.swift
+taskDate|Date|TasksViews.swift
+addDetails|Add details|TasksViews.swift
+pin|Pin to bar|BarModule.swift
+unpin|Unpin from bar|BarModule.swift
+reportProblem|Report a Problem…|BarModule.swift
+dockerEngine|Docker engine|DockerViews.swift
+containerExited|Exited (1)|DockerViews.swift:474|Terminó (1)
+refreshing|Refreshing…|Flyout.swift:809|Actualizando…
+removeContainer|Remove container…|DockerViews.swift
+removeContainerQuestion|Remove {name}?|DockerViews.swift:376|¿Eliminar {name}?
+removeContainerConfirm|Remove|DockerViews.swift:785|Eliminar
+noCalendarEvents|No upcoming events|CalendarViews.swift
+serverNetwork|Reachable from other devices on your network|ServersViews.swift
+trayOn|On|Settings/ModuleSettings.swift:226|Activada
+trayCaption|Controls and widgets on the right of the taskbar.|SettingsWindow.swift|Controles y widgets a la derecha de la barra de tareas.
+trayOrder|Item order and placement|Settings/TraySettings.swift
+trayDrag|Drag the handle to reorder items or move them between groups.|Settings/TraySettings.swift:18|Arrastra desde el asa para ordenar los elementos o moverlos entre grupos.
+trayColumns|Icons per row in More|Settings/TraySettings.swift
+trayWidth|The More panel is as wide as one row.|Settings/TraySettings.swift
+trayReset|Reset order and placement…|Settings/TraySettings.swift
+trayResetTitle|Reset tray order and placement?|Settings/TraySettings.swift
+trayResetMessage|Returns the icons to their default order and locations, including any older visibility preferences for Disk and CPU and memory.|Settings/TraySettings.swift:45|Devuelve los iconos a su orden y ubicación predeterminados, incluidas las preferencias antiguas de visibilidad de Disco y CPU y memoria.
+trayResetConfirm|Reset|Settings/TraySettings.swift
+slotBar|In the bar|Settings/TraySettings.swift
+slotMore|In More|Settings/TraySettings.swift
+slotHidden|Hidden|Settings/TraySettings.swift
+slotEmpty|Drop items here|Settings/TraySettings.swift
+slotUp|Move up|Settings/TraySettings.swift
+slotDown|Move down|Settings/TraySettings.swift
+slotToBar|Move to “In the bar”|Settings/TraySettings.swift
+slotToMore|Move to “In More”|Settings/TraySettings.swift
+slotToHidden|Move to “Hidden”|Settings/TraySettings.swift
+slotHandle|Drag to move|Settings/TraySettings.swift
+mailPaused|Sync is paused while Mail is hidden.|Settings/TraySettings.swift
+tasksPaused|Sync is paused while Tasks is hidden.|Settings/TraySettings.swift
+trayOff|Off|Settings/ModuleSettings.swift:181,184|Desactivada
+trayPane|Tray|SettingsWindow.swift|Bandeja
+showSubtasks|Show subtasks|TasksViews.swift
+hideSubtasks|Hide subtasks|TasksViews.swift

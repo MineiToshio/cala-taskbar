@@ -1,0 +1,165 @@
+  <section id="intro" aria-labelledby="hero-title">
+    <div class="hero-stage">
+      <div class="hero-copy">
+        <h1 id="hero-title"><span data-i18n="heroTitle">A taskbar</span> <span data-i18n="heroAccent">for your Mac.</span></h1>
+        <p class="hero-lead" data-i18n="heroLead"></p>
+        <div class="hero-action-cell">
+          <div id="hero-rest">
+            <div class="hero-actions">
+              <a class="button button-primary" href="https://github.com/MineiToshio/cala-taskbar/releases/latest"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="download"></span></a>
+              <button class="button" id="tour-start" type="button" data-guide-control><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="demo.start"></span></button>
+            </div>
+            <p class="specs" data-i18n="specs"></p>
+            <button hidden class="hero-copy-link" type="button" data-mobile-copy data-copy="#repo-link" data-i18n="copyLink"></button>
+            <div class="manual-copy hero-manual-copy" data-manual-copy hidden>
+              <label for="manual-github-url" data-i18n="copyError"></label>
+              <input type="url" id="manual-github-url" readonly value="https://github.com/MineiToshio/cala-taskbar">
+              <button type="button" class="button" data-close-copy><span data-i18n="closeCopy"></span></button>
+            </div>
+          </div>
+          <div id="tour-buttons" data-guide-control inert hidden>
+            <p class="tour-caption"><span id="tour-count" aria-hidden="true"></span> <output id="tour-progress"></output> <kbd id="tour-key" hidden></kbd></p>
+            <div class="tour-actions">
+              <button class="button" id="tour-back" type="button" data-i18n="v10.back"></button>
+              <button class="button" id="tour-next" type="button" data-i18n="demo.next"></button>
+              <button class="button" id="tour-pause" type="button" data-i18n="demo.pause"></button>
+              <button class="button" id="tour-close" type="button" data-i18n="v10.endTour"></button>
+            </div>
+          </div>
+          <div id="tour-end-card" data-guide-control inert hidden>
+            <p class="tour-caption" data-i18n="v10.yourTurn"></p>
+            <div class="tour-actions">
+              <button class="button" id="tour-again" type="button" data-i18n="v10.startAgain"></button>
+              <a class="lower-link" href="#features" data-i18n="v10.allFeatures"></a>
+            </div>
+          </div>
+        </div>
+        <p class="hero-samples" data-i18n="normal"></p>
+      </div>
+      <div class="hero-display display" data-scene="hero" data-i18n-label="v9.taskbarTitle"></div>
+      <div class="guide-pointer tour-pointer" hidden aria-hidden="true"><svg viewBox="0 0 18 24"></svg></div>
+      <div class="key-hud" hidden aria-hidden="true"><kbd data-key="option">⌥</kbd><kbd data-key="tab">Tab</kbd><kbd data-key="shift">⇧</kbd></div>
+      <p class="hero-gesture" data-i18n="v10.finderHint"></p>
+    </div>
+  </section>
+
+  <section id="features" class="section wrap features-wrap" aria-labelledby="features-title">
+    <header class="lower-intro"><h2 id="features-title" data-i18n="navFeatures"></h2></header>
+    <article class="v9-chapter feature-taskbar" id="feature-taskbar">
+      <div class="chapter-copy">
+        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-windows"/></svg></span>
+          <div><h3 data-i18n="v9.taskbarTitle"></h3><p data-i18n="v9.taskbarCopy"></p></div></div>
+        <div class="chapter-tools">
+          <p class="chapter-try" data-i18n="v10.trySafari"></p>
+          <div class="scene-controls">
+            <button class="button" type="button" data-taskbar-show><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span data-i18n="v10.showWindows"></span></button>
+            <label class="scene-check"><input type="checkbox" data-auto-hide> <span data-i18n="native.autoHide"></span></label>
+            <button class="button button-quiet" type="button" data-demo="taskbar"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
+          </div>
+        </div>
+      </div>
+      <figure><div class="display" data-scene="taskbar" data-i18n-label="v9.taskbarTitle"></div></figure>
+    </article>
+    <article class="v9-chapter feature-switcher" id="feature-switcher">
+      <div class="chapter-copy">
+        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-grid"/></svg></span>
+          <div><h3 data-i18n="v9.switcherTitle"></h3><p data-i18n="v9.switcherCopy"></p></div></div>
+        <div class="chapter-tools">
+          <div class="switch-keys" data-guide-control><button class="keycap" type="button" data-keycap="option" aria-pressed="true" data-i18n-label="v10.releaseOption">⌥</button><button class="keycap" type="button" data-keycap="tab" data-i18n-label="v10.chooseNext">Tab</button></div>
+          <div class="scene-controls">
+            <button class="button" type="button" data-try-search><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span data-i18n="v9.search"></span></button>
+            <button class="button button-quiet" type="button" data-demo="switcher"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
+          </div>
+        </div>
+      </div>
+      <figure><div class="display" data-scene="switcher" data-i18n-label="v9.switcherTitle"></div></figure>
+    </article>
+    <article class="v9-chapter feature-zones" id="feature-zones">
+      <div class="chapter-copy">
+        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
+          <div><h3 data-i18n="v9.zonesTitle"></h3><p data-i18n="v9.zonesCopy"></p><p class="chapter-try" data-i18n="v10.zonesOn"></p></div></div>
+        <div class="chapter-tools">
+          <div class="scene-controls">
+            <button class="button" type="button" data-snap-side="left"><svg class="icon icon-flip" aria-hidden="true"><use href="#i-right"/></svg><span data-i18n="v10.snapLeft"></span></button>
+            <button class="button" type="button" data-snap-side="right"><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg><span data-i18n="v10.snapRight"></span></button>
+            <button class="button" type="button" data-snap-side="pick"><svg class="icon" aria-hidden="true"><use href="#i-pointer"/></svg><span data-i18n="v10.chooseZone"></span></button>
+            <button class="button button-quiet" type="button" data-demo="zones"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
+          </div>
+          <div class="layout-rail replica" role="group" data-i18n-label="v10.zoneLayouts"></div>
+        </div>
+      </div>
+      <figure><div class="display" data-scene="zones" data-i18n-label="v9.zonesTitle"></div></figure>
+    </article>
+    <article class="v9-chapter feature-tray" id="feature-tray">
+      <div class="chapter-copy">
+        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
+          <div><h3 data-i18n="v9.trayTitle"></h3><p data-i18n="v9.trayCopy"></p></div></div>
+        <div class="chapter-tools">
+          <div class="scene-controls">
+            <button class="button" type="button" data-move-downloads="tray"><svg class="icon" aria-hidden="true"><use href="#i-download-circle"/></svg><span data-label></span></button>
+            <button class="button button-quiet" type="button" data-demo="tray"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
+          </div>
+          <a class="lower-link" href="#widgets-catalog" data-i18n="v9.everyWidget"></a>
+        </div>
+      </div>
+      <figure><div class="display" data-scene="tray" data-i18n-label="v9.trayTitle"></div></figure>
+    </article>
+  </section>
+
+  <section id="widgets" class="section widgets-section" aria-labelledby="widgets-title">
+    <div class="wrap widgets-wrap">
+      <header class="lower-intro"><h2 id="widgets-title" data-i18n="v9.widgetsTitle"></h2><p data-i18n="v10.catalogIntro"></p></header>
+      <nav class="widgets-jumps" aria-label="Widgets">
+        <a href="#widgets-catalog" data-i18n="v10.allWidgets"></a>
+        <a href="#widget-group-day" data-i18n="v10.groupDay"></a><a href="#widget-group-dev" data-i18n="v10.groupDev"></a>
+        <a href="#widget-group-mac" data-i18n="v10.groupMac"></a><a href="#widget-group-quick" data-i18n="v10.groupQuick"></a>
+        <a href="#widgets-placement" data-i18n="v10.placementTitle"></a>
+      </nav>
+      <div id="widgets-catalog">
+        <div class="widget-highlights" data-guide-control></div>
+        <div class="catalog">
+          <div class="widget-list" id="widget-list" data-i18n-label="v9.navWidgets"></div>
+          <div id="visor-mount">
+            <figure class="catalog-visor" id="catalog-visor">
+              <div class="display" data-scene="widgets" id="widget-display" aria-describedby="widget-caption"></div>
+              <figcaption class="stage-caption" id="widget-caption"></figcaption>
+              <div id="hidden-widget" hidden><p data-i18n="v10.hiddenExample"></p><button class="button" type="button" id="show-hidden" data-i18n="v10.showMore"></button></div>
+              <button class="button" type="button" id="widget-full" data-i18n="v10.fullSize" hidden></button>
+            </figure>
+          </div>
+        </div>
+      </div>
+      <div id="widgets-placement">
+        <header><h3 id="placement-heading" tabindex="-1" data-i18n="v10.placementTitle"></h3><p data-i18n="v10.placementLead"></p></header>
+        <div class="display" data-scene="placement" data-i18n-label="v10.placementTitle"></div>
+        <div class="scene-controls">
+          <button class="button" type="button" data-move-downloads="placement"><svg class="icon" aria-hidden="true"><use href="#i-download-circle"/></svg><span data-label></span></button>
+          <button class="button" type="button" id="move-disk-more" data-i18n="v10.moveDiskMore"></button>
+          <button class="button" type="button" id="tray-disclosure" aria-expanded="false" aria-controls="tray-settings" data-i18n="v10.seeTray"></button>
+        </div>
+        <div id="tray-settings" class="replica tray-settings native-shell" role="region" aria-labelledby="tray-disclosure" hidden></div>
+      </div>
+      <dialog class="replica widget-dialog native-shell" id="widget-dialog">
+        <button class="button" type="button" id="widget-full-close" data-i18n="closeCopy"></button>
+        <div class="widget-full-stage"></div>
+      </dialog>
+    </div>
+  </section>
+
+  <section id="themes" class="section wrap" aria-labelledby="themes-title">
+    <header class="lower-intro"><h2 id="themes-title" data-i18n="v9.themesTitle"></h2><p data-i18n="lower.themeCopy"></p></header>
+    <div class="themes-grid">
+      <div>
+        <div class="theme-picker replica native-shell" role="radiogroup" data-i18n-label="native.theme"></div>
+        <p class="theme-current-label"><span data-i18n="v9.calaTheme"></span><strong id="current-theme"></strong><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></p>
+      </div>
+      <figure>
+        <div class="display" data-scene="themes" data-i18n-label="v9.themesTitle"></div>
+        <div class="theme-controls replica">
+          <label class="native-slider" for="replica-transparency"><span data-i18n="native.transparency"></span>
+            <input id="replica-transparency" type="range" min="0" max="80" step="2" value="0"><output for="replica-transparency">0 %</output></label>
+        </div>
+        <figcaption class="stage-caption" data-i18n="normal"></figcaption>
+      </figure>
+    </div>
+  </section>

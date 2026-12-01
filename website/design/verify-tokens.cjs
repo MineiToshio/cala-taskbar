@@ -147,14 +147,65 @@ async function main() {
     const mandatory = flatten(tokens).map(([,token]) => token.$extensions?.[extension]).filter(Boolean);
     const required = (condition,message) => { if (!condition) discrepancies.push('Contrato · ' + message); };
     const live = await page.evaluate(() => ({
-      timings: uiTiming, quota: quotaLimits,
+      timings: uiTiming, quota: quotaLimits, travel, travelSamples: [0,500,900,1500].map(travelTime),
       tones: [0,9,10,24,25,100].map(quotaTone),
+      pace: typeof tourPace === 'object' ? {...tourPace} : null,
     }));
+    {
+      // Estimated from the tour's own pace constants: key taps last 160 ms, a press 120 + 90 ms, travel at most 750 ms.
+      const pace = live.pace, floor = contract.tourPace.minimum;
+      required(Boolean(pace), 'ritmo del tour presente');
+      if (pace) {
+        const tap = 160, press = 210, travelMax = live.travel.max;
+        const switcher = pace.tabHold * 2 + tap + pace.release;
+        const overlay = pace.glide + pace.hover;
+        const total = pace.appear + 2 * pace.read + 2 * (travelMax + press) + 2 * pace.result + pace.optionDown + tap
+          + switcher + pace.grab + pace.pull + overlay + pace.snapped;
+        required(switcher >= floor.switcher, 'selector visible ≥ ' + floor.switcher + ' ms, encontrado ' + switcher);
+        required(overlay >= floor.overlay, 'Zonas visible antes del encaje ≥ ' + floor.overlay + ' ms, encontrado ' + overlay);
+        required(pace.result >= floor.result && pace.snapped >= floor.snapped, 'pausa tras cada resultado ≥ 1 s');
+        required(total >= contract.tourPace.total[0] && total <= contract.tourPace.total[1], 'duración estimada del tour ' + total + ' ms');
+      }
+    }
+    {
+      const clock = contract.tourPace.clock;
+      const probe = await page.evaluate(async clock => {
+        if (typeof Tour !== 'function') return null;
+        const native = window.requestAnimationFrame;
+        window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 1000 / clock.fps);
+        const deadline = ms => new Promise(resolve => setTimeout(() => resolve('timeout'), ms));
+        try {
+          const cursor = document.querySelector('.hero-stage > .tour-pointer');
+          const plain = new Tour(displays.hero, cursor);
+          let start = performance.now();
+          const first = plain.progress(clock.wait, () => {});
+          first.catch(() => {});
+          const waited = await Promise.race([first.then(() => performance.now() - start), deadline(clock.wait * 4)]);
+          plain.abort.abort();
+          const paused = new Tour(displays.hero, cursor);
+          start = performance.now();
+          const second = paused.progress(clock.pausedWait, () => {});
+          second.catch(() => {});
+          setTimeout(() => { paused.paused = true; setTimeout(() => { paused.paused = false; }, clock.pause); }, clock.pausedWait / 3);
+          const resumed = await Promise.race([second.then(() => performance.now() - start), deadline((clock.pausedWait + clock.pause) * 4)]);
+          paused.abort.abort();
+          return {waited, resumed};
+        } finally {
+          window.requestAnimationFrame = native;
+        }
+      }, clock);
+      const near = (value, want) => typeof value === 'number' && Math.abs(value - want) <= clock.tolerance;
+      required(Boolean(probe) && near(probe.waited, clock.wait),
+        'reloj del tour a ' + clock.fps + ' fps: espera de ' + clock.wait + ' ms, medida ' + JSON.stringify(probe?.waited));
+      required(Boolean(probe) && near(probe.resumed, clock.pausedWait + clock.pause),
+        'pausa del tour a ' + clock.fps + ' fps: esperados ' + (clock.pausedWait + clock.pause) + ' ms, medidos ' + JSON.stringify(probe?.resumed));
+    }
     required(JSON.stringify(live.tones) === JSON.stringify(['critical','critical','attention','attention','ok','ok']), 'umbrales de cuota en ejecución');
+    required(JSON.stringify(live.travelSamples) === '[320,425,605,750]', 'fórmula de recorrido del puntero');
     const joinCadence = await page.evaluate(() => {
       const scene = displays.hero;
       const realNow = Date.now;
-      const saved = {meeting:scene.meeting,next:scene.nextJoinUpdate,hidden:scene.hiddenMeeting};
+      const saved = {meeting:scene.meeting,end:scene.events[0].end,next:scene.nextJoinUpdate,hidden:scene.hiddenMeeting};
       const start = realNow();
       try {
         // The meeting becomes eligible at +6 s. The periodic UI must wait until +15 s.
@@ -171,6 +222,7 @@ async function main() {
       } finally {
         Date.now = realNow;
         scene.meeting = saved.meeting;
+        scene.events[0].end = saved.end;
         scene.hiddenMeeting = saved.hidden;
         scene.refreshJoin(true);
         scene.nextJoinUpdate = saved.next;
@@ -179,7 +231,7 @@ async function main() {
     required(JSON.stringify(joinCadence) === '[false,false,false,true]',
       'cadencia real de Unirse: solo a 15 s; estados ' + JSON.stringify(joinCadence));
     for (const [key,[value,file,script]] of Object.entries(contract.behaviors)) {
-      const actual = key.startsWith('quota-') ? live.quota[key.slice(6)] : live.timings[key];
+      const actual = key.startsWith('quota-') ? live.quota[key.slice(6)] : key.startsWith('travel-') ? live.travel[key.slice(7)] : live.timings[key];
       required(actual === value, key + ' esperado ' + value + ' encontrado ' + actual);
       const exportName = '--behavior-' + key;
       required(mandatory.some(item => item.export === exportName && +item.value === value), 'falta ficha web ' + key);
@@ -307,6 +359,7 @@ async function main() {
         for (const locale of ['es', 'en']) {
           await page.locator('#language').selectOption(locale);
           const scenarios = await page.evaluate(cssText => {
+            selectWidget('system',false,false);
             const desktop = document.querySelector('[data-scene=hero]');
             const bar = desktop.querySelector('.native-bar');
             const panel = document.querySelector('[data-scene=widgets] .flyout');

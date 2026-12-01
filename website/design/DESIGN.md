@@ -1,4 +1,32 @@
-# Cala · Sistema visual del prototipo v9
+# Cala · Sistema visual del prototipo v10
+
+## Cambios de v10
+
+- El hero vuelve a ser un escritorio operativo a toda la altura inicial. La cabecera mide 65 px en escritorio y 56 en la vista apilada. La barra conserva 48 px y queda al pie. El copy es hermano de la réplica y deja visible el título de Documentos.
+- La guía comparte la celda de 88/80 px del hero. Encadena Finder, Opción + Tab y encaje en Zonas. Peek pertenece al capítulo Barra.
+- Funciones usa cuatro encuadres y controles directos. La exploración de widgets va desde Calendario al catálogo por propósito y a la ubicación compartida de la bandeja. El panel completo de Configuración se despliega bajo la muestra.
+- El sitio conserva navy, menta, fondo de horizonte y controles de radio 8 px. Las medidas de la bandeja y sus paneles se toman de SB, ST y REF.
+
+## Ronda de corrección de v10
+
+- Las ventanas de muestra siguen el modo claro u oscuro de la página. Usan las variables `--win-*` sobre `.replica`.
+- Correo, Vista Previa, Notas y la Biblioteca de Safari tienen contenido propio. Se ven tres columnas de buzón, una hoja de PDF con miniaturas, una lista de notas y una cuadrícula de componentes.
+- La cabecera móvil usa una sola fila, con códigos EN/ES, enlaces de 13 px y FAQ oculto por debajo de 420 px. «Lecturas de ejemplo» va bajo el copy en escritorio y sobre el fondo, detrás de las ventanas, en vista apilada.
+
+## Componentes v10
+
+| Componente | Anatomía y tokens | Interacción y respuesta al ancho |
+| --- | --- | --- |
+| HeroStage y HeroCopy | Escenario al pie de la cabecera. Composición de hasta 1600 px y región de ventanas separada. Fondo `--scene`, CTA `--mint` y controles `--r-control`. | ≥1024 px en dos zonas. Por debajo, el copy se apila y abre paso al escritorio. |
+| SampleWindow | Nodos estables, título con tres controles de 20 × 20 y marcos libre, ampliado y encajado. | Arrastre con captura, zoom, minimizar, restaurar y cierre. Devuelve el foco a un control visible. |
+| GuidePointer y TourCell | Puntero 18 × 24 con origen en la punta. Recorrido `clamp(320, 200 + 0.45 × distancia, 750)` ms. Al llegar, un deslizamiento único de unos 1,5 s hacia Finder, sin él con movimiento reducido. Visita de unos 11 s de reloj (pausas descontadas, igual a 2 fps) con `tourPace`: pausa de lectura de 600 ms por paso, 1 s tras cada resultado, selector unos 2 s con dos Tab y Zonas 1,65 s antes del encaje. Teclas de 40 px en un panel sobre el escenario y de 22 px en la narración. Controles de radio 8 px. | Pausa de movimiento y tiempos, cierre y entrega al visitante. El selector y Zonas se centran en la zona de ventanas, nunca bajo el copy. Con movimiento reducido usa Atrás y Siguiente. |
+| FeatureChapter | Tarjeta v7 única por capítulo: cabecera `--card` con mosaico de icono de 40 px al 16 % de acento, título de 26 px, texto de 15 px y herramientas a la derecha. Debajo, el escenario a sangre. Botones v7 de 38 px con icono, «Ver demostración» sin relleno. Escenario `clamp(420px, 100svh − 300px, 580px)`. | Cada capítulo cabe en 1280 × 800 con sus controles. Si el escenario queda cortado, un control o la demostración lo desplazan a la vista. Las herramientas pasan bajo el texto cuando no caben. |
+| WidgetCatalog | 18 filas de una línea (40 px: icono, nombre y requisito), cuatro grupos y cuatro accesos rápidos. El beneficio aparece al pasar o enfocar y completo en la fila elegida. Visor `clamp(560px, 100svh − 64px, 760px)`. | Pestañas verticales en escritorio. Un panel más alto que el visor se reduce hasta 0,8 en vez de cortarse. Acordeón con región hermana del botón y hoja ampliada en móvil estrecho. |
+| TrayPlacement | Panel de bandeja con filas de 44 px, cabeceras de 36 px, asas de 42 px y carcasa de radio 12 px. Más mide `42 × columnas + 36`. | Ubicación compartida. Menú, arrastre, selección por toque, contador 3–10 y confirmación de reset. |
+
+Las referencias nuevas son `settings-tray-all-*` y `tray-calendar-join-*`. El respaldo está en [INVENTORY-v8.md](INVENTORY-v8.md#filas-v10).
+
+## Referencia histórica · v9
 
 La [v8 revisada](archive/v8-index.html) conserva la composición anterior. La revisión de v9 sigue el brief del owner y el respaldo de [INVENTORY-v8.md §13](INVENTORY-v8.md#13-filas-v9).
 
@@ -57,7 +85,7 @@ Los paneles usan un borde interior único y su propia sombra. Los controles del 
 | Zonas | Superposición 120 ms, cambio 150 ms, espera 350 ms, aviso 1.2 s, ajuste tras 40 ms |
 | Toggle y muestra del tema | 120 ms. La marca de tema usa la aproximación de resorte documentada en el brief |
 | Calendario | Reloj cada segundo, cara Unirse cada 15 s y agenda abierta cada minuto |
-| Puntero de la guía | Traslado de 550 ms. El destino recibe el hover que usaría el visitante |
+| Puntero de la guía | Traslado `clamp(320, 200 + 0,45 × d, 750)` ms y ritmo de lectura `tourPace` (unos 11 s en total). El destino recibe el hover que usaría el visitante |
 
 Los capítulos se reproducen una vez a partir del 45 % de visibilidad. El primer gesto propio detiene la reproducción. Con movimiento reducido se pinta un estado útil inicial y el tour avanza con Siguiente. [SB «Edge reveal», «Window hover preview» y «Zones»; ST «More panel»](#fuentes).
 

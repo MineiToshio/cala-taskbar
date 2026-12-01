@@ -1,0 +1,36 @@
+    <symbol id="i-whale" viewBox="0 0 18 14">
+      <path fill="currentColor" stroke="none" d="M.4 8.1h12.2q1.2 0 2.1-.6-.6-1.1-.2-2.5 1.2.5 1.6 1.6.9-.2 1.7.2-.5 1.5-2.3 2-1.7 3.6-8 4.8-4.1 0-7.1-5.5Z"/>
+      <g fill="currentColor" stroke="none"><rect x="1.5" y=".35" width="3.12" height="2.05" rx=".26"/><rect x="1.5" y="2.9" width="3.12" height="2.05" rx=".26"/><rect x="5.15" y="2.9" width="3.12" height="2.05" rx=".26"/><rect x="1.5" y="5.45" width="3.12" height="2.05" rx=".26"/><rect x="5.15" y="5.45" width="3.12" height="2.05" rx=".26"/><rect x="8.8" y="5.45" width="3.12" height="2.05" rx=".26"/></g>
+    </symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3.5"/><path d="M4 5.5v13c0 1.9 3.6 3.5 8 3.5s8-1.6 8-3.5v-13M4 12c0 1.9 3.6 3.5 8 3.5s8-1.6 8-3.5"/></symbol>
+    <symbol id="i-rack" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18M3 14.5h18m-4-8h1m-1 5.5h1m-1 5h1"/></symbol>
+    <symbol id="i-envelope" viewBox="0 0 24 24"><rect x="1.5" y="4.5" width="21" height="15" rx="2"/><path d="m2 5 10 9L22 5m-20 14 7-7m13 7-7-7"/></symbol>
+    <symbol id="i-checklist" viewBox="0 0 24 24"><circle cx="5" cy="6" r="3.4"/><circle cx="5" cy="17" r="3.4"/><path d="m3.5 6 1 1 2-2m5 1h10m-10 11h10"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 5h10m5 0h3M3 12h4m5 0h9M3 19h10m5 0h3"/><circle cx="15.5" cy="5" r="2.5"/><circle cx="9.5" cy="12" r="2.5"/><circle cx="15.5" cy="19" r="2.5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14m-7-7v14"/></symbol>
+    <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5zm0 4 10 5 10-5m-20 5 10 5 10-5"/></symbol>
+    <symbol id="i-memory" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 3v3m4-3v3m4-3v3m4-3v3M6 18v3m4-3v3m4-3v3m4-3v3M7 10v4m5-4v4m5-4v4"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-check-circle-fill" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 1a11 11 0 1 0 0 22 11 11 0 0 0 0-22Zm-6 11 1.6-1.6 2.8 2.8 5.8-6 1.6 1.6-7.4 7.6Z"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="m10 2-.6 3.3-2.2 1.2-3.1-1.1-2 3.4 2.5 2.1v2.4L2 15.6l2 3.4 3.2-1 2.1 1.2.7 3h4l.7-3 2.1-1.2 3.2 1 2-3.4-2.6-2.3v-2.4l2.5-2.1-2-3.4-3.1 1.1-2.2-1.2L14 2Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-gears" viewBox="0 0 24 24"><use href="#i-gear" transform="scale(.69)"/><use href="#i-gear" transform="translate(12 12) scale(.49)"/></symbol>
+    <symbol id="i-hammer" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="m2 19 9-9 3 3-9 9zM7 4l3-3 9 2 4 4-4 4-4-4-3 1z"/></symbol>
+    <symbol id="i-folder-fill" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2 5h8l2 2h9a1 1 0 0 1 1 1v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="i-folder-gear" viewBox="0 0 24 24"><use href="#i-folder-fill" transform="translate(0 0) scale(.82)"/><use href="#i-gear" transform="translate(12 11) scale(.48)"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M9 3c0 6-1 8-7 9 6 1 7 3 7 9 1-6 2-8 8-9-6-1-7-3-8-9zm10-1v6m-3-3h6m-3 11v5m-2-2h5"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h17M7 16v-5m5 5V5m5 11V8"/></symbol>
+    <symbol id="i-arrows" viewBox="0 0 24 24"><path d="m3 3 7 7V5m0 5H5m16 11-7-7v5m0-5h5"/></symbol>
+    <symbol id="i-waveform" viewBox="0 0 24 24"><path d="M3 12h3l2-5 3 10 3-15 3 17 2-7h2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6z"/></symbol>
+    <symbol id="i-people" viewBox="0 0 24 24"><circle cx="8" cy="8" r="3"/><circle cx="17" cy="9" r="2.5"/><path d="M2 20c0-8 12-8 12 0m1-6c4-1 7 2 7 6"/></symbol>
+    <symbol id="i-wifi-off" viewBox="0 0 24 24"><use href="#i-wifi"/><path d="m4 3 16 18"/></symbol>
+    <symbol id="i-bluetooth-off" viewBox="0 0 24 24"><use href="#i-bluetooth"/><path d="m4 3 16 18"/></symbol>
+    <symbol id="i-trash-off" viewBox="0 0 24 24"><use href="#i-trash"/><path d="m4 3 16 18"/></symbol>
+    <symbol id="i-external-arrow" viewBox="0 0 24 24"><path d="m5 19 14-14M8 5h11v11"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="m14 1-11 13h8l-1 9 11-13h-8z"/></symbol>
+    <symbol id="i-triangle" viewBox="0 0 24 24"><path d="m12 3 10 17H2z"/></symbol>
+    <symbol id="i-stop-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M8 8h8v8H8z"/></symbol>
+    <symbol id="i-ellipsis" viewBox="0 0 24 24"><path d="M4 12h.2m7.8 0h.2m7.8 0h.2" stroke-width="3"/></symbol>

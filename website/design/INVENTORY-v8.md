@@ -557,7 +557,6 @@ Las llaves representan valores variables que suministra la misma muestra. Los r�
 | `native.next` | Next | Siguiente | `CalendarViews.swift:113` |
 | `native.inMinutes` | in {count} min | en {count} min | `BarView.swift:273` |
 | `native.join` | Join | Unirse | `CalendarViews.swift:130` |
-| `native.onlineMeeting` | Online meeting | Reunión en línea | `CalendarViews.swift:144` |
 | `native.openCalendar` | Open Calendar | Abrir Calendario | `Flyout.swift:667` |
 | `native.configureCalendar` | Configure Calendar… | Configurar calendario… | `Flyout.swift:668` |
 | `native.backToday` | Back to today | Volver a hoy | `Flyout.swift:672` |
@@ -708,6 +707,32 @@ Las llaves representan valores variables que suministra la misma muestra. Los r�
 | `native.removeContainerConfirm` | Remove | Eliminar | `DockerViews.swift:786` |
 | `native.noCalendarEvents` | No upcoming events | No hay próximos eventos | `CalendarViews.swift:57` |
 | `native.serverNetwork` | Reachable from other devices on your network | Accesible desde otros dispositivos de tu red | `ServersViews.swift:146` |
+| `native.trayOn` | On | Activada | `Settings/ModuleSettings.swift:226` |
+| `native.trayCaption` | Controls and widgets on the right of the taskbar. | Controles y widgets a la derecha de la barra de tareas. | `SettingsWindow.swift:135` |
+| `native.trayOrder` | Item order and placement | Orden y ubicación | `TraySettings.swift:18` |
+| `native.trayDrag` | Drag the handle to reorder items or move them between groups. | Arrastra desde el asa para ordenar los elementos o moverlos entre grupos. | `TraySettings.swift:19` |
+| `native.trayColumns` | Icons per row in More | Íconos por fila en Más | `TraySettings.swift:24` |
+| `native.trayWidth` | The More panel is as wide as one row. | El panel Más mide lo que una fila. | `TraySettings.swift:25` |
+| `native.trayReset` | Reset order and placement… | Restablecer orden y ubicación… | `TraySettings.swift:34` |
+| `native.trayResetTitle` | Reset tray order and placement? | ¿Restablecer orden y ubicación de la Bandeja? | `TraySettings.swift:35` |
+| `native.trayResetMessage` | Returns the icons to their default order and locations, including any older visibility preferences for Disk and CPU and memory. | Devuelve los iconos a su orden y ubicación predeterminados, incluidas las preferencias antiguas de visibilidad de Disco y CPU y memoria. | `TraySettings.swift:46` |
+| `native.trayResetConfirm` | Reset | Restablecer | `TraySettings.swift:36` |
+| `native.slotBar` | In the bar | En la barra | `TraySettings.swift:224` |
+| `native.slotMore` | In More | En Más | `TraySettings.swift:225` |
+| `native.slotHidden` | Hidden | Ocultos | `TraySettings.swift:226` |
+| `native.slotEmpty` | Drop items here | Suelta elementos aquí | `TraySettings.swift:75` |
+| `native.slotUp` | Move up | Subir | `TraySettings.swift:138` |
+| `native.slotDown` | Move down | Bajar | `TraySettings.swift:139` |
+| `native.slotToBar` | Move to “In the bar” | Mover a la barra | `TraySettings.swift:232` |
+| `native.slotToMore` | Move to “In More” | Mover a Más | `TraySettings.swift:233` |
+| `native.slotToHidden` | Move to “Hidden” | Mover a «Ocultos» | `TraySettings.swift:234` |
+| `native.slotHandle` | Drag to move | Arrastrar para mover | `TraySettings.swift:161` |
+| `native.mailPaused` | Sync is paused while Mail is hidden. | La sincronización está en pausa mientras Correo está oculto. | `TraySettings.swift:203` |
+| `native.tasksPaused` | Sync is paused while Tasks is hidden. | La sincronización está en pausa mientras Tareas está oculto. | `TraySettings.swift:200` |
+| `native.trayOff` | Off | Desactivada | `Settings/ModuleSettings.swift:181,184` |
+| `native.trayPane` | Tray | Bandeja | `SettingsWindow.swift:122` |
+| `native.showSubtasks` | Show subtasks | Mostrar subtareas | `TasksViews.swift:857` |
+| `native.hideSubtasks` | Hide subtasks | Ocultar subtareas | `TasksViews.swift:857` |
 
 ### Revisión de v9 contra las vistas nativas
 
@@ -717,3 +742,36 @@ Las llaves representan valores variables que suministra la misma muestra. Los r�
 - V9-15 incluye nombres de ventanas y contenido ficticio de Safari, Finder, Terminal, Correo y Vista Previa. La ilustración usa iconos del sistema y de las dos apps identificadas en el informe. Chrome y Slack figuran en las muestras nativas. Autores de PR para revisar y marca de red de servidores expuestos salen de las vistas nativas. El uso de iconos en publicación queda sujeto a la decisión de marca documentada en NOTES.md. `SystemFixtures.swift:45,66–67,122–127`, `BarView.swift:38–53,147–177`, `ProjectsViews.swift:412–431`, `ServersViews.swift:134–150`.
 
 - V9-10 cubre el estado de solicitud de cuota separado de la última lectura y su formato de reinicio, el permiso de eliminar contenedores detenidos y el recuento de Tareas para hoy o vencidas. `UsageWindow.swift:94–102`, `Flyout.swift:720–738,804–810`, `DockerViews.swift:376–383,417–437,757–789`, `TasksViews.swift:110–118,420–427,875–882`.
+
+### Filas V10
+
+| ID | Texto o conducta respaldados | Evidencia |
+| --- | --- | --- |
+| V10-01 | Los iconos solicitan lanzamiento o reapertura, levantan o restauran una ventana, minimizan la única visible de la app activa o agrupan arriba sus ventanas visibles. | `Windows.swift:328–352`, `Model.swift:280`, V8-106. La reapertura de la muestra tiene una ventana predefinida. |
+| V10-02 | Indicaciones para Finder, arrastre, selector, encaje, visita guiada, capítulos, saltos del catálogo y acciones de la réplica. Inicio lleva al lanzador del Mac. Los avisos de la muestra identifican su destino. | `main.swift:279–285`, V8-50, V8-74, V9-02. Los controles web se distinguen de las cadenas de Cala. |
+| V10-03 | La franja del escritorio minimiza lo que está visible. Si se abrió otra ventana, permite minimizarla antes de restaurar el conjunto y el frente anteriores. | `BarModule.swift:634–635` (`deskID` → `toggleDesktop`), `BarModule.swift:659–697`, SB §Bar layout. |
+| V10-04 | Orden, grupos, desplazamiento entre ubicaciones, columnas de Más, Confirmar restablecimiento y estado de Bandeja. Solo Correo y Tareas avisan de la pausa si están ocultos. El reset conserva el número de columnas. | `Settings/TraySettings.swift:12–234`, `TrayServicePlan.swift:61–89`, REF `settings-tray-all-*`, V8-105 y V8-57. |
+| V10-05 | Reservada para la celda de actualización si se confirma D1. | `BarView.swift:65–72`, `BarModule.swift:632`. |
+| V10-06 | El reloj abre Calendario. Unirse aparece para una reunión elegible desde cinco minutos antes o mientras transcurre. La cápsula cierra el panel, abre el enlace y descarta esa ocurrencia. El botón de la fila depende del enlace. | `CalendarEvents.swift:73–95`, `BarView.swift:277`, `CalendarViews.swift:129,183`, `TrayModule.swift:204`, REF `tray-calendar-join-*`. «Design review» y «Video call» son datos de muestra. |
+| V10-07 | Fantasma de lanzamiento y pulso mientras aparece la ventana, con alternativa de movimiento reducido. | `LaunchFeedback.swift:36–83`, V9-11. |
+| V10-08 | Escenografía de macOS con semáforos, cierre, minimización, arrastre, doble clic en el título y elevar al pulsar. Se muestran como comportamiento de macOS, no como funciones de Cala. Las ventanas siguen el modo claro u oscuro de la página, como siguen la apariencia del sistema en macOS. | V8 `windowControls` y `animateMinimize`, criterio de escenografía del brief §7.1. |
+| V10-09 | Puntero, mano y mano cerrada en la visita guiada a petición. | `BarModule.swift:535–545` y brief §3.2. |
+| V10-10 | «Las Zonas están activadas en este ejemplo». Cala nombra el estado «Activadas» para Zonas. | `Config.swift:35`, `Settings/ModuleSettings.swift:180,226`, V8-102. |
+| V10-11 | Requisitos visibles de correo, Tareas, GitHub CLI, Docker, batería y brillo. | `TrayServicePlan.swift`, `TasksService.swift:61`, `BarView.swift:368`, V8-107 a V8-111, `docs/releases/1.3.0.en.md:4`. |
+| V10-12 | Límite de 20 ventanas conservado en la simulación del selector. | `Switcher.swift:542`, V8-04. |
+| V10-13 | Ubicación inicial de la muestra: siete widgets en la barra, Más con Teclado, Bluetooth, Brillo, Disco, Docker, Tareas, Usuario, Descargas y Papelera, y Correo oculto. El panel de Configuración → Bandeja refleja ese modelo compartido (7/9/1). | REF `tray-more-*` (nueve iconos de Más). REF `settings-tray-all-*` usa otra muestra (7/7/3). Es dato de ejemplo, no el orden de fábrica, que sigue en «Restablecer» (`Settings/TraySettings.swift:35–46`). |
+| V10-14 | Fila de Tareas: fecha en cápsula de 17 px al 12 %, acento para hoy, crítico si vence, recuento de subtareas «1 ›» que despliega la subtarea, «Completadas» con chevron y «Abrir Google Tasks» con flecha de salida. | `TasksViews.swift:110–118,249,335–349,420–431,843–859`, REF `tray-tasks-*`. «Check the empty states» es dato de muestra. |
+| V10-15 | El primer día de la semana del calendario sigue la región del equipo. La muestra usa la del navegador. | `Flyout.swift:620–625` (`Calendar.current.firstWeekday`). REF `tray-calendar-join-*` se generó con una región que empieza en domingo. |
+| V10-16 | La reunión de ejemplo dura 30 minutos dentro del mismo día. Empieza cinco minutos antes de cargar, sin cruzar la medianoche. | Dato de muestra. Rango de REF `tray-calendar-join-*` (10:52–11:22 p. m.). |
+| V10-17 | Visita de unos 11 s: Finder, Opción mantenida con dos pulsaciones de Tab y Zonas visibles al menos 1 s antes del encaje. El puntero no se mueve durante el atajo. Las teclas se muestran en el escenario y en la narración. El tiempo es de reloj y descuenta las pausas. Al llegar, un único deslizamiento del puntero hacia Finder, sin pulsación, que no aparece con movimiento reducido. Notas empieza minimizada en el hero. | Brief §3.1. Pausas en `tourPace`, verificadas en `replica-contract.cjs` (`tourPace`) y `verify-tokens.cjs`. El atajo y el encaje son los de V8-103 y SB «Zones». |
+
+#### Claves de copia de v10
+
+| Fila | Claves |
+| --- | --- |
+| V10-02 | `v10.allFeatures`, `v10.allWidgets`, `v10.back`, `v10.catalogIntro`, `v10.chooseNext`, `v10.chooseZone`, `v10.desktopVisible`, `v10.dragHint`, `v10.endTour`, `v10.finderHint`, `v10.fullSize`, `v10.groupDay`, `v10.groupDev`, `v10.groupMac`, `v10.groupQuick`, `v10.inFront`, `v10.releaseOption`, `v10.showDemo`, `v10.showWindows`, `v10.snapLeft`, `v10.snapRight`, `v10.startAgain`, `v10.startToast`, `v10.stopDemo`, `v10.tapSafari`, `v10.tourFallback`, `v10.tourFinder`, `v10.tourSnapped`, `v10.tourSwitch`, `v10.tourZones`, `v10.trySafari`, `v10.yourTurn`, `v10.zoneLayouts`, `v10.zoneNumber` |
+| V10-04 | `v10.hiddenExample`, `v10.moveDiskMore`, `v10.moveDownloadsBar`, `v10.moveDownloadsMore`, `v10.placementLead`, `v10.placementTitle`, `v10.seeTray`, `v10.showMore`, `v10.widgetSettingsToast` |
+| V10-06 | `v10.calendarJoin`, `v10.calendarLead`, `v10.meetingLink`, `v10.videoCall` |
+| V10-10 | `v10.zonesOn` |
+| V10-14 | `v10.subtask` |
+| V10-11 | `v10.tagBattery`, `v10.tagBrightness`, `v10.tagDocker`, `v10.tagMail`, `v10.tagProjects`, `v10.tagTasks` |
