@@ -727,58 +727,30 @@ final class BarController {
         }
     }
 
-    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: String,
-                                  keepFocus: (() -> Bool)? = nil) {
+    /// The menu tracks with Cala inactive when another app is in front. Cala does not request activation for it:
+    /// an agent app with nonactivating panels is not granted cooperative activation, and a request granted late
+    /// lands while the menu tracks or after it closed.
+    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: String) {
         guard let view, let sourceWindow = view.window, sourceWindow === event.window else { return }
-        let beforePeek = preview.finishPeekBeforeMenu()
+        preview.finishPeekBeforeMenu()
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
-        let wasActive = NSApp.isActive
-        let previous = beforePeek ?? NSWorkspace.shared.frontmostApplication
-        let sourceWasKey = sourceWindow.isKeyWindow
-        let popup = {
-            MenuTracking.withMenu(origin: origin, eventTime: event.timestamp, wasActive: wasActive,
-                                  sourceWasKey: sourceWasKey) { probe in
-                // These menus are built once per click and have no other delegate.
-                menu.delegate = probe
-                defer { menu.delegate = nil }
-                NSMenu.popUpContextMenu(menu, with: event, for: view)
-            }
-        }
-        if let keepFocus, let previous, !previous.isTerminated, previous != .current {
-            let focus = MenuFocus(activate: { NSApp.activate() }, calaIsFrontmost: {
-                NSApp.isActive && NSWorkspace.shared.frontmostApplication == .current
-            }, restore: { [weak sourceWindow] in
-                guard !previous.isTerminated else { return }
-                NSApp.yieldActivation(to: previous)
-                previous.activate(from: .current, options: [])
-                // Giving focus back takes key status from a nonactivating panel (More) that had it, and Esc
-                // closes More only while it is key. Take it back once the other app is in front.
-                if sourceWasKey, let sourceWindow { Self.restoreKey(sourceWindow, after: previous) }
-            })
-            focus.track(wasActive: wasActive, keepFocus: keepFocus, popup: popup)
-        } else {
-            popup()
+        MenuTracking.withMenu(origin: origin, eventTime: event.timestamp, wasActive: NSApp.isActive,
+                              sourceWasKey: sourceWindow.isKeyWindow) { probe in
+            // These menus are built once per click and have no other delegate.
+            menu.delegate = probe
+            defer { menu.delegate = nil }
+            NSMenu.popUpContextMenu(menu, with: event, for: view)
+            probe.sourceKeyAtReturn = sourceWindow.isKeyWindow
         }
         model.resumeDeferredRebuild()
         tray?.flyout?.resumeDeferredRefit()
     }
 
-    private static func restoreKey(_ window: NSWindow, after app: NSRunningApplication) {
-        let center = NSWorkspace.shared.notificationCenter
-        var token: NSObjectProtocol?
-        let finish = { if let t = token { center.removeObserver(t); token = nil } }
-        token = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak window] note in
-            let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard activated?.processIdentifier == app.processIdentifier else { return }
-            finish()
-            if let window, window.isVisible, !window.isKeyWindow { window.makeKey() }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { finish() }
-    }
-
     func showTrayMenu(_ id: String, bar: Bar, event: NSEvent, from flyout: FlyoutController? = nil) {
         guard isRunning, !MenuTracking.isTracking, bars.contains(where: { $0 === bar }) else { return }
+        // Native tracking can consume the button-up that finishes the grid's drag gesture.
+        if flyout != nil && FlyoutPointer.grabbing { return }
         let previousHover = model.trayHover
         if let flyout {
             flyout.fm.moreMenuItem = id
@@ -791,17 +763,15 @@ final class BarController {
         var destination: TrayPlace?
         var settings: SettingsPane?
         let menu: NSMenu
-        let placementOrJoin = id == trayJoin || TrayItems.info(id) != nil
         if id == trayJoin {
             menu = joinMenu { settings = .calendar }
-        } else if placementOrJoin {
+        } else if TrayItems.info(id) != nil {
             menu = trayMenu(id, settings: { settings = .tray }, move: { destination = $0 })
         } else {
             menu = settingsMenu()
         }
         let view = flyout == nil ? bar.panel.contentView : flyout?.panel.contentView
-        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? "bar" : "more",
-                         keepFocus: placementOrJoin ? { settings != nil } : nil)
+        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? "bar" : "more")
         if let settings {
             if settings == .tray { closeFlyout() }
             SettingsWindowController.shared.show(pane: settings)

@@ -133,6 +133,7 @@ final class CalendarService: ObservableObject {
     private var revision = 0            // main only
     private var config: Config?         // main only
     private var observers: [NSObjectProtocol] = []
+    private var refreshDeferred = false
     private var runID: UUID? // main only
     private let preview: Bool
     private let catalogOnly: Bool
@@ -148,20 +149,17 @@ final class CalendarService: ObservableObject {
         guard !preview, runID == nil else { return }
         let run = UUID()
         runID = run
-        for name in [Notification.Name.EKEventStoreChanged, NSApplication.didBecomeActiveNotification] {
+        for name in [Notification.Name.EKEventStoreChanged, NSApplication.didBecomeActiveNotification, MenuTracking.didEnd] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 guard let self, self.runID == run else { return }
-                // A tray context menu borrows activation; refreshing then would publish into the bar mid-menu.
-                if note.name == NSApplication.didBecomeActiveNotification, MenuTracking.isTracking {
-                    MenuTracking.noteSource("calendar.skippedActivation")
-                    return
-                }
+                if note.name == MenuTracking.didEnd && !self.refreshDeferred { return }
                 self.refresh()
             })
         }
     }
     func stop() {
         runID = nil
+        refreshDeferred = false
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
         revision += 1
@@ -193,7 +191,14 @@ final class CalendarService: ObservableObject {
     private func load(config: Config, mayRequest: Bool) {
         precondition(Thread.isMainThread)
         guard let runID else { return }
-        self.config = config; revision += 1
+        self.config = config
+        revision += 1
+        if !mayRequest && MenuTracking.isTracking {
+            refreshDeferred = true
+            MenuTracking.noteSource("calendar.refreshDeferred")
+            return
+        }
+        refreshDeferred = false
         let token = revision
         guard config.calendarEnabled else { events = []; calendars = []; loading = false; error = nil; return }
         let initialPermission = CalendarPermission.from(EKEventStore.authorizationStatus(for: .event))
@@ -261,6 +266,10 @@ final class CalendarService: ObservableObject {
     private func publish(_ permission: CalendarPermission, calendars: [CalendarChoice] = [], events: [UpcomingEvent] = [], failure: String? = nil, token: Int) {
         DispatchQueue.main.async { [weak self] in
             guard let self, token == self.revision else { return }
+            if MenuTracking.isTracking {
+                self.refreshDeferred = true
+                return
+            }
             self.permission = permission; self.calendars = calendars; self.events = events
             self.loading = permission == .requesting; self.error = failure
         }

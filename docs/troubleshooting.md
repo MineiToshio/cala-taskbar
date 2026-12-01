@@ -89,11 +89,18 @@ Builds before commit 3018657 could hang on a Mac where the Bluetooth permission 
 After closing a menu opened from the bar or More, run this in Terminal. The absolute path selects the macOS log utility in zsh.
 
 ```sh
-/usr/bin/log show --last 30m --style compact --predicate 'subsystem == "local.cala" AND category == "MenuTracking"'
+/usr/bin/log show --last 2h --style compact --predicate 'subsystem == "local.cala" AND category == "MenuTracking"'
 ```
 
-Each opening produces one notice. Compare a slow opening with a smooth one. `wasActive` and `sourceWasKey` describe the app and source window before the popup. `activeAtOpen` is sampled when AppKit opens the menu and `activeAtClose` when it closes. An activation request can still be pending at opening or macOS can decline it. [AppKit activation](https://developer.apple.com/documentation/appkit/nsapplication/activate%28%29)
+Each opening produces one notice. Compare a slow opening with a smooth one. Cala does not ask macOS to activate it for a menu, so with another app in front `wasActive`, `activeAtOpen` and `activeAtClose` are normally `false`. `sourceWasKey` tells whether the bar or More window was key before the popup. Compare it with `sourceKeyAtReturn` to check whether More still has keyboard focus after cancellation.
 
-`highlights` counts native highlight callbacks, including changes from the keyboard and clearing the highlight. `movesAtHighlight` counts distinct mouse-moved events visible to Cala during those callbacks. AppKit can consume pointer events inside its tracking loop before local event monitors see them. [AppKit menu delegate](https://developer.apple.com/documentation/appkit/nsmenudelegate), [local event monitors](https://developer.apple.com/documentation/appkit/nsevent/addlocalmonitorforevents%28matching%3Ahandler%3A%29)
+Cala compares the current AppKit event timestamp with system uptime. Each latency shows the median and p95 of the first 4,096 samples, followed by the maximum across all samples, in milliseconds. An empty sample reads `none`. [NSEvent timestamp](https://developer.apple.com/documentation/appkit/nsevent/timestamp), [system uptime](https://developer.apple.com/documentation/foundation/processinfo/systemuptime)
+
+- `highlights` counts all native highlight callbacks. `highlightMs` measures the age of the current pointer event when AppKit highlights an item. `otherHighlights` includes keyboard navigation, clearing the selection and callbacks without a usable pointer timestamp. `movesAtHighlight` counts distinct mouse-moved timestamps seen by the delegate.
+- `behindMs` estimates how much newer the last hardware movement of the same type was at highlight time. Cala samples in the background up to 20 times per second and discards readings if newer movement or a slow query makes the timestamp ambiguous. `behindSamples` gives the number of usable readings.
+- `slowHighlights` counts pointer highlights over 50 ms. Up to four notes give the lag, sampled lead (`unknown` when unavailable), and whether Cala was active and had a key window at the callback.
+- `moves` counts distinct movement timestamps seen by the run-loop observers. AppKit can handle several events between observations. `hidMoves` counts movement and drag events across the whole session during the menu. `moveHz` uses the observed event timestamps for gaps under 100 ms.
+- `deliveryMs` measures the event’s age when the observer first sees it. It includes time spent handling the event before that observation.
+- `roleAtOpen` gives the kernel scheduling role and `nappedAtOpen` reports process suppression when AppKit opens the menu. [XNU process flags](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h)
 
 `durationMs` includes time spent choosing. `longestMs`, `over16` and `over50` measure awake time per observed main-loop iteration, excluding waits for input. A zero `turns` count means no iterations were observed in the monitored modes. `longestSources` and `slowSources` count instrumented callbacks in the longest iteration and across iterations over 16 ms. A callback in the same iteration is a lead for investigation. A deferred rebuild or skipped poll records only the decision to postpone the work. Uninstrumented framework and app work can also contribute.
