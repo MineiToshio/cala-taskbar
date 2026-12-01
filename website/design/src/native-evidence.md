@@ -68,13 +68,13 @@
 | `native.reviewSpaceNote` | Only opens a list; deletes nothing | Solo abre una lista; no borra nada | `Disk.swift:267` |
 | `native.measureAgain` | Measure again | Volver a medir | `Disk.swift:271` |
 | `native.storageSettings` | Storage settings… | Ajustes de almacenamiento… | `Disk.swift:272` |
-| `native.quotaTitle` | AI plan usage | Uso de planes de IA | `Flyout.swift:723` |
-| `native.remainingAllowance` | Remaining allowance | Cupo restante | `Flyout.swift:724` |
+| `native.quotaTitle` | AI plan usage | Uso de planes de IA | `Flyout.swift:730` |
+| `native.remainingAllowance` | Remaining allowance | Cupo restante | `Flyout.swift:739` |
 | `native.fiveHour` | 5-hour session | Sesión de 5 horas | `UsageJSON.swift:272` |
 | `native.weekly` | Weekly | Semanal | `UsageJSON.swift:273` |
-| `native.left` | left | restante | `Flyout.swift:787` |
+| `native.left` | left | restante | `Flyout.swift:803` |
 | `native.noEstimate` | No estimate yet | Sin estimación por ahora | `UsagePace.swift:451` |
-| `native.updatedNow` | Updated just now | Actualizado ahora mismo | `Flyout.swift:746` |
+| `native.updatedNow` | Updated just now | Actualizado ahora mismo | `Flyout.swift:762` |
 | `native.refresh` | Refresh | Actualizar | `ServersViews.swift:89` |
 | `native.previousMonth` | Previous month | Mes anterior | `Flyout.swift:662` |
 | `native.nextMonth` | Next month | Mes siguiente | `Flyout.swift:663` |
@@ -99,17 +99,17 @@
 | `native.stopAll` | Stop all | Detener todos | `ServersViews.swift:258` |
 | `native.openBrowser` | Open in Browser | Abrir en el navegador | `ServersViews.swift:180` |
 | `native.docker` | Docker | Docker | `DockerViews.swift:184` |
-| `native.running` | Running | En marcha | `DockerViews.swift:236` |
-| `native.stopped` | Stopped | Detenido | `DockerViews.swift:469` |
-| `native.start` | Start container | Iniciar contenedor | `DockerViews.swift:405` |
+| `native.running` | Running | En marcha | `DockerViews.swift:251` |
+| `native.stopped` | Stopped | Detenido | `DockerViews.swift:484` |
+| `native.start` | Start container | Iniciar contenedor | `DockerViews.swift:420` |
 | `native.dockerRunning` | · {running} of {total} running | · {running} de {total} en marcha | `DockerViews.swift:220` |
 | `native.dockerRam` | · {size} RAM | · {size} de RAM | `DockerViews.swift:221` |
 | `native.containers` | Containers | Contenedores | `DockerViews.swift:98` |
 | `native.images` | Images | Imágenes | `DockerViews.swift:99` |
 | `native.volumes` | Volumes | Volúmenes | `DockerViews.swift:100` |
-| `native.dockerOff` | Docker isn't running | Docker está apagado | `DockerViews.swift:667` |
-| `native.startDocker` | Start Docker | Iniciar Docker | `DockerViews.swift:681` |
-| `native.dockerSignIn` | Sign in to Docker Hub… | Iniciar sesión en Docker Hub… | `DockerViews.swift:711` |
+| `native.dockerOff` | Docker isn't running | Docker está apagado | `DockerViews.swift:682` |
+| `native.startDocker` | Start Docker | Iniciar Docker | `DockerViews.swift:696` |
+| `native.dockerSignIn` | Sign in to Docker Hub… | Iniciar sesión en Docker Hub… | `DockerViews.swift:726` |
 | `native.dockerUsed` | Docker uses {used} · {reclaimable} reclaimable | Docker usa {used} · {reclaimable} recuperables | `DockerViews.swift:720` |
 | `native.openDocker` | Open Docker Desktop | Abrir Docker Desktop | `DockerViews.swift:724` |
 | `native.projects` | Projects | Proyectos | `ProjectsViews.swift:186` |
@@ -205,15 +205,15 @@
 | `native.updatedHours` | Updated {count} h ago | Actualizado hace {count} h | `Flyout.swift:728` |
 | `native.updatedDays` | Updated {count} d ago | Actualizado hace {count} d | `Flyout.swift:729` |
 | `native.resetAt` | Resets {date} · in {relative} | Se reinicia {date} · en {relative} | `Flyout.swift:731–738, UsageWindow.swift:94–102` |
-| `native.resetting` | Resetting… | Reiniciándose… | `Flyout.swift:754` |
+| `native.resetting` | Resetting… | Reiniciándose… | `Flyout.swift:770` |
 | `native.stopAllQuestion` | Stop all {count}? | ¿Detener los {count}? | `ServersViews.swift:238` |
 | `native.copyAddress` | Copy Address | Copiar dirección | `ServersViews.swift:182` |
-| `native.stopContainer` | Stop container | Detener contenedor | `DockerViews.swift:405` |
-| `native.restartContainer` | Restart container | Reiniciar contenedor | `DockerViews.swift:431` |
+| `native.stopContainer` | Stop container | Detener contenedor | `DockerViews.swift:420` |
+| `native.restartContainer` | Restart container | Reiniciar contenedor | `DockerViews.swift:446` |
 | `native.dockerActions` | More actions | Más acciones | `DockerViews.swift:730–739 (nombre accesible web)` |
-| `native.motorOff` | Off | Apagado | `DockerViews.swift:240` |
+| `native.motorOff` | Off | Apagado | `DockerViews.swift:255` |
 | `native.volumeUsed` | Used by {names} | En uso por {names} | `DockerViews.swift:602` |
-| `native.unused` | Unused | Sin uso | `DockerViews.swift:602` |
+| `native.unused` | Unused | Sin uso | `DockerViews.swift:617` |
 | `native.viewDiff` | View diff | Ver diff | `ProjectsViews.swift:445` |
 | `native.openPr` | Open PR | Abrir PR | `ProjectsViews.swift:447` |
 | `native.selectedOne` | 1 selected | 1 seleccionado | `MailViews.swift:583` |
@@ -230,10 +230,10 @@
 | `native.reportProblem` | Report a Problem… | Reportar un problema… | `BarModule.swift:932` |
 | `native.dockerEngine` | Docker engine | Motor de Docker | `DockerViews.swift:191` |
 | `native.containerExited` | Exited (1) | Terminó (1) | `DockerViews.swift:474` |
-| `native.refreshing` | Refreshing… | Actualizando… | `Flyout.swift:830` |
-| `native.removeContainer` | Remove container… | Eliminar contenedor… | `DockerViews.swift:435` |
+| `native.refreshing` | Refreshing… | Actualizando… | `Flyout.swift:846` |
+| `native.removeContainer` | Remove container… | Eliminar contenedor… | `DockerViews.swift:450` |
 | `native.removeContainerQuestion` | Remove {name}? | ¿Eliminar {name}? | `DockerViews.swift:376` |
-| `native.removeContainerConfirm` | Remove | Eliminar | `DockerViews.swift:786` |
+| `native.removeContainerConfirm` | Remove | Eliminar | `DockerViews.swift:801` |
 | `native.noCalendarEvents` | No upcoming events | No hay próximos eventos | `CalendarViews.swift:57` |
 | `native.serverNetwork` | Reachable from other devices on your network | Accesible desde otros dispositivos de tu red | `ServersViews.swift:143` |
 | `native.trayOn` | On | Activada | `Settings/ModuleSettings.swift:226` |

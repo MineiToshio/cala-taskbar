@@ -874,7 +874,7 @@ body {
   --behavior-travel-perPx: 0.8;
   --behavior-travel-max: 1500;
   --behavior-travel-topSpeed: 1;
-  --behavior-travel-hardCap: 0.8;
+  --behavior-travel-hardCap: 0.7;
   --behavior-size-previewWidth: 420;
   --behavior-size-previewWidth-swift: 420;
   --behavior-size-previewMin: 300;

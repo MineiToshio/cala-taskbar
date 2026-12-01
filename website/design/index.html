@@ -5880,7 +5880,7 @@ function refreshTour() {
 // v12 global pointer pacing (brief-v12 §6), shared by the hero tour and every Show demo.
 // Travel: clamp(650, 400 + 0.8·d, 1500) ms, lengthened when needed so the pointer never tops 1000 px/s
 // with this easing (its peak speed is 2.625 × the average).
-const travel = Object.freeze({min:650,base:400,perPx:0.8,max:1500,topSpeed:1,easePeak:2.625,hardCap:0.8});
+const travel = Object.freeze({min:650,base:400,perPx:0.8,max:1500,topSpeed:1,easePeak:2.625,hardCap:0.7});
 const travelEasing = 'cubic-bezier(.45,0,.25,1)';
 // A CSS cubic-bezier() as a function of progress, so the pointer can be painted per frame with the same curve.
 function easeFrom(curve) {
@@ -5995,7 +5995,7 @@ class Tour {
     // Start from where the pointer is drawn: if the page scrolled since the last paint, it moved with its stage.
     if(!this.cursor.hidden){const drawn=this.cursor.getBoundingClientRect();if(drawn.width){this.x=drawn.x+2;this.y=drawn.y+1;}}
     // One leg: the travel curve sampled every 16 ms, each sample slowed if needed so no segment tops travel.hardCap
-    // (800 px/s), then played by the compositor with linear steps. Position stays a function of frame time.
+    // (700 px/s), then played by the compositor with linear steps. Position stays a function of frame time.
     const legTo=to=>{
       const from={x:this.x,y:this.y},aim=to;
       const duration=travelTime(Math.hypot(aim.x-from.x,aim.y-from.y));

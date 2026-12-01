@@ -4,7 +4,7 @@
 
 - **§1 Pantalla representada.** Todos los escenarios dibujan una pantalla de 1512 × 982 a escala s = clamp(0,42, min(ancho/1512, alto/934), 1). Vista previa 420 × s (cabecera de 28 px a 1:1) y tarjetas del selector 360 × s.
 - **§2 Móvil.** Cabecera de 56 px con botón de menú, H1 de 32/1,05 (30 por debajo de 380 px), barra real estrecha y avisos compactos (≤ 48 px, 3 s).
-- **§7 Movimiento.** Trayecto `clamp(650, 400 + 0,8·d, 1500)` ms con `cubic-bezier(.45,0,.25,1)`, muestreado cada 16 ms con tope de 800 px/s por tramo (≤ 1000 medido desde fuera); arrastres con rampa del 20 % y pico ≤ 450 px/s; aviso 600 ms antes de moverse, 400 ms de asentamiento, 140 ms de pulsación, 1,4 s de observación y 300 ms entre pasos. Visita de unos 25 s.
+- **§7 Movimiento.** Trayecto `clamp(650, 400 + 0,8·d, 1500)` ms con `cubic-bezier(.45,0,.25,1)`, muestreado cada 16 ms con tope de 700 px/s por tramo (≤ 1000 medido desde fuera); arrastres con rampa del 20 % y pico ≤ 450 px/s; aviso 600 ms antes de moverse, 400 ms de asentamiento, 140 ms de pulsación, 1,4 s de observación y 300 ms entre pasos. Visita de unos 25 s.
 - **§9 Componentes.**
   - **Widgets.** Mosaicos de 104 px de alto en columnas de 112 px como mínimo, flujo denso (radio 12, 10 columnas a 1440 y 3 en el teléfono; filtro deslizable) con la cara real a 1,5×; Calendario y Proyectos ocupan 2 columnas. Filtro segmentado de radio 8. Hoja modal de 760 × min(680, 90svh) y hoja inferior al 92svh en el teléfono.
   - **Configuración.** Tarjeta «Taskbar style and previews» de 460 px y escenario de 760 × 440; segmentado Izquierda/Centro y una línea con tres opciones que abren avisos.

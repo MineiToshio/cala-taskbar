@@ -30,8 +30,8 @@ const behaviors = {
   'travel-perPx': [.8],
   'travel-max': [1500],
   'travel-topSpeed': [1],
-  // v12 fix: each painted frame moves at most 0.8 px per elapsed ms, a margin under 1000 px/s for callback jitter.
-  'travel-hardCap': [.8],
+  // v12 fix: each travel segment moves at most 0.7 px per ms (700 px/s), a margin under 1000 px/s for sampling jitter.
+  'travel-hardCap': [.7],
   // v12 sizes (brief §4): app defaults for previews and switcher cards, on a depicted 1512 × 982 display.
   'size-previewWidth': [420,'Config.swift','var previewWidth: Double = 420'],
   'size-previewMin': [300,'Settings/BarSettings.swift','range: 300...560, step: 20'],

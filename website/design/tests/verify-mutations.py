@@ -49,9 +49,9 @@ for token,bad,clue in [('tabInterval:1000,','tabInterval:450,','ritmo tabInterva
 drag='const dragRamp = 0.2, dragPeak = 1/(1-dragRamp);'
 assert source.count(drag)==1
 rejects('Arrastre con pico sobre 450 px/s',{html:source.replace(drag,'const dragRamp = 0.2, dragPeak = 1;')},'arrastres guiados')
-assert source.count('easePeak:2.625,hardCap:0.8')==1
-rejects('Tope por fotograma 800 → 3000 px/s',{html:source.replace('easePeak:2.625,hardCap:0.8','easePeak:2.625,hardCap:3')},'travel-hardCap esperado 0.8')
-rejects('Curva del puntero con pico mayor',{html:source.replace('easePeak:2.625,hardCap:0.8','easePeak:1.5,hardCap:0.8')},'pico de la curva del puntero')
+assert source.count('easePeak:2.625,hardCap:0.7')==1
+rejects('Tope por tramo 700 → 3000 px/s',{html:source.replace('easePeak:2.625,hardCap:0.7','easePeak:2.625,hardCap:3')},'travel-hardCap esperado 0.7')
+rejects('Curva del puntero con pico mayor',{html:source.replace('easePeak:2.625,hardCap:0.7','easePeak:1.5,hardCap:0.8')},'pico de la curva del puntero')
 clock='      const elapsed=this.clock()-start;'
 assert source.count(clock)==1
 rejects('Reloj por fotograma (33 ms por cuadro)',{html:source.replace(clock,'      const elapsed=(this.frames=(this.frames||0)+1)*33;')},'reloj del tour')

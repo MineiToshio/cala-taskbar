@@ -29,7 +29,8 @@ function analyse(frames,id,label){
   let worst=0,travels=[],run=null,presses=[],lastMove=null,overlayOn=null,glideGap=null,markSince=null,markKey='',holds=[];
   for(let i=1;i<seq.length;i++){
     const a=seq[i-1],b=seq[i],dt=b.t-a.t,d=Math.hypot(b.r.x-a.r.x,b.r.y-a.r.y);
-    if(dt>0&&dt<100&&d-(dt+2)>worst){worst=d-(dt+2);if(process.env.PACE_DEBUG)console.log('jump',label,a.t.toFixed(0),JSON.stringify(a.r),JSON.stringify(b.r));}
+    // 1000 px/s over the frame-timestamp interval, plus 4 px for a frame that lands on a step boundary.
+    if(dt>0&&dt<100&&d-(dt+4)>worst){worst=d-(dt+4);if(process.env.PACE_DEBUG)console.log('jump',label,a.t.toFixed(0),JSON.stringify(a.r),JSON.stringify(b.r));}
     // The pressed state scales the pointer a little; that is not motion.
     const moving=d>.05&&a.r.pressed===b.r.pressed&&!b.r.pressed;
     if(b.r.anim){if(!run)run={start:a.t};run.end=b.t;}else if(run){travels.push(run.end-run.start+dt);run=null;}
