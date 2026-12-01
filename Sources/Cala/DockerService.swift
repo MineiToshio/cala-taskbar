@@ -86,7 +86,6 @@ final class DockerIO: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var sockets = Set<Int32>()
-    private var processes: [ObjectIdentifier: Process] = [:]
 
     var isCancelled: Bool {
         lock.lock()
@@ -108,30 +107,11 @@ final class DockerIO: @unchecked Sendable {
         Darwin.close(fd)
     }
 
-    func run(_ process: Process) throws {
-        let id = ObjectIdentifier(process)
-        try launch(process, id: id)
-        process.waitUntilExit()
-        lock.lock()
-        processes[id] = nil
-        lock.unlock()
-        guard process.terminationStatus == 0 else { throw DockerSocketError.command }
-    }
-
-    private func launch(_ process: Process, id: ObjectIdentifier) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !cancelled else { throw CancellationError() }
-        try process.run()
-        processes[id] = process
-    }
-
     func cancel() {
         lock.lock()
         defer { lock.unlock() }
         cancelled = true
         for fd in sockets { Darwin.shutdown(fd, SHUT_RDWR) }
-        for process in processes.values where process.isRunning { process.terminate() }
     }
 }
 
@@ -250,18 +230,17 @@ enum DockerContainerAction: String {
     var timeout: Int { self == .stop || self == .restart ? 35 : 15 }
 }
 
-/// Hides the window an engine app opens by itself right after Cala started it, as Docker Desktop does with its
-/// Dashboard. It exists only for that one start: it listens for the app launching, makes a few timed checks and
-/// then removes itself. A window the user opens later, or through the footer row, is left alone.
 @MainActor
-final class DockerWindowHider {
+final class DockerStartupWindows {
     private let bundles: [String]
+    private let onWindow: (NSRunningApplication) -> Bool
     private let startedAt = ProcessInfo.processInfo.systemUptime
     private var observer: NSObjectProtocol?
     private var finished = false
 
-    init(bundles: [String]) {
+    init(bundles: [String], onWindow: @escaping (NSRunningApplication) -> Bool) {
         self.bundles = bundles
+        self.onWindow = onWindow
         observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
             let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
@@ -288,19 +267,25 @@ final class DockerWindowHider {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !self.finished else { return }
-                    self.hideWindows()
+                    self.checkWindows()
                 }
             }
         }
     }
 
-    private func hideWindows() {
+    private func checkWindows() {
         guard DockerQuietStart.isFresh(startedAt: startedAt, now: ProcessInfo.processInfo.systemUptime) else { return finish() }
-        for bundle in bundles {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundle) where !app.isHidden && !app.isTerminated {
-                // Docker Desktop activates itself when it opens its Dashboard, so being frontmost says nothing about the user.
-                if Self.hasVisibleWindow(app.processIdentifier) { app.hide() }
+        for app in Self.visibleApps(bundles: bundles) {
+            if onWindow(app) {
+                finish()
+                return
             }
+        }
+    }
+
+    static func visibleApps(bundles: [String]) -> [NSRunningApplication] {
+        bundles.flatMap(NSRunningApplication.runningApplications(withBundleIdentifier:)).filter {
+            !$0.isHidden && !$0.isTerminated && hasVisibleWindow($0.processIdentifier)
         }
     }
 
@@ -337,6 +322,7 @@ final class DockerService: ObservableObject {
     @Published private(set) var signedIn = false
     @Published private(set) var dockerCLI: String?
     @Published private(set) var switchingContext = false
+    @Published private(set) var showsDockerDashboardTip = false
     @Published private(set) var tab: DockerTab = .containers
     @Published private(set) var failedLoads = Set<DockerTab>()
     @Published private(set) var usageFailed = false
@@ -354,9 +340,11 @@ final class DockerService: ObservableObject {
     private var watcher: DispatchSourceTimer?
     private var statsTimer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
-    private var windowHider: DockerWindowHider?
+    private static let dashboardTipDismissedKey = "dockerDashboardTipDismissed"
+    private var startupWindows: DockerStartupWindows?
     private var deadline: TimeInterval?
-    private var engineOperation: DockerIO?
+    @Published private var engineOperation: DockerIO?
+    var engineBusy: Bool { engineOperation != nil }
     private var probing = false
     private var retryProbe = false
     private var refreshing = false
@@ -408,11 +396,15 @@ final class DockerService: ObservableObject {
         #if DEBUG
         if isFixture { return true }
         #endif
-        guard let command = runtime.command(start: state != .running && state != .stopping, dockerCLI: dockerCLI != nil) else { return false }
+        guard let command = runtime.command(start: state != .running && state != .stopping) else { return false }
         switch command {
         case .executable(let name, _): return Self.executable(name) != nil
+        case .desktop(let id, let start):
+            return !start || dockerCLI != nil || NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) != nil ||
+                FileManager.default.isExecutableFile(atPath: DockerDesktopCLI.bundledPlugin(appPath: nil))
         case .startApp(let id, let name, _):
             return Self.executable(name) != nil || NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) != nil
+        case .openHiddenApp(let id): return NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) != nil
         case .terminateApp: return true
         }
     }
@@ -462,8 +454,9 @@ final class DockerService: ObservableObject {
         preferredApp = nil
         engineOperation?.cancel()
         engineOperation = nil
-        windowHider?.finish()
-        windowHider = nil
+        clearError("engine")
+        startupWindows?.finish()
+        startupWindows = nil
         watcher?.cancel()
         watcher = nil
         panelClosed()
@@ -501,11 +494,9 @@ final class DockerService: ObservableObject {
     func openRuntime() {
         guard lifetime != nil, let id = runtime.appID,
               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
-        // The user asked for the window: a pending quiet start must not hide it.
-        windowHider?.finish()
-        windowHider = nil
-        // Docker Desktop's window belongs to a nested app that Cala may have hidden after a quiet start.
-        for bundle in runtime.quietBundles {
+        startupWindows?.finish()
+        startupWindows = nil
+        for bundle in runtime == .desktop ? [] : runtime.quietBundles {
             for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundle) where app.isHidden { app.unhide() }
         }
         NSWorkspace.shared.open(url)
@@ -626,8 +617,6 @@ final class DockerService: ObservableObject {
         guard lifetime != nil, !switchingContext, discoveryID == nil else { return }
         if let deadline, uptime >= deadline {
             self.deadline = nil
-            engineOperation?.cancel()
-            engineOperation = nil
             if state == .starting {
                 state = .unreachable(.timedOut)
                 disconnectEvents()
@@ -671,8 +660,8 @@ final class DockerService: ObservableObject {
         }
         if up {
             if state == .stopping {
-                guard deadline == nil else { return }
-                showError("engine", tx("Docker is still running.", "Docker sigue en marcha."))
+                guard deadline == nil, !engineBusy else { return }
+                if errors["engine"] == nil { showError("engine", tx("Docker is still running.", "Docker sigue en marcha.")) }
             }
             if state != .running { connected() }
         } else if state != .starting {
@@ -1014,7 +1003,7 @@ final class DockerService: ObservableObject {
         guard let lifetime, let shown, shown == endpoint, available, discoveryID == nil,
               !switchingContext, engineOperation == nil, state != .starting, state != .stopping,
               start != (state == .running), canToggle,
-              let command = runtime.command(start: start, dockerCLI: dockerCLI != nil) else { return }
+              let command = runtime.command(start: start) else { return }
         let app = preferredApp
         let valid = DockerIO()
         engineOperation = valid
@@ -1046,36 +1035,89 @@ final class DockerService: ObservableObject {
             }
             clearPanelReads()
         }
-        deadline = uptime + (start ? 180 : 35)
-        windowHider?.finish()
-        windowHider = nil
-        if start, case .startApp = command { windowHider = DockerWindowHider(bundles: runtime.quietBundles) }
+        deadline = uptime + (start ? 180 : 45)
+        startupWindows?.finish()
+        startupWindows = nil
+        if start { observeStartupWindows(for: command) }
         watch(immediate: start)
+        // The socket may settle before the command or the workspace callback returns.
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, self.engineOperation === io else { return }
+            io.cancel()
+            self.engineOperation = nil
+            self.engineCommandFailed(DockerCommandError.timeout(nil), start: start)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (start ? 150 : 50), execute: watchdog)
         Task {
+            defer {
+                watchdog.cancel()
+                if engineOperation === io { engineOperation = nil }
+            }
             do {
                 try await run(command, io: io)
                 guard engineOperation === io else { return }
-                engineOperation = nil
                 if state == .stopping { probe() }
             } catch {
                 guard engineOperation === io else { return }
-                engineOperation = nil
-                guard state == .starting || state == .stopping else { return }
-                deadline = nil
-                if start {
-                    state = .unreachable(.command)
-                    watch()
-                } else {
-                    connected()
-                    showError("engine", tx("Couldn't stop Docker.", "No se pudo detener Docker."))
-                }
+                engineCommandFailed(error, start: start)
             }
         }
     }
 
+    private func engineCommandFailed(_ error: Error, start: Bool) {
+        deadline = nil
+        showError("engine", commandError(error))
+        if start, state == .starting {
+            state = .unreachable(.command)
+            watch()
+        } else if !start, state == .stopping {
+            probe()
+        }
+    }
+
+    private func commandError(_ error: Error) -> String {
+        switch error {
+        case DockerCommandError.exit(let code, let detail):
+            return detail ?? tx("Docker command exited with code \(code).", "El comando de Docker terminó con código \(code).")
+        case DockerCommandError.timeout(let detail):
+            return detail ?? tx("The Docker command timed out.", "Se agotó el tiempo del comando de Docker.")
+        case DockerCommandError.system(let code):
+            return tx("Couldn't run the Docker command (error \(code)).", "No se pudo ejecutar el comando de Docker (error \(code)).")
+        case DockerCommandError.invalidHelp(let name, let detail):
+            return detail ?? tx("Couldn't determine if \(name) supports Docker Desktop.", "No se pudo comprobar si \(name) admite Docker Desktop.")
+        default:
+            return DockerCommandOutput.summary(error.localizedDescription) ??
+                tx("Couldn't control Docker Desktop.", "No se pudo controlar Docker Desktop.")
+        }
+    }
+
+    private func observeStartupWindows(for command: DockerCommand) {
+        switch DockerStartupWindowAction.afterStart(runtime: runtime, command: command) {
+        case .suggestDockerSetting:
+            guard !showsDockerDashboardTip, !UserDefaults.standard.bool(forKey: Self.dashboardTipDismissedKey),
+                  DockerStartupWindows.visibleApps(bundles: runtime.quietBundles).isEmpty else { return }
+            startupWindows = DockerStartupWindows(bundles: runtime.quietBundles) { [weak self] _ in
+                self?.showsDockerDashboardTip = true
+                return true
+            }
+        case .hide:
+            startupWindows = DockerStartupWindows(bundles: runtime.quietBundles) { app in
+                app.hide()
+                return false
+            }
+        case nil:
+            break
+        }
+    }
+
+    func dismissDockerDashboardTip() {
+        UserDefaults.standard.set(true, forKey: Self.dashboardTipDismissedKey)
+        showsDockerDashboardTip = false
+    }
+
     func useContext(_ selected: DockerEndpoint) {
         guard let lifetime, selectableContexts.contains(selected),
-              !switchingContext, state != .starting, state != .stopping else { return }
+              !switchingContext, !engineBusy, state != .starting, state != .stopping else { return }
         switchingContext = true
         discoveryID = nil
         clearError("engine")
@@ -1088,7 +1130,7 @@ final class DockerService: ObservableObject {
             } catch {
                 guard self.lifetime === lifetime else { return }
                 switchingContext = false
-                showError("engine", tx("Couldn't switch Docker context.", "No se pudo cambiar de contexto."))
+                showError("engine", commandError(error))
                 discover()
             }
         }
@@ -1097,11 +1139,27 @@ final class DockerService: ObservableObject {
     private func run(_ command: DockerCommand, io: DockerIO) async throws {
         guard !io.isCancelled else { throw CancellationError() }
         switch command {
+        case .desktop(let bundle, let start):
+            let appPath = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)?.path
+            let selected = try await withCheckedThrowingContinuation { continuation in
+                commands.async {
+                    continuation.resume(with: Result {
+                        try DockerDesktopCLI.command(
+                            start: start, bundle: bundle, appPath: appPath, home: NSHomeDirectory(),
+                            isExecutable: FileManager.default.isExecutableFile(atPath:),
+                            help: { path, args in try Self.runProcess(path, args, io: io, timeout: 3) })
+                    })
+                }
+            }
+            guard !io.isCancelled else { throw CancellationError() }
+            if start { observeStartupWindows(for: selected) }
+            try await run(selected, io: io)
         case .startApp(let bundle, let name, let args):
-            // The CLI starts the engine without opening a window. Without it, launch the app hidden and in the background.
             if Self.executable(name) != nil {
                 do { return try await run(.executable(name, args), io: io) } catch { if io.isCancelled { throw error } }
             }
+            try await run(.openHiddenApp(bundle), io: io)
+        case .openHiddenApp(let bundle):
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { throw DockerSocketError.command }
             let options = NSWorkspace.OpenConfiguration()
             options.activates = false
@@ -1113,28 +1171,31 @@ final class DockerService: ObservableObject {
                 guard app.terminate() else { throw DockerSocketError.command }
             }
         case .executable(let name, let args):
-            guard let path = Self.executable(name) else { throw DockerSocketError.command }
-            let search = Self.searchDirectories.joined(separator: ":")
+            guard let path = name.hasPrefix("/") ? name : Self.executable(name) else { throw DockerSocketError.command }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 commands.async {
                     continuation.resume(with: Result {
-                        let process = Process()
-                        process.executableURL = URL(fileURLWithPath: path)
-                        process.arguments = args
-                        var environment = ProcessInfo.processInfo.environment
-                        environment["PATH"] = search
-                        environment["DOCKER_CONTEXT"] = nil
-                        environment["DOCKER_HOST"] = nil
-                        environment["DOCKER_CONFIG"] = NSHomeDirectory() + "/.docker"
-                        process.environment = environment
-                        process.standardInput = FileHandle.nullDevice
-                        process.standardOutput = FileHandle.nullDevice
-                        process.standardError = FileHandle.nullDevice
-                        try io.run(process)
+                        let timeout: TimeInterval
+                        switch args {
+                        case ["desktop", "start"]: timeout = 120
+                        case ["desktop", "stop"]: timeout = 30
+                        default: timeout = 18
+                        }
+                        try Self.runProcess(path, args, io: io, timeout: timeout).requireSuccess()
                     })
                 }
             }
         }
+    }
+
+    private nonisolated static func runProcess(_ path: String, _ args: [String], io: DockerIO,
+                                               timeout: TimeInterval) throws -> DockerCommandOutput {
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = searchDirectories.joined(separator: ":")
+        environment["DOCKER_CONTEXT"] = nil
+        environment["DOCKER_HOST"] = nil
+        environment["DOCKER_CONFIG"] = NSHomeDirectory() + "/.docker"
+        return try DockerProcess.run(path, args, environment: environment, timeout: timeout, isCancelled: { io.isCancelled })
     }
 
     private nonisolated static var searchDirectories: [String] {
@@ -1215,6 +1276,7 @@ final class DockerService: ObservableObject {
     private func showError(_ key: String, _ message: String) {
         clearError(key)
         errors[key] = message
+        guard key != "engine" else { return }
         let work = DispatchWorkItem { [weak self] in self?.clearError(key) }
         errorWork[key] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)

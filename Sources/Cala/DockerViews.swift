@@ -193,7 +193,7 @@ struct DockerPane: View {
                                 set: { service.setEngine($0, shown: shown) }
                             ))
                             .labelsHidden()
-                            .disabled(service.switchingContext)
+                            .disabled(service.switchingContext || service.engineBusy)
                         }
                     }
                 }
@@ -211,7 +211,7 @@ struct DockerPane: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .disabled(service.switchingContext || service.state == .starting || service.state == .stopping)
+                    .disabled(service.switchingContext || service.engineBusy || service.state == .starting || service.state == .stopping)
                     .accessibilityLabel(tx("Docker context", "Contexto de Docker"))
                 } else {
                     Text(runtimeName)
@@ -224,6 +224,21 @@ struct DockerPane: View {
             }
             .font(.system(size: 11.5)).flyoutSecondary().lineLimit(1)
             errorLine("engine")
+            if service.runtime == .desktop && service.showsDockerDashboardTip {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(tx("To keep the Docker window from opening, turn off “Open Docker Dashboard when Docker Desktop starts” in Docker settings.",
+                            "Para que no se abra la ventana de Docker, desactiva «Open Docker Dashboard when Docker Desktop starts» en sus ajustes."))
+                        .font(.system(size: 11))
+                        .flyoutSecondary()
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: service.dismissDockerDashboardTip) {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                    }
+                    .buttonStyle(.plainPointer)
+                    .flyoutSecondary()
+                    .accessibilityLabel(tx("Dismiss Docker tip", "Descartar la pista de Docker"))
+                }
+            }
         }
     }
 
@@ -670,7 +685,7 @@ struct DockerPane: View {
                          : tx("Your \(count) containers are still saved.", "Tus \(count) contenedores siguen guardados."))
                         .font(.system(size: 11)).flyoutTertiary()
                 }
-                if case .unreachable(let reason) = service.state {
+                if service.errors["engine"] == nil, case .unreachable(let reason) = service.state {
                     Text(reasonText(reason)).font(.system(size: 11)).flyoutTertiary()
                         .multilineTextAlignment(.center)
                 }
@@ -683,7 +698,7 @@ struct DockerPane: View {
                             .background(FlyoutStyle.controlAccent(dark: dark), in: RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plainPointer)
-                    .disabled(service.switchingContext)
+                    .disabled(service.switchingContext || service.engineBusy)
                 } else {
                     Text(tx("Start your Docker engine (e.g. colima start).", "Inicia el motor de Docker (por ejemplo, colima start)."))
                         .font(.system(size: 11)).flyoutTertiary().multilineTextAlignment(.center)

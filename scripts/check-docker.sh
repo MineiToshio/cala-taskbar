@@ -10,7 +10,7 @@ fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-sources=("$core" Checks/Docker/main.swift)
+sources=("$core" Sources/Cala/DockerProcess.swift Checks/Docker/main.swift)
 defines=()
 if [[ ${1:-} == --live || ${1:-} == --transport ]]; then
     sources+=(Sources/Cala/DockerService.swift)

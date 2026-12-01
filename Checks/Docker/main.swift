@@ -28,7 +28,59 @@ func event(_ action: String, _ time: Int, code: String = "1", id: String = "a") 
 
 func chunk(_ text: String) -> String { String(text.utf8.count, radix: 16) + "\r\n" + text + "\r\n" }
 
+func runProcessChecks() throws {
+    let environment = ProcessInfo.processInfo.environment
+    func shell(_ script: String, _ args: [String] = [], timeout: TimeInterval = 2,
+               isCancelled: () -> Bool = { false }) throws -> DockerCommandOutput {
+        try DockerProcess.run("/bin/sh", ["-c", script, "docker-check"] + args, environment: environment,
+                              timeout: timeout, isCancelled: isCancelled)
+    }
+
+    let output = try shell("printf 'Usage: docker desktop start'; printf 'permission denied' >&2; exit 7")
+    try expect("process runner captures stdout and exit status", output.stdout == "Usage: docker desktop start" && output.status == 7)
+    do {
+        try output.requireSuccess()
+        try expect("the process error reaches the caller", false)
+    } catch DockerCommandError.exit(7, let detail) {
+        try expect("the process error preserves stderr", detail == "permission denied")
+    }
+    let inherited = try shell("/bin/sleep 2 & printf 'ready'", timeout: 1)
+    try expect("a descendant holding a pipe open does not delay completion", inherited.status == 0 && inherited.stdout == "ready")
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("cala-docker-process-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let spawned = root.appendingPathComponent("spawned").path
+    let leaked = root.appendingPathComponent("leaked").path
+    do {
+        _ = try shell(#"(/bin/sleep 1.5; printf leaked > "$2") & printf spawned > "$1"; printf 'waiting for backend' >&2; wait"#,
+                      [spawned, leaked], timeout: 0.6)
+        try expect("a slow process times out", false)
+    } catch DockerCommandError.timeout(let detail) {
+        try expect("timeout retains stderr and runs after the descendant was launched",
+                   detail == "waiting for backend" && FileManager.default.fileExists(atPath: spawned))
+    }
+    let next = try shell("printf 'next'")
+    try expect("a timeout leaves the next invocation free to run", next.stdout == "next")
+    let cancelledDescendant = root.appendingPathComponent("cancelled-descendant").path
+    let cancelling = root.appendingPathComponent("cancelling").path
+    let started = ProcessInfo.processInfo.systemUptime
+    do {
+        _ = try shell(#"(/bin/sleep 0.8; printf leaked > "$2") & printf spawned > "$1"; wait"#,
+                      [cancelling, cancelledDescendant],
+                      isCancelled: { FileManager.default.fileExists(atPath: cancelling) })
+        try expect("a running process can be cancelled", false)
+    } catch is CancellationError {
+        try expect("cancellation does not wait for timeout", ProcessInfo.processInfo.systemUptime - started < 2)
+    }
+    Thread.sleep(forTimeInterval: 1)
+    try expect("timeout kills the whole group, including the descendant", !FileManager.default.fileExists(atPath: leaked))
+    try expect("cancellation kills the whole group, including the descendant",
+               !FileManager.default.fileExists(atPath: cancelledDescendant))
+}
+
 func runChecks() throws {
+    try runProcessChecks()
     let home = "/Users/Sergio"
     let defaultPath = DockerDiscovery.defaultPath
     let desktop = home + "/.docker/run/docker.sock"
@@ -166,12 +218,95 @@ func runChecks() throws {
                DockerRuntime.detect(context: "podman", path: "/var/folders/podman/podman.sock") == .podman(nil))
     try expect("unsafe Podman machine argument is ignored",
                DockerRuntime.detect(context: "podman", path: "/tmp/podman/--help-api.sock") == .podman(nil))
-    try expect("unknown runtime has no command", DockerRuntime.detect(context: "default", path: defaultPath).command(start: true, dockerCLI: true) == nil)
-    try expect("Desktop starts in the background through its CLI, with the app as fallback",
-               DockerRuntime.desktop.command(start: true, dockerCLI: false) ==
-               .startApp(bundle: "com.docker.docker", executable: "docker", args: ["desktop", "start", "--detach"]) &&
-               DockerRuntime.desktop.command(start: true, dockerCLI: true) == DockerRuntime.desktop.command(start: true, dockerCLI: false))
-    try expect("app engines hide the window they open, command-line engines have none to hide",
+    try expect("unknown runtime has no command", DockerRuntime.detect(context: "default", path: defaultPath).command(start: true) == nil)
+    let bundle = "com.docker.docker"
+    try expect("Desktop routes both actions through command selection",
+               DockerRuntime.desktop.command(start: true) == .desktop(bundle: bundle, start: true) &&
+               DockerRuntime.desktop.command(start: false) == .desktop(bundle: bundle, start: false))
+
+    let bundledCLI = "/Applications/Docker.app/Contents/Resources/bin/docker"
+    let localCLI = "/usr/local/bin/docker"
+    let brewCLI = "/opt/homebrew/bin/docker"
+    let userCLI = home + "/.docker/bin/docker"
+    let customApp = "/Applications/Docker Test.app"
+    let customCLI = customApp + "/Contents/Resources/bin/docker"
+    let plugin = "/Applications/Docker.app/Contents/Resources/cli-plugins/docker-desktop"
+    let customPlugin = customApp + "/Contents/Resources/cli-plugins/docker-desktop"
+    var probes: [[String]] = []
+    func desktopCommand(start: Bool, appPath: String? = nil, executable: Set<String>,
+                        help: [String: String], failing: [String: DockerCommandOutput] = [:]) throws -> DockerCommand {
+        probes.removeAll()
+        return try DockerDesktopCLI.command(start: start, bundle: bundle, appPath: appPath, home: home,
+                                        isExecutable: executable.contains, help: { path, args in
+                                            probes.append([path] + args)
+                                            if let failure = failing[path] { return failure }
+                                            return DockerCommandOutput(status: 0, stdout: help[path] ?? "Usage: docker desktop COMMAND",
+                                                                       stderr: "")
+                                        })
+    }
+
+    let startHelp = "Usage:  docker desktop start\n  -d, --detach  Do not wait."
+    let stopHelp = "Usage:  docker desktop stop [OPTIONS]\n  -d, --detach  Do not wait."
+    try expect("Desktop starts detached using its bundled absolute CLI",
+               try desktopCommand(start: true, executable: [bundledCLI, localCLI],
+                              help: [bundledCLI: startHelp, localCLI: startHelp]) ==
+                   .executable(bundledCLI, ["desktop", "start", "--detach"]) &&
+               probes == [[bundledCLI, "desktop", "start", "--help"]])
+    try expect("Desktop uses the CLI in the registered app bundle",
+               try desktopCommand(start: true, appPath: customApp, executable: [customCLI],
+                              help: [customCLI: startHelp]) == .executable(customCLI, ["desktop", "start", "--detach"]))
+    try expect("Desktop skips missing binaries and generic help from CLI without Desktop",
+               try desktopCommand(start: true, executable: [localCLI, brewCLI],
+                              help: [localCLI: "Usage: docker [OPTIONS] COMMAND", brewCLI: startHelp]) ==
+                   .executable(brewCLI, ["desktop", "start", "--detach"]) &&
+               probes == [[localCLI, "desktop", "start", "--help"], [brewCLI, "desktop", "start", "--help"]])
+    try expect("Desktop can run a supported start without the detach flag on the background queue",
+               try desktopCommand(start: true, executable: [userCLI], help: [userCLI: "Usage: docker desktop start"]) ==
+                   .executable(userCLI, ["desktop", "start"]))
+    try expect("Desktop starts the app hidden when no CLI supports start",
+               try desktopCommand(start: true, executable: [localCLI], help: [localCLI: "Usage: docker desktop COMMAND"]) ==
+                   .openHiddenApp(bundle))
+    try expect("Desktop stops through a CLI that supports stop",
+               try desktopCommand(start: false, executable: [bundledCLI, localCLI], help: [localCLI: stopHelp]) ==
+                   .executable(localCLI, ["desktop", "stop"]) &&
+               probes == [[bundledCLI, "desktop", "stop", "--help"], [localCLI, "desktop", "stop", "--help"]])
+    try expect("Desktop terminates the app when stop is unsupported",
+               try desktopCommand(start: false, executable: [bundledCLI], help: [:]) == .terminateApp(bundle))
+    try expect("Desktop falls back without probing when no CLI is installed",
+               try desktopCommand(start: true, executable: [], help: [:]) == .openHiddenApp(bundle) && probes.isEmpty)
+    let unsupported = DockerCommandOutput(status: 1, stdout: "", stderr: "docker: 'desktop' is not a docker command.")
+    try expect("Desktop invokes the bundled plugin directly when docker desktop is unavailable",
+               try desktopCommand(start: true, executable: [bundledCLI, plugin], help: [plugin: startHelp],
+                                  failing: [bundledCLI: unsupported]) == .executable(plugin, ["desktop", "start", "--detach"]) &&
+               probes == [[bundledCLI, "desktop", "start", "--help"], [plugin, "desktop", "start", "--help"]])
+    try expect("Desktop stops via the plugin in the registered app bundle",
+               try desktopCommand(start: false, appPath: customApp, executable: [customPlugin], help: [customPlugin: stopHelp]) ==
+                   .executable(customPlugin, ["desktop", "stop"]))
+    let failed = DockerCommandOutput(status: 7, stdout: "", stderr: "permission denied\nadditional diagnostic")
+    do {
+        _ = try desktopCommand(start: true, executable: [bundledCLI], help: [:], failing: [bundledCLI: failed])
+        try expect("a probe error never opens the graphical fallback", false)
+    } catch DockerCommandError.exit(7, let detail) {
+        try expect("a probe error preserves a concise stderr diagnostic", detail == "permission denied")
+    }
+    let ambiguousHelp = DockerCommandOutput(status: 0, stdout: "Usage: docker [OPTIONS] COMMAND",
+                                            stderr: "Unable to read plugin configuration")
+    do {
+        _ = try desktopCommand(start: true, executable: [bundledCLI], help: [:],
+                               failing: [bundledCLI: ambiguousHelp])
+        try expect("a configuration error with generic help never opens the app", false)
+    } catch DockerCommandError.invalidHelp("docker", let detail) {
+        try expect("unexpected generic help reports the configuration error",
+                   detail == "Unable to read plugin configuration")
+    }
+    try expect("a failed probe still allows a working bundled plugin",
+               try desktopCommand(start: true, executable: [bundledCLI, plugin], help: [plugin: startHelp],
+                                  failing: [bundledCLI: failed]) == .executable(plugin, ["desktop", "start", "--detach"]))
+    try expect("only a CLI start watches for a Docker Desktop window and offers a tip",
+               DockerStartupWindowAction.afterStart(runtime: .desktop, command: .executable(plugin, ["desktop", "start"])) ==
+                   .suggestDockerSetting &&
+               DockerStartupWindowAction.afterStart(runtime: .desktop, command: .openHiddenApp(bundle)) == nil)
+    try expect("startup checks target the expected window owners",
                DockerRuntime.desktop.quietBundles == ["com.electron.dockerdesktop", "com.docker.docker"] &&
                DockerRuntime.orbstack.quietBundles == ["dev.kdrag0n.MacVirt"] &&
                DockerRuntime.rancher.quietBundles == ["io.rancherdesktop.app"] &&
@@ -183,24 +318,22 @@ func runChecks() throws {
                DockerQuietStart.checkDelays == DockerQuietStart.checkDelays.sorted() &&
                DockerQuietStart.checkDelays.count <= 80 && DockerQuietStart.checkDelays.filter { $0 > 8 }.count <= 8 && DockerQuietStart.checkDelays.allSatisfy { $0 > 0 && $0 <= DockerQuietStart.window } &&
                DockerQuietStart.launchDelays.count <= 4 && DockerQuietStart.launchDelays.allSatisfy { $0 < 5 })
-    try expect("Desktop stop CLI or app", DockerRuntime.desktop.command(start: false, dockerCLI: true) == .executable("docker", ["desktop", "stop"]) &&
-               DockerRuntime.desktop.command(start: false, dockerCLI: false) == .terminateApp("com.docker.docker"))
-    try expect("Colima command for named profile", DockerRuntime.colima("food").command(start: false, dockerCLI: true) ==
+    try expect("Colima command for named profile", DockerRuntime.colima("food").command(start: false) ==
                .executable("colima", ["stop", "--profile", "food"]))
-    try expect("Colima command for default profile", DockerRuntime.colima("default").command(start: true, dockerCLI: false) ==
+    try expect("Colima command for default profile", DockerRuntime.colima("default").command(start: true) ==
                .executable("colima", ["start"]))
-    try expect("OrbStack commands", DockerRuntime.orbstack.command(start: true, dockerCLI: true) ==
+    try expect("OrbStack commands", DockerRuntime.orbstack.command(start: true) ==
                .startApp(bundle: "dev.kdrag0n.MacVirt", executable: "orb", args: ["start"]) &&
-               DockerRuntime.orbstack.command(start: false, dockerCLI: true) == .executable("orb", ["stop"]))
+               DockerRuntime.orbstack.command(start: false) == .executable("orb", ["stop"]))
     try expect("Podman commands target the named machine",
-               DockerRuntime.podman("work").command(start: true, dockerCLI: false) == .executable("podman", ["machine", "start", "work"]) &&
-               DockerRuntime.podman("work").command(start: false, dockerCLI: false) == .executable("podman", ["machine", "stop", "work"]))
+               DockerRuntime.podman("work").command(start: true) == .executable("podman", ["machine", "start", "work"]) &&
+               DockerRuntime.podman("work").command(start: false) == .executable("podman", ["machine", "stop", "work"]))
     try expect("ambiguous Podman has no commands",
-               DockerRuntime.podman(nil).command(start: true, dockerCLI: true) == nil &&
-               DockerRuntime.podman(nil).command(start: false, dockerCLI: true) == nil)
-    try expect("Rancher Desktop commands", DockerRuntime.rancher.command(start: true, dockerCLI: false) ==
+               DockerRuntime.podman(nil).command(start: true) == nil &&
+               DockerRuntime.podman(nil).command(start: false) == nil)
+    try expect("Rancher Desktop commands", DockerRuntime.rancher.command(start: true) ==
                .startApp(bundle: "io.rancherdesktop.app", executable: "rdctl", args: ["start"]) &&
-               DockerRuntime.rancher.command(start: false, dockerCLI: false) == .executable("rdctl", ["shutdown"]))
+               DockerRuntime.rancher.command(start: false) == .executable("rdctl", ["shutdown"]))
 
     let containers = try decode([DockerContainer].self, #"""
     [

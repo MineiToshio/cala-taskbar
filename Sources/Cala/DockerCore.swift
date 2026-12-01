@@ -2,22 +2,113 @@ import Foundation
 
 enum DockerCommand: Equatable {
     case executable(String, [String])
+    case desktop(bundle: String, start: Bool)
+    case openHiddenApp(String)
     /// Starts an app engine in the background: the CLI when it is installed, otherwise a hidden launch of the app.
     case startApp(bundle: String, executable: String, args: [String])
     case terminateApp(String)
 }
 
-/// Cala never opens an engine's window when it starts one. A few cheap checks hide a window that opens anyway.
+enum DockerCommandError: Error {
+    case system(Int32)
+    case timeout(String?)
+    case exit(Int32, String?)
+    case invalidHelp(String, String?)
+}
+
+struct DockerCommandOutput {
+    let status: Int32
+    let stdout: String
+    let stderr: String
+
+    func requireSuccess() throws {
+        guard status == 0 else { throw DockerCommandError.exit(status, Self.summary(stderr)) }
+    }
+
+    static func summary(_ output: String) -> String? {
+        for line in output.split(whereSeparator: \.isNewline) {
+            let message = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !message.isEmpty, !message.hasPrefix("Failed to fire hook:") else { continue }
+            return message.count <= 160 ? message : String(message.prefix(159)) + "…"
+        }
+        return nil
+    }
+}
+
+enum DockerDesktopCLI {
+    private static func resources(_ appPath: String?) -> String {
+        (appPath ?? "/Applications/Docker.app") + "/Contents/Resources"
+    }
+
+    static func bundledPlugin(appPath: String?) -> String {
+        resources(appPath) + "/cli-plugins/docker-desktop"
+    }
+
+    static func command(start: Bool, bundle: String, appPath: String?, home: String,
+                        isExecutable: (String) -> Bool,
+                        help: (String, [String]) throws -> DockerCommandOutput) throws -> DockerCommand {
+        let paths = [resources(appPath) + "/bin/docker", "/usr/local/bin/docker", "/opt/homebrew/bin/docker",
+                     home + "/.docker/bin/docker", bundledPlugin(appPath: appPath)]
+        let action = start ? "start" : "stop"
+        let args = ["desktop", action]
+        let usage: [Substring] = ["Usage:", "docker", "desktop", Substring(action)]
+        var firstFailure: Error?
+        for path in paths where isExecutable(path) {
+            do {
+                let output = try help(path, args + ["--help"])
+                let text = output.stdout + "\n" + output.stderr
+                let lines = text.split(whereSeparator: \.isNewline).map { $0.split(whereSeparator: \.isWhitespace) }
+                if lines.contains(where: { $0.starts(with: usage) }) {
+                    try output.requireSuccess()
+                    let detach = text.split { $0.isWhitespace || $0 == "," }.contains("--detach")
+                    return .executable(path, start && detach ? args + ["--detach"] : args)
+                }
+                let unsupported = text.contains("'desktop' is not a docker command") ||
+                    text.contains("unknown command \"desktop\"") || text.contains("unknown command \"\(action)\"") ||
+                    text.contains("'desktop \(action)' is not a docker command")
+                if unsupported { continue }
+                try output.requireSuccess()
+                let genericHelp: [[Substring]] = [
+                    ["Usage:", "docker", "[OPTIONS]", "COMMAND"],
+                    ["Usage:", "docker", "desktop", "COMMAND"]
+                ]
+                let diagnostic = DockerCommandOutput.summary(output.stderr)
+                guard diagnostic == nil, lines.contains(where: { line in genericHelp.contains(where: line.starts(with:)) }) else {
+                    throw DockerCommandError.invalidHelp(URL(fileURLWithPath: path).lastPathComponent, diagnostic)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstFailure == nil { firstFailure = error }
+            }
+        }
+        if let firstFailure { throw firstFailure }
+        return start ? .openHiddenApp(bundle) : .terminateApp(bundle)
+    }
+}
+
+enum DockerStartupWindowAction: Equatable {
+    case suggestDockerSetting
+    case hide
+
+    static func afterStart(runtime: DockerRuntime, command: DockerCommand) -> Self? {
+        switch (runtime, command) {
+        case (.desktop, .executable): return .suggestDockerSetting
+        case (.orbstack, .startApp), (.rancher, .startApp): return .hide
+        default: return nil
+        }
+    }
+}
+
 enum DockerQuietStart {
-    /// Seconds after the start during which Cala hides a window that opens by itself.
+    /// Time during which a new window can be attributed to starting an engine.
     static let window: Double = 45
-    /// Seconds after the start of the checks that look for such a window: quick at first, when it appears,
-    /// then sparse for a slow start.
+    /// Frequent checks during launch, then sparse checks for a slow start.
     static let checkDelays: [Double] = (1...60).map { Double($0) * 0.1 } + [7, 8, 9, 10, 13, 17, 22, 30, 45]
     /// Seconds after an engine app launches of the extra checks that look for its window.
     static let launchDelays: [Double] = [0.1, 0.4, 1]
 
-    /// A start Cala made hides windows only while it is fresh. A window the user opens later is theirs.
+    /// Leave windows opened later by the user outside the startup observation period.
     static func isFresh(startedAt: Double, now: Double) -> Bool {
         now >= startedAt && now - startedAt <= window
     }
@@ -95,7 +186,7 @@ enum DockerRuntime: Equatable {
         }
     }
 
-    /// Apps whose windows Cala hides after it starts this engine. Docker Desktop shows its Dashboard from a nested app.
+    /// Window owners during startup. Docker Desktop can show the Dashboard from a nested app.
     var quietBundles: [String] {
         switch self {
         case .desktop: return ["com.electron.dockerdesktop", "com.docker.docker"]
@@ -108,11 +199,10 @@ enum DockerRuntime: Equatable {
         appID.map { DockerCommand.startApp(bundle: $0, executable: executable, args: args) }
     }
 
-    func command(start: Bool, dockerCLI: Bool) -> DockerCommand? {
+    func command(start: Bool) -> DockerCommand? {
         switch self {
         case .desktop:
-            if start { return startApp("docker", ["desktop", "start", "--detach"]) }
-            return dockerCLI ? .executable("docker", ["desktop", "stop"]) : appID.map(DockerCommand.terminateApp)
+            return appID.map { .desktop(bundle: $0, start: start) }
         case .colima(let profile):
             let args = profile == "default" ? [] : ["--profile", profile]
             return .executable("colima", [start ? "start" : "stop"] + args)
