@@ -1,6 +1,54 @@
 # Cala · Notas del prototipo v10
 
-La [v9 archivada](archive/v9-index.html) conserva el estado de `b7cce95`. Sus PNG se resuelven desde `../assets/` y el diccionario sigue embebido.
+La [v11 archivada](archive/v11-index.html) conserva `f62d044`. La [v9 archivada](archive/v9-index.html) conserva el estado de `b7cce95`. Sus PNG se resuelven desde `../assets/` y el diccionario sigue embebido.
+
+## Ronda de corrección de v12
+
+Responde a los 13 hallazgos del red team (capturas en `v12-redteam/`).
+
+| # | Cambio | Prueba |
+| --- | --- | --- |
+| 1 | La frase del permiso se pinta en el idioma activo al cargar y al cambiar de idioma. | `v12-privacy-permissions.cjs` |
+| 2 | Las escenas montadas antes del arranque (enlace a una hoja) reciben tema, tamaño y preparación: la hoja sigue el esquema de la página. | `v12-widgets.cjs` |
+| 3 | La hoja muestra siempre el panel de su widget, con su cara en la franja (Correo incluido). Se retira «Oculto en este ejemplo». Los paneles quedan a 8 px del borde y sin desbordar de lado (columna única encogible en `.flyout` y `.mail-list`). | `v12-widgets.cjs` (los 18 paneles dentro del escenario) |
+| 4 | Rejilla densa de columnas de 112 px (2 filas de 10 a 1440), relleno de sección de 48–72 px y filtro deslizable en el teléfono. 587 px a 1440 y 1050 a 390. | `v12-widgets.cjs` (alto de la sección completa, sin huecos, filtro en una fila) |
+| 5 | Cada trayecto muestrea la curva cada 16 ms y frena los tramos que superan 0,8 px/ms; el compositor lo reproduce, así la posición depende solo del tiempo de fotograma. Arrastres con rampa del 20 % (pico 1,25×). Ritmo: 600 ms de aviso, 400 de asentamiento, 1,4 s de observación, 300 entre pasos, 600 de vista previa de Finder; salida junto a Finder. Visita de unos 25,2 s, Finder a 2,75 s, pico medido ≤ 862 px/s (857 en WebKit; el script del red team mide 846). | `v12-pacing.cjs` (pico con reloj de pared, Finder ≤ 3,2 s, visita ≤ 26 s), `verify-tokens.cjs` (pendientes medidas), mutaciones |
+| 6 | El aviso «Arrastra los iconos» se aparta mientras hay vista previa o panel. | `v12-setup.cjs` |
+| 7 | Notas se coloca justo bajo Terminal y oculta los elementos de la lista que no caben enteros. | `v12-content.cjs` en 1024, 1280, 1440 y 1920 |
+| 8 | `dragTo` y los destinos de la franja aceptan «sin destino visible»: se salta el tramo y se usa `chooseLayout`. | `v12-zones-demo.cjs` (franja oculta en 1440 y 375) |
+| 9 | La cara grande de la hoja usa el color de texto de la página. | `v12-widgets.cjs` (contraste ≥ 4,5:1) |
+| 10 | Reloj, fecha y Calendario usan un solo locale: el idioma del sitio con la región del visitante si coincide (es-ES → 14:40, si no es-PE → 2:40 p. m.), como `Locale.current` en la app. | `v12-content.cjs` |
+| 11 | «Haz clic en uno» con ratón y «Toca uno» en pantallas táctiles (`hover: none` y `pointer: coarse`). | `v12-content.cjs`, `v12-widgets.cjs`, `v12-mobile.cjs` |
+| 12 | Zonas en el teléfono: Documentos a todo el ancho y una franja de Notas encima, sin encajar Notas a la mitad. | Capturas `fix1/` |
+| 13 | «Desk Diaries» en ES pasa a «Rincones de trabajo» (`rinconesdetrabajo.example`). | `v12-content.cjs` |
+
+## Iteración v12
+
+Responde a FB12-1…11 (`owner-feedback-v11.md`) según `brief-v12.md`. La v11 está archivada en [archive/v11-index.html](archive/v11-index.html).
+
+| Punto | Cambio | Prueba |
+| --- | --- | --- |
+| FB12-1 La barra se ocultaba | «Hide bar automatically» abre un aviso sobre el punto del clic y la barra nunca se oculta (V12-01). | `v12-autohide.cjs` en 5 escenas |
+| FB12-2 Móvil | Cabecera de 56 px con menú, banda de 237 px (183 a 375×667), barra real estrecha (cuatro apps y Más), sin Unirse. Mantener 450 ms muestra la vista previa y 600 ms más el menú de la app. | `v12-mobile.cjs` (Chromium con CDP táctil; WebKit con `touchscreen` y PointerEvent táctiles), `v11-hero-frames.cjs` |
+| FB12-3 Contenido | Correo, Notas, Finder, Safari, Terminal y Calendario con contenido de Cala bajo `v12.content.*`, ≤ 60 palabras por ventana. | `v12-content.cjs` |
+| FB12-4 Tamaños | Pantalla representada de 1512 × 982 y escala s (V12-03). Vista previa 420 × s, tarjeta del selector 360 × s con `SwitcherLayout`. | `v12-sizes.cjs`, contrato `size-*` |
+| FB12-5 Teclas | Las teclas del capítulo viven dentro del escenario, a 20 px de la barra. | `v12-keys.cjs` en 1280, 1440, 390 y 375 |
+| FB12-6 Ritmo | Trayecto `clamp(650, 400 + 0,8·d, 1500)` con tope de 1000 px/s, arrastres con pico ≤ 450 px/s y los tiempos de `tourPace`. | `v12-pacing.cjs` (cada fotograma), `verify-tokens.cjs`, mutaciones |
+| FB12-7…9 Widgets | Rejilla de 18 caras con filtro y una hoja por widget. La demo de ubicación pasa a la hoja «Configuración → Bandeja». `#feature-tray` lleva a `#widgets`. | `v12-widgets.cjs` |
+| FB12-10 Configuración | `#setup` (alias `#themes`): tarjeta «Taskbar style and previews» con escenario vivo, alineación y reordenación. | `v12-setup.cjs` |
+| FB12-11 Privacidad y permisos | Selector de 7 permisos con demo Con/Sin y filas de privacidad desplegables. | `v12-privacy-permissions.cjs` |
+
+**Decisiones y desviaciones de v12**
+- **Tamaño de letra (D1).** No existe ese ajuste en `Sources` (ni en `Config.swift` ni en `Settings/*`). Se omite; el control más cercano es el tamaño de iconos.
+- **Referencia de la tarjeta.** El paso 0 se hizo: `settings-taskbar-style-{light,dark}.png` en `refs-out/` del worktree de render (sin commits). Sigue pendiente volver a comprobar `tray-projects` frente a 1.5.2.
+- **Columnas del selector.** El brief pide 2 × 2 con 4 ventanas, pero `SwitcherLayout.layout` empata 2 y 3 columnas a 360 y elige más columnas: 3 en escritorio. En el teléfono, la pantalla representada mide 390 ÷ s y la misma fórmula da 2 columnas a 151 px.
+- **Selector en pantallas bajas.** A 1280 × 720 la tabla pide tarjetas de 151 px, pero la rejilla de 2 filas no cabe en los 340 px de la pantalla. Como `byH` de `SwitcherLayout`, las tarjetas se reducen hasta caber (139 px).
+- **Duración de la visita.** Tras la ronda de corrección dura unos 25 s (antes 32 s).
+- **Unirse en el teléfono (D3).** Oculto: la barra estrecha no tiene sitio.
+- **Correo.** La lista muestra remitente y hora (sin asunto) para quedar en ≤ 60 palabras con el mensaje 1 abierto.
+- **Disco en la hoja de Bandeja.** La muestra de la página tiene Disco en Más; la prueba lo sube a la barra, lo devuelve a Más y comprueba que «Restablecer» lo trae de vuelta (orden de la app).
+- **Errores corregidos al probar.** Un menú contextual ya no se cierra por una vista previa pendiente; Esc cierra la hoja aunque el foco esté en su panel; cambiar la ubicación ya no reabre la hoja; el popover de temas se cierra con Esc o clic fuera; un puntero ya terminado no rompe el arrastre (`capturePointer`); el puntero guiado parte de donde está dibujado aunque la página se haya desplazado; los paneles altos (Calendario) se reducen en la hoja (mínimo 0,8) en lugar de cortarse; los iconos del escenario de Configuración siguen el tamaño elegido; ese escenario ya no abre el panel de CPU de v9 al montarse; las demos de permisos y el panel de Bandeja siguen el esquema claro u oscuro de la página; Grabación de pantalla muestra la miniatura real de Safari.
+- **Pruebas retiradas y ajustadas.** `widgets.cjs` (catálogo y visor de v11) se retira; la sustituyen `v12-widgets.cjs` y el resto de `v12-*.cjs`. `webkit-locked.cjs` usa ahora la demo de Barra y la hoja de Calendario; `tour-pace.cjs` y `v11-tour-widgets.cjs` esperan Calendario → Más → CPU en el teléfono. `matrix.cjs` añade 390 × 844 (12 combinaciones).
 
 ## Iteración v11
 
@@ -347,6 +395,7 @@ python3 website/design/tests/verify-mutations.py
 (cd website/design && python3 -m http.server 8765) &   # then stop it with kill %1
 node website/design/tests/matrix.cjs http://localhost:8765/index.html chromium
 # other browser checks take the same `<url> <chromium|webkit> [screenshot-dir]` arguments:
-# tests/{v11-hero-frames,v11-preview,v11-tour-widgets,v11-callouts,v11-keys,v11-features,scroll,tour,tour-pace,widgets,windows,edges}.cjs
+# tests/{v11-hero-frames,v11-preview,v11-tour-widgets,v11-callouts,v11-keys,v11-features,scroll,tour,tour-pace,windows,edges}.cjs
+# tests/{v12-autohide,v12-mobile,v12-content,v12-sizes,v12-keys,v12-pacing,v12-widgets,v12-setup,v12-privacy-permissions,v12-zones-demo}.cjs
 # tests/{depth,performance,references,v8-parity,baseline,webkit-locked}.cjs
 ```

@@ -46,7 +46,7 @@ assert.ok(!html.includes('replica-toast'),'replica-toast still in the source');
     }
   }
   // Join capsule and a panel row use the same component.
-  await p.goto(url+'#widgets-catalog');await p.locator('#widget-display .flyout[data-panel=calendar]').waitFor();
+  await p.goto(url+'#widgets?w=calendar');await p.locator('#widget-display .flyout[data-panel=calendar]').waitFor();
   await p.locator('#widget-display .join-pill').click();
   assert.match(await p.locator('#widget-display .cala-callout').innerText(),/Joins the call[\s\S]*hides Join/);
   assert.deepEqual(errors,[]);

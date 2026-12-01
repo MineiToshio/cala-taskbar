@@ -135,7 +135,7 @@ function dtcg(prop,value){
   }
   for(const [key,[value,file,script]] of Object.entries(contract.behaviors)){
     const name='behavior-'+key;
-    add(name,String(value),{script:key.startsWith('quota-') ? key.slice(6)+':'+value : key.startsWith('travel-') ? key.slice(7)+':'+String(value) : key+':'+value});
+    add(name,String(value),{script:key.startsWith('quota-') ? key.slice(6)+':'+value : key.startsWith('travel-') ? key.slice(7)+':'+String(value) : key.startsWith('size-') ? key.slice(5)+':'+String(value) : key+':'+value});
     if(file) add(name+'-swift',String(value),{native:'Sources/Cala/'+file,script});
   }
   for(const [i,condition] of contract.media.entries()) add('media-'+(i+1),JSON.stringify(condition),{condition});

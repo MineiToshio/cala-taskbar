@@ -70,7 +70,7 @@ try{
     await p.waitForFunction(()=>!displays.hero.switcher.hidden,null,{timeout:15000});
     await press(p.locator('#tour-pause'));await p.waitForTimeout(1500);await press(p.locator('#tour-pause'));
   }
-  await p.waitForFunction(()=>window.__pace.samples.at(-1)?.end,null,{timeout:30000});
+  await p.waitForFunction(()=>window.__pace.samples.at(-1)?.end,null,{timeout:60000});
   const r=await p.evaluate(()=>{
     const {samples,start,tabDowns}=window.__pace;
     const span=pred=>{const hit=samples.filter(pred);return hit.length?hit.at(-1).t-hit[0].t:0;};
@@ -84,7 +84,8 @@ try{
   const label=(slow?'2 fps ':'')+(pause?'+ pausa 1,5 s ':'');
   console.log(engine,width+'×'+height,lang,label+JSON.stringify(Object.fromEntries(Object.entries(r).map(([k,v])=>[k,typeof v==='number'?Math.round(v):v]))));
   const extra=pause?1500:0;
-  assert.ok(r.total>=14500+extra&&r.total<=18500+extra,'total '+r.total);
+  // v12 pacing (brief §6): about 25 s; long travels are slowed to a 1000 px/s top speed.
+  assert.ok(r.total>=22000+extra&&r.total<=34000+extra,'total '+r.total);
   assert.ok(r.switcher>=1500,'switcher '+r.switcher);
   assert.ok(r.tabDowns>=2,'tab presses '+r.tabDowns);
   assert.ok(r.zonesBeforeSnap>=1000,'zones before snap '+r.zonesBeforeSnap);
@@ -92,7 +93,8 @@ try{
   assert.ok(r.beat3>=1000,'beat after the snap '+r.beat3);
   assert.equal(r.pointerGaps,0,'pointer hidden mid-tour');
   assert.equal(r.under,0,'tour layer under the hero copy');
-  assert.equal(r.widgets,'calendar>system','step 4 opens Calendar, then CPU and memory');
+  // v12: the phone bar keeps CPU and memory in More, so step 4 passes through it there.
+  assert.equal(r.widgets,width<768?'calendar>more>system':'calendar>system','step 4 opens Calendar, then CPU and memory');
   assert.equal(notesAtRest,width>=1024,'Notes at rest: shown behind Terminal on the desktop, minimized on phones');
   assert.equal(r.notes,0,'Notes changed visibility during the tour');
   assert.equal(r.hint,true,'drag label after the tour');

@@ -32,7 +32,9 @@ const [url,engine]=process.argv.slice(2);
    await page.waitForTimeout(400);
    assert.ok(await page.locator(`${sel} .preview-panel`).isVisible(),scene+' bridge');
    // Card hover peeks its window to the top; leaving restores the original front.
-   const card=page.locator(`${sel} .peek-card`).nth(Math.min(1,geo.cards-1));
+   // A minimized window cannot peek (macOS cannot draw it); hover the second card that can.
+   const peekable=await page.evaluate(sel=>{const s=displays[document.querySelector(sel).dataset.scene];return [...s.previewPanel.querySelectorAll('.peek-card')].map(c=>c.dataset.peek).filter(id=>!s.windows.find(w=>w.id===id).minimized);},sel);
+   const card=page.locator(`${sel} .peek-card[data-peek="${peekable[Math.min(1,peekable.length-1)]}"]`);
    const peekId=await card.getAttribute('data-peek');
    const before=await page.evaluate(sel=>displays[document.querySelector(sel).dataset.scene].front,sel);
    const cb=await card.boundingBox();await page.mouse.move(cb.x+cb.width/2,cb.y+cb.height/2);await page.waitForTimeout(50+40);

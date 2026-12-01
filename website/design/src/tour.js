@@ -9,8 +9,20 @@ function syncScreen() {
 syncScreen();
 new ResizeObserver(syncScreen).observe(heroCopy);
 wideHero.addEventListener('change',syncScreen);
+// v12 phone header: a Menu button opens a top sheet with the four section links.
+const menuButton = document.querySelector('#menu-button'), menuSheet = document.querySelector('#menu-sheet');
+function setMenu(open,restore = true) {
+  menuSheet.hidden = !open;
+  menuButton.setAttribute('aria-expanded',String(open));
+  if (open) menuSheet.querySelector('a').focus({preventScroll:true});
+  else if (restore) menuButton.focus({preventScroll:true});
+}
+menuButton.addEventListener('click',() => setMenu(menuSheet.hidden));
+menuSheet.addEventListener('click',event => { if (event.target.closest('a')) setMenu(false,false); });
+document.addEventListener('keydown',event => { if (event.key === 'Escape' && !menuSheet.hidden) setMenu(false); });
+document.addEventListener('pointerdown',event => { if (!menuSheet.hidden && !menuSheet.contains(event.target) && !menuButton.contains(event.target)) setMenu(false,false); });
 // Phones show the language as a short code, so the header stays one uncrowded row.
-const compactHeader = matchMedia('(max-width: 520px)');
+const compactHeader = matchMedia('(max-width: 767px)');
 function compactLanguage() {
   for (const option of languageSelect.options) option.textContent = compactHeader.matches ? option.value.toUpperCase() : option.value === 'es' ? 'Español' : 'English';
 }
@@ -45,9 +57,21 @@ function refreshTour() {
   tourControl('back').disabled = tour.step === 0;
 }
 
-const travel = Object.freeze({min:320,base:200,perPx:0.45,max:750});
-// Reading pace of the guided tour, about 11 s in all: a beat to read each caption and to see each result.
-const tourPace = Object.freeze({appear:400,read:600,result:1000,optionDown:350,tabHold:800,release:300,grab:160,pull:320,glide:1300,hover:350,snapped:1300,previewShow:600,widgetRead:1600,widgetClose:1200});
+// v12 global pointer pacing (brief-v12 §6), shared by the hero tour and every Show demo.
+// Travel: clamp(650, 400 + 0.8·d, 1500) ms, lengthened when needed so the pointer never tops 1000 px/s
+// with this easing (its peak speed is 2.625 × the average).
+const travel = Object.freeze({min:650,base:400,perPx:0.8,max:1500,topSpeed:1,easePeak:2.625,hardCap:0.8});
+const travelEasing = 'cubic-bezier(.45,0,.25,1)';
+// A CSS cubic-bezier() as a function of progress, so the pointer can be painted per frame with the same curve.
+function easeFrom(curve) {
+  const [x1,y1,x2,y2]=curve.match(/[\d.]+/g).map(Number);
+  const bx=3*x1,cx=3*(x2-x1)-bx,ax=1-bx-cx,by=3*y1,cy=3*(y2-y1)-by,ay=1-by-cy;
+  const X=t=>((ax*t+cx)*t+bx)*t,Y=t=>((ay*t+cy)*t+by)*t;
+  return f=>{if(f<=0)return 0;if(f>=1)return 1;let lo=0,hi=1;for(let i=0;i<24;i++){const m=(lo+hi)/2;if(X(m)<f)lo=m;else hi=m;}return Y((lo+hi)/2);};
+}
+const tourPace = Object.freeze({appear:400,captionLead:600,settle:400,press:140,observe:1400,observeSurface:1400,betweenSteps:300,previewPeek:600,
+  optionToTab:600,tabInterval:1000,holdRelease:700,keyTap:160,grabDwell:450,pull:500,overlayPause:800,glide:1400,dragSpeed:450,targetHold:1000,
+  peekSweep:900,typing:220,stripMove:1000,stripOption:600,layoutHold:900,stripGlide:1200,widgetClose:1200});
 const keyHud = document.querySelector('.key-hud');
 // v11 keycap HUD (brief §5): light keys with labels, centred on the hero screen, 20 px above the bar, at every width.
 // It fades in with the first key and stays until 500 ms after the last key goes up.
@@ -79,7 +103,12 @@ function showKeys(keys,down = []) {
   }
 }
 addEventListener('resize',() => { if (!keyHud.hidden) placeKeyHud(); });
-const travelTime = distance => Math.max(travel.min,Math.min(travel.max,travel.base+travel.perPx*distance));
+const travelTime = distance => Math.max(Math.max(travel.min,Math.min(travel.max,travel.base+travel.perPx*distance)),Math.ceil(distance*travel.easePeak/travel.topSpeed));
+// A guided drag segment: its peak speed stays at or under tourPace.dragSpeed px/s and it never lasts less than the floor.
+// Drags ease in over the first fifth, glide at a steady speed and ease out over the last fifth, so the peak is 1.25 × the average.
+const dragRamp = 0.2, dragPeak = 1/(1-dragRamp);
+const dragEase = f => f<dragRamp ? dragPeak*f*f/(2*dragRamp) : f>1-dragRamp ? 1-dragPeak*(1-f)**2/(2*dragRamp) : dragPeak*(dragRamp/2+f-dragRamp);
+const dragTime = (distance,floor) => Math.max(floor,Math.ceil(distance*dragPeak/tourPace.dragSpeed*1000));
 const frame = () => new Promise(resolve=>requestAnimationFrame(resolve));
 class Tour {
   constructor(scene,cursor) {
@@ -133,6 +162,7 @@ class Tour {
     }
   }
   target(node) {
+    if(!node)return null;
     const r=node.getBoundingClientRect(), clip=this.scene.root.getBoundingClientRect();
     const l=Math.max(r.left,clip.left,0),t=Math.max(r.top,clip.top,0);
     const b=Math.min(r.bottom,clip.bottom,innerHeight),rgt=Math.min(r.right,clip.right,innerWidth);
@@ -141,44 +171,60 @@ class Tour {
   }
   async move(resolve,art,onMove) {
     let aim=resolve();
-    while(aim){
-      const from={x:this.x,y:this.y};
+    if(!aim)return;
+    // Start from where the pointer is drawn: if the page scrolled since the last paint, it moved with its stage.
+    if(!this.cursor.hidden){const drawn=this.cursor.getBoundingClientRect();if(drawn.width){this.x=drawn.x+2;this.y=drawn.y+1;}}
+    // One leg: the travel curve sampled every 16 ms, each sample slowed if needed so no segment tops travel.hardCap
+    // (800 px/s), then played by the compositor with linear steps. Position stays a function of frame time.
+    const legTo=to=>{
+      const from={x:this.x,y:this.y},aim=to;
       const duration=travelTime(Math.hypot(aim.x-from.x,aim.y-from.y));
-      const animation=this.cursor.animate([{translate:'0 0'},{translate:`${aim.x-from.x}px ${aim.y-from.y}px`}],{duration,easing:'cubic-bezier(.3,0,.2,1)',fill:'forwards'});
-      this.animation=animation;
-      this.paint(from.x,from.y,art);
-      let changed=false;
-      try {
-        while(animation.playState!=='finished'){
-          this.abort.signal.throwIfAborted();
-          if(this.paused){ if(animation.playState!=='paused')animation.pause(); }
-          else if(animation.playState==='paused')animation.play();
-          const visual=this.cursor.getBoundingClientRect();
-          onMove?.(visual.x+2,visual.y+1);
-          const next=resolve();
-          if(!this.paused && next && Math.hypot(next.x-aim.x,next.y-aim.y)>1){
-            const current=this.cursor.getBoundingClientRect();
-            this.paint(current.x+2,current.y+1,art);
-            aim=next; changed=true; break;
-          }
-          await Promise.race([frame(),animation.finished.catch(()=>{}),this.sleep(this.paused?100:250)]);
-        }
-      } finally {
-        animation.cancel();
-        this.animation=null;
+      const leg={duration,easing:travelEasing,from,aim};
+      const ease=easeFrom(leg.easing),count=Math.max(2,Math.ceil(duration/16)),points=[{x:0,y:0,t:0}];
+      for(let i=1;i<=count;i++){
+        const e=ease(i/count),x=(aim.x-from.x)*e,y=(aim.y-from.y)*e,prev=points[i-1];
+        points.push({x,y,t:prev.t+Math.max(duration/count,Math.hypot(x-prev.x,y-prev.y)/travel.hardCap)});
       }
-      if(!changed){ this.paint(aim.x,aim.y,art);onMove?.(aim.x,aim.y);return; }
+      const total=points.at(-1).t;
+      this.paint(from.x,from.y,art);
+      leg.animation=this.cursor.animate(points.map(p=>({translate:`${p.x}px ${p.y}px`,offset:p.t/total})),{duration:total,easing:'linear',fill:'forwards'});
+      this.animation=leg.animation;
+      return leg;
+    };
+    let leg=legTo(aim);
+    this.cursor.dataset.travel='';
+    try {
+      for(;;){
+        this.abort.signal.throwIfAborted();
+        if(this.paused){ if(leg.animation.playState!=='paused')leg.animation.pause(); }
+        else if(leg.animation.playState==='paused')leg.animation.play();
+        const visual=this.cursor.getBoundingClientRect();
+        onMove?.(visual.x+2,visual.y+1);
+        if(leg.animation.playState==='finished')break;
+        const next=resolve();
+        if(!this.paused && next && Math.hypot(next.x-leg.aim.x,next.y-leg.aim.y)>1){
+          this.x=visual.x+2;this.y=visual.y+1;
+          leg.animation.cancel();
+          leg=legTo(next);
+        }
+        await Promise.race([frame(),leg.animation.finished.catch(()=>{}),this.sleep(this.paused?100:250)]);
+      }
+    } finally {
+      leg.animation.cancel();
+      this.animation=null;
+      delete this.cursor.dataset.travel;
     }
+    this.paint(leg.aim.x,leg.aim.y,art);onMove?.(leg.aim.x,leg.aim.y);
   }
   async press(node,action) {
     // The target is resolved again at press time: the bar may have re-rendered its buttons meanwhile.
     const resolve=typeof node==='function'?node:()=>node;
     const inside=()=>{const target=resolve(),hit=document.elementFromPoint(this.x,this.y);return Boolean(target&&hit&&target.contains(hit));};
     if (!inside()) return false;
-    await this.wait(120);
+    await this.wait(tourPace.settle);
     if (!inside()) return false;
     this.cursor.dataset.pressed='';
-    await this.wait(90);
+    await this.wait(tourPace.press);
     delete this.cursor.dataset.pressed;
     action();
     return true;
@@ -186,7 +232,7 @@ class Tour {
   keys(keys,down=[]) { showKeys(keys,down); }
   async tap(key,held) {
     this.keys(held,[...held.filter(item=>item!=='tab'),key]);
-    await this.wait(160);
+    await this.wait(tourPace.keyTap);
     this.keys(held,held.filter(item=>item!=='tab'));
   }
   snapshot() {
@@ -228,45 +274,48 @@ class Tour {
   async run() {
     const s=this.scene, file=()=>s.windowNodes.get('files').querySelector('.sample-title');
     const start=this.startBox, bar=s.nativeBar.getBoundingClientRect();
-    this.paint(innerWidth>=1024 ? start.x+start.width/2 : bar.x+36,innerWidth>=1024 ? start.y+start.height/2 : bar.top-60,'arrow');
+    // Start a short hop from Finder, so the first click lands within about 3 s of pressing the button.
+    const finder=s.nativeBar.querySelector('.bar-app[data-app=files]:not([hidden])')?.getBoundingClientRect();
+    if(finder&&finder.width)this.paint(finder.x+finder.width/2+Math.min(180,innerWidth*.3),finder.y-Math.min(150,s.region().height*.3),'arrow');
+    else this.paint(innerWidth>=1024 ? start.x+start.width/2 : bar.x+36,innerWidth>=1024 ? start.y+start.height/2 : bar.top-60,'arrow');
     this.cursor.hidden=false;
     await this.wait(tourPace.appear);
     for(let index=0;index<captions.length;index++){
       this.step=index;
       this.snapshots[index]=this.snapshot();
       refreshTour();
-      if(index>0)await this.wait(tourPace.read);
+      // The caption leads: it is read before the pointer moves.
+      await this.wait(tourPace.captionLead);
       if(index===0){
         const icon=()=>s.nativeBar.querySelector('.bar-app[data-app=files]:not([hidden])');
         let target=icon;
         if(!icon() || !this.target(icon())){target=file;this.fallback=true;refreshTour();}
         await this.move(()=>target()&&this.target(target()),this.fallback?'arrow':'hand');
         // The guide's hover opens Finder's window preview through the same path as the visitor's; the click then hides it.
-        if(!this.fallback){ s.schedulePreview('files'); await this.wait(tourPace.previewShow); }
+        if(!this.fallback){ s.schedulePreview('files'); await this.wait(tourPace.previewPeek); }
         if(!await this.press(target,()=>this.apply(0))){
           target=file;this.fallback=true;refreshTour();
           await this.move(()=>this.target(file()),'arrow');
           if(!await this.press(file,()=>this.apply(0))) { finishTour(this,{restoreButton:true}); return; }
         }
-        await this.wait(tourPace.result);
+        await this.wait(tourPace.observe);
         this.fallback=false;
       } else if(index===1) {
-        // The pointer rests; the keys do the work. Option is held, Tab is pressed twice, then Option is released.
+        // The pointer rests; the keys do the work: ⌥ down, Tab, Tab, release.
         this.keys(['option','tab'],['option']);
-        await this.wait(tourPace.optionDown);
+        await this.wait(tourPace.optionToTab);
         await this.tap('tab',['option','tab']);
         s.openSwitcher();
-        await this.wait(tourPace.tabHold);
+        await this.wait(tourPace.tabInterval);
         await this.tap('tab',['option','tab']);
         s.switchState.index=(s.switchState.index+1)%s.switchWindows().length;
         s.renderSwitcher();
-        await this.wait(tourPace.tabHold);
+        await this.wait(tourPace.holdRelease);
         this.keys(['option','tab']);
-        await this.wait(tourPace.release);
         s.commitSwitcher();
         s.announceFront();
         this.keys([]);
-        await this.wait(tourPace.result);
+        await this.wait(tourPace.observe);
       } else if(index===2) {
         await this.move(()=>this.target(file()),'arrow');
         const node=s.windowNodes.get('files'), model=s.windows.find(w=>w.id==='files');
@@ -275,7 +324,7 @@ class Tour {
           s.drag={guided:true,window:true,hero:true,node,model};
         })) { finishTour(this,{restoreButton:true}); return; }
         const initial=s.windowFrame(model), origin={x:this.x,y:this.y};
-        await this.wait(tourPace.grab);
+        await this.wait(tourPace.grabDwell);
         await this.progress(tourPace.pull,f=>{
           this.paint(origin.x+f*40,origin.y,'hand');
           model.freeFrame=s.clampFrame({...initial,left:initial.left+f*40});
@@ -283,41 +332,44 @@ class Tour {
         });
         this.keys(['shift'],['shift']);
         s.showZones(0,null);
-        const from={x:this.x,y:this.y};
-        await this.progress(tourPace.glide,f=>{
+        await this.wait(tourPace.overlayPause);
+        const from={x:this.x,y:this.y}, region0=s.region();
+        const goal={x:region0.x+region0.width*.75,y:region0.y+region0.height*.5};
+        await this.progress(dragTime(Math.hypot(goal.x-from.x,goal.y-from.y),tourPace.glide),f=>{
           const region=s.region();
           const end={x:region.x+region.width*.75,y:region.y+region.height*.5};
-          const ease=f<.5?4*f*f*f:1-(-2*f+2)**3/2;
+          const ease=dragEase(f);
           this.paint(from.x+(end.x-from.x)*ease,from.y+(end.y-from.y)*ease,'hand');
           model.freeFrame=s.clampFrame({...initial,left:initial.left+this.x-origin.x,top:initial.top+this.y-origin.y});
           s.placeWindow(model,node);
           s.pickZone(this.x,this.y,false);
         });
-        await this.wait(tourPace.hover);
+        await this.wait(tourPace.targetHold);
         s.drag=null;
         this.keys([]);
         s.snap(model);
         announce(t('v10.tourSnapped'));
-        await this.wait(tourPace.snapped);
+        await this.wait(tourPace.observeSurface);
       } else {
         // Step 4: the tray opens widgets. Calendar from the clock, then CPU and memory (through More if it lives there).
         const clock=()=>s.nativeBar.querySelector('[data-face=calendar]');
         await this.move(()=>clock()&&this.target(clock()),'hand');
         if(!await this.press(clock,()=>{s.pickFace(clock(),false);announce(t('v11.calendarOpened'));})) { finishTour(this,{restoreButton:true}); return; }
-        await this.wait(tourPace.widgetRead);
+        await this.wait(tourPace.observeSurface);
         const barFace=()=>s.nativeBar.querySelector('.bar-trailing > [data-face=system]');
         if(!barFace()){
           const more=()=>s.nativeBar.querySelector('[data-face=more]');
           await this.move(()=>more()&&this.target(more()),'hand');
           if(!await this.press(more,()=>s.pickFace(more(),false))) { finishTour(this,{restoreButton:true}); return; }
-          await this.wait(tourPace.read);
+          await this.wait(tourPace.observeSurface);
         }
         const cpu=()=>barFace() || s.flyout.querySelector('.more-grid [data-face=system]');
         await this.move(()=>cpu()&&this.target(cpu()),'hand');
         if(!await this.press(cpu,()=>{s.pickFace(cpu(),false);announce(t('v11.systemOpened'));})) { finishTour(this,{restoreButton:true}); return; }
-        await this.wait(tourPace.widgetRead);
+        await this.wait(tourPace.observeSurface);
       }
       if(reduce.matches){this.cursor.hidden=true;return;}
+      if(index<captions.length-1) await this.wait(tourPace.betweenSteps);
     }
     finishTour(this);
   }
@@ -381,7 +433,7 @@ function playIdleHint() {
   idleHint.animation=pointer.animate([
     {translate:'0 0',opacity:0},{translate:'0 0',opacity:1,offset:.1,easing:'cubic-bezier(.3,0,.2,1)'},
     {translate:glide,opacity:1,offset:.72},{translate:glide,opacity:0}
-  ],{duration:2400,easing:'linear'});
+  ],{duration:Math.max(2400,Math.ceil(Math.hypot(aim.x-from.x,aim.y-from.y)*2.565/travel.hardCap/.62)),easing:'linear'}); // glide (62 %, curve peak 2.565×) ≤ hardCap
   idleHint.animation.finished.then(()=>{ if(idleHint.state==='playing'){ idleHint.state='done'; if(!tour)pointer.hidden=true; } },()=>{});
 }
 idleHint.timer=setTimeout(playIdleHint,1400);

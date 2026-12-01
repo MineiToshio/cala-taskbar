@@ -796,4 +796,76 @@ Las llaves representan valores variables que suministra la misma muestra. Los r�
 | V11-04 | `v11.keyOption`, `v11.keyTab`, `v11.keyShift`, `v11.trySafari`, `v11.tapSafari`, `v11.promptOptionTab`, `v11.promptZones`, `v11.promptZonesTouch`, `v11.promptTray`, `v11.promptTrayTouch` |
 | V11-05 | `v11.taskbarCopy`, `v11.switcherCopy`, `v11.zonesCopy` |
 
+### Filas V12
+
+| ID | Texto o conducta respaldados | Evidencia |
+| --- | --- | --- |
+| V12-01 | «Hide bar automatically» en el menú de la barra no oculta nada: abre un aviso «Oculta la barra hasta que la necesites» con el texto de la propia opción. | `Settings/BarSettings.swift:197`, `BarModule.swift:882`, V8-112 |
+| V12-02 | Contenido de ejemplo con Cala: cada frase que describe Cala se respalda en la tabla de contenido de abajo. | V8-56, V8-51, V8-101, V8-11, V8-05, V8-106, V8-55, V8-108, `BarSettings.swift:265` |
+| V12-03 | Los escenarios representan una pantalla de 1512 × 982. Las vistas previas usan los valores de la app (420 pt de ancho, 0,62) y las tarjetas del selector usan 360 y 0,625 con `SwitcherLayout.layout`, todo escalado por s. Es una forma de representarlo, no una afirmación sobre el producto. | `Config.swift:17,217`, `Preview.swift:85,244–245`, `Switcher.swift:60–80`, NOTES.md |
+| V12-04 | Configuración → Barra: transparencia del 0 al 80 % (pasos de 2), tamaño de iconos de 20 a 44 pt (28 por defecto, barra = icono + 20), retardo de vista previa de 0 a 600 ms (50), ancho de vista previa de 300 a 560 pt (420), tema, restablecer con confirmación y alineación Izquierda o Centro. Los iconos se reordenan arrastrándolos. Opciones citadas: «Ocultar el Dock de macOS», «Usar también Comando + Tab» y «Ocultar toda la barra de menús». No existe ajuste de tamaño de letra. | `Settings/BarSettings.swift:53,103–124,197–252,265,279–282`, `Settings/ModuleSettings.swift:240–243`, `Config.swift:15–21,60,215–217,293`, REF `settings-taskbar-style-*` |
+| V12-05 | Menús de app con elementos recientes (Finder), perfiles en «Nueva ventana con perfil» (Terminal), Anclar o desanclar, «Mostrar en Finder» y «Cerrar todas las ventanas». | `AppMenuProviders.swift:156–178,386`, `BarModule.swift:833–870`, `docs/releases/1.5.4.en.md:3–6` |
+| V12-06 | Permisos y Privacidad acortados. Revisiones: `v12.permRecord` acorta `recordPurpose` y `v12.permNotifications` acorta `notificationsPurpose` (fila V8 de permisos). `v12.privacyLead` es la primera frase de `lower.privacyIntro`. Frases nuevas: «Concede cada uno solo cuando quieras esa función» y «Puedes concederlos después en Configuración de Cala → Permisos». El banner de cuota es una representación etiquetada «Demo». | Filas V8 de privacidad y permisos, `Permissions.swift` |
+| V12-07 | Widgets: «Toca uno para probarlo», resúmenes de Calendario («Demo de Cala con Sam · ahora» con Unirse) y Proyectos («2 por revisar»), y la frase de ubicación con el panel de Configuración → Bandeja. | V9-14, V10-04, V10-06 |
+| V12-08 | Móvil: configuración estrecha real con cuatro apps ancladas y la bandeja en Más. Mantener pulsado muestra la vista previa y, mantenido 600 ms más, el menú de la app. Sin Unirse en el teléfono (la reunión es más tarde). | V8-105, V8-106 |
+
+#### Tabla de contenido de ejemplo v12
+
+| Clave | EN | ES | Respaldo |
+| --- | --- | --- | --- |
+| `v12.content.files.coffee` | Coffee crew.pdf | Café con el equipo.pdf | No claim (sample content) |
+| `v12.content.files.desk` | Desk setup.png | Escritorio.png | No claim (sample content) |
+| `v12.content.files.weekend` | Weekend plan.numbers | Plan del finde.numbers | No claim (sample content) |
+| `v12.content.files.zones` | Zones sketch.key | Boceto de Zonas.key | No claim (sample content) |
+| `v12.content.mail.to` | To: Sam | Para: Sam | No claim (sample content) |
+| `v12.content.mail1.body` | Remember how I kept losing windows? I installed Cala. I point at an app at the bottom and see its windows, and Option + Tab shows them all as cards. It’s free; it needs macOS 14 or later. | ¿Te acuerdas de que siempre perdía ventanas? Instalé Cala. Señalo una app abajo y veo sus ventanas, y Opción + Tab las muestra todas como tarjetas. Es gratis; necesita macOS 14 o posterior. | V8-56, V8-51, `specs` (V8-01/V8-44) |
+| `v12.content.mail1.preview` | Remember how I kept losing windows? I installed Cala. | ¿Te acuerdas de que siempre perdía ventanas? Instalé Cala. | V8-56 (subset of mail1.body) |
+| `v12.content.mail1.subject` | Found a taskbar for my Mac | Encontré una barra de tareas para mi Mac | No claim |
+| `v12.content.mail2.preview` | Third place goes to the plant wall. | El tercer puesto es para la pared de plantas. | No claim (sample content) |
+| `v12.content.mail2.subject` | Desk photo contest results | Resultados del concurso de escritorios | No claim (sample content) |
+| `v12.content.mail3.preview` | Three columns, the middle one wider. | Tres columnas, la del centro más ancha. | No claim (sample content) |
+| `v12.content.mail3.subject` | Zones layout for the studio monitor | Distribución de Zonas para el monitor del estudio | No claim (sample content) |
+| `v12.content.mail4.preview` | Same place as last time? | ¿En el mismo sitio que la última vez? | No claim (sample content) |
+| `v12.content.mail4.subject` | Coffee Thursday? I’ll bring the croissants | ¿Café el jueves? Llevo los croissants | No claim (sample content) |
+| `v12.content.mail5.preview` | Three meetings and one long lunch. | Tres reuniones y una comida larga. | No claim (sample content) |
+| `v12.content.mail5.subject` | Your weekly plan | Tu plan semanal | No claim (sample content) |
+| `v12.content.meeting` | Cala demo with Sam | Demo de Cala con Sam | No claim (sample content) |
+| `v12.content.notes.item1` | See each window before switching | Ver cada ventana antes de cambiar | V8-56 |
+| `v12.content.notes.item2` | Option + Tab shows windows as cards | Opción + Tab muestra las ventanas como tarjetas | V8-51 |
+| `v12.content.notes.item3` | Snap windows into Zones | Encajar ventanas en Zonas | V8-101 |
+| `v12.content.notes.item4` | Join my next call from the bar | Unirme a mi próxima llamada desde la barra | V8-11 |
+| `v12.content.notes.item5` | Check my Claude and Codex quota | Ver mi cuota de Claude y Codex | V8-05 |
+| `v12.content.notes.other1` | Weekend plan | Plan del finde | No claim (sample content) |
+| `v12.content.notes.other2` | Desk ideas | Ideas para el escritorio | No claim (sample content) |
+| `v12.content.notes.title` | Why I switched to Cala | Por qué me pasé a Cala | No claim (sample content) |
+| `v12.content.preview.title` | Zones sketch.png | Boceto de Zonas.png | No claim (sample content) |
+| `v12.content.recent1` | Desktop setup | Configuración del escritorio | No claim (sample content) |
+| `v12.content.recent2` | Cala screenshots | Capturas de Cala | No claim (sample content) |
+| `v12.content.recent3` | Downloads | Descargas | No claim (sample content) |
+| `v12.content.safari1.heading` | My tidy Mac desk | Mi Mac ordenado | No claim (sample content) |
+| `v12.content.safari1.item1` | Pin the 5 apps I use | Fijar las 5 apps que uso | V8-106 (pin) |
+| `v12.content.safari1.item2` | Hide the macOS Dock | Ocultar el Dock de macOS | `BarSettings.swift:265` (Hide the macOS Dock) |
+| `v12.content.safari1.item3` | Pick the Ocean theme | Elegir el tema Océano | V8-55 |
+| `v12.content.safari1.kicker` | This week’s setup | Mi configuración de esta semana | No claim (sample content) |
+| `v12.content.safari1.title` | Desk Diaries | Rincones de trabajo | No claim (sample content) |
+| `v12.content.safari1.url` | deskdiaries.example | rinconesdetrabajo.example | No claim (sample content) |
+| `v12.content.safari2.heading` | Nine bar themes | Nueve temas para la barra | V8-55 / `Theme.swift:13–33` |
+| `v12.content.safari2.title` | Theme Gallery | Galería de temas | V8-55 (theme names) |
+| `v12.content.safari2.url` | themes.example | temas.example | No claim (sample content) |
+| `v12.content.terminal.comment` | # Cala lists this under Local servers | # Cala lo muestra en Servidores locales | V8-108 |
+| `v12.content.terminal.ready` | ▲ ready on http://localhost:3000 | ▲ listo en http://localhost:3000 | No claim (sample content) |
+| `v12.content.terminal.title` | ~/cala-party | ~/fiesta-cala | No claim (sample content) |
+
+#### Claves de copia de v12
+
+| Fila | Claves |
+| --- | --- |
+| V12-01 | `v12.autoHideTitle`, `v12.autoHideBody` |
+| V12-04 | `v12.setupTitle`, `v12.setupLead`, `v12.dragIcons` |
+| V12-05 | `v12.recentCopy` |
+| V12-06 | `v12.permLead`, `v12.permLater`, `v12.with`, `v12.without`, `v12.permEffect`, `v12.permRecord`, `v12.permNotifications`, `v12.accessOff`, `v12.quotaBanner`, `v12.privacyLead`, `v12.staysTitle`, `v12.contactsTitle` |
+| V12-07 | `v12.widgetsIntro`, `v12.widgetsIntroClick` (clic con ratón, toque en pantallas táctiles), `v12.placementLine`, `v12.seeTray`, `v12.traySheetTitle`, `v12.prev`, `v12.next`, `v12.needsReview` |
+| V12-08 | `v12.menu`, `v12.holdSafari`, `v12.tapFinder`, `v12.tapClock` |
+
+
 | V10-11 | `v10.tagBattery`, `v10.tagBrightness`, `v10.tagDocker`, `v10.tagMail`, `v10.tagProjects`, `v10.tagTasks` |

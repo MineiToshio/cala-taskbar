@@ -1,0 +1,22 @@
+  <section id="permissions" class="section wrap lower-section lower-permissions" aria-labelledby="permissions-title">
+    <header class="lower-intro"><h2 data-i18n="permissionsTitle" id="permissions-title"></h2><p data-i18n="v12.permLead"></p></header>
+    <div class="perm-picker" role="tablist" data-i18n-label="permissionsTitle">
+      <button type="button" role="tab" data-perm="access" aria-selected="true"><svg class="icon" aria-hidden="true"><use href="#i-pointer"/></svg><span data-i18n="access"></span></button>
+      <button type="button" role="tab" data-perm="record" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-display"/></svg><span data-i18n="record"></span></button>
+      <button type="button" role="tab" data-perm="calendar" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg><span data-i18n="calendar"></span></button>
+      <button type="button" role="tab" data-perm="location" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-location"/></svg><span data-i18n="location"></span></button>
+      <button type="button" role="tab" data-perm="bluetooth" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-bluetooth"/></svg><span data-i18n="bluetooth"></span></button>
+      <button type="button" role="tab" data-perm="finder" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="finder"></span></button>
+      <button type="button" role="tab" data-perm="notifications" aria-selected="false" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg><span data-i18n="notifications"></span></button>
+    </div>
+    <div class="perm-card" role="tabpanel" id="perm-card">
+      <p class="perm-sentence" id="perm-sentence"></p>
+      <div class="perm-demo-row">
+        <div class="perm-toggle" role="radiogroup" data-i18n-label="v12.permEffect"><button type="button" role="radio" aria-checked="true" data-perm-state="with" data-i18n="v12.with"></button><button type="button" role="radio" aria-checked="false" data-perm-state="without" data-i18n="v12.without"></button></div>
+        <div class="perm-demo replica" id="perm-demo" aria-live="polite"></div>
+      </div>
+      <button type="button" class="perm-disclosure" aria-expanded="false" aria-controls="perm-asks"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg><span data-i18n="lower.permissionGuide"></span></button>
+      <p class="perm-asks" id="perm-asks" hidden data-i18n="permissionNote"></p>
+    </div>
+    <p class="perm-later" data-i18n="v12.permLater"></p>
+  </section>

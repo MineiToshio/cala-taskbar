@@ -10,10 +10,10 @@
 | `native.bluetoothSettings` | Bluetooth Settings… | Ajustes de Bluetooth… | `Flyout.swift:235` |
 | `native.brightness` | Brightness | Brillo | `Flyout.swift:248` |
 | `native.displaySettings` | Display Settings… | Ajustes de pantalla… | `Flyout.swift:251` |
-| `native.battery` | Battery | Batería | `Flyout.swift:573` |
+| `native.battery` | Battery | Batería | `Flyout.swift:594` |
 | `native.remainingTime` | {hours} h {minutes} min remaining | {hours} h {minutes} min restantes | `Flyout.swift:568` |
-| `native.lowPower` | Low Power Mode | Modo de bajo consumo | `Flyout.swift:580` |
-| `native.batterySettings` | Battery Settings… | Ajustes de batería… | `Flyout.swift:599` |
+| `native.lowPower` | Low Power Mode | Modo de bajo consumo | `Flyout.swift:601` |
+| `native.batterySettings` | Battery Settings… | Ajustes de batería… | `Flyout.swift:620` |
 | `native.keyboardLanguage` | Keyboard language | Idioma del teclado | `Flyout.swift:301` |
 | `native.keyboardSettings` | Keyboard Settings… | Ajustes de teclado… | `Flyout.swift:309` |
 | `native.profiles` | Profiles | Perfiles | `Flyout.swift:261` |
@@ -28,7 +28,7 @@
 | `native.openTrash` | Open Trash | Abrir Papelera | `Overflow.swift:345` |
 | `native.emptyTrash` | Empty Trash… | Vaciar Papelera… | `Overflow.swift:346` |
 | `native.emptyTrashConfirm` | Empty Trash | Vaciar Papelera | `Overflow.swift:310` |
-| `native.cancel` | Cancel | Cancelar | `ServersViews.swift:240` |
+| `native.cancel` | Cancel | Cancelar | `ServersViews.swift:256` |
 | `native.system` | System | Sistema | `SystemMonitor.swift:912` |
 | `native.processor` | Processor | Procesador | `SystemMonitor.swift:926` |
 | `native.memory` | Memory | Memoria | `SystemMonitor.swift:929` |
@@ -68,16 +68,16 @@
 | `native.reviewSpaceNote` | Only opens a list; deletes nothing | Solo abre una lista; no borra nada | `Disk.swift:267` |
 | `native.measureAgain` | Measure again | Volver a medir | `Disk.swift:271` |
 | `native.storageSettings` | Storage settings… | Ajustes de almacenamiento… | `Disk.swift:272` |
-| `native.quotaTitle` | AI plan usage | Uso de planes de IA | `Flyout.swift:702` |
-| `native.remainingAllowance` | Remaining allowance | Cupo restante | `Flyout.swift:703` |
+| `native.quotaTitle` | AI plan usage | Uso de planes de IA | `Flyout.swift:723` |
+| `native.remainingAllowance` | Remaining allowance | Cupo restante | `Flyout.swift:724` |
 | `native.fiveHour` | 5-hour session | Sesión de 5 horas | `UsageJSON.swift:272` |
 | `native.weekly` | Weekly | Semanal | `UsageJSON.swift:273` |
-| `native.left` | left | restante | `Flyout.swift:766` |
+| `native.left` | left | restante | `Flyout.swift:787` |
 | `native.noEstimate` | No estimate yet | Sin estimación por ahora | `UsagePace.swift:451` |
-| `native.updatedNow` | Updated just now | Actualizado ahora mismo | `Flyout.swift:725` |
+| `native.updatedNow` | Updated just now | Actualizado ahora mismo | `Flyout.swift:746` |
 | `native.refresh` | Refresh | Actualizar | `ServersViews.swift:89` |
-| `native.previousMonth` | Previous month | Mes anterior | `Flyout.swift:641` |
-| `native.nextMonth` | Next month | Mes siguiente | `Flyout.swift:642` |
+| `native.previousMonth` | Previous month | Mes anterior | `Flyout.swift:662` |
+| `native.nextMonth` | Next month | Mes siguiente | `Flyout.swift:663` |
 | `native.upcoming` | Upcoming | Próximos eventos | `CalendarViews.swift:45` |
 | `native.nextDays` | Next {days} days | Próximos {days} días | `CalendarViews.swift:47` |
 | `native.today` | Today | Hoy | `CalendarViews.swift:91` |
@@ -86,18 +86,18 @@
 | `native.next` | Next | Siguiente | `CalendarViews.swift:113` |
 | `native.inMinutes` | in {count} min | en {count} min | `BarView.swift:273` |
 | `native.join` | Join | Unirse | `CalendarViews.swift:130` |
-| `native.openCalendar` | Open Calendar | Abrir Calendario | `Flyout.swift:667` |
-| `native.configureCalendar` | Configure Calendar… | Configurar calendario… | `Flyout.swift:668` |
-| `native.backToday` | Back to today | Volver a hoy | `Flyout.swift:672` |
-| `native.notificationSettings` | Notification settings | Ajustes de notificaciones | `Flyout.swift:673` |
+| `native.openCalendar` | Open Calendar | Abrir Calendario | `Flyout.swift:688` |
+| `native.configureCalendar` | Configure Calendar… | Configurar calendario… | `Flyout.swift:689` |
+| `native.backToday` | Back to today | Volver a hoy | `Flyout.swift:693` |
+| `native.notificationSettings` | Notification settings | Ajustes de notificaciones | `Flyout.swift:694` |
 | `native.servers` | Local servers | Servidores locales | `ServersViews.swift:76` |
 | `native.serverRunning` | {count} running · {size} | {count} en marcha · {size} | `ServersViews.swift:80` |
 | `native.databases` | Databases | Bases de datos | `ServersViews.swift:52` |
 | `native.noServers` | No servers running | No hay servidores en marcha | `ServersViews.swift:97` |
 | `native.serverHint` | Start one with npm run dev or a database and it shows up here. | Cuando inicies uno con npm run dev o una base de datos, aparecerá aquí. | `ServersViews.swift:98` |
-| `native.stop` | Stop | Detener | `ServersViews.swift:171` |
-| `native.stopAll` | Stop all | Detener todos | `ServersViews.swift:242` |
-| `native.openBrowser` | Open in Browser | Abrir en el navegador | `ServersViews.swift:181` |
+| `native.stop` | Stop | Detener | `ServersViews.swift:168` |
+| `native.stopAll` | Stop all | Detener todos | `ServersViews.swift:258` |
+| `native.openBrowser` | Open in Browser | Abrir en el navegador | `ServersViews.swift:180` |
 | `native.docker` | Docker | Docker | `DockerViews.swift:184` |
 | `native.running` | Running | En marcha | `DockerViews.swift:236` |
 | `native.stopped` | Stopped | Detenido | `DockerViews.swift:469` |
@@ -128,7 +128,7 @@
 | `native.mailSettings` | Mail Settings | Configuración de correo | `MailViews.swift:381` |
 | `native.markAllRead` | Mark all as read | Marcar todo como leído | `MailViews.swift:297` |
 | `native.openGmail` | Open Gmail | Abrir Gmail | `MailViews.swift:302` |
-| `native.archive` | Archive | Archivar | `MailViews.swift:518` |
+| `native.archive` | Archive | Archivar | `MailViews.swift:523` |
 | `native.tasksToday` | {count} today | {count} hoy | `TasksViews.swift:113` |
 | `native.newTask` | New task (⌘N) | Nueva tarea (⌘N) | `TasksViews.swift:123` |
 | `native.tasksSettings` | Tasks Settings | Configuración de tareas | `TasksViews.swift:131` |
@@ -142,25 +142,25 @@
 | `native.more` | More | Más | `Overflow.swift:127` |
 | `native.moreEmpty` | Nothing here. Choose what to show in Settings → Tray. | No hay nada aquí. Elige qué mostrar en Configuración → Bandeja. | `Overflow.swift:129` |
 | `native.chooseTray` | Choose what to show… | Elegir qué se muestra… | `Overflow.swift:134` |
-| `native.moveBar` | Move to bar | Mover a la barra | `BarModule.swift:807` |
-| `native.moveMore` | Move to More | Mover a Más | `BarModule.swift:808` |
-| `native.hide` | Hide | Ocultar | `BarModule.swift:809` |
-| `native.traySettings` | Tray settings… | Configurar bandeja… | `BarModule.swift:814` |
-| `native.theme` | Theme | Tema | `BarModule.swift:889` |
-| `native.transparency` | Transparency | Transparencia | `BarModule.swift:896` |
-| `native.autoHide` | Hide bar automatically | Ocultar barra automáticamente | `BarModule.swift:882` |
-| `native.settings` | Settings… | Configuración… | `BarModule.swift:900` |
-| `native.transNone` | None | Ninguna | `BarModule.swift:893` |
-| `native.transLight` | Light | Ligera | `BarModule.swift:893` |
-| `native.transMedium` | Medium | Media | `BarModule.swift:893` |
-| `native.transHigh` | High | Alta | `BarModule.swift:893` |
-| `native.transVeryHigh` | Very high | Muy alta | `BarModule.swift:893` |
+| `native.moveBar` | Move to bar | Mover a la barra | `BarModule.swift:838` |
+| `native.moveMore` | Move to More | Mover a Más | `BarModule.swift:839` |
+| `native.hide` | Hide | Ocultar | `BarModule.swift:840` |
+| `native.traySettings` | Tray settings… | Configurar bandeja… | `BarModule.swift:845` |
+| `native.theme` | Theme | Tema | `BarModule.swift:920` |
+| `native.transparency` | Transparency | Transparencia | `BarModule.swift:927` |
+| `native.autoHide` | Hide bar automatically | Ocultar barra automáticamente | `BarModule.swift:913` |
+| `native.settings` | Settings… | Configuración… | `BarModule.swift:931` |
+| `native.transNone` | None | Ninguna | `BarModule.swift:924` |
+| `native.transLight` | Light | Ligera | `BarModule.swift:924` |
+| `native.transMedium` | Medium | Media | `BarModule.swift:924` |
+| `native.transHigh` | High | Alta | `BarModule.swift:924` |
+| `native.transVeryHigh` | Very high | Muy alta | `BarModule.swift:924` |
 | `native.showDesktop` | Show desktop | Mostrar escritorio | `BarView.swift:225` |
 | `native.startMenu` | All apps | Todas las apps | `BarView.swift:242` |
 | `native.closeWindow` | Close window | Cerrar ventana | `Preview.swift:68 (botón de cierre; nombre accesible web)` |
-| `native.typeSearch` | Type to search… | Escribe para buscar… | `Switcher.swift:109` |
-| `native.noMatches` | No matches | Sin resultados | `Switcher.swift:110` |
-| `native.switchHint` | W close · Q quit app · M minimize/restore · type to search | W cerrar · Q salir de la app · M minimizar/restaurar · escribe para buscar | `Switcher.swift:112` |
+| `native.typeSearch` | Type to search… | Escribe para buscar… | `Switcher.swift:111` |
+| `native.noMatches` | No matches | Sin resultados | `Switcher.swift:112` |
+| `native.switchHint` | W close · Q quit app · M minimize/restore · type to search | W cerrar · Q salir de la app · M minimizar/restaurar · escribe para buscar | `Switcher.swift:114` |
 | `native.zone.columns` | Two columns | Dos columnas | `ZoneTemplates.swift:11` |
 | `native.zone.thirds` | Three columns | Tres columnas | `ZoneTemplates.swift:12` |
 | `native.zone.grid` | 2 × 2 grid | Cuadrícula 2 × 2 | `ZoneTemplates.swift:13` |
@@ -170,7 +170,7 @@
 | `native.zone.stacked` | Main + two stacked | Principal + dos apiladas | `ZoneTemplates.swift:17` |
 | `native.zone.wide` | Wide center | Centro ancho | `ZoneTemplates.swift:18` |
 | `native.changeLayout` |   ·  Change layout |   ·  Cambiar distribución | `ZoneLayoutStrip.swift:230` |
-| `native.hideMeeting` | Hide for this meeting | Ocultar en esta reunión | `BarModule.swift:793` |
+| `native.hideMeeting` | Hide for this meeting | Ocultar en esta reunión | `BarModule.swift:824` |
 | `native.spanishInput` | Spanish | Español | `Flyout.swift:304 (nombre de fuente, macOS)` |
 | `native.minutesDownload` | {count} min ago | hace {count} min | `Overflow.swift:189` |
 | `native.hoursDownload` | {count} h ago | hace {count} h | `Overflow.swift:190` |
@@ -199,15 +199,15 @@
 | `native.emptyTrashQuestion` | Empty the Trash? | ¿Vaciar la Papelera? | `Overflow.swift:307` |
 | `native.trashPermanent` | {count} item(s) will be permanently deleted. | Se eliminarán {count} elemento(s) de forma definitiva. | `Overflow.swift:308` |
 | `native.cannotUndo` | This can't be undone. | Esto no se puede deshacer. | `Overflow.swift:308` |
-| `native.calendarSettings` | Calendar settings… | Configurar calendario… | `BarModule.swift:798` |
+| `native.calendarSettings` | Calendar settings… | Configurar calendario… | `BarModule.swift:829` |
 | `native.updatedSeconds` | Updated {count} s ago | Actualizado hace {count} s | `Flyout.swift:726` |
 | `native.updatedMinutes` | Updated {count} min ago | Actualizado hace {count} min | `Flyout.swift:727` |
 | `native.updatedHours` | Updated {count} h ago | Actualizado hace {count} h | `Flyout.swift:728` |
 | `native.updatedDays` | Updated {count} d ago | Actualizado hace {count} d | `Flyout.swift:729` |
 | `native.resetAt` | Resets {date} · in {relative} | Se reinicia {date} · en {relative} | `Flyout.swift:731–738, UsageWindow.swift:94–102` |
-| `native.resetting` | Resetting… | Reiniciándose… | `Flyout.swift:733` |
+| `native.resetting` | Resetting… | Reiniciándose… | `Flyout.swift:754` |
 | `native.stopAllQuestion` | Stop all {count}? | ¿Detener los {count}? | `ServersViews.swift:238` |
-| `native.copyAddress` | Copy Address | Copiar dirección | `ServersViews.swift:183` |
+| `native.copyAddress` | Copy Address | Copiar dirección | `ServersViews.swift:182` |
 | `native.stopContainer` | Stop container | Detener contenedor | `DockerViews.swift:405` |
 | `native.restartContainer` | Restart container | Reiniciar contenedor | `DockerViews.swift:431` |
 | `native.dockerActions` | More actions | Más acciones | `DockerViews.swift:730–739 (nombre accesible web)` |
@@ -216,26 +216,26 @@
 | `native.unused` | Unused | Sin uso | `DockerViews.swift:602` |
 | `native.viewDiff` | View diff | Ver diff | `ProjectsViews.swift:445` |
 | `native.openPr` | Open PR | Abrir PR | `ProjectsViews.swift:447` |
-| `native.selectedOne` | 1 selected | 1 seleccionado | `MailViews.swift:579` |
+| `native.selectedOne` | 1 selected | 1 seleccionado | `MailViews.swift:583` |
 | `native.selectedCount` | {count} selected | {count} seleccionados | `MailViews.swift:579` |
-| `native.deleteMail` | Delete | Eliminar | `MailViews.swift:522` |
-| `native.readMail` | Mark as read | Marcar como leído | `MailViews.swift:513` |
-| `native.unreadMail` | Mark as unread | Marcar como no leído | `MailViews.swift:513` |
-| `native.clearMail` | Clear selection | Quitar selección | `MailViews.swift:594` |
+| `native.deleteMail` | Delete | Eliminar | `MailViews.swift:527` |
+| `native.readMail` | Mark as read | Marcar como leído | `MailViews.swift:517` |
+| `native.unreadMail` | Mark as unread | Marcar como no leído | `MailViews.swift:517` |
+| `native.clearMail` | Clear selection | Quitar selección | `MailViews.swift:598` |
 | `native.switchList` | Switch list | Cambiar de lista | `TasksViews.swift:159` |
 | `native.taskDate` | Date | Fecha | `TasksViews.swift:479` |
 | `native.addDetails` | Add details | Añadir detalles | `TasksViews.swift:678` |
-| `native.pin` | Pin to bar | Anclar a la barra | `BarModule.swift:846` |
-| `native.unpin` | Unpin from bar | Desanclar de la barra | `BarModule.swift:846` |
-| `native.reportProblem` | Report a Problem… | Reportar un problema… | `BarModule.swift:901` |
+| `native.pin` | Pin to bar | Anclar a la barra | `BarModule.swift:877` |
+| `native.unpin` | Unpin from bar | Desanclar de la barra | `BarModule.swift:877` |
+| `native.reportProblem` | Report a Problem… | Reportar un problema… | `BarModule.swift:932` |
 | `native.dockerEngine` | Docker engine | Motor de Docker | `DockerViews.swift:191` |
 | `native.containerExited` | Exited (1) | Terminó (1) | `DockerViews.swift:474` |
-| `native.refreshing` | Refreshing… | Actualizando… | `Flyout.swift:809` |
+| `native.refreshing` | Refreshing… | Actualizando… | `Flyout.swift:830` |
 | `native.removeContainer` | Remove container… | Eliminar contenedor… | `DockerViews.swift:435` |
 | `native.removeContainerQuestion` | Remove {name}? | ¿Eliminar {name}? | `DockerViews.swift:376` |
 | `native.removeContainerConfirm` | Remove | Eliminar | `DockerViews.swift:786` |
 | `native.noCalendarEvents` | No upcoming events | No hay próximos eventos | `CalendarViews.swift:57` |
-| `native.serverNetwork` | Reachable from other devices on your network | Accesible desde otros dispositivos de tu red | `ServersViews.swift:146` |
+| `native.serverNetwork` | Reachable from other devices on your network | Accesible desde otros dispositivos de tu red | `ServersViews.swift:143` |
 | `native.trayOn` | On | Activada | `Settings/ModuleSettings.swift:226` |
 | `native.trayCaption` | Controls and widgets on the right of the taskbar. | Controles y widgets a la derecha de la barra de tareas. | `SettingsWindow.swift:135` |
 | `native.trayOrder` | Item order and placement | Orden y ubicación | `TraySettings.swift:18` |
@@ -260,5 +260,33 @@
 | `native.tasksPaused` | Sync is paused while Tasks is hidden. | La sincronización está en pausa mientras Tareas está oculto. | `TraySettings.swift:200` |
 | `native.trayOff` | Off | Desactivada | `Settings/ModuleSettings.swift:181,184` |
 | `native.trayPane` | Tray | Bandeja | `SettingsWindow.swift:122` |
-| `native.showSubtasks` | Show subtasks | Mostrar subtareas | `TasksViews.swift:857` |
-| `native.hideSubtasks` | Hide subtasks | Ocultar subtareas | `TasksViews.swift:857` |
+| `native.showSubtasks` | Show subtasks | Mostrar subtareas | `TasksViews.swift:858` |
+| `native.hideSubtasks` | Hide subtasks | Ocultar subtareas | `TasksViews.swift:858` |
+| `native.recentHeader` | Recent | Recientes | `AppMenuProviders.swift:159` |
+| `native.closeAllWindows` | Close all windows | Cerrar todas las ventanas | `BarModule.swift:897` |
+| `native.showInFinder` | Show in Finder | Mostrar en Finder | `BarModule.swift:883` |
+| `native.newWindowProfile` | New window with profile | Nueva ventana con perfil | `AppMenuProviders.swift:386` |
+| `native.styleSection` | Taskbar style and previews | Aspecto de la barra y vistas previas | `BarSettings.swift:215` |
+| `native.transparencyCaption` | Only affects the background; icons and text stay sharp. | Solo afecta al fondo; los iconos y textos se mantienen nítidos. | `BarSettings.swift:219` |
+| `native.iconSize` | Icon size | Tamaño de los iconos | `BarSettings.swift:224` |
+| `native.previewDelay` | Preview delay | Retardo de la vista previa | `BarSettings.swift:229` |
+| `native.previewDelayCaption` | Time before the windows show when you hover over an icon. | Tiempo antes de mostrar las ventanas al pasar el mouse por un icono. | `BarSettings.swift:229` |
+| `native.delayNone` | None | Ninguno | `BarSettings.swift:231` |
+| `native.previewWidthLabel` | Preview width | Ancho de la vista previa | `BarSettings.swift:234` |
+| `native.previewWidthCaption` | Width of each window in the preview. | Ancho de cada ventana en la vista previa. | `BarSettings.swift:234` |
+| `native.calaTheme` | Cala theme | Tema de Cala | `BarSettings.swift:239` |
+| `native.changeTheme` | Change theme | Cambiar tema | `BarSettings.swift:240` |
+| `native.restoreAppearance` | Restore default appearance | Recuperar el aspecto predeterminado | `BarSettings.swift:243` |
+| `native.resetAppearance` | Reset taskbar appearance… | Restablecer aspecto de la barra… | `BarSettings.swift:244` |
+| `native.resetAppearanceTitle` | Reset taskbar appearance? | ¿Restablecer aspecto de la barra? | `BarSettings.swift:247` |
+| `native.resetAppearanceMessage` | Resets Cala’s shared theme, taskbar transparency, icon size, and window preview width and delay. | Restablece el tema compartido de Cala, la transparencia de la barra, el tamaño de los iconos y el ancho y retardo de las vistas previas. | `BarSettings.swift:251` |
+| `native.resetConfirm` | Reset | Restablecer | `BarSettings.swift:248` |
+| `native.iconAlignment` | Icon alignment | Alineación de los iconos | `BarSettings.swift:121` |
+| `native.alignLeft` | Left | Izquierda | `BarSettings.swift:123` |
+| `native.alignCenter` | Center | Centro | `BarSettings.swift:124` |
+| `native.hideDock` | Hide the macOS Dock | Ocultar el Dock de macOS | `BarSettings.swift:265` |
+| `native.hideDockCaption` | This bar replaces it. It hides completely and does not come back when you move the mouse near it. Turn it off and it is left exactly as it was. | Esta barra lo reemplaza. Se esconde por completo y no vuelve a aparecer al acercar el mouse. Al apagarlo, queda exactamente como estaba. | `BarSettings.swift:265` |
+| `native.hideMenuBar` | Hide the whole menu bar | Ocultar toda la barra de menús | `BarSettings.swift:279` |
+| `native.hideMenuBarCaption` | Your app icons stay in the menu bar at the top of the screen. If you hide it, move the pointer to the top edge to show it. Turn this setting off to restore the previous behavior. | Los iconos de tus apps siguen en la barra de menús de arriba. Si la ocultas, lleva el puntero al borde superior para verla. Desactiva esta opción para recuperar el comportamiento anterior. | `BarSettings.swift:280` |
+| `native.alsoCmdTab` | Also use Command + Tab | Usar también Comando + Tab | `ModuleSettings.swift:240` |
+| `native.alsoCmdTabCaption` | Replaces the macOS app switcher while Cala’s window switcher is available. | Sustituye el selector de apps de macOS mientras el selector de ventanas de Cala está disponible. | `ModuleSettings.swift:241` |

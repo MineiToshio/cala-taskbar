@@ -23,7 +23,7 @@ const instrument=()=>{
   const runTour=async()=>{
     await p.evaluate(instrument);
     await press(p.locator('#tour-start'));
-    await p.waitForFunction(()=>!document.querySelector('#tour-end-card').inert,null,{timeout:40000});
+    await p.waitForFunction(()=>!document.querySelector('#tour-end-card').inert,null,{timeout:60000});
     return p.evaluate(()=>{window.__stopPanels();const f=displays.hero.flyout.getBoundingClientRect(),c=document.querySelector('.hero-action-cell').getBoundingClientRect();
       return {presses:window.__presses.filter(x=>x.step===3),panels:window.__panels.join('>'),open:displays.hero.flyout.hidden?'':displays.hero.flyout.dataset.panel,
         clear:!(f.left<c.right&&f.right>c.left&&f.top<c.bottom&&f.bottom>c.top)};});
@@ -31,8 +31,9 @@ const instrument=()=>{
   for(const [w,h] of [[1280,720],[1440,900],[1920,1080],[390,844]]){
     await p.setViewportSize({width:w,height:h});await p.goto(url);
     const r=await runTour();
-    assert.deepEqual(r.presses.map(x=>[x.face,x.ok]),[['calendar',true],['system',true]],w+' '+JSON.stringify(r));
-    assert.equal(r.panels,'calendar>system',w+' '+r.panels);
+    // v12: the phone bar keeps CPU in More (brief-v12 §2), so step 4 goes through More there.
+    assert.deepEqual(r.presses.map(x=>[x.face,x.ok]),w<768?[['calendar',true],['more',true],['system',true]]:[['calendar',true],['system',true]],w+' '+JSON.stringify(r));
+    assert.equal(r.panels,w<768?'calendar>more>system':'calendar>system',w+' '+r.panels);
     assert.equal(r.open,'system');assert.ok(r.clear,w+' System over the action cell');
     // Red team #5: the panel closes within 1.5 s of the end card and uncovers the snapped Documents window.
     await p.waitForTimeout(1500);

@@ -148,28 +148,43 @@ async function main() {
     const required = (condition,message) => { if (!condition) discrepancies.push('Contrato · ' + message); };
     const live = await page.evaluate(() => ({
       timings: uiTiming, quota: quotaLimits, travel, travelSamples: [0,500,900,1500].map(travelTime),
+      sizes: typeof uiSizes === 'object' ? uiSizes : {},
       tones: [0,9,10,24,25,100].map(quotaTone),
       pace: typeof tourPace === 'object' ? {...tourPace} : null,
+      dragSamples: typeof dragTime === 'function' ? [100,450,900].map(d => dragTime(d,0)) : null,
+      // Measured slopes of the curves actually painted: the drag profile and the travel cubic-bezier.
+      dragSlope: typeof dragEase === 'function' ? Math.max(...Array.from({length:2000},(_,i) => (dragEase((i+1)/2000)-dragEase(i/2000))*2000)) : null,
+      travelSlope: typeof easeFrom === 'function' ? (ease => Math.max(...Array.from({length:4000},(_,i) => (ease((i+1)/4000)-ease(i/4000))*4000)))(easeFrom(travelEasing)) : null,
       site: {callout: typeof calloutTiming === 'object' ? {...calloutTiming} : null, hud: typeof hudTiming === 'object' ? {...hudTiming} : null},
     }));
     {
-      // Estimated from the tour's own pace constants: key taps last 160 ms, a press 120 + 90 ms, travel at most 750 ms.
-      const pace = live.pace, floor = contract.tourPace.minimum;
+      // v12: every pacing token meets its minimum (or maximum), and the estimated tour length stays in range.
+      const pace = live.pace;
       required(Boolean(pace), 'ritmo del tour presente');
       if (pace) {
-        const tap = 160, press = 210, travelMax = live.travel.max;
-        const switcher = pace.tabHold * 2 + tap + pace.release;
-        const overlay = pace.glide + pace.hover;
-        const widgets = pace.read + 2 * (travelMax + press) + 2 * (pace.widgetRead || 0) + (pace.previewShow || 0);
-        const total = pace.appear + 2 * pace.read + 2 * (travelMax + press) + 2 * pace.result + pace.optionDown + tap
-          + switcher + pace.grab + pace.pull + overlay + pace.snapped + widgets;
-        required(pace.widgetRead >= floor.widget, 'lectura de cada widget del tour ≥ ' + floor.widget + ' ms, encontrada ' + pace.widgetRead);
+        for (const [key,value] of Object.entries(contract.tourPace.minimum))
+          required(pace[key] >= value, 'ritmo ' + key + ' ≥ ' + value + ' ms, encontrado ' + pace[key]);
+        for (const [key,value] of Object.entries(contract.tourPace.maximum))
+          required(pace[key] <= value, 'ritmo ' + key + ' ≤ ' + value + ', encontrado ' + pace[key]);
         required(pace.widgetClose >= contract.tourPace.widgetClose[0] && pace.widgetClose <= contract.tourPace.widgetClose[1],
           'cierre del último widget tras la visita entre ' + contract.tourPace.widgetClose.join(' y ') + ' ms, encontrado ' + pace.widgetClose);
-        required(pace.previewShow >= floor.preview, 'vista previa visible en el paso 1 ≥ ' + floor.preview + ' ms, encontrada ' + pace.previewShow);
-        required(switcher >= floor.switcher, 'selector visible ≥ ' + floor.switcher + ' ms, encontrado ' + switcher);
-        required(overlay >= floor.overlay, 'Zonas visible antes del encaje ≥ ' + floor.overlay + ' ms, encontrado ' + overlay);
-        required(pace.result >= floor.result && pace.snapped >= floor.snapped, 'pausa tras cada resultado ≥ 1 s');
+        // Drags ease in and out (peak = dragPeak × average), so a segment of d px lasts at least dragPeak·d/dragSpeed;
+        // a peak below 1.25 would be a straight constant-speed drag, so 1.25 is the floor the estimate allows.
+        required(Array.isArray(live.dragSamples) && [100,450,900].every((d,i) => live.dragSamples[i] >= Math.ceil(d * 1.25 / contract.tourPace.maximum.dragSpeed * 1000)),
+          'arrastres guiados con pico ≤ ' + contract.tourPace.maximum.dragSpeed + ' px/s, encontrado ' + JSON.stringify(live.dragSamples));
+        required(live.dragSlope !== null && [100,450,900].every((d,i) => live.dragSamples[i] >= Math.floor(d * live.dragSlope / contract.tourPace.maximum.dragSpeed * 1000)),
+          'arrastres guiados: pendiente medida ' + live.dragSlope + ' y duraciones ' + JSON.stringify(live.dragSamples));
+        required(live.travelSlope !== null && live.travelSlope <= live.travel.easePeak + .01,
+          'pico de la curva del puntero ' + live.travelSlope + ' ≤ easePeak ' + live.travel.easePeak);
+        const travelAt = d => Math.max(Math.max(live.travel.min,Math.min(live.travel.max,live.travel.base + live.travel.perPx * d)),Math.ceil(d * live.travel.easePeak / live.travel.topSpeed));
+        const press = pace.settle + pace.press, tap = pace.keyTap;
+        // Typical hops at 1440 × 900: start → Finder 250 px, Finder → Documents 500 px, window → clock 500 px, clock → CPU 200 px; glide 600 px.
+        const glide = Math.max(pace.glide,Math.ceil(600 * live.dragSlope / pace.dragSpeed * 1000));
+        const total = pace.appear + 4 * pace.captionLead + 3 * pace.betweenSteps
+          + (travelAt(250) + pace.previewPeek + press + pace.observe)
+          + (pace.optionToTab + tap + pace.tabInterval + tap + pace.holdRelease + pace.observe)
+          + (travelAt(500) + press + pace.grabDwell + pace.pull + pace.overlayPause + glide + pace.targetHold + pace.observeSurface)
+          + (travelAt(500) + travelAt(200) + 2 * press + 2 * pace.observeSurface);
         required(total >= contract.tourPace.total[0] && total <= contract.tourPace.total[1], 'duración estimada del tour ' + total + ' ms');
       }
     }
@@ -210,7 +225,7 @@ async function main() {
       for (const [key,value] of Object.entries(want))
         required(live.site[group]?.[key] === value, 'tiempo del sitio ' + group + '.' + key + ' esperado ' + value + ' encontrado ' + live.site[group]?.[key]);
     required(JSON.stringify(live.tones) === JSON.stringify(['critical','critical','attention','attention','ok','ok']), 'umbrales de cuota en ejecución');
-    required(JSON.stringify(live.travelSamples) === '[320,425,605,750]', 'fórmula de recorrido del puntero');
+    required(JSON.stringify(live.travelSamples) === '[650,1313,2363,3938]', 'fórmula de recorrido del puntero');
     const joinCadence = await page.evaluate(() => {
       const scene = displays.hero;
       const realNow = Date.now;
@@ -240,7 +255,7 @@ async function main() {
     required(JSON.stringify(joinCadence) === '[false,false,false,true]',
       'cadencia real de Unirse: solo a 15 s; estados ' + JSON.stringify(joinCadence));
     for (const [key,[value,file,script]] of Object.entries(contract.behaviors)) {
-      const actual = key.startsWith('quota-') ? live.quota[key.slice(6)] : key.startsWith('travel-') ? live.travel[key.slice(7)] : live.timings[key];
+      const actual = key.startsWith('quota-') ? live.quota[key.slice(6)] : key.startsWith('travel-') ? live.travel[key.slice(7)] : key.startsWith('size-') ? live.sizes[key.slice(5)] : live.timings[key];
       required(actual === value, key + ' esperado ' + value + ' encontrado ' + actual);
       const exportName = '--behavior-' + key;
       required(mandatory.some(item => item.export === exportName && +item.value === value), 'falta ficha web ' + key);

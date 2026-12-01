@@ -169,7 +169,13 @@ function diskPanel() {
     divider + row('sparkles',a('reviewSpace'),a('reviewSpaceNote'),'external','reviewSpace') + row('refresh',a('measureAgain'),'','measure-disk') + foot('gear','storageSettings');
 }
 
-const format = (date, options) => new Intl.DateTimeFormat(language === 'es' ? 'es-PE' : 'en-US',options).format(date);
+// One locale for every clock and date in the replicas, like the app's Locale.current (Flyout.swift:747, CalendarViews.swift:150):
+// the site's language, with the visitor's own region when it speaks that language (es-ES → 14:40, es-PE → 2:40 p. m.).
+const replicaLocale = () => {
+  const own = (navigator.languages?.[0] || navigator.language || '').toLowerCase();
+  return new Intl.Locale(own.startsWith(language + '-') ? own : language === 'es' ? 'es-PE' : 'en-US');
+};
+const format = (date, options) => new Intl.DateTimeFormat(replicaLocale(),options).format(date);
 const time = (date, seconds = false) => format(date,{hour:'numeric',minute:'2-digit',...(seconds ? {second:'2-digit'} : {})});
 const addMinutes = (date,minutes) => new Date(+date + 60_000 * minutes);
 const quotaLimits = Object.freeze({critical:10,attention:25});
@@ -202,8 +208,7 @@ function quotasPanel(scene) {
         }).join('')}
         ${divider}${line(`<span class="grow subtle quota-age" data-quota-age="${provider}">${esc(quotaAge(scene.sample.quota.observed[provider]))}</span>`,`<button class="quota-refresh" type="button" data-action="refresh" data-value="${name}">${icon('refresh')} <span>${a('refresh')}</span></button>`)}</article>`).join('');
 }
-const calendarLocale = new Intl.Locale(navigator.languages?.[0] || navigator.language);
-const calendarFormat = (date,options) => new Intl.DateTimeFormat(calendarLocale,options).format(date);
+const calendarFormat = (date,options) => new Intl.DateTimeFormat(replicaLocale(),options).format(date);
 const calendarTimeOptions = (seconds = false) => ({hour:'numeric',minute:'2-digit',...(seconds ? {second:'2-digit'} : {})});
 function calendarAgenda(scene,clock) {
   const midnight = new Date(clock.getFullYear(),clock.getMonth(),clock.getDate());
@@ -211,7 +216,7 @@ function calendarAgenda(scene,clock) {
   const horizon = new Date(clock.getFullYear(),clock.getMonth(),clock.getDate()+7,clock.getHours(),clock.getMinutes(),clock.getSeconds());
   const visible = scene.events.filter(event => event.end > clock && event.start < horizon).sort((first,second) => first.start-second.start);
   const next = visible.find(event => event.start > clock);
-  const range = new Intl.DateTimeFormat(calendarLocale,calendarTimeOptions());
+  const range = new Intl.DateTimeFormat(replicaLocale(),calendarTimeOptions());
   let previousDay;
   if (!visible.length) return `<p class="subtle">${a('noCalendarEvents')}</p>`;
   return visible.map(event => {
@@ -222,7 +227,7 @@ function calendarAgenda(scene,clock) {
     const group = previousDay !== +day ? `<strong class="calendar-day subtle">${heading}</strong>` : '';
     previousDay = +day;
     return group + `<article class="native-card agenda-event ${start <= clock ? 'agenda-current' : event === next ? 'agenda-next' : ''}">${dot(color)}
-      <div class="grow"><b>${caption(name)}</b>${start <= clock || event === next ? ` <span class="native-badge">${a(start <= clock ? 'now' : 'next')}</span>` : ''}
+      <div class="grow"><b>${name === 'meeting' ? esc(t('v12.content.meeting')) : caption(name)}</b>${start <= clock || event === next ? ` <span class="native-badge">${a(start <= clock ? 'now' : 'next')}</span>` : ''}
       <p>${esc(range.formatRange(start,end))}</p>${url ? `<small>${esc(t('v10.videoCall'))}</small>` : ''}</div>
       ${url ? `<button type="button" data-action="external" data-value="join">${a('join')}</button>` : ''}</article>`;
   }).join('');
@@ -231,6 +236,7 @@ function calendarPanel(scene) {
   const now = new Date(Date.now());
   const offset = scene.sample.month;
   const month = new Date(now.getFullYear(),now.getMonth() + offset,1);
+  const calendarLocale = replicaLocale();
   const weekStart = (calendarLocale.getWeekInfo?.().firstDay ?? calendarLocale.weekInfo?.firstDay ?? 7) % 7;
   const firstDay = (month.getDay() - weekStart + 7) % 7;
   const days = new Date(month.getFullYear(),month.getMonth() + 1,0).getDate();
@@ -324,35 +330,34 @@ function projectPanel(scene) {
       `<div class="project-list">${row('code','notebook','','external','projects')}${row('code','status-page','','external','projects')}</div>`) +
     divider + `<div class="project-sources subtle">${dot()} GitHub ${dot('var(--secondary)')} Vercel ${dot('var(--secondary)')} Sentry</div>`;
 }
+// v12 (brief §3): playful, Cala-themed sample mail. Text lives under v12.content.* (EN/ES).
 const sampleMessages = [
-  ['Alex Rivera','Design review agenda','Agenda de revisión de diseño','I added the latest screens and notes.','Añadí las últimas pantallas y notas.','18:30','#7668d6'],
-  ['Morgan Lee','Launch checklist','Lista para el lanzamiento','The copy and screenshots are ready.','Los textos y las capturas están listos.','17:17','#288455'],
-  ['Taylor Brooks','March invoice','Factura de marzo','Here is the receipt for this month.','Aquí tienes el recibo de este mes.','16:04','#ad496d'],
-  ['Studio Updates','Your weekly activity','Tu actividad semanal','A quick look at the project.','Un vistazo al proyecto.','14:50','#237fd8'],
-  ['Jamie Park','Coffee on Thursday?','¿Café el jueves?','Does 10:30 work for you?','¿Te viene bien a las 10:30?','13:37','#a96f2f']
+  ['Lucía','mail1','18:30','#7668d6'],['Desk Club','mail2','17:17','#288455'],['Ana','mail3','16:04','#ad496d'],
+  ['Jamie','mail4','14:50','#a96f2f'],['Studio Updates','mail5','13:37','#237fd8']
 ];
+const mailText = (key,part) => t('v12.content.'+key+'.'+part);
 const unreadMail = (s,i) => (i < 3 || s.mailUnread.includes(i)) && !s.mailRead.includes(i) && !s.mailRemoved.includes(i);
 function mailPanel(scene) {
   const s = scene.sample;
   const isUnread = i => unreadMail(s,i);
   const unread = sampleMessages.filter((_,i) => isUnread(i)).length;
   if (s.mailOpen !== null) {
-    const [name,en,es,snippet,fragment,date] = sampleMessages[s.mailOpen];
+    const [name,key,date] = sampleMessages[s.mailOpen];
     return line(`<button class="native-back" data-action="mail-back">${icon('chevron')}${a('mail')}</button>`,
-      `<strong class="grow">${esc(language === 'es' ? es : en)}</strong>`) +
-      divider + line(`<b class="grow">${esc(name)}</b>`,`<time>${date}</time>`) + `<p>${esc(language === 'es' ? fragment : snippet)}</p>`;
+      `<strong class="grow">${esc(mailText(key,'subject'))}</strong>`) +
+      divider + line(`<b class="grow">${esc(name)}</b>`,`<time>${date}</time>`) + `<p>${esc(mailText(key,key === 'mail1' ? 'body' : 'preview'))}</p>`;
   }
   return `<header class="native-head">${appImage('mailApp')}${a('mail')}
     ${unread ? `<span class="native-badge">${label('unread',{count:unread})}</span>` : ''}<span class="grow"></span>
     ${iconButton('refresh','refresh','refresh')}${iconButton('gear','mailSettings')}</header>` +
-    divider + `<div class="mail-list">${sampleMessages.map(([name,en,es,snippet,fragment,date,color],i) => {
+    divider + `<div class="mail-list">${sampleMessages.map(([name,key,date,color],i) => {
       if (s.mailRemoved.includes(i)) return '';
       const fresh = isUnread(i);
-      const title = language === 'es' ? es : en;
+      const title = esc(mailText(key,'subject'));
       return `<div class="mail-message" ${fresh ? 'data-unread' : ''}>
         ${fresh ? dot('var(--theme-accent)') : '<i class="mail-dot-space"></i>'}
         <button class="native-avatar" style="--avatar:${color}" data-action="mail-select" data-value="${i}" aria-label="${esc(name)}" aria-pressed="${s.mailSelected.includes(i)}">${name.split(' ').map(n => n[0]).join('')}</button>
-        <button class="grow ellipsis mail-body" data-action="mail-open" data-value="${i}">${line(`<b class="grow ellipsis">${name}</b>`,`<time>${date}</time>`)}<strong class="ellipsis">${title}</strong><small class="ellipsis">${language === 'es' ? fragment : snippet}</small></button></div>`;
+        <button class="grow ellipsis mail-body" data-action="mail-open" data-value="${i}">${line(`<b class="grow ellipsis">${name}</b>`,`<time>${date}</time>`)}<strong class="ellipsis">${title}</strong><small class="ellipsis">${esc(mailText(key,'preview'))}</small></button></div>`;
     }).join('')}</div>` + divider +
     `<footer class="system-footer">${!s.mailSelected.length ?
       row('envelope',a('markAllRead'),'','mail-read') + foot('external-arrow','openGmail') :

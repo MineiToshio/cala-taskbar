@@ -10,10 +10,9 @@ const coarse=matchMedia('(pointer:coarse)');
 // The prompt hides when the outcome happens and returns only after a reload or a Show demo.
 const chapterDone=new Set();
 const chapterPrompts={
-  taskbar:()=>({title:coarse.matches?t('v11.tapSafari'):t('v11.trySafari'),anchor:()=>displays.taskbar.nativeBar.querySelector('.bar-app[data-app=browser]')}),
+  taskbar:()=>({title:coarse.matches?t('v12.holdSafari'):t('v11.trySafari'),anchor:()=>displays.taskbar.nativeBar.querySelector('.bar-app[data-app=browser]')}),
   switcher:()=>({title:t('v11.promptOptionTab'),anchor:()=>document.querySelector('.feature-switcher .switch-keys'),glyph:icon('grid')}),
-  zones:()=>({title:coarse.matches?t('v11.promptZonesTouch'):t('v11.promptZones'),anchor:()=>displays.zones.windowNodes.get('files')?.querySelector('.sample-title'),glyph:icon('layers')}),
-  tray:()=>({title:coarse.matches?t('v11.promptTrayTouch'):t('v11.promptTray'),anchor:()=>displays.tray.flyout.querySelector('.more-grid [data-face=downloads]'),below:true,glyph:icon('download-circle')})
+  zones:()=>({title:coarse.matches?t('v11.promptZonesTouch'):t('v11.promptZones'),anchor:()=>displays.zones.windowNodes.get('files')?.querySelector('.sample-title'),glyph:icon('layers')})
 };
 const keycapFigure=document.querySelector('.feature-switcher figure');
 const switcherCallout=new Callout(keycapFigure);
@@ -24,7 +23,6 @@ function refreshPrompt(name){
 }
 function chapterOutcome(name){ chapterDone.add(name); refreshPrompt(name); }
 function refreshFeatureLabels() {
-  updateDownloadsControls();
   for(const button of document.querySelectorAll('[data-demo]')) {
     const running=chapterRuns.has(button.dataset.demo);
     setButtonLabel(button,running?t('v10.stopDemo'):t('v10.showDemo'),running?'stop':'play');
@@ -34,8 +32,8 @@ function refreshFeatureLabels() {
 coarse.addEventListener('change',refreshFeatureLabels);
 function prepareChapter(name) {
   const scene=displays[name];
-  if (['tray','placement'].includes(name) && scene.availableMore().length) scene.openPanel('more','more');
-  if (name==='zones') {
+  // Desktop: Notes rests snapped to the left half. Phones keep it as a strip above a wide Documents (v12 fix round #12).
+  if (name==='zones' && !scene.small) {
     const notes=scene.windows.find(w=>w.id==='notes');
     notes.snapFrame=[0,0,.5,1];
     const frame=scene.zoneFrame(notes.snapFrame);
@@ -64,31 +62,6 @@ document.querySelector('[data-keycap=option]').addEventListener('click',()=>{
   if(scene.switchState)scene.commitSwitcher();
   else scene.openSwitcher();
 });
-function updateDownloadsControls() {
-  for(const button of document.querySelectorAll('[data-move-downloads]')){
-    const onBar=trayPlacement.bar.includes('downloads') && trayPlacement.trayOn;
-    setButtonLabel(button,onBar?t('v10.moveDownloadsMore'):t('v10.moveDownloadsBar'));
-  }
-}
-function moveViaMenu(scene,id,to,delay=400){
-  const inMore=to==='bar';
-  if(inMore && scene.panelId!=='more')scene.openPanel('more','more');
-  const anchor=inMore?scene.flyout.querySelector(`[data-face="${id}"]`):scene.nativeBar.querySelector(`[data-face="${id}"]`);
-  if(!anchor){scene.placeFace(id,to);updateDownloadsControls();return;}
-  scene.itemMenu(id,anchor,null,inMore);
-  const pending=scene.nativeMenu.querySelector('[data-menu-index="0"]');
-  setTimeout(()=>{
-    if(pending?.isConnected&&!scene.nativeMenu.hidden)pending.click();
-    updateDownloadsControls();
-  },reduce.matches?0:delay);
-}
-document.addEventListener('click',event=>{
-  const button=event.target.closest('[data-move-downloads]');
-  if(!button)return;
-  const scene=displays[button.dataset.moveDownloads];
-  moveViaMenu(scene,'downloads',scene.visibleFaces().includes('downloads')?'more':'bar');
-});
-
 const chapterRuns=new Map();
 // Controls sit above their stage: before showing a result, bring the stage fully into view (one smooth scroll).
 function revealChapter(stage,signal) {
@@ -127,30 +100,47 @@ async function startChapter(name,button) {
     await demo.move(()=>{const node=resolve();return node&&demo.target(node);},art);
   };
   await revealChapter(scene.root,demo.abort.signal);
+  // A long smooth scroll can outlast revealChapter's timeout: start only once the page is still.
+  for(let still=0,last=scrollY,i=0;still<2&&i<90;i++){await frame();still=scrollY===last?still+1:0;last=scrollY;}
   const rect=scene.root.getBoundingClientRect();
   demo.paint(rect.x+50,Math.min(innerHeight-20,rect.bottom-70),'arrow');
   cursor.hidden=reduce.matches;
   try{
+    // v12 pacing (brief §6): the same travel, settle, press and observe beats as the hero tour.
+    const settlePress=async()=>{ if(reduce.matches)return; await demo.wait(tourPace.settle); cursor.dataset.pressed=''; await demo.wait(tourPace.press); delete cursor.dataset.pressed; };
+    const dragTo=async(resolve,floor,follow)=>{
+      if(reduce.matches){const aim=resolve();if(aim)follow?.(aim.x,aim.y);return;}
+      const from={x:demo.x,y:demo.y}, first=resolve();
+      // No visible target (the strip off-stage or collapsed): skip this leg instead of failing (v12 fix round #8).
+      if(!first)return false;
+      await demo.progress(dragTime(Math.hypot(first.x-from.x,first.y-from.y),floor),f=>{
+        const aim=resolve()||first, e=dragEase(f);
+        const x=from.x+(aim.x-from.x)*e, y=from.y+(aim.y-from.y)*e;
+        demo.paint(x,y,'hand');follow?.(x,y);
+      });
+    };
     if(name==='taskbar'){
       const safari=()=>scene.nativeBar.querySelector('[data-app=browser]');
       await toward(safari,'hand');
       scene.preview('browser');
-      await demo.wait(uiTiming.previewOpen+200);
-      // Sweep both cards (each window peeks forward), then click Component Library.
-      for(const id of ['studio','library']){
+      await demo.wait(tourPace.observeSurface);
+      // Sweep both cards (each window peeks forward), then click the second one.
+      const ids=scene.windows.filter(w=>w.app==='browser'&&!w.closed).map(w=>w.id);
+      for(const id of ids){
         const card=()=>scene.previewPanel.querySelector(`[data-peek=${id}]`);
         await toward(card);
         if(!reduce.matches)scene.peek(id);
-        await demo.wait(500);
+        await demo.wait(tourPace.peekSweep);
       }
-      scene.bring(scene.windows.find(w=>w.id==='library'));
+      await settlePress();
+      scene.bring(scene.windows.find(w=>w.id===ids.at(-1)));
     }else if(name==='switcher'){
-      // ⌥ down → Tab ×2 → release, shown on the keycaps under the stage.
-      keycapState(['option']);await demo.wait(350);
-      keycapState(['option','tab']);scene.openSwitcher();await demo.wait(160);keycapState(['option']);
-      await demo.wait(700);
-      keycapState(['option','tab']);scene.switchState.index=(scene.switchState.index+1)%scene.switchWindows().length;scene.renderSwitcher();await demo.wait(160);keycapState(['option']);
-      await demo.wait(700);
+      // ⌥ down → Tab → Tab → release, shown on the keycaps inside the stage.
+      keycapState(['option']);await demo.wait(tourPace.optionToTab);
+      keycapState(['option','tab']);scene.openSwitcher();await demo.wait(tourPace.keyTap);keycapState(['option']);
+      await demo.wait(tourPace.tabInterval);
+      keycapState(['option','tab']);scene.switchState.index=(scene.switchState.index+1)%scene.switchWindows().length;scene.renderSwitcher();await demo.wait(tourPace.keyTap);keycapState(['option']);
+      await demo.wait(tourPace.holdRelease);
       keycapState([]);
       scene.commitSwitcher();
     }else if(name==='zones'){
@@ -158,6 +148,7 @@ async function startChapter(name,button) {
       const title=()=>scene.windowNodes.get('files')?.querySelector('.sample-title');
       scene.bring(model);
       await toward(title);
+      await settlePress();
       const initial=scene.windowFrame(model), start={x:demo.x,y:demo.y}, node=scene.windowNodes.get(model.id);
       const follow=(x,y)=>{
         const domain=scene.zoneDomain();
@@ -166,34 +157,32 @@ async function startChapter(name,button) {
           top:Math.max(0,Math.min(domain.height-initial.height,initial.top+y-start.y))};
         scene.placeWindow(model,node);
       };
+      // Grab, pull 40 px, overlay, pause.
+      await demo.wait(tourPace.grabDwell);
+      await dragTo(()=>({x:start.x+40,y:start.y}),tourPace.pull,follow);
       scene.showZones(scene.zoneLayout,null);
-      const pill=()=>demo.target(scene.zonePicker.querySelector('.zone-pill'));
-      if(!reduce.matches) await demo.move(pill,'hand',follow);
-
+      await demo.wait(tourPace.overlayPause);
+      // To the strip (≥ 1 s), onto Three columns (600 ms), dwell, hold with the toast, leave.
+      const visible=node=>node&&demo.target(node);
+      const pill=()=>visible(scene.zonePicker.querySelector('.zone-pill'));
+      await dragTo(pill,tourPace.stripMove,follow);
       scene.expandPicker();
       const option=()=>scene.zonePicker.querySelector('[data-value="1"]');
-      if(!reduce.matches)await demo.move(()=>option()&&demo.target(option()),'hand',follow);
-      if(option()){scene.startDwell(option());await demo.wait(uiTiming.zoneDwell+10);}
+      await dragTo(()=>visible(option()),tourPace.stripOption,follow);
+      if(visible(option())){scene.startDwell(option());await demo.wait(uiTiming.zoneDwell+10);}
       else scene.chooseLayout(1);
+      await demo.wait(tourPace.layoutHold);
       scene.collapsePicker();
+      // Glide to the right column (≥ 1.2 s), hold 1 s on it, release.
       const field=scene.zoneDomain();
-      if(!reduce.matches)await demo.move(()=>({x:field.left+field.width*5/6,y:Math.min(innerHeight-8,field.top+field.height*.5)}),'hand',follow);
+      const goal=()=>({x:field.left+field.width*5/6,y:Math.min(innerHeight-8,field.top+field.height*.5)});
+      await dragTo(goal,tourPace.stripGlide,(x,y)=>{follow(x,y);if(!scene.zonePicker.contains(document.elementFromPoint(x,y)))scene.pickZone(x,y,false);});
       scene.zoneTarget=2;
       scene.paintZones();
+      await demo.wait(tourPace.targetHold);
       scene.snap(model);
-    }else{
-      scene.openPanel('more','more');
-      const target=()=>scene.flyout.querySelector('[data-face=downloads]');
-      await toward(target,'hand');
-      if(target()){
-        scene.itemMenu('downloads',target(),null,true);
-        await demo.wait(400);
-        scene.closeMenu();
-        scene.demoPlacement=true;
-        scene.placeFace('downloads','bar');
-      }
     }
-    await demo.wait(950);
+    await demo.wait(tourPace.observeSurface);
   }catch(error){if(error.name!=='AbortError')throw error;}
   finally{
     demo.abort.abort();

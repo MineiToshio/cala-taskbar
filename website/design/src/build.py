@@ -56,9 +56,7 @@ for key,en,es in [
     ('opens','In Cala this opens {name}.','En Cala esto abre {name}.'),
     ('joinExample','In Cala this opens the link from the event.','En Cala esto abre el enlace del evento.'),
     ('themesTitle','Nine themes for your bar','Nueve temas para tu barra'),('calaTheme','Cala theme','Tema de Cala'),
-    ('meeting','Review','Revisión'),('window.studio','Studio Journal','Diario del estudio'),
-    ('window.library','Component Library','Biblioteca de componentes'),('window.agenda','Design review agenda','Agenda de revisión de diseño'),
-    ('window.notesTitle','Notes','Notas'),('window.console','studio-web — zsh','studio-web — zsh'),
+        ('window.notesTitle','Notes','Notas'),
     ('tour.preview','Point at an app to see its window previews.','Señala una app para ver las vistas previas de sus ventanas.'),
     ('tour.peek','Point at a preview to see its window come forward.','Señala una vista previa para ver su ventana en primer plano.'),
     ('tour.minimize','Click the active app to minimize its only window.','Haz clic en la app activa para minimizar su única ventana.'),
@@ -92,21 +90,13 @@ for key,en,es in [
  ('chooseNext','Select the next window','Seleccionar la ventana siguiente'),
  ('zonesOn','Zones is turned on in this example.','Las Zonas están activadas en este ejemplo.'),
  ('zoneNumber','Zone {index}','Zona {index}'),
- ('moveDownloadsBar','Move Downloads to the bar','Mover Descargas a la barra'),
- ('moveDownloadsMore','Move Downloads to More','Mover Descargas a Más')
+
 ]: pair('v10.'+key,en,es)
 for key,en,es in [
- ('catalogIntro','Each widget opens its own panel from the bar. Choose where the configurable ones appear; the clock always opens Calendar.','Cada widget abre su propio panel desde la barra. Elige dónde aparecen los configurables; el reloj siempre abre el Calendario.'),
- ('allWidgets','All widgets','Todos los widgets'),('groupDay','Your day','Tu día'),('groupDev','Development','Desarrollo'),
+ ('allWidgets','All','Todos'),('groupDay','Your day','Tu día'),('groupDev','Development','Desarrollo'),
  ('groupMac','Your Mac','Tu Mac'),('groupQuick','Quick controls','Controles rápidos'),
  ('placementTitle','Choose where widgets appear','Elige dónde aparecen los widgets'),
- ('placementLead','Keep the ones you use in the bar and the rest in More, or hide them.','Deja en la barra los que usas, el resto en Más, u ocúltalos.'),
  ('calendarLead','The clock opens it. From five minutes before a call with a meeting link and while it’s on, Join appears in the bar; clicking it opens the call.','El reloj lo abre. Desde cinco minutos antes de una llamada con enlace y mientras dura, aparece Unirse en la barra; al pulsarlo se abre la llamada.'),
- ('calendarJoin','Calendar & Join','Calendario y Unirse'),
- ('hiddenExample','Hidden in this example.','Oculto en este ejemplo.'),
- ('showMore','Show in More','Mostrar en Más'),('fullSize','View at full size','Ver a tamaño real'),
- ('seeTray','See all Tray settings','Ver toda la configuración de Bandeja'),
- ('moveDiskMore','Move Disk to More','Mover Disco a Más'),
  ('videoCall','Video call','Videollamada'),
  ('tagMail','Needs a mail account','Necesita una cuenta de correo'),
  ('tagTasks','Google account; not in every build','Cuenta de Google; no en todas las versiones'),
@@ -132,16 +122,38 @@ for key,en,es in [
  ('promptOptionTab','Press ⌥ Tab','Pulsa ⌥ Tab'),
  ('promptZones','Hold Shift and drag Documents to a zone','Mantén Mayús y arrastra Documentos a una zona'),
  ('promptZonesTouch','Tap Documents’ title, then a zone','Toca el título de Documentos y luego una zona'),
- ('promptTray','Right-click Downloads → Move to bar','Haz clic derecho en Descargas → Mover a la barra'),
- ('promptTrayTouch','Long-press Downloads → Move to bar','Mantén pulsado Descargas → Mover a la barra'),
  ('taskbarCopy','Point at an app to see its windows, then click the one you want.','Señala una app para ver sus ventanas y haz clic en la que quieras.'),
  ('switcherCopy','Hold Option and press Tab to see your windows as cards. Release to switch.','Mantén Opción y pulsa Tab para ver tus ventanas como tarjetas. Suelta para cambiar.'),
  ('zonesCopy','Pick halves, thirds or your own layout for each display.','Elige mitades, tercios o tu propia distribución para cada pantalla.'),
 ]: pair('v11.'+key,en,es)
 pair('v11.trySafari','Point at Safari to see both windows','Señala Safari para ver sus dos ventanas')
-pair('v11.tapSafari','Tap Safari to see both windows','Toca Safari para ver sus dos ventanas')
+for key,en,es in [
+ ('tapFinder','Tap Finder to bring Documents forward','Toca Finder para traer Documentos'),('tapClock','Tap the clock for your calendar','Toca el reloj para ver tu calendario'),
+ ('menu','Menu','Menú'),('holdSafari','Touch and hold Safari to see both windows','Mantén pulsado Safari para ver sus dos ventanas'),
+ ('permLead','Grant each one only when you want that feature.','Concede cada uno solo cuando quieras esa función.'),
+ ('permLater','You can grant them later in Cala Settings → Permissions.','Puedes concederlos después en Configuración de Cala → Permisos.'),
+ ('with','With','Con'),('without','Without','Sin'),('permEffect','With or without this permission','Con o sin este permiso'),
+ ('permRecord','Lets Cala show thumbnails in the taskbar and the window switcher, kept in memory on your Mac.','Permite a Cala mostrar miniaturas en la barra y en el selector de ventanas, guardadas en la memoria de tu Mac.'),
+ ('permNotifications','Lets Cala alert you about Claude and Codex quotas and, if you turn them on, Projects.','Permite a Cala avisarte de las cuotas de Claude y Codex y, si los activas, de Proyectos.'),
+ ('accessOff','Cala can’t move windows yet','Cala aún no puede mover ventanas'),
+ ('quotaBanner','Claude: 10 % of your 5-hour window left','Claude: queda un 10 % de tu ventana de 5 horas'),
+ ('privacyLead','Cala doesn’t send analytics about how you use the app.','Cala no envía analíticas sobre cómo usas la app.'),
+ ('staysTitle','Stays on your Mac','Se queda en tu Mac'),('contactsTitle','Contacts the internet only when…','Solo se conecta a internet cuando…'),
+ ('setupTitle','Set up Cala your way','Configura Cala a tu manera'),
+ ('setupLead','Change the look and feel in Settings; the bar updates as you go.','Cambia el aspecto en Configuración; la barra se actualiza al momento.'),
+ ('dragIcons','Drag icons to reorder them','Arrastra los iconos para reordenarlos'),
+ ('widgetsIntro','Each one opens its own panel from the bar. Tap one to try it.','Cada uno abre su propio panel desde la barra. Toca uno para probarlo.'),
+ ('widgetsIntroClick','Each one opens its own panel from the bar. Click one to try it.','Cada uno abre su propio panel desde la barra. Haz clic en uno para probarlo.'),
+ ('placementLine','Keep the ones you use in the bar and the rest in More, or hide them in Settings → Tray.','Deja en la barra los que usas y el resto en Más, u ocúltalos en Configuración → Bandeja.'),
+ ('seeTray','See Tray settings','Ver Configuración → Bandeja'),('traySheetTitle','Settings → Tray','Configuración → Bandeja'),
+ ('prev','Previous','Anterior'),('next','Next','Siguiente'),('needsReview','{count} need review','{count} por revisar'),
+ ('recentCopy','Right-click an app to reopen recent folders and projects.','Haz clic derecho en una app para reabrir carpetas y proyectos recientes.'),
+ ('autoHideTitle','Hides the bar until you need it','Oculta la barra hasta que la necesites'),
+ ('autoHideBody','It hides, and shows again when you move the pointer to the bottom edge. The demo keeps it visible.','Se esconde y aparece al llevar el puntero al borde inferior. La demo la mantiene visible.')
+]: pair('v12.'+key,en,es)
+content_pairs = [('files.desk', 'Desk setup.png', 'Escritorio.png'), ('files.zones', 'Zones sketch.key', 'Boceto de Zonas.key'), ('files.weekend', 'Weekend plan.numbers', 'Plan del finde.numbers'), ('files.coffee', 'Coffee crew.pdf', 'Café con el equipo.pdf'), ('safari1.title', 'Desk Diaries', 'Rincones de trabajo'), ('safari1.url', 'deskdiaries.example', 'rinconesdetrabajo.example'), ('safari1.heading', 'My tidy Mac desk', 'Mi Mac ordenado'), ('safari1.kicker', 'This week’s setup', 'Mi configuración de esta semana'), ('safari1.item1', 'Pin the 5 apps I use', 'Fijar las 5 apps que uso'), ('safari1.item2', 'Hide the macOS Dock', 'Ocultar el Dock de macOS'), ('safari1.item3', 'Pick the Ocean theme', 'Elegir el tema Océano'), ('safari2.title', 'Theme Gallery', 'Galería de temas'), ('safari2.url', 'themes.example', 'temas.example'), ('safari2.heading', 'Nine bar themes', 'Nueve temas para la barra'), ('terminal.title', '~/cala-party', '~/fiesta-cala'), ('terminal.ready', '▲ ready on http://localhost:3000', '▲ listo en http://localhost:3000'), ('terminal.comment', '# Cala lists this under Local servers', '# Cala lo muestra en Servidores locales'), ('notes.title', 'Why I switched to Cala', 'Por qué me pasé a Cala'), ('notes.item1', 'See each window before switching', 'Ver cada ventana antes de cambiar'), ('notes.item2', 'Option + Tab shows windows as cards', 'Opción + Tab muestra las ventanas como tarjetas'), ('notes.item3', 'Snap windows into Zones', 'Encajar ventanas en Zonas'), ('notes.item4', 'Join my next call from the bar', 'Unirme a mi próxima llamada desde la barra'), ('notes.item5', 'Check my Claude and Codex quota', 'Ver mi cuota de Claude y Codex'), ('notes.other1', 'Weekend plan', 'Plan del finde'), ('notes.other2', 'Desk ideas', 'Ideas para el escritorio'), ('mail.to', 'To: Sam', 'Para: Sam'), ('mail1.subject', 'Found a taskbar for my Mac', 'Encontré una barra de tareas para mi Mac'), ('mail1.body', 'Remember how I kept losing windows? I installed Cala. I point at an app at the bottom and see its windows, and Option + Tab shows them all as cards. It’s free; it needs macOS 14 or later.', '¿Te acuerdas de que siempre perdía ventanas? Instalé Cala. Señalo una app abajo y veo sus ventanas, y Opción + Tab las muestra todas como tarjetas. Es gratis; necesita macOS 14 o posterior.'), ('mail1.preview', 'Remember how I kept losing windows? I installed Cala.', '¿Te acuerdas de que siempre perdía ventanas? Instalé Cala.'), ('mail2.subject', 'Desk photo contest results', 'Resultados del concurso de escritorios'), ('mail2.preview', 'Third place goes to the plant wall.', 'El tercer puesto es para la pared de plantas.'), ('mail3.subject', 'Zones layout for the studio monitor', 'Distribución de Zonas para el monitor del estudio'), ('mail3.preview', 'Three columns, the middle one wider.', 'Tres columnas, la del centro más ancha.'), ('mail4.subject', 'Coffee Thursday? I’ll bring the croissants', '¿Café el jueves? Llevo los croissants'), ('mail4.preview', 'Same place as last time?', '¿En el mismo sitio que la última vez?'), ('mail5.subject', 'Your weekly plan', 'Tu plan semanal'), ('mail5.preview', 'Three meetings and one long lunch.', 'Tres reuniones y una comida larga.'), ('preview.title', 'Zones sketch.png', 'Boceto de Zonas.png'), ('meeting', 'Cala demo with Sam', 'Demo de Cala con Sam'), ('recent1', 'Desktop setup', 'Configuración del escritorio'), ('recent2', 'Cala screenshots', 'Capturas de Cala'), ('recent3', 'Downloads', 'Descargas')]
+for key,en,es in content_pairs: pair('v12.content.'+key,en,es)
 pair('v10.subtask','Check the empty states','Revisar los estados vacíos')
-pair('v9.meeting','Design review','Revisión de diseño')
 def brief_pair(key,english_start):
     m = re.search(r'^- EN: "('+re.escape(english_start)+r'[^\n]+)"\n- ES: "([^\n]+)"',brief,re.M)
     assert m,key
@@ -165,10 +177,7 @@ pair('v9.needs','Requires','Requiere')
 pair('projectsPrivacy','After setup, Projects can use an existing GitHub CLI sign-in. Vercel and Sentry each use a token saved in the Mac Keychain. Hide Projects in Settings → Tray to pause its background checks. Open Settings → Integrations → GitHub to check GitHub. Open Vercel or Sentry in Integrations to test its connection or disconnect it and remove its token. Opening a provider’s screen can check its connection.','Tras la bienvenida, Proyectos puede usar una sesión de GitHub CLI existente. Vercel y Sentry usan cada uno un token guardado en el Llavero del Mac. Oculta Proyectos en Configuración → Bandeja para pausar sus consultas en segundo plano. Abre Configuración → Integraciones → GitHub para consultar GitHub. Abre Vercel o Sentry en Integraciones para probar su conexión o desconectarlo y eliminar su token. Abrir la ficha de un proveedor puede comprobar su conexión.')
 pair('trayShared','System can still read disk space when Disk is hidden. The clock and Join share calendar access. Settings → Integrations → GitHub can check GitHub even when Projects is hidden.','Sistema puede seguir leyendo el espacio del disco con Disco oculto. El reloj y Unirse comparten el acceso a Calendario. Configuración → Integraciones → GitHub puede consultar GitHub aunque Proyectos esté oculto.')
 for name,en,es in [
-  ('inbox','Inbox','Bandeja de entrada'),('previewDoc','Studio brief.pdf','Studio brief.pdf'),
-  ('reading','Reading list','Lista de lectura'),('brief','Studio brief','Notas del estudio'),
-  ('schedule','Design notes','Notas de diseño'),('files','Project files','Archivos del proyecto'),
-  ('review','Review the layout and collect feedback.','Revisar la distribución y reunir comentarios.')
+  ('inbox','Inbox','Bandeja de entrada')
 ]: pair('v9.window.'+name,en,es)
 pair('demo.next','Next','Siguiente')
 pair('normal','Example readings','Lecturas de ejemplo')
@@ -217,6 +226,18 @@ foot_html = lines(1960,2175)
 for key in ('projectsPrivacy','trayShared'):
     foot_html = re.sub(r'(data-i18n="'+key+r'">).*?(</p>)',lambda m:m[1]+entries['en'][key]+m[2],foot_html)
 foot_html = re.sub(r'^.*data-pending-capture="welcome".*\n','',foot_html,flags=re.M)
+# v12 (brief §9): Permissions and Privacy rebuilt as compact, tap-to-reveal blocks. The Technical details disclosure is kept verbatim.
+technical = re.search(r'<details class="lower-disclosure lower-technical">.*?</details>',foot_html,re.S).group(0)
+foot_html = re.sub(r'  <section id="permissions".*?</section>\n',lambda m:(here/'trust.html').read_text(),foot_html,count=1,flags=re.S)
+foot_html = re.sub(r'  <section id="privacy".*?</section>\n',lambda m:(here/'privacy.html').read_text().replace('<!--TECHNICAL-->',technical),foot_html,count=1,flags=re.S)
+# v12 (brief §2): phones get a Menu button and a top sheet with the section links.
+head = head.replace('    </nav>\n  </div>','''    </nav>
+    <button type="button" class="menu-button" id="menu-button" aria-expanded="false" aria-controls="menu-sheet" data-i18n-label="v12.menu"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+  </div>
+  <nav class="menu-sheet" id="menu-sheet" data-i18n-label="navLabel" hidden>
+    <a href="#features" data-i18n="navFeatures"></a><a href="#widgets" data-i18n="v9.navWidgets"></a><a href="#install" data-i18n="navInstall"></a><a href="#faq" data-i18n="navFaq"></a>
+  </nav>''',1)
+assert 'menu-sheet' in head
 body = head + site + foot_html + '<p class="sr-only" id="replica-announcement" role="status"></p>\n'
 open_code = '''
 const languageSelect = document.querySelector('#language');
@@ -244,6 +265,8 @@ function setLanguage(code) {
   createWidgetList();
   updateWidget(currentWidget);
   renderTraySettings();
+  renderPermission();
+  refreshWidgetsIntro();
   refreshTour();
   refreshFeatureLabels();
   for (const scene of Object.values(displays)) {
@@ -272,6 +295,7 @@ function setLanguage(code) {
     } else if(inBar)scene.nativeBar.querySelector(`[data-app="${anchor}"]:not([hidden]),[data-face="${anchor}"]`)?.focus({preventScroll:true});
     if (scene.switchState) scene.renderSwitcher();
     if (!scene.zoneOverlay.hidden) scene.collapsePicker();
+    if (scene.setupPrompt) scene.updateHint();
   }
 }
 setLanguage(preference('cala-website-language') || (navigator.language.toLowerCase().startsWith('es') ? 'es' : 'en'));
@@ -304,11 +328,11 @@ old_lower = lines(2635,2641) + lines(4293,4355)
 script = open_code + (here/'panels.js').read_text() + (here/'scenes.js').read_text() + (here/'tour.js').read_text() + (here/'features.js').read_text() + (here/'widgets.js').read_text() + old_lower.replace('.focus()','.focus({preventScroll:true})') + end_code
 used = set(re.findall(r'data-i18n(?:-label)?="([^"]+)"',body))
 used |= set(re.findall(r"\bt\(['\"]([\w.-]+)['\"]\)",script))
-used |= set(re.findall(r"'(budgetFile|tripFile|receiptsFolder|calaImageFile|invoiceFile|demo\.resume|demo\.pause|files|notes|browser|terminal)'",script))
-used |= {key for key in entries['en'] if key.startswith(('native.','theme-','v9.widget.','v9.window.','v10.','v11.'))}
+used |= set(re.findall(r"'(demo\.resume|demo\.pause|files|notes|browser|terminal)'",script))
+used |= {key for key in entries['en'] if key.startswith(('native.','theme-','v9.widget.','v9.window.','v10.','v11.','v12.'))}
 used |= {'demo.window-close','demo.window-minimize','demo.window-maximize','demo.window-restore'}
-used |= {'v9.meeting','v9.workBlock'}
-used -= {key for key in used if key.startswith('v9.widget.join.') or key=='v9.window.agenda'}
+used |= {'v9.workBlock'}
+used -= {key for key in used if key.startswith('v9.widget.join.')}
 assert not used - set(entries['en']), used-set(entries['en'])
 copy = {code:{key:entries[code][key] for key in sorted(used)} for code in entries}
 assert '// Rebuild' not in snapshot

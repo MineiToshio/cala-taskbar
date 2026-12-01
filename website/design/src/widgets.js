@@ -39,70 +39,93 @@ function publishPlacement(){
     if(!trayPlacement.trayOn || scene.panelId==='more'&&!scene.availableMore().length)scene.closePanel();
     else if(scene.panelId)scene.renderPanel();
   }
-  selectWidget(currentWidget,false,false);
+  if(widgetSheet.open)selectWidget(currentWidget,false,false);
   renderTraySettings();
-  updateDownloadsControls();
 }
 let currentWidget='calendar';
-const catalogMode=matchMedia('(max-width:1023px)');
-const widgetList=document.querySelector('#widget-list');
-const visor=document.querySelector('#catalog-visor');
-const visorMount=document.querySelector('#visor-mount');
-const hideWidgetNote=document.querySelector('#hidden-widget');
-const widgetFull=document.querySelector('#widget-full');
-const widgetDialog=document.querySelector('#widget-dialog');
+// v12 Widgets (brief §7): a grid of real tray faces, a purpose filter and one sheet per widget.
+const widgetGrid=document.querySelector('#widget-grid');
+const widgetFilter=document.querySelector('.widget-filter');
+const widgetSheet=document.querySelector('#widget-sheet');
+const traySheet=document.querySelector('#tray-sheet');
 const settings=document.querySelector('#tray-settings');
-const disclosure=document.querySelector('#tray-disclosure');
 const settingsCallout=new Callout(settings);
-
+const catalogMode=matchMedia('(max-width:1023px)');
+let widgetGroup='all', sheetOpener=null;
+const groupOf=id=>groups.find(([, ,ids])=>ids.includes(id));
+const filtered=()=>widgetGroup==='all'?widgetOrder:groupOf(widgetOrder.find(id=>groupOf(id)[0]===widgetGroup))[2];
 function widgetBenefit(id){
   return id==='calendar'?esc(t('v10.calendarLead')):caption('widget.'+id+'.benefit');
 }
-function createWidgetList(){
-  const focusId=document.activeElement?.dataset.widget;
-  if(!widgetDialog.open)visorMount.append(visor);
-  widgetList.setAttribute('role',catalogMode.matches?'presentation':'tablist');
-  if(catalogMode.matches)widgetList.removeAttribute('aria-orientation');
-  else widgetList.setAttribute('aria-orientation','vertical');
-  widgetList.innerHTML=groups.map(([key,name,ids])=>`<div class="catalog-group" id="widget-group-${key}" role="presentation">
-    <p class="widget-group">${esc(name())}</p>
-    ${ids.map(id=>`<div class="widget-entry" role="presentation">
-      <h3 role="presentation"><button type="button" id="widget-tab-${id}" data-widget="${id}" ${catalogMode.matches?`aria-controls="widget-region-${id}"`:'role="tab" aria-controls="catalog-visor"'}>
-        ${icon(widgetById[id][1])}<strong class="widget-name">${widgetName(id)}</strong><small class="widget-benefit">${widgetBenefit(id)}</small>${tags[id]?`<em>${esc(tags[id]())}</em>`:''}</button></h3>
-      <div class="widget-region" id="widget-region-${id}" role="region" aria-labelledby="widget-tab-${id}" hidden></div>
-    </div>`).join('')}</div>`).join('');
-  document.querySelector('.widget-highlights').innerHTML=['calendar','projects','claude-codex','system'].map(id=>
-    `<button class="button" type="button" data-highlight="${id}">${icon(widgetById[id][1])} ${id==='calendar'?esc(t('v10.calendarJoin')):widgetName(id)}</button>`).join('');
-  if(focusId)document.getElementById('widget-tab-'+focusId)?.focus({preventScroll:true});
+// Sample readings tick every 3 s so the grid reads as live data (frozen with reduced motion).
+const tickerValues={system:['21%','18%','26%','23%'],'claude-codex':[['63%','31%'],['62%','31%'],['61%','30%']],battery:['72%','72%','71%'],disk:['29%','29%','30%']};
+let tick=0;
+function tileFace(id){
+  if(id==='calendar')return `<span class="face-clock"><time data-tile-clock>${esc(time(new Date(Date.now())))}</time></span>`;
+  return displays.widgets.faceBody(id);
 }
+function tileSummary(id){
+  if(id==='calendar')return `<small class="tile-summary">${esc(t('v12.content.meeting'))} · ${a('nowBar')} <span class="tile-join">${a('join')}</span></small>`;
+  if(id==='projects')return `<small class="tile-summary">${esc(fill(t('v12.needsReview'),{count:2}))}</small>`;
+  return '';
+}
+function createWidgetList(){
+  const focusId=document.activeElement?.dataset?.widget;
+  widgetGrid.innerHTML=widgetOrder.map(id=>{
+    const tag=tags[id]?tags[id]():'';
+    return `<button type="button" class="widget-tile" data-widget="${id}" data-group="${groupOf(id)[0]}" ${['calendar','projects'].includes(id)?'data-featured':''}
+      ${tag?`aria-description="${esc(tag)}" title="${esc(tag)}"`:''}><span class="tile-face" aria-hidden="true">${tileFace(id)}</span>
+      <span class="tile-name">${widgetName(id)}${tag?` <em class="tile-tag" aria-hidden="true">ⓘ</em>`:''}</span>${tileSummary(id)}</button>`;}).join('');
+  applyFilter(false);
+  if(focusId)widgetGrid.querySelector(`[data-widget="${focusId}"]`)?.focus({preventScroll:true});
+}
+function refreshTiles(){
+  if(reduce.matches)return;
+  tick++;
+  for(const [id,values] of Object.entries(tickerValues)){
+    const face=widgetGrid.querySelector(`[data-widget="${id}"] .tile-face`);if(!face)continue;
+    const value=values[tick%values.length], readings=face.querySelectorAll('.face-reading');
+    (Array.isArray(value)?value:[value]).forEach((text,i)=>{if(readings[i])readings[i].textContent=text;});
+  }
+  const clock=widgetGrid.querySelector('[data-tile-clock]');if(clock)clock.textContent=time(new Date(Date.now()));
+}
+setInterval(refreshTiles,3000);
+function applyFilter(animate=true){
+  for(const tab of widgetFilter.querySelectorAll('[data-filter]')){
+    const on=tab.dataset.filter===widgetGroup;tab.setAttribute('aria-selected',String(on));tab.tabIndex=on?0:-1;
+  }
+  for(const tile of widgetGrid.querySelectorAll('[data-widget]')){
+    const show=widgetGroup==='all'||tile.dataset.group===widgetGroup;
+    tile.hidden=!show;
+    if(show&&animate&&!reduce.matches)tile.animate([{opacity:0},{opacity:1}],{duration:160});
+  }
+}
+widgetFilter.addEventListener('click',event=>{const tab=event.target.closest('[data-filter]');if(tab){widgetGroup=tab.dataset.filter;applyFilter();}});
+widgetFilter.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+  event.preventDefault();
+  const tabs=[...widgetFilter.querySelectorAll('[data-filter]')],i=tabs.findIndex(tab=>tab.dataset.filter===widgetGroup);
+  const next={ArrowLeft:(i+tabs.length-1)%tabs.length,ArrowRight:(i+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
+  widgetGroup=tabs[next].dataset.filter;applyFilter();tabs[next].focus({preventScroll:true});
+});
 function updateWidget(id){
   currentWidget=id;
-  const accordion=catalogMode.matches;
-  for(const button of widgetList.querySelectorAll('[data-widget]')){
-    const active=button.dataset.widget===id;
-    button.setAttribute(accordion?'aria-expanded':'aria-selected',String(active));
-    button.toggleAttribute('data-selected',active);
-    button.tabIndex=accordion||active?0:-1;
-    button.closest('h3').nextElementSibling.hidden=!accordion||!active;
-  }
-  for(const item of document.querySelectorAll('[data-highlight]'))item.setAttribute('aria-pressed',String(item.dataset.highlight===id));
-  visor.setAttribute('role',accordion?'group':'tabpanel');
-  visor.setAttribute('aria-labelledby','widget-tab-'+id);
-  const mount=accordion?document.getElementById('widget-region-'+id):visorMount;
-  if(!widgetDialog.open && mount && visor.parentElement!==mount)mount.append(visor);
-  const requirement=t('v9.widget.'+id+'.needs');
-  document.querySelector('#widget-caption').textContent=requirement||t('normal');
+  widgetSheet.querySelector('.sheet-face').innerHTML=tileFace(id);
+  document.querySelector('#sheet-title').textContent=t('v9.widget.'+id+'.name');
+  widgetSheet.querySelector('.sheet-benefit').innerHTML=widgetBenefit(id);
+  const needs=t('v9.widget.'+id+'.needs'),tag=tags[id]?tags[id]():'';
+  widgetSheet.querySelector('.sheet-needs').textContent=needs?'ⓘ '+needs:tag?'ⓘ '+tag:'';
+  widgetSheet.querySelector('.sheet-group').textContent=groupOf(id)[1]();
 }
-function updateFullSize(scene){
-  const id=currentWidget;
-  widgetFull.hidden=!catalogMode.matches || trayPlacement.hidden.includes(id) || !trayPlacement.trayOn
-    || widgetById[id][2]*.8<=scene.root.getBoundingClientRect().width;
-}
+function updateFullSize(){}
 function selectWidget(id,stabilize=false,reseed=true){
   if(id==='join')id='calendar';
   if(!widgetOrder.includes(id))return;
-  const button=document.getElementById('widget-tab-'+id);
-  const originalTop=stabilize && button ? button.getBoundingClientRect().top : null;
+  if(!widgetSheet.open){
+    sheetOpener=document.activeElement?.closest?.('[data-widget]')?document.activeElement:widgetGrid.querySelector(`[data-widget="${id}"]`);
+    widgetSheet.showModal();
+    if(!reduce.matches)widgetSheet.animate([{opacity:0,translate:'0 12px'},{opacity:1,translate:'0 0'}],{duration:180,easing:'ease-out'});
+  }
   updateWidget(id);
   const scene=displays.widgets;
   scene.catalogActive=id;
@@ -112,56 +135,54 @@ function selectWidget(id,stabilize=false,reseed=true){
   }
   scene.resize();
   scene.renderBar();
-  const hidden=id!=='calendar' && trayPlacement.hidden.includes(id);
-  hideWidgetNote.hidden=!hidden;
-  updateFullSize(scene);
-  if(hidden || !trayPlacement.trayOn)scene.closePanel();
-  else{
-    const inMore=id!=='calendar' && trayPlacement.more.includes(id);
-    scene.openPanel(id,inMore?'more':id,{fromMore:inMore});
-  }
-  if(originalTop!==null && catalogMode.matches)requestAnimationFrame(()=>requestAnimationFrame(()=>{
-    const residual=button.getBoundingClientRect().top-originalTop;
-    if(Math.abs(residual)>1)window.scrollBy({top:residual,behavior:'instant'});
-  }));
+  // The sheet is about this one widget: its face sits on the strip and its panel is always open,
+  // wherever the page's sample placement keeps it (Mail is hidden there).
+  scene.openPanel(id,id);
+  document.querySelector('#sheet-title').focus({preventScroll:true});
 }
-widgetList.addEventListener('click',event=>{
-  const row=event.target.closest('[data-widget]');
-  if(row){row.focus({preventScroll:true});selectWidget(row.dataset.widget,true);}
+function stepWidget(delta){
+  const list=filtered(),i=list.indexOf(currentWidget);
+  selectWidget(list[(i+delta+list.length)%list.length]);
+}
+widgetGrid.addEventListener('click',event=>{
+  const tile=event.target.closest('[data-widget]');
+  if(tile){sheetOpener=tile;selectWidget(tile.dataset.widget);}
 });
-widgetList.addEventListener('keydown',event=>{
-  if(catalogMode.matches || !['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;
-  event.preventDefault();
-  const current=widgetOrder.indexOf(currentWidget);
-  const next={Home:0,End:widgetOrder.length-1,ArrowDown:(current+1)%widgetOrder.length,ArrowUp:(current+widgetOrder.length-1)%widgetOrder.length}[event.key];
-  selectWidget(widgetOrder[next]);
-  document.getElementById('widget-tab-'+widgetOrder[next]).focus({preventScroll:true});
+document.querySelector('#sheet-prev').addEventListener('click',()=>stepWidget(-1));
+document.querySelector('#sheet-next').addEventListener('click',()=>stepWidget(1));
+document.querySelector('#sheet-close').addEventListener('click',()=>widgetSheet.close());
+widgetSheet.addEventListener('keydown',event=>{
+  if(event.target.closest('.display'))return;
+  if(event.key==='ArrowLeft'){event.preventDefault();stepWidget(-1);}
+  if(event.key==='ArrowRight'){event.preventDefault();stepWidget(1);}
 });
-document.querySelector('.widget-highlights').addEventListener('click',event=>{
-  const button=event.target.closest('[data-highlight]');
-  if(button)selectWidget(button.dataset.highlight);
+widgetSheet.addEventListener('click',event=>{ if(event.target===widgetSheet)widgetSheet.close(); });
+// Esc closes the sheet even when focus is inside its panel (the scene would otherwise only close the panel).
+widgetSheet.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&displays.widgets.nativeMenu.hidden){event.preventDefault();event.stopPropagation();widgetSheet.close();}
+},true);
+widgetSheet.addEventListener('close',()=>{
+  displays.widgets.closePanel();
+  if(location.hash.startsWith('#widgets?'))history.replaceState({calaHash:'widgets'},'','#widgets');
+  (sheetOpener?.isConnected?sheetOpener:widgetGrid.querySelector(`[data-widget="${currentWidget}"]`))?.focus({preventScroll:true});
 });
-catalogMode.addEventListener('change',()=>{createWidgetList();selectWidget(currentWidget,false,false);});
-document.querySelector('#show-hidden').addEventListener('click',()=>{
-  placeWidget(trayPlacement,currentWidget,'more');publishPlacement();
-  document.getElementById('widget-tab-'+currentWidget).focus({preventScroll:true});
-});
-widgetFull.addEventListener('click',()=>{
-  widgetDialog.showModal();
-  widgetDialog.querySelector('.widget-full-stage').append(displays.widgets.root);
-  displays.widgets.resize();
-});
-document.querySelector('#widget-full-close').addEventListener('click',()=>widgetDialog.close());
-widgetDialog.addEventListener('close',()=>{
-  visor.prepend(displays.widgets.root);
-  displays.widgets.resize();
-  widgetFull.focus({preventScroll:true});
-});
-document.querySelector('#move-disk-more').addEventListener('click',()=>{
-  const scene=displays.placement;
-  if(trayPlacement.bar.includes('disk'))moveViaMenu(scene,'disk','more');
-  else if(!trayPlacement.more.includes('disk'))scene.placeFace('disk','more');
-  prepareChapter('placement');
+catalogMode.addEventListener('change',()=>{if(widgetSheet.open)selectWidget(currentWidget,false,false);});
+// The Settings → Tray sheet: the page's only placement interaction, with a live mini bar.
+let traySheetOpener=null;
+function openTrayPlacement(){
+  traySheetOpener=document.activeElement;
+  if(widgetSheet.open)widgetSheet.close();
+  if(!traySheet.open){traySheet.showModal();if(!reduce.matches)traySheet.animate([{opacity:0,translate:'0 12px'},{opacity:1,translate:'0 0'}],{duration:180,easing:'ease-out'});}
+  renderTraySettings();
+  displays.placement.resize();displays.placement.renderBar();
+  document.querySelector('#tray-sheet-title').focus({preventScroll:true});
+}
+document.querySelector('#tray-sheet-open').addEventListener('click',openTrayPlacement);
+document.querySelector('#tray-sheet-close').addEventListener('click',()=>traySheet.close());
+traySheet.addEventListener('click',event=>{ if(event.target===traySheet)traySheet.close(); });
+traySheet.addEventListener('close',()=>{
+  if(location.hash==='#widgets-placement')history.replaceState({calaHash:'widgets'},'','#widgets');
+  (traySheetOpener?.isConnected?traySheetOpener:document.querySelector('#tray-sheet-open')).focus({preventScroll:true});
 });
 
 const slotHeading={bar:'slotBar',more:'slotMore',hidden:'slotHidden'};
@@ -211,14 +232,6 @@ function renderTraySettings(){
     settings.querySelector('[data-slot-reset]')?.focus({preventScroll:true});
   });
 }
-function openTrayPlacement(){
-  if(settings.hidden){settings.hidden=false;disclosure.setAttribute('aria-expanded','true');}
-  pageNavigate(document.querySelector('#widgets-placement'),{focus:true,hash:'widgets-placement'});
-}
-disclosure.addEventListener('click',()=>{
-  settings.hidden=!settings.hidden;
-  disclosure.setAttribute('aria-expanded',String(!settings.hidden));
-});
 function showSlotMenu(id){
   const row=settings.querySelector(`[data-slot-row="${id}"]`);
   if(!row)return;
@@ -328,3 +341,60 @@ settings.addEventListener('click',event=>{
     pickedSlot=button.closest('[data-slot-row]').dataset.slotRow; renderTraySettings();
   }
 });
+
+// v12 Permissions (brief §9.1): one chip at a time, one sentence, a With / Without mini demo and a closed disclosure.
+const permSentence={access:()=>t('accessPurpose'),record:()=>t('v12.permRecord'),calendar:()=>t('calendarPurpose'),location:()=>t('locationPurpose'),bluetooth:()=>t('bluetoothPurpose'),finder:()=>t('finderPurpose'),notifications:()=>t('v12.permNotifications')};
+const permWithout={access:()=>t('v12.accessOff'),record:()=>t('recordWithout'),calendar:()=>t('calendarWithout'),location:()=>t('locationWithout'),bluetooth:()=>t('bluetoothWithout'),finder:()=>t('finderWithout'),notifications:()=>t('notificationsWithout')};
+let permCurrent='access',permState='with';
+const permPicker=document.querySelector('.perm-picker'),permDemo=document.querySelector('#perm-demo');
+function permDemoMarkup(id,on){
+  const hint=`<p class="perm-hint">${esc(permWithout[id]())}</p>`;
+  switch(id){
+    case 'access': return on?`<div class="perm-desk"><i class="perm-zone"></i><i class="perm-zone"></i><span class="perm-window perm-snapped"></span></div>`:`<div class="perm-desk"><span class="perm-window"></span></div><p class="perm-callout"><b>${esc(t('v12.accessOff'))}</b> <em>${esc(t('v11.demoTag'))}</em></p>`;
+    case 'record': return `<div class="peek-card perm-peek"><div class="peek-title">${appImage('browser')}<span class="grow ellipsis">${esc(t('v12.content.safari1.title'))}</span></div>${on?'<div class="window-thumb perm-thumb"><span></span></div>':`<div class="perm-thumb-off">${appImage('browser')}</div>`}</div>`+(on?'':hint);
+    case 'calendar': return on?`<div class="perm-agenda"><b>${esc(t('v12.content.meeting'))}</b><small>${a('now')}</small></div><div class="perm-agenda"><b>${esc(t('v12.content.notes.other1'))}</b><small>${a('tomorrow')}</small></div>`:`<div class="perm-agenda"><small>${a('noCalendarEvents')}</small></div>`+hint;
+    case 'location': return on?`<div class="perm-line">${icon('wifi')}<b>Studio Network</b></div>`:`<div class="perm-line">${icon('wifi')}<b>—</b></div>`+hint;
+    case 'bluetooth': return on?`<div class="perm-line">${icon('bluetooth')}<b>Studio Headphones</b></div><div class="perm-line">${icon('bluetooth')}<b>Magic Keyboard</b></div>`:hint;
+    case 'finder': return `<div class="perm-line">${icon('trash')}<b>${on?esc(label('trashCount',{count:4})):a('trash')}</b></div>`+(on?'':hint);
+    default: return on?`<div class="perm-banner">${icon('bell')}<span><b>Cala</b><small>${esc(t('v12.quotaBanner'))}</small></span><em>${esc(t('v11.demoTag'))}</em></div>`:hint;
+  }
+}
+function renderPermission(){
+  for(const chip of permPicker.querySelectorAll('[data-perm]')){const on=chip.dataset.perm===permCurrent;chip.setAttribute('aria-selected',String(on));chip.tabIndex=on?0:-1;}
+  document.querySelector('#perm-sentence').textContent=permSentence[permCurrent]();
+  for(const b of document.querySelectorAll('[data-perm-state]'))b.setAttribute('aria-checked',String(b.dataset.permState===permState));
+  permDemo.innerHTML=permDemoMarkup(permCurrent,permState==='with');
+  permDemo.dataset.perm=permCurrent;permDemo.dataset.state=permState;
+  // Screen Recording "With": the same live thumbnail the previews draw, from the hero's Safari window.
+  const thumbSlot=permDemo.querySelector('.perm-thumb'),safari=displays.hero.windows.find(w=>w.app==='browser');
+  if(thumbSlot&&safari){const thumb=displays.hero.thumbnail(safari,140,.62);thumb.classList.add('perm-thumb');thumbSlot.replaceWith(thumb);}
+  if(permCurrent==='finder'){finderAllowed=permState==='with';for(const scene of Object.values(mountedDisplays))if(scene.panelId==='trash')scene.renderPanel();}
+}
+permPicker.addEventListener('click',event=>{const chip=event.target.closest('[data-perm]');if(chip){permCurrent=chip.dataset.perm;permState='with';renderPermission();}});
+permPicker.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();
+  const chips=[...permPicker.querySelectorAll('[data-perm]')],i=chips.findIndex(c=>c.dataset.perm===permCurrent);
+  const next={ArrowLeft:(i+chips.length-1)%chips.length,ArrowRight:(i+1)%chips.length,Home:0,End:chips.length-1}[event.key];
+  permCurrent=chips[next].dataset.perm;permState='with';renderPermission();chips[next].focus({preventScroll:true});
+});
+document.querySelector('.perm-toggle').addEventListener('click',event=>{const b=event.target.closest('[data-perm-state]');if(b){permState=b.dataset.permState;renderPermission();}});
+document.querySelector('.perm-disclosure').addEventListener('click',event=>{
+  const b=event.currentTarget,open=b.getAttribute('aria-expanded')!=='true';
+  b.setAttribute('aria-expanded',String(open));document.querySelector('#perm-asks').hidden=!open;
+});
+// v12 Privacy (brief §9.2): four one-line rows that expand to their "how to turn it off" line.
+for(const button of document.querySelectorAll('.privacy-row > button')){
+  button.addEventListener('click',()=>{
+    const open=button.getAttribute('aria-expanded')!=='true';
+    button.setAttribute('aria-expanded',String(open));
+    document.getElementById(button.getAttribute('aria-controls')).hidden=!open;
+    const glyph=button.querySelector('.icon');
+    if(open&&!reduce.matches)glyph.animate([{translate:'0 0'},{translate:'0 -2px'},{translate:'0 0'}],{duration:260,easing:'ease-out'});
+  });
+}
+renderPermission();
+// Click with a mouse, tap on a touch screen.
+const coarsePointer=matchMedia('(hover: none) and (pointer: coarse)');
+function refreshWidgetsIntro(){document.querySelector('#widgets-intro').textContent=t(coarsePointer.matches?'v12.widgetsIntro':'v12.widgetsIntroClick');}
+coarsePointer.addEventListener('change',refreshWidgetsIntro);
+refreshWidgetsIntro();

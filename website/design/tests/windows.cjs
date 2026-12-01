@@ -69,9 +69,9 @@ try{
  const start=hero.locator('.bar-start');await hit(start);await start.click();assert.match(await hero.locator('.cala-callout').innerText(),/app launcher/);
  assert.equal(await hero.locator('.cala-callout').isVisible(),true);
  await hero.locator('[data-face=calendar]').click();assert.ok(await hero.locator('.flyout[data-panel=calendar]').isVisible());
- await page.setViewportSize({width:375,height:667});await reset();await bar('files').tap(); assert.ok(await hero.locator('.preview-panel').isVisible()); await bar('files').tap(); assert.equal(await front(),'files'); await hit(win('files'));
+ await page.setViewportSize({width:375,height:667});await reset();await bar('files').tap(); assert.equal(await front(),'files'); // v12: a tap applies the click model; long-press previews await hit(win('files'));
  await capture(375,'FB3-touch');
  assert.deepEqual(errors,[]);
- console.log(engine+' → Finder clic/tap/Enter, minimizar y restaurar mismo marco, lanzamiento Mail, reapertura Vista Previa, arrastre y zoom, foco tras cerrar, franja, Inicio, Calendario, vista previa al pasar y toque doble');
+ console.log(engine+' → Finder clic/tap/Enter, minimizar y restaurar mismo marco, lanzamiento Mail, reapertura Vista Previa, arrastre y zoom, foco tras cerrar, franja, Inicio, Calendario, vista previa al pasar y toque simple');
 }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

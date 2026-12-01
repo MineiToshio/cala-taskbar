@@ -18,13 +18,14 @@ const [url]=process.argv.slice(2);
   });
   assert.deepEqual(focus,{front:'files',focused:true,active:true});
   // 2. Explicit English locale: English demo label and Calendar agenda.
-  await p.locator('[data-demo=tray]').evaluate(el=>el.click());
-  assert.match(await p.locator('[data-demo=tray]').innerText(),/Stop/);
-  await p.locator('[data-demo=tray]').evaluate(el=>el.click());
-  await p.goto(url+'#widgets-catalog');
+  // v12: the tray chapter is gone; the Taskbar demo carries the label.
+  await p.locator('[data-demo=taskbar]').evaluate(el=>el.click());
+  assert.match(await p.locator('[data-demo=taskbar]').innerText(),/Stop/);
+  await p.locator('[data-demo=taskbar]').evaluate(el=>el.click());
+  await p.goto(url+'#widgets?w=calendar');
   await p.locator('#widget-display .flyout[data-panel=calendar]').waitFor();
   const agenda=await p.locator('#widget-display .calendar-agenda').innerText();
-  assert.match(agenda,/Design review[\s\S]*Now[\s\S]*Video call[\s\S]*Join/);
+  assert.match(agenda,/Cala demo with Sam[\s\S]*Now[\s\S]*Video call[\s\S]*Join/);
   const footer=await p.evaluate(()=>{const f=displays.widgets.flyout,last=[...f.querySelectorAll('.native-row')].at(-1).getBoundingClientRect(),box=displays.widgets.root.getBoundingClientRect();return last.bottom<=box.bottom-48&&f.scrollHeight<=f.clientHeight+1;});
   assert.equal(footer,true,'Calendar footer rows visible');
   // 3. Meeting seed inside one day.

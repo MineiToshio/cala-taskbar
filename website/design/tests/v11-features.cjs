@@ -17,7 +17,7 @@ for(const attr of ['data-layout-rail','data-snap-side','data-move-downloads','da
   const freshAt=async name=>{await p.goto(url+'#feature-'+name);await p.locator(`[data-scene=${name}]`).scrollIntoViewIfNeeded();await p.waitForTimeout(250);};
   // Clutter and layout at 1440.
   await p.goto(url);
-  for(const name of ['taskbar','switcher','zones','tray']){
+  for(const name of ['taskbar','switcher','zones']){
     await p.locator('#feature-'+name).scrollIntoViewIfNeeded();await p.waitForTimeout(200);
     const r=await p.evaluate(name=>{
       const a=document.querySelector('#feature-'+name),stage=a.querySelector('.display');
@@ -34,7 +34,7 @@ for(const attr of ['data-layout-rail','data-snap-side','data-move-downloads','da
   const covers=name=>p.evaluate(({sel,name})=>{
     const c=document.querySelector(sel);if(!c||c.hidden)return false;
     const targets={taskbar:()=>displays.taskbar.nativeBar.querySelector('[data-app=browser]'),switcher:()=>document.querySelector('.switch-keys [data-keycap=tab]'),
-      zones:()=>displays.zones.windowNodes.get('files').querySelector('.sample-title'),tray:()=>displays.tray.flyout.querySelector('.more-grid [data-face=downloads]')};
+      zones:()=>displays.zones.windowNodes.get('files').querySelector('.sample-title')};
     const t=targets[name]();const r=t.getBoundingClientRect();const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
     return !(hit&&t.contains(hit));
   },{sel:calloutOf(name),name});
@@ -76,28 +76,12 @@ for(const attr of ['data-layout-rail','data-snap-side','data-move-downloads','da
   await p.locator('[data-scene=zones] [data-window=files] .sample-title').focus();
   await p.keyboard.press('Enter');await p.keyboard.press('ArrowRight');await p.keyboard.press('Enter');await p.waitForTimeout(100);
   assert.ok(await rightZone(),'keyboard snap');
-  // 2.4 Tray: long-press Downloads → menu → Move to bar.
-  await freshAt('tray');assert.equal(await covers('tray'),false);
-  // Red team #3: the callout is anchored to Downloads inside More (tail on it, below it, not over it).
-  const anchor=await p.evaluate(()=>{const c=displays.tray.callout.node,d=displays.tray.flyout.querySelector('.more-grid [data-face=downloads]').getBoundingClientRect(),t=c.querySelector('.callout-tail').getBoundingClientRect(),r=c.getBoundingClientRect();
-    return {tail:Math.abs(t.left+t.width/2-(d.left+d.width/2)),below:r.top>=d.bottom+8,gap:r.top-d.bottom};});
-  assert.ok(anchor.tail<=2&&anchor.below,JSON.stringify(anchor));
-  const face=p.locator('[data-scene=tray] .more-grid [data-face=downloads]');
-  await face.dispatchEvent('pointerdown',{pointerType:'touch',button:0,buttons:1,pointerId:7,isPrimary:true});
-  await p.waitForTimeout(560);
-  await face.dispatchEvent('pointerup',{pointerType:'touch',button:0,pointerId:7,isPrimary:true});
-  await p.locator('[data-scene=tray] .native-menu [data-menu-index="0"]').click();
-  await p.waitForTimeout(50);
-  assert.equal(await p.locator('[data-scene=tray] .native-bar [data-face=downloads]').count(),1);
-  assert.ok(await p.evaluate(()=>trayPlacement.bar.includes('downloads')));
-  assert.equal(await promptShown('tray'),false,'tray callout after the outcome');
-  await p.evaluate(()=>{placeWidget(trayPlacement,'downloads','more');publishPlacement();});
-  console.log(engine,'→ 2.1 vista previa y tarjeta 2 · 2.2 teclas y ⌥Tab real · 2.3 ratón, toque y teclado · 2.4 pulsación larga y Mover a la barra; avisos ocultos tras cada resultado');
+  console.log(engine,'→ 2.1 vista previa y tarjeta 2 · 2.2 teclas y ⌥Tab real · 2.3 ratón, toque y teclado; avisos ocultos tras cada resultado');
   // Red team #4: at 1280 × 720 chapter 2 (heading, stage and keys) fits one screen.
   await p.setViewportSize({width:1280,height:720});await p.goto(url);
   const fit=await p.evaluate(()=>{const a=document.querySelector('#feature-switcher');const top=a.getBoundingClientRect().top,bottom=a.querySelector('.switch-keys').getBoundingClientRect().bottom;return bottom-top;});
   assert.ok(fit<=720,'chapter 2 at 720: '+fit);
-  console.log(engine,'1280×720 → capítulo 2 completo en '+Math.round(fit)+' px; aviso de 2.4 bajo Descargas con la cola en ±'+anchor.tail.toFixed(1)+' px');
+  console.log(engine,'1280×720 → capítulo 2 completo en '+Math.round(fit)+' px');
   for(const w of [390,375]){
     await p.setViewportSize({width:w,height:812});await p.goto(url);
     const r=await p.evaluate(()=>({stages:[...document.querySelectorAll('.features-wrap .display')].map(s=>Math.round(s.getBoundingClientRect().width)),overflow:document.documentElement.scrollWidth-innerWidth}));

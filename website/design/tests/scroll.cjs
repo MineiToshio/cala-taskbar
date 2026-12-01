@@ -42,7 +42,10 @@ try{
  await p.goto(url+'?direct=2#widgets?w=join');
  await p.waitForFunction(()=>location.hash==='#widgets?w=calendar');
  await p.waitForTimeout(200);
- assert.equal(await p.locator('#widget-tab-calendar').getAttribute('aria-expanded'),'true');
+ // v12: a widget deep link opens that widget's sheet.
+ assert.ok(await p.locator('#widget-sheet').evaluate(d=>d.open));
+ assert.ok(await p.locator('#widget-display .flyout[data-panel=calendar]').isVisible());
+ await p.keyboard.press('Escape');
 
  const stableClick=async(selector,center=true)=>{
    const node=p.locator(selector);
@@ -61,8 +64,11 @@ try{
    assert.ok(maximum<=2,selector+' moved '+maximum);
    return maximum;
  };
- const d1=await stableClick('#widget-tab-docker');
- const d2=await stableClick('#widget-tab-projects');
+ // v12: opening a widget sheet from a tile keeps the page where it is.
+ const d1=await stableClick('.widget-tile[data-widget=docker]');
+ await p.keyboard.press('Escape');
+ const d2=await stableClick('.widget-tile[data-widget=projects]');
+ await p.keyboard.press('Escape');
  await shot(375,'FB7-mobile-stable');
  await p.setViewportSize({width:1440,height:900});
  await p.goto(url);

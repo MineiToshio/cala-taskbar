@@ -744,6 +744,61 @@ body {
   }
 }
 
+.widget-grid {
+  --ink: var(--text);
+  --secondary: var(--muted);
+}
+
+.sheet-face {
+  --ink: var(--text);
+}
+
+.sheet-face, .sheet-face .face-clock, .sheet-face .face-reading {
+  --secondary: var(--text);
+}
+
+.display[data-scene="themes"] {
+  --icon-size: 28px;
+}
+
+.display[data-scene="themes"] .bar-app .app-image {
+  --app-size: var(--icon-size);
+}
+
+.perm-peek {
+  --thumb-width: 140px;
+}
+
+@media (max-width: 767px) {
+  .hero-stage {
+    --stack-copy: 237px;
+  }
+}
+
+@media (max-width: 767px) {
+  .hero-copy h1 {
+    font-size: 32px;
+  }
+}
+
+@media (max-width: 767px) {
+  .hero-action-cell {
+    height: 80px;
+  }
+}
+
+@media (max-width: 379px) {
+  .hero-copy h1 {
+    font-size: 30px;
+  }
+}
+
+@media (max-width: 1023px) and (max-height: 699px) {
+  .hero-stage {
+    --stack-copy: 183px;
+  }
+}
+
 :root {
   --theme-candy-en: "Candy";
   --theme-forest-en: "Forest";
@@ -814,10 +869,27 @@ body {
   --behavior-joinRefresh-swift: 15000;
   --behavior-agendaRefresh: 60000;
   --behavior-agendaRefresh-swift: 60000;
-  --behavior-travel-min: 320;
-  --behavior-travel-base: 200;
-  --behavior-travel-perPx: 0.45;
-  --behavior-travel-max: 750;
+  --behavior-travel-min: 650;
+  --behavior-travel-base: 400;
+  --behavior-travel-perPx: 0.8;
+  --behavior-travel-max: 1500;
+  --behavior-travel-topSpeed: 1;
+  --behavior-travel-hardCap: 0.8;
+  --behavior-size-previewWidth: 420;
+  --behavior-size-previewWidth-swift: 420;
+  --behavior-size-previewMin: 300;
+  --behavior-size-previewMin-swift: 300;
+  --behavior-size-previewMax: 560;
+  --behavior-size-previewMax-swift: 560;
+  --behavior-size-previewAspect: 0.62;
+  --behavior-size-previewAspect-swift: 0.62;
+  --behavior-size-switcherMaxCard: 360;
+  --behavior-size-switcherMaxCard-swift: 360;
+  --behavior-size-switcherAspect: 0.625;
+  --behavior-size-switcherAspect-swift: 0.625;
+  --behavior-size-displayW: 1512;
+  --behavior-size-displayH: 982;
+  --behavior-size-minScale: 0.42;
   --behavior-quota-critical: 10;
   --behavior-quota-critical-swift: 10;
   --behavior-quota-attention: 25;
@@ -828,14 +900,15 @@ body {
   --media-4: "(max-width: 767px)";
   --media-5: "(max-width: 850px)";
   --media-6: "(max-width: 419px)";
-  --media-7: "(min-width: 711px)";
-  --media-8: "(min-width: 1024px)";
-  --media-9: "(max-width: 1023px)";
-  --media-10: "(max-width: 1023px) and (max-height: 699px)";
-  --media-11: "(max-width: 359px)";
-  --media-12: "(prefers-color-scheme: light)";
-  --media-13: "(prefers-reduced-motion: reduce)";
-  --media-14: "(prefers-reduced-motion: no-preference)";
+  --media-7: "(max-width: 379px)";
+  --media-8: "(min-width: 711px)";
+  --media-9: "(min-width: 1024px)";
+  --media-10: "(max-width: 1023px)";
+  --media-11: "(max-width: 1023px) and (max-height: 699px)";
+  --media-12: "(max-width: 359px)";
+  --media-13: "(prefers-color-scheme: light)";
+  --media-14: "(prefers-reduced-motion: reduce)";
+  --media-15: "(prefers-reduced-motion: no-preference)";
 }
 
 @keyframes lower-disclose {

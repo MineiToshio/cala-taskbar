@@ -7,11 +7,11 @@ const [url,engine,shots]=process.argv.slice(2);
   const page=await browser.newPage({locale:"en-US",reducedMotion:'reduce'});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text())});
   await page.clock.install({time:new Date('2026-11-30T16:00:00Z')});
-  for(const [width,height] of [[1440,900],[375,667]])for(const colorScheme of ['light','dark'])for(const locale of ['en','es']){
+  for(const [width,height] of [[1440,900],[390,844],[375,667]])for(const colorScheme of ['light','dark'])for(const locale of ['en','es']){
     await page.setViewportSize({width,height});await page.emulateMedia({colorScheme});
     await page.goto(url+'?matrix=1');
     await page.locator('#language').selectOption(locale);
-    await page.evaluate(()=>{for(const id of ['hero','taskbar','switcher','zones','tray','widgets','placement','themes'])void displays[id];});
+    await page.evaluate(()=>{for(const id of ['hero','taskbar','switcher','zones','widgets','placement','themes'])void displays[id];});
     const metrics=await page.evaluate(()=>{
       const ids=[...document.querySelectorAll('[data-widget]')].map(el=>el.dataset.widget);
       for(const id of ids){

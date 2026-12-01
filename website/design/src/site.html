@@ -45,7 +45,7 @@
   <section id="features" class="section wrap features-wrap" aria-labelledby="features-title">
     <header class="lower-intro"><h2 id="features-title" data-i18n="navFeatures"></h2></header>
     <article class="v9-chapter feature-taskbar" id="feature-taskbar">
-      <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.taskbarTitle"></h3><p data-i18n="v11.taskbarCopy"></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="taskbar"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
+      <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.taskbarTitle"></h3><p><span data-i18n="v11.taskbarCopy"></span> <span data-i18n="v12.recentCopy"></span></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="taskbar"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
       <figure><div class="display" data-scene="taskbar" data-i18n-label="v9.taskbarTitle"></div></figure>
     </article>
     <article class="v9-chapter feature-switcher" id="feature-switcher">
@@ -58,66 +58,68 @@
       <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.zonesTitle"></h3><p data-i18n="v11.zonesCopy"></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="zones"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
       <figure><div class="display" data-scene="zones" data-i18n-label="v9.zonesTitle"></div><figcaption class="stage-note" data-i18n="v10.zonesOn"></figcaption></figure>
     </article>
-    <article class="v9-chapter feature-tray" id="feature-tray">
-      <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.trayTitle"></h3><p><span data-i18n="v9.trayCopy"></span> <a class="lower-link" href="#widgets-catalog" data-i18n="v9.everyWidget"></a></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="tray"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
-      <figure><div class="display" data-scene="tray" data-i18n-label="v9.trayTitle"></div></figure>
-    </article>
   </section>
 
   <section id="widgets" class="section widgets-section" aria-labelledby="widgets-title">
     <div class="wrap widgets-wrap">
-      <header class="lower-intro"><h2 id="widgets-title" data-i18n="v9.widgetsTitle"></h2><p data-i18n="v10.catalogIntro"></p></header>
-      <nav class="widgets-jumps" aria-label="Widgets">
-        <a href="#widgets-catalog" data-i18n="v10.allWidgets"></a>
-        <a href="#widget-group-day" data-i18n="v10.groupDay"></a><a href="#widget-group-dev" data-i18n="v10.groupDev"></a>
-        <a href="#widget-group-mac" data-i18n="v10.groupMac"></a><a href="#widget-group-quick" data-i18n="v10.groupQuick"></a>
-        <a href="#widgets-placement" data-i18n="v10.placementTitle"></a>
-      </nav>
-      <div id="widgets-catalog">
-        <div class="widget-highlights" data-guide-control></div>
-        <div class="catalog">
-          <div class="widget-list" id="widget-list" data-i18n-label="v9.navWidgets"></div>
-          <div id="visor-mount">
-            <figure class="catalog-visor" id="catalog-visor">
-              <div class="display" data-scene="widgets" id="widget-display" aria-describedby="widget-caption"></div>
-              <figcaption class="stage-caption" id="widget-caption"></figcaption>
-              <div id="hidden-widget" hidden><p data-i18n="v10.hiddenExample"></p><button class="button" type="button" id="show-hidden" data-i18n="v10.showMore"></button></div>
-              <button class="button" type="button" id="widget-full" data-i18n="v10.fullSize" hidden></button>
-            </figure>
-          </div>
-        </div>
+      <header class="lower-intro"><h2 id="widgets-title" data-i18n="v9.widgetsTitle"></h2><p id="widgets-intro"></p></header>
+      <div class="widget-filter" role="tablist" data-i18n-label="v9.navWidgets">
+        <button type="button" role="tab" data-filter="all" aria-selected="true" data-i18n="v10.allWidgets"></button>
+        <button type="button" role="tab" data-filter="day" aria-selected="false" tabindex="-1" data-i18n="v10.groupDay"></button>
+        <button type="button" role="tab" data-filter="dev" aria-selected="false" tabindex="-1" data-i18n="v10.groupDev"></button>
+        <button type="button" role="tab" data-filter="mac" aria-selected="false" tabindex="-1" data-i18n="v10.groupMac"></button>
+        <button type="button" role="tab" data-filter="quick" aria-selected="false" tabindex="-1" data-i18n="v10.groupQuick"></button>
       </div>
-      <div id="widgets-placement">
-        <header><h3 id="placement-heading" tabindex="-1" data-i18n="v10.placementTitle"></h3><p data-i18n="v10.placementLead"></p></header>
-        <div class="display" data-scene="placement" data-i18n-label="v10.placementTitle"></div>
-        <div class="scene-controls">
-          <button class="button" type="button" data-move-downloads="placement"><svg class="icon" aria-hidden="true"><use href="#i-download-circle"/></svg><span data-label></span></button>
-          <button class="button" type="button" id="move-disk-more" data-i18n="v10.moveDiskMore"></button>
-          <button class="button" type="button" id="tray-disclosure" aria-expanded="false" aria-controls="tray-settings" data-i18n="v10.seeTray"></button>
-        </div>
-        <div id="tray-settings" class="replica tray-settings native-shell" role="region" aria-labelledby="tray-disclosure" hidden></div>
-      </div>
-      <dialog class="replica widget-dialog native-shell" id="widget-dialog">
-        <button class="button" type="button" id="widget-full-close" data-i18n="closeCopy"></button>
-        <div class="widget-full-stage"></div>
-      </dialog>
+      <div id="widgets-catalog"><div class="widget-grid replica" id="widget-grid" role="tabpanel"></div></div>
+      <p class="widgets-placement" id="widgets-placement"><span data-i18n="v12.placementLine"></span> <button type="button" class="text-button" id="tray-sheet-open" data-i18n="v12.seeTray"></button></p>
     </div>
+    <dialog class="cala-sheet" id="widget-sheet" aria-labelledby="sheet-title">
+      <div class="sheet-body">
+        <div class="sheet-info">
+          <span class="sheet-face replica" aria-hidden="true"></span>
+          <h3 id="sheet-title" tabindex="-1"></h3>
+          <p class="sheet-benefit"></p>
+          <p class="sheet-needs"></p>
+          <p class="sheet-group"></p>
+        </div>
+        <figure class="sheet-stage"><div class="display" data-scene="widgets" id="widget-display" aria-describedby="sheet-title"></div></figure>
+      </div>
+      <footer class="sheet-footer">
+        <button type="button" class="button" id="sheet-prev"><span aria-hidden="true">‹</span> <span data-i18n="v12.prev"></span></button>
+        <button type="button" class="button" id="sheet-next"><span data-i18n="v12.next"></span> <span aria-hidden="true">›</span></button>
+        <button type="button" class="button button-quiet" id="sheet-close" data-i18n="closeCopy"></button>
+      </footer>
+    </dialog>
+    <dialog class="cala-sheet tray-sheet" id="tray-sheet" aria-labelledby="tray-sheet-title">
+      <header class="sheet-header"><h3 id="tray-sheet-title" tabindex="-1" data-i18n="v12.traySheetTitle"></h3><button type="button" class="button button-quiet" id="tray-sheet-close" data-i18n="closeCopy"></button></header>
+      <div class="display tray-strip" data-scene="placement" data-i18n-label="v10.placementTitle"></div>
+      <div id="tray-settings" class="replica tray-settings native-shell" role="region" aria-labelledby="tray-sheet-title"></div>
+    </dialog>
   </section>
 
-  <section id="themes" class="section wrap" aria-labelledby="themes-title">
-    <header class="lower-intro"><h2 id="themes-title" data-i18n="v9.themesTitle"></h2><p data-i18n="lower.themeCopy"></p></header>
-    <div class="themes-grid">
-      <div>
-        <div class="theme-picker replica native-shell" role="radiogroup" data-i18n-label="native.theme"></div>
-        <p class="theme-current-label"><span data-i18n="v9.calaTheme"></span><strong id="current-theme"></strong><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></p>
-      </div>
-      <figure>
-        <div class="display" data-scene="themes" data-i18n-label="v9.themesTitle"></div>
-        <div class="theme-controls replica">
-          <label class="native-slider" for="replica-transparency"><span data-i18n="native.transparency"></span>
-            <input id="replica-transparency" type="range" min="0" max="80" step="2" value="0"><output for="replica-transparency">0 %</output></label>
+  <section id="setup" class="section wrap" aria-labelledby="setup-title">
+    <header class="lower-intro"><h2 id="setup-title" data-i18n="v12.setupTitle"></h2><p data-i18n="v12.setupLead"></p></header>
+    <div class="setup-grid">
+      <div class="setup-card replica native-shell" id="setup-card">
+        <p class="setup-section" data-i18n="native.styleSection"></p>
+        <div class="setup-rows">
+          <div class="setup-row"><div class="setup-label"><strong data-i18n="native.transparency"></strong><small data-i18n="native.transparencyCaption"></small></div><label class="native-slider setup-slider"><input id="replica-transparency" type="range" min="0" max="80" step="2" value="0" data-i18n-label="native.transparency"><output for="replica-transparency">0 %</output></label></div>
+          <div class="setup-row"><div class="setup-label"><strong data-i18n="native.iconSize"></strong></div><label class="native-slider setup-slider"><input id="setup-icon" type="range" min="20" max="44" step="2" value="28" data-i18n-label="native.iconSize"><output for="setup-icon">28 pt</output></label></div>
+          <div class="setup-row"><div class="setup-label"><strong data-i18n="native.previewDelay"></strong><small data-i18n="native.previewDelayCaption"></small></div><label class="native-slider setup-slider"><input id="setup-delay" type="range" min="0" max="600" step="10" value="50" data-i18n-label="native.previewDelay"><output for="setup-delay">50 ms</output></label></div>
+          <div class="setup-row"><div class="setup-label"><strong data-i18n="native.previewWidthLabel"></strong><small data-i18n="native.previewWidthCaption"></small></div><label class="native-slider setup-slider"><input id="setup-width" type="range" min="300" max="560" step="20" value="420" data-i18n-label="native.previewWidthLabel"><output for="setup-width">420 pt</output></label></div>
+          <div class="setup-row"><div class="setup-label"><strong data-i18n="native.calaTheme"></strong></div><button type="button" class="native-button" id="setup-theme" aria-expanded="false" aria-controls="setup-theme-popover" data-i18n="native.changeTheme"></button></div>
+          <div class="setup-row"><div class="setup-label"><strong data-i18n="native.restoreAppearance"></strong></div><button type="button" class="native-button" id="setup-reset" data-i18n="native.resetAppearance"></button></div>
         </div>
-        <figcaption class="stage-caption" data-i18n="normal"></figcaption>
+        <div class="setup-popover native-shell" id="setup-theme-popover" hidden><div class="theme-picker replica" role="radiogroup" data-i18n-label="native.theme"></div></div>
+        <dialog class="settings-reset-dialog native-shell" id="setup-reset-dialog"><form method="dialog"><strong data-i18n="native.resetAppearanceTitle"></strong>
+          <p data-i18n="native.resetAppearanceMessage"></p><div class="native-line"><button class="button" value="cancel" autofocus data-i18n="native.cancel"></button><button class="button" value="reset" data-i18n="native.resetConfirm"></button></div></form></dialog>
+      </div>
+      <figure class="setup-stage">
+        <div class="display" data-scene="themes" data-i18n-label="v12.setupTitle"></div>
+        <div class="setup-under"><span data-i18n="native.iconAlignment"></span>
+          <div class="setup-segmented" role="radiogroup" data-i18n-label="native.iconAlignment"><button type="button" role="radio" aria-checked="true" data-align="left" data-i18n="native.alignLeft"></button><button type="button" role="radio" aria-checked="false" data-align="center" data-i18n="native.alignCenter"></button></div>
+        </div>
       </figure>
     </div>
+    <p class="setup-more"><button type="button" class="text-button" data-setup-more="hideDock" data-i18n="native.hideDock"></button> · <button type="button" class="text-button" data-setup-more="alsoCmdTab" data-i18n="native.alsoCmdTab"></button> · <button type="button" class="text-button" data-setup-more="hideMenuBar" data-i18n="native.hideMenuBar"></button></p>
   </section>
