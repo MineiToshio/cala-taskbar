@@ -5,20 +5,35 @@ function setButtonLabel(button,text,glyph) {
   else button.textContent=text;
   if(glyph)button.querySelector('use')?.setAttribute('href','#i-'+glyph);
 }
+const coarse=matchMedia('(pointer:coarse)');
+// v11 Features (brief §6): one outcome per chapter, prompted by one callout anchored to the object to act on.
+// The prompt hides when the outcome happens and returns only after a reload or a Show demo.
+const chapterDone=new Set();
+const chapterPrompts={
+  taskbar:()=>({title:coarse.matches?t('v11.tapSafari'):t('v11.trySafari'),anchor:()=>displays.taskbar.nativeBar.querySelector('.bar-app[data-app=browser]')}),
+  switcher:()=>({title:t('v11.promptOptionTab'),anchor:()=>document.querySelector('.feature-switcher .switch-keys'),glyph:icon('grid')}),
+  zones:()=>({title:coarse.matches?t('v11.promptZonesTouch'):t('v11.promptZones'),anchor:()=>displays.zones.windowNodes.get('files')?.querySelector('.sample-title'),glyph:icon('layers')}),
+  tray:()=>({title:coarse.matches?t('v11.promptTrayTouch'):t('v11.promptTray'),anchor:()=>displays.tray.flyout.querySelector('.more-grid [data-face=downloads]'),below:true,glyph:icon('download-circle')})
+};
+const keycapFigure=document.querySelector('.feature-switcher figure');
+const switcherCallout=new Callout(keycapFigure);
+function chapterCallout(name){ return name==='switcher' ? switcherCallout : displays[name].callout; }
+function refreshPrompt(name){
+  if(!mountedDisplays[name])return;
+  chapterCallout(name).setPrompt(chapterDone.has(name)||chapterRuns.has(name) ? null : chapterPrompts[name]());
+}
+function chapterOutcome(name){ chapterDone.add(name); refreshPrompt(name); }
 function refreshFeatureLabels() {
-  const names=matchMedia('(pointer:coarse)').matches?t('v10.tapSafari'):t('v10.trySafari');
-  document.querySelector('.feature-taskbar .chapter-try').textContent=names;
-  const rail=document.querySelector('.layout-rail');
-  rail.innerHTML=layouts.map(([id],i)=>`<button type="button" data-layout-rail="${i}" aria-label="${a('zone.'+id)}" aria-pressed="${i===(mountedDisplays.zones?.zoneLayout ?? 0)}">${layoutIcon(i)}</button>`).join('');
   updateDownloadsControls();
   for(const button of document.querySelectorAll('[data-demo]')) {
     const running=chapterRuns.has(button.dataset.demo);
     setButtonLabel(button,running?t('v10.stopDemo'):t('v10.showDemo'),running?'stop':'play');
   }
+  for(const name of Object.keys(chapterPrompts)) refreshPrompt(name);
 }
+coarse.addEventListener('change',refreshFeatureLabels);
 function prepareChapter(name) {
   const scene=displays[name];
-  if (name==='switcher') scene.openSwitcher();
   if (['tray','placement'].includes(name) && scene.availableMore().length) scene.openPanel('more','more');
   if (name==='zones') {
     const notes=scene.windows.find(w=>w.id==='notes');
@@ -27,17 +42,14 @@ function prepareChapter(name) {
     notes.frame={...frame};
     scene.renderWindows();
   }
+  if (chapterPrompts[name]) {
+    scene.root.addEventListener('cala:outcome',event=>{ if(!chapterRuns.has(name) && event.detail===name) chapterOutcome(name); });
+    requestAnimationFrame(()=>refreshPrompt(name));
+  }
 }
-document.querySelector('[data-auto-hide]').addEventListener('change',event=>displays.taskbar.autoHide(event.target.checked));
-document.querySelector('[data-taskbar-show]').addEventListener('click',()=>{
-  const scene=displays.taskbar;
-  scene.preview('browser');
-});
-document.querySelector('[data-try-search]').addEventListener('click',()=>{
-  const scene=displays.switcher;
-  if (!scene.switchState) scene.openSwitcher();
-  scene.query('',true);
-});
+function keycapState(down){
+  for(const key of document.querySelectorAll('.feature-switcher .cala-key'))key.toggleAttribute('data-down',down.includes(key.dataset.key));
+}
 document.querySelector('[data-keycap=tab]').addEventListener('click',()=>{
   const scene=displays.switcher;
   if(!scene.switchState)scene.openSwitcher();
@@ -51,28 +63,6 @@ document.querySelector('[data-keycap=option]').addEventListener('click',()=>{
   const scene=displays.switcher;
   if(scene.switchState)scene.commitSwitcher();
   else scene.openSwitcher();
-});
-document.querySelector('.feature-zones').addEventListener('click',event=>{
-  const button=event.target.closest('[data-snap-side],[data-layout-rail]');
-  if(!button)return;
-  const scene=displays.zones, side=button.dataset.snapSide;
-  if(button.dataset.layoutRail!==undefined){
-    scene.zoneChoosing=true;
-    scene.showZones(+button.dataset.layoutRail,null);
-    document.querySelectorAll('[data-layout-rail]').forEach(item=>item.setAttribute('aria-pressed',String(item===button)));
-    clearTimeout(scene.railPreview);
-    scene.railPreview=setTimeout(()=>{if(scene.zoneTarget===null&&!scene.drag)scene.hideZones();},1200);
-  }else if(side==='pick'){
-    clearTimeout(scene.railPreview);
-    scene.zoneChoosing=true;scene.showZones(scene.zoneLayout,null);
-    scene.root.focus({preventScroll:true});
-  }else{
-    const zones=layouts[scene.zoneLayout][1];
-    const center=zone=>zone[0]+zone[2]/2;
-    const indices=zones.map((_,i)=>i).sort((i,j)=>center(zones[i])-center(zones[j]));
-    scene.showZones(scene.zoneLayout,side==='left'?indices[0]:indices.at(-1));
-    scene.snap(scene.windows.find(w=>w.id==='files'));
-  }
 });
 function updateDownloadsControls() {
   for(const button of document.querySelectorAll('[data-move-downloads]')){
@@ -116,10 +106,6 @@ function revealChapter(stage,signal) {
     scrollTo({top,behavior});
   });
 }
-document.querySelector('#features').addEventListener('click',event=>{
-  const control=event.target.closest('.chapter-tools button:not([data-demo])');
-  if(control)revealChapter(control.closest('.v9-chapter').querySelector('.display'));
-});
 async function startChapter(name,button) {
   const scene=displays[name];
   if(chapterRuns.has(name)){chapterRuns.get(name).abort.abort();return;}
@@ -130,6 +116,8 @@ async function startChapter(name,button) {
   demo.accepted=false;
   if(scene.placement())scene.privatePlacement=structuredClone(scene.placement());
   chapterRuns.set(name,demo);
+  chapterDone.delete(name);
+  refreshPrompt(name);
   setButtonLabel(button,t('v10.stopDemo'),'stop');
   const handoff=()=>{demo.accepted=true;scene.privatePlacement=null;demo.abort.abort();};
   scene.root.addEventListener('pointerdown',handoff,{signal:demo.abort.signal});
@@ -148,27 +136,22 @@ async function startChapter(name,button) {
       await toward(safari,'hand');
       scene.preview('browser');
       await demo.wait(uiTiming.previewOpen+200);
-      const card=()=>scene.previewPanel.querySelector('[data-peek=library]');
-      await toward(card);
-      if(!reduce.matches)scene.peek('library');
-      await demo.wait(240);
-      scene.bring(scene.windows.find(w=>w.id==='library'));
-      const mover=()=>scene.nativeBar.querySelector('[data-app=notes]:not([hidden])') || scene.nativeBar.querySelector('[data-app=browser]:not([hidden])');
-      const first=()=>scene.nativeBar.querySelector('[data-app=files]:not([hidden])');
-      await toward(mover,'hand');
-      await toward(first,'hand');
-      if(mover()&&first()&&mover()!==first()){
-        first().insertAdjacentElement('beforebegin',mover());
-        scene.saveAppOrder();
+      // Sweep both cards (each window peeks forward), then click Component Library.
+      for(const id of ['studio','library']){
+        const card=()=>scene.previewPanel.querySelector(`[data-peek=${id}]`);
+        await toward(card);
+        if(!reduce.matches)scene.peek(id);
+        await demo.wait(500);
       }
+      scene.bring(scene.windows.find(w=>w.id==='library'));
     }else if(name==='switcher'){
-      scene.openSwitcher();
-      await demo.wait(350);
-      scene.switchState.index=(scene.switchState.index+2)%scene.switchWindows().length;
-      scene.renderSwitcher();
-      await demo.wait(350);
-      scene.query('no');
-      await demo.wait(450);
+      // ⌥ down → Tab ×2 → release, shown on the keycaps under the stage.
+      keycapState(['option']);await demo.wait(350);
+      keycapState(['option','tab']);scene.openSwitcher();await demo.wait(160);keycapState(['option']);
+      await demo.wait(700);
+      keycapState(['option','tab']);scene.switchState.index=(scene.switchState.index+1)%scene.switchWindows().length;scene.renderSwitcher();await demo.wait(160);keycapState(['option']);
+      await demo.wait(700);
+      keycapState([]);
       scene.commitSwitcher();
     }else if(name==='zones'){
       const model=scene.windows.find(w=>w.id==='files');
@@ -225,10 +208,11 @@ async function startChapter(name,button) {
       scene.closeMenu();scene.closePreview();
       if(saved.panelId)scene.openPanel(saved.panelId,saved.anchor);
       else scene.closePanel();
-      if(name==='switcher')scene.openSwitcher();
     }
     if(demo.accepted && name==='tray'){scene.renderBar();if(scene.panelId)scene.renderPanel();}
     chapterRuns.delete(name);
+    if(name==='switcher')keycapState([]);
+    refreshPrompt(name);
     setButtonLabel(button,t('v10.showDemo'),'play');
   }
 }

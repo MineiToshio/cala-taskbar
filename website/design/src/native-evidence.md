@@ -142,19 +142,19 @@
 | `native.more` | More | Más | `Overflow.swift:127` |
 | `native.moreEmpty` | Nothing here. Choose what to show in Settings → Tray. | No hay nada aquí. Elige qué mostrar en Configuración → Bandeja. | `Overflow.swift:129` |
 | `native.chooseTray` | Choose what to show… | Elegir qué se muestra… | `Overflow.swift:134` |
-| `native.moveBar` | Move to bar | Mover a la barra | `BarModule.swift:805` |
-| `native.moveMore` | Move to More | Mover a Más | `BarModule.swift:806` |
-| `native.hide` | Hide | Ocultar | `BarModule.swift:807` |
-| `native.traySettings` | Tray settings… | Configurar bandeja… | `BarModule.swift:812` |
-| `native.theme` | Theme | Tema | `BarModule.swift:895` |
-| `native.transparency` | Transparency | Transparencia | `BarModule.swift:902` |
-| `native.autoHide` | Hide bar automatically | Ocultar barra automáticamente | `BarModule.swift:888` |
-| `native.settings` | Settings… | Configuración… | `BarModule.swift:906` |
-| `native.transNone` | None | Ninguna | `BarModule.swift:899` |
-| `native.transLight` | Light | Ligera | `BarModule.swift:899` |
-| `native.transMedium` | Medium | Media | `BarModule.swift:899` |
-| `native.transHigh` | High | Alta | `BarModule.swift:899` |
-| `native.transVeryHigh` | Very high | Muy alta | `BarModule.swift:899` |
+| `native.moveBar` | Move to bar | Mover a la barra | `BarModule.swift:807` |
+| `native.moveMore` | Move to More | Mover a Más | `BarModule.swift:808` |
+| `native.hide` | Hide | Ocultar | `BarModule.swift:809` |
+| `native.traySettings` | Tray settings… | Configurar bandeja… | `BarModule.swift:814` |
+| `native.theme` | Theme | Tema | `BarModule.swift:889` |
+| `native.transparency` | Transparency | Transparencia | `BarModule.swift:896` |
+| `native.autoHide` | Hide bar automatically | Ocultar barra automáticamente | `BarModule.swift:882` |
+| `native.settings` | Settings… | Configuración… | `BarModule.swift:900` |
+| `native.transNone` | None | Ninguna | `BarModule.swift:893` |
+| `native.transLight` | Light | Ligera | `BarModule.swift:893` |
+| `native.transMedium` | Medium | Media | `BarModule.swift:893` |
+| `native.transHigh` | High | Alta | `BarModule.swift:893` |
+| `native.transVeryHigh` | Very high | Muy alta | `BarModule.swift:893` |
 | `native.showDesktop` | Show desktop | Mostrar escritorio | `BarView.swift:225` |
 | `native.startMenu` | All apps | Todas las apps | `BarView.swift:242` |
 | `native.closeWindow` | Close window | Cerrar ventana | `Preview.swift:68 (botón de cierre; nombre accesible web)` |
@@ -170,7 +170,7 @@
 | `native.zone.stacked` | Main + two stacked | Principal + dos apiladas | `ZoneTemplates.swift:17` |
 | `native.zone.wide` | Wide center | Centro ancho | `ZoneTemplates.swift:18` |
 | `native.changeLayout` |   ·  Change layout |   ·  Cambiar distribución | `ZoneLayoutStrip.swift:230` |
-| `native.hideMeeting` | Hide for this meeting | Ocultar en esta reunión | `BarModule.swift:791` |
+| `native.hideMeeting` | Hide for this meeting | Ocultar en esta reunión | `BarModule.swift:793` |
 | `native.spanishInput` | Spanish | Español | `Flyout.swift:304 (nombre de fuente, macOS)` |
 | `native.minutesDownload` | {count} min ago | hace {count} min | `Overflow.swift:189` |
 | `native.hoursDownload` | {count} h ago | hace {count} h | `Overflow.swift:190` |
@@ -199,7 +199,7 @@
 | `native.emptyTrashQuestion` | Empty the Trash? | ¿Vaciar la Papelera? | `Overflow.swift:307` |
 | `native.trashPermanent` | {count} item(s) will be permanently deleted. | Se eliminarán {count} elemento(s) de forma definitiva. | `Overflow.swift:308` |
 | `native.cannotUndo` | This can't be undone. | Esto no se puede deshacer. | `Overflow.swift:308` |
-| `native.calendarSettings` | Calendar settings… | Configurar calendario… | `BarModule.swift:796` |
+| `native.calendarSettings` | Calendar settings… | Configurar calendario… | `BarModule.swift:798` |
 | `native.updatedSeconds` | Updated {count} s ago | Actualizado hace {count} s | `Flyout.swift:726` |
 | `native.updatedMinutes` | Updated {count} min ago | Actualizado hace {count} min | `Flyout.swift:727` |
 | `native.updatedHours` | Updated {count} h ago | Actualizado hace {count} h | `Flyout.swift:728` |
@@ -225,9 +225,9 @@
 | `native.switchList` | Switch list | Cambiar de lista | `TasksViews.swift:159` |
 | `native.taskDate` | Date | Fecha | `TasksViews.swift:479` |
 | `native.addDetails` | Add details | Añadir detalles | `TasksViews.swift:678` |
-| `native.pin` | Pin to bar | Anclar a la barra | `BarModule.swift:852` |
-| `native.unpin` | Unpin from bar | Desanclar de la barra | `BarModule.swift:852` |
-| `native.reportProblem` | Report a Problem… | Reportar un problema… | `BarModule.swift:907` |
+| `native.pin` | Pin to bar | Anclar a la barra | `BarModule.swift:846` |
+| `native.unpin` | Unpin from bar | Desanclar de la barra | `BarModule.swift:846` |
+| `native.reportProblem` | Report a Problem… | Reportar un problema… | `BarModule.swift:901` |
 | `native.dockerEngine` | Docker engine | Motor de Docker | `DockerViews.swift:191` |
 | `native.containerExited` | Exited (1) | Terminó (1) | `DockerViews.swift:474` |
 | `native.refreshing` | Refreshing… | Actualizando… | `Flyout.swift:809` |

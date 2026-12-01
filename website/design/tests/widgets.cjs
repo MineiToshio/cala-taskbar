@@ -21,7 +21,7 @@ try{
  await join.scrollIntoViewIfNeeded();await hit(join);await join.click();
  assert.equal(await join.count(),0);
  assert.ok(await stage.locator('.flyout').isHidden());
- assert.match(await stage.locator('.replica-toast').innerText(),/meeting link/);
+ assert.match(await stage.locator('.cala-callout').innerText(),/Joins the call[\s\S]*meeting link/);
  await page.locator('[data-highlight=projects]').click();assert.ok(await stage.locator('.flyout[data-panel=projects]').isVisible());
  await page.locator('#widget-tab-mail').click();assert.ok(await page.locator('#hidden-widget').isVisible());assert.ok(await stage.locator('.flyout').isHidden());
  await page.locator('#show-hidden').click();assert.ok(await stage.locator('.flyout[data-panel=mail] .native-back').isVisible());

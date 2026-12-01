@@ -1,5 +1,14 @@
 # Cala · Sistema visual del prototipo v10
 
+## Cambios de v11
+
+- **§1 Hero.** Una banda centrada arriba, con H1 de una línea (`clamp(52px, min(5,4vw, 9,5vh), 96px)` y × 0,86 en ES), entradilla de hasta 60ch y celda de 88 px con los CTA de 44 px. Debajo, la pantalla a todo el ancho (24 px a cada lado, 16 px bajo la banda). Ninguna ventana sube por encima de ella.
+- **§7 Movimiento.** La vista previa vuelve al hero (0,05 s y 0,30 s). Los avisos entran en 140 ms y duran 4 s, con pausa al pasar el puntero. Las teclas entran en 120 ms y se van 500 ms después de la última. La visita dura unos 16,6 s, con 1,6 s de lectura por widget.
+- **§9 Componentes.**
+  - **Aviso.** Panel #25272D o #FFFFFF de 12 px de radio, borde de 0,5 px y sombra ST. Glifo de 28 px, título de 14/600, cuerpo de 12,5, etiqueta «Demo» y cola hacia la causa.
+  - **Teclas.** Cara #F4F6F9, borde #C9D1DC con canto inferior de 4 px #AEB8C6 y texto #10192B a 24/650. Miden 60 px (48 en móvil). Llevan el rótulo debajo y, al pulsarlas, se vuelven menta con un desplazamiento de 3 px.
+  - **Capítulo de Funciones.** Título de 32 px, frase de 17 px, «Ver demostración» sin relleno y escenario de 1240 × 600 con radio de 12 px y borde de 1 px. Hay 120 px entre capítulos.
+
 ## Cambios de v10
 
 - El hero vuelve a ser un escritorio operativo a toda la altura inicial. La cabecera mide 65 px en escritorio y 56 en la vista apilada. La barra conserva 48 px y queda al pie. El copy es hermano de la réplica y deja visible el título de Documentos.

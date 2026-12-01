@@ -34,10 +34,21 @@ const windowSeed = {
   'mail-window':['mailApp','inbox','#45a5d9',[.13,.15,.58]],
   'preview-window':['previewApp','previewDoc','#bcbccc',[.17,.13,.61]]
 };
+const heroPlaces = {
+  files:[.02,8,.30], studio:[.24,48,.40], terminal:[.68,16,.28], notes:[.74,region => region.height*.4,.24],
+  'mail-window':[.30,24,.42], 'preview-window':[.34,32,.40], library:[.30,40,.42]
+};
+const heroCompactPlaces = {files:[.03,8,.84], studio:[.10,48,.86], terminal:[.06,24,.86], notes:[.08,32,.84], 'mail-window':[.04,16,.9], 'preview-window':[.05,20,.9], library:[.06,28,.88]};
 // The Taskbar chapter has its own desktop: two Safari windows and Notes, none of the hero's Finder scene.
-const scenePlaces = {taskbar:{studio:[.38,.16,.46],library:[.05,.07,.42],notes:[.71,.05,.25]}};
+const scenePlaces = {taskbar:{studio:[.38,.16,.46],library:[.05,.07,.42],notes:[.71,.05,.25]},switcher:{files:[.04,.06,.42],studio:[.28,.14,.46],terminal:[.62,.36,.34]}};
+// v11 Features: reduced but real bar configurations, as a user can set them (fewer pinned apps; tray items hidden).
+const sceneBars = {
+  taskbar:{apps:['files','browser','notes'],faces:['wifi','volume','battery']},
+  switcher:{apps:['files','browser','notes','terminal'],faces:['wifi','battery']},
+  zones:{apps:['files','notes'],faces:[]}
+};
 const sceneSeeds = {
-  hero:['studio','terminal','files','notes','mail-window','preview-window','library'],
+  hero:['studio','terminal','notes','files','mail-window','preview-window','library'],
   taskbar:['studio','library','notes'], switcher:['studio','library','files','terminal','notes'],
   zones:['files','notes'], tray:[], widgets:[], placement:[], themes:[]
 };
@@ -88,6 +99,113 @@ function connectedSpan(zones,anchor,target) {
   return {bounds:[x,y,right-x,bottom-y],members:reached.has(target) ? [...new Set([anchor,target,...contained])] : null};
 }
 
+// v11 callout: the website explaining what Cala would do (brief-v11 §4). One per host, tagged "Demo".
+// A prompt stays until its outcome; a message stays calloutTiming.stay ms, pauses on hover or focus,
+// and is dismissed by Esc, a click elsewhere or the next callout.
+const calloutTiming = Object.freeze({stay:4000,fade:140,gap:10,inset:8});
+const callouts = new Set();
+class Callout {
+  constructor(host,field = () => host.getBoundingClientRect()) {
+    this.host = host;
+    this.field = field;
+    this.node = document.createElement('div');
+    this.node.className = 'cala-callout';
+    this.node.setAttribute('role','status');
+    this.node.setAttribute('aria-live','polite');
+    this.node.hidden = true;
+    host.append(this.node);
+    this.prompt = null;
+    this.message = null;
+    for (const [type,hold] of [['pointerenter',true],['pointerleave',false],['focusin',true],['focusout',false]])
+      this.node.addEventListener(type,() => this.hold(hold));
+    callouts.add(this);
+  }
+  show(options) {
+    for (const other of callouts) if (other !== this && other.message) other.dismiss();
+    this.message = options;
+    this.remaining = calloutTiming.stay;
+    this.held = this.node.matches(':hover');
+    this.render(true);
+    this.arm();
+  }
+  setPrompt(options) {
+    const same = JSON.stringify(options && {...options,anchor:null}) === JSON.stringify(this.prompt && {...this.prompt,anchor:null});
+    this.prompt = options;
+    if (!this.message) this.render(!same);
+  }
+  dismiss() {
+    clearTimeout(this.timer);
+    if (!this.message) return;
+    this.message = null;
+    this.render(true);
+  }
+  arm() {
+    clearTimeout(this.timer);
+    if (this.held || !this.message) return;
+    this.started = performance.now();
+    this.timer = setTimeout(() => this.dismiss(),this.remaining);
+  }
+  hold(on) {
+    if (!this.message) return;
+    if (on && !this.held) { clearTimeout(this.timer); this.remaining -= performance.now() - this.started; }
+    this.held = on;
+    if (!on) this.arm();
+  }
+  render(changed = false) {
+    const current = this.message || this.prompt;
+    if (!current) { this.node.hidden = true; delete this.node.dataset.shown; this.node.removeAttribute('data-kind'); return; }
+    if (!this.node.isConnected) this.host.append(this.node);
+    const anchor = typeof current.anchor === 'function' ? current.anchor() : current.anchor;
+    if (!anchor || !anchor.isConnected || !anchor.getClientRects().length) { this.node.hidden = true; return; }
+    const glyph = current.glyph || anchor.querySelector?.('img.app-image,svg.icon')?.outerHTML || '';
+    if (changed || this.node.hidden) {
+      this.node.dataset.kind = this.message ? 'message' : 'prompt';
+      this.node.innerHTML = `<span class="callout-glyph" aria-hidden="true">${glyph}</span><span class="callout-text"><strong>${esc(current.title)}</strong>${current.body ? `<small>${esc(current.body)}</small>` : ''}</span><em class="callout-tag">${esc(t('v11.demoTag'))}</em><i class="callout-tail" aria-hidden="true"></i>`;
+      delete this.node.dataset.shown;
+    }
+    this.node.hidden = false;
+    this.place(anchor,current.row,current.side?.(),current.below);
+    if (!this.node.dataset.shown) requestAnimationFrame(() => { if (!this.node.hidden) this.node.dataset.shown = ''; });
+  }
+  place(anchor,row,side,preferBelow = false) {
+    const field = this.field(), host = this.host.getBoundingClientRect(), a = anchor.getBoundingClientRect();
+    const w = this.node.offsetWidth, h = this.node.offsetHeight, {gap,inset} = calloutTiming;
+    this.node.toggleAttribute('data-side',Boolean(side));
+    if (side) {
+      // Beside a container (e.g. the More panel) so the callout never hides its neighbours; the tail points at the anchor.
+      const box = side.getBoundingClientRect(), cy = a.top + a.height / 2;
+      const left = Math.max(field.left + inset,box.left - gap - w);
+      const top = Math.max(field.top + inset,Math.min(field.bottom - inset - h,cy - h / 2));
+      this.node.removeAttribute('data-below');
+      this.node.style.left = left - host.left + 'px';
+      this.node.style.top = top - host.top + 'px';
+      this.node.style.setProperty('--tail-y',Math.max(14,Math.min(h - 14,cy - top)) + 'px');
+      return;
+    }
+    const cx = a.left + a.width / 2;
+    let left = row ? a.left : cx - w / 2;
+    let top = a.top - gap - h, below = false;
+    // preferBelow: open under the target (with the tail pointing up at it) when the space above holds its neighbours.
+    if (preferBelow && a.bottom + gap + h <= field.bottom - inset || top < field.top + inset) { top = a.bottom + gap; below = true; }
+    // A cause in the full-width bar (Start, the clock) may sit under the screen's side insets: clamp sideways to
+    // the stage instead, so the tail still lands on it. Vertically the callout always stays inside the screen.
+    const across = anchor.closest?.('.native-bar') ? host : field;
+    left = Math.max(across.left + inset,Math.min(across.right - inset - w,left));
+    top = Math.max(field.top + inset,Math.min(field.bottom - inset - h,top));
+    this.node.toggleAttribute('data-below',below);
+    this.node.style.left = left - host.left + 'px';
+    this.node.style.top = top - host.top + 'px';
+    // The tail points at the cause even when the panel is clamped to the screen.
+    this.node.style.setProperty('--tail',Math.max(12,Math.min(w - 12,cx - left)) + 'px');
+  }
+  refresh() { if (!this.node.hidden) this.render(); }
+}
+document.addEventListener('keydown',event => { if (event.key === 'Escape') for (const item of callouts) item.dismiss(); });
+document.addEventListener('pointerdown',event => {
+  for (const item of callouts) if (item.message && !item.node.contains(event.target)) item.dismiss();
+},true);
+addEventListener('resize',() => { for (const item of callouts) item.refresh(); });
+
 class Display {
   constructor(root) {
     this.root = root;
@@ -103,7 +221,7 @@ class Display {
     this.windowNodes = new Map();
     this.windows = this.seedWindows();
     this.front = sceneSeeds[this.name][0];
-    this.order = ['files','browser','mailApp','notes','terminal','previewApp'];
+    this.order = sceneBars[this.name]?.apps.slice() || ['files','browser','mailApp','notes','terminal','previewApp'];
     this.running = new Set(this.order);
     this.pinned = new Set(['files','browser']);
     if (this.name === 'hero') { this.pinned.add('mailApp'); this.running.delete('mailApp'); }
@@ -131,7 +249,8 @@ class Display {
     }
     this.layer = this.root.querySelector('.desktop-windows');
     if (this.name === 'hero') this.layer.insertAdjacentHTML('afterbegin','<p class="desktop-note" data-i18n="normal" aria-hidden="true"></p>');
-    this.hint = this.name === 'hero' ? this.root.parentElement.querySelector('.hero-gesture') : null;
+    this.hint = this.name === 'hero';
+    this.callout = new Callout(this.root,() => this.name === 'hero' ? this.region() : this.root.getBoundingClientRect());
     this.root.addEventListener('click',event => this.click(event));
     this.root.addEventListener('dblclick',event => {
       const title = event.target.closest('.desktop-windows .sample-title');
@@ -192,14 +311,14 @@ class Display {
     },{passive:false});
     this.size = new ResizeObserver(() => this.resize());
     this.size.observe(root);
+    if (this.name === 'hero') this.size.observe(this.layer);
   }
   seedWindows() {
     return sceneSeeds[this.name].map((id,i) => {
       const [app,title,color,place,compactPlace] = windowSeed[id];
       const position = this.name === 'zones' && id === 'files' ? [.42,.29,.50] : scenePlaces[this.name]?.[id] || place;
       return {id,app,title,color,place:position,compactPlace,z:20-i,
-        // Hero Notes rests minimized at every width, so moving Documents never uncovers a window that was not shown.
-        minimized:this.name==='hero' && (id==='notes' || this.root.clientWidth<520 && id==='terminal'),
+        minimized:this.name==='hero' && this.root.clientWidth<520 && ['notes','terminal'].includes(id),
         closed:this.name === 'hero' && ['mail-window','preview-window','library'].includes(id)};
     });
   }
@@ -207,7 +326,10 @@ class Display {
     const height = this.root.clientHeight;
     const width = this.root.clientWidth;
     const small = width < 520;
-    if (width !== this.width || height !== this.height) {
+    const screen = this.name === 'hero' ? this.layer.getBoundingClientRect() : null;
+    const screenKey = screen ? [screen.top-this.root.getBoundingClientRect().top,screen.width,screen.height].map(Math.round).join() : '';
+    if (width !== this.width || height !== this.height || screenKey !== this.screenKey) {
+      this.screenKey = screenKey;
       this.height = height;
       this.width = width;
       this.small = small;
@@ -248,12 +370,17 @@ class Display {
       if (this.name === 'widgets') return placement.bar.filter(id=>id===this.catalogActive || id==='wifi');
       const priority = placement.bar.filter(id=>['wifi','battery','downloads','disk'].includes(id));
       if (['tray','placement'].includes(this.name)) return priority.slice(0,3);
+      // Phones keep CPU and memory beside Join, so the tour's widget step works at every width.
+      if (this.name === 'hero') {
+        const cpu = placement.hidden.includes('system') ? [] : ['system'];
+        return this.joinVisible() ? cpu : [...placement.bar.filter(id=>id==='wifi'),...cpu];
+      }
       return this.joinVisible() ? priority.filter(id=>id==='downloads') : priority.slice(0,2);
     }
-    const result = this.small ? ['wifi',...(this.name === 'widgets' ? ['system'] : []),'battery'] :
+    const result = sceneBars[this.name] ? sceneBars[this.name].faces.slice() : this.small ? ['wifi',...(this.name === 'widgets' ? ['system'] : []),'battery'] :
       ['wifi','volume','claude-codex','system','servers','projects','mail','battery'];
     if (this.name === 'themes' && !result.includes('system')) result.splice(1,0,'system');
-    if (this.small && this.name !== 'tray' && this.joinVisible()) {
+    if (this.small && this.name !== 'tray' && !sceneBars[this.name] && this.joinVisible()) {
       result.splice(0,result.length,...(this.name === 'widgets' ? ['system'] : []));
     }
     const ids = [...new Set([...this.faceOrder,...result,...this.added])];
@@ -262,6 +389,7 @@ class Display {
   availableMore() {
     const placement = this.placement();
     if (placement) return placement.trayOn ? placement.more : [];
+    if (sceneBars[this.name]) return [];
     const faces = this.visibleFaces();
     const fallback = this.name === 'widgets' ? barDefaults : this.small && this.name !== 'tray' ? barDefaults : ['disk','docker','tasks'];
     return [...new Set([...this.moreOrder,...fallback])].filter(id => !faces.includes(id) && !this.hiddenFaces.includes(id));
@@ -300,7 +428,7 @@ class Display {
     }).join('');
     const trayOn = this.placement()?.trayOn !== false;
     this.nativeBar.innerHTML = `<div class="bar-leading"><button type="button" class="bar-start" data-action="start" aria-label="${a('startMenu')}">${icon('grid')}</button>${leading}</div><div class="bar-spacer"></div>
-      <div class="bar-trailing">${trayOn && this.joinVisible() && !['tray','placement'].includes(this.name) ? this.joinFace() : ''}${this.availableMore().length ? this.face('more') : ''}
+      <div class="bar-trailing">${trayOn && this.joinVisible() && !['tray','placement'].includes(this.name) && !sceneBars[this.name] ? this.joinFace() : ''}${this.availableMore().length && !(this.name === 'hero' && this.small) ? this.face('more') : ''}
       ${this.visibleFaces().map(id => this.face(id)).join('')}${trayOn ? this.face('calendar') : ''}
       <button class="desktop-edge" type="button" data-action="desktop" aria-label="${a('showDesktop')}"></button></div>`;
     this.updateClock();
@@ -343,7 +471,7 @@ class Display {
     if (!force && Date.now() < (this.nextJoinUpdate || 0)) return;
     this.nextJoinUpdate = Date.now() + uiTiming.joinRefresh;
     const join = this.nativeBar.querySelector('[data-face=join]');
-    if (!['tray','placement'].includes(this.name) && Boolean(join) !== this.joinVisible()) {
+    if (!['tray','placement'].includes(this.name) && !sceneBars[this.name] && Boolean(join) !== this.joinVisible()) {
       if (this.small) { this.renderBar(); return; }
       join?.remove();
       if (!join) this.nativeBar.querySelector('.bar-trailing')?.insertAdjacentHTML('afterbegin',this.joinFace());
@@ -429,6 +557,9 @@ class Display {
     if (this.name !== 'hero') return;
     const box = this.regionBox();
     for (const node of [this.zonePicker,this.zonesToast]) node.style.left = box.left+box.width/2+'px';
+    // Below the copy band: the strip and its toast sit at the top of the screen, as in the app.
+    this.zonePicker.style.top = box.top + 14 + 'px';
+    this.zonesToast.style.top = box.top + 52 + 'px';
   }
   clampFrame(frame) {
     const region = this.region();
@@ -448,13 +579,17 @@ class Display {
         top:this.root.clientHeight*y,width,height:Math.min(width*.62,this.root.clientHeight*.59)};
     }
     const region = this.region();
-    const [x,y,fraction] = (this.small && window.compactPlace) || window.place;
-    const width = Math.min(760,region.width*fraction);
-    const notesOffset = window.id === 'notes' ? 24 : 0;
     const free = window.freeFrame && (window.freeFrame = this.clampFrame(window.freeFrame));
     if (window.zoomed) return {left:0,top:0,width:region.width,height:region.height};
     if (window.snapFrame) return this.zoneFrame(window.snapFrame);
-    return this.clampFrame(free || {left:region.width*x+notesOffset,top:region.height*y+notesOffset,width,height:Math.min(width*.62,region.height*.72)});
+    if (free) return free;
+    // v11 hero seeds: x and width as fractions of the screen, y in px from its top (brief-v11 §1.1).
+    const seed = (this.small ? heroCompactPlaces : heroPlaces)[window.id] || heroPlaces.studio;
+    const width = Math.min(760,region.width*seed[2]);
+    const top = typeof seed[1] === 'function' ? seed[1](region) : seed[1];
+    // Short screens (1280 × 720 gives 340 px) use a flatter window so Safari keeps a clear gap above the bar.
+    const ratio = region.height < 420 ? .55 : .62;
+    return this.clampFrame({left:region.width*seed[0],top,width,height:Math.max(80,Math.min(width*ratio,region.height-top-20))});
   }
   placeWindow(window,el) {
     const frame = this.windowFrame(window);
@@ -468,33 +603,32 @@ class Display {
       zoom.firstElementChild.textContent = window.zoomed ? '−' : '+';
     }
   }
+  // Hero prompt chain (brief-v11 §3): Finder → drag → clock. Each step hides once its outcome happens.
   updateHint() {
     if (!this.hint) return;
-    if (this.front === 'files') this.finderReached = true;
-    this.hint.hidden = this.dragTaught || this.root.hasAttribute('data-touring') || this.toastShowing;
-    this.hint.dataset.i18n = this.finderReached ? 'v10.dragHint' : 'v10.finderHint';
-    this.hint.textContent = this.finderReached ? t('v10.dragHint') : t('v10.finderHint');
-    this.hint.toggleAttribute('data-drag-hint',Boolean(this.finderReached));
-    this.root.toggleAttribute('data-low-hint',!this.finderReached && !this.hint.hidden);
-    if (!this.finderReached) { this.hint.style.left = this.hint.style.top = ''; return; }
-    const node = this.windowNodes.get('files');
-    if (!node || node.hidden || this.front !== 'files') { this.hint.hidden = true; return; }
-    if (this.hint.hidden) return;
-    // Beside the title bar, never over the traffic lights: right of the window, else above it, else under its title bar on the right.
-    const title = node.querySelector('.sample-title').getBoundingClientRect(), stage = this.root.parentElement.getBoundingClientRect();
-    const region = this.region(), hint = this.hint.getBoundingClientRect();
-    const gap = 10;
-    let left, top;
-    if (title.right + gap + hint.width <= region.right - 8) { left = title.right + gap; top = title.top + (title.height - hint.height) / 2; }
-    else if (title.top - gap - hint.height >= region.top + 4) { left = title.right - hint.width; top = title.top - gap - hint.height; }
-    else { left = title.right - hint.width - 12; top = title.bottom + gap; }
-    left = Math.max(region.left + 8,Math.min(region.right - hint.width - 8,left));
-    Object.assign(this.hint.style,{left:left-stage.left+'px',top:Math.max(region.top + 4,top)-stage.top+'px'});
+    if (this.front === 'files' && !this.finderReached) {
+      this.finderReached = true;
+      clearTimeout(this.clockTimer);
+      this.clockTimer = setTimeout(() => { this.clockDue = true; this.updateHint(); },8000);
+    }
+    if (this.dragTaught) this.clockDue = true;
+    const files = this.windowNodes.get('files');
+    const touring = this.root.hasAttribute('data-touring');
+    let prompt = null;
+    // A prompt steps aside while a preview or a panel is open, and comes back when it closes (v11 red team #2).
+    const busy = !this.previewPanel.hidden || Boolean(this.panelId);
+    if (touring || busy) prompt = null;
+    else if (!this.finderReached) prompt = {title:t('v10.finderHint'),anchor:() => this.nativeBar.querySelector('.bar-app[data-app=files]:not([hidden])')};
+    else if (!this.clockDue && files && !files.hidden && this.front === 'files')
+      prompt = {title:t('v10.dragHint'),anchor:() => this.windowNodes.get('files')?.querySelector('.sample-title'),glyph:icon('pointer')};
+    else if (this.clockDue && !this.clockDone) prompt = {title:t('v11.clockPrompt'),anchor:() => this.nativeBar.querySelector('[data-face=calendar]'),glyph:icon('calendar')};
+    this.root.toggleAttribute('data-low-hint',Boolean(prompt) && !this.finderReached);
+    this.callout.setPrompt(prompt);
   }
   renderWindows() {
     const shown = {
       hero:sceneSeeds.hero,
-      taskbar:['studio','library','notes'],switcher:['studio'],zones:['files','notes']
+      taskbar:['studio','library','notes'],switcher:['studio','files','terminal'],zones:['files','notes']
     }[this.name] || [];
     for (const window of this.windows) {
       const visible = (shown.includes(window.id) || window.id === this.front || window.id === this.peekId)
@@ -631,6 +765,10 @@ class Display {
   }
   barApp(id,touch = false) {
     const windows = this.windows.filter(window => window.app === id && !window.closed);
+    // A tap shows the preview first; a second tap on the same icon acts like a click.
+    if (touch && windows.length && this.running.has(id) && this.previewApp !== id) { this.preview(id); return; }
+    // The preview hides before the click acts on the app (BarModule.swift:615–622).
+    this.closePreview();
     if (this.name === 'hero') {
       if (!windows.length || !this.running.has(id)) { this.launchWindow(id); return; }
       const visible = windows.filter(w=>this.visibleWindow(w)).sort((a,b)=>b.z-a.z);
@@ -641,11 +779,6 @@ class Display {
       }
       this.bring(visible[0] || windows.find(w=>!w.minimized) || windows[0]);
       this.announceFront();
-      return;
-    }
-    if (touch) {
-      if (this.previewApp === id) this.closePreview();
-      else this.preview(id);
       return;
     }
     const visible = windows.filter(window => !window.minimized);
@@ -669,7 +802,9 @@ class Display {
     const target = trigger?.getBoundingClientRect();
     const mid = target ? target.left + target.width/2 - display.left : display.width/2;
     const inset=this.name==='widgets' && this.small ? 0 : 8;
-    panel.style.left = Math.max(inset,Math.min(display.width - width*scale - inset,mid-width*scale/2)) + 'px';
+    // The hero clamps its panels to the screen below the copy band, not to the full stage.
+    const field = this.name === 'hero' ? this.regionBox() : {left:0,width:display.width};
+    panel.style.left = Math.max(field.left+inset,Math.min(field.left+field.width - width*scale - inset,mid-width*scale/2)) + 'px';
   }
   preview(id) {
     const anchor = this.nativeBar.querySelector(`[data-app="${id}"]`);
@@ -688,18 +823,22 @@ class Display {
       `<div class="peek-empty">${appImage(id)} ${esc(appName(id))}</div>`;
     list.forEach((window,index) => panel.children[index].append(this.thumbnail(window,width,.62)));
     panel.hidden = false;
+    if (this.name === 'taskbar' && id === 'browser') this.outcome();
+    this.updateHint();
     this.positionPanel(panel,anchor,list.length ? (width+16)*list.length : panel.offsetWidth);
   }
   windowTitle(window) {
     return esc(window.title === 'documents' ? t('documents') : t('v9.window.' + window.title));
   }
   closePreview() {
+    const was = !this.previewPanel.hidden;
     this.previewApp = '';
     this.previewPanel.hidden = true;
     clearTimeout(this.previewOpen);
     clearTimeout(this.previewClose);
     clearTimeout(this.peekTimer);
     this.peek('');
+    if (was) this.updateHint();
   }
   peek(id) {
     if (this.peekId === id) return;
@@ -731,6 +870,7 @@ class Display {
     this.closePreview();
     this.closeSwitcher();
     this.closeMenu();
+    if (this.hint && !this.clockDone && !this.root.hasAttribute('data-touring')) { this.clockDone = true; this.updateHint(); }
     this.panelId = id;
     this.anchor = anchor;
     this.fromMore = Boolean(options.fromMore);
@@ -759,6 +899,8 @@ class Display {
     panel.innerHTML = (this.fromMore ? `<button type="button" class="native-back" data-action="back-more">${icon('chevron')} ${a('more')}</button>` : '') + content;
     panel.style.width = width + 'px';
     panel.style.maxHeight = Math.min(id.startsWith('system') ? 640 : Infinity,Math.max(300,this.root.clientHeight - (id === 'claude-codex' ? 40 : 90)),(this.root.clientHeight - 62) / zoom) + 'px';
+    // Hero: the flyout fits between the bar and the screen top, so it never reaches the CTAs; taller content scrolls.
+    if (this.name === 'hero' && !this.small) panel.style.maxHeight = Math.min(parseFloat(panel.style.maxHeight),this.region().height - 6) / zoom + 'px';
     panel.style.transform = `scale(${zoom})`;
     panel.hidden = false;
     let fit = zoom;
@@ -773,6 +915,7 @@ class Display {
     panel.scrollTop = oldScroll;
     this.positionPanel(panel,this.nativeBar.querySelector(`[data-face="${this.anchor}"]`),width,fit);
     this.updateClock();
+    this.updateHint();
   }
   moreWidth() { return (this.placement()?.columns ?? 6)*42+36; }
   morePanel() {
@@ -781,9 +924,11 @@ class Display {
       `<small class="subtle">${a('moreEmpty')}</small>`) + divider + row('sliders',a('chooseTray'),'','tray-navigation');
   }
   closePanel() {
+    const was = Boolean(this.panelId);
     this.panelId = '';
     this.flyout.hidden = true;
     this.fromMore = false;
+    if (was) this.updateHint();
   }
   rove(node) {
     this.flyout.querySelectorAll('.more-grid .tray-face').forEach(button => { button.tabIndex = button === node ? 0 : -1; });
@@ -792,10 +937,13 @@ class Display {
     const id = face.dataset.face;
     const fromMore = Boolean(face.closest('.more-grid'));
     if (id === 'join') {
+      // The capsule leaves the bar, so the callout keeps pointing at where it was.
+      const rect = face.getBoundingClientRect();
+      const spot = {isConnected:true,getClientRects:() => [rect],getBoundingClientRect:() => rect,querySelector:() => null};
       this.hiddenMeeting = +this.meeting;
       this.refreshJoin(true);
       this.closePanel();
-      this.toast(t('v10.meetingLink'),face);
+      this.explain({title:t('v11.joinTitle'),body:t('v11.joinBody'),anchor:spot,glyph:icon('video')});
       return;
     }
     if (this.panelId === id && !fromMore) this.closePanel();
@@ -812,6 +960,7 @@ class Display {
     ]);
   }
   placeFace(id,location) {
+    if (this.name === 'tray' && id === 'downloads' && location === 'bar') queueMicrotask(() => this.outcome());
     const placement=this.placement();
     if (placement) {
       placeWidget(placement,id,location);
@@ -896,6 +1045,8 @@ class Display {
     const n = Math.max(1,items.length);
     // In the hero the switcher is centred on the window region, never over the copy column.
     const field = this.name === 'hero' ? this.regionBox() : {left:0,top:0,width:this.root.clientWidth,height:this.root.clientHeight};
+    // While the keycap HUD shows, the switcher centres in the screen above it (brief-v11 §5).
+    if (this.name === 'hero' && this.hudBand) field.height = Math.max(160,field.height - this.hudBand);
     const sw = field.width * .92 - 28;
     const sh = field.height * .85 - 28 - 34;
     let width = 1;
@@ -937,6 +1088,7 @@ class Display {
     if (!this.switchState) return;
     const active = id ? this.windows.find(window => window.id === id) : this.switchWindows(this.switchState.query || '')[this.switchState.index];
     if (active) this.bring(active);
+    if (this.name === 'switcher') this.outcome();
     this.closeSwitcher();
     if (document.activeElement === this.switchInput) this.root.focus({preventScroll:true});
   }
@@ -982,6 +1134,8 @@ class Display {
     this.zoneOverlay.hidden = false;
     this.zonePicker.hidden = false;
     this.centerOnRegion();
+    // The drop target matters now: a prompt steps aside while the overlay is up.
+    if (this.callout?.prompt && !this.callout.message) this.callout.node.style.visibility = 'hidden';
     this.paintZones(changed);
     if (!this.zonePicker.hasAttribute('data-expanded')) this.collapsePicker();
   }
@@ -1104,11 +1258,13 @@ class Display {
       if (this.name === 'hero') { window.snapFrame = zone; window.zoomed = false; }
       else { window.snapFrame = zone; window.frame = {...frame}; }
       this.bring(window);
+      if (this.name === 'zones' && window.id === 'files') this.outcome();
     };
     if (reduce.matches) commit();
     else setTimeout(commit,uiTiming.zoneSnap);
   }
   hideZones() {
+    if (this.callout) this.callout.node.style.visibility = '';
     this.zonePoint = null;
     this.zoneOverlay.hidden = true;
     this.zoneChoosing = false;
@@ -1129,9 +1285,8 @@ class Display {
     if (bar) { clearTimeout(this.previewClose); clearTimeout(this.hideTimer); }
     if (enter('.native-bar')) this.enteredBarAt = performance.now();
     const icon = enter('.bar-app');
-    if (icon && this.name === 'taskbar') {
-      this.schedulePreview(icon.dataset.app);
-    }
+    // v11: every bar with app icons shows window previews on hover, as the app does (BarModule.swift:565–571).
+    if (icon) this.schedulePreview(icon.dataset.app);
     const card = enter('.peek-card');
     if (card) {
       const window = this.windows.find(window => window.id === card.dataset.peek);
@@ -1166,7 +1321,14 @@ class Display {
       const node = event.target.closest(selector);
       return node && !node.contains(event.relatedTarget) ? node : null;
     };
-    if (leave('.bar-app')) clearTimeout(this.previewOpen);
+    if (leave('.bar-app')) {
+      clearTimeout(this.previewOpen);
+      // Leaving the icon starts the 0.3 s close, unless the pointer goes into the preview or onto another app.
+      if (this.previewApp && !event.relatedTarget?.closest?.('.preview-panel,.bar-app')) {
+        clearTimeout(this.previewClose);
+        this.previewClose = setTimeout(() => this.closePreview(),uiTiming.previewClose);
+      }
+    }
     if (leave('.peek-card')) this.delayPeek('');
     if (leave('.native-bar,.preview-panel') && !event.relatedTarget?.closest?.('.native-bar,.preview-panel')) {
       clearTimeout(this.previewClose);
@@ -1189,6 +1351,11 @@ class Display {
     this.edgeEntry = null;
   }
   down(event) {
+    // WebKit's click is a MouseEvent without pointerType; remember the gesture's pointer for the click that follows.
+    this.lastPointerType = event.pointerType;
+    this.lastPointerAt = performance.now();
+    // A new gesture: a long-press that suppressed its own click must not swallow this one.
+    if (!this.drag) this.suppress = false;
     if (event.target.closest('.bar-edge')) this.disarmEdge();
     if (event.button !== 0) return;
     if (event.target.closest('.native-bar')) this.edgeEngaged = true;
@@ -1485,8 +1652,14 @@ class Display {
       this.updateFaces();
     }
   }
+  // A click comes from a finger when its gesture started with a touch pointer (WebKit reports such clicks as mouse).
+  touchClick(event) {
+    return Boolean(event.detail) && (event.pointerType === 'touch' || this.lastPointerType === 'touch' && performance.now() - this.lastPointerAt < 1000);
+  }
   click(event) {
     if (event.target.closest('.trash-dialog')) return;
+    // Any click on the bar outside an app icon closes the preview (the icon applies its own click model).
+    if (this.previewApp && event.target.closest('.native-bar') && !event.target.closest('.bar-app')) this.closePreview();
     if (this.suppress) { this.suppress = false; return; }
     const zone = event.target.closest('[data-zone-target]');
     if (zone) {
@@ -1517,9 +1690,14 @@ class Display {
       }
       // Safari does not focus a button on click; focus it here so the clicked app keeps focus in every engine.
       if (this.name === 'hero' && document.activeElement !== button) button.focus({preventScroll:true});
-      this.barApp(button.dataset.app,event.pointerType === 'touch'); return;
+      this.barApp(button.dataset.app,this.touchClick(event)); return;
     }
     if (id) { this.action(id,value,button); return; }
+    // Zones on touch: tap Documents' title, then a zone (single-pointer path).
+    const touch = this.touchClick(event);
+    if (this.name === 'zones' && touch && event.target.closest('.desktop-windows [data-window=files] .sample-title') && !event.target.closest('[data-window-action]')) {
+      this.zoneChoosing = true; this.showZones(this.zoneLayout,null); return;
+    }
     if (event.target.closest('.desktop-windows .sample-window')) return;
     const card = event.target.closest('[data-peek]');
     if (card) { this.bring(this.windows.find(window => window.id === card.dataset.peek)); return; }
@@ -1528,22 +1706,9 @@ class Display {
       if (this.name === 'hero') this.root.focus({preventScroll:true});
     }
   }
-  toast(message,anchor) {
-    announce(message);
-    this.actionToast?.remove();
-    const notice = document.createElement('p');
-    notice.className = 'replica-toast';
-    notice.textContent = message;
-    this.root.append(notice);
-    const root = this.root.getBoundingClientRect(), trigger = anchor?.getBoundingClientRect();
-    notice.style.left = Math.max(8,Math.min(root.width-notice.offsetWidth-8,(trigger?.left ?? root.left)-root.left))+'px';
-    this.actionToast = notice;
-    // The toast and the hero gesture label share the corner above Start: show one at a time.
-    this.toastShowing = true;
-    this.updateHint();
-    clearTimeout(this.toastTimeout);
-    this.toastTimeout = setTimeout(()=>{ notice.remove(); this.toastShowing = false; this.updateHint(); },1600);
-  }
+  explain(options) { this.callout.show(options); }
+  // A chapter's outcome happened (Features prompts listen for this).
+  outcome() { this.root.dispatchEvent(new CustomEvent('cala:outcome',{detail:this.name})); }
   action(action,value,button) {
     const s = this.sample;
     const update = () => {
@@ -1557,14 +1722,18 @@ class Display {
     };
     switch (action) {
       case 'external':
-        this.toast(value === 'join' ? t('v10.meetingLink') : fill(t('v9.opens'),{name:app(value)}),button);
+        if (value === 'join') { this.explain({title:t('v11.joinTitle'),body:t('v11.joinBody'),anchor:button,glyph:icon('video')}); return; }
+        {
+          const name = app(value).replace(/…$/,'');
+          this.explain({title:/^(Open|Abrir|Abre)\b/.test(name) ? name : fill(t('v11.opensTitle'),{app:name}),body:fill(t('v11.opensBody'),{app:name}),anchor:button,row:Boolean(button?.closest('.flyout'))});
+        }
         return;
       case 'download-open': announce(fill(t('v9.download-open'),{name:value})); return;
       case 'download-reveal': announce(fill(t('v9.download-reveal'),{name:value})); return;
       case 'download-folder': announce(t('v9.download-folder')); return;
       case 'close-window': this.closeWindow(value); return;
       case 'switch': this.commitSwitcher(value); return;
-      case 'start': this.toast(t('v10.startToast'),button); return;
+      case 'start': this.explain({title:t('v11.startTitle'),body:t('v11.startBody'),anchor:button,glyph:icon('grid')}); return;
       case 'desktop': this.toggleDesktop(); return;
       case 'tray-navigation': openTrayPlacement(); return;
       case 'back-more': this.openPanel('more','more',{focus:true}); return;
@@ -1772,7 +1941,7 @@ setTransparency(0);
 
 document.addEventListener('click',event => {
   const path = event.composedPath();
-  if (path.some(node => node instanceof Element && node.matches('[data-guide-control],.scene-controls,#widget-list,.themes-grid,.widget-highlights,#tray-settings,.catalog-visor'))) return;
+  if (path.some(node => node instanceof Element && node.matches('[data-guide-control],.scene-controls,.chapter-demo,.switch-keys,#widget-list,.themes-grid,.widget-highlights,#tray-settings,.catalog-visor'))) return;
   for (const scene of Object.values(displays)) {
     if (path.includes(scene.root)) continue;
     if (scene.name !== 'themes' && !scene.initialSnapshot) scene.closePanel();

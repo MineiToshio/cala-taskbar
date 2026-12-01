@@ -46,6 +46,20 @@ rejects('Zonas del tour 1300 → 400 ms',{html:source.replace(glide,'glide:400,'
 clock='      const elapsed=this.clock()-start;'
 assert source.count(clock)==1
 rejects('Reloj por fotograma (33 ms por cuadro)',{html:source.replace(clock,'      const elapsed=(this.frames=(this.frames||0)+1)*33;')},'reloj del tour')
+gate='    if (icon) this.schedulePreview(icon.dataset.app);'
+assert source.count(gate)==1
+rejects('Vista previa solo en Barra',{html:source.replace(gate,"    if (icon && this.name === 'taskbar') this.schedulePreview(icon.dataset.app);")},'schedulePreview(icon.dataset.app)')
+assert source.count('previewClose:300')==1
+rejects('Cierre de vista previa 300 → 1200 ms',{html:source.replace('previewClose:300','previewClose:1200')},'previewClose esperado 300 encontrado 1200')
+assert source.count('stay:4000,')==1
+rejects('Aviso 4 s → 1,5 s',{html:source.replace('stay:4000,','stay:1500,')},'callout.stay esperado 4000 encontrado 1500')
+assert source.count('widgetRead:1600')==1
+rejects('Lectura de widgets 1600 → 600 ms',{html:source.replace('widgetRead:1600','widgetRead:600')},'lectura de cada widget')
+leave="      if (this.previewApp && !event.relatedTarget?.closest?.('.preview-panel,.bar-app')) {"
+assert source.count(leave)==1
+rejects('Vista previa abierta a lo largo de la barra',{html:source.replace(leave,"      if (false) {")},'.preview-panel,.bar-app')
+assert source.count('widgetClose:1200')==1
+rejects('Panel final abierto 5 s',{html:source.replace('widgetClose:1200','widgetClose:5000')},'cierre del último widget')
 t=json.loads(tokens.read_text())
 del t['behavior']['behavior-previewOpen']
 stylesheet=css.read_text()

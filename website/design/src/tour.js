@@ -1,3 +1,14 @@
+// v11 hero: the screen starts 16 px below the centred copy band, measured so a wrapped line can never push the CTAs under a window.
+const heroStage = document.querySelector('.hero-stage'), heroCopy = document.querySelector('.hero-copy');
+const wideHero = matchMedia('(min-width: 1024px)');
+function syncScreen() {
+  if (!wideHero.matches) { heroStage.style.removeProperty('--screen-top'); return; }
+  const top = heroCopy.getBoundingClientRect().bottom - heroStage.getBoundingClientRect().top + 16;
+  heroStage.style.setProperty('--screen-top',Math.round(top * 100) / 100 + 'px');
+}
+syncScreen();
+new ResizeObserver(syncScreen).observe(heroCopy);
+wideHero.addEventListener('change',syncScreen);
 // Phones show the language as a short code, so the header stays one uncrowded row.
 const compactHeader = matchMedia('(max-width: 520px)');
 function compactLanguage() {
@@ -9,10 +20,10 @@ const hero = displays.hero;
 const tourStart = document.querySelector('#tour-start');
 const tourButtons = document.querySelector('#tour-buttons');
 const pointer = document.querySelector('.tour-pointer');
-const captions = [() => t('v10.tourFinder'),() => t('v10.tourSwitch'),() => t('v10.tourZones')];
+const captions = [() => t('v10.tourFinder'),() => t('v10.tourSwitch'),() => t('v10.tourZones'),() => t('v11.tourWidgets')];
 const tourControl = id => document.querySelector('#tour-'+id);
 const tourLayers = [document.querySelector('#hero-rest'),tourButtons,tourControl('end-card')];
-let tour, cardTimer;
+let tour, cardTimer, widgetTimer;
 
 function setTourLayer(index) {
   for (const [i,layer] of tourLayers.entries()) {
@@ -23,9 +34,9 @@ function setTourLayer(index) {
 }
 function refreshTour() {
   if (!tour) return;
-  tourControl('count').textContent = (tour.step+1)+' / 3';
+  tourControl('count').textContent = (tour.step+1)+' / '+captions.length;
   tourControl('progress').textContent = tour.fallback ? t('v10.tourFallback') : captions[tour.step]();
-  tourControl('key').hidden = tour.step === 0;
+  tourControl('key').hidden = tour.step === 0 || tour.step === 3;
   tourControl('key').innerHTML = tour.step === 1 ? '<kbd data-key="option">⌥</kbd><kbd data-key="tab">Tab</kbd>' : '<kbd data-key="shift">⇧</kbd>';
   const manual=tour.manual || reduce.matches;
   tourControl('pause').hidden = manual;
@@ -36,8 +47,38 @@ function refreshTour() {
 
 const travel = Object.freeze({min:320,base:200,perPx:0.45,max:750});
 // Reading pace of the guided tour, about 11 s in all: a beat to read each caption and to see each result.
-const tourPace = Object.freeze({appear:400,read:600,result:1000,optionDown:350,tabHold:800,release:300,grab:160,pull:320,glide:1300,hover:350,snapped:1300});
+const tourPace = Object.freeze({appear:400,read:600,result:1000,optionDown:350,tabHold:800,release:300,grab:160,pull:320,glide:1300,hover:350,snapped:1300,previewShow:600,widgetRead:1600,widgetClose:1200});
 const keyHud = document.querySelector('.key-hud');
+// v11 keycap HUD (brief §5): light keys with labels, centred on the hero screen, 20 px above the bar, at every width.
+// It fades in with the first key and stays until 500 ms after the last key goes up.
+const hudTiming = Object.freeze({linger:500,fade:120});
+let hudTimer = 0;
+function placeKeyHud() {
+  const stage = heroStage.getBoundingClientRect(), screen = hero.region(), bar = hero.nativeBar.getBoundingClientRect();
+  keyHud.style.left = screen.left + screen.width / 2 - stage.left + 'px';
+  keyHud.style.top = bar.top - 20 - keyHud.offsetHeight - stage.top + 'px';
+}
+function showKeys(keys,down = []) {
+  for (const hud of [keyHud,tourControl('key')]) {
+    if (!hud) continue;
+    for (const key of hud.querySelectorAll('[data-key]')) {
+      if (hud === keyHud) key.hidden = !keys.includes(key.dataset.key);
+      key.toggleAttribute('data-down',down.includes(key.dataset.key));
+    }
+  }
+  clearTimeout(hudTimer);
+  if (keys.length) {
+    const appearing = keyHud.hidden;
+    keyHud.hidden = false;
+    placeKeyHud();
+    hero.hudBand = keyHud.offsetHeight + 36;
+    if (appearing) { keyHud.removeAttribute('data-shown'); requestAnimationFrame(() => keyHud.setAttribute('data-shown','')); }
+    if (hero.switchState) hero.renderSwitcher();
+  } else if (!keyHud.hidden) {
+    hudTimer = setTimeout(() => { keyHud.hidden = true; keyHud.removeAttribute('data-shown'); hero.hudBand = 0; if (hero.switchState) hero.renderSwitcher(); },hudTiming.linger);
+  }
+}
+addEventListener('resize',() => { if (!keyHud.hidden) placeKeyHud(); });
 const travelTime = distance => Math.max(travel.min,Math.min(travel.max,travel.base+travel.perPx*distance));
 const frame = () => new Promise(resolve=>requestAnimationFrame(resolve));
 class Tour {
@@ -142,17 +183,7 @@ class Tour {
     action();
     return true;
   }
-  keys(keys,down=[]) {
-    for (const hud of [keyHud,tourControl('key')]) {
-      if (!hud) continue;
-      for (const key of hud.querySelectorAll('kbd')) {
-        key.hidden = hud===keyHud && !keys.includes(key.dataset.key);
-        key.toggleAttribute('data-down',down.includes(key.dataset.key));
-      }
-    }
-    // On the desktop layout the keys also show on the stage; stacked layouts keep them in the narration, next to the stage.
-    if (keyHud) keyHud.hidden = !keys.length || innerWidth < 1024 || this.scene.region().height < 300;
-  }
+  keys(keys,down=[]) { showKeys(keys,down); }
   async tap(key,held) {
     this.keys(held,[...held.filter(item=>item!=='tab'),key]);
     await this.wait(160);
@@ -164,7 +195,7 @@ class Tour {
   restore(snapshot) {
     this.scene.windows=structuredClone(snapshot.windows);
     this.scene.front=snapshot.front;
-    this.scene.closeSwitcher();this.scene.hideZones();
+    this.scene.closeSwitcher();this.scene.hideZones();this.scene.closePanel();
     this.scene.renderWindows();this.scene.refreshAppIndicators();
   }
   reset() {
@@ -177,7 +208,7 @@ class Tour {
     s.front='studio';
     s.autoHide(false);s.closePanel();s.closePreview();s.closeSwitcher();s.closeMenu();s.hideZones();s.renderBar();s.renderWindows();
   }
-  apply(index) {
+  apply(index,widget) {
     const s=this.scene, files=s.windows.find(w=>w.id==='files');
     if(index===0)s.bring(files);
     if(index===1){
@@ -189,6 +220,9 @@ class Tour {
       s.showZones(0,1);
       s.snap(files);
       announce(t('v10.tourSnapped'));
+    } else if(index===3){
+      if(widget==='calendar'){ s.openPanel('calendar','calendar'); announce(t('v11.calendarOpened')); }
+      else { const inMore=!s.visibleFaces().includes('system'); s.openPanel('system',inMore?'more':'system',{fromMore:inMore}); announce(t('v11.systemOpened')); }
     } else s.announceFront();
   }
   async run() {
@@ -197,7 +231,7 @@ class Tour {
     this.paint(innerWidth>=1024 ? start.x+start.width/2 : bar.x+36,innerWidth>=1024 ? start.y+start.height/2 : bar.top-60,'arrow');
     this.cursor.hidden=false;
     await this.wait(tourPace.appear);
-    for(let index=0;index<3;index++){
+    for(let index=0;index<captions.length;index++){
       this.step=index;
       this.snapshots[index]=this.snapshot();
       refreshTour();
@@ -207,6 +241,8 @@ class Tour {
         let target=icon;
         if(!icon() || !this.target(icon())){target=file;this.fallback=true;refreshTour();}
         await this.move(()=>target()&&this.target(target()),this.fallback?'arrow':'hand');
+        // The guide's hover opens Finder's window preview through the same path as the visitor's; the click then hides it.
+        if(!this.fallback){ s.schedulePreview('files'); await this.wait(tourPace.previewShow); }
         if(!await this.press(target,()=>this.apply(0))){
           target=file;this.fallback=true;refreshTour();
           await this.move(()=>this.target(file()),'arrow');
@@ -231,7 +267,7 @@ class Tour {
         s.announceFront();
         this.keys([]);
         await this.wait(tourPace.result);
-      } else {
+      } else if(index===2) {
         await this.move(()=>this.target(file()),'arrow');
         const node=s.windowNodes.get('files'), model=s.windows.find(w=>w.id==='files');
         if(!await this.press(file,()=>{
@@ -263,6 +299,23 @@ class Tour {
         s.snap(model);
         announce(t('v10.tourSnapped'));
         await this.wait(tourPace.snapped);
+      } else {
+        // Step 4: the tray opens widgets. Calendar from the clock, then CPU and memory (through More if it lives there).
+        const clock=()=>s.nativeBar.querySelector('[data-face=calendar]');
+        await this.move(()=>clock()&&this.target(clock()),'hand');
+        if(!await this.press(clock,()=>{s.pickFace(clock(),false);announce(t('v11.calendarOpened'));})) { finishTour(this,{restoreButton:true}); return; }
+        await this.wait(tourPace.widgetRead);
+        const barFace=()=>s.nativeBar.querySelector('.bar-trailing > [data-face=system]');
+        if(!barFace()){
+          const more=()=>s.nativeBar.querySelector('[data-face=more]');
+          await this.move(()=>more()&&this.target(more()),'hand');
+          if(!await this.press(more,()=>s.pickFace(more(),false))) { finishTour(this,{restoreButton:true}); return; }
+          await this.wait(tourPace.read);
+        }
+        const cpu=()=>barFace() || s.flyout.querySelector('.more-grid [data-face=system]');
+        await this.move(()=>cpu()&&this.target(cpu()),'hand');
+        if(!await this.press(cpu,()=>{s.pickFace(cpu(),false);announce(t('v11.systemOpened'));})) { finishTour(this,{restoreButton:true}); return; }
+        await this.wait(tourPace.widgetRead);
       }
       if(reduce.matches){this.cursor.hidden=true;return;}
     }
@@ -282,6 +335,7 @@ function finishTour(active,{restoreButton=false}={}) {
   if(hero.drag?.guided) hero.drag=null;
   hero.hideZones();
   active.keys?.([]);
+  if(active.step===captions.length-1)hero.clockDone=true;
   // The tour already showed the drag; the drag label does not come back afterwards.
   hero.dragTaught=true;
   pointer.hidden=true;
@@ -297,6 +351,9 @@ function finishTour(active,{restoreButton=false}={}) {
     setTourLayer(2);
     if(fromTour)tourControl('again').focus({preventScroll:true});
     cardTimer=setTimeout(stopTourCard,6000);
+    // The last widget panel closes shortly after the end card shows, uncovering the snapped Documents window.
+    clearTimeout(widgetTimer);
+    widgetTimer=setTimeout(()=>{ if(!tour && ['system','more','calendar'].includes(hero.panelId)) hero.closePanel(); },tourPace.widgetClose);
   }
 }
 // Arrival hint: once, after a short rest, the pointer glides toward Finder (about 1.5 s) and fades.
@@ -335,6 +392,7 @@ async function startTour() {
   stopIdleHint();
   if(tour)return;
   clearTimeout(cardTimer);
+  clearTimeout(widgetTimer);
   const active=new Tour(hero,pointer);
   tour=active;
   active.startBox=(tourLayers[0].inert ? tourControl("again") : tourStart).getBoundingClientRect();
@@ -365,12 +423,19 @@ async function startTour() {
 setTourLayer(0);
 tourStart.addEventListener('click',startTour);
 tourControl('again').addEventListener('click',startTour);
+// The HUD mirrors the visitor's own Option + Tab while the hero stage has focus.
+hero.root.addEventListener('keydown',event=>{
+  if(tour)return;
+  if(event.key==='Alt')showKeys(['option','tab'],['option']);
+  else if(event.key==='Tab'&&event.altKey){showKeys(['option','tab'],['option','tab']);setTimeout(()=>{if(!tour&&!keyHud.hidden)showKeys(['option','tab'],['option']);},160);}
+});
+hero.root.addEventListener('keyup',event=>{if(!tour&&event.key==='Alt')showKeys([]);});
 tourControl('pause').addEventListener('click',()=>{ if(tour){tour.paused=!tour.paused;refreshTour();} });
 tourControl('close').addEventListener('click',()=>{if(tour)finishTour(tour,{restoreButton:true});});
 tourControl('next').addEventListener('click',()=>{
   if(!tour)return;
   tour.apply(tour.step);
-  if(tour.step===2){finishTour(tour);return;}
+  if(tour.step===captions.length-1){finishTour(tour);return;}
   tour.step++;
   tour.snapshots[tour.step]=tour.snapshot();
   refreshTour();

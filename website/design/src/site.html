@@ -34,74 +34,32 @@
             </div>
           </div>
         </div>
-        <p class="hero-samples" data-i18n="normal"></p>
       </div>
+      <p class="hero-samples" data-i18n="normal"></p>
       <div class="hero-display display" data-scene="hero" data-i18n-label="v9.taskbarTitle"></div>
       <div class="guide-pointer tour-pointer" hidden aria-hidden="true"><svg viewBox="0 0 18 24"></svg></div>
-      <div class="key-hud" hidden aria-hidden="true"><kbd data-key="option">⌥</kbd><kbd data-key="tab">Tab</kbd><kbd data-key="shift">⇧</kbd></div>
-      <p class="hero-gesture" data-i18n="v10.finderHint"></p>
+      <div class="key-hud" hidden aria-hidden="true"><span class="cala-key" data-key="option"><kbd>⌥</kbd><small data-i18n="v11.keyOption"></small></span><span class="cala-key" data-key="tab"><kbd>Tab</kbd><small data-i18n="v11.keyTab"></small></span><span class="cala-key" data-key="shift"><kbd>⇧</kbd><small data-i18n="v11.keyShift"></small></span></div>
     </div>
   </section>
 
   <section id="features" class="section wrap features-wrap" aria-labelledby="features-title">
     <header class="lower-intro"><h2 id="features-title" data-i18n="navFeatures"></h2></header>
     <article class="v9-chapter feature-taskbar" id="feature-taskbar">
-      <div class="chapter-copy">
-        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-windows"/></svg></span>
-          <div><h3 data-i18n="v9.taskbarTitle"></h3><p data-i18n="v9.taskbarCopy"></p></div></div>
-        <div class="chapter-tools">
-          <p class="chapter-try" data-i18n="v10.trySafari"></p>
-          <div class="scene-controls">
-            <button class="button" type="button" data-taskbar-show><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span data-i18n="v10.showWindows"></span></button>
-            <label class="scene-check"><input type="checkbox" data-auto-hide> <span data-i18n="native.autoHide"></span></label>
-            <button class="button button-quiet" type="button" data-demo="taskbar"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
-          </div>
-        </div>
-      </div>
+      <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.taskbarTitle"></h3><p data-i18n="v11.taskbarCopy"></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="taskbar"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
       <figure><div class="display" data-scene="taskbar" data-i18n-label="v9.taskbarTitle"></div></figure>
     </article>
     <article class="v9-chapter feature-switcher" id="feature-switcher">
-      <div class="chapter-copy">
-        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-grid"/></svg></span>
-          <div><h3 data-i18n="v9.switcherTitle"></h3><p data-i18n="v9.switcherCopy"></p></div></div>
-        <div class="chapter-tools">
-          <div class="switch-keys" data-guide-control><button class="keycap" type="button" data-keycap="option" aria-pressed="true" data-i18n-label="v10.releaseOption">⌥</button><button class="keycap" type="button" data-keycap="tab" data-i18n-label="v10.chooseNext">Tab</button></div>
-          <div class="scene-controls">
-            <button class="button" type="button" data-try-search><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span data-i18n="v9.search"></span></button>
-            <button class="button button-quiet" type="button" data-demo="switcher"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
-          </div>
-        </div>
-      </div>
-      <figure><div class="display" data-scene="switcher" data-i18n-label="v9.switcherTitle"></div></figure>
+      <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.switcherTitle"></h3><p data-i18n="v11.switcherCopy"></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="switcher"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
+      <figure><div class="display" data-scene="switcher" data-i18n-label="v9.switcherTitle"></div>
+        <div class="switch-keys" data-guide-control><button class="cala-key" type="button" data-keycap="option" data-key="option" aria-pressed="false" data-i18n-label="v10.releaseOption"><kbd>⌥</kbd><small data-i18n="v11.keyOption"></small></button><button class="cala-key" type="button" data-keycap="tab" data-key="tab" data-i18n-label="v10.chooseNext"><kbd>Tab</kbd><small data-i18n="v11.keyTab"></small></button></div>
+      </figure>
     </article>
     <article class="v9-chapter feature-zones" id="feature-zones">
-      <div class="chapter-copy">
-        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
-          <div><h3 data-i18n="v9.zonesTitle"></h3><p data-i18n="v9.zonesCopy"></p><p class="chapter-try" data-i18n="v10.zonesOn"></p></div></div>
-        <div class="chapter-tools">
-          <div class="scene-controls">
-            <button class="button" type="button" data-snap-side="left"><svg class="icon icon-flip" aria-hidden="true"><use href="#i-right"/></svg><span data-i18n="v10.snapLeft"></span></button>
-            <button class="button" type="button" data-snap-side="right"><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg><span data-i18n="v10.snapRight"></span></button>
-            <button class="button" type="button" data-snap-side="pick"><svg class="icon" aria-hidden="true"><use href="#i-pointer"/></svg><span data-i18n="v10.chooseZone"></span></button>
-            <button class="button button-quiet" type="button" data-demo="zones"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
-          </div>
-          <div class="layout-rail replica" role="group" data-i18n-label="v10.zoneLayouts"></div>
-        </div>
-      </div>
-      <figure><div class="display" data-scene="zones" data-i18n-label="v9.zonesTitle"></div></figure>
+      <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.zonesTitle"></h3><p data-i18n="v11.zonesCopy"></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="zones"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
+      <figure><div class="display" data-scene="zones" data-i18n-label="v9.zonesTitle"></div><figcaption class="stage-note" data-i18n="v10.zonesOn"></figcaption></figure>
     </article>
     <article class="v9-chapter feature-tray" id="feature-tray">
-      <div class="chapter-copy">
-        <div class="chapter-head"><span class="chapter-icon" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
-          <div><h3 data-i18n="v9.trayTitle"></h3><p data-i18n="v9.trayCopy"></p></div></div>
-        <div class="chapter-tools">
-          <div class="scene-controls">
-            <button class="button" type="button" data-move-downloads="tray"><svg class="icon" aria-hidden="true"><use href="#i-download-circle"/></svg><span data-label></span></button>
-            <button class="button button-quiet" type="button" data-demo="tray"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button>
-          </div>
-          <a class="lower-link" href="#widgets-catalog" data-i18n="v9.everyWidget"></a>
-        </div>
-      </div>
+      <div class="chapter-copy"><div class="chapter-head"><h3 data-i18n="v9.trayTitle"></h3><p><span data-i18n="v9.trayCopy"></span> <a class="lower-link" href="#widgets-catalog" data-i18n="v9.everyWidget"></a></p></div><button class="button button-quiet chapter-demo" type="button" data-demo="tray"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="v10.showDemo"></span></button></div>
       <figure><div class="display" data-scene="tray" data-i18n-label="v9.trayTitle"></div></figure>
     </article>
   </section>

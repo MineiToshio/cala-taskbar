@@ -774,4 +774,26 @@ Las llaves representan valores variables que suministra la misma muestra. Los r�
 | V10-06 | `v10.calendarJoin`, `v10.calendarLead`, `v10.meetingLink`, `v10.videoCall` |
 | V10-10 | `v10.zonesOn` |
 | V10-14 | `v10.subtask` |
+
+### Filas V11
+
+| ID | Texto o conducta respaldados | Evidencia |
+| --- | --- | --- |
+| V11-01 | La barra del hero muestra vistas previas de ventanas al pasar el puntero: 0,05 s, 0,30 s de gracia, puente de 6/14 px, hasta 6 tarjetas, peek de 40/150 ms. Un clic oculta la vista previa y luego actúa sobre la app. | `Config.swift:16`, `BarModule.swift:565–571,615–622`, `Preview.swift:225–251`, V8-56, V9-01 |
+| V11-02 | Textos de aviso: «Abre el lanzador de apps del Mac» con su cuerpo, «Abre {app}», «Entra a la llamada» con «abre el enlace de la reunión y oculta Unirse para esta llamada», «Abre los ajustes de {name}» y la etiqueta «Demo». Son textos del sitio, nunca de Cala. | `main.swift:279–285`, `BarView.swift:277`, `TrayModule.swift:204` (V10-06), destinos de detalle de `TraySettings.swift`, V9-02 |
+| V11-03 | Tercera indicación del hero: «Haz clic en el reloj para ver tu calendario y tu próxima llamada». Paso 4 de la visita: «La bandeja abre widgets: tu calendario y luego CPU y memoria.» | `BarView.swift:300–320` (el reloj abre Calendario), ST Calendario, ST Sistema, V8-60, V8-62 |
+| V11-04 | Rótulos de teclas Opción, Tab y Mayús. Indicaciones de Funciones: «Señala Safari para ver sus dos ventanas», «Pulsa ⌥ Tab», «Mantén Mayús y arrastra Documentos a una zona», «Toca el título de Documentos y luego una zona», «Haz clic derecho / Mantén pulsado Descargas → Mover a la barra». | V8-103, V8-101, V9-03, V8-105 (`Overflow.swift`, `BarModule.swift:730–748`) |
+| V11-05 | Frases nuevas de 2.1 y 2.2, y la primera frase de 2.3. | V8-56, V9-01, V8-51, V8-103 |
+| V11-06 | Las escenas de Funciones usan barras reducidas pero reales: menos apps fijadas y elementos de bandeja ocultos. | V8-105, V10-04 (`TraySettings.swift`) |
+| V11-07 | Desviación: la pantalla del hero es la zona bajo la banda del texto. La altura de los paneles se limita a ella y su contenido se desplaza, como en la app en pantallas bajas. | ST «Shared bar and flyout geometry» (`max(300, height − 90)`), NOTES.md |
+
+#### Claves de copia de v11
+
+| Fila | Claves |
+| --- | --- |
+| V11-02 | `v11.demoTag`, `v11.startTitle`, `v11.startBody`, `v11.opensTitle`, `v11.opensBody`, `v11.joinTitle`, `v11.joinBody`, `v11.settingsTitle` |
+| V11-03 | `v11.clockPrompt`, `v11.tourWidgets`, `v11.calendarOpened`, `v11.systemOpened` |
+| V11-04 | `v11.keyOption`, `v11.keyTab`, `v11.keyShift`, `v11.trySafari`, `v11.tapSafari`, `v11.promptOptionTab`, `v11.promptZones`, `v11.promptZonesTouch`, `v11.promptTray`, `v11.promptTrayTouch` |
+| V11-05 | `v11.taskbarCopy`, `v11.switcherCopy`, `v11.zonesCopy` |
+
 | V10-11 | `v10.tagBattery`, `v10.tagBrightness`, `v10.tagDocker`, `v10.tagMail`, `v10.tagProjects`, `v10.tagTasks` |

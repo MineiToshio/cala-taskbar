@@ -35,13 +35,13 @@ try{
   await p.goto(url);await p.locator('#language').selectOption(lang);
   if(width<1024&&!slow){
     // The readings note and the Finder label never overlap.
-    const clash=await p.evaluate(()=>{const n=document.querySelector('.desktop-note'),h=document.querySelector('.hero-gesture');if(h.hidden||getComputedStyle(n).visibility==='hidden'||getComputedStyle(n).display==='none')return false;const a=n.getBoundingClientRect(),b=h.getBoundingClientRect();return a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top;});
+    const clash=await p.evaluate(()=>{const n=document.querySelector('.desktop-note'),h=document.querySelector('[data-scene=hero] .cala-callout');if(h.hidden||getComputedStyle(n).visibility==='hidden'||getComputedStyle(n).display==='none')return false;const a=n.getBoundingClientRect(),b=h.getBoundingClientRect();return a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top;});
     assert.equal(clash,false,'readings note under the Finder label');
   }
   // Hint placement before the tour: Finder click, then the drag label must not cover any traffic light.
   await press(p.locator('[data-scene=hero] .bar-app[data-app=files]'));
   const hintClear=await p.evaluate(()=>{
-    const hint=document.querySelector('.hero-gesture');if(hint.hidden)return 'hidden';
+    const hint=document.querySelector('[data-scene=hero] .cala-callout');if(hint.hidden)return 'hidden';
     const h=hint.getBoundingClientRect();
     return [...displays.hero.windowNodes.get('files').querySelectorAll('.traffic button')].every(b=>{const r=b.getBoundingClientRect();return r.right<=h.left||r.left>=h.right||r.bottom<=h.top||r.top>=h.bottom;});
   });
@@ -54,12 +54,12 @@ try{
     const copy=document.querySelector('.hero-copy');
     const tick=()=>{
       const s=displays.hero, ptr=document.querySelector('.hero-stage > .tour-pointer');
-      const tab=[...document.querySelectorAll('.key-hud kbd[data-key=tab],#tour-key kbd[data-key=tab]')].some(k=>k.hasAttribute('data-down'));
+      const tab=[...document.querySelectorAll('.key-hud [data-key=tab],#tour-key [data-key=tab]')].some(k=>k.hasAttribute('data-down'));
       if(tab&&!lastTab)log.tabDowns++;lastTab=tab;
       const overlap=node=>{if(!node||node.hidden||innerWidth<1024)return false;const a=node.getBoundingClientRect(),b=copy.getBoundingClientRect();return a.width>0&&a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top;};
       const notes=s.windowNodes.get('notes');
       log.samples.push({t:performance.now(),front:s.front,sw:!s.switcher.hidden,zones:!s.zoneOverlay.hidden,ptr:!ptr.hidden,snapped:Boolean(s.windows.find(w=>w.id==='files').snapFrame),
-        notes:Boolean(notes&&!notes.hidden),under:overlap(s.switcher)||overlap(s.zoneOverlay)||overlap(s.zonePicker),end:!document.querySelector('#tour-end-card').inert});
+        notes:Boolean(notes&&!notes.hidden),under:overlap(s.switcher)||overlap(s.zoneOverlay)||overlap(s.zonePicker)||overlap(s.flyout)||overlap(s.previewPanel),flyout:s.flyout.hidden?"":s.flyout.dataset.panel,end:!document.querySelector('#tour-end-card').inert});
       if(log.samples.at(-1).end)clearInterval(log.timer);
     };
     document.querySelector('#tour-start').addEventListener('click',()=>{log.start=performance.now();log.timer=setInterval(tick,40);},{once:true});
@@ -79,12 +79,12 @@ try{
     const zonesOn=first(s=>s.zones), snapAt=first(s=>s.snapped), nextCaption=first(s=>s.sw);
     return {total:endAt-start,switcher:span(s=>s.sw),tabDowns,zonesBeforeSnap:snapAt-zonesOn,
       beat1:nextCaption-filesAt,beat3:endAt-snapAt,pointerGaps:samples.filter(s=>!s.end&&!s.ptr).length,under:samples.filter(s=>s.under).length,
-      notes:samples.filter(s=>s.notes).length,hint:document.querySelector('.hero-gesture').hidden};
+      notes:samples.filter(s=>s.notes!==samples[0].notes).length,widgets:[...new Set(samples.map(s=>s.flyout).filter(Boolean))].join('>'),hint:!/drag/i.test(document.querySelector('[data-scene=hero] .cala-callout').hidden?'':document.querySelector('[data-scene=hero] .cala-callout').textContent)};
   });
   const label=(slow?'2 fps ':'')+(pause?'+ pausa 1,5 s ':'');
   console.log(engine,width+'×'+height,lang,label+JSON.stringify(Object.fromEntries(Object.entries(r).map(([k,v])=>[k,typeof v==='number'?Math.round(v):v]))));
   const extra=pause?1500:0;
-  assert.ok(r.total>=9500+extra&&r.total<=13000+extra,'total '+r.total);
+  assert.ok(r.total>=14500+extra&&r.total<=18500+extra,'total '+r.total);
   assert.ok(r.switcher>=1500,'switcher '+r.switcher);
   assert.ok(r.tabDowns>=2,'tab presses '+r.tabDowns);
   assert.ok(r.zonesBeforeSnap>=1000,'zones before snap '+r.zonesBeforeSnap);
@@ -92,8 +92,9 @@ try{
   assert.ok(r.beat3>=1000,'beat after the snap '+r.beat3);
   assert.equal(r.pointerGaps,0,'pointer hidden mid-tour');
   assert.equal(r.under,0,'tour layer under the hero copy');
-  assert.equal(notesAtRest,false,'Notes visible at rest');
-  assert.equal(r.notes,0,'Notes uncovered during the tour');
+  assert.equal(r.widgets,'calendar>system','step 4 opens Calendar, then CPU and memory');
+  assert.equal(notesAtRest,width>=1024,'Notes at rest: shown behind Terminal on the desktop, minimized on phones');
+  assert.equal(r.notes,0,'Notes changed visibility during the tour');
   assert.equal(r.hint,true,'drag label after the tour');
   if(shots&&!slow)await p.screenshot({path:path.join(shots,String(width),engine+'-FB4-tour-end-'+lang+'.png')});
   assert.deepEqual(errors,[]);

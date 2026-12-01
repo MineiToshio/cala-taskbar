@@ -45,12 +45,22 @@ const requiredUses = [
   // The guide pointer must animate with the travel formula, not a fixed or scaled duration.
   'const duration=travelTime(Math.hypot(aim.x-from.x,aim.y-from.y))',
   "{duration,easing:'cubic-bezier(.3,0,.2,1)'",
+  // v11: every bar with app icons previews on hover (no scene gate), and callouts dismiss on their own timer.
+  'if (icon) this.schedulePreview(icon.dataset.app);',
+  'this.timer = setTimeout(() => this.dismiss(),this.remaining);',
+  // v11 red team: the preview closes 0.3 s after the pointer leaves the icon, even along the bar.
+  "if (this.previewApp && !event.relatedTarget?.closest?.('.preview-panel,.bar-app')) {",
 ];
+// v11 site timings: callouts stay 4 s and fade in 140 ms; the keycap HUD fades in 120 ms and lingers 500 ms.
+const siteTimings = {callout:{stay:4000,fade:140,gap:10,inset:8},hud:{linger:500,fade:120}};
 // Reading pace of the hero tour (fix round of v10): the switcher stays at least 1.5 s with two Tab presses,
 // the Zones overlay at least 1 s before the snap, and each result keeps the screen for at least 1 s.
 const tourPace = {
-  minimum: {switcher:1500,overlay:1000,result:1000,snapped:1000},
-  total: [9500,13000],
+  minimum: {switcher:1500,overlay:1000,result:1000,snapped:1000,widget:1600,preview:500},
+  // The last widget panel closes after the end card shows, within 1.5 s (v11 red team #5).
+  widgetClose: [600,1500],
+  // v11 adds the hover preview in step 1 and step 4 (Calendar, then CPU and memory): about 16 s.
+  total: [14500,18500],
   // Waits follow the wall clock: at 2 fps a 1200 ms wait still lasts 1200 ms, and a 400 ms pause adds 400 ms.
   clock: {fps:2,wait:1200,pausedWait:600,pause:400,tolerance:250},
 };
@@ -114,4 +124,4 @@ const namedThemes = {
   forest:['#14532d','#365314','#a3e635'], lavender:['#7c3aed','#c026d3','#f5d0fe'],
   candy:['#fbcfe8','#bae6fd','#db2777'], snow:['#f8fafc','#e2e8f0','#2563eb'],
 };
-module.exports = {behaviors,requiredUses,media,requiredRules,breakpoints,cssTimings,namedThemes,tourPace};
+module.exports = {behaviors,requiredUses,media,requiredRules,breakpoints,cssTimings,namedThemes,tourPace,siteTimings};

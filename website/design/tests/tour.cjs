@@ -52,6 +52,7 @@ try{
  assert.ok(await cell.evaluate(el=>el.scrollHeight<=el.clientHeight));
  if(shots)await p.screenshot({path:path.join(shots,'375',engine+'-FB4-static-step3.png')});
  await control('next').tap();assert.equal(await p.evaluate(()=>displays.hero.windows.find(w=>w.id==='files').snapFrame[0]),.5);
+ await control('next').tap();assert.ok(await p.locator('[data-scene=hero] .flyout[data-panel=system]').isVisible());
  assert.ok(await control('again').isVisible());
  await p.setViewportSize({width:1440,height:900});
  await p.emulateMedia({reducedMotion:'no-preference'});

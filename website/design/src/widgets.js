@@ -53,6 +53,7 @@ const widgetFull=document.querySelector('#widget-full');
 const widgetDialog=document.querySelector('#widget-dialog');
 const settings=document.querySelector('#tray-settings');
 const disclosure=document.querySelector('#tray-disclosure');
+const settingsCallout=new Callout(settings);
 
 function widgetBenefit(id){
   return id==='calendar'?esc(t('v10.calendarLead')):caption('widget.'+id+'.benefit');
@@ -318,7 +319,7 @@ settings.addEventListener('click',event=>{
     trayPlacement.columns+=+button.dataset.columns;publishPlacement();
     settings.querySelector(`[data-columns="${button.dataset.columns}"]:not(:disabled)`)?.focus({preventScroll:true});
   } else if(button?.matches('[data-slot-detail]')){
-    displays.placement.toast(fill(t('v10.widgetSettingsToast'),{name:t('v9.widget.'+button.dataset.slotDetail+'.name')}),button);
+    settingsCallout.show({title:fill(t('v11.settingsTitle'),{name:t('v9.widget.'+button.dataset.slotDetail+'.name')}),anchor:button,glyph:icon('gear')});
   } else if(pickedSlot){
     const already=button?.closest('[data-slot-row]')?.dataset.slotRow===pickedSlot;
     if(already){pickedSlot=null;renderTraySettings();}

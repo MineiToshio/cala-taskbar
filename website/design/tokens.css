@@ -586,14 +586,12 @@ body {
 }
 
 .hero-stage {
-  --box-left: max(0px,(100% - 1600px)/2);
-  --hero-left: clamp(32px,5vw,96px);
-  --hero-col: clamp(340px,29vw,420px);
+  --h1-size: clamp(52px,min(5.4vw,9.5vh),96px);
   position: relative;
 }
 
 .hero-copy h1 {
-  font-size: clamp(44px, 4.4vw, 64px);
+  font-size: var(--h1-size);
   font-weight: 750;
   letter-spacing: -0.03em;
 }
@@ -615,8 +613,8 @@ body {
 
 @media (min-width: 1024px) {
   .hero-stage .desktop-windows {
-    left: calc(var(--box-left) + var(--hero-left) + var(--hero-col) + 32px);
-    right: calc(var(--box-left) + 24px);
+    left: 24px;
+    right: 24px;
   }
 }
 
@@ -732,9 +730,17 @@ body {
   }
 }
 
-@media (min-width: 1024px) {
-  .hero-action-cell {
-    height: auto;
+.cala-callout {
+  --callout-secondary: #b8bdc8;
+  --callout-tile: rgb(255 255 255/.08);
+  --callout-accent: #0a84ff;
+}
+
+@media (prefers-color-scheme: light) {
+  .cala-callout {
+    --callout-secondary: #5c636e;
+    --callout-tile: rgb(0 0 0/.06);
+    --callout-accent: #007aff;
   }
 }
 

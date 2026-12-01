@@ -37,7 +37,8 @@ try{
  await win('mail-window').waitFor(); assert.equal(await front(),'mail-window'); await hit(win('mail-window'));
  await page.emulateMedia({reducedMotion:'reduce'});
  await bar('previewApp').click(); assert.equal(await front(),'preview-window'); await hit(win('preview-window'));
- await reset(); await bar('browser').hover(); await page.waitForTimeout(620); assert.ok(await hero.locator('.preview-panel').isHidden());
+ await reset(); await bar('browser').hover(); await page.waitForTimeout(620); assert.ok(await hero.locator('.preview-panel').isVisible()); // v11: hero previews on hover
+ await page.mouse.move(5,5); await page.waitForTimeout(400); assert.ok(await hero.locator('.preview-panel').isHidden());
  await page.locator('#language').focus(); await page.keyboard.press('Alt+Tab');assert.ok(await hero.locator('.switcher').isHidden());
  await bar('files').click();
  const title=win('files').locator('.sample-title');await hit(title);
@@ -50,9 +51,10 @@ try{
  await hit(zoom); await zoom.click();
  assert.equal(await zoom.getAttribute('aria-pressed'),'true');
  await page.setViewportSize({width:1280,height:720});
- await page.waitForFunction(()=>Math.abs(displays.hero.windowNodes.get('files').getBoundingClientRect().width-789)<1);
- assert.ok(Math.abs((await frame('files')).width-789)<1);
- await zoom.click(); assert.ok(Math.abs((await frame('files')).x-467.2)<1);
+ // v11 screen at 1280×720: 24–1256 × 332–672 (1232 × 340).
+ await page.waitForFunction(()=>Math.abs(displays.hero.windowNodes.get('files').getBoundingClientRect().width-1232)<1);
+ assert.ok(Math.abs((await frame('files')).width-1232)<1);
+ await zoom.click(); assert.ok(Math.abs((await frame('files')).x-24)<1);
  await title.dblclick(); assert.equal(await zoom.getAttribute('aria-pressed'),'true');
  await title.dblclick(); assert.equal(await zoom.getAttribute('aria-pressed'),'false');
  const yellow=win('files').locator('[data-window-action=minimize]');await hit(yellow);await yellow.click();
@@ -64,12 +66,12 @@ try{
  const desktop=hero.locator('.desktop-edge');await hit(desktop); await desktop.click(); assert.equal(await front(),undefined);
  await bar('mailApp').click();assert.equal(await front(),'mail-window'); await desktop.click();assert.equal(await front(),undefined);
  await desktop.click();assert.equal(await front(),'studio');assert.ok(await win('files').isVisible());
- const start=hero.locator('.bar-start');await hit(start);await start.click();assert.match(await hero.locator('.replica-toast').innerText(),/app launcher/);
- assert.equal(await hero.locator('.replica-toast').isVisible(),true);
+ const start=hero.locator('.bar-start');await hit(start);await start.click();assert.match(await hero.locator('.cala-callout').innerText(),/app launcher/);
+ assert.equal(await hero.locator('.cala-callout').isVisible(),true);
  await hero.locator('[data-face=calendar]').click();assert.ok(await hero.locator('.flyout[data-panel=calendar]').isVisible());
- await page.setViewportSize({width:375,height:667});await reset();await bar('files').tap(); assert.equal(await front(),'files'); await hit(win('files'));
+ await page.setViewportSize({width:375,height:667});await reset();await bar('files').tap(); assert.ok(await hero.locator('.preview-panel').isVisible()); await bar('files').tap(); assert.equal(await front(),'files'); await hit(win('files'));
  await capture(375,'FB3-touch');
  assert.deepEqual(errors,[]);
- console.log(engine+' → Finder clic/tap/Enter, minimizar y restaurar mismo marco, lanzamiento Mail, reapertura Vista Previa, arrastre y zoom, foco tras cerrar, franja, Inicio, Calendario, hover inactivo');
+ console.log(engine+' → Finder clic/tap/Enter, minimizar y restaurar mismo marco, lanzamiento Mail, reapertura Vista Previa, arrastre y zoom, foco tras cerrar, franja, Inicio, Calendario, vista previa al pasar y toque doble');
 }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

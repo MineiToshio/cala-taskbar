@@ -22,7 +22,7 @@ symbols=set(re.findall(r"['\"]([\w.-]+)['\"]",code))
 used=static|literal|(symbols&en.keys())
 used|={'native.'+key for key in symbols if 'native.'+key in en}
 used|={'v9.'+key for key in symbols if 'v9.'+key in en}
-window_chunk=code.split('const windowSeed = {',1)[1].split('const sceneSeeds',1)[0]
+window_chunk=code.split('const windowSeed = {',1)[1].split('\n};',1)[0]
 used|={'v9.window.'+key for key in re.findall(r"\['[\w-]+','([\w-]+)'",window_chunk) if key!='documents'}
 used|={'v9.window.'+key for key in re.findall(r"cardTitle\('([\w-]+)'\)",code)}
 layouts=code.split('const layouts = [',1)[1].split('function layoutIcon',1)[0]
@@ -42,7 +42,12 @@ for key in en:
 inventory=(root/'INVENTORY-v8.md').read_text()
 v10={key for key in en if key.startswith('v10.')}
 assert all('`'+key+'`' in inventory for key in v10)
-print(f'EN={len(en)} ES={len(es)} estáticas={len(static)} V10={len(v10)}, 0 claves ausentes/huérfanas, 0 parámetros divergentes')
+v11={key for key in en if key.startswith('v11.')}
+assert all('`'+key+'`' in inventory for key in v11),sorted(key for key in v11 if '`'+key+'`' not in inventory)
+same={'v11.demoTag','v11.keyTab'}  # «Demo» and «Tab» read the same in Spanish
+for key in v11-same:
+    assert en[key]!=es[key],key
+print(f'EN={len(en)} ES={len(es)} estáticas={len(static)} V10={len(v10)} V11={len(v11)}, 0 claves ausentes/huérfanas, 0 parámetros divergentes')
 archive=(root/'archive/v9-index.html').read_text()
 assert '../assets/app-icons/' in archive
 assert '../assets/app-icons/' not in html
@@ -50,3 +55,6 @@ assert re.findall(r"[a-zA-Z]+:'([a-z]+)'",archive.split('const appIcons = {',1)[
 assets=re.findall(r"[a-zA-Z]+:'([a-z]+)'",archive.split('const appIcons = {',1)[1].split('};',1)[0])
 assert all((root/'archive'/'..'/'assets/app-icons'/f'{asset}.png').is_file() for asset in assets)
 print(f'v9-index: {len(assets)} iconos relativos y diccionario EN/ES embebido')
+archive10=(root/'archive/v10-index.html').read_text()
+assert '../assets/app-icons/' in archive10 and 'src="assets/app-icons/' not in archive10
+print('v10-index: iconos relativos a archive/ y diccionario EN/ES embebido')

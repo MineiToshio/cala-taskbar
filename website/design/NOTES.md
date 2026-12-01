@@ -2,6 +2,40 @@
 
 La [v9 archivada](archive/v9-index.html) conserva el estado de `b7cce95`. Sus PNG se resuelven desde `../assets/` y el diccionario sigue embebido.
 
+## Iteración v11
+
+Responde a FB11-1…7 (`owner-feedback-v10.md`) según `brief-v11.md`. La v10 está archivada en [archive/v10-index.html](archive/v10-index.html).
+
+| Punto | Cambio | Prueba |
+| --- | --- | --- |
+| FB11-1 Texto pequeño en una esquina | Banda centrada arriba. El H1 va en una línea (`clamp(52px, min(5,4vw, 9,5vh), 96px)`, × 0,86 en ES). La entradilla tiene un máximo de 60ch y los CTA miden 44 px. «Lecturas de ejemplo» va arriba a la derecha. | `v11-hero-frames.cjs`: banda, celda, pantalla y barra ±1 en 1280, 1440, 1920, 1024 y 390, en EN/ES y claro/oscuro. |
+| FB11-2 Demo solo en la mitad derecha | Pantalla a todo el ancho bajo la banda. Finder, Safari, Terminal y Notas cubren el 96 % del ancho. El cambio de ventanas, Zonas, el zoom y los paneles usan esa pantalla. | El mismo test: tras arrastrar cada ventana 600 px hacia arriba, el zoom y las 8 distribuciones de Zonas, ninguna ventana sube y los CTA siguen accesibles. |
+| FB11-3 Sin vistas previas | Hay vista previa en todas las barras con apps: hero, Barra, Opción + Tab y Zonas. El clic primero oculta la vista y luego actúa. En táctil, el primer toque abre la vista y el segundo actúa. | `v11-preview.cjs`: 60 ms, 4 px, centrado, puente, peek y vuelta, 250/350 ms y un clic. |
+| FB11-4 Widgets nunca usados | Visita de 4 pasos (unos 16,6 s). El paso 4 abre Calendario desde el reloj y luego CPU y memoria, pasando por Más si está allí. Tercera indicación al llegar: el reloj. | `v11-tour-widgets.cjs`, `tour-pace.cjs` (también a 2 fps y con pausa). |
+| FB11-5 Mensajes pequeños | Componente `.cala-callout`: panel nativo de 12 px de radio, glifo de 28 px, título de 14 px, etiqueta «Demo», cola hacia la causa, 4 s con pausa al pasar el puntero y Esc. Sustituye a los avisos y a las etiquetas de gesto. | `v11-callouts.cjs`: cola ±0 px, separación de 10 px y contraste de 13,4 y 16,8:1. |
+| FB11-6 Teclas poco visibles | Teclas claras de 60 px con rótulo debajo, centradas en la pantalla a 20 px de la barra, en todos los anchos. El selector se centra por encima de ellas. | `v11-keys.cjs`: contraste de 11,8:1 y ningún solape con el selector. El ⌥Tab real también se refleja. |
+| FB11-7 Funciones saturadas | Cada capítulo tiene título, una frase y «Ver demostración» sobre un escenario limpio de 12 px. Hay un solo aviso por capítulo, anclado al objeto que hay que usar, y barras reducidas. Se quitan rail, botones, casillas, «Probar» y tarjeta. | `v11-features.cjs`: resultados con ratón, toque y teclado, avisos que se ocultan y escenarios de 1240 y 343 px. |
+
+**Red team de v11 (OK con cambios)**
+
+| Problema | Cambio | Prueba |
+| --- | --- | --- |
+| 1. La vista previa seguía abierta por la barra | Ahora se cierra 0,3 s después de salir del icono, aunque el puntero siga en la barra. También se cierra con cualquier clic en la barra fuera de las apps. | `v11-preview.cjs`: abierta a 250 ms y cerrada a 360 ms. El clic en Inicio la cierra. |
+| 2. La indicación tapaba la vista previa | La indicación del hero se aparta mientras hay una vista previa o un panel abiertos y vuelve al cerrarse. Abrir un panel ya no cancela las indicaciones de Finder y de arrastre, solo la del reloj. | `v11-preview.cjs` |
+| 3. El aviso del capítulo 4 no estaba unido a Descargas | Ahora se abre bajo Descargas, dentro de Más, con la cola apuntando a ella. | `v11-features.cjs`: cola a ±1 px. |
+| 4. El capítulo 2 no cabía a 720 px | Escenarios de `min(600px, max(420px, 100svh − 300px))`. | `v11-features.cjs`: 674 px de 720. |
+| 5. El panel de CPU tapaba Documentos | Se cierra 1,2 s después de la tarjeta final (`tourPace.widgetClose`, contrato de 600 a 1500 ms). | `v11-tour-widgets.cjs` y mutación |
+| 6. Safari tocaba la barra a 720 px | En pantallas de menos de 420 px de alto, la proporción es 0,55 y hay un margen de 20 px. | `v11-hero-frames.cjs`: ninguna ventana a menos de 16 px de la barra. |
+
+**Desviaciones de v11**
+- **Avisos en la barra.** El brief pide el centro del aviso sobre Inicio ±2 px y el aviso entero dentro de la pantalla. Inicio está bajo el margen lateral de 24 px, así que las dos cosas no caben a la vez. Se cumple con la cola: apunta a la causa con ±2 px. Los avisos anclados a la barra se limitan de lado al escenario y en vertical a la pantalla. La indicación del reloj sigue la misma regla.
+- **Paso 2 de la visita.** Dos pulsaciones de Tab llevan a Terminal (v10).
+- **Nota de Zonas.** «Las Zonas están activadas en este ejemplo» queda como pie bajo el escenario, porque en reposo Notas ocupa la esquina inferior izquierda.
+- **Inicio en el hero.** Ya no lleva una etiqueta aparte: su aviso dice qué haría Cala.
+- **Barra del hero en el móvil.** Muestra Inicio, Finder, Safari, Unirse, CPU y memoria y el reloj, sin el chevrón de Más, para que quepan la app activa y el widget del paso 4. En táctil, el primer toque en una app abre su vista previa y el segundo actúa.
+- **Avisos durante Zonas.** Con la superposición de Zonas a la vista, la indicación del capítulo se aparta para no tapar el destino.
+- **Pruebas retiradas.** `hero-frames.cjs`, `features.cjs` y `features-fit.cjs` comprobaban la geometría y los controles de v10. Los sustituyen los `v11-*.cjs`.
+
 ## Pulido final de v10
 
 Segunda pasada del red team, con veredicto «OK con cambios». Se trabaja en `src/` y se prueba en `tests/`.
@@ -53,7 +87,7 @@ Responde a los tres informes de la v10: red team, auditoría y WebKit. Todo se r
 ## Decisiones provisionales de v10
 
 - **D1.** «Y no has puesto la…» · pendiente de decisión del owner. Se incluye el panel desplegable de Configuración → Bandeja. La celda de actualización queda reservada para la respuesta.
-- **D2.** El hero usa selección, arrastre y semáforos. Peek aparece en el capítulo Barra · pendiente de decisión del owner.
+- **D2.** El hero usa selección, arrastre y semáforos. Desde v11 su barra muestra también las vistas previas al pasar el puntero, como la app · resuelta por el owner (FB11-3).
 - **D3.** Configuración → Bandeja muestra el panel de contenido · pendiente de decisión del owner.
 - **D4.** Se incluye el fantasma y el pulso al abrir Correo. Movimiento reducido muestra directamente el resultado · pendiente de decisión del owner.
 - **D5.** «Widgets», con Tu día, Desarrollo, Tu Mac y Controles rápidos · pendiente de decisión del owner.
@@ -61,7 +95,8 @@ Responde a los tres informes de la v10: red team, auditoría y WebKit. Todo se r
 
 ## Desviaciones y escenografía
 
-- El hero usa una zona arrastrable que empieza a la derecha del copy en escritorio. El zoom y el encaje respetan esa zona. En móvil la zona ocupa el ancho del escritorio.
+- La pantalla del hero ocupa todo el ancho bajo la banda del texto: de 24 px a ancho − 24 px, desde 16 px bajo la banda hasta la barra. Ninguna ventana sube por encima de su borde superior. En móvil la pantalla es todo el escenario sobre la barra.
+- La altura de los paneles del hero se limita a esa pantalla (alto − 6 px, para no tocar nunca la celda de acciones). El contenido más alto se desplaza dentro del panel, como en la app en pantallas bajas. El brief da 334 px a 1280 × 720, y la fórmula `min(max(300, alto − 12), …)` daría 328. Se usa el tope de la celda, que da 334.
 - La pose inicial de Opción + Tab muestra la tecla Opción retenida. En la muestra, reabrir Vista Previa siempre crea una ventana. En Cala es una solicitud a la app.
 - Los semáforos, el arrastre y el zoom ilustran el escritorio de macOS. Cada semáforo tiene un blanco de 20 × 20 px con una separación de centros de 20 px. Se puede cerrar desde el selector con W, minimizar desde la barra o con M en el selector y ampliar con doble clic en el título.
 - Las reuniones, lecturas, archivos y montajes son datos de ejemplo. Las operaciones que salen del navegador se representan con su destino. La distribución de inicio para la bandeja es la de REF (7/7/3). Restablecer usa el orden de Cala y conserva el número de columnas.
@@ -312,6 +347,6 @@ python3 website/design/tests/verify-mutations.py
 (cd website/design && python3 -m http.server 8765) &   # then stop it with kill %1
 node website/design/tests/matrix.cjs http://localhost:8765/index.html chromium
 # other browser checks take the same `<url> <chromium|webkit> [screenshot-dir]` arguments:
-# tests/{features,features-fit,hero-frames,scroll,tour,tour-pace,widgets,windows,edges}.cjs
+# tests/{v11-hero-frames,v11-preview,v11-tour-widgets,v11-callouts,v11-keys,v11-features,scroll,tour,tour-pace,widgets,windows,edges}.cjs
 # tests/{depth,performance,references,v8-parity,baseline,webkit-locked}.cjs
 ```

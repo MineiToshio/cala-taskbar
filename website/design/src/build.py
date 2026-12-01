@@ -76,7 +76,6 @@ pair('v10.finderHint','Click Finder to bring Documents forward','Haz clic en Fin
 pair('v10.dragHint','Now drag it by its title','Ahora arrástrala por su título')
 pair('v10.inFront','{window} is in front','{window} está al frente')
 pair('v10.desktopVisible','Desktop is visible','El escritorio está visible')
-pair('v10.startToast',"In Cala this opens your Mac’s app launcher.",'En Cala, esto abre el lanzador de apps del Mac.')
 for key,en,es in [
  ('back','Back','Atrás'),('endTour','End tour','Terminar tour'),
  ('yourTurn','Your turn. Try another window.','Te toca. Prueba con otra ventana.'),
@@ -88,15 +87,10 @@ for key,en,es in [
  ('tourSnapped','Documents snapped to the right half','Documentos encajó en la mitad derecha')
 ]: pair('v10.'+key,en,es)
 for key,en,es in [
- ('trySafari','Point at Safari to see both windows.','Señala Safari para ver sus dos ventanas.'),
- ('tapSafari','Tap Safari to see both windows.','Toca Safari para ver sus dos ventanas.'),
- ('showWindows','Show Safari windows','Ver ventanas de Safari'),
  ('showDemo','Show demo','Ver demostración'),('stopDemo','Stop','Detener'),
  ('releaseOption','Release Option to pick the window','Suelta Opción para elegir la ventana'),
  ('chooseNext','Select the next window','Seleccionar la ventana siguiente'),
  ('zonesOn','Zones is turned on in this example.','Las Zonas están activadas en este ejemplo.'),
- ('snapLeft','Snap left','Encajar a la izquierda'),('snapRight','Snap right','Encajar a la derecha'),
- ('chooseZone','Choose a zone','Elegir zona'),('zoneLayouts','Zone layouts','Distribuciones de Zonas'),
  ('zoneNumber','Zone {index}','Zona {index}'),
  ('moveDownloadsBar','Move Downloads to the bar','Mover Descargas a la barra'),
  ('moveDownloadsMore','Move Downloads to More','Mover Descargas a Más')
@@ -113,7 +107,6 @@ for key,en,es in [
  ('showMore','Show in More','Mostrar en Más'),('fullSize','View at full size','Ver a tamaño real'),
  ('seeTray','See all Tray settings','Ver toda la configuración de Bandeja'),
  ('moveDiskMore','Move Disk to More','Mover Disco a Más'),
- ('meetingLink','In Cala this opens the meeting link.','En Cala, esto abre el enlace de la reunión.'),
  ('videoCall','Video call','Videollamada'),
  ('tagMail','Needs a mail account','Necesita una cuenta de correo'),
  ('tagTasks','Google account; not in every build','Cuenta de Google; no en todas las versiones'),
@@ -122,8 +115,32 @@ for key,en,es in [
  ('tagBattery','Macs with a battery','Macs con batería'),
  ('tagBrightness','If the display supports it','Si la pantalla lo permite')
 ]: pair('v10.'+key,en,es)
+for key,en,es in [
+ ('demoTag','Demo','Demo'),
+ ('startTitle','Opens your Mac’s app launcher','Abre el lanzador de apps del Mac'),
+ ('startBody','In Cala, Start opens Apps. This demo stays on the page.','En Cala, Inicio abre Apps. Esta demo se queda en la página.'),
+ ('opensTitle','Opens {app}','Abre {app}'),
+ ('opensBody','In Cala this opens {app} on your Mac.','En Cala, esto abre {app} en tu Mac.'),
+ ('joinTitle','Joins the call','Entra a la llamada'),
+ ('joinBody','In Cala this opens the meeting link and hides Join for this call.','En Cala, esto abre el enlace de la reunión y oculta Unirse para esta llamada.'),
+ ('settingsTitle','Opens {name} settings','Abre los ajustes de {name}'),
+ ('clockPrompt','Click the clock to see your calendar and next call','Haz clic en el reloj para ver tu calendario y tu próxima llamada'),
+ ('tourWidgets','Your tray opens widgets: your calendar, then CPU and memory.','La bandeja abre widgets: tu calendario y luego CPU y memoria.'),
+ ('calendarOpened','Calendar opened','Se abrió Calendario'),
+ ('systemOpened','CPU and memory opened','Se abrió CPU y memoria'),
+ ('keyOption','Option','Opción'),('keyTab','Tab','Tab'),('keyShift','Shift','Mayús'),
+ ('promptOptionTab','Press ⌥ Tab','Pulsa ⌥ Tab'),
+ ('promptZones','Hold Shift and drag Documents to a zone','Mantén Mayús y arrastra Documentos a una zona'),
+ ('promptZonesTouch','Tap Documents’ title, then a zone','Toca el título de Documentos y luego una zona'),
+ ('promptTray','Right-click Downloads → Move to bar','Haz clic derecho en Descargas → Mover a la barra'),
+ ('promptTrayTouch','Long-press Downloads → Move to bar','Mantén pulsado Descargas → Mover a la barra'),
+ ('taskbarCopy','Point at an app to see its windows, then click the one you want.','Señala una app para ver sus ventanas y haz clic en la que quieras.'),
+ ('switcherCopy','Hold Option and press Tab to see your windows as cards. Release to switch.','Mantén Opción y pulsa Tab para ver tus ventanas como tarjetas. Suelta para cambiar.'),
+ ('zonesCopy','Pick halves, thirds or your own layout for each display.','Elige mitades, tercios o tu propia distribución para cada pantalla.'),
+]: pair('v11.'+key,en,es)
+pair('v11.trySafari','Point at Safari to see both windows','Señala Safari para ver sus dos ventanas')
+pair('v11.tapSafari','Tap Safari to see both windows','Toca Safari para ver sus dos ventanas')
 pair('v10.subtask','Check the empty states','Revisar los estados vacíos')
-pair('v10.widgetSettingsToast','In Cala this opens {name} settings.','En Cala, esto abre la configuración de {name}.')
 pair('v9.meeting','Design review','Revisión de diseño')
 def brief_pair(key,english_start):
     m = re.search(r'^- EN: "('+re.escape(english_start)+r'[^\n]+)"\n- ES: "([^\n]+)"',brief,re.M)
@@ -288,9 +305,9 @@ script = open_code + (here/'panels.js').read_text() + (here/'scenes.js').read_te
 used = set(re.findall(r'data-i18n(?:-label)?="([^"]+)"',body))
 used |= set(re.findall(r"\bt\(['\"]([\w.-]+)['\"]\)",script))
 used |= set(re.findall(r"'(budgetFile|tripFile|receiptsFolder|calaImageFile|invoiceFile|demo\.resume|demo\.pause|files|notes|browser|terminal)'",script))
-used |= {key for key in entries['en'] if key.startswith(('native.','theme-','v9.widget.','v9.window.','v10.'))}
+used |= {key for key in entries['en'] if key.startswith(('native.','theme-','v9.widget.','v9.window.','v10.','v11.'))}
 used |= {'demo.window-close','demo.window-minimize','demo.window-maximize','demo.window-restore'}
-used |= {'v9.opens','v9.meeting','v9.workBlock'}
+used |= {'v9.meeting','v9.workBlock'}
 used -= {key for key in used if key.startswith('v9.widget.join.') or key=='v9.window.agenda'}
 assert not used - set(entries['en']), used-set(entries['en'])
 copy = {code:{key:entries[code][key] for key in sorted(used)} for code in entries}

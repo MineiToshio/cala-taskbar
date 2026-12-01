@@ -150,6 +150,7 @@ async function main() {
       timings: uiTiming, quota: quotaLimits, travel, travelSamples: [0,500,900,1500].map(travelTime),
       tones: [0,9,10,24,25,100].map(quotaTone),
       pace: typeof tourPace === 'object' ? {...tourPace} : null,
+      site: {callout: typeof calloutTiming === 'object' ? {...calloutTiming} : null, hud: typeof hudTiming === 'object' ? {...hudTiming} : null},
     }));
     {
       // Estimated from the tour's own pace constants: key taps last 160 ms, a press 120 + 90 ms, travel at most 750 ms.
@@ -159,8 +160,13 @@ async function main() {
         const tap = 160, press = 210, travelMax = live.travel.max;
         const switcher = pace.tabHold * 2 + tap + pace.release;
         const overlay = pace.glide + pace.hover;
+        const widgets = pace.read + 2 * (travelMax + press) + 2 * (pace.widgetRead || 0) + (pace.previewShow || 0);
         const total = pace.appear + 2 * pace.read + 2 * (travelMax + press) + 2 * pace.result + pace.optionDown + tap
-          + switcher + pace.grab + pace.pull + overlay + pace.snapped;
+          + switcher + pace.grab + pace.pull + overlay + pace.snapped + widgets;
+        required(pace.widgetRead >= floor.widget, 'lectura de cada widget del tour ≥ ' + floor.widget + ' ms, encontrada ' + pace.widgetRead);
+        required(pace.widgetClose >= contract.tourPace.widgetClose[0] && pace.widgetClose <= contract.tourPace.widgetClose[1],
+          'cierre del último widget tras la visita entre ' + contract.tourPace.widgetClose.join(' y ') + ' ms, encontrado ' + pace.widgetClose);
+        required(pace.previewShow >= floor.preview, 'vista previa visible en el paso 1 ≥ ' + floor.preview + ' ms, encontrada ' + pace.previewShow);
         required(switcher >= floor.switcher, 'selector visible ≥ ' + floor.switcher + ' ms, encontrado ' + switcher);
         required(overlay >= floor.overlay, 'Zonas visible antes del encaje ≥ ' + floor.overlay + ' ms, encontrado ' + overlay);
         required(pace.result >= floor.result && pace.snapped >= floor.snapped, 'pausa tras cada resultado ≥ 1 s');
@@ -200,6 +206,9 @@ async function main() {
       required(Boolean(probe) && near(probe.resumed, clock.pausedWait + clock.pause),
         'pausa del tour a ' + clock.fps + ' fps: esperados ' + (clock.pausedWait + clock.pause) + ' ms, medidos ' + JSON.stringify(probe?.resumed));
     }
+    for (const [group,want] of Object.entries(contract.siteTimings))
+      for (const [key,value] of Object.entries(want))
+        required(live.site[group]?.[key] === value, 'tiempo del sitio ' + group + '.' + key + ' esperado ' + value + ' encontrado ' + live.site[group]?.[key]);
     required(JSON.stringify(live.tones) === JSON.stringify(['critical','critical','attention','attention','ok','ok']), 'umbrales de cuota en ejecución');
     required(JSON.stringify(live.travelSamples) === '[320,425,605,750]', 'fórmula de recorrido del puntero');
     const joinCadence = await page.evaluate(() => {
