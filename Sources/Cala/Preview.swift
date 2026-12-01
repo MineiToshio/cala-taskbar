@@ -37,7 +37,7 @@ struct PreviewView: View {
                 }
             }
         }
-        .themedPanel()
+        .themedPopup()
         .fixedSize()
     }
 
@@ -116,13 +116,10 @@ final class PreviewController {
     private func makePanel() -> NSPanel {
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
-        panel.contentView = NSHostingView(rootView: PreviewView(pm: pm, run: run, onAction: { [weak self] in self?.hide() }))
+        panel.installPopupContent(NSHostingView(rootView: PreviewView(pm: pm, run: run, onAction: { [weak self] in self?.hide() })))
         return panel
     }
 
@@ -225,6 +222,7 @@ final class PreviewController {
 
     func contains(_ p: NSPoint) -> Bool {
         guard let panel, panel.isVisible else { return false }
+        // Keep the hover bridge across the gap to the bar. The native shadow is outside the panel frame.
         return panel.frame.insetBy(dx: -6, dy: -14).contains(p)
     }
 
@@ -248,6 +246,7 @@ final class PreviewController {
         pm.images = imgs
         place(panel, barTop: barTop, mouseX: mouseX, screen: screen)
         panel.orderFrontRegardless()
+        panel.refreshPopupShadow()
 
         // Live view: resolve the windows once, then keep re-capturing the visible ones while the preview is open.
         // Minimized windows cannot be drawn by macOS, so they keep their last thumbnail.

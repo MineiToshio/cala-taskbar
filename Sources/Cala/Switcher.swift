@@ -95,7 +95,7 @@ struct SwitcherView: View {
         .padding(14)
         .padding(.bottom, SwitcherLayout.footer)
         .overlay(alignment: .bottom) { SwitcherFooter(sm: sm).padding(.bottom, 10).padding(.horizontal, 14) }
-        .themedPanel(radius: 18)
+        .themedPopup()
         .fixedSize()
     }
 }
@@ -173,11 +173,10 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private func makePanel() -> NSPanel {
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
-        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.contentView = NSHostingView(rootView: SwitcherView(sm: sm))
+        panel.installPopupContent(NSHostingView(rootView: SwitcherView(sm: sm)))
         return panel
     }
 
@@ -513,6 +512,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         let f = sc.frame
         panel.setFrame(NSRect(x: f.midX - s.width / 2, y: f.midY - s.height / 2, width: s.width, height: s.height), display: true)
         panel.orderFrontRegardless()
+        panel.refreshPopupShadow()
     }
 
     /// Windows in most-recently-used order (on-screen z-order), then minimized / other ones.

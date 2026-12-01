@@ -140,7 +140,7 @@ struct FlyoutView: View {
         .frame(width: readingMail ? fm.mailReaderSize.width : paneWidth)
         .frame(minHeight: fm.kind == trayMail || fm.kind == trayMore ? 0 : fm.minHeight, alignment: .top)
         .flyoutControls()
-        .themedPanel()
+        .themedPopup()
         .fixedSize()
         .coordinateSpace(name: "flyout")
         .onPreferenceChange(FramesKey.self, perform: onTrayFrames)
@@ -377,12 +377,11 @@ final class FlyoutController {
             onTrayContextMenu(self, id, event)
             return true
         }
-        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
         panel.level = .statusBar; panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         host = NSHostingView(rootView: FlyoutView(fm: fm, model: model, onTrayFrames: { [weak self] in self?.trayFrames = $0 }))
-        panel.contentView = host
+        panel.installPopupContent(host)
         for name in [Notification.Name.flyoutRefit] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 // Several size changes in one pass measure the panel once.
@@ -418,7 +417,7 @@ final class FlyoutController {
     private func installMonitors() {
         guard globalMonitor == nil, localMonitor == nil else { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, !self.panel.frame.contains(NSEvent.mouseLocation) else { return }
+            guard let self, !PopupSurface.contains(NSEvent.mouseLocation, in: self.panel.frame) else { return }
             if PanelPolicy.pressClosesPanel(panelOpen: self.panel.isVisible, trackingContextMenu: MenuTracking.ownsInput(at: event.timestamp), .elsewhere) {
                 self.hide()
             }
@@ -427,7 +426,9 @@ final class FlyoutController {
             guard let self, self.panel.isVisible else { return e }
             let kind: PanelPolicy.Press
             // A popover opened from the panel (the task date picker) counts as the panel.
-            if e.window === self.panel || e.window?.parent === self.panel
+            if e.window === self.panel {
+                kind = PopupSurface.contains(e.screenLocation, in: self.panel.frame) ? .inPanel : .elsewhere
+            } else if e.window?.parent === self.panel
                 || e.window.map({ String(describing: type(of: $0)).contains("Popover") }) == true { kind = .inPanel }
             // The bars and the hover thumbnails (status-bar level panels): the bar's own handler toggles or switches panels.
             else if let w = e.window as? NSPanel, w.level == .statusBar { kind = .onBar }
@@ -502,6 +503,7 @@ final class FlyoutController {
         fm.moreMenuItem = nil
         fit()
         panel.makeKeyAndOrderFront(nil)
+        panel.refreshPopupShadow()
         installMonitors()
     }
 
@@ -536,6 +538,7 @@ final class FlyoutController {
             }
             fittedMailReader = readingMail
             panel.setFrame(r, display: true)
+            if panel.isVisible { panel.refreshPopupShadow() }
         }
     }
 

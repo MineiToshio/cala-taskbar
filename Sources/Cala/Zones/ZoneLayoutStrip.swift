@@ -307,9 +307,6 @@ final class ZoneToast {
         let frame = CGRect(x: (centerX - width / 2).rounded(), y: top - 8 - 30, width: width, height: 30)
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
@@ -318,13 +315,11 @@ final class ZoneToast {
         let background = NSVisualEffectView(frame: CGRect(origin: .zero, size: frame.size))
         background.material = .hudWindow
         background.state = .active
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 15
-        background.layer?.masksToBounds = true
         label.frame = CGRect(x: 14, y: (frame.height - 17) / 2, width: width - 28, height: 17)
         background.addSubview(label)
-        panel.contentView = background
+        panel.installPopupContent(background, radius: 15)
         panel.orderFrontRegardless()
+        panel.refreshPopupShadow()
         self.panel = panel
         timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in self?.close() }
     }

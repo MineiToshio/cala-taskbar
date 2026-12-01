@@ -229,12 +229,13 @@ struct ThemedPanel: ViewModifier {
     @Environment(\.colorScheme) private var systemScheme
     var radius: CGFloat = 18
     var theme: BarTheme?
+    var windowBacked = false
 
     func body(content: Content) -> some View {
         let t = theme ?? BarTheme.named(ConfigStore.shared.config.theme)
-        let shape = RoundedRectangle(cornerRadius: radius)
         let dark = t.dark ?? (systemScheme == .dark)
-        content
+        let shape = windowBacked ? PopupSurface.shape() : PopupSurface.shape(radius: radius)
+        let surface = content
             .background {
                 FlyoutStyle.surface(dark: dark)
                 if !t.colors.isEmpty {
@@ -242,9 +243,17 @@ struct ThemedPanel: ViewModifier {
                 }
             }
             .foregroundStyle(.primary)
-            .clipShape(shape)
             .overlay(shape.strokeBorder(dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08), lineWidth: 0.5))
-            .shadow(color: .black.opacity(dark ? 0.24 : 0.12), radius: 12, y: 4)
+            .clipShape(shape)
+        Group {
+            if windowBacked {
+                // AppKit derives the native shadow from the clipped surface alpha.
+                surface
+            } else {
+                surface
+                    .shadow(color: .black.opacity(dark ? 0.24 : 0.12), radius: 12, y: 4)
+            }
+        }
             .tint(t.accent)
             .environment(\.themeAccent, t.accent)
             .environment(\.colorScheme, t.dark.map { $0 ? .dark : .light } ?? systemScheme)
@@ -253,6 +262,9 @@ struct ThemedPanel: ViewModifier {
 extension View {
     func themedPanel(radius: CGFloat = 18, theme: BarTheme? = nil) -> some View {
         modifier(ThemedPanel(radius: radius, theme: theme))
+    }
+    func themedPopup() -> some View {
+        modifier(ThemedPanel(windowBacked: true))
     }
     func flyoutSection() -> some View { modifier(FlyoutSection()) }
     func flyoutControls() -> some View { modifier(FlyoutControls()) }
