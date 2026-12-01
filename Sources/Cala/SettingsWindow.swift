@@ -182,6 +182,40 @@ struct VisualEffect: NSViewRepresentable {
     func updateNSView(_ v: NSVisualEffectView, context: Context) { v.material = material }
 }
 
+extension View {
+    func settingsPointer() -> some View {
+        overlay {
+            SettingsPointerRegion().allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+}
+
+private struct SettingsPointerRegion: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeNSView(context: Context) -> Region {
+        let view = Region()
+        view.isEnabled = isEnabled
+        return view
+    }
+
+    func updateNSView(_ view: Region, context: Context) {
+        guard view.isEnabled != isEnabled else { return }
+        view.isEnabled = isEnabled
+        view.window?.invalidateCursorRects(for: view)
+    }
+
+    final class Region: NSView {
+        var isEnabled = true
+
+        override func resetCursorRects() {
+            if isEnabled { addCursorRect(visibleRect, cursor: .pointingHand) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var store: ConfigStore
     @ObservedObject var navigation: SettingsNavigation
@@ -211,7 +245,7 @@ struct SettingsView: View {
                 .navigationDestination(for: SettingsDetail.self) { detail in
                     ScrollView {
                         SettingsDetailPage(detail: detail, origin: navigation.selection.page, store: store,
-                                           back: { navigation.path.removeAll() })
+                                           back: { navigation.path.removeAll() }, open: navigation.select)
                             .padding(.horizontal, 28).padding(.top, 44).padding(.bottom, 28)
                     }
                     .navigationBarBackButtonHidden()

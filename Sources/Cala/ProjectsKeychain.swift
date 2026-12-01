@@ -17,17 +17,6 @@ enum ProjectsKeychain {
         ]
     }
 
-    static func hasToken(_ provider: ProjectsProvider) throws -> Bool {
-        var lookup = query(provider)
-        lookup[kSecReturnAttributes as String] = true
-        var result: CFTypeRef?
-        switch SecItemCopyMatching(lookup as CFDictionary, &result) {
-        case errSecSuccess: return true
-        case errSecItemNotFound: return false
-        default: throw ProjectsProblem.keychain
-        }
-    }
-
     static func token(_ provider: ProjectsProvider) throws -> String? {
         var lookup = query(provider)
         lookup[kSecReturnData as String] = true

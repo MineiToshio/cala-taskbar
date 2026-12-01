@@ -170,7 +170,7 @@ enum Snapshots {
         write(pane(.tray, modules: ModuleSet(bar: true, switcher: true, tray: false, zones: true)), "tray-off", width: 640)
         write(pane(.tray, modules: ModuleSet(bar: false, switcher: true, tray: true, zones: true)), "tray-bar-off", width: 640)
         func detail(_ page: SettingsDetail, origin: SettingsPane? = nil, modules: ModuleSet? = nil) -> some View {
-            SettingsDetailPage(detail: page, origin: origin ?? page.home, store: store, back: {})
+            SettingsDetailPage(detail: page, origin: origin ?? page.home, store: store, back: {}, open: { _ in })
                 .environment(\.settingsSnapshot, SettingsSnapshot(modules: modules ?? enabled, layouts: layouts, mail: mail))
                 .padding(34)
         }

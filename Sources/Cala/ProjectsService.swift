@@ -2,26 +2,18 @@ import AppKit
 import Combine
 import Foundation
 
-enum ProjectsConnection: Equatable, Sendable {
-    case checking, disconnected, saved, connected, partial([ProjectsScope: ProjectsProblem]), failed(ProjectsProblem)
-
-    var clearsData: Bool {
-        if case .failed(let problem) = self { return problem.invalidatesScope }
-        return self == .disconnected
-    }
-
-    var canDisconnect: Bool {
-        switch self {
-        case .saved, .connected, .partial, .failed: true
-        case .checking, .disconnected: false
-        }
-    }
-}
-
 enum ProjectsSource: String, CaseIterable, Identifiable {
     case github = "GitHub", vercel = "Vercel", sentry = "Sentry"
 
     var id: Self { self }
+
+    var provider: ProjectsProvider? {
+        switch self {
+        case .github: nil
+        case .vercel: .vercel
+        case .sentry: .sentry
+        }
+    }
 }
 
 @MainActor
@@ -40,6 +32,8 @@ final class ProjectsService: ObservableObject {
         ([display.updatedAt].compactMap { $0 } + providerReads.values).min()
     }
     @Published private(set) var connections: [ProjectsProvider: ProjectsConnection] = [:]
+    @Published private var settingsChecks: [ProjectsProvider: ProjectsConnection] = [:]
+    @Published private(set) var checkingTokens = Set<ProjectsProvider>()
     @Published private(set) var refreshing = false
     @Published private var providerReads: [ProjectsProvider: Date] = [:]
     private var pinned = Set<String>()
@@ -59,7 +53,7 @@ final class ProjectsService: ObservableObject {
             return now.timeIntervalSince(date) <= ProjectsCore.freshnessWindow ? .current : .stale
         }
 
-        if source == .github {
+        guard let provider = source.provider else {
             switch githubStatus {
             case .checking: return .loading
             case .missing, .signedOut, .failed: return .partial
@@ -68,9 +62,8 @@ final class ProjectsService: ObservableObject {
                 return freshness(display.updatedAt)
             }
         }
-        let provider: ProjectsProvider = source == .vercel ? .vercel : .sentry
         switch connection(provider) {
-        case .checking, .saved: return .loading
+        case .checking: return .loading
         case .disconnected: return .disconnected
         case .failed, .partial: return .partial
         case .connected: return freshness(providerReads[provider])
@@ -131,6 +124,7 @@ final class ProjectsService: ObservableObject {
         deployments.removeAll()
         sentry.removeAll()
         connections.removeAll()
+        settingsChecks.removeAll()
         providerReads.removeAll()
         pinned = []
         snoozes = [:]
@@ -250,22 +244,34 @@ final class ProjectsService: ObservableObject {
     }
 
     /// Settings can check setup even while the tray item is hidden.
-    func checkSettings(force: Bool) async {
+    func checkGitHubSettings(force: Bool = false) async {
         if store != nil {
-            if force { refresh() } else { panelOpened() }
+            if force || githubStatus == .failed(.network) || githubStatus == .failed(.timeout) { refresh() }
             return
         }
         let cachedGH = gh
         let worker = Task.detached(priority: .utility) {
             let path = ProjectsFetch.findGH(cached: cachedGH)
-            let github = ProjectsFetch.github(path)
-            return (path, github.status, ProjectsProvider.allCases.map { ($0, ProjectsFetch.saved($0)) })
+            return (path, ProjectsFetch.githubConnection(path))
         }
-        let (path, status, states) = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        let (path, status) = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
         guard !Task.isCancelled, store == nil else { return }
         gh = path
         display = Display(status: status)
-        for (provider, state) in states where connection(provider) == .checking { connections[provider] = state }
+    }
+
+    func settingsConnection(_ provider: ProjectsProvider) -> ProjectsConnection {
+        settingsChecks[provider] ?? connection(provider)
+    }
+
+    func checkTokenSettings(_ provider: ProjectsProvider, force: Bool = false) {
+        guard force || settingsConnection(provider).shouldProbeFromSettings(trayActive: store != nil) else { return }
+        guard !changingTokens.contains(provider), checkingTokens.insert(provider).inserted else { return }
+        Task {
+            let status = await ProjectsFetch.storedConnection(provider)
+            settingsChecks[provider] = status
+            checkingTokens.remove(provider)
+        }
     }
 
     func save(_ token: String?, for provider: ProjectsProvider) async throws {
@@ -273,12 +279,15 @@ final class ProjectsService: ObservableObject {
         if let token, token.isEmpty || token.contains(where: { $0.isWhitespace || $0.isNewline }) {
             throw ProjectsProblem.invalidToken
         }
-        guard changingTokens.insert(provider).inserted else { throw ProjectsProblem.keychain }
-        cancelRefresh()
+        guard !checkingTokens.contains(provider), changingTokens.insert(provider).inserted else {
+            throw ProjectsProblem.keychain
+        }
         defer {
             changingTokens.remove(provider)
             refresh()
         }
+        if let token { try await ProjectsFetch.validate(token, for: provider) }
+        cancelRefresh()
         try await Task.detached(priority: .userInitiated) { try ProjectsKeychain.save(token, for: provider) }.value
         switch provider {
         case .vercel:
@@ -289,7 +298,8 @@ final class ProjectsService: ObservableObject {
         case .sentry: sentry.removeAll()
         }
         providerReads.removeValue(forKey: provider)
-        connections[provider] = token == nil ? .disconnected : .saved
+        settingsChecks.removeValue(forKey: provider)
+        connections[provider] = token == nil ? .disconnected : .connected
         invalidateSnapshot()
     }
 
@@ -358,6 +368,8 @@ final class ProjectsService: ObservableObject {
     private func record(_ status: ProjectsConnection, for provider: ProjectsProvider) {
         if status == .connected { providerReads[provider] = Date() }
         else if status.clearsData { providerReads.removeValue(forKey: provider) }
+        // The panel refresh covers every configured scope. Settings also offers a smaller probe.
+        settingsChecks.removeValue(forKey: provider)
         connections[provider] = status
     }
 
@@ -459,6 +471,13 @@ private enum ProjectsFetch {
             .map(String.init).first { $0.hasPrefix("/") && files.isExecutableFile(atPath: $0) }
     }
 
+    static func githubConnection(_ path: String?) -> ProjectsGitHubStatus {
+        guard let path else { return .missing }
+        return ProjectsCore.gitHubConnection { arguments, includeErrors in
+            try command(path, arguments, includeErrors: includeErrors)
+        }
+    }
+
     static func github(_ path: String?) -> ProjectsGitHubRead {
         guard let path else { return ProjectsGitHubRead(status: .missing) }
         return ProjectsCore.refreshGitHub(now: Date()) { arguments, includeErrors in
@@ -522,9 +541,32 @@ private enum ProjectsFetch {
         }
     }
 
-    static func saved(_ provider: ProjectsProvider) -> ProjectsConnection {
-        do { return try ProjectsKeychain.hasToken(provider) ? .saved : .disconnected }
-        catch { return .failed(.keychain) }
+    static func storedConnection(_ provider: ProjectsProvider) async -> ProjectsConnection {
+        do {
+            try Task.checkCancellation()
+            guard let token = try ProjectsKeychain.token(provider) else { return .disconnected }
+            try await validate(token, for: provider)
+            return .connected
+        } catch {
+            return .failed(ProjectsProblem(error))
+        }
+    }
+
+    static func validate(_ token: String, for provider: ProjectsProvider) async throws {
+        do {
+            switch provider {
+            case .vercel:
+                _ = try await request(host: vercelHost, path: vercelTeamsPath,
+                                      query: [URLQueryItem(name: "limit", value: "1")], token: token)
+            case .sentry:
+                try await ProjectsCore.validateSentry { host, path, query in
+                    let (data, _) = try await request(host: host, path: path, query: query, token: token)
+                    return data
+                }
+            }
+        } catch {
+            throw ProjectsProblem(error)
+        }
     }
 
     private static func remote<Value: Sendable>(_ provider: ProjectsProvider,
@@ -537,7 +579,7 @@ private enum ProjectsFetch {
             return Remote(status: problems.isEmpty ? .connected : .partial(problems), data: value)
         } catch {
             let problem = ProjectsProblem(error)
-            return Remote(status: .failed(problem == .accessDenied ? .invalidToken : problem))
+            return Remote(status: .failed(problem))
         }
     }
 
@@ -589,14 +631,12 @@ private enum ProjectsFetch {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ProjectsProblem.response }
-        if http.statusCode == 401 { throw ProjectsProblem.invalidToken }
-        if http.statusCode == 403 { throw ProjectsProblem.accessDenied }
-        if http.statusCode == 404 { throw ProjectsProblem.notFound }
-        guard (200..<300).contains(http.statusCode) else { throw ProjectsProblem.response }
+        if let problem = ProjectsProblem.httpStatus(http.statusCode) { throw problem }
         return (data, http)
     }
 
     private static let vercelHost = "api.vercel.com"
+    private static let vercelTeamsPath = "/v2/teams"
 
     private static func vercel(_ token: String, github: Task<ProjectsGitHubRead, Never>) async throws -> ProjectsScopes<ProjectDeployment> {
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
@@ -607,7 +647,7 @@ private enum ProjectsFetch {
         repeat {
             var query = [URLQueryItem(name: "limit", value: "100")]
             if let until { query.append(URLQueryItem(name: "until", value: String(until))) }
-            let (data, _) = try await request(host: vercelHost, path: "/v2/teams", query: query, token: token)
+            let (data, _) = try await request(host: vercelHost, path: vercelTeamsPath, query: query, token: token)
             let page = try ProjectsCore.vercelTeams(data)
             for team in page.teams {
                 targets[ProjectsScope(id: team.id, label: team.slug ?? team.id)] = team.id
@@ -661,6 +701,8 @@ private enum ProjectsFetch {
                         result.items.append(timed)
                     }
                 } catch {
+                    let problem = ProjectsProblem(error)
+                    if problem.isTokenRejection { result.problem = problem }
                     // The list already confirms the failure. Core marks uncertain timing if no cached completion exists.
                 }
             }
@@ -678,7 +720,7 @@ private enum ProjectsFetch {
                 }
             }
             result.items += previews.items
-            result.problem = previews.problem
+            result.problem = result.problem ?? previews.problem
             return result
         }) { project, production in
             let query = scope + [URLQueryItem(name: "projectId", value: project)]
@@ -724,15 +766,15 @@ private enum ProjectsFetch {
 
     private static func sentry(_ token: String) async throws -> ProjectsScopes<ProjectSentry> {
         let orgs: [ProjectsSentryOrganization] = try await sentryPages(
-            host: "sentry.io", path: "/api/0/organizations/", token: token)
+            host: ProjectsSentryOrganization.host, path: ProjectsSentryOrganization.path, token: token)
         var targets: [ProjectsScope: ProjectsSentryOrganization] = [:]
         for org in orgs { targets[ProjectsScope(id: org.slug, label: org.slug)] = org }
         return await fetchScopes(targets) { org in
-            let base = "/api/0/organizations/\(org.slug)/"
+            let base = ProjectsSentryOrganization.path + org.slug + "/"
             async let projects: [ProjectsCore.SentryProject] = sentryPages(
                 host: org.regionHost, path: base + "projects/", token: token)
             async let issues: [ProjectsCore.SentryIssue] = sentryPages(
-                host: org.regionHost, path: base + "issues/", query: [
+                host: org.regionHost, path: org.issuesPath, query: [
                     URLQueryItem(name: "query", value: "is:unresolved firstSeen:-24h"),
                     URLQueryItem(name: "environment", value: "production"),
                     URLQueryItem(name: "statsPeriod", value: "24h"),

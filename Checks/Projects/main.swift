@@ -47,6 +47,55 @@ if CommandLine.arguments.dropFirst().first == "--github-live" {
     }
 }
 
+expect("Vercel and Sentry HTTP 401 and 403 both trigger token replacement guidance",
+       ProjectsProblem.httpStatus(401) == .invalidToken && ProjectsProblem.httpStatus(403) == .accessDenied
+       && [401, 403].allSatisfy { ProjectsProblem.httpStatus($0)?.isTokenRejection == true }
+       && [404, 429, 500].allSatisfy { ProjectsProblem.httpStatus($0)?.isTokenRejection == false }
+       && [200, 204].allSatisfy { ProjectsProblem.httpStatus($0) == nil })
+
+let validationOrgs = Data(#"[{"slug":"first","links":{"regionUrl":"https://de.sentry.io"}},{"slug":"second"}]"#.utf8)
+var sentryProbeRequests: [String] = []
+try await ProjectsCore.validateSentry { host, path, query in
+    sentryProbeRequests.append(host + path + query.map { "?\($0.name)=\($0.value ?? "")" }.joined())
+    return sentryProbeRequests.count == 1 ? validationOrgs : Data("[]".utf8)
+}
+expect("Sentry validation reads the first organization’s issues with limit one on its regional host",
+       sentryProbeRequests == ["sentry.io/api/0/organizations/", "de.sentry.io/api/0/organizations/first/issues/?limit=1"])
+
+func sentryProbeProblem(organizations: Data = validationOrgs, organizationProblem: ProjectsProblem? = nil,
+                        issuesProblem: ProjectsProblem? = nil) async -> ProjectsProblem? {
+    do {
+        try await ProjectsCore.validateSentry { _, path, _ in
+            if path == "/api/0/organizations/" {
+                if let organizationProblem { throw organizationProblem }
+                return organizations
+            }
+            if let issuesProblem { throw issuesProblem }
+            return Data("[]".utf8)
+        }
+        return nil
+    } catch {
+        return ProjectsProblem(error)
+    }
+}
+let organizationDenied = await sentryProbeProblem(organizationProblem: .accessDenied)
+let issuesDenied = await sentryProbeProblem(issuesProblem: .accessDenied)
+let issuesUnauthorized = await sentryProbeProblem(issuesProblem: .invalidToken)
+let noOrganizations = await sentryProbeProblem(organizations: Data("[]".utf8), issuesProblem: .network)
+let issuesOffline = await sentryProbeProblem(issuesProblem: .network)
+expect("Sentry validation distinguishes org:read, event:read, no organizations and transport failures",
+       organizationDenied == .sentryPermission(.organization) && issuesDenied == .sentryPermission(.events)
+       && issuesUnauthorized == .sentryPermission(.events)
+       && noOrganizations == .sentryNoOrganizations && issuesOffline == .network)
+expect("Reopening Integrations retries transient token failures with or without the tray",
+       [false, true].allSatisfy { trayActive in
+           ProjectsConnection.failed(.timeout).shouldProbeFromSettings(trayActive: trayActive)
+           && ProjectsConnection.failed(.network).shouldProbeFromSettings(trayActive: trayActive)
+           && !ProjectsConnection.failed(.invalidToken).shouldProbeFromSettings(trayActive: trayActive)
+           && !ProjectsConnection.connected.shouldProbeFromSettings(trayActive: trayActive)
+       } && ProjectsConnection.checking.shouldProbeFromSettings(trayActive: false)
+       && !ProjectsConnection.checking.shouldProbeFromSettings(trayActive: true))
+
 let githubJSON = """
 {
   "data": {
@@ -414,6 +463,35 @@ let legacySignedOut = ProjectsCore.refreshGitHub(now: now) { arguments, _ in
 expect("Older GitHub CLI versions verify viewer and still load the repositories",
        legacyCommands.count == 3 && legacyCommands[1].contains("query={ viewer { login } }")
        && legacyUser.status == .connected("sam") && legacyUser.data?.own.count == 4 && legacySignedOut.status == .signedOut)
+
+var settingsCommands: [[String]] = []
+let settingsGitHub = ProjectsCore.gitHubConnection { arguments, _ in
+    settingsCommands.append(arguments)
+    return arguments.first == "auth" ? (0, Data()) : (0, Data(#"{"data":{"viewer":{"login":"sam"}}}"#.utf8))
+}
+func gitHubStatusError(_ message: String) -> ProjectsGitHubStatus {
+    ProjectsCore.gitHubConnection { _, _ in (1, Data(message.utf8)) }
+}
+let settingsSignedOut = gitHubStatusError("You are not logged into any accounts on github.com")
+expect("GitHub integration checks sign-in and viewer without loading projects",
+       settingsGitHub == .connected("sam") && settingsSignedOut == .signedOut
+       && settingsCommands.count == 2 && settingsCommands[1].contains("query={ viewer { login } }"))
+
+let genericAuthError = "The token in keyring is invalid."
+expect("GitHub connection distinguishes rejected credentials, network errors and timeouts",
+       gitHubStatusError(genericAuthError + "\n- Error: HTTP 401: Bad credentials") == .signedOut
+       && gitHubStatusError(genericAuthError + "\n- Error: dial tcp: lookup api.github.com: no such host") == .failed(.network)
+       && gitHubStatusError(genericAuthError + "\n- Error: HTTP 503: Service Unavailable") == .failed(.network)
+       && gitHubStatusError("Timeout trying to log in to github.com") == .failed(.timeout)
+       && gitHubStatusError("") == .failed(.network))
+let legacyRejected = ProjectsCore.gitHubConnection { arguments, _ in
+    (1, Data((arguments.first == "auth" ? genericAuthError : "gh: Bad credentials (HTTP 401)").utf8))
+}
+let legacyOffline = ProjectsCore.gitHubConnection { arguments, _ in
+    (1, Data((arguments.first == "auth" ? genericAuthError : "dial tcp: connection refused").utf8))
+}
+expect("GitHub CLI legacy generic failures verify the credential before marking it rejected",
+       legacyRejected == .signedOut && legacyOffline == .failed(.network))
 
 let day: TimeInterval = 86_400
 

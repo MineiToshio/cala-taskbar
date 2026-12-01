@@ -136,10 +136,14 @@ struct ProjectsSentryOrganization: Decodable, Sendable {
     let slug: String
     let links: Links?
 
+    static let host = "sentry.io"
+    static let path = "/api/0/organizations/"
+    var issuesPath: String { Self.path + slug + "/issues/" }
+
     var regionHost: String {
         guard let url = ProjectsCore.webURL(links?.regionUrl), url.scheme == "https",
-              let host = url.host?.lowercased(), host == "sentry.io" || host.hasSuffix(".sentry.io") else {
-            return "sentry.io"
+              let host = url.host?.lowercased(), host == Self.host || host.hasSuffix("." + Self.host) else {
+            return Self.host
         }
         return host
     }
@@ -280,10 +284,64 @@ struct ProjectsSnapshotCache: Sendable {
     }
 }
 
-enum ProjectsProblem: Error, Equatable, Sendable {
-    case invalidToken, accessDenied, notFound, keychain, timeout, network, response
+enum ProjectsConnection: Equatable, Sendable {
+    case checking, disconnected, connected, partial([ProjectsScope: ProjectsProblem]), failed(ProjectsProblem)
 
-    var invalidatesScope: Bool { self == .accessDenied || self == .invalidToken || self == .notFound }
+    var clearsData: Bool {
+        if case .failed(let problem) = self { return problem.invalidatesScope }
+        return self == .disconnected
+    }
+
+    var hasTokenRejection: Bool {
+        switch self {
+        case .failed(let problem): problem.isTokenRejection
+        case .partial(let problems): problems.values.contains(where: \.isTokenRejection)
+        default: false
+        }
+    }
+
+    func shouldProbeFromSettings(trayActive: Bool) -> Bool {
+        switch self {
+        case .checking: !trayActive
+        case .failed(.network), .failed(.timeout): true
+        default: false
+        }
+    }
+
+    var canDisconnect: Bool {
+        switch self {
+        case .connected, .partial, .failed: true
+        case .checking, .disconnected: false
+        }
+    }
+}
+
+enum ProjectsProblem: Error, Equatable, Sendable {
+    enum SentryPermission: String, Sendable {
+        case organization = "org:read"
+        case events = "event:read"
+    }
+
+    case invalidToken, accessDenied, notFound, keychain, timeout, network, response
+    case sentryPermission(SentryPermission), sentryNoOrganizations
+
+    static func httpStatus(_ code: Int) -> Self? {
+        switch code {
+        case 200..<300: nil
+        case 401: .invalidToken
+        case 403: .accessDenied
+        case 404: .notFound
+        default: .response
+        }
+    }
+
+    var isTokenRejection: Bool {
+        switch self {
+        case .invalidToken, .accessDenied, .sentryPermission: true
+        default: false
+        }
+    }
+    var invalidatesScope: Bool { isTokenRejection || self == .notFound }
 
     init(_ error: Error) {
         if let problem = error as? ProjectsProblem { self = problem }
@@ -776,22 +834,47 @@ enum ProjectsCore {
     private static let viewerArguments = ["api", "graphql", "--hostname", "github.com", "-f", "query={ viewer { login } }"]
     typealias GitHubCommand = ([String], Bool) throws -> (status: Int32, data: Data)
 
-    static func refreshGitHub(now: Date, command: @escaping GitHubCommand) -> ProjectsGitHubRead {
-        func viewer() throws -> String {
-            let response = try command(viewerArguments, false)
-            if response.status == 4 { throw ProjectsProblem.invalidToken }
-            guard response.status == 0 else { throw ProjectsProblem.network }
-            return try githubPage(response.data).viewer.login
+    private static func gitHubViewer(_ command: GitHubCommand) throws -> String {
+        let response = try command(viewerArguments, true)
+        guard response.status == 0 else {
+            throw gitHubAuthFailure(response, message: String(decoding: response.data, as: UTF8.self).lowercased())
         }
+        return try githubPage(response.data).viewer.login
+    }
 
-        do {
-            let auth = try command(["auth", "status", "--active", "--hostname", "github.com"], true)
-            if auth.status != 0 {
-                let message = String(decoding: auth.data, as: UTF8.self)
-                guard message.contains("unknown flag: --active") else { return ProjectsGitHubRead(status: .signedOut) }
-                _ = try viewer()
-            }
-        } catch let problem as ProjectsProblem where problem == .invalidToken {
+    private static func gitHubAuthFailure(_ response: (status: Int32, data: Data), message: String) -> ProjectsProblem {
+        if response.status == 4 || message.contains("you are not logged into")
+            || message.contains("http 401:") || message.contains("bad credentials")
+            || (message.contains("refresh token for ") && message.contains("was rejected")) {
+            return .invalidToken
+        }
+        if message.contains("timeout") || message.contains("timed out") { return .timeout }
+        return .network
+    }
+
+    private static func checkGitHubAuth(_ command: GitHubCommand) throws -> String? {
+        let auth = try command(["auth", "status", "--active", "--hostname", "github.com"], true)
+        guard auth.status != 0 else { return nil }
+        let message = String(decoding: auth.data, as: UTF8.self).lowercased()
+        let problem = gitHubAuthFailure(auth, message: message)
+        // Older gh versions can hide the underlying error behind a generic "invalid" message.
+        if message.contains("unknown flag: --active")
+            || (problem == .network && message.contains("the token in ") && message.contains(" is invalid.")
+                && !message.contains("- error:")) {
+            return try gitHubViewer(command)
+        }
+        throw problem
+    }
+
+    static func gitHubConnection(_ command: GitHubCommand) -> ProjectsGitHubStatus {
+        do { return .connected(try checkGitHubAuth(command) ?? gitHubViewer(command)) }
+        catch let problem as ProjectsProblem where problem == .invalidToken { return .signedOut }
+        catch { return .failed(ProjectsProblem(error)) }
+    }
+
+    static func refreshGitHub(now: Date, command: @escaping GitHubCommand) -> ProjectsGitHubRead {
+        do { _ = try checkGitHubAuth(command) }
+        catch let problem as ProjectsProblem where problem == .invalidToken {
             return ProjectsGitHubRead(status: .signedOut)
         } catch {
             return ProjectsGitHubRead(status: .failed(ProjectsProblem(error)))
@@ -805,7 +888,7 @@ enum ProjectsCore {
             }
             return ProjectsGitHubRead(status: .connected(data.login), data: data, startedAt: now)
         } catch {
-            return ProjectsGitHubRead(status: .failed(ProjectsProblem(error)), verifiedLogin: try? viewer())
+            return ProjectsGitHubRead(status: .failed(ProjectsProblem(error)), verifiedLogin: try? gitHubViewer(command))
         }
     }
 
@@ -1047,7 +1130,7 @@ enum ProjectsCore {
                 result.items += items
             } catch {
                 let problem = ProjectsProblem(error)
-                result.problem = result.problem ?? problem
+                if result.problem == nil || problem.isTokenRejection { result.problem = problem }
                 failures += 1
                 if problem == .timeout || problem.invalidatesScope || failures >= 2 || Task.isCancelled { break }
             }
@@ -1075,7 +1158,10 @@ enum ProjectsCore {
                             var result = await supplement(project, latestDeploymentObservations(recentByProject[project, default: []] + production))
                             if recentByProject[project] == nil {
                                 do { result.items.insert(contentsOf: try await fetch(project, false), at: 0) }
-                                catch { result.problem = result.problem ?? ProjectsProblem(error) }
+                                catch {
+                                    let problem = ProjectsProblem(error)
+                                    if result.problem == nil || problem.isTokenRejection { result.problem = problem }
+                                }
                             }
                             return (project, production + result.items, result.problem, true)
                         } catch {
@@ -1094,6 +1180,24 @@ enum ProjectsCore {
         let all = latestDeploymentObservations(recent.filter { !inaccessible.contains($0.projectID) } + results)
         let outcome: ProjectsScopes<ProjectDeployment>.Outcome = failures.isEmpty ? .loaded(all) : .partial(all, failures)
         return ProjectsVercelScopeRead(outcome: outcome, completeProjects: complete)
+    }
+
+    static func validateSentry(read: (String, String, [URLQueryItem]) async throws -> Data) async throws {
+        let data: Data
+        do {
+            data = try await read(ProjectsSentryOrganization.host, ProjectsSentryOrganization.path, [])
+        } catch ProjectsProblem.accessDenied {
+            throw ProjectsProblem.sentryPermission(.organization)
+        }
+        guard let first = try sentryPage(data, as: ProjectsSentryOrganization.self).first else {
+            throw ProjectsProblem.sentryNoOrganizations
+        }
+        do {
+            let issues = try await read(first.regionHost, first.issuesPath, [URLQueryItem(name: "limit", value: "1")])
+            _ = try sentryPage(issues, as: SentryIssue.self)
+        } catch let problem as ProjectsProblem where problem.isTokenRejection {
+            throw ProjectsProblem.sentryPermission(.events)
+        }
     }
 
     struct SentryProject: Decodable, Sendable {

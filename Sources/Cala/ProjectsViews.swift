@@ -2,6 +2,11 @@ import SwiftUI
 import AppKit
 
 extension ProjectsProblem {
+    static var tokenRejectionText: String {
+        tx("Invalid or expired token, or missing permissions. Review the steps below.",
+           "Token inválido, caducado o sin permisos. Revisa los pasos de abajo.")
+    }
+
     var text: String {
         switch self {
         case .invalidToken: tx("invalid token", "token inválido")
@@ -11,6 +16,12 @@ extension ProjectsProblem {
         case .timeout: tx("request timed out", "se agotó el tiempo de espera")
         case .network: tx("couldn’t connect", "no se pudo conectar")
         case .response: tx("couldn’t load data", "no se pudieron cargar los datos")
+        case .sentryPermission(let permission):
+            tx("Sentry refused the read. Check that the token has \(permission.rawValue).",
+               "Sentry rechazó la lectura. Comprueba que el token tenga el permiso \(permission.rawValue).")
+        case .sentryNoOrganizations:
+            tx("Sentry returned no organizations. Use a token from an account with access to an organization.",
+               "Sentry no devolvió ninguna organización. Usa un token de una cuenta con acceso a una organización.")
         }
     }
 }
@@ -685,6 +696,12 @@ struct ProjectsPane: View {
                     let state = service.sourceState(source, now: now)
                     if state == .stale || state == .partial {
                         Text(sourceMessage(source, state: state)).font(.system(size: 11)).foregroundStyle(secondary)
+                        if let provider = source.provider, service.connection(provider).hasTokenRejection {
+                            action(tx("Open Integrations", "Abrir Integraciones"), "puzzlepiece.extension", primary: true) {
+                                NotificationCenter.default.post(name: .flyoutHide, object: nil)
+                                SettingsWindowController.shared.show(detail: provider == .vercel ? .vercel : .sentry)
+                            }
+                        }
                     }
                 }
                 if service.snapshot.uncertainProductionTiming {
@@ -695,7 +712,10 @@ struct ProjectsPane: View {
                     Text("brew install gh").font(.system(size: 10.5, design: .monospaced)).textSelection(.enabled)
                 }
                 if service.githubStatus == .missing || service.githubStatus == .signedOut {
-                    Text("gh auth login").font(.system(size: 10.5, design: .monospaced)).textSelection(.enabled)
+                    action(tx("Set up GitHub", "Configurar GitHub"), "puzzlepiece.extension", primary: true) {
+                        NotificationCenter.default.post(name: .flyoutHide, object: nil)
+                        SettingsWindowController.shared.show(detail: .github)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(8)
@@ -714,8 +734,15 @@ struct ProjectsPane: View {
             default: return tx("GitHub · some results are missing", "GitHub · faltan algunos resultados")
             }
         case .vercel, .sentry:
-            let provider: ProjectsProvider = source == .vercel ? .vercel : .sentry
-            return service.connection(provider).errorText(for: provider) ?? source.rawValue
+            guard let provider = source.provider else { return source.rawValue }
+            let connection = service.connection(provider)
+            if connection.hasTokenRejection {
+                if case .failed = connection {
+                    return tx("The \(provider.name) token stopped working.", "El token de \(provider.name) dejó de funcionar.")
+                }
+                return tx("The \(provider.name) token was rejected for some reads.", "El token de \(provider.name) fue rechazado en algunas lecturas.")
+            }
+            return connection.errorText(for: provider) ?? source.rawValue
         }
     }
 

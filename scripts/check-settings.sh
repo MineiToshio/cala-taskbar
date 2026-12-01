@@ -81,6 +81,19 @@ for file in settings:
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
 print("PASS settings audit: 67/67 keys (48 Settings, 5 other UI, 14 internal)")
+details = (root / "Settings/SettingsDetails.swift").read_text()
+integrations = re.search(r"static let integrations: \[Self\] = \[([^]]+)\]", details)
+expected_integrations = {"mail", "tasks", "calendar", "usage", "github", "vercel", "sentry"}
+entries = re.findall(r"\.(\w+)", integrations[1]) if integrations else []
+if len(entries) != len(expected_integrations) or set(entries) != expected_integrations:
+    fail("expected distinct GitHub, Vercel and Sentry entries alongside existing integrations")
+home = details.split("var home: SettingsPane", 1)[1].split("var title:", 1)[0]
+routes = {pane: set(re.findall(r"\.(\w+)", cases))
+          for cases, pane in re.findall(r"case ([^:]+): \.(\w+)", home)}
+if routes.get("integrations") != expected_integrations or "projects" not in routes.get("tray", set()):
+    fail("integration details must return to Integrations and Projects must stay under Tray")
+print("PASS settings audit: 7 integration detail routes")
+
 PY
 
 plan=Sources/Cala/TrayServicePlan.swift

@@ -1,15 +1,16 @@
+import AppKit
 import SwiftUI
 
 enum SettingsDetail: String, Identifiable {
-    case cpuMemory, disk, projects, mail, tasks, calendar, usage
+    case cpuMemory, disk, projects, mail, tasks, calendar, usage, github, vercel, sentry
 
-    static let integrations: [Self] = [.mail, .tasks, .calendar, .usage]
+    static let integrations: [Self] = [.mail, .tasks, .calendar, .usage, .github, .vercel, .sentry]
     var id: String { rawValue }
 
     var home: SettingsPane {
         switch self {
         case .cpuMemory, .disk, .projects: .tray
-        case .mail, .tasks, .calendar, .usage: .integrations
+        case .mail, .tasks, .calendar, .usage, .github, .vercel, .sentry: .integrations
         }
     }
 
@@ -22,6 +23,9 @@ enum SettingsDetail: String, Identifiable {
         case .tasks: tx("Tasks", "Tareas")
         case .calendar: tx("Calendar", "Calendario")
         case .usage: TrayItems.usage.title
+        case .github: ProjectsSource.github.rawValue
+        case .vercel: ProjectsProvider.vercel.name
+        case .sentry: ProjectsProvider.sentry.name
         }
     }
 
@@ -34,6 +38,17 @@ enum SettingsDetail: String, Identifiable {
         case .tasks: "checklist"
         case .calendar: "calendar"
         case .usage: TrayItems.usage.symbol
+        case .github: "chevron.left.forwardslash.chevron.right"
+        case .vercel: "triangle.fill"
+        case .sentry: "exclamationmark.triangle"
+        }
+    }
+
+    var projectsProvider: ProjectsProvider? {
+        switch self {
+        case .vercel: .vercel
+        case .sentry: .sentry
+        default: nil
         }
     }
 
@@ -43,6 +58,9 @@ enum SettingsDetail: String, Identifiable {
         case .tasks: tx("Google Tasks lists in the tray", "Listas de Google Tasks en la bandeja")
         case .calendar: tx("Upcoming events in the taskbar clock", "Próximos eventos en el reloj de la barra")
         case .usage: tx("Local sessions and quota alerts", "Sesiones locales y alertas de cuota")
+        case .github: tx("GitHub CLI session", "Sesión de GitHub CLI")
+        case .vercel: tx("Deployments", "Despliegues")
+        case .sentry: tx("Production issues", "Incidencias de producción")
         case .cpuMemory, .disk, .projects: ""
         }
     }
@@ -59,13 +77,15 @@ enum SettingsDetail: String, Identifiable {
             tx("Upcoming events from the calendars in the taskbar clock.", "Próximos eventos de los calendarios del reloj de la barra de tareas.")
         case .usage:
             tx("Claude and Codex plan usage in one tray control.", "El uso de tus planes de Claude y Codex en un solo control de la bandeja.")
-        case .cpuMemory, .disk, .projects: nil
+        case .cpuMemory, .disk, .projects, .github, .vercel, .sentry: nil
         }
     }
 }
 
 struct IntegrationsPane: View {
     let open: (SettingsDetail) -> Void
+    @ObservedObject private var projects = ProjectsService.shared
+    @Environment(\.settingsSnapshot) private var snapshot
 
     var body: some View {
         Card {
@@ -76,7 +96,8 @@ struct IntegrationsPane: View {
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(detail.title).font(.system(size: 13, weight: .medium))
-                            Text(detail.integrationDescription).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            Text(caption(for: detail)).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                         Spacer(minLength: 8)
                         SettingsDetailChevron()
@@ -87,11 +108,36 @@ struct IntegrationsPane: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .settingsPointer()
+                .accessibilityValue(caption(for: detail))
                 .overlay(alignment: .top) {
                     if detail != .mail { RowDivider().allowsHitTesting(false) }
                 }
             }
         }
+        .task {
+            guard snapshot == nil else { return }
+            checkTokens()
+            await projects.checkGitHubSettings()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            guard snapshot == nil, notification.object as? NSWindow === SettingsWindowController.shared.window else { return }
+            checkTokens()
+        }
+    }
+
+    private func checkTokens() {
+        for provider in ProjectsProvider.allCases { projects.checkTokenSettings(provider) }
+    }
+
+    private func caption(for detail: SettingsDetail) -> String {
+        if snapshot == nil {
+            if detail == .github { return projects.githubStatus.settingsText }
+            if let provider = detail.projectsProvider {
+                return projects.settingsConnection(provider).settingsText(for: provider)
+            }
+        }
+        return detail.integrationDescription
     }
 }
 
@@ -100,6 +146,7 @@ struct SettingsDetailPage: View {
     let origin: SettingsPane
     @ObservedObject var store: ConfigStore
     let back: () -> Void
+    let open: (SettingsPane) -> Void
     @Environment(\.settingsSnapshot) private var snapshot
 
     var body: some View {
@@ -107,6 +154,7 @@ struct SettingsDetailPage: View {
         VStack(alignment: .leading, spacing: 22) {
             Button(action: back) { Label(origin.title, systemImage: "chevron.left") }
                 .buttonStyle(.link)
+                .settingsPointer()
                 .accessibilityLabel(tx("Back to \(origin.title)", "Volver a \(origin.title)"))
             VStack(alignment: .leading, spacing: 4) {
                 Text(detail.title).font(.system(size: 28, weight: .bold)).accessibilityAddTraits(.isHeader)
@@ -129,11 +177,14 @@ struct SettingsDetailPage: View {
         switch detail {
         case .cpuMemory: CPUSettingsPane(store: store)
         case .disk: Card { DiskFolderSettings(store: store).padding(16) }
-        case .projects: ProjectsSettingsPane(store: store)
+        case .projects: ProjectsSettingsPane(store: store, openIntegrations: { open(.integrations) })
         case .mail: MailSettingsPane(service: snapshot?.mail ?? MailService.shared)
         case .tasks: TasksSettingsPane(service: TasksService.shared)
         case .calendar: CalendarSettingsPane(store: store)
         case .usage: UsageSettingsPane(store: store)
+        case .github: ProjectsGitHubSettings()
+        case .vercel: ProjectsTokenSettings(provider: .vercel)
+        case .sentry: ProjectsTokenSettings(provider: .sentry)
         }
     }
 }
