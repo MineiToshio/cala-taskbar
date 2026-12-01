@@ -2,6 +2,8 @@
 
 **Estado de aprobación:** v12 aprobada por el owner el 2026-12-01.
 
+See [Owner decisions (2026-12-01)](HANDOFF.md#owner-decisions-2026-12-01) for the final implementation and launch decisions.
+
 [HANDOFF.md](HANDOFF.md) recoge el alcance vigente y los pendientes para implementar la web. Las secciones por ronda conservan el historial, incluidos los resultados y los comandos de versiones anteriores. «How to build and test» documenta el generador v12 y el punto de partida de sus pruebas versionadas.
 
 La [v11 archivada](archive/v11-index.html) conserva `f62d044`. La [v9 archivada](archive/v9-index.html) conserva el estado de `b7cce95`. Sus PNG se resuelven desde `../assets/` y el diccionario sigue embebido.

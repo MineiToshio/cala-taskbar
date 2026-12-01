@@ -2,6 +2,21 @@
 
 **Owner approval · v12 · 2026-12-01.** The approved prototype is [index.html](index.html) as of `79c6217`, including `14b6cca` and `42cdd0e`. The [archived baseline](archive/v12-approved-index.html) keeps that version with its icon path relative to `archive/`. Use this handoff for implementation. [DESIGN.md](DESIGN.md) records the visual system by round, [NOTES.md](NOTES.md) records iteration history and decisions, and [INVENTORY-v8.md](INVENTORY-v8.md#13-filas-v9) contains claim and behavior evidence through v12. Use the live v12 when an earlier description differs.
 
+## Owner decisions (2026-12-01)
+
+- **Icons (D6).** Replace the Apple, Chrome and Slack app icons with original icons for fictional apps. Keep the same sizes and make the new icons recognizable and polished.
+- **Domain and sharing.** Publish at `https://cala.pandatrack.app/`. The mobile “Copy link” button copies the website URL.
+- **Download and version.** Keep the app version off the site. The Download button uses a stable GitHub latest-release URL that fetches the latest DMG. Releases need no site update for the download. Update replicas and features manually.
+- **Release flow.** During implementation, add a release-script reminder to “review the website” when release notes contain user-visible changes.
+- **Download verification.** Before launch, test the exact public DMG on clean Macs running macOS 14 and macOS 15 or later. Confirm the public build includes `CALA_SENTRY_DSN`. A successful build alone does not confirm this since [release.sh](../../scripts/release.sh#L163) only warns when it is missing. Write the install steps from what you observe.
+- **Google Tasks and Calendar.** Prepare launch copy and demos for approved Google OAuth access. Cala is being submitted for verification. Have the site ready to launch as soon as Google approves it. Publish Privacy and Terms on the verified domain and link both from the homepage for verification.
+- **Error reports.** Say on the site that Cala sends reports only to Sentry and only when the user presses “Report a problem”. [Telemetry.swift](../../Sources/Cala/Telemetry.swift#L3-L5)
+- **Accessibility.** Complete a full VoiceOver, keyboard and real-device pass before publishing.
+- **Analytics.** Use a separate PostHog project or key for the website. The Cala app has no analytics. Use cookieless `persistence: "memory"` with no cookie banner and set `person_profiles: "identified_only"`. Turn off session recording and autocapture. Track only pageviews, referrer and Download clicks. Send events to the US host through a first-party `/ingest` proxy, following PandaTrack’s `next.config.ts:47–52` and `src/instrumentation-client.ts:51–58`.
+- **Legal pages.** Publish a Privacy Policy at `/en/privacy` and `/es/privacidad` and short Terms at `/en/terms` and `/es/terminos`. Link both pages from the homepage and footer in each language. Use PandaTrack as the controller and `hello@pandatrack.app` as the contact (PandaTrack’s `SUPPORT_CONTACT_EMAIL`). The Terms refer to the [PolyForm Noncommercial 1.0.0 license](../../LICENSE) and state “as is, no warranty”. Check the disclosures against the code, including what stays on the Mac, opt-in Sentry reports, Google data use under Limited Use, and the website’s PostHog setup. Recommend lawyer review. This handoff is not legal advice.
+- **D1.** The agent closed “Y no has puesto la…”. Approved v12 covers it.
+- **Other v12 choices.** Keep the icon-size control, the depicted 1512 × 982 display, Join inside Calendar on mobile, the Tray panel only, the Mail launch animation, and the Widgets name and four groups. Use the welcome capture when ready and keep the steps until then. Use screenshots first for internal comparison, keep Zones demo-only, and re-check Projects against the app. Keep automatic previews off on load and start with System closed. End the tour on Calendar then CPU. Keep the sample-data label, System appearance, left icon alignment, and favicon and OG image derived from the Cala icon.
+
 ## Approved page and demos
 
 | Section | What to preserve |
@@ -98,26 +113,27 @@ node website/design/tests/matrix.cjs "file://$PWD/website/design/index.html" chr
 | Port `matrix`, `scroll`, `windows`, `edges`, `tour`, the v11 checks that still apply, and v12 behavior suites to the production URL. Preserve the `tour-pace` and `v12-pacing` wall-clock checks, reduced-motion cases, keyboard/touch paths, deep links and focus restoration. | `v8-parity` runs against archive history. `webkit-locked` is a diagnostic. `_v12lib.cjs` supplies the prototype’s launch/watch helpers. |
 | Keep layout stability and control hit testing, first-interaction and frame performance checks from `performance` and `baseline`, and visual comparison against the approved baseline and native references. | The historical `depth` and `references` scripts provide examples for new layout-stability and capture checks against the current scenes. Update single-file gzip assumptions and fixed local fixture paths for production assets and URLs. Keep local v8–v12 fixtures and scratch captures outside the deployed bundle. |
 
-## Open owner decisions and blockers
+## Owner decision checklist and launch blockers
 
-- [ ] **Blocks publication · D6.** Resolve rights and trademark use for the Apple app icons, Google Chrome and Slack. If rights are unavailable, use owner-approved original pictograms of the same size for fictional apps and exclude the provisional PNGs from the public bundle.
-- [ ] **D1.** Recover the rest of “Y no has puesto la…” and decide what belongs in the reserved update cell. Confirm the provisional icon-size control. Cala exposes icon size and has no font-size setting.
-- [ ] Confirm the provisional depicted 1512 × 982 display and Join hidden in the narrow mobile bar. The 1512 × 982 dimensions describe the demo, and a compatible meeting still illustrates Join in Calendar.
-- [ ] **D3–D5 from v10.** Confirm any remaining decisions about the Settings → Tray content panel, Mail launch ghost/pulse and the Widgets name/group labels. The v12 baseline uses a Tray sheet and the four groups above. The D3 label was also reused for mobile Join in the v12 notes.
-- [ ] Capture the current welcome screen with test data. Keep the approved first-launch steps meanwhile. Confirm any additional publishable captures and whether a native Zones editor capture is in scope. Re-check `tray-projects` against the native panel, an item still open from the 1.5.2 comparison. [Capture inventory](INVENTORY-v8.md#9-capturas-pendientes)
-- [ ] Confirm production URL, mobile copy-link destination, favicon and social image. The logo vector and app icon are in `branding/`.
-- [ ] Verify the target public DMG’s signature and notarization and test first launch on clean supported macOS installs. Confirm public Google Tasks access and the distributed build’s report destination. Keep conditional language until verified and review the historical Dock, edge, alert, connector and permission discrepancies against current code. [Release checks and evidence](INVENTORY-v8.md#7-contradicciones-de-docs-frente-a-código)
-- [ ] Complete VoiceOver and real-device checks. Earlier per-round proposals about initial Peek, example readings, widget scope/requirements, System material and initial panel, the old theme tour ending, Zones editor and default alignment are recorded in NOTES. Carry forward the observed v12 behavior and confirm those topics only where an implementation change needs an owner decision. [Round history](NOTES.md)
+- [x] **D6 decided.** Use original fictional-app icons in production.
+- [x] **D1 and remaining v12 choices decided.** Use the approved behavior and capture scope above.
+- [x] **Launch decisions confirmed.** Domain, mobile copy link, downloads, Google access, reporting, accessibility, release flow, analytics and legal pages follow the owner decisions above.
+- [ ] Replace the provisional app icons in the production site.
+- [ ] Capture the welcome screen with test data when ready. Use the approved steps in the meantime. Re-check `tray-projects` against the native panel. [Capture inventory](INVENTORY-v8.md#9-capturas-pendientes)
+- [ ] Verify the exact public DMG’s signature and notarization, test it on clean macOS 14 and 15+ installs, confirm `CALA_SENTRY_DSN` and write the observed install steps. Review the historical Dock, edge, alert, connector and permission discrepancies against current code. [Release checks and evidence](INVENTORY-v8.md#7-contradicciones-de-docs-frente-a-código)
+- [ ] Publish the bilingual legal pages on the verified domain and confirm Google OAuth approval before launching the site.
+- [ ] Complete the full VoiceOver, keyboard and real-device pass before publishing.
+- [ ] During implementation, add the release-flow reminder to review the website when release notes contain user-visible changes.
 
-## Open technical choices
+## Technical choices (decided)
 
-| Choice | Options and trade-offs |
+| Choice | Decision |
 | --- | --- |
-| Build | Static HTML/CSS with ES modules keeps deployment simple and leaves composable interaction/state to maintain. A framework such as Next.js adds routing and component conventions plus a build and runtime/tooling surface. |
-| Hosting | Vercel supports preview deploys and framework tooling. GitHub Pages or another static host suits a static build and requires handling its base path and deployment configuration. |
-| Language URLs | One URL with a saved language preference matches v12. Explicit `/en/` and `/es/` routes provide shareable locale URLs and require localization-aware routing, metadata and links. |
-| Delivery | Keep code here to check app references and releases in the same CI run, or publish a separate site project with its own pipeline and a versioned handoff from Cala. |
-| Download target | Continuing to link to GitHub’s latest release avoids version pinning. A versioned DMG link is predictable and needs an update with each release. |
+| Build | Next.js App Router with static export. Pre-render the content into HTML with no application server. Include metadata, `SoftwareApplication` JSON-LD, a sitemap, `robots.txt` and `llms.txt` for search and AI indexing. |
+| Hosting | Vercel on the owner’s existing Pro plan. The owner adds the DNS record on `pandatrack.app` at deploy time. Configure the first-party PostHog proxy on Vercel. |
+| Language URLs | Serve `/en/` and `/es/` with reciprocal `hreflang` links and an `x-default`. Redirect the root by browser language. |
+| Repository | Keep the app untouched at the root of this repository. Keep `website/design/` as the frozen approved v12 reference and build the Next.js site in `website/site/`. Use `docs/releases/` as the single source of release notes. |
+| Download target | Use a stable GitHub latest-release URL that downloads the latest DMG. Omit the app version from the site. |
 
 ## Changes since app 1.5.4
 
