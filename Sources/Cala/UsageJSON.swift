@@ -35,7 +35,7 @@ enum UsageJSON {
         return text
     }
 
-    private static func boolean(_ value: Any?) -> Bool? {
+    static func boolean(_ value: Any?) -> Bool? {
         guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
         return n.boolValue
     }

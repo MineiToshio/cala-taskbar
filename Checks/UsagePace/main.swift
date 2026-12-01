@@ -1,9 +1,19 @@
 import Foundation
 
+if CommandLine.arguments.dropFirst().first == "--fake-codex-reset-rpc" {
+    runResetServerDouble(arguments: Array(CommandLine.arguments.dropFirst(2)))
+    exit(0)
+}
+
 // The fixtures exercise usage state without starting the app or its module registry.
 func log(_ message: String) {}
 final class ModuleCancellation: @unchecked Sendable {
-    var isCancelled: Bool { fatalError("Unexpected service startup") }
+    private let fixture: Bool
+    init(fixture: Bool = false) { self.fixture = fixture }
+    var isCancelled: Bool {
+        guard fixture else { fatalError("Unexpected service startup") }
+        return false
+    }
     func cancel() { fatalError("Unexpected service startup") }
 }
 
@@ -656,5 +666,7 @@ do {
     pace.apply(.discontinuity(nil))
 }
 
+checkUsageResets()
+checkResetRequests(in: URL(fileURLWithPath: CommandLine.arguments[1]))
 print("\(passed) PASS, \(failed) FAIL")
 exit(failed == 0 ? 0 : 1)

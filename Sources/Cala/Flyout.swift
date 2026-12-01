@@ -711,20 +711,33 @@ private struct UsageHeightKey: PreferenceKey {
 }
 
 struct UsagePane: View {
+    private enum Tab { case usage, resets }
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var model: TaskbarModel
     @State private var contentHeight: CGFloat = 0
+    @State private var tab = Tab.usage
     /// Room the screen allows for the pane (the flyout adds its own padding).
     let maxHeight: CGFloat
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let content = VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(tx("AI plan usage", "Uso de planes de IA")).font(.system(size: 17, weight: .semibold))
-                    Text(tx("Remaining allowance", "Cupo restante")).font(.system(size: 12)).flyoutSecondary()
+            let providers = model.usage.filter(\.available)
+            let resetCount = providers.map { $0.resets.inventory?.count(at: context.date) ?? 0 }
+                .reduce(0) { total, count in
+                    let (sum, overflow) = total.addingReportingOverflow(count)
+                    return overflow ? Int.max : sum
                 }
-                ForEach(model.usage.filter(\.available)) { state in
-                    provider(state, now: context.date)
+            let content = VStack(alignment: .leading, spacing: 12) {
+                Text(tx("AI plan usage", "Uso de planes de IA")).font(.system(size: 17, weight: .semibold))
+                Picker(tx("AI plan usage", "Uso de planes de IA"), selection: $tab) {
+                    Text(tx("Usage", "Uso")).tag(Tab.usage)
+                    Text(tx("Resets \(resetCount)", "Restablecimientos \(resetCount)")).monospacedDigit().tag(Tab.resets)
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                if tab == .resets {
+                    UsageResetsPane(providers: model.usage, now: context.date)
+                } else {
+                    Text(tx("Remaining allowance", "Cupo restante")).font(.system(size: 12)).flyoutSecondary()
+                    ForEach(providers) { state in provider(state, now: context.date) }
                 }
             }
             .background(GeometryReader { g in Color.clear.preference(key: UsageHeightKey.self, value: g.size.height) })
@@ -737,6 +750,9 @@ struct UsagePane: View {
         }
         .onPreferenceChange(UsageHeightKey.self) { contentHeight = $0 }
         .onAppear { UsageService.shared.refresh() }
+        .onChange(of: tab) { _, tab in
+            if tab == .resets { UsageService.shared.refreshResets() }
+        }
     }
     private func age(_ date: Date?, now: Date) -> String {
         guard let date = UsageJSON.observationDate(date, now: now),
