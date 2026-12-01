@@ -10,6 +10,7 @@ const html = fs.readFileSync(path.join(dir, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(dir, 'tokens.css'), 'utf8');
 const tokens = JSON.parse(fs.readFileSync(path.join(dir, 'tokens.json'), 'utf8'));
 const extension = 'com.cala.css';
+const contract = require('./replica-contract.cjs');
 
 function flatten(group, parts = []) {
   return Object.entries(group).flatMap(([key, value]) => {
@@ -116,9 +117,12 @@ async function main() {
             } else if (rule.selectorText && rule.style) {
               const names = new Set(rule.style);
               if (includeShorthands) {
-                for (const name of ['background', 'border', 'border-top', 'outline', 'gap', 'font', 'animation']) {
+                for (const name of ['background', 'border', 'border-top', 'outline', 'gap', 'font', 'animation', 'padding-inline']) {
                   names.add(name);
                 }
+              }
+              for (const shorthand of ['font','background']) {
+                if (rule.style.getPropertyValue(shorthand) && ![...rule.style].some(name=>name.startsWith(shorthand+'-') && rule.style.getPropertyValue(name).trim())) names.add(shorthand);
               }
               const declarations = Object.fromEntries([...names].map(name => [
                 name, rule.style.getPropertyValue(name).trim(),
@@ -134,12 +138,71 @@ async function main() {
         source: read(document.styleSheets[0].cssRules, true),
         extracted: read(sheet.cssRules),
         themeNames: Object.fromEntries([...document.querySelectorAll('.theme-picker input')].map(
-          input => ['theme-' + input.value, strings['theme-' + input.value]],
+          input => ['theme-' + input.value, [strings.en['theme-' + input.value],strings.es['theme-' + input.value]]],
         )),
       };
     }, css);
 
     const discrepancies = [];
+    const mandatory = flatten(tokens).map(([,token]) => token.$extensions?.[extension]).filter(Boolean);
+    const required = (condition,message) => { if (!condition) discrepancies.push('Contrato · ' + message); };
+    const live = await page.evaluate(() => ({
+      timings: uiTiming, quota: quotaLimits,
+      tones: [0,9,10,24,25,100].map(quotaTone),
+    }));
+    required(JSON.stringify(live.tones) === JSON.stringify(['critical','critical','attention','attention','ok','ok']), 'umbrales de cuota en ejecución');
+    const joinCadence = await page.evaluate(() => {
+      const scene = displays.hero;
+      const realNow = Date.now;
+      const saved = {meeting:scene.meeting,next:scene.nextJoinUpdate,hidden:scene.hiddenMeeting};
+      const start = realNow();
+      try {
+        // The meeting becomes eligible at +6 s. The periodic UI must wait until +15 s.
+        Date.now = () => start;
+        scene.meeting = new Date(start + 306_000);
+        scene.hiddenMeeting = null;
+        scene.refreshJoin(true);
+        const samples = [0,6000,14999,15000].map(offset => {
+          Date.now = () => start + offset;
+          scene.updateClock();
+          return Boolean(scene.nativeBar.querySelector('.join-pill'));
+        });
+        return samples;
+      } finally {
+        Date.now = realNow;
+        scene.meeting = saved.meeting;
+        scene.hiddenMeeting = saved.hidden;
+        scene.refreshJoin(true);
+        scene.nextJoinUpdate = saved.next;
+      }
+    });
+    required(JSON.stringify(joinCadence) === '[false,false,false,true]',
+      'cadencia real de Unirse: solo a 15 s; estados ' + JSON.stringify(joinCadence));
+    for (const [key,[value,file,script]] of Object.entries(contract.behaviors)) {
+      const actual = key.startsWith('quota-') ? live.quota[key.slice(6)] : live.timings[key];
+      required(actual === value, key + ' esperado ' + value + ' encontrado ' + actual);
+      const exportName = '--behavior-' + key;
+      required(mandatory.some(item => item.export === exportName && +item.value === value), 'falta ficha web ' + key);
+      if (file) required(mandatory.some(item => item.export === exportName + '-swift' &&
+        item.native === 'Sources/Cala/' + file && item.script === script && +item.value === value), 'falta ficha Swift ' + key);
+    }
+    for (const use of contract.requiredUses) required(html.includes(use), 'uso en réplica · ' + use);
+    required(JSON.stringify(inventory.source.mediaQueries.sort()) === JSON.stringify([...contract.media].sort()), 'condiciones media del HTML');
+    for (const query of contract.media) required(mandatory.some(item => item.condition === query), 'falta ficha media · ' + query);
+    const needRule = (selector,property,media) => required(mandatory.some(item => item.rule !== undefined &&
+      item.selector.split(', ').includes(selector) && item.property === property &&
+      (media === undefined || item.media.includes(media))), 'falta ficha CSS · ' + selector + ' / ' + property + (media ? ' / ' + media : ''));
+    for (const [selector,properties] of Object.entries(contract.requiredRules)) properties.forEach(property => needRule(selector,property));
+    for (const args of contract.breakpoints) needRule(...args);
+    for (const [selector,property,value,file,source] of contract.cssTimings) {
+      required(inventory.source.rules.some(rule=>rule.selector === selector && rule.declarations[property] === value),
+        selector + ' / ' + property + ' esperado ' + value);
+      if (file) required(fs.readFileSync(path.join(dir,'../../Sources/Cala',file),'utf8').includes(source), file + ' / ' + source);
+    }
+    for (const [name] of Object.entries(contract.namedThemes)) {
+      for (const property of ['--bar-start','--bar-end','--theme-accent']) needRule(`.replica[data-theme="${name}"]`,property);
+    }
+
     for (const rule of inventory.extracted.rules) {
       for (const [name, value] of Object.entries(rule.declarations)) {
         assert.ok(nonemptyCss(value), name + ' · declaración CSS vacía');
@@ -191,10 +254,10 @@ async function main() {
         const localized = inventory.themeNames[ref.dictionary]?.[ref.locale === 'en' ? 0 : 1];
         if (JSON.stringify(localized) !== ref.value) discrepancies.push(label + ' · diccionario');
       } else if (ref.condition) {
-        if (!inventory.source.mediaQueries.some(query => query.includes(ref.condition))) discrepancies.push(label + ' · media query');
+        if (!inventory.source.mediaQueries.includes(ref.condition)) discrepancies.push(label + ' · media query');
       } else if (ref.script) {
         const source = ref.native ? fs.readFileSync(path.join(dir, '..', '..', ref.native), 'utf8') : html;
-        if (!source.includes(ref.script) || !ref.script.includes(String(parseFloat(ref.value))) &&
+        if (!source.includes(ref.script) || !ref.native && !ref.script.includes(String(parseFloat(ref.value))) &&
             !ref.value.startsWith('cubic-bezier')) discrepancies.push(label + ' · código');
       }
       declared++;
@@ -239,30 +302,31 @@ async function main() {
     let computed = 0;
     for (const colorScheme of ['dark', 'light']) {
       await page.emulateMedia({colorScheme});
-      for (const [width, height] of [[1440, 900], [1280, 700], [390, 844]]) {
+      for (const [width, height] of [[1440, 900], [1280, 700], [390, 844], [375, 844]]) {
         await page.setViewportSize({width, height});
         for (const locale of ['es', 'en']) {
           await page.locator('#language').selectOption(locale);
           const scenarios = await page.evaluate(cssText => {
-            const desktop = document.querySelector('.desktop');
-            const bar = document.querySelector('.taskbar');
+            const desktop = document.querySelector('[data-scene=hero]');
+            const bar = desktop.querySelector('.native-bar');
+            const panel = document.querySelector('[data-scene=widgets] .flyout');
             const read = (element, props) => props.map(prop => getComputedStyle(element).getPropertyValue(prop).trim());
             const snapshot = () => ({
               root: read(document.documentElement, [
                 '--navy', '--navy-deep', '--mint', '--bg', '--surface', '--card', '--line', '--control-line',
-                '--text', '--muted', '--accent', '--accent-ink', '--r-control', '--r-card', '--r-window',
-                '--wrap', '--gutter', '--section', '--desktop-shadow', '--font', '--mono',
+                '--text', '--muted', '--accent', '--accent-ink', '--r-control', '--r-card',
+                '--r-window','--desktop-shadow','--wrap', '--gutter', '--section', '--font', '--mono',
               ]),
-              dock: read(desktop, ['--bar-height', '--bar-start', '--bar-end', '--theme-accent', '--bar-text']),
-              bar: read(bar, ['height', 'background-image', 'backdrop-filter', 'color']),
+              theme: read(desktop, ['--bar-height', '--bar-start', '--bar-end', '--theme-accent', '--ink']),
+              bar: read(bar, ['height', 'background-image', 'backdrop-filter', 'border-radius','box-shadow','color']),
               hero: read(document.querySelector('h1'), ['font-size', 'font-weight', 'line-height', 'letter-spacing']),
               heading: read(document.querySelector('h2'), ['font-size', 'line-height']),
-              panel: read(document.querySelector('#demo-popover'), ['--card', '--text', '--muted', '--accent', '--line']),
+              panel: read(panel, ['width', 'border-radius', 'padding-top','background-color']),
             });
             const style = document.createElement('style');
             style.textContent = cssText;
             return [...document.querySelectorAll('.theme-picker input')].map(input => {
-              desktop.dataset.theme = input.value;
+              applyTheme(input.value,false);
               const before = snapshot();
               document.head.append(style);
               const after = snapshot();
@@ -272,14 +336,29 @@ async function main() {
           }, css);
           for (const {theme, before, after} of scenarios) {
             assert.deepEqual(after, before, `${theme} / ${locale} / ${colorScheme} / ${width}×${height}`);
-            assert.equal(before.bar[0], width < 768 ? '99px' : '66px');
+            assert.equal(before.bar[0], '48px', 'La barra tiene la altura nativa en todas las vistas');
+            assert.equal(before.bar[3], '0px');
+            assert.equal(before.panel[0], '420px');
+            assert.equal(before.panel[1], '18px');
+            assert.equal(before.panel[2], '18px');
+            const lightReplica = theme === 'candy' || theme === 'snow' || theme === 'system' && colorScheme === 'light';
+            assert.equal(before.panel[3], lightReplica ? 'rgb(255, 255, 255)' : 'rgb(37, 39, 45)');
+            if (theme === 'system') {
+              assert.equal(before.bar[1], 'none');
+              assert.match(before.bar[2], /^blur/);
+              assert.equal(before.theme[3], lightReplica ? '#007aff' : '#0a84ff');
+            } else {
+              assert.deepEqual(before.theme.slice(1,4),contract.namedThemes[theme]);
+              assert.match(before.bar[1], /^linear-gradient\(to right/);
+              assert.equal(before.bar[2], 'none');
+            }
             computed++;
           }
         }
       }
     }
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({declared, typed: typedPairs.length, aliases, computed, keyframes: inventory.source.keyframes.length, discrepancies: 0, empty: 0, consoleErrors: 0}));
+    console.log(JSON.stringify({declared, typed: typedPairs.length, aliases, computed, keyframes: inventory.source.keyframes.length, media:contract.media.length, script:Object.keys(contract.behaviors).length, swift:Object.values(contract.behaviors).filter(([,file])=>file).length + contract.cssTimings.filter(([, , ,file])=>file).length, joinCadenceMs: 15000, discrepancies: 0, empty: 0, consoleErrors: 0}));
   } finally {
     await browser.close();
   }

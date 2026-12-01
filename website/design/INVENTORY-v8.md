@@ -91,7 +91,7 @@ El texto EN de origen se reproduce según el inventario de v7. Las filas HTML so
 | C268 · `HTML mock UI` · “Installation terminal command and simulated checksum/install output; GitHub release/DMG links” | Rotular la salida ficticia de Terminal, incluida la cadena activa `calaInstallProgress`. Usar el enlace descriptivo de V8-13 para el script y quitar el comando ejecutable y el resultado simulado de verificación en publicación. | Example Terminal output · View the installation script | Ejemplo de salida de Terminal · Ver el script de instalación | V8-43 · `website/design/index.html:1880`, `website/design/index.html:1887`, `website/design/index.html:2626`. Auxiliar: `scripts/get-cala.sh:4`, `scripts/get-cala.sh:38` |
 | C11 · `download` · “Download DMG” | El enlace de la maqueta lleva a la ficha del último release. El visitante todavía debe elegir el archivo DMG. | Get the DMG on GitHub | Consigue el DMG en GitHub | V8-44 · `website/design/index.html:1626`, `scripts/release.sh:195`, `scripts/get-cala.sh:22` |
 | C46 · `mobileLead` · “Cala is for Mac. Open this page on your Mac or copy the link.” | En móvil se copia el enlace de GitHub del proyecto. La URL de producción de la web sigue pendiente. | Cala runs on Mac. Copy the GitHub link to open it on your Mac. | Cala funciona en Mac. Copia el enlace de GitHub para abrirlo en tu Mac. | V8-45 · `website/design/index.html:1719`, `website/design/index.html:2097`, `website/design/index.html:3809`, `docs/releases/1.0.0.en.md:24` |
-| C76 · `normal` · “Check this” | Usar «Example readings» como pie independiente. El estado corresponde al de la captura o escena y mantiene la unidad de cada medidor (V8-60). | Example readings | Lecturas de ejemplo | V8-46 · `website/design/index.html:1807`, `website/design/index.html:2196`, `Sources/Cala/SystemMonitor.swift:933`, `Sources/Cala/SystemRules.swift:470`, `Sources/Cala/SystemRules.swift:497` |
+| C76 · `normal` · “Check this” | Usar «Example readings» como pie independiente. En v9 las lecturas ficticias aparecen tanto en la cara de la barra como en el panel. La misma muestra genera los valores y nombres accesibles y mantiene la unidad de cada medidor (V8-60). | Example readings | Lecturas de ejemplo | V8-46 · `website/design/index.html:1807`, `website/design/index.html:2196`, `Sources/Cala/SystemMonitor.swift:933`, `Sources/Cala/SystemRules.swift:470`, `Sources/Cala/SystemRules.swift:497` |
 | C159 · `notificationsPurpose` · “Shows Claude or Codex quota alerts.”<br>C160 · `notificationsWithout` · “You won’t see quota alerts.” | El permiso cubre alertas de cuotas, fallos en comprobaciones de PR propios o rama predeterminada y despliegues de producción de Vercel. El recuento Sentry es informativo. Si la bienvenida omite este permiso, concederlo en ajustes de Proyectos. | Allow notifications for Claude and Codex quota alerts and failed checks or production deployments in Projects. You can still view quota and project status in the tray without notifications. | Permite las notificaciones para recibir avisos de cuota de Claude y Codex y de comprobaciones o despliegues de producción fallidos en Proyectos. Puedes seguir viendo las cuotas y el estado de tus proyectos en la bandeja sin notificaciones. | V8-76 · `Sources/Cala/Permissions.swift:43`, `Sources/Cala/UsagePace.swift:724`, `Sources/Cala/ProjectsCore.swift:159`, `Sources/Cala/ProjectsService.swift:233`, `Sources/Cala/Settings/ProjectsSettings.swift:40`, `docs/releases/1.5.0.en.md:6` |
 | C50 · `lower.thumbnailCopy` · “Hover over an app to see up to six window previews. A minimized window may show the app icon if a thumbnail is unavailable.” | El límite es seis tarjetas por app. El icono solo ocupa el lugar de una imagen faltante en una tarjeta ya enumerada. | Hover over an app on the taskbar to see up to six window previews. A preview without an image shows the app icon. | Pasa el puntero por una app de la barra para ver hasta seis vistas previas de sus ventanas. Si una vista previa no tiene imagen, muestra el icono de la app. | V8-56 · `Sources/Cala/Preview.swift:26`, `Sources/Cala/Preview.swift:34`, `Sources/Cala/Preview.swift:78`, `Sources/Cala/Preview.swift:239`, `docs/releases/1.0.0.en.md:8` |
 | C187 · `issuesLink` · “Issues” | El enlace abre incidencias públicas de GitHub. El formulario de informes de Cala tiene otro destino cuando está configurado. | View public issues on GitHub | Ver incidencias públicas en GitHub | V8-77 · `website/design/index.html:2036`, `Sources/Cala/Settings/SupportSettings.swift:53`, `Sources/Cala/Telemetry.swift:24` |
@@ -100,7 +100,7 @@ El texto EN de origen se reproduce según el inventario de v7. Las filas HTML so
 | C22 · `allApps` · “All apps” | En Cala el botón abre Apps o Launchpad de macOS, con Aplicaciones en Finder como alternativa. En web, el panel representa ese lanzador de sistema. | Open your Mac’s apps | Abre las apps de tu Mac | V8-80 · `Sources/Cala/main.swift:278`, `website/design/index.html:2130` |
 | C217 · `keyboard` · “Keyboard layout”<br>C139 · `lower.permissionHint` · “Toggle a permission to see what changes.” | Teclado cambia la distribución o fuente de entrada. El permiso de ejemplo admite ambas direcciones del interruptor. | `keyboard`: Keyboard layout<br>`lower.permissionHint`: Turn a permission on or off to see what changes in the demo. | `keyboard`: Distribución del teclado<br>`lower.permissionHint`: Activa o desactiva un permiso para ver qué cambia en la demo. | V8-81 · `Sources/Cala/Tray.swift:198`, `website/design/index.html:1945`, `website/design/index.html:3826` |
 | C114 · `readScript` · “Read the install script”<br>C190 · `privacySourceText` · “The source is public. You can read it, inspect the installer and build Cala yourself.”<br>C212 · `licenseLink` · “License” | Conservar enlaces descriptivos al script y a LICENSE del tag. La nota respalda la disponibilidad del código. Los detalles del script y los términos de la licencia quedan en sus fuentes auxiliares. | `readScript`: View the installation script<br>`privacySourceText`: Cala’s source is available on GitHub.<br>`licenseLink`: Read the license | `readScript`: Ver el script de instalación<br>`privacySourceText`: El código de Cala está disponible en GitHub.<br>`licenseLink`: Leer la licencia | V8-82 · `docs/releases/1.0.0.en.md:24`, `docs/releases/1.0.0.en.md:32`. Destinos auxiliares: [script](https://github.com/MineiToshio/cala-taskbar/blob/v1.5.0/scripts/get-cala.sh), [licencia](https://github.com/MineiToshio/cala-taskbar/blob/v1.5.0/LICENSE) |
-| C29 · `usage` · “AI plan usage” | El icono del hero tiene un nombre accesible sin datos de lectura. Al retirar los nodos data-remaining, desactivar también la reconstrucción de la etiqueta desde el reloj. Si un panel muestra datos, generar su rótulo desde la misma muestra visible. | Claude and Codex quotas | Cuotas de Claude y Codex | V8-83 · `website/design/index.html:1657`, `website/design/index.html:2708`, `website/design/index.html:3534`, `Sources/Cala/BarView.swift:536` |
+| C29 · `usage` · “AI plan usage” | En v9 las caras combinadas enseñan porcentajes de ejemplo debajo de las marcas. El rótulo de lecturas de ejemplo queda fuera de la réplica (V8-46) y el texto accesible se deriva de la misma muestra. | Claude and Codex quotas | Cuotas de Claude y Codex | V8-83 · `website/design/index.html:1657`, `website/design/index.html:2708`, `website/design/index.html:3534`, `Sources/Cala/BarView.swift:536` |
 
 ## 4. Grupo C — Falta
 
@@ -118,7 +118,7 @@ Orden por valor para una primera visita. Los textos de las tarjetas opcionales q
 | V8-105 · Más y control de la bandeja | `#intro` en el panel Más, con una tarjeta corta de bandeja en `#features` si cabe. | Move tray items into More and drag them to reorder them. Items in More stay active. Hide Mail to pause mail sync, or hide Claude & Codex to pause Cala’s quota checks and alerts. | Mueve elementos de la bandeja a Más y arrástralos para ordenarlos. Los elementos de Más siguen activos. Oculta Correo para pausar la sincronización u oculta Claude y Codex para pausar las consultas de cuota y los avisos de Cala. | `Sources/Cala/TrayLayout.swift:52`, `Sources/Cala/Overflow.swift:401`, `Sources/Cala/TrayServicePlan.swift:65`, `Sources/Cala/TrayServicePlan.swift:89`, `docs/releases/1.2.0.en.md:4`, `docs/releases/1.4.1.en.md`, `docs/releases/1.4.2.en.md` | Faltan la cuadrícula actual y el ajuste de Bandeja. Reutilizar `Flyout` y `FeatureScene`, con alternativa al arrastre en la demo. Sistema puede seguir leyendo espacio con Disco oculto. Reloj y Unirse comparten servicio. Proyectos puede consultar desde Ajustes (V8-120). |
 | V8-106 · Fijar y ordenar apps | `#intro` en la barra y en el recorrido existente. | Pin apps and drag their icons to reorder them. Click an icon to open an app or bring it forward. If the app is active with just one visible window, clicking can minimize it. When an app asks for attention, its icon bounces. With Reduce Motion on, you see a steady ring. | Fija apps y arrastra sus iconos para ordenarlos. Pulsa un icono para abrir la app o traerla al frente. Si está activa con una sola ventana visible, el clic puede minimizarla. Cuando una app pide tu atención, su icono salta. Con Reducir movimiento activado verás un anillo fijo. | `Sources/Cala/Model.swift:268`, `Sources/Cala/Model.swift:289`, `Sources/Cala/Windows.swift:312`, `Sources/Cala/Windows.swift:334`, `Sources/Cala/BarView.swift:145`, `Sources/Cala/BarView.swift:152`, `Sources/Cala/BarView.swift:160`, `docs/releases/1.1.0.en.md:5` | Real, falta barra 1.5.0 integrada en el escritorio. `docs/images/bar.jpg` sirve de referencia histórica. Reusar `Taskbar` y `GuidedTour`. |
 | V8-107 · Conexiones de Mail y Google Tasks | `#privacy` en los detalles de servicios conectados, aunque no haya tarjetas de producto. | Connect Gmail, iCloud Mail or Yahoo Mail with an app password. Cala keeps the password in your Mac’s Keychain, caches recent messages on your Mac and syncs actions such as archiving or moving a message to Trash. Opening an email can load images from external servers by default. You can turn this off in Cala’s Mail settings.<br>If Google Tasks is available for your account, sign in with Google in your browser to read and update lists and tasks. Cala uses your email address to identify the account and saves only the refresh token that renews your session in your Mac’s Keychain. The temporary access token stays in memory. You can disconnect in Settings → Integrations → Tasks. | Conecta Gmail, iCloud Mail o Yahoo Mail con una contraseña de aplicación. Cala guarda la contraseña en el Llavero del Mac, conserva una copia local de mensajes recientes y sincroniza acciones como archivar o mover un mensaje a la Papelera. Al abrir un correo pueden cargarse imágenes de servidores externos por defecto. Puedes desactivarlas en los ajustes de Correo de Cala.<br>Si Google Tasks está disponible para tu cuenta, inicia sesión con Google en el navegador para consultar y modificar listas y tareas. Cala usa tu correo para identificar la cuenta y guarda únicamente en el Llavero del Mac la credencial que renueva tu sesión (el token de renovación). La credencial temporal de acceso queda en memoria. Puedes desconectarla en Configuración → Integraciones → Tareas. | `Sources/Cala/Config.swift:108`, `Sources/Cala/MailMIME.swift:16`, `Sources/Cala/MailMIME.swift:24`, `Sources/Cala/MailBodyCache.swift:30`, `Sources/Cala/MailWebBody.swift:34`, `Sources/Cala/MailViews.swift:1115`, `Sources/Cala/MailIMAP.swift:673`, `Sources/Cala/MailIMAP.swift:726`, `Sources/Cala/TasksCore.swift:252`, `Sources/Cala/TasksCore.swift:352`, `Sources/Cala/TasksService.swift:42`, `Sources/Cala/TasksService.swift:43`, `Sources/Cala/TasksService.swift:150`, `Sources/Cala/TasksService.swift:155`, `Sources/Cala/TasksService.swift:594`, `Sources/Cala/TasksService.swift:616`, `Sources/Cala/TasksService.swift:627`, `Sources/Cala/TasksService.swift:178` | Reutilizar Privacidad. Usar el detalle técnico de V8-107 y mantener la condición de disponibilidad de V8-111. |
-| V8-120 · Conexiones y controles de Proyectos | `#privacy`, después de Mail y Google Tasks, aunque Proyectos quede fuera de Funciones. | After setup, Projects is assigned to the bar by default and can check your existing GitHub CLI sign-in in the background before you open the panel. Optional Vercel and Sentry connections each use a token stored in your Mac’s Keychain. If Cala finds GitHub CLI and a saved token, it can check that service before GitHub sign-in is confirmed. Hide Projects in Settings → Tray to pause background checks. Opening Projects settings can still check GitHub. Disconnect Vercel or Sentry there to remove its saved token. | Tras la bienvenida, Proyectos está asignado a la barra por defecto y puede consultar tu sesión existente de GitHub CLI en segundo plano antes de que abras el panel. Las conexiones opcionales con Vercel y Sentry usan cada una un token guardado en el Llavero del Mac. Si Cala encuentra GitHub CLI y un token guardado, puede consultar ese servicio antes de confirmar la sesión de GitHub. Oculta Proyectos en Configuración → Bandeja para pausar las consultas en segundo plano. Abrir sus ajustes aún puede consultar GitHub. Desconecta allí Vercel o Sentry para quitar su token guardado. | `Sources/Cala/TrayLayout.swift:39`, `Sources/Cala/TrayServicePlan.swift:56`, `Sources/Cala/TrayServicePlan.swift:65`, `Sources/Cala/Overflow.swift:22`, `Sources/Cala/ProjectsService.swift:35`, `Sources/Cala/ProjectsService.swift:51`, `Sources/Cala/ProjectsService.swift:128`, `Sources/Cala/ProjectsService.swift:264`, `Sources/Cala/ProjectsService.swift:339`, `Sources/Cala/ProjectsKeychain.swift:42`, `Sources/Cala/Settings/ProjectsSettings.swift:77` | Reutilizar las tarjetas de Privacidad. Basta el copy, sin una captura. |
+| V8-120 · Conexiones y controles de Proyectos | `#privacy`, después de Mail y Google Tasks, aunque Proyectos quede fuera de Funciones. | After setup, Projects can use an existing GitHub CLI sign-in. Vercel and Sentry each use a token saved in the Mac Keychain. Hide Projects in Settings → Tray to pause its background checks. Open Settings → Integrations → GitHub to check GitHub. Open Vercel or Sentry in Integrations to test its connection or disconnect it and remove its token. Opening a provider’s screen can check its connection. | Tras la bienvenida, Proyectos puede usar una sesión de GitHub CLI existente. Vercel y Sentry usan cada uno un token guardado en el Llavero del Mac. Oculta Proyectos en Configuración → Bandeja para pausar sus consultas en segundo plano. Abre Configuración → Integraciones → GitHub para consultar GitHub. Abre Vercel o Sentry en Integraciones para probar su conexión o desconectarlo y eliminar su token. Abrir la ficha de un proveedor puede comprobar su conexión. | `Sources/Cala/TrayLayout.swift:39`, `Sources/Cala/TrayServicePlan.swift:56`, `Sources/Cala/TrayServicePlan.swift:65`, `Sources/Cala/Overflow.swift:22`, `Sources/Cala/ProjectsService.swift:35`, `Sources/Cala/ProjectsService.swift:51`, `Sources/Cala/ProjectsService.swift:128`, `Sources/Cala/ProjectsService.swift:264`, `Sources/Cala/ProjectsService.swift:339`, `Sources/Cala/ProjectsKeychain.swift:42`, `Sources/Cala/Settings/ProjectsSettings.swift:77`, `Sources/Cala/Settings/ProjectsSettings.swift:129–133,165–176,210–213`, `Sources/Cala/Settings/SettingsDetails.swift:5–13` | Reutilizar las tarjetas de Privacidad. Basta el copy, sin una captura. |
 | V8-113 · Barra en varias pantallas y control del Dock | `#install`, en la pantalla final de bienvenida, junto a V8-102. En `#features`, usar V8-106 para los avisos de las apps. La elección de ocultar el Dock solo aparece si se eligió la barra. | Cala adds a taskbar along the bottom of each display. Align its app icons left or center on each screen. If you choose the taskbar at setup, you can choose whether to hide the macOS Dock. Setup also asks whether Cala should open at login. | Cala añade una barra al pie de cada pantalla. Alinea los iconos de las apps a la izquierda o al centro en cada una. Si eliges la barra en la bienvenida, puedes decidir si quieres ocultar el Dock de macOS. La bienvenida también pregunta si Cala debe abrirse al iniciar sesión. | `Sources/Cala/BarModule.swift:358`, `Sources/Cala/BarModule.swift:367`, `Sources/Cala/BarView.swift:75`, `Sources/Cala/Settings/BarSettings.swift:121`, `Sources/Cala/Onboarding.swift:289`, `Sources/Cala/Onboarding.swift:296` | No requiere captura propia. El escritorio actualizado puede mostrar una de las alineaciones. |
 
 **Detalle de red de V8-120.** Cala solicita el host `github.com` a GitHub CLI para comprobar la cuenta y leer PR, repositorios y comprobaciones. El CLI instalado resuelve el endpoint. Su código upstream de referencia usa `api.github.com` para GraphQL del host público. Con los tokens opcionales, Cala consulta `api.vercel.com` para equipos, proyectos y despliegues, y `sentry.io` para organizaciones. Lee proyectos e incidencias en el host de la región si es `sentry.io` o un subdominio de `sentry.io`. Si el host regional falta o es inválido, usa `sentry.io`. Cala combina localmente las lecturas. `Sources/Cala/ProjectsCore.swift:98`, `Sources/Cala/ProjectsCore.swift:292`, `Sources/Cala/ProjectsCore.swift:338`, `Sources/Cala/ProjectsCore.swift:448`, `Sources/Cala/ProjectsService.swift:223`, `Sources/Cala/ProjectsService.swift:369`, `Sources/Cala/ProjectsService.swift:408`, `Sources/Cala/ProjectsService.swift:465`, [código de referencia de GitHub CLI](https://github.com/cli/cli/blob/trunk/internal/ghinstance/host.go).
@@ -341,7 +341,7 @@ La primera tabla identifica explícitamente las entradas de v7 que se **conserva
 | V8-43 | `HTML mock UI` · Rotular la salida ficticia de Terminal, incluida la cadena activa `calaInstallProgress`. Usar el enlace descriptivo de V8-13 para el script y quitar el comando ejecutable y el resultado simulado de verificación en publicación. | `website/design/index.html:1880`, `website/design/index.html:1887`, `website/design/index.html:2626`. Auxiliar: `scripts/get-cala.sh:4`, `scripts/get-cala.sh:38` |
 | V8-44 | `download` · El enlace de la maqueta lleva a la ficha del último release. El visitante todavía debe elegir el archivo DMG. | `website/design/index.html:1626`, `scripts/release.sh:195`, `scripts/get-cala.sh:22` |
 | V8-45 | `mobileLead` · En móvil se copia el enlace de GitHub del proyecto. La URL de producción de la web sigue pendiente. | `website/design/index.html:1719`, `website/design/index.html:2097`, `website/design/index.html:3809`, `docs/releases/1.0.0.en.md:24` |
-| V8-46 | `normal` · Usar «Example readings» como pie independiente. El estado corresponde al de la captura o escena y mantiene la unidad de cada medidor (V8-60). | `website/design/index.html:1807`, `website/design/index.html:2196`, `Sources/Cala/SystemMonitor.swift:933`, `Sources/Cala/SystemRules.swift:470`, `Sources/Cala/SystemRules.swift:497` |
+| V8-46 | `normal` · Usar «Example readings» como pie independiente. En v9 las lecturas ficticias aparecen tanto en la cara de la barra como en el panel. La misma muestra genera los valores y nombres accesibles y mantiene la unidad de cada medidor (V8-60). | `website/design/index.html:1807`, `website/design/index.html:2196`, `Sources/Cala/SystemMonitor.swift:933`, `Sources/Cala/SystemRules.swift:470`, `Sources/Cala/SystemRules.swift:497` |
 | V8-76 | `notificationsPurpose`, `notificationsWithout` · El permiso cubre alertas de cuotas, fallos en comprobaciones de PR propios o rama predeterminada y despliegues de producción de Vercel. El recuento Sentry es informativo. Si la bienvenida omite este permiso, concederlo en ajustes de Proyectos. | `Sources/Cala/Permissions.swift:43`, `Sources/Cala/UsagePace.swift:724`, `Sources/Cala/ProjectsCore.swift:159`, `Sources/Cala/ProjectsService.swift:233`, `Sources/Cala/Settings/ProjectsSettings.swift:40`, `docs/releases/1.5.0.en.md:6` |
 | V8-101 | Zones y diseño por pantalla | `Sources/Cala/Config.swift:37`, `Sources/Cala/Zones/ZoneDragMachine.swift:4`, `Sources/Cala/Zones/ZoneModel.swift:199`, `Sources/Cala/Zones/ZonesHowTo.swift:15`, `docs/releases/1.0.0.en.md:14` |
 | V8-102 | Módulos a elección | `Sources/Cala/ModulePlan.swift:83`, `Sources/Cala/ModulePlan.swift:93`, `Sources/Cala/ModulePlan.swift:102`, `Sources/Cala/Onboarding.swift:203`, `docs/releases/1.0.0.en.md:22` |
@@ -362,7 +362,7 @@ La primera tabla identifica explícitamente las entradas de v7 que se **conserva
 | V8-117 | Diseños de Zonas más flexibles | `Sources/Cala/Zones/ZoneEditor.swift:294`, `Sources/Cala/Zones/ZoneLinking.swift:157`, `Sources/Cala/Zones/ZonePicking.swift:91`, `Sources/Cala/Zones/ZonePicking.swift:106`, `Sources/Cala/Zones/ZonePicking.swift:115`, `Sources/Cala/Zones/ZonesHowTo.swift:31` |
 | V8-118 | Acceso a carpetas cuando hace falta | `Sources/Cala/Disk.swift:53`, `Sources/Cala/Disk.swift:91`, `Sources/Cala/Disk.swift:275`, `Sources/Cala/Overflow.swift:160`, `Sources/Cala/Overflow.swift:194` |
 | V8-119 | Proyectos, requisitos de GitHub CLI y tokens opcionales, alertas con permiso de macOS | `Sources/Cala/ProjectsCore.swift:148`, `Sources/Cala/ProjectsCore.swift:159`, `Sources/Cala/ProjectsCore.swift:293`, `Sources/Cala/ProjectsCore.swift:303`, `Sources/Cala/ProjectsCore.swift:473`, `Sources/Cala/ProjectsCore.swift:697`, `Sources/Cala/ProjectsService.swift:233`, `Sources/Cala/ProjectsService.swift:474`, `Sources/Cala/ProjectsViews.swift:132`, `Sources/Cala/Settings/ProjectsSettings.swift:74`, `docs/releases/1.5.0.en.md:3`, `docs/releases/1.5.0.es.md:3` |
-| V8-120 | Conexiones, credenciales y pausa de consultas de Proyectos | `Sources/Cala/TrayLayout.swift:39`, `Sources/Cala/TrayServicePlan.swift:56`, `Sources/Cala/TrayServicePlan.swift:65`, `Sources/Cala/Overflow.swift:22`, `Sources/Cala/ProjectsService.swift:35`, `Sources/Cala/ProjectsService.swift:51`, `Sources/Cala/ProjectsService.swift:128`, `Sources/Cala/ProjectsService.swift:264`, `Sources/Cala/ProjectsService.swift:339`, `Sources/Cala/ProjectsKeychain.swift:42`, `Sources/Cala/Settings/ProjectsSettings.swift:77` |
+| V8-120 | `projectsPrivacy`, `trayShared` · Pausa al ocultar, consulta desde Configuración → Integraciones → GitHub y prueba/desconexión de tokens en las fichas Vercel y Sentry. | `Sources/Cala/TrayServicePlan.swift:56–66`, `Sources/Cala/ProjectsKeychain.swift:42`, `Sources/Cala/Settings/SettingsDetails.swift:5–13`, `Sources/Cala/Settings/ProjectsSettings.swift:129–133,165–176,210–213` |
 | V8-121 | Más conserva el panel al descartar su menú y lo cierra si se vacía | `Sources/Cala/BarModule.swift:740`, `Sources/Cala/Flyout.swift:454`, `Sources/Cala/Overflow.swift:455`, `Sources/Cala/PanelPolicy.swift:29`, `docs/releases/1.5.0.en.md`, `docs/releases/1.5.0.es.md` |
 | V8-56 | `lower.thumbnailCopy` · El límite es seis tarjetas por app. El icono solo ocupa el lugar de una imagen faltante en una tarjeta ya enumerada. | `Sources/Cala/Preview.swift:26`, `Sources/Cala/Preview.swift:34`, `Sources/Cala/Preview.swift:78`, `Sources/Cala/Preview.swift:239`, `docs/releases/1.0.0.en.md:8` |
 | V8-77 | `issuesLink` · El enlace abre incidencias públicas de GitHub. El formulario de informes de Cala tiene otro destino cuando está configurado. | `website/design/index.html:2036`, `Sources/Cala/Settings/SupportSettings.swift:53`, `Sources/Cala/Telemetry.swift:24` |
@@ -371,7 +371,7 @@ La primera tabla identifica explícitamente las entradas de v7 que se **conserva
 | V8-80 | `allApps` · En Cala el botón abre Apps o Launchpad de macOS, con Aplicaciones en Finder como alternativa. En web, el panel representa ese lanzador de sistema. | `Sources/Cala/main.swift:278`, `website/design/index.html:2130` |
 | V8-81 | `keyboard`, `lower.permissionHint` · Teclado cambia la distribución o fuente de entrada. El permiso de ejemplo admite ambas direcciones del interruptor. | `Sources/Cala/Tray.swift:198`, `website/design/index.html:1945`, `website/design/index.html:3826` |
 | V8-82 | `readScript`, `privacySourceText`, `licenseLink` · Conservar enlaces descriptivos al script y a LICENSE del tag. La nota respalda la disponibilidad del código. Los detalles del script y los términos de la licencia quedan en sus fuentes auxiliares. | `docs/releases/1.0.0.en.md:24`, `docs/releases/1.0.0.en.md:32`. Destinos auxiliares: [script](https://github.com/MineiToshio/cala-taskbar/blob/v1.5.0/scripts/get-cala.sh), [licencia](https://github.com/MineiToshio/cala-taskbar/blob/v1.5.0/LICENSE) |
-| V8-83 | `usage` · El icono del hero tiene un nombre accesible sin datos de lectura. Al retirar los nodos data-remaining, desactivar también la reconstrucción de la etiqueta desde el reloj. Si un panel muestra datos, generar su rótulo desde la misma muestra visible. | `website/design/index.html:1657`, `website/design/index.html:2708`, `website/design/index.html:3534`, `Sources/Cala/BarView.swift:536` |
+| V8-83 | `usage` · En v9 las caras combinadas enseñan porcentajes de ejemplo debajo de las marcas. El rótulo de lecturas de ejemplo queda fuera de la réplica (V8-46) y el texto accesible se deriva de la misma muestra. | `website/design/index.html:1657`, `website/design/index.html:2708`, `website/design/index.html:3534`, `Sources/Cala/BarView.swift:536` |
 | V8-70 | El actualizador verifica la firma del manifiesto y el tamaño/hash del DMG antes de instalar. La firma del activo público queda pendiente. El checksum del script es evidencia auxiliar distinta. | `Sources/Cala/UpdateSignature.swift:8`, `Sources/Cala/UpdateInstaller.swift:351`, `docs/releases/1.0.0.en.md:28`. Auxiliar: `scripts/get-cala.sh:37`, `scripts/release.sh:161`, `scripts/release.sh:186` |
 
 ### Cadenas dinámicas y estados de la demo
@@ -440,3 +440,280 @@ R01–R37 numeran los encabezados de «Hallazgos» en orden. Las referencias de 
 ## VERIFICATION
 
 Cobertura de claves y decisiones: **270/270**, 24 en A, 65 en B y 181 conservadas. Cero ausentes, extras o duplicadas. Tabla con **104 IDs V8 distintos**. Respuesta a los **37 encabezados** del informe: 2 bloqueantes, 25 should-fix y 10 nits.
+
+## 13. Filas V9
+
+El brief v9, **SB** (`spec-bar.md.out`) y **ST** (`spec-tray.md.out`) usan el código en `33edb65`. Se mantuvieron las condiciones de publicación de v1.5.0 revisadas en §11–12. Las notas de versión respaldan la presencia de la función. Los detalles de dibujo, texto y comportamiento salen del código citado y de los renders de producción 2×.
+
+| ID | Respaldo de copy o comportamiento | Código y notas de versión |
+| --- | --- | --- |
+| V9-01 | Peek temporal desde una tarjeta, restaurar al salir, elegir y cerrar una ventana. Miniatura del mismo contenido, atenuada cuando está minimizada. | `Preview.swift:62–97,143–186,203–223,247–273`, `Windows.swift:394–449`; `docs/releases/1.0.0.en.md:8`, V8-56, V8-74 |
+| V9-02 | «Point at an app in the bar» / «Señala una app en la barra» y controles web Replay/Repetir, Try/Prueba y avance móvil de Zonas. Guía para interacciones y datos de ejemplo | V8-46, V8-50, V8-53, V8-56, V8-101, V8-103, V8-105; `Preview.swift:225–251`, `Switcher.swift:249–325`, `Zones/ZoneDragMachine.swift:4–111`; `docs/releases/1.0.0.en.md:8,13–14` |
+| V9-03 | Cambio de distribución durante el arrastre y ocho distribuciones incorporadas. ⌘ combina las celdas contenidas si los extremos se conectan por lados. El contorno y el encaje comparten el rectángulo final. | `Zones/ZonePicking.swift:91–142`, `Zones/ZoneGeometry.swift:25–40`, `Zones/ZoneLayoutStrip.swift:48–76,127–138,188–290`, `Zones/ZoneStripModel.swift:92–154`, `Zones/ZoneTemplates.swift:3–18`, `Config.swift:40–41`; `docs/releases/1.0.0.en.md:14` |
+| V9-04 | Menú contextual de la barra con ocultación automática, Tema, Transparencia e informe de problema. | `BarModule.swift:885–907`, `Theme.swift:13–33`; `docs/releases/1.1.0.en.md:7` para ocultación y borde, V8-55 para apariencia |
+| V9-05 | Cambiar y silenciar sonido. Desplazar sobre su cara para ajustar. | `Flyout.swift:203–214`, `BarModule.swift:340–344`; `docs/releases/1.0.0.en.md:9` |
+| V9-06 | Consultar y cambiar la red Wi-Fi. | `Flyout.swift:162–199`; `docs/releases/1.0.0.en.md:9`, V8-54 |
+| V9-07 | Bluetooth, encendido y conexión de dispositivos vinculados. | `Flyout.swift:217–240`; `docs/releases/1.0.0.en.md:9`, V8-54 |
+| V9-08 | Perfiles para cambiar de usuario o abrir la ventana de inicio de sesión. | `Flyout.swift:257–280`; `docs/releases/1.0.0.en.md:9` contextualiza la bandeja, V8-54 documenta Perfiles |
+| V9-09 | Abrir descargas recientes, mostrarlas en Finder y abrir la carpeta Descargas. Hasta diez elementos. | `Overflow.swift:146–244`; `docs/releases/1.0.0.en.md:9`, V8-58, V8-118 |
+| V9-10 | Corpus visible EN/ES de las réplicas. Los nombres de muestra representan valores suministrados por macOS, las cuentas o las integraciones. | Tabla de cadenas debajo. `docs/releases/1.0.0.en.md:8–14`, `docs/releases/1.4.1.en.md:3–5`; V8-05, V8-08, V8-51, V8-53, V8-54, V8-58 a V8-62, V8-108 a V8-111 y V8-119 |
+| V9-11 | La insignia de la app procede del Dock. En la muestra de Correo el valor del Dock es independiente de los mensajes leídos en la bandeja. Las apps en ejecución sin ventanas tienen un punto. | `Badges.swift:4–19`, `BarView.swift:38–49,147–177`, `MailViews.swift:494–515` |
+| V9-12 | Detalles de Sistema desde el panel y regreso. Memoria, incluida la de disco, con usado y total. Rótulo del medidor de energía entero y desglose con un decimal. | `SystemDetails.swift:56–172`, `Formatting.swift:7–47`, `SystemMonitor.swift:917–938,1085–1127`; V8-60 y código del panel |
+| V9-13 | Tema en cuadrícula 3 × 3 con motivos, selección y aplicación a la barra y paneles. | `Settings/GeneralSettings.swift:83–159`, `Theme.swift:13–33,75–102`, `Settings/BarSettings.swift:219–236`; V8-55 |
+| V9-14 | Explorador y requisitos de los 17 widgets configurables, el reloj y Unirse contextual. Tareas necesita una copia con la integración habilitada y cuenta que pueda usarla. | V8-05, V8-08, V8-09, V8-11, V8-27, V8-35, V8-54, V8-57 a V8-62, V8-79, V8-81, V8-105, V8-107 a V8-111, V8-114, V8-115, V8-118 a V8-120, V9-05 a V9-09; `TasksViews.swift:73–78`, `TasksViews.swift:1022–1029`; `docs/releases/1.0.0.en.md:9–10`, `docs/releases/1.2.0.en.md:3–4` |
+| V9-15 | Nombres de muestras y cifras etiquetadas de sistema, cuentas, proyectos, buzón, tareas, servidores y eventos. Ninguna cifra se presenta como medida del visitante. | V8-46, V8-53, V8-83 revisadas, `Sources/Cala/BarView.swift:249–565`; SB y ST, `refs-out/INDEX.md` (muestras sintéticas) |
+
+### V9-10 · Cadenas de interfaz citadas
+
+Las llaves representan valores variables que suministra la misma muestra. Los rótulos de esquema, nombres de temas y dimensiones vienen de `Theme.swift:13–33` y `Settings/GeneralSettings.swift:83–159`. Los datos de ventanas, cuentas, dispositivos, colecciones, tareas y archivos están cubiertos por V9-15.
+
+| Clave | EN | ES | Fuente en Sources/Cala |
+| --- | --- | --- | --- |
+| `native.wifi` | Wi-Fi | Wi-Fi | `Flyout.swift:171` |
+| `native.wifiSettings` | Wi-Fi Settings… | Ajustes de Wi-Fi… | `Flyout.swift:196` |
+| `native.knownNetworks` | Known networks | Redes conocidas | `Flyout.swift:183` |
+| `native.otherNetworks` | Other networks | Otras redes | `Flyout.swift:187` |
+| `native.connected` | Connected | Conectado | `Flyout.swift:177` |
+| `native.passwordProtected` | Password protected | Con contraseña | `Flyout.swift:189` |
+| `native.sound` | Sound | Sonido | `Flyout.swift:208` |
+| `native.soundSettings` | Sound Settings… | Ajustes de sonido… | `Flyout.swift:211` |
+| `native.bluetooth` | Bluetooth | Bluetooth | `Flyout.swift:223` |
+| `native.bluetoothSettings` | Bluetooth Settings… | Ajustes de Bluetooth… | `Flyout.swift:235` |
+| `native.brightness` | Brightness | Brillo | `Flyout.swift:248` |
+| `native.displaySettings` | Display Settings… | Ajustes de pantalla… | `Flyout.swift:251` |
+| `native.battery` | Battery | Batería | `Flyout.swift:573` |
+| `native.remainingTime` | {hours} h {minutes} min remaining | {hours} h {minutes} min restantes | `Flyout.swift:568` |
+| `native.lowPower` | Low Power Mode | Modo de bajo consumo | `Flyout.swift:580` |
+| `native.batterySettings` | Battery Settings… | Ajustes de batería… | `Flyout.swift:599` |
+| `native.keyboardLanguage` | Keyboard language | Idioma del teclado | `Flyout.swift:301` |
+| `native.keyboardSettings` | Keyboard Settings… | Ajustes de teclado… | `Flyout.swift:309` |
+| `native.profiles` | Profiles | Perfiles | `Flyout.swift:261` |
+| `native.loginWindow` | Login Window | Pantalla de inicio de sesión | `Flyout.swift:269` |
+| `native.downloads` | Downloads | Descargas | `Overflow.swift:200` |
+| `native.folder` | Folder | Carpeta | `Overflow.swift:231` |
+| `native.findInFinder` | Show in Finder | Mostrar en Finder | `Overflow.swift:239` |
+| `native.openDownloads` | Open Downloads folder | Abrir carpeta Descargas | `Overflow.swift:217` |
+| `native.trash` | Trash | Papelera | `Overflow.swift:334` |
+| `native.trashCount` | {count} items | {count} elementos | `Overflow.swift:329` |
+| `native.trashEmpty` | The Trash is empty | La Papelera está vacía | `Overflow.swift:329` |
+| `native.openTrash` | Open Trash | Abrir Papelera | `Overflow.swift:345` |
+| `native.emptyTrash` | Empty Trash… | Vaciar Papelera… | `Overflow.swift:346` |
+| `native.emptyTrashConfirm` | Empty Trash | Vaciar Papelera | `Overflow.swift:310` |
+| `native.cancel` | Cancel | Cancelar | `ServersViews.swift:240` |
+| `native.system` | System | Sistema | `SystemMonitor.swift:912` |
+| `native.processor` | Processor | Procesador | `SystemMonitor.swift:926` |
+| `native.memory` | Memory | Memoria | `SystemMonitor.swift:929` |
+| `native.energy` | Energy | Energía | `SystemMonitor.swift:934` |
+| `native.normal` | Normal | Normal | `SystemRules.swift:7` |
+| `native.topConsumers` | What uses the most | Lo que más usa | `SystemMonitor.swift:963` |
+| `native.impact` | impact | de impacto | `SystemMonitor.swift:936` |
+| `native.others` | System and others | Sistema y otros | `SystemRules.swift:1061` |
+| `native.activityMonitor` | Activity Monitor | Monitor de Actividad | `SystemDetails.swift:117` |
+| `native.details` | Details | Detalles | `SystemDetails.swift:108` |
+| `native.appsTasks` | Apps and tasks | Apps y tareas | `SystemDetails.swift:59` |
+| `native.macos` | macOS | macOS | `SystemDetails.swift:61` |
+| `native.capacity` | Capacity | Capacidad | `SystemDetails.swift:62` |
+| `native.cores` | {count} cores | {count} núcleos | `SystemDetails.swift:63` |
+| `native.inUse` | In use | En uso | `SystemDetails.swift:66` |
+| `native.apps` | Apps | Apps | `SystemDetails.swift:69` |
+| `native.reserved` | Reserved by the system | Reservada por el sistema | `SystemDetails.swift:70` |
+| `native.compressed` | Compressed | Comprimida | `SystemDetails.swift:72` |
+| `native.pressure` | Pressure | Presión | `SystemDetails.swift:74` |
+| `native.memoryOnDisk` | Memory on disk | Memoria en disco | `SystemDetails.swift:76` |
+| `native.memoryNote` | The Mac uses the disk when it runs short of memory. | El Mac usa el disco cuando se queda corto de memoria. | `SystemDetails.swift:79` |
+| `native.macActivity` | Mac activity | Actividad del Mac | `SystemDetails.swift:81` |
+| `native.timeOn` | Time on | Tiempo encendido | `SystemDetails.swift:82` |
+| `native.unmeasured` | Unmeasured | Sin medir | `SystemDetails.swift:83` |
+| `native.processCount` | {count} processes | {count} procesos | `SystemDetails.swift:91` |
+| `native.otherAccounts` | Other accounts | Otras cuentas | `SystemDetails.swift:84` |
+| `native.activitiesNote` | “System and others” includes background tasks and usage Cala can’t measure. | «Sistema y otros» incluye tareas de fondo y consumo que Cala no puede medir. | `SystemDetails.swift:85` |
+| `native.storage` | Storage | Almacenamiento | `Disk.swift:222` |
+| `native.diskAvailable` | {size} available | {size} disponibles | `Disk.swift:227` |
+| `native.diskTotal` | of {size} · {percent}% free | de {size} · {percent}% libre | `Disk.swift:228` |
+| `native.used` | Used | Usado | `Disk.swift:232` |
+| `native.purgeable` | Purgeable | Liberable | `Disk.swift:233` |
+| `native.free` | Free | Libre | `Disk.swift:234` |
+| `native.spaceGoes` | Where the space goes | Dónde se va el espacio | `Disk.swift:254` |
+| `native.diskOthers` | System and others (not measured) | Sistema y otros (no medido) | `Disk.swift:217` |
+| `native.reviewSpace` | Review and free up space… | Revisar y limpiar espacio… | `Disk.swift:267` |
+| `native.reviewSpaceNote` | Only opens a list; deletes nothing | Solo abre una lista; no borra nada | `Disk.swift:267` |
+| `native.measureAgain` | Measure again | Volver a medir | `Disk.swift:271` |
+| `native.storageSettings` | Storage settings… | Ajustes de almacenamiento… | `Disk.swift:272` |
+| `native.quotaTitle` | AI plan usage | Uso de planes de IA | `Flyout.swift:702` |
+| `native.remainingAllowance` | Remaining allowance | Cupo restante | `Flyout.swift:703` |
+| `native.fiveHour` | 5-hour session | Sesión de 5 horas | `UsageJSON.swift:272` |
+| `native.weekly` | Weekly | Semanal | `UsageJSON.swift:273` |
+| `native.left` | left | restante | `Flyout.swift:766` |
+| `native.noEstimate` | No estimate yet | Sin estimación por ahora | `UsagePace.swift:451` |
+| `native.updatedNow` | Updated just now | Actualizado ahora mismo | `Flyout.swift:725` |
+| `native.refresh` | Refresh | Actualizar | `ServersViews.swift:89` |
+| `native.previousMonth` | Previous month | Mes anterior | `Flyout.swift:641` |
+| `native.nextMonth` | Next month | Mes siguiente | `Flyout.swift:642` |
+| `native.upcoming` | Upcoming | Próximos eventos | `CalendarViews.swift:45` |
+| `native.nextDays` | Next {days} days | Próximos {days} días | `CalendarViews.swift:47` |
+| `native.today` | Today | Hoy | `CalendarViews.swift:91` |
+| `native.now` | Now | Ahora | `CalendarViews.swift:113` |
+| `native.nowBar` | now | ahora | `BarView.swift:273` |
+| `native.next` | Next | Siguiente | `CalendarViews.swift:113` |
+| `native.inMinutes` | in {count} min | en {count} min | `BarView.swift:273` |
+| `native.join` | Join | Unirse | `CalendarViews.swift:130` |
+| `native.onlineMeeting` | Online meeting | Reunión en línea | `CalendarViews.swift:144` |
+| `native.openCalendar` | Open Calendar | Abrir Calendario | `Flyout.swift:667` |
+| `native.configureCalendar` | Configure Calendar… | Configurar calendario… | `Flyout.swift:668` |
+| `native.backToday` | Back to today | Volver a hoy | `Flyout.swift:672` |
+| `native.notificationSettings` | Notification settings | Ajustes de notificaciones | `Flyout.swift:673` |
+| `native.servers` | Local servers | Servidores locales | `ServersViews.swift:76` |
+| `native.serverRunning` | {count} running · {size} | {count} en marcha · {size} | `ServersViews.swift:80` |
+| `native.databases` | Databases | Bases de datos | `ServersViews.swift:52` |
+| `native.noServers` | No servers running | No hay servidores en marcha | `ServersViews.swift:97` |
+| `native.serverHint` | Start one with npm run dev or a database and it shows up here. | Cuando inicies uno con npm run dev o una base de datos, aparecerá aquí. | `ServersViews.swift:98` |
+| `native.stop` | Stop | Detener | `ServersViews.swift:171` |
+| `native.stopAll` | Stop all | Detener todos | `ServersViews.swift:242` |
+| `native.openBrowser` | Open in Browser | Abrir en el navegador | `ServersViews.swift:181` |
+| `native.docker` | Docker | Docker | `DockerViews.swift:184` |
+| `native.running` | Running | En marcha | `DockerViews.swift:236` |
+| `native.stopped` | Stopped | Detenido | `DockerViews.swift:469` |
+| `native.start` | Start container | Iniciar contenedor | `DockerViews.swift:405` |
+| `native.dockerRunning` | · {running} of {total} running | · {running} de {total} en marcha | `DockerViews.swift:220` |
+| `native.dockerRam` | · {size} RAM | · {size} de RAM | `DockerViews.swift:221` |
+| `native.containers` | Containers | Contenedores | `DockerViews.swift:98` |
+| `native.images` | Images | Imágenes | `DockerViews.swift:99` |
+| `native.volumes` | Volumes | Volúmenes | `DockerViews.swift:100` |
+| `native.dockerOff` | Docker isn't running | Docker está apagado | `DockerViews.swift:667` |
+| `native.startDocker` | Start Docker | Iniciar Docker | `DockerViews.swift:681` |
+| `native.dockerSignIn` | Sign in to Docker Hub… | Iniciar sesión en Docker Hub… | `DockerViews.swift:711` |
+| `native.dockerUsed` | Docker uses {used} · {reclaimable} reclaimable | Docker usa {used} · {reclaimable} recuperables | `DockerViews.swift:720` |
+| `native.openDocker` | Open Docker Desktop | Abrir Docker Desktop | `DockerViews.swift:724` |
+| `native.projects` | Projects | Proyectos | `ProjectsViews.swift:186` |
+| `native.projectSettings` | Projects settings | Configuración de Proyectos | `ProjectsViews.swift:199` |
+| `native.activity` | Activity | Actividad | `ProjectsViews.swift:101` |
+| `native.repos` | Repos | Repos | `ProjectsViews.swift:101` |
+| `native.ciPassed` | CI passed | CI verde | `ProjectsViews.swift:88` |
+| `native.ciRunning` | CI running | CI en curso | `ProjectsViews.swift:90` |
+| `native.toReview` | To review | Para revisar | `ProjectsViews.swift:250` |
+| `native.yourPrs` | Your PRs | Tus PRs | `ProjectsViews.swift:254` |
+| `native.viewCi` | View CI run | Ver ejecución de CI | `ProjectsViews.swift:579` |
+| `native.secondsAgo` | {count} sec. ago | hace {count} s | `ProjectsCore.swift:1562–1567 (formato macOS)` |
+| `native.minutesAgo` | {count} min. ago | hace {count} min | `ProjectsCore.swift:1562–1567 (formato macOS)` |
+| `native.mail` | Mail | Correo | `MailViews.swift:368` |
+| `native.unread` | {count} unread | {count} sin leer | `MailViews.swift:371` |
+| `native.mailSettings` | Mail Settings | Configuración de correo | `MailViews.swift:381` |
+| `native.markAllRead` | Mark all as read | Marcar todo como leído | `MailViews.swift:297` |
+| `native.openGmail` | Open Gmail | Abrir Gmail | `MailViews.swift:302` |
+| `native.archive` | Archive | Archivar | `MailViews.swift:518` |
+| `native.tasksToday` | {count} today | {count} hoy | `TasksViews.swift:113` |
+| `native.newTask` | New task (⌘N) | Nueva tarea (⌘N) | `TasksViews.swift:123` |
+| `native.tasksSettings` | Tasks Settings | Configuración de tareas | `TasksViews.swift:131` |
+| `native.taskField` | New task | Nueva tarea | `TasksViews.swift:714` |
+| `native.add` | Add | Añadir | `TasksViews.swift:732` |
+| `native.markDone` | Mark as done | Marcar como hecha | `TasksViews.swift:800` |
+| `native.markNotDone` | Mark as not done | Marcar como pendiente | `TasksViews.swift:800` |
+| `native.tomorrow` | Tomorrow | Mañana | `CalendarViews.swift:91` |
+| `native.completed` | Completed | Completadas | `TasksViews.swift:345` |
+| `native.openTasks` | Open Google Tasks | Abrir Google Tasks | `TasksViews.swift:249` |
+| `native.more` | More | Más | `Overflow.swift:127` |
+| `native.moreEmpty` | Nothing here. Choose what to show in Settings → Tray. | No hay nada aquí. Elige qué mostrar en Configuración → Bandeja. | `Overflow.swift:129` |
+| `native.chooseTray` | Choose what to show… | Elegir qué se muestra… | `Overflow.swift:134` |
+| `native.moveBar` | Move to bar | Mover a la barra | `BarModule.swift:805` |
+| `native.moveMore` | Move to More | Mover a Más | `BarModule.swift:806` |
+| `native.hide` | Hide | Ocultar | `BarModule.swift:807` |
+| `native.traySettings` | Tray settings… | Configurar bandeja… | `BarModule.swift:812` |
+| `native.theme` | Theme | Tema | `BarModule.swift:895` |
+| `native.transparency` | Transparency | Transparencia | `BarModule.swift:902` |
+| `native.autoHide` | Hide bar automatically | Ocultar barra automáticamente | `BarModule.swift:888` |
+| `native.settings` | Settings… | Configuración… | `BarModule.swift:906` |
+| `native.transNone` | None | Ninguna | `BarModule.swift:899` |
+| `native.transLight` | Light | Ligera | `BarModule.swift:899` |
+| `native.transMedium` | Medium | Media | `BarModule.swift:899` |
+| `native.transHigh` | High | Alta | `BarModule.swift:899` |
+| `native.transVeryHigh` | Very high | Muy alta | `BarModule.swift:899` |
+| `native.showDesktop` | Show desktop | Mostrar escritorio | `BarView.swift:225` |
+| `native.startMenu` | All apps | Todas las apps | `BarView.swift:242` |
+| `native.closeWindow` | Close window | Cerrar ventana | `Preview.swift:68 (botón de cierre; nombre accesible web)` |
+| `native.typeSearch` | Type to search… | Escribe para buscar… | `Switcher.swift:109` |
+| `native.noMatches` | No matches | Sin resultados | `Switcher.swift:110` |
+| `native.switchHint` | W close · Q quit app · M minimize/restore · type to search | W cerrar · Q salir de la app · M minimizar/restaurar · escribe para buscar | `Switcher.swift:112` |
+| `native.zone.columns` | Two columns | Dos columnas | `ZoneTemplates.swift:11` |
+| `native.zone.thirds` | Three columns | Tres columnas | `ZoneTemplates.swift:12` |
+| `native.zone.grid` | 2 × 2 grid | Cuadrícula 2 × 2 | `ZoneTemplates.swift:13` |
+| `native.zone.mainSide` | Main + side | Principal + lateral | `ZoneTemplates.swift:14` |
+| `native.zone.sideMain` | Side + main | Lateral + principal | `ZoneTemplates.swift:15` |
+| `native.zone.rows` | Two rows | Dos filas | `ZoneTemplates.swift:16` |
+| `native.zone.stacked` | Main + two stacked | Principal + dos apiladas | `ZoneTemplates.swift:17` |
+| `native.zone.wide` | Wide center | Centro ancho | `ZoneTemplates.swift:18` |
+| `native.changeLayout` |   ·  Change layout |   ·  Cambiar distribución | `ZoneLayoutStrip.swift:230` |
+| `native.hideMeeting` | Hide for this meeting | Ocultar en esta reunión | `BarModule.swift:791` |
+| `native.spanishInput` | Spanish | Español | `Flyout.swift:304 (nombre de fuente, macOS)` |
+| `native.minutesDownload` | {count} min ago | hace {count} min | `Overflow.swift:189` |
+| `native.hoursDownload` | {count} h ago | hace {count} h | `Overflow.swift:190` |
+| `native.applications` | Applications | Aplicaciones | `Disk.swift:69` |
+| `native.developerTools` | Xcode and simulators | Xcode y simuladores | `Disk.swift:70` |
+| `native.caches` | Caches | Cachés | `Disk.swift:71` |
+| `native.diskProjects` | Projects | Projects | `Disk.swift:97–100 (nombre de carpeta)` |
+| `native.appData` | App data | Datos de apps | `Disk.swift:72` |
+| `native.taskTitle` | Title | Título | `TasksViews.swift:875` |
+| `native.taskDone` | Done | Listo | `TasksViews.swift:910` |
+| `native.app.files` | Finder | Finder | `BarView.swift:38–53 (nombre del bundle macOS)` |
+| `native.app.browser` | Safari | Safari | `BarView.swift:38–53 (nombre del bundle macOS)` |
+| `native.app.mailApp` | Mail | Mail | `BarView.swift:38–53 (nombre del bundle macOS)` |
+| `native.app.notes` | Notes | Notas | `BarView.swift:38–53 (nombre del bundle macOS)` |
+| `native.app.terminal` | Terminal | Terminal | `BarView.swift:38–53 (nombre del bundle macOS)` |
+| `native.app.previewApp` | Preview | Vista Previa | `BarView.swift:38–53 (nombre del bundle macOS)` |
+| `native.app.chrome` | Google Chrome | Google Chrome | `SystemMonitor.swift:1005–1013 (nombre del bundle)` |
+| `native.app.slack` | Slack | Slack | `SystemMonitor.swift:1005–1013 (nombre del bundle)` |
+| `native.app.xcode` | Xcode | Xcode | `SystemMonitor.swift:1005–1013 (nombre del bundle)` |
+| `native.memoryOf` | of {total} | de {total} | `SystemMonitor.swift:931` |
+| `native.memoryUsed` | {used} of {total} | {used} de {total} | `SystemDetails.swift:67` |
+| `native.trashDenied` | No permission | Sin permiso | `Overflow.swift:328` |
+| `native.trashMeasuring` | Measuring… | Midiendo… | `Overflow.swift:328` |
+| `native.trashPermission` | Cala needs permission to control Finder so it can count and empty the Trash. | Cala necesita permiso para controlar Finder y poder contar y vaciar la Papelera. | `Overflow.swift:338` |
+| `native.openAutomation` | Open Automation… | Abrir Automatización… | `Overflow.swift:340` |
+| `native.emptyTrashQuestion` | Empty the Trash? | ¿Vaciar la Papelera? | `Overflow.swift:307` |
+| `native.trashPermanent` | {count} item(s) will be permanently deleted. | Se eliminarán {count} elemento(s) de forma definitiva. | `Overflow.swift:308` |
+| `native.cannotUndo` | This can't be undone. | Esto no se puede deshacer. | `Overflow.swift:308` |
+| `native.calendarSettings` | Calendar settings… | Configurar calendario… | `BarModule.swift:796` |
+| `native.updatedSeconds` | Updated {count} s ago | Actualizado hace {count} s | `Flyout.swift:726` |
+| `native.updatedMinutes` | Updated {count} min ago | Actualizado hace {count} min | `Flyout.swift:727` |
+| `native.updatedHours` | Updated {count} h ago | Actualizado hace {count} h | `Flyout.swift:728` |
+| `native.updatedDays` | Updated {count} d ago | Actualizado hace {count} d | `Flyout.swift:729` |
+| `native.resetAt` | Resets {date} · in {relative} | Se reinicia {date} · en {relative} | `Flyout.swift:731–738, UsageWindow.swift:94–102` |
+| `native.resetting` | Resetting… | Reiniciándose… | `Flyout.swift:733` |
+| `native.stopAllQuestion` | Stop all {count}? | ¿Detener los {count}? | `ServersViews.swift:238` |
+| `native.copyAddress` | Copy Address | Copiar dirección | `ServersViews.swift:183` |
+| `native.stopContainer` | Stop container | Detener contenedor | `DockerViews.swift:405` |
+| `native.restartContainer` | Restart container | Reiniciar contenedor | `DockerViews.swift:431` |
+| `native.dockerActions` | More actions | Más acciones | `DockerViews.swift:730–739 (nombre accesible web)` |
+| `native.motorOff` | Off | Apagado | `DockerViews.swift:240` |
+| `native.volumeUsed` | Used by {names} | En uso por {names} | `DockerViews.swift:602` |
+| `native.unused` | Unused | Sin uso | `DockerViews.swift:602` |
+| `native.viewDiff` | View diff | Ver diff | `ProjectsViews.swift:445` |
+| `native.openPr` | Open PR | Abrir PR | `ProjectsViews.swift:447` |
+| `native.selectedOne` | 1 selected | 1 seleccionado | `MailViews.swift:579` |
+| `native.selectedCount` | {count} selected | {count} seleccionados | `MailViews.swift:579` |
+| `native.deleteMail` | Delete | Eliminar | `MailViews.swift:522` |
+| `native.readMail` | Mark as read | Marcar como leído | `MailViews.swift:513` |
+| `native.unreadMail` | Mark as unread | Marcar como no leído | `MailViews.swift:513` |
+| `native.clearMail` | Clear selection | Quitar selección | `MailViews.swift:594` |
+| `native.switchList` | Switch list | Cambiar de lista | `TasksViews.swift:159` |
+| `native.taskDate` | Date | Fecha | `TasksViews.swift:479` |
+| `native.addDetails` | Add details | Añadir detalles | `TasksViews.swift:678` |
+| `native.pin` | Pin to bar | Anclar a la barra | `BarModule.swift:852` |
+| `native.unpin` | Unpin from bar | Desanclar de la barra | `BarModule.swift:852` |
+| `native.reportProblem` | Report a Problem… | Reportar un problema… | `BarModule.swift:907` |
+| `native.dockerEngine` | Docker engine | Motor de Docker | `DockerViews.swift:191` |
+| `native.containerExited` | Exited (1) | Terminó (1) | `DockerViews.swift:474` |
+| `native.refreshing` | Refreshing… | Actualizando… | `Flyout.swift:809` |
+| `native.removeContainer` | Remove container… | Eliminar contenedor… | `DockerViews.swift:435` |
+| `native.removeContainerQuestion` | Remove {name}? | ¿Eliminar {name}? | `DockerViews.swift:376` |
+| `native.removeContainerConfirm` | Remove | Eliminar | `DockerViews.swift:786` |
+| `native.noCalendarEvents` | No upcoming events | No hay próximos eventos | `CalendarViews.swift:57` |
+| `native.serverNetwork` | Reachable from other devices on your network | Accesible desde otros dispositivos de tu red | `ServersViews.swift:146` |
+
+### Revisión de v9 contra las vistas nativas
+
+- V9-02 cubre los avisos de la muestra al intentar copiar dirección, volver a medir, actualizar o abrir un destino. Los textos accesibles web de la x y de los menús se identifican como tales. `Preview.swift:69–75`, `Disk.swift:267–275`, `ServersViews.swift:193–211`, `Overflow.swift:225–244` (V9-09).
+- V9-10 usa la cadena «Xcode and simulators» / «Xcode y simuladores» del código vigente. «Developer tools» pertenece a los datos inyectados en el render de referencia. «Projects» es una carpeta del ejemplo y conserva su nombre en ambos idiomas. `Disk.swift:69–75,97–100`.
+- V9-14 distingue las 17 piezas configurables, el reloj y la acción contextual Unirse. La cara se actualiza cada 15 s y su menú ofrece ocultar la ocurrencia. La agenda se actualiza cada minuto, muestra únicamente citas vigentes y próximas, y ofrece Unirse si hay enlace. `TrayLayout.swift:26–48`, `BarView.swift:355–373`, `CalendarEvents.swift:73–95`, `CalendarViews.swift:47–90,107–134`, `Flyout.swift:614–625`, `BarModule.swift:790–796`.
+- V9-15 incluye nombres de ventanas y contenido ficticio de Safari, Finder, Terminal, Correo y Vista Previa. La ilustración usa iconos del sistema y de las dos apps identificadas en el informe. Chrome y Slack figuran en las muestras nativas. Autores de PR para revisar y marca de red de servidores expuestos salen de las vistas nativas. El uso de iconos en publicación queda sujeto a la decisión de marca documentada en NOTES.md. `SystemFixtures.swift:45,66–67,122–127`, `BarView.swift:38–53,147–177`, `ProjectsViews.swift:412–431`, `ServersViews.swift:134–150`.
+
+- V9-10 cubre el estado de solicitud de cuota separado de la última lectura y su formato de reinicio, el permiso de eliminar contenedores detenidos y el recuento de Tareas para hoy o vencidas. `UsageWindow.swift:94–102`, `Flyout.swift:720–738,804–810`, `DockerViews.swift:376–383,417–437,757–789`, `TasksViews.swift:110–118,420–427,875–882`.
