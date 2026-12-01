@@ -68,6 +68,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private var stripTimer: Timer?
     private var runID: UUID?
     private var retryTimer: Timer?
+    private var sessionObserver: UUID?
     private var screenObserver: NSObjectProtocol?
     private var spaceObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
@@ -138,9 +139,9 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         }
 
         tapProblemLogged = false
-        ensureTap()
-        // Installs the tap once Accessibility is granted, and repairs it if the system invalidates it.
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
+        sessionObserver = SessionActivity.shared.observe { [weak self] active in
+            if active { self?.resumeInput() } else { self?.suspendInput() }
+        }
         Self.logNativeTiling()
     }
 
@@ -149,17 +150,12 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         guard isRunning else { return }
         isRunning = false
         runID = nil
-        retryTimer?.invalidate()
-        retryTimer = nil
-        tap?.uninstall()          // disables and invalidates the port, stops the tap thread's run loop
+        SessionActivity.shared.remove(sessionObserver)
+        sessionObserver = nil
+        suspendInput()
         tap = nil
-        if dragTapReady { dragTapReady = false }
         mover?.stop()             // cancels queued AX work and drops snap records
         mover = nil
-        overlay.close()           // orders out, closes and releases every panel
-        closeStrip()              // the layout strip panel and its dwell timer
-        toast.close()
-        session = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
         if let accessibilityObserver { DistributedNotificationCenter.default().removeObserver(accessibilityObserver) }
@@ -173,8 +169,24 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
+    private func resumeInput() {
+        guard retryTimer == nil else { return }
+        ensureTap()
+        // Installs the tap once Accessibility is granted and repairs it if the port is invalidated.
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
+    }
+
+    private func suspendInput() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+        tap?.uninstall()
+        if dragTapReady { dragTapReady = false }
+        endSession()
+        toast.close()
+    }
+
     private func ensureTap() {
-        guard isRunning, let tap else { return }
+        guard isRunning, SessionActivity.shared.isOnConsole, let tap else { return }
         defer {
             if dragTapReady != tap.isInstalled { dragTapReady = tap.isInstalled }
         }
@@ -214,10 +226,11 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     }
 
     private func tapDisabled(_ type: CGEventType, run: UUID) {
-        guard isRunning, runID == run else { return }
+        guard isRunning, SessionActivity.shared.isOnConsole, runID == run else { return }
         log(type == .tapDisabledByTimeout ? "zones: tap disabled by timeout, re-enabled"
                                           : "zones: tap disabled by user input, re-enabled")
-        endSession()
+        // A new press or installation can overtake this queued notification.
+        sync(run)
     }
 
     private func editorStateChanged() {
@@ -229,7 +242,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
     /// Coalesced from the tap: show, update or hide the overlay for the latest pointer state.
     private func sync(_ run: UUID) {
-        guard isRunning, runID == run, let tap else { return }
+        guard isRunning, SessionActivity.shared.isOnConsole, runID == run, let tap else { return }
         let snapshot = tap.takeSnapshot()
         guard snapshot.zonesMode else { endSession(); return }
         if session?.generation != snapshot.generation { startSession(snapshot.generation) }
@@ -237,7 +250,8 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     }
 
     private func release(_ release: ZoneDragMachine.Release, run: UUID) {
-        guard isRunning, runID == run, let mover else { return }
+        guard isRunning, SessionActivity.shared.isOnConsole, runID == run, let mover,
+              tap?.isFromCurrentInstallation(release.generation) == true else { return }
         var target: CGRect?
         var usable: CGRect?
         if session?.generation != release.generation {
@@ -523,7 +537,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             item.image = active.map { ZoneThumbnailRenderer.image($0.zones, aspect: aspect) }
                 ?? NSImage(systemSymbolName: "nosign", accessibilityDescription: nil)
             item.toolTip = ZoneDisplays.sizeText(screen)
-            item.submenu = menu
+            item.submenu = MenuTracking.withMenu(menu, origin: .zones)
             items.append(item)
         }
         return items

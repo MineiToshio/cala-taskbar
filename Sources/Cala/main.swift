@@ -53,6 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             abort()
         }
         #endif
+        _ = SessionActivity.shared
+        MenuTracking.install()
         ZoneEditor.install()
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
         signal(SIGTERM, SIG_IGN)

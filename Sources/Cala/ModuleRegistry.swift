@@ -185,9 +185,21 @@ final class ModuleRegistry: ObservableObject {
 
 private final class ThumbnailWatch {
     private var timer: Timer?
+    private var sessionObserver: UUID?
 
     func update(needed: Bool) {
         if needed {
+            guard sessionObserver == nil else { return }
+            sessionObserver = SessionActivity.shared.observe { [weak self] in self?.setActive($0) }
+        } else {
+            SessionActivity.shared.remove(sessionObserver)
+            sessionObserver = nil
+            setActive(false)
+        }
+    }
+
+    private func setActive(_ active: Bool) {
+        if active {
             guard timer == nil else { return }
             MinimizeWatcher.shared.start()
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in MinimizeWatcher.shared.sync() }

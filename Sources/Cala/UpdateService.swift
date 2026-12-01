@@ -126,7 +126,8 @@ final class UpdateService: ObservableObject {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var configObserver: AnyCancellable?
-    private var sessionActive = true
+    private var sessionObserver: UUID?
+    private var sessionActive: Bool { SessionActivity.shared.isOnConsole }
     private var autoProbeInFlight = false
     private var nextAutoProbe = Date.distantPast
     private var windowOpen = false
@@ -153,17 +154,10 @@ final class UpdateService: ObservableObject {
         guard self.store == nil else { return }
         self.store = store
         let center = NSWorkspace.shared.notificationCenter
-        sessionActive = (CGSessionCopyCurrentDictionary() as? [String: Any])?["kCGSSessionOnConsoleKey"] as? Bool ?? true
-        observers = [
-            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.tick() },
-            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.sessionActive = true
-                self?.tick()
-            },
-            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.sessionActive = false
-            }
-        ]
+        observers = [center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.tick() }]
+        sessionObserver = SessionActivity.shared.observe { [weak self] active in
+            if active { self?.tick() }
+        }
         configObserver = store.$config.map { [$0.updateChecks, $0.updateAutoInstall] }.removeDuplicates()
             .sink { [weak self] _ in DispatchQueue.main.async { self?.tick() } }
         let launched = Date()
@@ -233,6 +227,8 @@ final class UpdateService: ObservableObject {
         timer = nil
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers.removeAll()
+        SessionActivity.shared.remove(sessionObserver)
+        sessionObserver = nil
         configObserver = nil
         transfer?.cancel()
         transfer = nil
@@ -672,7 +668,7 @@ final class UpdateService: ObservableObject {
     }
 
     private func autoAllowed(_ manifest: UpdateManifest, site: Site, presenting: Bool) -> Bool {
-        guard let config = store?.config else { return false }
+        guard sessionActive, let config = store?.config else { return false }
         let blockers = BundleUpdateMonitor.blockers(sessionActive: sessionActive).filter { $0 != .updater || windowOpen }
         return UpdateRules.autoInstall(enabled: config.updateChecks && config.updateAutoInstall, path: site.path(),
                                        idleSeconds: CGEventSource.secondsSinceLastEventType(.combinedSessionState,

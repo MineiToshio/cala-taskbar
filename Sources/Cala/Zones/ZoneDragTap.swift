@@ -10,7 +10,7 @@ import os
 ///   CGWindowList, no logging, no file I/O.
 /// - Only a right click during a confirmed window drag (and its matching up) is swallowed.
 ///   Every other event is returned unmodified; unknown types pass through.
-/// - Disabled by timeout or user input: re-enabled at once and the gesture is cancelled, so a missed
+/// - Disabled by timeout or user input: re-enabled only on console and the gesture is cancelled, so a missed
 ///   leftMouseUp can never leave zones mode stuck.
 final class ZoneDragTap: @unchecked Sendable {
     struct Snapshot {
@@ -26,6 +26,7 @@ final class ZoneDragTap: @unchecked Sendable {
         var syncPending = false
         /// The installed port, read by the callback to re-enable itself.
         var port: CFMachPort?
+        var firstGeneration: UInt64 = 0
     }
 
     private final class LoopBox: @unchecked Sendable { var loop: CFRunLoop? }
@@ -76,16 +77,20 @@ final class ZoneDragTap: @unchecked Sendable {
     /// Creates the tap and its thread. Returns false when the system refuses an active tap (no Accessibility).
     func install() -> Bool {
         precondition(Thread.isMainThread)
+        guard SessionActivity.shared.isOnConsole else { return false }
         guard port == nil else { return true }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+        guard let port = CGEvent.tapCreate(tap: SessionEventTap.location, place: .headInsertEventTap, options: .defaultTap,
                                            eventsOfInterest: Self.mask, callback: zoneTapCallback, userInfo: refcon)
         else { return false }
         guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else {
             CFMachPortInvalidate(port)
             return false
         }
-        state.withLockUnchecked { $0 = State(machine: Self.fresh(from: $0.machine), port: port) }
+        state.withLockUnchecked {
+            let machine = Self.fresh(from: $0.machine)
+            $0 = State(machine: machine, port: port, firstGeneration: machine.generation)
+        }
         let ready = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
         let box = LoopBox()
@@ -94,7 +99,11 @@ final class ZoneDragTap: @unchecked Sendable {
             let loop = CFRunLoopGetCurrent()
             box.loop = loop
             CFRunLoopAddSource(loop, source, .commonModes)
-            CGEvent.tapEnable(tap: port, enable: true)
+            state.withLockUnchecked { state in
+                if state.port === port, SessionActivity.shared.isOnConsole {
+                    CGEvent.tapEnable(tap: port, enable: true)
+                }
+            }
             ready.signal()
             // Returns once uninstall() stops it (or the invalidated port leaves it without sources).
             CFRunLoopRun()
@@ -106,9 +115,9 @@ final class ZoneDragTap: @unchecked Sendable {
         thread.start()
         guard ready.wait(timeout: .now() + 2) == .success, let loop = box.loop else {
             // The thread never started: tear the port down; its run loop then has no source and returns at once.
+            state.withLockUnchecked { $0.port = nil }
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
-            state.withLockUnchecked { $0.port = nil }
             return false
         }
         self.port = port
@@ -122,6 +131,7 @@ final class ZoneDragTap: @unchecked Sendable {
     func uninstall() {
         precondition(Thread.isMainThread)
         guard let port else { return }
+        state.withLockUnchecked { $0 = State(machine: Self.fresh(from: $0.machine), port: nil) }
         CGEvent.tapEnable(tap: port, enable: false)
         if let runLoop, let source { CFRunLoopRemoveSource(runLoop, source, .commonModes) }
         CFMachPortInvalidate(port)
@@ -134,7 +144,6 @@ final class ZoneDragTap: @unchecked Sendable {
         self.source = nil
         self.runLoop = nil
         self.finished = nil
-        state.withLockUnchecked { $0 = State(machine: Self.fresh(from: $0.machine), port: nil) }
     }
 
     enum Health { case ok, reenabled, broken }
@@ -142,7 +151,7 @@ final class ZoneDragTap: @unchecked Sendable {
     /// Re-enables a tap the system disabled (cancelling the gesture: the caller must hide the overlay);
     /// `broken` when it is gone for good (invalid port, permission revoked).
     func ensureEnabled() -> Health {
-        guard let port, CFMachPortIsValid(port) else { return .broken }
+        guard SessionActivity.shared.isOnConsole, let port, CFMachPortIsValid(port) else { return .broken }
         guard !CGEvent.tapIsEnabled(tap: port) else { return .ok }
         cancel(resetButtons: true)
         CGEvent.tapEnable(tap: port, enable: true)
@@ -222,6 +231,10 @@ final class ZoneDragTap: @unchecked Sendable {
         state.withLockUnchecked { $0.machine.endSnapRelease(generation: generation) }
     }
 
+    func isFromCurrentInstallation(_ generation: UInt64) -> Bool {
+        state.withLockUnchecked { $0.port != nil && generation > $0.firstGeneration }
+    }
+
     /// Main side of the coalesced overlay update.
     func takeSnapshot() -> Snapshot {
         state.withLockUnchecked { s in
@@ -234,18 +247,21 @@ final class ZoneDragTap: @unchecked Sendable {
     // MARK: Tap thread
 
     fileprivate func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard SessionActivity.shared.isOnConsole else { return Unmanaged.passUnretained(event) }
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            let port = state.withLockUnchecked { s -> CFMachPort? in
+            let recovered = state.withLockUnchecked { s in
+                guard let port = s.port, SessionActivity.shared.isOnConsole else { return false }
                 s.machine.cancel(resetButtons: true)
                 s.checkPending = false
-                return s.port
+                CGEvent.tapEnable(tap: port, enable: true)
+                return true
             }
-            if let port { CGEvent.tapEnable(tap: port, enable: true) }
-            onDisabled(type)
+            if recovered { onDisabled(type) }
         case .leftMouseDown:
             let flags = event.flags, p = event.location
-            let gen = state.withLockUnchecked { s in
+            let gen = state.withLockUnchecked { s -> UInt64? in
+                guard s.port != nil else { return nil }
                 s.checkPending = false
                 return s.machine.leftDown(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
             }
@@ -261,6 +277,7 @@ final class ZoneDragTap: @unchecked Sendable {
         case .leftMouseDragged:
             let flags = event.flags, p = event.location
             let (check, sync, gen) = state.withLockUnchecked { s -> (Bool, Bool, UInt64) in
+                guard s.port != nil else { return (false, false, s.machine.generation) }
                 let wasMode = s.machine.zonesMode
                 var check = s.machine.leftDragged(to: p, shift: flags.contains(.maskShift),
                                                   command: flags.contains(.maskCommand))
@@ -273,7 +290,8 @@ final class ZoneDragTap: @unchecked Sendable {
             if sync { onSync() }
         case .leftMouseUp:
             let flags = event.flags, p = event.location
-            let (generation, release) = state.withLockUnchecked { s in
+            let (generation, release) = state.withLockUnchecked { s -> (UInt64, ZoneDragMachine.Release?) in
+                guard s.port != nil else { return (s.machine.generation, nil) }
                 s.checkPending = false
                 let release = s.machine.leftUp(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
                 return (s.machine.generation, release)
@@ -282,7 +300,7 @@ final class ZoneDragTap: @unchecked Sendable {
             else { onPendingEnd(generation) }
         case .rightMouseDown:
             let (swallow, sync) = state.withLockUnchecked { s -> (Bool, Bool) in
-                guard s.machine.rightDown() else { return (false, false) }
+                guard s.port != nil, s.machine.rightDown() else { return (false, false) }
                 let sync = !s.syncPending
                 s.syncPending = true
                 return (true, sync)
@@ -290,7 +308,7 @@ final class ZoneDragTap: @unchecked Sendable {
             if sync { onSync() }
             if swallow { return nil }
         case .rightMouseUp:
-            if state.withLockUnchecked({ $0.machine.rightUp() }) { return nil }
+            if state.withLockUnchecked({ $0.port != nil && $0.machine.rightUp() }) { return nil }
         default:
             break
         }
@@ -299,7 +317,7 @@ final class ZoneDragTap: @unchecked Sendable {
 
     /// A fresh state that keeps the configuration (activation, editor gate).
     private static func fresh(from old: ZoneDragMachine) -> ZoneDragMachine {
-        var machine = ZoneDragMachine(generation: old.generation)
+        var machine = ZoneDragMachine(generation: old.generation &+ 1)
         machine.activation = old.activation
         machine.ignoring = old.ignoring
         return machine

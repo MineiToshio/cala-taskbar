@@ -449,7 +449,7 @@ final class ZoneCanvasView: NSView {
         menu.addItem(.separator())
         if !session.linked { add(tx("Duplicate Zone", "Duplicar zona")) { session.duplicateZone() } }
         add(tx("Delete Zone", "Eliminar zona"), enabled: session.canDeleteZone) { session.deleteZone() }
-        return menu
+        return MenuTracking.withMenu(menu, origin: .zones, event: event)
     }
 
     override func mouseDragged(with event: NSEvent) {

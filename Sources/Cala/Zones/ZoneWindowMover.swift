@@ -63,9 +63,13 @@ final class ZoneWindowMover: @unchecked Sendable {
 
     // MARK: Requests (any thread)
 
+    private func installationIsActive(_ generation: UInt64) -> Bool {
+        !cancellation.isCancelled && SessionActivity.shared.isOnConsole && tap?.isFromCurrentInstallation(generation) == true
+    }
+
     func press(generation: UInt64, at point: CGPoint) {
         queue.async { [self] in
-            guard !cancellation.isCancelled else { return }
+            guard installationIsActive(generation) else { return }
             candidate = nil
             let windows = Self.onScreenWindows()
             guard let window = Self.windowUnder(point, in: windows) else { return }
@@ -90,7 +94,7 @@ final class ZoneWindowMover: @unchecked Sendable {
 
     func checkMove(generation: UInt64) {
         queue.async { [self] in
-            guard !cancellation.isCancelled, let tap else { return }
+            guard installationIsActive(generation), let tap else { return }
             let (current, point) = tap.beginMoveCheck(generation: generation)
             guard current, var c = candidate, c.generation == generation else { return }
             let window = c.probe.original
@@ -134,6 +138,7 @@ final class ZoneWindowMover: @unchecked Sendable {
                 tap.rejectDrag(generation: generation)
                 return
             }
+            guard installationIsActive(generation) else { return }
             drags[generation] = .accessibility(restoreIfSnapped(drag, start: window.frame, now: now, cursorX: point.x))
         }
     }
@@ -141,7 +146,7 @@ final class ZoneWindowMover: @unchecked Sendable {
     /// After the mouse-up of a confirmed drag: snap into `target` (zones mode) or finish a restore.
     func finish(generation: UInt64, cursorX: CGFloat, target: CGRect?, usable: CGRect?) {
         queue.async { [self] in
-            guard !cancellation.isCancelled else { return }
+            guard installationIsActive(generation) else { return }
             guard let moving = drags.removeValue(forKey: generation) else {
                 tap?.endSnapRelease(generation: generation)
                 return
@@ -150,14 +155,17 @@ final class ZoneWindowMover: @unchecked Sendable {
                 // Let the app and the window server finish their own drag first.
                 let released = DispatchTime.now()
                 queue.asyncAfter(deadline: released + Self.settleDelay) { [self] in
-                    guard !cancellation.isCancelled else { return }
+                    guard installationIsActive(generation) else { return }
                     switch moving {
                     case .accessibility(let drag):
                         tap?.endSnapRelease(generation: generation)
-                        snap(drag, into: target, usable: usable)
+                        snap(drag, into: target, usable: usable) { installationIsActive(generation) }
                     case .appKit(let drag):
                         tap?.endSnapRelease(generation: generation)
-                        DispatchQueue.main.async { [self] in snapAppKit(drag, into: target, usable: usable) }
+                        DispatchQueue.main.async { [self] in
+                            guard installationIsActive(generation) else { return }
+                            snapAppKit(drag, into: target, usable: usable)
+                        }
                     case .detached(let window):
                         snapDetached(window, generation: generation, into: target, usable: usable,
                                      deadline: released + Self.detachedLookupLimit)
@@ -170,7 +178,10 @@ final class ZoneWindowMover: @unchecked Sendable {
                     if let size = drag.restoredSize { finishRestore(drag, size: size, cursorX: cursorX) }
                 case .appKit(let drag):
                     if let size = drag.restoredSize {
-                        DispatchQueue.main.async { [self] in finishAppKitRestore(drag, size: size, cursorX: cursorX) }
+                        DispatchQueue.main.async { [self] in
+                            guard installationIsActive(generation) else { return }
+                            finishAppKitRestore(drag, size: size, cursorX: cursorX)
+                        }
                     }
                 case .detached:
                     break
@@ -403,7 +414,8 @@ final class ZoneWindowMover: @unchecked Sendable {
         }
     }
 
-    private func snap(_ drag: Drag, into target: CGRect, usable: CGRect, canPlace: () -> Bool = { true }) {
+    private func snap(_ drag: Drag, into target: CGRect, usable: CGRect, canPlace: () -> Bool) {
+        guard canPlace() else { return }
         let window = drag.window
         // Chromium/Electron animate and fight AX frame changes while enhanced UI is on; switch it off around the move.
         let enhanced = WindowService.attr(drag.app, "AXEnhancedUserInterface") as? Bool == true

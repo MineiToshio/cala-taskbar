@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import Combine
+import os
 
 // MARK: - UI
 
@@ -127,13 +129,16 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     let id = ModuleID.switcher
     private(set) var isRunning = false
     private var retryTimer: Timer?
+    private var sessionObserver: UUID?
+    private var frontObserver: NSObjectProtocol?
+    private var configObserver: AnyCancellable?
     private var run: ModuleCancellation?
     private var panel: NSPanel?
     private var captureTask: Task<Void, Never>?
     @Published private(set) var keyTapReady = false
-    private var tap: CFMachPort?
-    private var tapSource: CFRunLoopSource?
-    private var swallowedKeys = Set<Int64>()
+    private var tapRun: ModuleCancellation?
+    private var tap: SessionEventTap?
+    private var keys: OSAllocatedUnfairLock<SwitcherKeys>?
     private var generation = UUID()
     private var collecting = false
     private var pendingMove = 0
@@ -141,7 +146,6 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private var collectionInFlight = false
     private var queuedBegin: Bool?
     private(set) var active = false
-    private var trigger: CGEventFlags = .maskAlternate
 
     private init() {
         sm.onPick = { [weak self] i in self?.sm.selected = i; self?.commit() }
@@ -150,20 +154,17 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        run = ModuleCancellation()
-        ensureTap()
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
+        sessionObserver = SessionActivity.shared.observe { [weak self] active in
+            if active { self?.resumeInput() } else { self?.suspendInput() }
+        }
     }
 
     func stop() {
         guard isRunning else { return }
         isRunning = false
-        run?.cancel()
-        run = nil
-        retryTimer?.invalidate()
-        retryTimer = nil
-        removeTap()
-        if keyTapReady { keyTapReady = false }
+        SessionActivity.shared.remove(sessionObserver)
+        sessionObserver = nil
+        suspendInput()
         panel?.close()
         panel?.contentView = nil
         panel = nil
@@ -180,148 +181,131 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         return panel
     }
 
+    private func resumeInput() {
+        guard run == nil else { return }
+        run = ModuleCancellation()
+        let keys = OSAllocatedUnfairLock(initialState: SwitcherKeys())
+        self.keys = keys
+        configObserver = ConfigStore.shared.$config.map(\.switcherReplaceCmdTab).removeDuplicates()
+            .sink { replace in keys.withLock { $0.replaceCmdTab = replace } }
+        let center = NSWorkspace.shared.notificationCenter
+        frontObserver = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
+            Self.updateFrontPID(keys)
+        }
+        Self.updateFrontPID(keys)
+        ensureTap()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
+    }
+
+    private static func updateFrontPID(_ keys: OSAllocatedUnfairLock<SwitcherKeys>) {
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let externalPID = pid == getpid() ? nil : pid
+        keys.withLock { $0.frontPID = externalPID }
+    }
+
+    private func suspendInput() {
+        run?.cancel()
+        run = nil
+        retryTimer?.invalidate()
+        retryTimer = nil
+        configObserver = nil
+        if let frontObserver { NSWorkspace.shared.notificationCenter.removeObserver(frontObserver) }
+        frontObserver = nil
+        removeTap()
+        keys = nil
+    }
+
     private func removeTap() {
-        cancel()
-        if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        tapSource = nil; tap = nil
-        swallowedKeys.removeAll()
+        tapRun?.cancel()
+        tapRun = nil
+        tap?.stop()
+        tap = nil
+        keys?.withLock { $0.reset() }
+        cancelPresentation()
+        if keyTapReady { keyTapReady = false }
     }
 
-    /// Creates the event tap once the needed permissions exist; cheap to call repeatedly.
+    /// Retries when Accessibility is granted or the tap is invalidated.
     private func ensureTap() {
-        guard isRunning else { return }
-        defer {
-            let ready = tap.map { CFMachPortIsValid($0) && CGEvent.tapIsEnabled(tap: $0) } ?? false
-            if keyTapReady != ready { keyTapReady = ready }
+        guard run != nil, let keys, SessionActivity.shared.isOnConsole else { return }
+        guard AXIsProcessTrusted() else {
+            if tap != nil { removeTap() }
+            return
         }
-        if let t = tap {
-            if CFMachPortIsValid(t) {
-                if !CGEvent.tapIsEnabled(tap: t) {
-                    // keyUps missed while disabled would leave stale entries that eat later keyUps.
-                    swallowedKeys.removeAll()
-                    CGEvent.tapEnable(tap: t, enable: true)
+        if let tap, !tap.setupFinished || tap.isEnabled { return }
+        if tap != nil { removeTap() }
+        let installation = ModuleCancellation()
+        tapRun = installation
+        let mask: CGEventMask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(0) { $0 | (1 << $1.rawValue) }
+        // Cmd+Tab is a WindowServer symbolic hotkey owned by the Dock. Until 1.5.4 this tap sat at the HID placement, ahead
+        // of hotkey matching; keep it there so Cmd+Tab never reaches the Dock. SessionActivity removes it off console.
+        tap = SessionEventTap(name: "Cala.switcher.tap", location: .cghidEventTap, options: .defaultTap, mask: mask, handle: { [weak self] type, event in
+            guard event.getIntegerValueField(.eventSourceUserData) != Self.repostMarker else { return false }
+            let (swallow, command): (Bool, SwitcherKeys.Command?) = keys.withLock { keys in
+                installation.isCancelled ? (false, nil) : keys.handle(type, event)
+            }
+            if case .minimize(let pid) = command {
+                DispatchQueue.global(qos: .userInitiated).async { Self.minimizeFocusedWindow(pid: pid, cancel: installation) }
+            } else if let command {
+                DispatchQueue.main.async {
+                    guard let self, self.tapRun === installation, SessionActivity.shared.isOnConsole else { return }
+                    self.perform(command)
                 }
-                if CGEvent.tapIsEnabled(tap: t) { return }
             }
-            removeTap()
-        }
-        guard AXIsProcessTrusted() else { return }
-        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
-        let cb: CGEventTapCallBack = { _, type, event, _ in
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                let switcher = WindowSwitcher.shared
-                if switcher.active { switcher.cancel() }
-                switcher.ensureTap()
-                return Unmanaged.passUnretained(event)
+            return swallow
+        }, onDisabled: { [weak self] in
+            keys.withLock { if !installation.isCancelled { $0.reset() } }
+            DispatchQueue.main.async {
+                guard let self, self.tapRun === installation else { return }
+                self.cancelPresentation()
+                self.refreshTapReadiness()
             }
-            return WindowSwitcher.shared.handle(type, event) ? nil : Unmanaged.passUnretained(event)
-        }
-        guard let t = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: cb, userInfo: nil) else {
-            log("switcher: event tap could not be created (permissions?)"); return
-        }
-        guard let source = CFMachPortCreateRunLoopSource(nil, t, 0) else { CFMachPortInvalidate(t); return }
-        tap = t
-        tapSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        log("switcher: event tap active")
+        }, onReady: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.tapRun === installation else { return }
+                self.refreshTapReadiness()
+            }
+        })
     }
 
-    /// Marks the Cmd+M events re-posted by `repostCmdM` so the tap never intercepts them again.
+    private func refreshTapReadiness() {
+        let ready = tap?.isEnabled ?? false
+        if ready != keyTapReady {
+            keyTapReady = ready
+            if ready { log("switcher: event tap active") }
+        }
+    }
+
+    /// Marks the existing Cmd+M fallback so it bypasses the tap.
     private static let repostMarker: Int64 = 0x4D54_434D
 
-    /// Returns true when the event must be swallowed.
-    fileprivate func handle(_ type: CGEventType, _ e: CGEvent) -> Bool {
-        guard isRunning else { return false }
-        if e.getIntegerValueField(.eventSourceUserData) == Self.repostMarker { return false }
-        let key = e.getIntegerValueField(.keyboardEventKeycode)
-        if type == .keyUp { return swallowedKeys.remove(key) != nil }
-        let repeating = e.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        // Repeats of a swallowed press stay swallowed, even after its modifier is released.
-        if type == .keyDown, repeating, swallowedKeys.contains(key) { return true }
-        let swallow = decide(type, e, key)
-        // A fresh press that reaches the app owns its keyUp, even if an older swallowed keyUp was lost.
-        if type == .keyDown, !swallow, !repeating { swallowedKeys.remove(key) }
-        return swallow
-    }
-
-    private func decide(_ type: CGEventType, _ e: CGEvent, _ key: Int64) -> Bool {
-        let cfg = ConfigStore.shared.config
-        guard let run, !run.isCancelled else { return false }
-        // Cmd+M: swallow it and minimize off the callback (snapshot first: video layers vanish once minimizing starts).
-        // If the window turns out not to be minimizable, the original Cmd+M is re-posted to the app instead.
-        // Repeats never start an interception: the app already received that press.
-        if type == .keyDown, !active, key == 46, e.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-           e.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift]) == .maskCommand,
-           let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-           pid != ProcessInfo.processInfo.processIdentifier {
-            swallowedKeys.insert(key)
-            DispatchQueue.global(qos: .userInitiated).async { Self.minimizeFocusedWindow(pid: pid, cancel: run) }
-            return true
-        }
-        let flags = e.flags
-        switch type {
-        case .keyDown:
-            if active {
-                // Only navigation with the trigger modifier still held belongs to the switcher; after its
-                // release (commit pending while the list is collected) every key reaches the app.
-                guard !pendingCommit, flags.contains(trigger) else { return false }
-                let nav = [48, 53, 36, 123, 124, 125, 126].contains(key)
-                // Typed characters (letters, digits, space) and Backspace belong to the switcher too.
-                let typed: String? = nav || key == 51 ? nil : NSEvent(cgEvent: e)?.charactersIgnoringModifiers?.lowercased()
-                let isTyped = typed.map { $0.count == 1 && ($0.first!.isLetter || $0.first!.isNumber || $0 == " " || $0 == "/") } ?? false
-                guard nav || key == 51 || isTyped else { return false }
-                if e.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
-                swallowedKeys.insert(key)
-                let token = generation
-                if key == 51 || isTyped {
-                    let ch = typed
-                    DispatchQueue.main.async {
-                        guard self.active, self.generation == token else { return }
-                        if key == 51 { self.backspace() } else if let ch { self.type(ch) }
-                    }
-                    return true
-                }
-                DispatchQueue.main.async {
-                    guard self.active, self.generation == token else { return }
-                    switch key {
-                    case 48: self.move(flags.contains(.maskShift) ? -1 : 1)
-                    case 53: if self.sm.query.isEmpty && !self.sm.searching { self.cancel() } else { self.clearSearch() }
-                    case 36: self.commit()
-                    case 123, 126: self.move(-1)
-                    case 124, 125: self.move(1)
-                    default: break
-                    }
-                }
-                return true
+    private func perform(_ command: SwitcherKeys.Command) {
+        switch command {
+        case .open(let token, let backwards):
+            guard keys?.withLock({ $0.selection }) == token else { return }
+            generation = token
+            active = true
+            collecting = true
+            sm.query = ""; sm.searching = false
+            pendingMove = 0
+            pendingCommit = false
+            if collectionInFlight { queuedBegin = backwards }
+            else { begin(backwards: backwards) }
+        case .navigate(let token, let key, let backwards, let typed):
+            guard active, generation == token else { return }
+            switch key {
+            case 48: move(backwards ? -1 : 1)
+            case 53: if sm.query.isEmpty && !sm.searching { cancel() } else { clearSearch() }
+            case 36: commit()
+            case 123, 126: move(-1)
+            case 124, 125: move(1)
+            case 51: backspace()
+            default: if let typed { type(typed) }
             }
-            guard key == 48, e.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return false }
-            let mods = flags.intersection([.maskCommand, .maskAlternate, .maskControl])
-            if mods == .maskAlternate || (cfg.switcherReplaceCmdTab && mods == .maskCommand) {
-                trigger = mods
-                active = true; collecting = true
-                pendingMove = 0; pendingCommit = false
-                generation = UUID()
-                let token = generation
-                swallowedKeys.insert(key)
-                DispatchQueue.main.async {
-                    guard self.active, self.generation == token else { return }
-                    // A canceled collection still running: start this one when it lands (one in flight).
-                    if self.collectionInFlight { self.queuedBegin = flags.contains(.maskShift) }
-                    else { self.begin(backwards: flags.contains(.maskShift)) }
-                }
-                return true
-            }
-            return false
-        case .flagsChanged:
-            if active && !pendingCommit && !flags.contains(trigger) {
-                pendingCommit = true
-                let token = generation
-                DispatchQueue.main.async { if self.generation == token { self.commit() } }
-            }
-            return false
-        default:
-            return false
+        case .commit(let token):
+            if generation == token { commit() }
+        case .minimize:
+            break // Handled on the AX worker queue.
         }
     }
 
@@ -414,6 +398,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private func commit() {
         guard active else { return }
         if collecting { pendingCommit = true; return }
+        finishSelection()
         active = false
         panel?.orderOut(nil)
         log("switcher: pick #\(sm.selected)")
@@ -450,7 +435,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private enum Action { case close, quit, minimize }
 
     private func perform(_ a: Action) {
-        guard let run, !run.isCancelled, sm.windows.indices.contains(sm.selected) else { return }
+        guard !collecting, let run, !run.isCancelled, sm.windows.indices.contains(sm.selected) else { return }
         let w = sm.windows[sm.selected]
         switch a {
         case .close:
@@ -490,7 +475,18 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         }
     }
 
+    private func finishSelection() {
+        keys?.withLock {
+            if $0.selection == generation { $0.selection = nil }
+        }
+    }
+
     private func cancel() {
+        finishSelection()
+        cancelPresentation()
+    }
+
+    private func cancelPresentation() {
         generation = UUID()
         collecting = false
         queuedBegin = nil

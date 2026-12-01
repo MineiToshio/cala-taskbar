@@ -10,37 +10,35 @@ final class BundleUpdateMonitor: NSObject {
     private var retryNotBefore: TimeInterval = 0
     private var lastBlocker: UpdatePolicy.Blocker?
     private var candidate: (version: AppVersion, seenAt: TimeInterval)?
-    private var sessionActive = true
+    private var sessionObserver: UUID?
 
     func start() {
-        guard runningVersion != nil else { return }
+        guard poll == nil, runningVersion != nil else { return }
         let notifications = NSWorkspace.shared.notificationCenter
-        notifications.addObserver(self, selector: #selector(sessionBecameActive(_:)),
-                                  name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
-        notifications.addObserver(self, selector: #selector(sessionResignedActive(_:)),
-                                  name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         notifications.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         poll = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.check() }
-        check()
+        sessionObserver = SessionActivity.shared.observe { [weak self] active in
+            if active {
+                DispatchQueue.main.async { [weak self] in
+                    guard self?.poll != nil, SessionActivity.shared.isOnConsole else { return }
+                    self?.check()
+                }
+            }
+            else {
+                self?.retry?.invalidate()
+                self?.retry = nil
+            }
+        }
     }
 
     func stop() {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        SessionActivity.shared.remove(sessionObserver)
+        sessionObserver = nil
         poll?.invalidate()
         poll = nil
         retry?.invalidate()
         retry = nil
-    }
-
-    @objc private func sessionBecameActive(_ notification: Notification) {
-        DispatchQueue.main.async {
-            self.sessionActive = true
-            self.check()
-        }
-    }
-
-    @objc private func sessionResignedActive(_ notification: Notification) {
-        DispatchQueue.main.async { self.sessionActive = false }
     }
 
     @objc private func woke(_ notification: Notification) {
@@ -84,7 +82,7 @@ final class BundleUpdateMonitor: NSObject {
             return
         }
 
-        let blockers = Self.blockers(sessionActive: sessionActive)
+        let blockers = Self.blockers(sessionActive: SessionActivity.shared.isOnConsole)
 
         switch UpdatePolicy.decide(running: runningVersion, disk: disk, blockers: blockers) {
         case .none:
@@ -109,8 +107,8 @@ final class BundleUpdateMonitor: NSObject {
     }
 
     static func blockers(sessionActive: Bool) -> [UpdatePolicy.Blocker] {
+        guard sessionActive else { return [.inactiveSession] }
         var blockers: [UpdatePolicy.Blocker] = []
-        if !sessionActive { blockers.append(.inactiveSession) }
         // A pressed button also covers a window drag when the Zones module is disabled.
         if NSEvent.pressedMouseButtons != 0 || ZonesModule.current?.isInZonesMode == true { blockers.append(.drag) }
         if ZonesModule.editorOpen { blockers.append(.zonesEditor) }

@@ -103,6 +103,8 @@ final class BarController {
     private weak var tray: TrayModule?
     private var configObserver: AnyCancellable?
     private var screenObserver: NSObjectProtocol?
+    private var menuObserver: NSObjectProtocol?
+    private var sessionObserver: UUID?
     private var monitors: [Any] = []
     /// Mouse-moved monitors feeding EdgeIntent's push detection; only installed while auto-hide is on.
     private var moveMonitors: [Any] = []
@@ -111,7 +113,6 @@ final class BarController {
     private var lastTick = ProcessInfo.processInfo.systemUptime
     static let edgeConfig = EdgeIntent.Config()
     private var timer: Timer?
-    private var lastFlyoutRefit: TimeInterval = 0
     private var screenUpdate: DispatchWorkItem?
     private var dragCleanup: DispatchWorkItem?
     private var desktopTask: Task<Void, Never>?
@@ -138,7 +139,6 @@ final class BarController {
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        enableBackgroundCursor()
         LaunchFeedback.shared.model = model
         rebuildBars()
         screenObserver = NotificationCenter.default.addObserver(
@@ -154,23 +154,38 @@ final class BarController {
             guard let self, self.isRunning else { return }
             self.layoutAll(animated: false)
             self.syncMoveMonitors()
-            if self.store.config.autoHide && self.store.config.attentionEdgeCue {
-                self.attentionEdge.start()
-            } else {
-                self.attentionEdge.stop()
-            }
+            self.syncAttentionEdge()
         }
+        menuObserver = NotificationCenter.default.addObserver(forName: MenuTracking.didEnd, object: nil, queue: .main) { [weak self] _ in
+            // Native menus can deliver their action just after closing.
+            DispatchQueue.main.async { [weak self] in self?.resumeAfterMenu() }
+        }
+        sessionObserver = SessionActivity.shared.observe { [weak self] active in
+            if active { self?.resumeInput() } else { self?.suspendInput() }
+        }
+    }
+
+    private func resumeInput() {
+        guard isRunning, timer == nil else { return }
+        enableBackgroundCursor()
+        lastTick = ProcessInfo.processInfo.systemUptime
         installMonitors()
         syncMoveMonitors()
         AppAttention.shared.start()
         AppMenus.shared.start { [weak self] in self?.model.items.map(\.id) ?? [] }
+        syncAttentionEdge()
         timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in self?.tick() }
     }
 
-    func stop() {
-        guard isRunning else { return }
-        isRunning = false
-        run.cancel()
+    private func syncAttentionEdge() {
+        if SessionActivity.shared.isOnConsole && store.config.autoHide && store.config.attentionEdgeCue {
+            attentionEdge.start()
+        } else {
+            attentionEdge.stop()
+        }
+    }
+
+    private func suspendInput() {
         timer?.invalidate()
         timer = nil
         AppAttention.shared.stop()
@@ -181,14 +196,39 @@ final class BarController {
         moveMonitors.forEach(NSEvent.removeMonitor)
         moveMonitors.removeAll()
         lastPressAt = nil
+        for bar in bars { bar.edge = EdgeIntent.State() }
+        hoverBar = nil
+        hoverID = nil
+        model.hovered = nil
+        model.trayHover = nil
+        model.startHover = false
+        model.deskHover = false
+        model.updateHover = false
+        dragCleanup?.cancel()
+        dragCleanup = nil
+        pressed = nil; dragging = false
+        model.dragID = nil
+        trayDrag = nil
+        model.trayDragOrder = nil
+        preview.hide()
+        LaunchFeedback.shared.stopAll()
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        run.cancel()
+        SessionActivity.shared.remove(sessionObserver)
+        sessionObserver = nil
+        suspendInput()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let menuObserver { NotificationCenter.default.removeObserver(menuObserver) }
         screenObserver = nil
+        menuObserver = nil
         configObserver?.cancel()
         configObserver = nil
         screenUpdate?.cancel()
         screenUpdate = nil
-        dragCleanup?.cancel()
-        dragCleanup = nil
         desktopTask?.cancel()
         desktopTask = nil
         model.teardown()
@@ -198,7 +238,6 @@ final class BarController {
         hoverBar = nil; overlayBar = nil; pressed = nil; dragging = false
         desktopMinimized.removeAll()
         failedResizeIDs.removeAll()
-        LaunchFeedback.shared.stopAll()
     }
 
     private func closeBars() {
@@ -223,7 +262,7 @@ final class BarController {
 
     /// Push detection needs every mouse move, not just the 30 ms polls; only while auto-hide is on.
     private func syncMoveMonitors() {
-        let want = isRunning && store.config.autoHide
+        let want = isRunning && SessionActivity.shared.isOnConsole && store.config.autoHide
         if want == !moveMonitors.isEmpty { return }
         if !want {
             moveMonitors.forEach(NSEvent.removeMonitor)
@@ -246,7 +285,7 @@ final class BarController {
     /// CG uses global display coordinates with the origin at the top-left and y growing downward, so a positive
     /// deltaY is a move DOWN. It is the device delta, so it keeps reporting while the cursor is clamped at the edge.
     private func noteMove(_ e: NSEvent) {
-        guard isRunning, store.config.autoHide, !MenuTracking.isTracking else { return }
+        guard isRunning, SessionActivity.shared.isOnConsole, store.config.autoHide, !MenuTracking.isTracking else { return }
         let m = NSEvent.mouseLocation
         let buttons = NSEvent.pressedMouseButtons
         let now = ProcessInfo.processInfo.systemUptime // one clock with the polls (see notePress)
@@ -471,19 +510,11 @@ final class BarController {
     }
 
     private func tick() {
-        guard isRunning, !MenuTracking.isTracking else { return }
+        guard isRunning, SessionActivity.shared.isOnConsole, !MenuTracking.isTracking else { return }
         let m = NSEvent.mouseLocation
         let flyout = tray?.flyout
         let overFlyout = flyout?.contains(m) == true
         let overPreview = preview.contains(m) || overFlyout
-        // The panel refits when its content changes size (FlyoutView). This slow pass is only a safety net, and it
-        // waits while a button is held so a drag inside the panel never pays for a full measure.
-        if flyout?.isVisible == true, NSEvent.pressedMouseButtons == 0,
-           ProcessInfo.processInfo.systemUptime - lastFlyoutRefit > 1 {
-            lastFlyoutRefit = ProcessInfo.processInfo.systemUptime
-            flyout?.refit()
-        }
-
         if store.config.autoHide {
             let now = ProcessInfo.processInfo.systemUptime
             let dt = min(max(now - lastTick, 0), 0.1)
@@ -629,7 +660,7 @@ final class BarController {
         let item = model.items.first { $0.id == id }
         if e.isSecondaryPress {
             let menu = item.map(itemMenu) ?? settingsMenu()
-            popUpContextMenu(menu, event: e, view: bar.panel.contentView, origin: "bar")
+            popUpContextMenu(menu, event: e, view: bar.panel.contentView, origin: item == nil ? .barSettings : .barApp)
             bar.lastInside = ProcessInfo.processInfo.systemUptime
         } else if id == updateID {
             UpdateWindowController.shared.show()
@@ -732,19 +763,23 @@ final class BarController {
     /// The menu tracks with Cala inactive when another app is in front. Cala does not request activation for it:
     /// an agent app with nonactivating panels is not granted cooperative activation, and a request granted late
     /// lands while the menu tracks or after it closed.
-    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: String) {
+    private func popUpContextMenu(_ menu: NSMenu, event: NSEvent, view: NSView?, origin: MenuOrigin) {
         guard let view, let sourceWindow = view.window, sourceWindow === event.window else { return }
         preview.finishPeekBeforeMenu()
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
-        MenuTracking.withMenu(origin: origin, eventTime: event.timestamp, wasActive: NSApp.isActive,
-                              sourceWasKey: sourceWindow.isKeyWindow) { probe in
+        MenuTracking.withMenu(menu, origin: origin, event: event, sourceWasKey: sourceWindow.isKeyWindow) { probe in
             // These menus are built once per click and have no other delegate.
             menu.delegate = probe
             defer { menu.delegate = nil }
             NSMenu.popUpContextMenu(menu, with: event, for: view)
             probe.sourceKeyAtReturn = sourceWindow.isKeyWindow
         }
+        resumeAfterMenu()
+    }
+
+    private func resumeAfterMenu() {
+        guard isRunning, !MenuTracking.isTracking else { return }
         model.resumeDeferredRebuild()
         tray?.flyout?.resumeDeferredRefit()
     }
@@ -773,7 +808,7 @@ final class BarController {
             menu = settingsMenu()
         }
         let view = flyout == nil ? bar.panel.contentView : flyout?.panel.contentView
-        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? "bar" : "more")
+        popUpContextMenu(menu, event: event, view: view, origin: flyout == nil ? .barTray : .more)
         if let settings {
             if settings == .tray { closeFlyout() }
             SettingsWindowController.shared.show(pane: settings)

@@ -349,6 +349,7 @@ final class FlyoutController {
     private var fittedMailReader = false
     private var trayFrames: [String: CGRect] = [:]
     private var pointerAfterMailReader: NSPoint?
+    private var sessionObserver: UUID?
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var observers: [NSObjectProtocol] = []
@@ -415,7 +416,7 @@ final class FlyoutController {
     /// The panel closes on a press outside it: another app (global monitor) or another window of Cala (local one).
     /// The pointer leaving never closes it. The monitors live only while the panel is open, so they cannot leak.
     private func installMonitors() {
-        guard globalMonitor == nil, localMonitor == nil else { return }
+        guard SessionActivity.shared.isOnConsole, globalMonitor == nil, localMonitor == nil else { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, !PopupSurface.contains(NSEvent.mouseLocation, in: self.panel.frame) else { return }
             if PanelPolicy.pressClosesPanel(panelOpen: self.panel.isVisible, trackingContextMenu: MenuTracking.ownsInput(at: event.timestamp), .elsewhere) {
@@ -486,7 +487,7 @@ final class FlyoutController {
     }
 
     func show(kind: String, barTop: CGFloat, centerX: CGFloat, screen: NSScreen) {
-        guard isRunning else { return }
+        guard isRunning, SessionActivity.shared.isOnConsole else { return }
         self.barTop = barTop; self.centerX = centerX; self.screenFrame = screen.frame
         fm.availableHeight = max(300, screen.visibleFrame.height - 90)
         let roomAboveBar = screen.visibleFrame.maxY - barTop - 14
@@ -504,7 +505,14 @@ final class FlyoutController {
         fit()
         panel.makeKeyAndOrderFront(nil)
         panel.refreshPopupShadow()
-        installMonitors()
+        if sessionObserver == nil {
+            sessionObserver = SessionActivity.shared.observe { [weak self] active in
+                guard let self else { return }
+                if active { self.installMonitors() }
+                else if FlyoutPointer.grabbing { self.hide() } // Cancels the grid's SwiftUI drag, including its local state.
+                else { self.removeMonitors() }
+            }
+        }
     }
 
     func refit() {
@@ -554,6 +562,8 @@ final class FlyoutController {
         refitDeferred = false
         FlyoutPointer.over = nil
         FlyoutPointer.grabbing = false
+        SessionActivity.shared.remove(sessionObserver)
+        sessionObserver = nil
         removeMonitors()
         panel.orderOut(nil)
     }

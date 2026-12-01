@@ -21,7 +21,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
-        item.menu = menu
+        item.menu = MenuTracking.withMenu(menu, origin: .status)
         item.isVisible = true
         self.item = item
         updateObserver = UpdateService.shared.$available.map { $0?.version }.removeDuplicates()
@@ -36,6 +36,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         updateObserver = nil
         log("status item: hidden")
     }
+
+    func menuWillOpen(_ menu: NSMenu) { MenuTracking.beginNative(menu) }
+    func menuDidClose(_ menu: NSMenu) { MenuTracking.endNative(menu) }
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) { MenuTracking.highlightNative(menu, item: item) }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()

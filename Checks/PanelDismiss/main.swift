@@ -138,5 +138,104 @@ check((probe?.loop.over50 ?? 0) > 0 && probe?.loop.slowSources["check.busy"] == 
       "native event-tracking loop attributes a real 60 ms stall")
 check(!MenuTracking.isTracking, "nested native loop restored bar work")
 
+// Exercise the workspace notifications without installing real event taps or monitors.
+let workspace = NotificationCenter()
+var consoleOwner = false
+let unlockCenter = NotificationCenter()
+let activity = SessionActivity(center: workspace, unlockCenter: unlockCenter, onConsole: { consoleOwner })
+var tapInstalls = 0
+var tapRemovals = 0
+var monitorInstalls = 0
+var monitorRemovals = 0
+var hasTap = false
+var hasMonitor = false
+let tapClient = activity.observe { onConsole in
+    check(activity.isOnConsole == onConsole, "tap callbacks see the new console state first")
+    if onConsole && !hasTap { tapInstalls += 1 }
+    if !onConsole && hasTap { tapRemovals += 1 }
+    hasTap = onConsole
+}
+let monitorClient = activity.observe { onConsole in
+    if onConsole && !hasMonitor { monitorInstalls += 1 }
+    if !onConsole && hasMonitor { monitorRemovals += 1 }
+    hasMonitor = onConsole
+}
+check(!hasTap && !hasMonitor && !activity.isOnConsole, "an off-console launch starts suspended")
+workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+check(!hasTap && !hasMonitor, "a stale activation cannot install hooks off console")
+consoleOwner = true
+for _ in 0..<2 { workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil) }
+check(hasTap && hasMonitor && tapInstalls == 1 && monitorInstalls == 1, "active installs both resources once")
+for _ in 0..<2 { workspace.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil) }
+check(!hasTap && !hasMonitor && tapRemovals == 1 && monitorRemovals == 1, "resign removes both resources once")
+workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+workspace.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+check(tapInstalls == 2 && tapRemovals == 2 && monitorInstalls == 2 && monitorRemovals == 2,
+      "the next session switch resumes and balances both resources")
+consoleOwner = true
+unlockCenter.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+check(hasTap && hasMonitor, "unlock recovers the console session without a become-active event")
+workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+check(tapInstalls == 3 && monitorInstalls == 3, "unlock and wake reconcile ownership once")
+consoleOwner = false
+unlockCenter.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+check(!hasTap && !hasMonitor, "waking an off-console session leaves input suspended")
+activity.remove(tapClient)
+activity.remove(monitorClient)
+workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+check(!hasTap && !hasMonitor, "unsubscribed modules stay stopped")
+check(SessionEventTap.location == .cgSessionEventTap, "input taps default to the session placement (the switcher alone opts into HID for Cmd+Tab)")
+let pointerMask: CGEventMask = [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+    .reduce(0) { $0 | (1 << $1.rawValue) }
+check(MenuDelivery.motionMask == pointerMask, "the menu listener subscribes exclusively to pointer motion")
+check(MenuOrigin.allCases.map(\.rawValue) == ["bar.app", "bar.tray", "bar.settings", "more", "status", "zones", "swiftui"],
+      "origin names distinguish all menu entry points")
+
+let gap = MenuMoveGap(frame: CGRect(x: 0, y: 0, width: 20, height: 20), hardware: [
+    .init(time: 10.001, point: CGPoint(x: 4, y: 4)),
+    .init(time: 10.002, point: CGPoint(x: 21, y: 4)),
+    .init(time: 10.031, point: CGPoint(x: 4, y: 4)),
+    .init(time: 10.095, point: CGPoint(x: 4, y: 4)),
+    .init(time: 10.110, point: CGPoint(x: 4, y: 4))
+], receipts: [.init(eventTime: 10.000, observed: 10.005), .init(eventTime: 10.095, observed: 10.100)])
+check(gap.inside == 4 && gap.outside == 1 && gap.unmatched == 1, "counts inside, outside and unpaired hardware moves")
+check(LatencySamples.ms(gap.gap.max) == "99" && LatencySamples.ms(gap.gap.p95) == "99",
+      "coalesced hardware moves use the next actual loop receipt")
+
+let stale = MenuMoveGap(frame: CGRect(x: 0, y: 0, width: 20, height: 20),
+                        hardware: [.init(time: 10.060, point: .zero)],
+                        receipts: [.init(eventTime: 10.010, observed: 10.100),
+                                   .init(eventTime: 10.200, observed: 10.210, segment: 2)])
+check(stale.unmatched == 1, "a delayed older event or a later tracking segment cannot acknowledge a lost move")
+
+func keyEvent(_ key: CGKeyCode, _ flags: CGEventFlags, down: Bool = true) -> CGEvent {
+    let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)!
+    event.flags = flags
+    return event
+}
+var keys = SwitcherKeys()
+check(!keys.handle(.keyDown, keyEvent(48, .maskCommand)).0, "unconfigured Cmd-Tab reaches macOS")
+keys.replaceCmdTab = true
+let (swallowed, opening) = keys.handle(.keyDown, keyEvent(48, [.maskCommand, .maskShift]))
+if case .open(let token, true) = opening {
+    check(swallowed && keys.selection == token, "configured Cmd-Shift-Tab is swallowed and opens backwards")
+    let (consumed, release) = keys.handle(.flagsChanged, keyEvent(55, []))
+    if case .commit(let committed) = release {
+        check(!consumed && committed == token, "modifier release commits without swallowing the flags event")
+    } else { check(false, "modifier release commits the switcher") }
+} else { check(false, "Cmd-Shift-Tab opens the switcher") }
+check(keys.handle(.keyUp, keyEvent(48, [], down: false)).0, "the intercepted Tab key-up is swallowed")
+check(keys.handle(.keyDown, keyEvent(48, .maskCommand)).0,
+      "rapid Cmd-Tab is still intercepted while main is finishing the previous presentation")
+let repeatLeft = keyEvent(123, .maskCommand)
+repeatLeft.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+check(!keys.handle(.keyDown, repeatLeft).0, "a held key whose down went to the app keeps its repeats")
+keys.reset()
+check(keys.handle(.keyDown, keyEvent(48, .maskAlternate)).0, "Option-Tab still opens the switcher")
+keys.reset()
+check(!keys.handle(.keyUp, keyEvent(48, [], down: false)).0, "reset clears a missed key-up")
+
 if failures > 0 { print("\(failures) panel policy check(s) failed"); exit(1) }
 print("panel policy checks passed")
