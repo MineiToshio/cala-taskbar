@@ -18,7 +18,19 @@ struct UsageState: Identifiable {
     var plan: String?
     var fetching = false
     var cooldownUntil: Date?
+    var resets = UsageResetState()
     var available: Bool { enabled && signedIn }
+
+    func allowsProviderRequests(at now: Date) -> Bool {
+        available && (cooldownUntil ?? .distantPast) <= now
+    }
+
+    mutating func applyRateLimit(retryAfter: TimeInterval, previousFailures: Int, at now: Date) {
+        let backoff = min(1800, 60 * pow(2, Double(min(previousFailures, 5))))
+        let deadline = now.addingTimeInterval(max(backoff, retryAfter))
+        cooldownUntil = max(cooldownUntil ?? .distantPast, deadline)
+    }
+
     var orderedWindows: [UsageWindow] {
         (reading?.windows ?? []).enumerated().sorted { a, b in
             let lhs = a.element.presentationOrder, rhs = b.element.presentationOrder
@@ -54,14 +66,19 @@ struct UsageState: Identifiable {
 // Every child is reaped, including a child that ignores SIGTERM.
 enum UsageProcess {
     struct Result { var data: Data; var status: Int32; var timedOut: Bool }
+    struct RPC {
+        let method: String
+        let params: [String: Any]
+        var followUp: (([String: Any]) -> RPC?)? = nil
+    }
     static func run(_ executable: String, _ args: [String], timeout: TimeInterval,
-                    environment: [String: String]? = nil, rpc: Bool = false, cancel: ModuleCancellation? = nil) -> Result {
+                    environment: [String: String]? = nil, rpc: RPC? = nil, cancel: ModuleCancellation? = nil) -> Result {
         guard cancel?.isCancelled != true else { return Result(data: Data(), status: -1, timedOut: false) }
         let p = Process(), output = Pipe(), input = Pipe()
         p.executableURL = URL(fileURLWithPath: executable); p.arguments = args
         p.environment = environment
         p.standardOutput = output; p.standardError = FileHandle.nullDevice
-        p.standardInput = rpc ? input : FileHandle.nullDevice
+        p.standardInput = rpc == nil ? FileHandle.nullDevice : input
         guard (try? p.run()) != nil else { return Result(data: Data(), status: -1, timedOut: false) }
         let fd = output.fileHandleForReading.fileDescriptor
         _ = fcntl(fd, F_SETFL, O_NONBLOCK)
@@ -71,8 +88,9 @@ enum UsageProcess {
                 try? input.fileHandleForWriting.write(contentsOf: data + Data([10]))
             }
         }
-        if rpc { send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "cala", "title": "Cala", "version": "1.0"]]]) }
-        var data = Data(), pending = Data(), reply = Data(), initialized = false
+        if rpc != nil { send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "cala", "title": "Cala", "version": "1.0"]]]) }
+        var data = Data(), pending = Data(), reply = Data()
+        var currentRequest = rpc, requestID = 1
         let deadline = Date().addingTimeInterval(timeout)
         var complete = false
         while Date() < deadline && !complete && cancel?.isCancelled != true {
@@ -80,16 +98,29 @@ enum UsageProcess {
             let n = read(fd, &buffer, buffer.count)
             if n > 0 {
                 let chunk = Data(buffer.prefix(n))
-                if rpc {
+                if rpc != nil {
                     pending.append(chunk)
                     while let end = pending.firstIndex(of: 10) {
                         let line = Data(pending[..<end]); pending.removeSubrange(...end)
-                        guard let obj = UsageJSON.object(line), let id = obj["id"] as? Int else { continue }
-                        if id == 1 && !initialized {
-                            initialized = true
+                        guard let obj = UsageJSON.object(line), obj["id"] as? Int == requestID,
+                              cancel?.isCancelled != true else { continue }
+                        if requestID == 1 {
+                            guard obj["result"] is [String: Any] else { complete = true; break }
                             send(["method": "initialized"])
-                            send(["id": 2, "method": "account/rateLimits/read", "params": ["excludeResetCreditDetails": true]])
-                        } else if id == 2 { reply = line; complete = true; break }
+                        } else {
+                            currentRequest = currentRequest?.followUp?(obj)
+                        }
+                        guard let request = currentRequest else {
+                            reply = line
+                            complete = true
+                            break
+                        }
+                        guard cancel?.isCancelled != true, Date() < deadline else {
+                            complete = true
+                            break
+                        }
+                        requestID += 1
+                        send(["id": requestID, "method": request.method, "params": request.params])
                     }
                     if pending.count > 1_048_576 { break }
                 } else {
@@ -100,8 +131,8 @@ enum UsageProcess {
             else if errno != EAGAIN && errno != EINTR { break }
             else { Thread.sleep(forTimeInterval: 0.01) }
         }
-        let timedOut = Date() >= deadline
-        if !rpc && !timedOut && p.isRunning {
+        let timedOut = Date() >= deadline && !complete
+        if rpc == nil && !timedOut && p.isRunning {
             let exitDeadline = Date().addingTimeInterval(0.1)
             while p.isRunning && Date() < exitDeadline { Thread.sleep(forTimeInterval: 0.005) }
         }
@@ -113,7 +144,7 @@ enum UsageProcess {
         }
         p.waitUntilExit()
         try? input.fileHandleForWriting.close(); try? output.fileHandleForReading.close()
-        return Result(data: rpc ? reply : data, status: p.terminationStatus, timedOut: timedOut)
+        return Result(data: rpc == nil ? data : reply, status: p.terminationStatus, timedOut: timedOut)
     }
 }
 
@@ -275,6 +306,11 @@ final class UsageService: ObservableObject {
     private var run: ModuleCancellation? // service queue only
     private var generations: [UsageProvider: Int] = [:]
     private var active = Set<UsageProvider>()
+    private var pendingResetRefreshes: [UsageProvider: UsageResetRefresh] = [:]
+    private var claudeResetVersion: String?
+    private var codexResetRPC: (path: String, supported: Bool)?
+    private var consumingCodexReset = false
+    private let codexResetAttempts = CodexResetAttempts(file: AppPaths.supportDirectory.appendingPathComponent("usage-codex-reset-attempts.json"))
     private var refreshAfterDetection = false
     private let support = AppPaths.supportDirectory
     private let quotaHistory = UsageQuotaHistory(directory: AppPaths.supportDirectory.appendingPathComponent("usage-forecast-v1"),
@@ -379,6 +415,8 @@ final class UsageService: ObservableObject {
                 self.states[self.index(provider)].fetching = false
             }
             self.active.removeAll()
+            self.pendingResetRefreshes.removeAll()
+            for p in UsageProvider.allCases { self.clearResetState(p) }
         }
         quotaFeed.send(.discontinuity(nil))
         subscription?.cancel()
@@ -396,6 +434,7 @@ final class UsageService: ObservableObject {
             var provider = provider
             provider.fetching = false
             provider.didDetectSession = false
+            provider.resets = UsageResetState()
             return provider
         }
     }
@@ -451,6 +490,16 @@ final class UsageService: ObservableObject {
             for p in provider.map({ [$0] }) ?? UsageProvider.allCases { self.fetch(p, force: force) }
         }
     }
+    func refreshResets(_ provider: UsageProvider? = nil, retry: Bool = false) {
+        guard let run = mainRun else { return }
+        queue.async {
+            guard !run.isCancelled, !self.asleep else { return }
+            self.detect(force: false)
+            for p in provider.map({ [$0] }) ?? UsageProvider.allCases {
+                self.fetch(p, force: false, resets: retry ? .retry : .opened)
+            }
+        }
+    }
     func visibility(visible: Bool, alwaysVisible: Bool) {
         guard let run = mainRun, mainVisible != visible || mainAlwaysVisible != alwaysVisible else { return }
         let revealed = visible && !mainVisible
@@ -490,6 +539,7 @@ final class UsageService: ObservableObject {
                 if p == .codex { cancelBackfill() }
                 let i = index(p), cooldown = states[index(p)].cooldownUntil
                 generations[p] = (generations[p] ?? 0) + 1
+                clearResetState(p)
                 states[i] = UsageState(provider: p)
                 states[i].cooldownUntil = cooldown
                 states[i].fetching = active.contains(p)
@@ -597,8 +647,8 @@ final class UsageService: ObservableObject {
         }
     }
 
-    private struct CredentialStamp: Equatable { var fingerprint: String?; var expiresAt: Double? }
-    private struct Credential {
+    struct CredentialStamp: Equatable { var fingerprint: String?; var expiresAt: Double? }
+    struct Credential {
         var token: String; var plan: String?; var expiresAt: Double?
         var expired: Bool { expiresAt.map { $0 / 1000 <= Date().timeIntervalSince1970 } ?? false }
         var stamp: CredentialStamp { CredentialStamp(fingerprint: UsageCredentials.fingerprint(token), expiresAt: expiresAt) }
@@ -662,7 +712,7 @@ final class UsageService: ObservableObject {
     }
     private func canFetch(_ p: UsageProvider, force: Bool) -> Bool {
         let s = states[index(p)], now = Date()
-        guard !asleep, s.available, !s.fetching, !active.contains(p), (s.cooldownUntil ?? .distantPast) <= now else { return false }
+        guard !asleep, s.allowsProviderRequests(at: now), !s.fetching, !active.contains(p) else { return false }
         if p == .claude, let blockedClaudeStamp, blockedClaudeStamp == knownClaudeStamp { return false }
         if force {
             return (errorCounts[p] ?? 0) == 0 || now.timeIntervalSince(lastAttempt[p] ?? .distantPast) >= 15
@@ -673,13 +723,9 @@ final class UsageService: ObservableObject {
     private static func failureDelay(_ count: Int) -> TimeInterval { min(1800, 120 * pow(2, Double(max(0, min(count, 4))))) }
     private func recordOutcome(_ result: FetchResult, provider p: UsageProvider, captureQuota: Bool, scheduled: Bool) {
         let i = index(p)
-        if result.skipped { return }
-        if result.status == 429 {
-            let count = failures[p] ?? 0
-            let delay = min(1800, max(60, result.retryAfter, 60 * pow(2, Double(min(count, 5)))))
-            failures[p] = count + 1; states[i].cooldownUntil = Date().addingTimeInterval(delay)
-        } else if result.status == 200, let reading = result.reading {
-            failures[p] = 0; states[i].cooldownUntil = nil
+        if result.skipped || result.status == 429 { return }
+        if result.status == 200, let reading = result.reading {
+            if result.providerRetryAfter == nil { failures[p] = 0; states[i].cooldownUntil = nil }
             errorCounts[p] = 0; retryNotBefore[p] = nil
             if p == .claude { blockedClaudeStamp = nil }
             if p == .codex && (!captureQuota || reading.windows.isEmpty) { return }
@@ -695,7 +741,7 @@ final class UsageService: ObservableObject {
         }
         saveCache()
     }
-    private struct FetchResult {
+    struct FetchResult {
         var reading: UsageReading?
         var status = 0
         var error: String?
@@ -703,44 +749,145 @@ final class UsageService: ObservableObject {
         var expired = false
         var credentialStamp: CredentialStamp?
         var skipped = false
+        var resets: UsageResetInventory?
+        var codexResets = CodexResetRead()
+        var codexUsageAccountID: String?
+        var resetRetryAfter: TimeInterval?
+
+        var providerRetryAfter: TimeInterval? { status == 429 ? retryAfter : resetRetryAfter }
+
+        @discardableResult
+        func recordRateLimit(in state: inout UsageState, failures: inout Int, at now: Date) -> Bool {
+            guard let retryAfter = providerRetryAfter else { return false }
+            state.applyRateLimit(retryAfter: retryAfter, previousFailures: failures, at: now)
+            failures = min(failures + 1, 30)
+            return true
+        }
+
+        mutating func discardForeignCodexUsage(requestedFor: CodexResetAccount?, activeAccount: CodexResetAccount?) {
+            guard reading != nil,
+                  requestedFor != activeAccount || codexUsageAccountID.map({ $0 != activeAccount?.id }) == true else { return }
+            reading = nil
+            error = tx("Codex account did not match", "La cuenta de Codex no coincidía")
+        }
     }
-    private func fetch(_ p: UsageProvider, force: Bool, scheduled: Bool = false) {
+    private func fetch(_ p: UsageProvider, force: Bool, scheduled: Bool = false, resets trigger: UsageResetRefresh = .cycle) {
         guard let run, !run.isCancelled, !asleep else { return }
         if scheduled, p == .claude, knownClaudeStamp?.expiresAt.map({ $0 / 1_000 <= Date().timeIntervalSince1970 }) == true { return }
         if p == .claude, states[0].available, blockedClaudeStamp != nil, !active.contains(p), Date().timeIntervalSince(lastCredentialCheck) >= 15 {
             observeCredential(Self.readClaudeCredential(directory: claudeDir, services: services, cancel: run))
         }
-        guard !run.isCancelled, canFetch(p, force: force) else { return }
+        guard !run.isCancelled else { return }
         let i = index(p), started = Date(), currentGeneration = generations[p] ?? 0
+        let resetState = states[i].resets
+        let wantsResets = states[i].available && trigger.isDue(at: started, lastAttempt: resetState.lastAttempt)
+        if active.contains(p) || (p == .codex && consumingCodexReset) {
+            if wantsResets && !resetState.loading && trigger != .cycle { pendingResetRefreshes[p] = trigger }
+            return
+        }
+        let usageDue = canFetch(p, force: force || trigger == .afterUse)
+        let resetAllowed = states[i].allowsProviderRequests(at: started)
+            && !(p == .claude && blockedClaudeStamp != nil && blockedClaudeStamp == knownClaudeStamp)
+        let readsResets = wantsResets && resetAllowed && (usageDue || trigger != .cycle)
+        let readsUsage = usageDue && (readsResets || trigger == .cycle || trigger == .afterUse)
+        if wantsResets && !resetAllowed && trigger != .cycle && resetState.inventory == nil {
+            states[i].resets.failed = true
+            publish()
+        }
+        guard readsUsage || readsResets else { return }
         let login = quotaLogins[p], epoch = quotaEpoch
+        let requestedCodexAccount = quotaAccounts[.codex].map(CodexResetAccount.init)
         active.insert(p)
-        states[i].fetching = true; lastAttempt[p] = started; publish()
+        if readsUsage { states[i].fetching = true; lastAttempt[p] = started }
+        if readsResets {
+            states[i].resets.loading = true
+            states[i].resets.lastAttempt = started
+        }
+        publish()
         // Capture paths on the service queue. The independent worker never touches mutable service state.
         let dir = claudeDir, home = codexHome, exe = executable, keychainServices = services, claudeExe = findExecutable("claude")
         var env = ProcessInfo.processInfo.environment
         env["CODEX_HOME"] = home
         if let path = environment["PATH"], !path.isEmpty { env["PATH"] = path }
         let processEnvironment = env
+        let cachedClaudeVersion = claudeResetVersion, cachedCodexRPC = codexResetRPC
         DispatchQueue.global(qos: .utility).async {
+            var claudeVersion: String?
+            var codexRPC: (path: String, supported: Bool)?
             let result: FetchResult
             if p == .claude {
-                let renew: (() -> Void)? = scheduled ? nil : claudeExe.map { exe in
+                let renew: (() -> Void)? = scheduled || !readsUsage || trigger != .cycle ? nil : claudeExe.map { exe in
                     { Self.renewClaudeCredential(executable: exe, environment: processEnvironment, cancel: run) }
                 }
-                result = Self.fetchClaude(directory: dir, services: keychainServices, cancel: run, renew: renew, scheduled: scheduled)
+                if readsResets {
+                    claudeVersion = cachedClaudeVersion ?? Self.claudeVersion(executable: claudeExe, environment: processEnvironment, cancel: run)
+                }
+                result = Self.fetchClaude(directory: dir, services: keychainServices, cancel: run, renew: renew,
+                                          scheduled: scheduled, resetVersion: claudeVersion)
+            } else {
+                var fetched = Self.fetchCodex(home: home, executable: exe, environment: processEnvironment, cancel: run,
+                                              readsUsage: readsUsage, readsResets: readsResets)
+                if readsResets, fetched.status != 429, !fetched.codexResets.conflicts(with: requestedCodexAccount),
+                   fetched.codexResets.inventory == nil || (fetched.codexResets.inventory?.unlistedCount ?? 0) > 0 {
+                    let fallback = Self.fetchCodexResets(home: home, cancel: run)
+                    if let inventory = fallback.inventory, inventory.rows.count >= (fetched.codexResets.inventory?.rows.count ?? 0) {
+                        fetched.codexResets.inventory = inventory
+                    }
+                    fetched.codexResets.httpAccountID = fallback.accountID
+                    fetched.resetRetryAfter = fallback.retryAfter
+                }
+                if readsResets, fetched.codexResets.inventory?.rows.isEmpty == false,
+                   let requestedCodexAccount, fetched.codexResets.rpcAccountID == requestedCodexAccount.id,
+                   !fetched.codexResets.conflicts(with: requestedCodexAccount), let exe, !run.isCancelled {
+                    let path = UsageWatcher.resolvedPath(exe)
+                    let supported = cachedCodexRPC?.path == path ? cachedCodexRPC?.supported : nil
+                    codexRPC = (path, supported ?? Self.supportsCodexReset(executable: exe, environment: processEnvironment, cancel: run))
+                }
+                result = fetched
             }
-            else { result = Self.fetchCodex(home: home, executable: exe, environment: processEnvironment, cancel: run) }
+            let detectedClaudeVersion = claudeVersion, detectedCodexRPC = codexRPC
             self.queue.async {
                 guard self.run === run, !run.isCancelled else { return }
+                var result = result
                 self.active.remove(p)
                 self.states[i].fetching = false
+                defer {
+                    let newScope = readsResets && self.states[i].available && resetState.scope != self.states[i].resets.scope
+                    if let pending = self.pendingResetRefreshes.removeValue(forKey: p) ?? (newScope ? .opened : nil) {
+                        self.fetch(p, force: false, resets: pending)
+                    }
+                }
                 guard currentGeneration == (self.generations[p] ?? 0) else { self.publish(); self.fetch(p, force: false); return }
-                if result.skipped {
-                    self.lastAttempt[p] = nil
+                if let detectedClaudeVersion { self.claudeResetVersion = detectedClaudeVersion }
+                if let detectedCodexRPC { self.codexResetRPC = detectedCodexRPC }
+                if result.reading != nil || readsResets { self.updateQuotaLogin(p, signedIn: self.states[i].signedIn) }
+                if result.recordRateLimit(in: &self.states[i], failures: &self.failures[p, default: 0], at: Date()) {
+                    self.saveCache()
+                }
+                let activeCodexAccount = self.quotaAccounts[.codex].map(CodexResetAccount.init)
+                if p == .codex {
+                    result.discardForeignCodexUsage(requestedFor: requestedCodexAccount, activeAccount: activeCodexAccount)
+                }
+                if readsResets, resetState.scope == self.states[i].resets.scope {
+                    self.states[i].resets.loading = false
+                    if p == .codex {
+                        var read = result.codexResets
+                        if let account = activeCodexAccount, let inventory = read.inventory, !read.conflicts(with: account) {
+                            read.inventory = try? self.codexResetAttempts.unspent(inventory, account: account)
+                        }
+                        self.states[i].resets.acceptCodex(read, requestedFor: requestedCodexAccount,
+                                                        activeAccount: activeCodexAccount,
+                                                        supportsConsume: detectedCodexRPC?.supported == true)
+                    } else {
+                        self.states[i].resets.failed = result.resets == nil
+                        if let inventory = result.resets { self.states[i].resets.inventory = inventory }
+                    }
+                }
+                if !readsUsage || result.skipped {
+                    if readsUsage { self.lastAttempt[p] = nil }
                     self.publish()
                     return
                 }
-                if result.reading != nil { self.updateQuotaLogin(p, signedIn: self.states[i].signedIn) }
                 self.states[i].error = result.error
                 self.recordOutcome(result, provider: p, captureQuota: login?.profile == self.quotaLogins[p]?.profile
                                    && epoch == self.quotaEpoch && !self.asleep, scheduled: scheduled)
@@ -749,6 +896,80 @@ final class UsageService: ObservableObject {
                 let milliseconds = UsagePaceProjection.wholeSeconds(Date().timeIntervalSince(started) * 1000) ?? 0
                 log("usage: \(p.rawValue) fetch status=\(result.status) duration=\(milliseconds)ms cooldown=\(cooldown)s outcome=\(result.reading == nil ? "unavailable" : "ok")")
                 self.publish()
+            }
+        }
+    }
+
+    private func clearResetState(_ provider: UsageProvider) {
+        states[index(provider)].resets = UsageResetState()
+        pendingResetRefreshes[provider] = nil
+    }
+
+    func consumeCodexReset(_ creditID: String, scope: UUID) {
+        guard let run = mainRun else { return }
+        queue.async {
+            let provider = UsageProvider.codex, i = self.index(provider)
+            let state = self.states[i]
+            guard self.run === run, !run.isCancelled, !self.asleep, state.available,
+                  state.resets.scope == scope, !state.resets.failed,
+                  !self.consumingCodexReset, let executable = self.executable,
+                  let account = state.resets.codexConsumeAccount,
+                  account == self.quotaAccounts[provider].map(CodexResetAccount.init),
+                  state.resets.inventory?.available(at: Date()).contains(where: { $0.id == creditID }) == true else { return }
+            guard !self.active.contains(provider) else {
+                self.states[i].resets.consume = .failed
+                self.publish()
+                return
+            }
+            let home = self.codexHome
+            let path = UsageWatcher.resolvedPath(executable)
+            guard self.codexResetRPC?.path == path, self.codexResetRPC?.supported == true else {
+                self.states[i].resets.codexConsumeAccount = nil
+                self.publish()
+                return
+            }
+            guard let attempt = try? self.codexResetAttempts.begin(account: account, creditID: creditID) else {
+                self.states[i].resets.consume = .failed
+                self.publish()
+                return
+            }
+            var env = ProcessInfo.processInfo.environment
+            env["CODEX_HOME"] = home
+            if let path = self.environment["PATH"], !path.isEmpty { env["PATH"] = path }
+            let processEnvironment = env
+            self.consumingCodexReset = true
+            self.states[i].resets.consume = .pending
+            self.publish()
+            DispatchQueue.global(qos: .utility).async {
+                let auth = URL(fileURLWithPath: home).appendingPathComponent("auth.json")
+                let outcome = attempt.consume(isCurrentAccount: {
+                    Self.codexAccount(Self.readJSON(auth)).map(CodexResetAccount.init) == account
+                }, transport: { request in
+                    UsageProcess.run(executable, ["app-server"], timeout: 15, environment: processEnvironment, rpc: request, cancel: run)
+                })
+                self.queue.async {
+                    do { try self.codexResetAttempts.finish(attempt, outcome: outcome) }
+                    catch { log("usage: could not save Codex reset outcome") }
+                    self.consumingCodexReset = false
+                    guard self.run === run, !run.isCancelled else {
+                        self.fetch(provider, force: false, resets: .opened)
+                        return
+                    }
+                    self.pendingResetRefreshes[provider] = nil
+                    if self.states[i].resets.scope == scope {
+                        self.states[i].resets.consume = outcome
+                        if outcome == .reset {
+                            self.states[i].resets.inventory?.rows.removeAll { $0.id == creditID }
+                        }
+                        if outcome == .unsupported {
+                            self.codexResetRPC = (path, false)
+                            self.states[i].resets.codexConsumeAccount = nil
+                        }
+                    }
+                    self.detect(force: false)
+                    self.publish()
+                    self.fetch(provider, force: true, resets: .afterUse)
+                }
             }
         }
     }
@@ -788,9 +1009,9 @@ final class UsageService: ObservableObject {
         guard !cancel.isCancelled else { return }
         log("usage: claude token renewed via Claude Code status=\(r.status) timedOut=\(r.timedOut)")
     }
-    private static func fetchClaude(directory: String, services: [String], cancel: ModuleCancellation, credentialReader: (() -> Credential?)? = nil,
-                                    transport: ((String, [String: String]) -> (Data, HTTPURLResponse?))? = nil,
-                                    renew: (() -> Void)? = nil, scheduled: Bool = false) -> FetchResult {
+    static func fetchClaude(directory: String, services: [String], cancel: ModuleCancellation, credentialReader: (() -> Credential?)? = nil,
+                            transport: ((String, [String: String]) -> (Data, HTTPURLResponse?))? = nil,
+                            renew: (() -> Void)? = nil, scheduled: Bool = false, resetVersion: String? = nil) -> FetchResult {
         let read = credentialReader ?? { readClaudeCredential(directory: directory, services: services, cancel: cancel) }
         let send = transport ?? { http($0, headers: $1, cancel: cancel) }
         var credential = read()
@@ -801,7 +1022,14 @@ final class UsageService: ObservableObject {
             guard let current = credential, !current.expired else {
                 return FetchResult(status: 401, error: tx("Session expired — open Claude Code to refresh", "Sesión caducada: abre Claude Code para renovarla"), expired: true, credentialStamp: credential?.stamp ?? CredentialStamp())
             }
-            let (data, response) = send("https://api.anthropic.com/api/oauth/usage", ["Authorization": "Bearer " + current.token, "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"])
+            var address = "https://api.anthropic.com/api/oauth/usage"
+            var headers = ["Authorization": "Bearer " + current.token, "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"]
+            if let resetVersion {
+                address += "?cedar_ember=1&skip_spend=1"
+                headers["Content-Type"] = "application/json"
+                headers["User-Agent"] = "claude-cli/\(resetVersion) (external, cli)"
+            }
+            let (data, response) = send(address, headers)
             let status = response?.statusCode ?? 0
             if status == 401 && attempt == 0 {
                 let reread = read()
@@ -814,34 +1042,94 @@ final class UsageService: ObservableObject {
             }
             var reading = UsageJSON.claude(obj, at: Date())
             reading.plan = current.plan
-            return FetchResult(reading: reading, status: status, error: reading.windows.isEmpty ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil)
+            return FetchResult(reading: reading, status: status, error: reading.windows.isEmpty ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil,
+                               resets: resetVersion == nil ? nil : UsageResetInventory.claude(obj))
         }
         return FetchResult(error: "n/a")
     }
-    private static func fetchCodex(home: String, executable: String?, environment: [String: String], cancel: ModuleCancellation) -> FetchResult {
+    private static func fetchCodex(home: String, executable: String?, environment: [String: String], cancel: ModuleCancellation,
+                                   readsUsage: Bool, readsResets: Bool) -> FetchResult {
         guard !cancel.isCancelled else { return FetchResult() }
         if let executable {
-            let result = UsageProcess.run(executable, ["app-server"], timeout: 10, environment: environment, rpc: true, cancel: cancel)
-            guard let obj = UsageJSON.object(result.data) else { return FetchResult(error: result.timedOut ? tx("n/a — Codex timed out", "n/d: Codex tardó demasiado") : tx("n/a — Codex unavailable", "n/d: Codex no disponible")) }
-            if let error = obj["error"] as? [String: Any] {
-                // Inspect the message for classification, never publish or log arbitrary server text.
-                let text = (error["message"] as? String ?? "").lowercased()
-                let rateLimited = text.contains("429") || text.contains("rate limit")
-                let expired = text.contains("unauthorized") || text.contains("not logged") || text.contains("401")
-                return FetchResult(status: rateLimited ? 429 : (expired ? 401 : -1), error: rateLimited ? tx("Rate-limited", "Límite de uso alcanzado") : (expired ? tx("Session expired — open Codex to refresh", "Sesión caducada: abre Codex para renovarla") : tx("n/a — Codex unavailable", "n/d: Codex no disponible")), expired: expired)
+            return fetchCodexRPC(readsResets: readsResets) { request in
+                UsageProcess.run(executable, ["app-server"], timeout: 10, environment: environment, rpc: request, cancel: cancel)
             }
-            guard let limits = (obj["result"] as? [String: Any])?["rateLimits"] as? [String: Any] else { return FetchResult(error: tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos")) }
-            let reading = UsageJSON.codex(limits, at: Date(), format: "rpc")
-            return FetchResult(reading: reading, status: 200, error: reading.windows.isEmpty ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil)
         }
-        guard let tokens = readJSON(URL(fileURLWithPath: home + "/auth.json"))?["tokens"] as? [String: Any], let token = tokens["access_token"] as? String, !token.isEmpty, let account = tokens["account_id"] as? String, !account.isEmpty else { return FetchResult(error: tx("n/a — sign in to Codex with ChatGPT", "n/d: inicia sesión en Codex con ChatGPT")) }
-        let (data, response) = http("https://chatgpt.com/backend-api/wham/usage", headers: ["Authorization": "Bearer " + token, "ChatGPT-Account-Id": account, "Accept": "application/json"], cancel: cancel)
+        guard readsUsage else { return FetchResult() }
+        guard let headers = codexHTTPHeaders(home: home) else { return FetchResult(error: tx("n/a — sign in to Codex with ChatGPT", "n/d: inicia sesión en Codex con ChatGPT")) }
+        let (data, response) = http("https://chatgpt.com/backend-api/wham/usage", headers: headers, cancel: cancel)
         let status = response?.statusCode ?? 0
         if status == 429 { return FetchResult(status: status, error: tx("Rate-limited", "Límite de uso alcanzado"), retryAfter: retryAfter(response)) }
         guard status == 200, let obj = UsageJSON.object(data), var limits = obj["rate_limit"] as? [String: Any] else { return FetchResult(status: status, error: status == 401 ? tx("Session expired — open Codex to refresh", "Sesión caducada: abre Codex para renovarla") : tx("n/a — usage unavailable", "n/d: uso no disponible"), expired: status == 401) }
         limits["plan_type"] = obj["plan_type"]
         let reading = UsageJSON.codex(limits, at: Date(), format: "http")
-        return FetchResult(reading: reading, status: status, error: reading.windows.isEmpty ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil)
+        return FetchResult(reading: reading, status: status,
+                           error: reading.windows.isEmpty ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil,
+                           codexUsageAccountID: headers["ChatGPT-Account-Id"])
+    }
+
+    static func fetchCodexRPC(readsResets: Bool, clock: () -> Date = Date.init,
+                              transport: (UsageProcess.RPC) -> UsageProcess.Result) -> FetchResult {
+        let request = UsageProcess.RPC(method: "account/rateLimits/read", params: ["excludeResetCreditDetails": !readsResets])
+        let result = transport(request)
+        guard let obj = UsageJSON.object(result.data) else { return FetchResult(error: result.timedOut ? tx("n/a — Codex timed out", "n/d: Codex tardó demasiado") : tx("n/a — Codex unavailable", "n/d: Codex no disponible")) }
+        if let error = obj["error"] as? [String: Any] {
+            // Inspect the message for classification, never publish or log arbitrary server text.
+            let text = (error["message"] as? String ?? "").lowercased()
+            let rateLimited = text.contains("429") || text.contains("rate limit")
+            let expired = text.contains("unauthorized") || text.contains("not logged") || text.contains("401")
+            return FetchResult(status: rateLimited ? 429 : (expired ? 401 : -1), error: rateLimited ? tx("Rate-limited", "Límite de uso alcanzado") : (expired ? tx("Session expired — open Codex to refresh", "Sesión caducada: abre Codex para renovarla") : tx("n/a — Codex unavailable", "n/d: Codex no disponible")), expired: expired)
+        }
+        let now = clock()
+        let payload = obj["result"] as? [String: Any]
+        let reading = (payload?["rateLimits"] as? [String: Any]).map { UsageJSON.codex($0, at: now, format: "rpc") }
+        let resetRead = payload.map { CodexResetRead.rpc($0, includeCredits: readsResets, at: now) }
+        return FetchResult(reading: reading, status: 200,
+                           error: reading?.windows.isEmpty != false ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil,
+                           codexResets: resetRead ?? CodexResetRead(), codexUsageAccountID: resetRead?.rpcAccountID)
+    }
+
+    private static func codexHTTPHeaders(home: String) -> [String: String]? {
+        guard let tokens = readJSON(URL(fileURLWithPath: home + "/auth.json"))?["tokens"] as? [String: Any],
+              let token = tokens["access_token"] as? String, !token.isEmpty,
+              let account = tokens["account_id"] as? String, !account.isEmpty else { return nil }
+        return ["Authorization": "Bearer " + token, "ChatGPT-Account-Id": account, "Accept": "application/json"]
+    }
+
+    private static func fetchCodexResets(home: String, cancel: ModuleCancellation)
+        -> (inventory: UsageResetInventory?, accountID: String?, retryAfter: TimeInterval?) {
+        guard let headers = codexHTTPHeaders(home: home) else { return (nil, nil, nil) }
+        let account = headers["ChatGPT-Account-Id"]
+        let (data, response) = http("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", headers: headers, cancel: cancel)
+        if response?.statusCode == 429 { return (nil, account, retryAfter(response)) }
+        guard response?.statusCode == 200, let payload = UsageJSON.object(data) else { return (nil, account, nil) }
+        return (UsageResetInventory.codex(payload, rpc: false, at: Date()), account, nil)
+    }
+
+    private static func supportsCodexReset(executable: String, environment: [String: String], cancel: ModuleCancellation) -> Bool {
+        // App-server does not negotiate individual methods at initialization. Inspect the local CLI's schema once.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-codex-schema-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)) != nil else { return false }
+        let result = UsageProcess.run(executable, ["app-server", "generate-json-schema", "--out", directory.path],
+                                      timeout: 5, environment: environment, cancel: cancel)
+        guard result.status == 0,
+              let schema = try? Data(contentsOf: directory.appendingPathComponent("ClientRequest.json")) else { return false }
+        return schema.range(of: Data("\"account/rateLimitResetCredit/consume\"".utf8)) != nil
+    }
+
+    private static func claudeVersion(executable: String?, environment: [String: String], cancel: ModuleCancellation) -> String {
+        func isVersion(_ value: String) -> Bool {
+            value.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil
+        }
+        if let executable {
+            let result = UsageProcess.run(executable, ["--version"], timeout: 3, environment: environment, cancel: cancel)
+            if let version = String(decoding: result.data, as: UTF8.self).split(whereSeparator: \.isWhitespace).first.map(String.init),
+               result.status == 0, isVersion(version) { return version }
+        }
+        let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/claude/versions")
+        let versions = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return versions.filter(isVersion).max { $0.compare($1, options: .numeric) == .orderedAscending } ?? "2.1.286"
     }
     private static func readJSON(_ url: URL, limit: Int = 1_048_576) -> [String: Any]? {
         guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= limit,
@@ -907,7 +1195,9 @@ final class UsageService: ObservableObject {
         let state = states[index(provider)]
         let now = Date()
         let previous = quotaLogins[provider]
+        let previousCreator = quotaAccounts[provider]?.creatorUser
         guard state.enabled else {
+            if previous != nil || state.resets.lastAttempt != nil { clearResetState(provider) }
             if let previous {
                 quotaHistory.deactivate(previous, at: now)
                 quotaFeed.send(.discontinuity(provider))
@@ -944,9 +1234,12 @@ final class UsageService: ObservableObject {
             states[index(provider)].reading?.codexRolloutIdentified = false
         }
         if (previous != nil && previous?.profile != login?.profile) || login?.switchedAt != previous?.switchedAt {
+            clearResetState(provider)
             quotaLocalSince[provider] = now
             if provider == .codex { cancelBackfill() }
             quotaFeed.send(.discontinuity(provider))
+        } else if let previousCreator, let creator = account?.creatorUser, creator != previousCreator {
+            clearResetState(provider)
         }
     }
 
@@ -1221,6 +1514,17 @@ final class UsageService: ObservableObject {
         var failures: [String: Int]
         var observations: [String: [String: UsageWindowObservation]]? = nil
 
+        func write(to url: URL) throws {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(self).write(to: url, options: .atomic)
+        }
+
+        func restoreCooldown(into state: inout UsageState, now: Date) {
+            if let cooldown = UsageJSON.boundedDate(cooldowns[state.id]), cooldown > now {
+                state.cooldownUntil = cooldown
+            }
+        }
+
         func restoreReading(into state: inout UsageState, now: Date) {
             let id = state.id
             guard var reading = readings[id], UsageJSON.observationDate(reading.date, now: now) != nil else { return }
@@ -1251,9 +1555,7 @@ final class UsageService: ObservableObject {
             let path = p == .claude ? folder(config.usageClaudeConfigDir, "CLAUDE_CONFIG_DIR", FileManager.default.homeDirectoryForCurrentUser.path + "/.claude") : folder(config.usageCodexHome, "CODEX_HOME", FileManager.default.homeDirectoryForCurrentUser.path + "/.codex")
             guard cache.directories[p.rawValue] == path else { continue }
             cache.restoreReading(into: &states[index(p)], now: now)
-            if let cooldown = UsageJSON.boundedDate(cache.cooldowns[p.rawValue]), cooldown > now {
-                states[index(p)].cooldownUntil = min(cooldown, now.addingTimeInterval(1800))
-            }
+            cache.restoreCooldown(into: &states[index(p)], now: now)
             failures[p] = cache.failures[p.rawValue].map { max(0, min(30, $0)) }
         }
         publish()
@@ -1265,8 +1567,7 @@ final class UsageService: ObservableObject {
         let cache = Cache(directories: ["claude": claudeDir, "codex": codexHome], readings: readings,
                           cooldowns: cooldowns, failures: counts, observations: observations)
         do {
-            try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            try JSONEncoder().encode(cache).write(to: support.appendingPathComponent("usage-cache.json"), options: .atomic)
+            try cache.write(to: support.appendingPathComponent("usage-cache.json"))
         } catch { log("usage: cache write failed") }
     }
     private var statusLine: ClaudeStatusLine {
