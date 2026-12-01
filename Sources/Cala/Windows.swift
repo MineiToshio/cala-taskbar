@@ -146,27 +146,6 @@ enum WindowService {
         return NSRunningApplication(processIdentifier: pid)?.isHidden == true ? cgWindows(for: pid) : []
     }
 
-    /// "New ..." entries read from the app's File menu (menu bar item #3).
-    static func newItems(pid: pid_t) -> [(title: String, el: AXUIElement)] {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.6)
-        guard let bar = attr(app, kAXMenuBarAttribute) else { return [] }
-        guard let tops = attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement], tops.count > 2 else { return [] }
-        guard let menus = attr(tops[2], kAXChildrenAttribute) as? [AXUIElement], let menu = menus.first,
-              let items = attr(menu, kAXChildrenAttribute) as? [AXUIElement] else { return [] }
-        var out: [(String, AXUIElement)] = []
-        for it in items {
-            guard let title = attr(it, kAXTitleAttribute) as? String, !title.isEmpty else { continue }
-            let low = title.lowercased()
-            guard low.hasPrefix("new") || low.hasPrefix("nuev") else { continue }
-            if (attr(it, kAXEnabledAttribute) as? Bool) == false { continue }
-            if let kids = attr(it, kAXChildrenAttribute) as? [AXUIElement], !kids.isEmpty { continue }
-            out.append((title, it))
-            if out.count >= 4 { break }
-        }
-        return out
-    }
-
     static func press(_ el: AXUIElement, pid: pid_t, run: ModuleCancellation) {
         guard !run.isCancelled, let app = NSRunningApplication(processIdentifier: pid) else { return }
         bringFront(app)

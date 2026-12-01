@@ -163,6 +163,7 @@ final class BarController {
         installMonitors()
         syncMoveMonitors()
         AppAttention.shared.start()
+        AppMenus.shared.start { [weak self] in self?.model.items.map(\.id) ?? [] }
         timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in self?.tick() }
     }
 
@@ -173,6 +174,7 @@ final class BarController {
         timer?.invalidate()
         timer = nil
         AppAttention.shared.stop()
+        AppMenus.shared.stop()
         attentionEdge.stop()
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
@@ -831,16 +833,8 @@ final class BarController {
     func itemMenu(_ item: AppItem) -> NSMenu {
         let menu = NSMenu()
         if let update = UpdateWindowController.menuItem() { menu.addItem(update) }
-        if let pid = item.pid {
-            let news = WindowService.newItems(pid: pid)
-            for n in news {
-                menu.addItem(BlockItem(n.title) { [weak self] in
-                    guard let self, self.isRunning else { return }
-                    WindowService.press(n.el, pid: pid, run: self.run)
-                    self.launchFeedback(item)
-                })
-            }
-            if !news.isEmpty { menu.addItem(.separator()) }
+        if item.pid != ProcessInfo.processInfo.processIdentifier {
+            AppMenus.shared.populate(menu, item: item, run: run) { [weak self] in self?.launchFeedback(item) }
         }
         if item.pid == nil, let url = item.url {
             menu.addItem(BlockItem(tx("Open", "Abrir")) { [weak self] in
