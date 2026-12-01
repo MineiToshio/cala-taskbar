@@ -5889,7 +5889,7 @@ function easeFrom(curve) {
   const X=t=>((ax*t+cx)*t+bx)*t,Y=t=>((ay*t+cy)*t+by)*t;
   return f=>{if(f<=0)return 0;if(f>=1)return 1;let lo=0,hi=1;for(let i=0;i<24;i++){const m=(lo+hi)/2;if(X(m)<f)lo=m;else hi=m;}return Y((lo+hi)/2);};
 }
-const tourPace = Object.freeze({appear:400,captionLead:600,settle:400,press:140,observe:1400,observeSurface:1400,betweenSteps:300,previewPeek:600,
+const tourPace = Object.freeze({appear:400,captionLead:600,settle:400,press:140,observe:1400,observeSurface:1400,betweenSteps:300,previewPeek:450,
   optionToTab:600,tabInterval:1000,holdRelease:700,keyTap:160,grabDwell:450,pull:500,overlayPause:800,glide:1400,dragSpeed:450,targetHold:1000,
   peekSweep:900,typing:220,stripMove:1000,stripOption:600,layoutHold:900,stripGlide:1200,widgetClose:1200});
 const keyHud = document.querySelector('.key-hud');

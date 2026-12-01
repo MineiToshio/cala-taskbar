@@ -71,7 +71,7 @@ const siteTimings = {callout:{stay:4000,stayCompact:3000,fade:140,gap:10,inset:8
 // v12 pacing (brief-v12 §6): every beat of the tour and the Show demos. Minimums, except dragSpeed (a maximum).
 const tourPace = {
   // v12 fix round: about 400 ms before each action and about 1.4 s to watch each result; Finder is clicked within about 3 s.
-  minimum: {captionLead:600,settle:400,press:140,observe:1400,observeSurface:1400,betweenSteps:300,previewPeek:600,optionToTab:600,tabInterval:1000,
+  minimum: {captionLead:600,settle:400,press:140,observe:1400,observeSurface:1400,betweenSteps:300,previewPeek:450,optionToTab:600,tabInterval:1000,
     holdRelease:700,grabDwell:450,pull:500,overlayPause:800,glide:1400,targetHold:1000,peekSweep:900,typing:220,stripMove:1000,stripOption:600,
     layoutHold:900,stripGlide:1200},
   maximum: {dragSpeed:450},
