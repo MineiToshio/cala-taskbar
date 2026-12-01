@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// One recent project, folder or file.
 struct AppRecent {
     let title: String
-    let tooltip: String
+    let tooltip: String?
     let icon: NSImage?
     let action: AppMenuAction
 }
@@ -291,7 +291,7 @@ enum FileMenuReader {
                 icon = (NSWorkspace.shared.icon(for: type ?? .data).copy() as? NSImage) ?? NSImage()
             }
             icon.size = NSSize(width: 16, height: 16)
-            out.append(AppRecent(title: title, tooltip: url?.path ?? title, icon: icon,
+            out.append(AppRecent(title: title, tooltip: url?.path, icon: icon,
                                  action: .press(pid: pid, path: [parent, title])))
             if out.count >= AppMenus.totalLimit { break }
         }
