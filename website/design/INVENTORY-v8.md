@@ -1,5 +1,7 @@
 # Cala · Inventario del prototipo v8
 
+El cuerpo conserva la auditoría histórica de v8. La tabla de respaldo se amplió hasta [v12](#filas-v12) y cubre la app hasta aproximadamente 1.5.4. [HANDOFF.md](HANDOFF.md) recoge la aprobación y los cambios de releases que hay que cotejar al implementar.
+
 ## 1. Resumen
 
 1. V8 itera el prototipo aprobado en `c20b3b0` (23 de noviembre de 2026) con Cala `v1.5.0` (`f3947ca`, 30 de noviembre de 2026).

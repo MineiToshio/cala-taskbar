@@ -7,3 +7,4 @@
 - `v9-index.html` conserva la v9 revisada (b7cce95, 2026-11-30) antes de la iteración v10.
 - `v10-index.html` conserva la v10 (806c1d4, 2026-12-01) antes de la iteración v11.
 - `v11-index.html` conserva la v11 (f62d044, 2026-12-01) antes de la iteración v12.
+- `v12-approved-index.html` conserva la v12 aprobada (79c6217, 2026-12-01), referencia para la implementación. La copia apunta a `../assets/` para abrirse desde este directorio. El punto de partida es [HANDOFF.md](../HANDOFF.md).

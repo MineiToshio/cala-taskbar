@@ -1,10 +1,14 @@
-# Cala · Notas del prototipo v10
+# Cala · Notas del prototipo v12
+
+**Estado de aprobación:** v12 aprobada por el owner el 2026-12-01.
+
+[HANDOFF.md](HANDOFF.md) recoge el alcance vigente y los pendientes para implementar la web. Las secciones por ronda conservan el historial, incluidos los resultados y los comandos de versiones anteriores. «How to build and test» documenta el generador v12 y el punto de partida de sus pruebas versionadas.
 
 La [v11 archivada](archive/v11-index.html) conserva `f62d044`. La [v9 archivada](archive/v9-index.html) conserva el estado de `b7cce95`. Sus PNG se resuelven desde `../assets/` y el diccionario sigue embebido.
 
 ## Ronda de corrección de v12
 
-Responde a los 13 hallazgos del red team (capturas en `v12-redteam/`).
+Responde a los 13 hallazgos del red team. Las capturas de `v12-redteam/` son material histórico externo al repositorio. La tabla recoge los resultados y las pruebas. [Pruebas versionadas](tests/)
 
 | # | Cambio | Prueba |
 | --- | --- | --- |
@@ -24,7 +28,7 @@ Responde a los 13 hallazgos del red team (capturas en `v12-redteam/`).
 
 ## Iteración v12
 
-Responde a FB12-1…11 (`owner-feedback-v11.md`) según `brief-v12.md`. La v11 está archivada en [archive/v11-index.html](archive/v11-index.html).
+La tabla resume FB12-1…11. `owner-feedback-v11.md` y `brief-v12.md` son material histórico externo al repositorio. Consulta el respaldo y las pruebas versionadas para reproducir la revisión. [Inventario v12](INVENTORY-v8.md#filas-v12) · [Pruebas](tests/) · [v11 archivada](archive/v11-index.html)
 
 | Punto | Cambio | Prueba |
 | --- | --- | --- |
@@ -223,7 +227,7 @@ La [v8 revisada](archive/v8-index.html) quedó archivada íntegra antes de la it
 
 ## Referencias y límites de fidelidad
 
-- Se consultaron `spec-bar.md.out` (SB), `spec-tray.md.out` (ST) y los renders 2× de `.claude/worktrees/render-refs/refs-out/`. Los PNG se generan con vistas de producción, datos sintéticos y un fondo neutro. La bienvenida conserva su texto. La captura permanece pendiente fuera de la página.
+- Se consultaron `spec-bar.md.out` (SB), `spec-tray.md.out` (ST) y los renders 2× de `.claude/worktrees/render-refs/refs-out/`, material histórico externo al repositorio. Los PNG se generan con vistas de producción, datos sintéticos y un fondo neutro. La bienvenida conserva su texto. La captura permanece pendiente fuera de la página. [Respaldo versionado](INVENTORY-v8.md#10-tabla-de-respaldo)
 - Los renders y la web comparten medidas, rellenos, orden y composición. Los renders muestran dos miniaturas y una ventana minimizada, mientras el hero usa tres para enseñar Peek. Más muestra los nueve elementos de la configuración del render, incluidos Disco, Docker y Tareas. Las palabras propias de Cala siguen el código. Por ejemplo, Disco usa «Xcode and simulators» / «Xcode y simuladores», aunque el render de prueba dice «Developer tools».
 - Sistema y sus gráficos, Más, el selector y el explorador contienen datos ficticios. Los símbolos, tipos de letra, menús de AppKit, puntero, reloj y material de Sistema quedan sujetos a la diferencia de rasterización y compositor de macOS. El teclado usa nombres de fuente del sistema. Formatos y datos de cuentas, procesos, archivos y eventos son ejemplos, con evidencia en §13.
 - A 375 px se muestran dos iconos de apps cuando tres celdas con Inicio, Más, Wi-Fi, Batería, reloj y franja excederían el ancho. La geometría interna de 48 px se conserva. Los paneles con contenido más alto que el display tienen desplazamiento vertical. Las capturas incluyen el final del contenido cuando corresponde.
@@ -379,7 +383,7 @@ EN y ES tienen 509 claves, con cero ausentes y cero huérfanas. Se revisan las o
 
 ## How to build and test
 
-Sources live in `src/` (build inputs, including `brief-v9.md` and `native.tsv`); checks live in `tests/`. Run everything from the repo root. `src/build.py` reads `Sources/Cala` (via `git ls-files`) and `archive/v8-index.html`.
+See [HANDOFF.md](HANDOFF.md#build-and-verify-the-prototype) for the current commands and per-suite arguments. Sources live in `src/` (build inputs, including `brief-v9.md` and `native.tsv`); checks live in `tests/`. Run everything from the repo root. `src/build.py` reads `Sources/Cala` (via `git ls-files`) and `archive/v8-index.html`.
 
 ```sh
 export CALA_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright
@@ -394,8 +398,9 @@ python3 website/design/tests/verify-mutations.py
 
 (cd website/design && python3 -m http.server 8765) &   # then stop it with kill %1
 node website/design/tests/matrix.cjs http://localhost:8765/index.html chromium
-# other browser checks take the same `<url> <chromium|webkit> [screenshot-dir]` arguments:
+# suites with the `<url> <chromium|webkit> [screenshot-dir]` form (screenshot directory where supported):
 # tests/{v11-hero-frames,v11-preview,v11-tour-widgets,v11-callouts,v11-keys,v11-features,scroll,tour,tour-pace,windows,edges}.cjs
 # tests/{v12-autohide,v12-mobile,v12-content,v12-sizes,v12-keys,v12-pacing,v12-widgets,v12-setup,v12-privacy-permissions,v12-zones-demo}.cjs
-# tests/{depth,performance,references,v8-parity,baseline,webkit-locked}.cjs
+# performance, v8-parity, baseline and webkit-locked use the arguments listed in HANDOFF.md.
+# depth and references are historical checks for the older Tray scene.
 ```

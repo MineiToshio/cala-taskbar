@@ -1,4 +1,8 @@
-# Cala · Sistema visual del prototipo v10
+# Cala · Sistema visual del prototipo v12
+
+**Estado de aprobación:** v12 aprobada por el owner el 2026-12-01.
+
+[HANDOFF.md](HANDOFF.md) es el punto de partida para implementar la web. [index.html](index.html) y su [copia archivada](archive/v12-approved-index.html) fijan la apariencia y las interacciones aprobadas. Este documento conserva el sistema visual y su evolución: los cambios de v12 prevalecen sobre las medidas, los componentes y los recorridos de rondas anteriores.
 
 ## Cambios de v12
 
@@ -143,6 +147,8 @@ Los controles de la web tienen un foco visible. El explorador permite selecciona
 La geometría y el material de referencia sustituyen los paneles antiguos, las tarjetas de Más, las cápsulas de estado del mockup Sistema, la barra en varias filas y los resaltados del tour. Quedan por cotejar los píxeles que dependen del compositor de macOS, símbolos y menús del sistema, y la captura de bienvenida real. La página muestra los pasos de bienvenida mientras la captura queda pendiente. La relación con la auditoría de v8 y las verificaciones de publicación queda registrada en [NOTES.md](NOTES.md).
 
 ## Fuentes
+
+Las siglas y los nombres de archivo a continuación identifican material histórico externo al repositorio. En un clon limpio, consulta el respaldo versionado del producto y las pruebas del prototipo. [Inventario](INVENTORY-v8.md#10-tabla-de-respaldo) · [Pruebas](tests/)
 
 - **SB** · `spec-bar.md.out`, derivado de `33edb65`, «Bar and appearance», «Window hover preview», «Option-Tab window switcher» y «Zones».
 - **ST** · `spec-tray.md.out`, «Shared bar and flyout geometry», cada panel de bandeja, «Themes» y «Settings that change appearance».
