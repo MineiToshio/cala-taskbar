@@ -5,8 +5,31 @@ import { load } from 'cheerio';
 const homes = new Set(['en/index.html', 'es/index.html']);
 const runtime = readFileSync('public/site.js', 'utf8');
 const runtimeId = 'cala-scene';
+const stylesheetLinks = 'link[rel~="stylesheet" i][href]';
+const inlineStyles = 'head > style[data-cala-stylesheet]';
 const runtimeScripts = $ => $('script').filter((_, node) =>
   node.attribs.id === runtimeId || /(?:^|\/)site\.js(?:[?#]|$)/.test(node.attribs.src ?? ''));
+
+function inlineHomeStyles($, file) {
+  const styles = new Map();
+  $(stylesheetLinks).each((_, node) => {
+    const link = $(node);
+    const href = link.attr('href');
+    if (!link.parent().is('head') || !/^\/_next\/static\/chunks\/[\w.-]+\.css$/.test(href)) {
+      throw new Error(`${file}: unexpected external stylesheet ${href}`);
+    }
+    const css = readFileSync(join('out', href), 'utf8');
+    if (!css.trim()) throw new Error(`${file}: empty stylesheet ${href}`);
+    styles.set(href, css);
+    const style = $('<style>').attr('data-cala-stylesheet', href).text(css);
+    const media = link.attr('media');
+    if (media !== undefined) style.attr('media', media);
+    link.replaceWith(style);
+  });
+  $('link[rel~="preload" i][as="style" i]').filter((_, node) =>
+    styles.has(node.attribs.href)).remove();
+  return styles;
+}
 
 function checkPlacement($, file, scene) {
   const markup = $('body > [data-cala-markup]');
@@ -37,12 +60,14 @@ for (const file of readdirSync('out', { recursive: true }).filter(file => file.e
   });
   const scene = runtimeScripts($);
   const home = homes.delete(file);
+  let styles;
   if (home) {
     if (scene.length !== 1 || scene.attr('src') !== '/site.js' || scene.text().trim()) {
       throw new Error(`${file}: expected exactly one /site.js runtime placeholder`);
     }
     checkPlacement($, file, scene);
     scene.replaceWith($('<script>').attr('id', runtimeId).text(runtime));
+    styles = inlineHomeStyles($, file);
   } else if (scene.length) {
     throw new Error(`${file}: unexpected scene runtime outside a home page`);
   }
@@ -61,6 +86,11 @@ for (const file of readdirSync('out', { recursive: true }).filter(file => file.e
       throw new Error(`${file}: expected one classic inline runtime as the final body element`);
     }
     checkPlacement(delivered, file, inline);
+    const deliveredStyles = delivered(inlineStyles);
+    if (delivered(stylesheetLinks).length || !styles.size || deliveredStyles.length !== styles.size ||
+        deliveredStyles.toArray().some(node => delivered(node).text() !== styles.get(node.attribs['data-cala-stylesheet']))) {
+      throw new Error(`${file}: expected complete inline stylesheets in the head`);
+    }
   }
   writeFileSync(path, html);
 }

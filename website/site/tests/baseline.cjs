@@ -71,7 +71,9 @@ run(async () => {
     }
     assert.equal(await page.locator('body > script#cala-scene:not([src])').count(), 1);
     assert.ok(!relative.has('site.js'), 'the inline scene needs no separate request');
-    assert.ok([...relative].some(file => file.startsWith('_next/static/') && file.endsWith('.css')));
+    assert.ok(await page.locator('head > style[data-cala-stylesheet]').count(), 'the home has inline styles');
+    assert.ok(![...relative].some(file => file.startsWith('_next/static/') && file.endsWith('.css')),
+      'the inline styles need no separate request');
     assert.ok([...relative].some(file => file.startsWith('app-icons/') && file.endsWith('.svg')));
     const resources = Object.fromEntries([...relative].map(file =>
       [file, zlib.gzipSync(fs.readFileSync(path.join(files, file))).length]));
