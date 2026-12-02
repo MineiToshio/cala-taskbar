@@ -193,8 +193,8 @@ enum MenuBarIcons {
     }
 }
 
-/// Lists the icons currently on the right of the menu bar and which app owns each one, through Accessibility
-/// (`AXExtrasMenuBar`). Trigger it from a terminal with `notifyutil -p local.cala.listMenuBarExtras`; the result goes to
+/// Lists the icons currently on the right of the menu bar and which app owns each one, through Accessibility.
+/// Trigger it from a terminal with `notifyutil -p local.cala.listMenuBarExtras`; the result goes to
 /// the debug log (`menubar-extra:` lines). Useful to find out which app an unknown icon belongs to.
 enum MenuBarDiagnostics {
     static func install() {
@@ -227,6 +227,107 @@ enum MenuBarDiagnostics {
         let detail: String
     }
 
+    private static let menuBarAgentBundle = "com.apple.MenuBarAgent"
+    private static let logLock = NSLock()
+    private static var loggedRoutes = Set<String>()
+
+    private struct Item {
+        let owner: NSRunningApplication
+        let element: AXUIElement
+        let id: String
+        let position: CGPoint?
+
+        init(owner: NSRunningApplication, element: AXUIElement, id: String) {
+            self.owner = owner
+            self.element = element
+            self.id = id
+            position = MenuBarDiagnostics.point(element, kAXPositionAttribute)
+        }
+
+        var location: ItemLocation? {
+            position.map { ItemLocation(pid: owner.processIdentifier, x: $0.x, y: $0.y) }
+        }
+    }
+
+    struct ItemLocation: Hashable {
+        let pid: pid_t
+        let x: CGFloat
+        let y: CGFloat
+    }
+
+    static func agentItemOwner<Owner>(buttonPID: pid_t, agentPID: pid_t, resolve: (pid_t) -> Owner?) -> Owner? {
+        guard buttonPID > 0, buttonPID != agentPID else { return nil }
+        return resolve(buttonPID)
+    }
+
+    private static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return [] }
+        return value as? [AXUIElement] ?? []
+    }
+
+    private static func logRoute(_ route: String) {
+        logLock.lock()
+        defer { logLock.unlock() }
+        if loggedRoutes.insert(route).inserted { log("menu bar extras: \(route)") }
+    }
+
+    private static func items(includeControlCenter: Bool) -> [Item] {
+        let apps = NSWorkspace.shared.runningApplications
+        var legacy: [Item] = []
+        for app in apps where includeControlCenter || app.bundleIdentifier != "com.apple.controlcenter" {
+            let el = AXUIElementCreateApplication(app.processIdentifier)
+            var bar: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, "AXExtrasMenuBar" as CFString, &bar) == .success,
+                  let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { continue }
+            let bundle = app.bundleIdentifier ?? "?"
+            for (index, element) in elements(bar as! AXUIElement, kAXChildrenAttribute).enumerated() {
+                legacy.append(Item(owner: app, element: element, id: "\(bundle)#\(index)"))
+            }
+        }
+        if !legacy.isEmpty { logRoute("via AXExtrasMenuBar") }
+        guard legacy.isEmpty || ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 else { return legacy }
+
+        guard let agent = apps.first(where: { $0.bundleIdentifier == menuBarAgentBundle })
+                ?? apps.first(where: { $0.bundleIdentifier == nil && $0.localizedName == "MenuBarAgent" }) else {
+            logRoute("MenuBarAgent not found")
+            return legacy
+        }
+
+        let agentPID = agent.processIdentifier
+        let agentElement = AXUIElementCreateApplication(agentPID)
+        // macOS 27.2 puts the app-owned buttons one level inside MenuBarAgent's
+        // window groups. Other displays can have AXApplication placeholders there.
+        let buttons = elements(agentElement, kAXWindowsAttribute).flatMap { window in
+            elements(window, kAXChildrenAttribute)
+                .filter { string($0, kAXRoleAttribute) == kAXGroupRole }
+                .flatMap { elements($0, kAXChildrenAttribute) }
+                .filter { string($0, kAXRoleAttribute) == kAXButtonRole }
+        }
+        let fromAgent = buttons.enumerated().compactMap { index, button -> Item? in
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(button, &pid) == .success,
+                  let owner = agentItemOwner(buttonPID: pid, agentPID: agentPID, resolve: NSRunningApplication.init(processIdentifier:)),
+                  includeControlCenter || owner.bundleIdentifier != "com.apple.controlcenter" else { return nil }
+            return Item(owner: owner, element: button, id: "agent:\(pid)#\(index)")
+        }
+        guard !fromAgent.isEmpty else {
+            logRoute("MenuBarAgent returned no app-owned items")
+            return legacy
+        }
+        logRoute("via MenuBarAgent (macOS 27)")
+
+        // The agent's own AXExtrasMenuBar contains macOS system wrappers.
+        var result = legacy.filter { $0.owner.processIdentifier != agentPID }
+        var locations = Set(result.compactMap(\.location))
+        for item in fromAgent {
+            guard !result.contains(where: { CFEqual($0.element, item.element) }) else { continue }
+            if let location = item.location, !locations.insert(location).inserted { continue }
+            result.append(item)
+        }
+        return result
+    }
+
     @MainActor
     static func screenGeometry() -> MenuBarGeometry {
         let screens = NSScreen.screens.map { screen in
@@ -242,38 +343,23 @@ enum MenuBarDiagnostics {
 
     /// Icons from apps other than Control Center (which Cala handles above), in menu bar order.
     static func extras(in geometry: MenuBarGeometry) -> [Extra] {
-        var out: [(x: CGFloat, e: Extra)] = []
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier != "com.apple.controlcenter" {
-            let el = AXUIElementCreateApplication(app.processIdentifier)
-            var bar: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, "AXExtrasMenuBar" as CFString, &bar) == .success, let bar else { continue }
-            var kids: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &kids) == .success, let list = kids as? [AXUIElement] else { continue }
-            for (i, item) in list.enumerated() {
-                guard let p = point(item, kAXPositionAttribute),
-                      geometry.contains(p) else { continue }
-                let bundle = app.bundleIdentifier ?? "?"
-                let name = bundle == "com.apple.TextInputMenuAgent" ? tx("Keyboard language", "Idioma del teclado") : (app.localizedName ?? bundle)
-                out.append((p.x, Extra(id: "\(bundle)#\(i)", app: name, bundle: bundle, detail: string(item, kAXDescriptionAttribute))))
-            }
+        let out = items(includeControlCenter: false).compactMap { item -> (x: CGFloat, extra: Extra)? in
+            guard let p = item.position, geometry.contains(p) else { return nil }
+            let bundle = item.owner.bundleIdentifier ?? "?"
+            let name = bundle == "com.apple.TextInputMenuAgent" ? tx("Keyboard language", "Idioma del teclado") : (item.owner.localizedName ?? bundle)
+            let extra = Extra(id: item.id, app: name, bundle: bundle, detail: string(item.element, kAXDescriptionAttribute))
+            return (p.x, extra)
         }
-        return out.sorted { $0.x < $1.x }.map(\.e)
+        return out.sorted { $0.x < $1.x }.map(\.extra)
     }
 
     static func dump() {
-        var found = 0
-        for app in NSWorkspace.shared.runningApplications {
-            let el = AXUIElementCreateApplication(app.processIdentifier)
-            var bar: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, "AXExtrasMenuBar" as CFString, &bar) == .success, let bar else { continue }
-            var kids: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &kids) == .success, let list = kids as? [AXUIElement] else { continue }
-            for item in list {
-                let x = point(item, kAXPositionAttribute).map { String(Int($0.x)) } ?? "?"
-                log("menubar-extra: x=\(x) app=\(app.localizedName ?? "?") (\(app.bundleIdentifier ?? "?"))")
-                found += 1
-            }
+        let found = items(includeControlCenter: true)
+        for item in found {
+            let x = item.position.map { String(Int($0.x)) } ?? "?"
+            let app = item.owner
+            log("menubar-extra: x=\(x) app=\(app.localizedName ?? "?") (\(app.bundleIdentifier ?? "?"))")
         }
-        log("menubar-extra: \(found) items listed")
+        log("menubar-extra: \(found.count) items listed")
     }
 }

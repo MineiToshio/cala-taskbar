@@ -1,6 +1,107 @@
 import Foundation
 import SQLite3
 
+/// Shared by the file-backed menu providers on AppMenus' serial queue.
+final class ForeignDataAccess {
+    private static let defaultsKey = "deniedAppMenuDataPaths"
+    private let protectsAppData: Bool
+    private let defaults: UserDefaults
+    private let log: (String) -> Void
+    private var denied: Set<String>
+    private var logged: Set<String> = []
+    private var retried: Set<String> = []
+
+    init(defaults: UserDefaults = .standard,
+         protectsAppData: Bool = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+             OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)),
+         log: @escaping (String) -> Void) {
+        self.protectsAppData = protectsAppData
+        self.defaults = defaults
+        self.log = log
+        denied = protectsAppData ? Set(defaults.stringArray(forKey: Self.defaultsKey) ?? []) : []
+    }
+
+    func reader(provider: String, paths: [String], explicitlyOpened: Bool = false) -> Reader {
+        // An opening can retry paths that were already denied when this refresh began.
+        let retryPaths = explicitlyOpened ? denied.intersection(paths).subtracting(retried) : []
+        return Reader(access: self, provider: provider, retryPaths: retryPaths)
+    }
+
+    struct Reader {
+        fileprivate let access: ForeignDataAccess
+        fileprivate let provider: String
+        let retryPaths: Set<String>
+
+        func modificationDate(_ path: String) -> Date? {
+            // A WAL has no separate content read by a provider. Retry its metadata here.
+            read(path, allowRetry: path.hasSuffix("-wal")) {
+                try FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date
+            } ?? nil
+        }
+
+        func data(_ path: String) -> Data? {
+            guard access.protectsAppData else { return FileManager.default.contents(atPath: path) }
+            return read(path) { try Data(contentsOf: URL(fileURLWithPath: path)) }
+        }
+
+        func sqlite(_ path: String, _ sql: String) -> [String] {
+            // SQLite may open the WAL itself even though the provider only passes the database path.
+            guard !access.denied.contains(path + "-wal") else { return [] }
+            return read(path) { try SQLiteReader.strings(path, sql, detectDenial: access.protectsAppData) } ?? []
+        }
+
+        func read<T>(_ path: String, allowRetry: Bool = true, _ operation: () throws -> T) -> T? {
+            guard access.protectsAppData else { return try? operation() }
+            let isRetry = access.denied.contains(path)
+            if isRetry {
+                guard allowRetry, retryPaths.contains(path), access.retried.insert(path).inserted else { return nil }
+            }
+            do {
+                let value = try operation()
+                if isRetry { access.clearDenial(path) }
+                return value
+            } catch {
+                let error = error as NSError
+                if isRetry, ForeignDataAccess.isMissing(error) {
+                    access.clearDenial(path)
+                } else if ForeignDataAccess.isPermissionDenied(error) {
+                    if access.denied.insert(path).inserted { access.save() }
+                    if access.logged.insert(path).inserted {
+                        let home = NSHomeDirectory()
+                        let displayPath = path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+                        access.log("app data: \(provider) read of \(displayPath) denied by macOS; not retrying until next explicit open")
+                    }
+                }
+                return nil
+            }
+        }
+    }
+
+    private func clearDenial(_ path: String) {
+        denied.remove(path)
+        save()
+    }
+
+    private func save() {
+        defaults.set(denied.sorted(), forKey: Self.defaultsKey)
+    }
+
+    private static func isPermissionDenied(_ error: NSError) -> Bool {
+        if error.domain == NSPOSIXErrorDomain && (error.code == Int(EPERM) || error.code == Int(EACCES)) {
+            return true
+        }
+        if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoPermissionError { return true }
+        return (error.userInfo[NSUnderlyingErrorKey] as? NSError).map(isPermissionDenied) ?? false
+    }
+
+    private static func isMissing(_ error: NSError) -> Bool {
+        if error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return true }
+        if error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) { return true }
+        return (error.userInfo[NSUnderlyingErrorKey] as? NSError).map(isMissing) ?? false
+    }
+}
+
 /// Read-only parsers for the files where apps keep their recent projects, folders and profiles.
 /// Every parser returns an empty list when the file is missing, locked or in a format it does not know.
 enum AppMenuSources {
@@ -8,13 +109,13 @@ enum AppMenuSources {
     // MARK: Zed
 
     /// Recent workspaces, newest first. Each workspace is one or more local folders; remote ones are left out.
-    static func zedWorkspaces(db path: String, limit: Int = 30) -> [[String]] {
+    static func zedWorkspaces(db path: String, reader: ForeignDataAccess.Reader, limit: Int = 30) -> [[String]] {
         let sql = """
             SELECT paths FROM workspaces
             WHERE remote_connection_id IS NULL AND paths IS NOT NULL AND paths != ''
             ORDER BY timestamp DESC LIMIT \(max(1, limit))
             """
-        return SQLiteReader.strings(path, sql).compactMap { value in
+        return reader.sqlite(path, sql).compactMap { value in
             let paths = value.split(separator: "\n").map(String.init).filter { $0.hasPrefix("/") }
             return paths.isEmpty ? nil : paths
         }
@@ -78,9 +179,9 @@ enum AppMenuSources {
         return []
     }
 
-    static func vscodeRecents(stateDB path: String) -> [URL] {
+    static func vscodeRecents(stateDB path: String, reader: ForeignDataAccess.Reader) -> [URL] {
         let sql = "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList' LIMIT 1"
-        guard let value = SQLiteReader.strings(path, sql).first, let data = value.data(using: .utf8) else { return [] }
+        guard let value = reader.sqlite(path, sql).first, let data = value.data(using: .utf8) else { return [] }
         return vscodeRecents(json: data)
     }
 
@@ -183,10 +284,13 @@ enum AppMenuSources {
 /// Opens SQLite files strictly read-only: `mode=ro` first, then `immutable=1` when the live database is locked
 /// or its WAL index cannot be used.
 enum SQLiteReader {
-    static func strings(_ path: String, _ sql: String) -> [String] {
-        guard FileManager.default.isReadableFile(atPath: path) else { return [] }
-        if let rows = query(uri(path, "mode=ro"), sql) { return rows }
-        return query(uri(path, "immutable=1"), sql) ?? []
+    private struct Unavailable: Error {}
+
+    fileprivate static func strings(_ path: String, _ sql: String, detectDenial: Bool) throws -> [String] {
+        if !detectDenial, !FileManager.default.isReadableFile(atPath: path) { return [] }
+        if let rows = try query(uri(path, "mode=ro"), sql, detectDenial: detectDenial) { return rows }
+        if let rows = try query(uri(path, "immutable=1"), sql, detectDenial: detectDenial) { return rows }
+        throw Unavailable()
     }
 
     static func uri(_ path: String, _ option: String) -> String {
@@ -203,24 +307,41 @@ enum SQLiteReader {
         return "file:\(encoded)?\(option)"
     }
 
-    private static func query(_ uri: String, _ sql: String) -> [String]? {
+    private static func query(_ uri: String, _ sql: String, detectDenial: Bool) throws -> [String]? {
         var db: OpaquePointer?
         defer { sqlite3_close_v2(db) }
-        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else { return nil }
+        let opened = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil)
+        if detectDenial, opened & 0xff == SQLITE_CANTOPEN, sqlite3_system_errno(db) == ENOENT {
+            throw POSIXError(.ENOENT)
+        }
+        guard opened == SQLITE_OK else { return try failed(opened, db: db, detectDenial: detectDenial) }
         sqlite3_busy_timeout(db, 150)
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        let prepared = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepared == SQLITE_OK else { return try failed(prepared, db: db, detectDenial: detectDenial) }
         var out: [String] = []
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_DONE { return out }
-            guard rc == SQLITE_ROW else { return nil }
+            guard rc == SQLITE_ROW else { return try failed(rc, db: db, detectDenial: detectDenial) }
             if let text = sqlite3_column_text(stmt, 0) { out.append(String(cString: text)) }
             else if let blob = sqlite3_column_blob(stmt, 0) {
                 let data = Data(bytes: blob, count: Int(sqlite3_column_bytes(stmt, 0)))
                 if let s = String(data: data, encoding: .utf8) { out.append(s) }
             }
         }
+    }
+
+    private static func failed(_ result: Int32, db: OpaquePointer?, detectDenial: Bool) throws -> [String]? {
+        guard detectDenial else { return nil }
+        let primary = result & 0xff
+        if primary == SQLITE_AUTH || primary == SQLITE_PERM { throw POSIXError(.EACCES) }
+        if primary == SQLITE_CANTOPEN || primary == SQLITE_IOERR {
+            let systemError = sqlite3_system_errno(db)
+            if systemError == EPERM { throw POSIXError(.EPERM) }
+            if systemError == EACCES { throw POSIXError(.EACCES) }
+        }
+        return nil
     }
 }

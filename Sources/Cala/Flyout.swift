@@ -356,6 +356,9 @@ final class FlyoutController {
     private var sessionObserver: UUID?
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var mouseTap: SessionEventTap?
+    private var shownAt: TimeInterval = 0
+    private static var loggedTapDismissal = false
     private var observers: [NSObjectProtocol] = []
     private var kindObserver: AnyCancellable?
     private var isRunning = true
@@ -417,39 +420,68 @@ final class FlyoutController {
 
     // MARK: Click outside
 
-    /// The panel closes on a press outside it: another app (global monitor) or another window of Cala (local one).
-    /// The pointer leaving never closes it. The monitors live only while the panel is open, so they cannot leak.
+    /// Watch mouse-down only while the panel is open. The session tap also sees presses independently of AppKit delivery.
     private func installMonitors() {
-        guard SessionActivity.shared.isOnConsole, globalMonitor == nil, localMonitor == nil else { return }
+        guard SessionActivity.shared.isOnConsole, globalMonitor == nil, localMonitor == nil, mouseTap == nil else { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, !PopupSurface.contains(NSEvent.mouseLocation, in: self.panel.frame) else { return }
-            if PanelPolicy.pressClosesPanel(panelOpen: self.panel.isVisible, trackingContextMenu: MenuTracking.ownsInput(at: event.timestamp), .elsewhere) {
-                self.hide()
-            }
+            // A global event without a window carries screen coordinates in locationInWindow.
+            let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+            self?.dismissForOutsidePress(at: point, timestamp: event.timestamp)
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
             guard let self, self.panel.isVisible else { return e }
-            let kind: PanelPolicy.Press
-            // A popover opened from the panel (the task date picker) counts as the panel.
-            if e.window === self.panel {
-                kind = PopupSurface.contains(e.screenLocation, in: self.panel.frame) ? .inPanel : .elsewhere
-            } else if e.window?.parent === self.panel
-                || e.window.map({ String(describing: type(of: $0)).contains("Popover") }) == true { kind = .inPanel }
-            // The bars and the hover thumbnails (status-bar level panels): the bar's own handler toggles or switches panels.
-            else if let w = e.window as? NSPanel, w.level == .statusBar { kind = .onBar }
-            else if let w = e.window, w.level.rawValue >= NSWindow.Level.popUpMenu.rawValue { kind = .onMenu }
-            else { kind = .elsewhere }
+            let kind = self.press(at: e.screenLocation, in: e.window)
             if PanelPolicy.pressClosesPanel(panelOpen: true, trackingContextMenu: MenuTracking.ownsInput(at: e.timestamp), kind) {
                 self.hide()
             }
             return e
         }
+
+        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.rightMouseDown.rawValue)
+        mouseTap = SessionEventTap(name: "Cala.flyout.tap", options: .listenOnly, mask: mask) { [weak self] _, event in
+            let point = event.unflippedLocation
+            let timestamp = Double(event.timestamp) / 1_000_000_000
+            DispatchQueue.main.async { [weak self] in
+                guard self?.dismissForOutsidePress(at: point, timestamp: timestamp) == true,
+                      !Self.loggedTapDismissal else { return }
+                Self.loggedTapDismissal = true
+                log("flyout: closed by session mouse tap")
+            }
+            return false
+        }
+    }
+
+    private func press(at point: NSPoint, in window: NSWindow?) -> PanelPolicy.Press {
+        if window === panel {
+            return PopupSurface.contains(point, in: panel.frame) ? .inPanel : .elsewhere
+        }
+        guard let window else { return .elsewhere }
+        // A popover opened from the panel (the task date picker) counts as part of the panel.
+        if window.parent === panel || String(describing: type(of: window)).contains("Popover") { return .inPanel }
+        // Bars and hover thumbnails handle their own presses, including a second click on the opener.
+        if window is NSPanel, window.level == .statusBar { return .onBar }
+        if window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue { return .onMenu }
+        return .elsewhere
+    }
+
+    @discardableResult
+    private func dismissForOutsidePress(at point: NSPoint, timestamp: TimeInterval) -> Bool {
+        guard isVisible, SessionActivity.shared.isOnConsole, timestamp >= shownAt,
+              !MenuTracking.ownsInput(at: timestamp), !PopupSurface.contains(point, in: panel.frame) else { return false }
+        // Both global listeners can run without an AppKit target. Resolve our own interactive windows at the press point.
+        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        let window = NSApp.window(withWindowNumber: number)
+        guard PanelPolicy.pressClosesPanel(panelOpen: true, press(at: point, in: window)) else { return false }
+        hide()
+        return true
     }
 
     private func removeMonitors() {
         if let m = globalMonitor { NSEvent.removeMonitor(m) }
         if let m = localMonitor { NSEvent.removeMonitor(m) }
         globalMonitor = nil; localMonitor = nil
+        mouseTap?.stop()
+        mouseTap = nil
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -511,6 +543,7 @@ final class FlyoutController {
         fm.kind = kind; fm.token += 1
         fm.moreMenuItem = nil
         fit()
+        shownAt = ProcessInfo.processInfo.systemUptime
         panel.makeKeyAndOrderFront(nil)
         panel.refreshPopupShadow()
         if sessionObserver == nil {

@@ -18,6 +18,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Command Line Tools 27.x ship no SwiftUIMacros plugin, so @State (a macro in the 27 SDK) fails to expand.
+# Prefer the 26.5 SDK when it is installed; an SDKROOT from the environment still wins.
+if [[ -z "${SDKROOT:-}" && -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then
+  export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+fi
+
 BUNDLE_ID=${CALA_BUNDLE_ID:-local.cala}
 VERSION=${CALA_VERSION:-$(tr -d '[:space:]' < VERSION)}
 BUILD_NUMBER=${CALA_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}

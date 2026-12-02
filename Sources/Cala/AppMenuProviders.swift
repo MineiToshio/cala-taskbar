@@ -40,7 +40,7 @@ protocol AppMenuProvider {
     /// Files whose modification date decides when the cached items are read again.
     func sources(for bundleID: String) -> [String]
     /// Called on a background queue.
-    func load(bundleID: String, app: URL) -> AppMenuData
+    func load(bundleID: String, app: URL, reader: ForeignDataAccess.Reader) -> AppMenuData
 }
 
 final class AppMenus {
@@ -51,6 +51,7 @@ final class AppMenus {
     let providers: [AppMenuProvider] = [ZedMenuProvider(), FinderMenuProvider(), ChromiumMenuProvider(),
                                         VSCodeMenuProvider(), ObsidianMenuProvider()]
     private let queue = DispatchQueue(label: "cala.app-menus", qos: .utility)
+    private let foreignData = ForeignDataAccess(log: log)
     private let lock = NSLock()
     private var files: [String: (stamp: [Date?], data: AppMenuData)] = [:]
     private var live: [pid_t: AppMenuData] = [:]
@@ -106,20 +107,20 @@ final class AppMenus {
     // MARK: Refresh
 
     /// Re-reads each provider's files whose modification date changed, on the background queue.
-    func refreshFiles(_ only: [String]? = nil) {
+    private func refreshFiles(opened bundleID: String? = nil) {
         guard running else { return }
-        let wanted = (only ?? ids()).filter { provider($0) != nil }
+        let wanted = (bundleID.map { [$0] } ?? ids()).filter { provider($0) != nil }
         guard !wanted.isEmpty else { return }
         queue.async { [weak self] in
             guard let self else { return }
             for id in Set(wanted) {
                 guard let provider = self.provider(id),
                       let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { continue }
-                let stamp = provider.sources(for: id).map { path in
-                    (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
-                }
-                if let cached = self.lock.withLock({ self.files[id] }), cached.stamp == stamp { continue }
-                let data = provider.load(bundleID: id, app: app)
+                let paths = provider.sources(for: id)
+                let reader = self.foreignData.reader(provider: id, paths: paths, explicitlyOpened: id == bundleID)
+                let stamp = paths.map(reader.modificationDate)
+                if reader.retryPaths.isEmpty, let cached = self.lock.withLock({ self.files[id] }), cached.stamp == stamp { continue }
+                let data = provider.load(bundleID: id, app: app, reader: reader)
                 self.lock.withLock { self.files[id] = (stamp, data) }
             }
         }
@@ -176,7 +177,7 @@ final class AppMenus {
         }
         // Read again after the menu, so the next one shows what changed meanwhile.
         DispatchQueue.main.async { [weak self] in
-            self?.refreshFiles([item.id])
+            self?.refreshFiles(opened: item.id)
             if let pid = item.pid, let app = NSRunningApplication(processIdentifier: pid) { self?.prefetch(app, delay: 0.5) }
         }
     }
@@ -342,8 +343,8 @@ struct ZedMenuProvider: AppMenuProvider {
 
     func sources(for bundleID: String) -> [String] { [db(bundleID), db(bundleID) + "-wal"] }
 
-    func load(bundleID: String, app: URL) -> AppMenuData {
-        AppMenuData(recents: AppMenus.recents(AppMenuSources.zedWorkspaces(db: db(bundleID)), app: app))
+    func load(bundleID: String, app: URL, reader: ForeignDataAccess.Reader) -> AppMenuData {
+        AppMenuData(recents: AppMenus.recents(AppMenuSources.zedWorkspaces(db: db(bundleID), reader: reader), app: app))
     }
 }
 
@@ -353,8 +354,8 @@ struct FinderMenuProvider: AppMenuProvider {
 
     func sources(for bundleID: String) -> [String] { [plist] }
 
-    func load(bundleID: String, app: URL) -> AppMenuData {
-        guard let data = FileManager.default.contents(atPath: plist) else { return AppMenuData() }
+    func load(bundleID: String, app: URL, reader: ForeignDataAccess.Reader) -> AppMenuData {
+        guard let data = reader.data(plist) else { return AppMenuData() }
         let folders = AppMenuSources.finderRecentFolders(plist: data).map { [$0.path] }
         return AppMenuData(recents: AppMenus.recents(folders, app: app))
     }
@@ -375,8 +376,8 @@ struct ChromiumMenuProvider: AppMenuProvider {
         Self.folders[bundleID].map { [AppMenus.support + $0 + "/Local State"] } ?? []
     }
 
-    func load(bundleID: String, app: URL) -> AppMenuData {
-        guard let path = sources(for: bundleID).first, let data = FileManager.default.contents(atPath: path) else { return AppMenuData() }
+    func load(bundleID: String, app: URL, reader: ForeignDataAccess.Reader) -> AppMenuData {
+        guard let path = sources(for: bundleID).first, let data = reader.data(path) else { return AppMenuData() }
         let profiles = AppMenuSources.chromiumProfiles(localState: data)
         // With a single profile "New Window" already covers it.
         guard profiles.count > 1 else { return AppMenuData() }
@@ -405,11 +406,14 @@ struct VSCodeMenuProvider: AppMenuProvider {
         return [b + "state.vscdb", b + "state.vscdb-wal", b + "storage.json"]
     }
 
-    func load(bundleID: String, app: URL) -> AppMenuData {
+    func load(bundleID: String, app: URL, reader: ForeignDataAccess.Reader) -> AppMenuData {
         let b = base(bundleID)
-        var urls = AppMenuSources.vscodeRecents(stateDB: b + "state.vscdb")
-        if urls.isEmpty, let data = FileManager.default.contents(atPath: b + "storage.json") {
-            urls = AppMenuSources.vscodeRecents(json: data)
+        let json = b + "storage.json"
+        var urls = AppMenuSources.vscodeRecents(stateDB: b + "state.vscdb", reader: reader)
+        if urls.isEmpty {
+            urls = reader.data(json).map(AppMenuSources.vscodeRecents(json:)) ?? []
+        } else if reader.retryPaths.contains(json) {
+            _ = reader.data(json)
         }
         return AppMenuData(recents: AppMenus.recents(urls.map { [$0.path] }, app: app))
     }
@@ -421,8 +425,8 @@ struct ObsidianMenuProvider: AppMenuProvider {
 
     func sources(for bundleID: String) -> [String] { [file] }
 
-    func load(bundleID: String, app: URL) -> AppMenuData {
-        guard let data = FileManager.default.contents(atPath: file) else { return AppMenuData() }
+    func load(bundleID: String, app: URL, reader: ForeignDataAccess.Reader) -> AppMenuData {
+        guard let data = reader.data(file) else { return AppMenuData() }
         let vaults = AppMenuSources.obsidianVaults(json: data).filter { FileManager.default.fileExists(atPath: $0.path) }
         let titles = AppMenuSources.labels(vaults.map { [$0.path] })
         let recents: [AppRecent] = zip(vaults, titles).compactMap { vault, title in

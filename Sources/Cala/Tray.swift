@@ -280,7 +280,7 @@ enum Users {
         switchAttempt = nil
     }
 
-    /// Ask loginwindow to show the target user's login screen, then verify that our session left the console.
+    /// Ask loginwindow to switch users, then verify that our session left the console.
     static func switchTo(_ name: String) {
         guard Thread.isMainThread else { DispatchQueue.main.async { switchTo(name) }; return }
         guard ModuleRegistry.shared.isRunning(.tray) else { return }
@@ -294,15 +294,38 @@ enum Users {
                     if switchAttempt === attempt { switchAttempt = nil }
                 }
             }
+            let pollInterval = 0.25
             func elapsed(_ start: ContinuousClock.Instant) -> Double {
                 let d = start.duration(to: .now).components
                 return Double(d.seconds) + Double(d.attoseconds) / 1e18
             }
             func unknown() { log("switch user: unknown, probably switched after delayed verification; not locking") }
-            func fail(_ reason: String, since start: ContinuousClock.Instant? = nil) {
+            func fail(_ reason: String, since start: ContinuousClock.Instant? = nil,
+                      recheckConsole: (() -> Bool?)? = nil) {
+                let consoleCheck: (started: ContinuousClock.Instant, onConsole: Bool?)?
+                if let start, let recheckConsole, !attempt.isCancelled, elapsed(start) <= 6 {
+                    consoleCheck = (.now, recheckConsole())
+                } else {
+                    consoleCheck = nil
+                }
                 DispatchQueue.main.async {
                     guard switchAttempt === attempt, !attempt.isCancelled, !switchSucceeded else { return }
                     if let start, elapsed(start) > 6 { unknown(); return }
+                    if let start, let consoleCheck {
+                        guard let onConsole = consoleCheck.onConsole else {
+                            log("switch user: login window outcome unknown; not locking")
+                            return
+                        }
+                        guard onConsole else {
+                            log("switch user: login window shown after \(String(format: "%.2f", elapsed(start))) s (late)")
+                            return
+                        }
+                        // The main queue may have been busy long enough for the session to change again.
+                        guard elapsed(consoleCheck.started) <= pollInterval else {
+                            log("switch user: login window outcome unknown; not locking")
+                            return
+                        }
+                    }
                     switchAttempt = nil // Consume this attempt before firing the fallback.
                     log("switch user: \(reason), locking instead")
                     lockScreen()
@@ -313,9 +336,6 @@ enum Users {
                 fail("login.framework unavailable"); return
             }
             defer { dlclose(login) }
-            guard let switchSym = dlsym(login, "SACSwitchToUser") else {
-                fail("SACSwitchToUser unavailable"); return
-            }
             guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW) else {
                 fail("SkyLight unavailable for verification"); return
             }
@@ -333,51 +353,86 @@ enum Users {
             }), let sid = own["kCGSSessionIDKey"] as? Int else {
                 fail("could not identify own console session"); return
             }
-
-            // ControlCenter passes an OD attribute dump: dsAttrTypeStandard keys, array values.
-            let wanted: [String] = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeGUID, kODAttributeTypeJPEGPhoto,
-                                   kODAttributeTypeNFSHomeDirectory, kODAttributeTypePassword, kODAttributeTypePrimaryGroupID,
-                                   kODAttributeTypeFullName, kODAttributeTypeRecordName, kODAttributeTypeRecordType,
-                                   kODAttributeTypeUniqueID, kODAttributeTypeUserShell]
-            var dict: [String: Any] = [:]
-            do {
-                let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes))
-                let record = try node.record(withRecordType: kODRecordTypeUsers, name: name, attributes: wanted)
-                for (key, value) in try record.recordDetails(forAttributes: wanted) {
-                    guard let key = key as? String, key.hasPrefix("dsAttrTypeStandard:"), value is NSArray else {
-                        fail("invalid OpenDirectory attribute"); return
-                    }
-                    dict[key] = value
-                }
-            } catch { fail("OpenDirectory lookup for \(name) failed: \(error)"); return }
-            guard let names = dict[kODAttributeTypeRecordName] as? [String],
-                  let first = names.first, !first.isEmpty, first == name else {
-                fail("invalid OpenDirectory RecordName for \(name)"); return
-            }
-            do {
-                _ = try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
-            } catch { fail("OpenDirectory record is not plist-serializable: \(error)"); return }
-
-            guard !attempt.isCancelled else { return }
-            let start = ContinuousClock.now
-            let result = unsafeBitCast(switchSym, to: SwitchFn.self)(dict as CFDictionary)
-            log("switch user: \(name) via SACSwitchToUser -> \(result)")
-            guard result == 0 else { fail("SACSwitchToUser rejected request"); return }
-            // Zero means accepted, not switched. A delayed wake may have missed the entire switch.
-            repeat {
-                Thread.sleep(forTimeInterval: 0.25)
-                guard !attempt.isCancelled else { return }
+            func ownOnConsole() -> Bool? {
                 let own = sessions().first { ($0["kCGSSessionIDKey"] as? Int) == sid }
-                if (own?["kCGSSessionOnConsoleKey"] as? Bool) == false {
-                    DispatchQueue.main.sync {
-                        if switchAttempt === attempt { switchSucceeded = true }
+                return own?["kCGSSessionOnConsoleKey"] as? Bool
+            }
+
+            func verifySwitch(since start: ContinuousClock.Instant, viaLoginWindow: Bool) {
+                // Zero means accepted, not switched. A delayed wake may have missed the entire switch.
+                repeat {
+                    Thread.sleep(forTimeInterval: pollInterval)
+                    guard !attempt.isCancelled else { return }
+                    if ownOnConsole() == false {
+                        DispatchQueue.main.sync {
+                            if switchAttempt === attempt { switchSucceeded = true }
+                        }
+                        let outcome = viaLoginWindow ? "login window shown" : "switched"
+                        log("switch user: \(outcome) after \(String(format: "%.2f", elapsed(start))) s")
+                        return
                     }
-                    log("switch user: switched after \(String(format: "%.2f", elapsed(start))) s")
+                    if elapsed(start) > 6 { unknown(); return }
+                } while elapsed(start) < 3
+                if viaLoginWindow {
+                    fail("login window not verified after 3 s (still on console)", since: start, recheckConsole: ownOnConsole)
+                } else {
+                    fail("switch not verified after 3 s (still on console or session data unavailable)", since: start)
+                }
+            }
+
+            let directOutcome: String
+            if let switchSym = dlsym(login, "SACSwitchToUser") {
+                // ControlCenter passes an OD attribute dump: dsAttrTypeStandard keys, array values.
+                let wanted: [String] = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeGUID, kODAttributeTypeJPEGPhoto,
+                                       kODAttributeTypeNFSHomeDirectory, kODAttributeTypePassword, kODAttributeTypePrimaryGroupID,
+                                       kODAttributeTypeFullName, kODAttributeTypeRecordName, kODAttributeTypeRecordType,
+                                       kODAttributeTypeUniqueID, kODAttributeTypeUserShell]
+                var dict: [String: Any] = [:]
+                do {
+                    let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes))
+                    let record = try node.record(withRecordType: kODRecordTypeUsers, name: name, attributes: wanted)
+                    for (key, value) in try record.recordDetails(forAttributes: wanted) {
+                        guard let key = key as? String, key.hasPrefix("dsAttrTypeStandard:"), value is NSArray else {
+                            fail("invalid OpenDirectory attribute"); return
+                        }
+                        dict[key] = value
+                    }
+                } catch { fail("OpenDirectory lookup for \(name) failed: \(error)"); return }
+                guard let names = dict[kODAttributeTypeRecordName] as? [String],
+                      let first = names.first, !first.isEmpty, first == name else {
+                    fail("invalid OpenDirectory RecordName for \(name)"); return
+                }
+                do {
+                    _ = try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
+                } catch { fail("OpenDirectory record is not plist-serializable: \(error)"); return }
+
+                guard !attempt.isCancelled else { return }
+                let start = ContinuousClock.now
+                let result = unsafeBitCast(switchSym, to: SwitchFn.self)(dict as CFDictionary)
+                directOutcome = "\(name) via SACSwitchToUser -> \(result)"
+                if result == 0 {
+                    log("switch user: \(directOutcome)")
+                    verifySwitch(since: start, viaLoginWindow: false)
                     return
                 }
-                if elapsed(start) > 6 { unknown(); return }
-            } while elapsed(start) < 3
-            fail("switch not verified after 3 s (still on console or session data unavailable)", since: start)
+            } else {
+                directOutcome = "\(name) via SACSwitchToUser -> unavailable"
+            }
+
+            guard let loginWindowSym = dlsym(login, "SACSwitchToLoginWindow") else {
+                fail("\(directOutcome); SACSwitchToLoginWindow unavailable"); return
+            }
+            guard !attempt.isCancelled else { return }
+            typealias LoginWindowFn = @convention(c) () -> Int32
+            let start = ContinuousClock.now
+            let result = unsafeBitCast(loginWindowSym, to: LoginWindowFn.self)()
+            let os = ProcessInfo.processInfo.operatingSystemVersion
+            log("switch user: \(directOutcome); falling back to SACSwitchToLoginWindow -> \(result) (macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion))")
+            guard result == 0 else {
+                fail("SACSwitchToLoginWindow rejected request (\(result))")
+                return
+            }
+            verifySwitch(since: start, viaLoginWindow: true)
         }
     }
 
