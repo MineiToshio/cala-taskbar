@@ -7,14 +7,14 @@ import subprocess
 
 site = Path(__file__).resolve().parents[1]
 design = site.parent / 'design'
-script = site / 'out/site.js'
+script = site / 'public/site.js'
 css = design / 'tokens.css'
 tokens = design / 'tokens.json'
 command = ['node', str(site / 'tests/verify-tokens.cjs'), sys.argv[1]]
 
 
 def rejects(name, fixtures, clue):
-    # Playwright serves the mutant JS to its page only. Export fixtures are disposable copies.
+    # Playwright substitutes the inline runtime in its document response only.
     with tempfile.TemporaryDirectory(prefix='cala-mutation-', dir=os.getenv('CALA_TEST_TMPDIR')) as directory:
         env = os.environ.copy()
         for path, mutant in fixtures.items():

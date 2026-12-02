@@ -103,8 +103,11 @@ async function main() {
       if (message.type() === 'error') errors.push(message.text());
     });
     if (process.env.CALA_MUTANT_SCRIPT) {
-      await page.route(new URL('/site.js', url).href, route =>
-        route.fulfill({ path: process.env.CALA_MUTANT_SCRIPT, contentType: 'text/javascript' }));
+      const markup = fs.readFileSync(path.join(__dirname, '../out/en/index.html'), 'utf8');
+      const mutant = fs.readFileSync(process.env.CALA_MUTANT_SCRIPT, 'utf8');
+      const html = markup.replace(/(<script id="cala-scene">)[\s\S]*?(<\/script>)/, (_, open, close) => open + mutant + close);
+      assert.notEqual(html, markup, 'the mutation replaces the inline scene runtime');
+      await page.route(url, route => route.fulfill({ body: html, contentType: 'text/html' }));
     }
     await page.goto(url);
     await page.waitForFunction(() => !!document.querySelector('[data-scene=hero] .native-bar'));

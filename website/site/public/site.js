@@ -839,11 +839,13 @@ class Display {
     return compact.slice(0,this.root.clientWidth >= 390 ? 3 : 2);
   }
   placement() { return this.privatePlacement || (['hero','tray','widgets','placement'].includes(this.name) ? trayPlacement : null); }
+  compactSetupBar() {
+    // Fit two reorderable apps at maximum icon size in the narrowest phone layouts.
+    return this.name === 'themes' && phoneLayout.matches && this.width < 390;
+  }
   visibleFaces() {
     // The widget sheet shows only the widget it is about (the clock is always there for Calendar).
     if (this.name === 'widgets') return this.catalogActive && this.catalogActive !== 'calendar' ? [this.catalogActive] : [];
-    // Leave room for two pinned apps to reorder in the compact Setup demo.
-    if (this.name === 'themes' && this.small) return ['system'];
     const placement = this.placement();
     if (placement) {
       if (!placement.trayOn) return [];
@@ -863,7 +865,8 @@ class Display {
       result.splice(0,result.length,...(this.name === 'widgets' ? ['system'] : []));
     }
     const ids = [...new Set([...this.faceOrder,...result,...this.added])];
-    return ids.filter(id => (result.includes(id) || this.added.includes(id)) && !this.hiddenFaces.includes(id) && !this.movedToMore?.includes(id));
+    const faces = ids.filter(id => (result.includes(id) || this.added.includes(id)) && !this.hiddenFaces.includes(id) && !this.movedToMore?.includes(id));
+    return this.compactSetupBar() ? faces.filter(id => id === 'system') : faces;
   }
   availableMore() {
     if (this.name === 'widgets') return [];
@@ -907,7 +910,7 @@ class Display {
         ${active?.app === id ? 'data-active' : ''}>${appImage(id)}${id === 'mailApp' && this.dockMailBadge ? `<sup class="mail-app-badge">${this.dockMailBadge}</sup>` : ''}</button>`;
     }).join('');
     const trayOn = this.placement()?.trayOn !== false;
-    const clockOn = trayOn && !(this.name === 'themes' && this.small);
+    const clockOn = trayOn && !this.compactSetupBar();
     this.nativeBar.innerHTML = `<div class="bar-leading"><button type="button" class="bar-start" data-action="start" aria-label="${a('startMenu')}">${icon('grid')}</button>${leading}</div><div class="bar-spacer"></div>
       <div class="bar-trailing">${trayOn && this.joinVisible() && !['tray','placement'].includes(this.name) && !sceneBars[this.name] ? this.joinFace() : ''}${this.availableMore().length ? this.face('more') : ''}
       ${this.visibleFaces().map(id => this.face(id)).join('')}${clockOn ? this.face('calendar') : ''}
@@ -3919,7 +3922,11 @@ for (const permission of document.querySelectorAll('.lower-switch')) {
   });
 }
 const platform = navigator.userAgentData?.platform || navigator.userAgent;
-document.querySelector('[data-mobile-copy]').hidden = /Mac/.test(platform) || !matchMedia('(pointer:coarse)').matches;
+const multiTouch = navigator.maxTouchPoints > 1;
+const mobileApple = /iPhone|iPad|iPod/.test(navigator.userAgent);
+const desktopMac = /Mac/i.test(platform) && !multiTouch && !mobileApple;
+const touchDevice = multiTouch || matchMedia('(pointer:coarse)').matches;
+document.querySelector('[data-mobile-copy]').hidden = desktopMac || !touchDevice;
 startDisplays();
 refreshFeatureLabels();
 followHash(true);

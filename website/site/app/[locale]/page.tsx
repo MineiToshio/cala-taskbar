@@ -39,7 +39,7 @@ export default async function Home({ params }: PageProps) {
 
   return (
     <>
-      <div suppressHydrationWarning dangerouslySetInnerHTML={{ __html: markup }} />
+      <div data-cala-markup="" suppressHydrationWarning dangerouslySetInnerHTML={{ __html: markup }} />
       <script id="cala-application" type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeScriptData(application) }} />
       <script id="cala-strings" type="application/json" dangerouslySetInnerHTML={{ __html: runtimeStrings }} />
       <script id="cala-head" type="application/json" dangerouslySetInnerHTML={{ __html: runtimeHead }} />

@@ -72,6 +72,8 @@ claim_prefixes = ('v10.', 'v11.', 'v12.')
 same = {'v11.demoTag', 'v11.keyTab', 'v12.content.files.dmg'}
 for key in en:
     assert isinstance(en[key], str) and isinstance(es[key], str), key
+    if key in legal | report_edits | report_faq:
+        assert en[key].strip() and es[key].strip(), f'Empty production string: {key}'
     assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', es[key])), key
     if key.startswith(claim_prefixes):
         assert f'`{key}`' in inventory, f'Missing claim evidence: {key}'

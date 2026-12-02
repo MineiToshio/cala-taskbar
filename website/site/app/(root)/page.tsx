@@ -8,6 +8,7 @@ export const metadata: Metadata = {
   alternates: { languages: alternateLanguages(homePaths) },
 };
 
+// Analytics treats this same-origin language hop as direct.
 const redirect = `
   let calaLocale;
   try { calaLocale = localStorage.getItem('cala-website-language'); } catch {}

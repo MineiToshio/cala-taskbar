@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { launch, run, watch } = require('./_v12lib.cjs');
+const { devices } = require(process.env.CALA_PLAYWRIGHT_MODULE);
 
 const base = process.argv[2];
 const origin = 'https://cala.pandatrack.app';
@@ -37,27 +38,67 @@ async function textResponse(page, url) {
 async function assertAnalytics(page) {
   const { analyticsScript } = await import('../src/posthog.mjs');
   const key = 'phc_cala_test';
-  const html = readFileSync(join(__dirname, '../out/en/index.html'), 'utf8')
-    .replace('<head>', () => '<head><script>' + analyticsScript(key) + '</script>');
-  const landing = base + '/en/?analytics-test';
+  const endpoint = '/ingest/i/v0/e/';
+  const suffix = '?analytics-test&email=sample%40example.invalid#private-fragment';
+  const landing = base + '/en/index.html' + suffix;
+  const early = base + '/en/' + suffix.replace('analytics-test', 'analytics-test=early');
+  const source = 'https://cala-referrer.example';
   const captured = [];
-  await page.route(landing, route => route.fulfill({ contentType: 'text/html', body: html }));
+  await page.route(/^https?:\/\/[^/]+\/(en|es)\/(?:index\.html)?\?analytics-test/, route => {
+    const requested = new URL(route.request().url());
+    const locale = requested.pathname.split('/')[1];
+    const html = readFileSync(join(__dirname, '../out', locale, 'index.html'), 'utf8')
+      .replace('<head>', () => '<head><script>' + analyticsScript(key) + '</script>')
+      .replace('<script id="cala-scene">', scene => requested.searchParams.get('analytics-test') === 'early'
+        ? '<script src="/analytics-test-gate.js"></script>' + scene : scene);
+    return route.fulfill({ contentType: 'text/html', body: html });
+  });
+  await page.route(source + '/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: `<a href="${base}/${suffix.replaceAll('&', '&amp;')}">Cala</a>`,
+  }));
   let releaseRuntime;
   const pending = new Promise(resolve => { releaseRuntime = resolve; });
-  await page.route(base + '/site.js', async route => {
+  await page.route(base + '/analytics-test-gate.js', async route => {
     await pending;
-    await route.fallback();
+    await route.fulfill({ contentType: 'text/javascript', body: '' });
   });
   await page.route(base + '/ingest/**', async route => {
-    assert.equal(route.request().url(), base + '/ingest/i/v0/e/');
-    assert.equal(route.request().method(), 'POST');
-    assert.equal(route.request().headers().cookie, undefined);
-    captured.push(route.request().postDataJSON());
+    const request = route.request();
+    captured.push({ url: request.url(), method: request.method(), headers: request.allHeaders(),
+      data: request.postDataJSON() });
     await route.fulfill({ json: { status: 1 } });
   });
+  const nextIngestion = () => page.waitForResponse(base + endpoint);
+  async function assertEvents(expected) {
+    assert.equal(captured.length, expected.length);
+    for (const [i, [locale, placement, referrer]] of expected.entries()) {
+      const { url, method, headers, data } = captured[i];
+      assert.equal(url, base + endpoint);
+      assert.equal(method, 'POST');
+      const actualHeaders = await headers;
+      assert.equal(actualHeaders.cookie, undefined);
+      assert.equal(actualHeaders.referer, undefined);
+      const pathname = paths.home[locale];
+      assert.equal(data.api_key, key);
+      assert.equal(data.distinct_id, captured[0].data.distinct_id);
+      assert.equal(data.event, placement ? 'download_clicked' : '$pageview');
+      assert.deepEqual(data.properties, {
+        $current_url: base + pathname,
+        $pathname: pathname,
+        $referrer: referrer,
+        $process_person_profile: false,
+        ...(placement && { locale, placement }),
+      });
+    }
+    captured.length = 0;
+  }
   try {
-    await page.goto(landing, { waitUntil: 'commit', referer: base + '/en/terms/' });
+    const earlyPageview = nextIngestion();
+    await page.goto(early, { waitUntil: 'commit', referer: base + '/en/terms/?ticket=private' });
     // The scene runtime is still blocked, so only the head listener can see this click.
+    const earlyDownload = page.waitForRequest(request =>
+      request.url() === base + endpoint && request.postDataJSON().event === 'download_clicked');
     const state = await page.locator('#intro [data-download]').evaluate(link => {
       const ready = !!document.querySelector('[data-scene=hero] .native-bar');
       link.click();
@@ -66,20 +107,32 @@ async function assertAnalytics(page) {
     });
     assert.deepEqual(state, {
       ready: false, writes: [], test: 'preserve',
-      requests: [{ keepalive: true, credentials: 'omit' }, { keepalive: true, credentials: 'omit' }],
+      requests: Array.from({ length: 2 }, () =>
+        ({ keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer' })),
     });
     // Leave immediately, before initialization and without waiting for ingestion.
     await page.goto(base + '/en/privacy/');
-    assert.deepEqual(captured.map(event => event.event), ['$pageview', 'download_clicked']);
-    for (const event of captured) {
-      assert.equal(event.api_key, key);
-      assert.equal(event.distinct_id, captured[0].distinct_id);
-      assert.equal(event.properties.$current_url, landing);
-      assert.equal(event.properties.$referrer, base + '/en/terms/');
-      assert.equal(event.properties.$process_person_profile, false);
+    await Promise.all([earlyPageview, earlyDownload]);
+    await assertEvents([['en', null, base], ['en', 'intro', base]]);
+
+    await Promise.all([nextIngestion(), page.goto(landing, { referer: source + '/private?ticket=secret' })]);
+    const matrix = [['en', null, source]];
+    for (const locale of ['en', 'es']) {
+      await page.locator('#language').selectOption(locale);
+      for (const section of ['intro', 'install']) {
+        const link = page.locator('#' + section + ' [data-download]');
+        await Promise.all([nextIngestion(), link.click()]);
+        matrix.push([locale, section, source]);
+      }
     }
-    assert.equal(captured[1].properties.locale, 'en');
-    assert.equal(captured[1].properties.placement, 'intro');
+    await assertEvents(matrix);
+
+    await page.goto(source + '/landing?private=1');
+    await Promise.all([nextIngestion(), page.getByRole('link', { name: 'Cala' }).click()]);
+    await page.waitForURL(base + '/es/' + suffix);
+    assert.equal(await page.evaluate(() => new URL(document.referrer).pathname), '/');
+    await assertEvents([['es', null, '$direct']]);
+    assert.deepEqual(await page.evaluate(() => window.storageWrites), []);
   } finally {
     releaseRuntime();
   }
@@ -147,11 +200,66 @@ async function assertPhoneControls(page) {
   }
 }
 
+async function assertCopyDevices() {
+  const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.1 Safari/605.1.15';
+  const ipad = devices['iPad (gen 7)'];
+  for (const [name, options, visible] of [
+    ['iPhone SE', devices['iPhone SE'], true],
+    ['iPad', ipad, true],
+    ['iPadOS desktop UA', { ...ipad, userAgent: mac, isMobile: false }, true],
+    ['Android', devices['Pixel 7'], true],
+    ['desktop Mac', { userAgent: mac, viewport: { width: 1440, height: 900 } }, false],
+  ]) {
+    const browser = await launch('chromium');
+    try {
+      const page = await browser.newPage({ ...options, reducedMotion: 'reduce' });
+      await page.addInitScript(desktopIpad => {
+        Object.defineProperty(navigator, 'userAgentData', { value: undefined });
+        if (desktopIpad) Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
+      }, name === 'iPadOS desktop UA');
+      await page.goto(base + '/es/');
+      assert.equal(await page.locator('[data-mobile-copy]').isVisible(), visible, name + ' Copy link');
+      assert.ok(await page.locator('#intro [data-download]').isVisible(), name + ' Download');
+    } finally {
+      await browser.close();
+    }
+  }
+}
+
+async function assertSetupBar(page) {
+  const faces = ['wifi', 'system', 'volume', 'battery', 'calendar'];
+  for (const [width, pins, expectedFaces] of [
+    [1440, 4, faces], [1024, 3, faces], [500, 3, faces],
+    [375, 2, ['system']], [320, 2, ['system']],
+  ]) {
+    await page.setViewportSize({ width, height: 812 });
+    await page.goto(base + '/en/?setup-width=' + width + '#setup');
+    const bar = page.locator('[data-scene=themes] .native-bar');
+    await bar.waitFor();
+    const visibleFaces = bar.locator('[data-face]');
+    assert.deepEqual(await visibleFaces.evaluateAll(nodes => nodes.map(node => node.dataset.face)), expectedFaces, width + ' px faces');
+    assert.equal(await bar.locator('.bar-app:not([hidden])').count(), pins, width + ' px pins');
+    if (width === 320) {
+      await bar.locator('[data-face=system]').click({ button: 'right' });
+      await page.locator('[data-scene=themes]').getByRole('menuitem', { name: 'Hide', exact: true }).click();
+      assert.equal(await visibleFaces.count(), 0, '320 px Hide removes System');
+    }
+  }
+}
+
 async function assertRootLanguage(page) {
   const config = require('../vercel.json');
   assert.ok(!config.redirects?.some(rule => rule.source === '/'));
+  assert.equal(config.framework, null);
+  assert.equal(config.buildCommand, 'npm run build');
+  assert.equal(config.installCommand, 'npm ci');
+  assert.equal(config.outputDirectory, 'out');
+  assert.equal(config.trailingSlash, undefined, 'Vercel must leave POST paths intact');
   assert.deepEqual(config.rewrites.map(rule => rule.source),
-    ['/ingest/static/:path*', '/ingest/array/:path*', '/ingest/:path*']);
+    ['/ingest/i/v0/e/', '/ingest/i/v0/e', '/ingest/static/:path*', '/ingest/array/:path*', '/ingest/:path*']);
+  for (const rule of config.rewrites.slice(0, 2)) {
+    assert.equal(rule.destination, 'https://us.i.posthog.com/i/v0/e/');
+  }
   await page.addInitScript(() => {
     if (location.pathname !== '/') return;
     const browser = new URLSearchParams(location.search).get('browser');
@@ -179,6 +287,7 @@ async function assertAlternates(page, localized) {
 }
 
 run(async () => {
+  await assertCopyDevices();
   const browser = await launch('chromium');
   try {
     // Use English system settings and an Android viewport for both routes.
@@ -204,7 +313,7 @@ run(async () => {
           permission: document.querySelector('#perm-sentence')?.textContent,
         };
       }, { once: true });
-      if (location.search === '?analytics-test') {
+      if (location.search.startsWith('?analytics-test')) {
         localStorage.setItem('test', 'preserve');
         window.storageWrites = [];
         window.analyticsRequests = [];
@@ -228,6 +337,7 @@ run(async () => {
           if (url.startsWith('/ingest/')) window.analyticsRequests.push({
             keepalive: options.keepalive,
             credentials: options.credentials,
+            referrerPolicy: options.referrerPolicy,
           });
           return fetchOriginal(url, options);
         };
@@ -365,11 +475,12 @@ run(async () => {
     assert.ok(files['robots.txt'].includes('Sitemap: ' + origin + '/sitemap.xml'));
     assert.ok(files['llms.txt'].includes(download));
     await assertPhoneControls(page);
+    await assertSetupBar(page);
     await assertRootLanguage(page);
     assert.deepEqual(analytics, []);
     await assertAnalytics(page);
     assert.deepEqual(errors, []);
-    console.log('Localized Back/Forward and head, first render at DOMContentLoaded, 375/320 px Calendar, hero actions and Setup reorder, storage-free early download keepalive and no-key traffic');
+    console.log('Localized head and history, first render at DOMContentLoaded, copy on iPhone/iPad/Android, Setup controls and Hide, EN/ES × Intro/Install downloads, storage-free keepalive and sanitized attribution');
   } finally {
     await browser.close();
   }

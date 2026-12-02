@@ -61,6 +61,7 @@ run() {
   fi
 }
 run verify-strings python3 tests/verify-strings.py
+run finalize-export node tests/finalize-export.cjs
 run performance node tests/performance.cjs "$base/en/" "$scratch/performance.json"
 run verify-tokens node tests/verify-tokens.cjs "$base/en/"
 run verify-mutations python3 tests/verify-mutations.py "$base/en/"

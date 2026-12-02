@@ -8,7 +8,9 @@ export type Locale = (typeof locales)[number];
 export type LegalPageKind = 'privacy' | 'terms';
 
 export const origin = 'https://cala.pandatrack.app';
-export const downloadUrl = 'https://github.com/MineiToshio/cala-taskbar/releases/latest';
+export const latestReleaseUrl = 'https://github.com/MineiToshio/cala-taskbar/releases/latest';
+// Append /download/Cala.dmg when releases publish a stable-name asset.
+export const downloadUrl = latestReleaseUrl;
 export const licenseUrl = 'https://github.com/MineiToshio/cala-taskbar/blob/HEAD/LICENSE';
 
 export const homePaths = { en: '/en/', es: '/es/' };

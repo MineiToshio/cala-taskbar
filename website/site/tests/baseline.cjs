@@ -69,7 +69,8 @@ run(async () => {
       assert.ok(fs.statSync(path.join(files, file)).isFile(), file);
       relative.add(file);
     }
-    assert.ok(relative.has('site.js'));
+    assert.equal(await page.locator('body > script#cala-scene:not([src])').count(), 1);
+    assert.ok(!relative.has('site.js'), 'the inline scene needs no separate request');
     assert.ok([...relative].some(file => file.startsWith('_next/static/') && file.endsWith('.css')));
     assert.ok([...relative].some(file => file.startsWith('app-icons/') && file.endsWith('.svg')));
     const resources = Object.fromEntries([...relative].map(file =>
