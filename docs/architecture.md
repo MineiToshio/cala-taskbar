@@ -39,10 +39,11 @@ Swift 5 language mode (`swift-tools-version: 5.9`), macOS 14+. SwiftPM executabl
 | `MailViews.swift` | Tray envelope, inbox panel with selection and older pages, reader with attachments and Quick Look, Settings → Integrations → Mail detail and the Keychain notice window |
 | `MailWebBody.swift` | Message body web view (no JavaScript, links to the browser, optional remote images, one shared non-persistent data store, prewarmed) |
 | `PanelPolicy.swift` | Pure rules for open tray panels vs. the auto-hiding bar (click outside / Esc closes; the owning bar stays visible) |
-| `Telemetry.swift` | Sentry envelope transport (no SDK): DSN from Info.plist, feedback and crash events with attachments |
-| `CrashSummary.swift` | Parses a macOS `.ips` crash report into a Sentry exception, stack frames and a grouping fingerprint |
+| `Telemetry.swift` | Builds Sentry envelopes on a worker using selected diagnostics and verbatim, user-entered feedback |
+| `DiagnosticReport.swift`, `ReportLog.swift` | Allowlisted report context and versioned activity records with fixed Google Tasks route templates |
+| `CrashReporter.swift`, `CrashSummary.swift` | Detects crashes, applies the reporting preference, and extracts selected exception details and the crashed stack from `.ips` files |
 | `Watchdog.swift` | Detached watcher script that reopens Cala after a crash; clean-exit marker, loop guard, `running.lock` |
-| `Feedback.swift` | Redaction, diagnostics text, crash-report detection at launch and the "Reportar un problema" window |
+| `Feedback.swift` | Crash prompt and the "Reportar un problema" window, including a preview of the selected report |
 | `SystemAdvice.swift` | Status cards and notes, plus AppKit actions for quitting or activating an app and opening Activity Monitor |
 | `RestartAdvisor.swift` | Uptime and pending-update reading, restart advice state and snoozing, reasons page and Finder restart action |
 | `Cleanup.swift` | "Limpiar espacio" window: git worktree discovery and safety checks (`/usr/bin/git`, `lsof`), cache emptying, confirmation and removal |
@@ -249,6 +250,7 @@ The check executables live outside the SwiftPM app target. `scripts/release.sh` 
 | `scripts/check-modules.sh` | Foundation-only module plan, migration, ordering, permissions and welcome choices (`Checks/Modules`) |
 | `scripts/check-docker.sh` | Foundation-only Docker discovery, API models, HTTP and event framing, crash rules and shell quoting. Use `--transport` for a local test socket and `--live` for read-only ping and container-list requests through the app client. |
 | `scripts/check-tasks.sh` | Foundation-only Google Tasks due days, labels, ordering, JSON, OAuth URL and bodies, loopback parser, requests and HTTP outcomes (`Checks/Tasks`) |
+| `scripts/check-report-redaction.sh` | Structured diagnostics, scrubber performance and final manual and crash envelopes through a fake transport (`Checks/ReportRedaction`) |
 | `scripts/check-settings.sh` | 67 serialized keys (48 Settings, 5 elsewhere in the UI, 14 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
 | `scripts/check-statusline.sh` | Claude settings ownership, backups and concurrent edit handling (`Checks/ClaudeStatusLine`) |
 | `scripts/check-update.sh` | Build comparisons, relaunch blockers and login-item migration (`Checks/Update`) |
@@ -272,6 +274,8 @@ Caller check, before the request is read. Mandatory in every mode (any failure g
 
 ## Debug log
 `~/Library/Application Support/Cala/debug.log` records the `modules:` and `module …:` lines, `zones:` lines (layouts loaded, tap state, snaps, ignored drags), clicks (app, window count, trust state), close attempts, show-desktop passes and diagnostics, without window titles or window dumps. Writes are serialized on a dedicated queue; when the existing file exceeds 1,000,000 bytes it rotates to `debug.log.1`, replacing the previous backup.
+
+Reports read up to 256 KiB of versioned launch and Tasks request records from `report-log.jsonl`. Requests record the method, a fixed route template and numeric results. Crash reports include the recent records at or before the crash and selected `.ips` fields. The envelope builder scrubs automatic fields for credentials, Google identifiers and email addresses before adding the reporter's text and optional contact address.
 
 ## Reopen behavior
 `applicationShouldHandleReopen` opens the Settings window, so launching the app again (Spotlight, Launchpad) while it runs gives access to the settings and the Quit button.

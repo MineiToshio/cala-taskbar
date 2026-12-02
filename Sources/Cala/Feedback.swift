@@ -1,210 +1,47 @@
 import SwiftUI
 import AppKit
-import ApplicationServices
-import CoreGraphics
-import EventKit
-import UniformTypeIdentifiers
 
-// MARK: - Redaction
-
-/// Everything that leaves the Mac goes through here first: home folder, user names, host name and e-mail addresses
-/// are replaced, and the user always sees the redacted text before sending it.
-enum Redactor {
-    static func clean(_ text: String) -> String {
-        var t = text
-        let home = NSHomeDirectory(), user = NSUserName(), host = ProcessInfo.processInfo.hostName
-        t = t.replacingOccurrences(of: home, with: "~")
-        let shortHost = host.replacingOccurrences(of: ".local", with: "")
-        if shortHost.count > 2 { t = t.replacingOccurrences(of: shortHost, with: "<host>", options: .caseInsensitive) }
-        if user.count > 2 { t = t.replacingOccurrences(of: user, with: "<user>") }
-        // Any other account under /Users (except Shared).
-        if let r = try? NSRegularExpression(pattern: #"/Users/(?!Shared\b|<user>)[^/\s"']+"#) {
-            t = r.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: "/Users/<user>")
-        }
-        if let r = try? NSRegularExpression(pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#) {
-            t = r.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: "<email>")
-        }
-        return t
+private extension DiagnosticReport.Settings {
+    init(_ config: Config) {
+        self.init(autoHide: config.autoHide, hideNativeDock: config.hideNativeDock, hideMenuBar: config.hideMenuBar,
+                  switcher: config.switcherEnabled, usage: config.usageEnabled, calendar: config.calendarEnabled,
+                  pinnedApps: config.pinned.count, trayBar: config.barTrayIDs.count, trayMore: config.moreTrayIDs.count)
     }
 }
 
-// MARK: - Diagnostics
-
-enum DiagnosticReport {
-    private static func sysctl(_ name: String) -> String {
-        var size = 0
-        sysctlbyname(name, nil, &size, nil, 0)
-        guard size > 0 else { return "?" }
-        var buffer = [CChar](repeating: 0, count: size)
-        sysctlbyname(name, &buffer, &size, nil, 0)
-        return String(cString: buffer)
-    }
-
-    static var calendarStatus: String {
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess: return "granted"
-        case .writeOnly: return "write-only"
-        case .denied: return "denied"
-        case .restricted: return "restricted"
-        case .notDetermined: return "not asked"
-        @unknown default: return "unknown"
-        }
-    }
-
-    /// Structured context sent with the report (also printed in the preview).
-    static func context(_ config: Config) -> [String: Any] {
-        let os = ProcessInfo.processInfo.operatingSystemVersionString
-        return [
-            "app": ["version": Telemetry.appVersion(), "build": Telemetry.appBuild()],
-            "os": ["name": "macOS", "version": os],
-            "device": ["model": sysctl("hw.model"), "arch": sysctl("hw.machine"),
-                       "memory_gb": Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)],
-            "locale": ["identifier": Locale.current.identifier],
-            "displays": ["count": NSScreen.screens.count],
-            "permissions": ["accessibility": AXIsProcessTrusted(), "screen_recording": CGPreflightScreenCaptureAccess(), "calendar": calendarStatus],
-            "settings": [
-                "autoHide": config.autoHide, "theme": config.theme, "hideNativeDock": config.hideNativeDock,
-                "hideMenuBar": config.hideMenuBar, "switcher": config.switcherEnabled, "usage": config.usageEnabled,
-                "calendar": config.calendarEnabled, "pinnedApps": config.pinned.count,
-                "trayBar": config.barTrayIDs.count, "trayMore": config.moreTrayIDs.count,
-            ] as [String: Any],
-        ]
-    }
-
-    private static let stampFormat: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
-        return f
-    }()
-
-    /// Last log lines, optionally only those written at or before `date` (what happened just before a crash).
-    static func logLines(count: Int, before date: Date? = nil) -> [String] {
-        let url = AppPaths.supportDirectory.appendingPathComponent("debug.log")
-        guard let h = try? FileHandle(forReadingFrom: url) else { return [] }
-        defer { try? h.close() }
-        let size = (try? h.seekToEnd()) ?? 0
-        try? h.seek(toOffset: size > 262_144 ? size - 262_144 : 0)
-        let data = (try? h.readToEnd()) ?? Data()
-        var lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-        if let date {
-            lines = lines.filter { line in
-                guard line.count > 25, let t = stampFormat.date(from: String(line.prefix(25))) else { return false }
-                return t <= date.addingTimeInterval(1)
-            }
-        }
-        return Array(lines.suffix(count))
-    }
-
-    static func logTail(lines count: Int = 150, before date: Date? = nil) -> String {
-        let lines = logLines(count: count, before: date)
-        return lines.isEmpty ? "(no log)" : lines.joined(separator: "\n")
-    }
-
-    /// The last few things Cala did before a crash, as plain text for the report and for Sentry's context panel.
-    static func activity(before date: Date) -> String {
-        Redactor.clean(logLines(count: 12, before: date).joined(separator: "\n"))
-    }
-
-    /// The exact text that is attached to a report, already redacted.
-    static func text(config: Config, before date: Date? = nil) -> String {
-        let c = context(config)
-        func part(_ key: String) -> [String: Any] { c[key] as? [String: Any] ?? [:] }
-        let app = part("app"), os = part("os"), device = part("device"), perms = part("permissions"), settings = part("settings")
-        func list(_ d: [String: Any]) -> String { d.keys.sorted().map { "\($0)=\(d[$0] ?? "")" }.joined(separator: ", ") }
-        let body = """
-        Cala \(app["version"] ?? "?") (build \(app["build"] ?? "?"))
-        macOS \(os["version"] ?? "?")
-        Mac: \(device["model"] ?? "?") \(device["arch"] ?? "?"), \(device["memory_gb"] ?? "?") GB RAM
-        Locale: \(part("locale")["identifier"] ?? "?") · Displays: \(part("displays")["count"] ?? "?")
-        Permissions: \(list(perms))
-        Settings: \(list(settings))
-        Tray bar: \(config.barTrayIDs.map { $0.replacingOccurrences(of: "__t_", with: "") }.joined(separator: ", "))
-        Tray ^: \(config.moreTrayIDs.map { $0.replacingOccurrences(of: "__t_", with: "") }.joined(separator: ", "))
-
-        --- \(date == nil ? "Last log lines" : "Log lines up to the crash") ---
-        \(logTail(before: date))
-        """
-        return Redactor.clean(body)
-    }
-}
-
-// MARK: - Crash reports
-
-enum CrashReporter {
-    private static let seenKey = "crashLastSeen"
-    private static var directory: URL { URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/DiagnosticReports") }
-
-    struct Crash {
-        let file: URL
-        let date: Date
-        /// Redacted and capped, so it is safe to show and send.
-        let text: String
-    }
-
-    /// The newest Cala crash report written since the last time this was checked. The first run only records "now",
-    /// so old reports from before the feature existed are never offered.
-    static func pending() -> Crash? {
-        let defaults = UserDefaults.standard
-        guard defaults.object(forKey: seenKey) != nil else { defaults.set(Date().timeIntervalSince1970, forKey: seenKey); return nil }
-        let seen = Date(timeIntervalSince1970: defaults.double(forKey: seenKey))
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        let candidates = names.filter { $0.hasPrefix("Cala") && ($0.hasSuffix(".ips") || $0.hasSuffix(".crash")) }.compactMap { name -> (URL, Date)? in
-            let url = directory.appendingPathComponent(name)
-            // Half a second of tolerance: the saved date goes through a Double and comes back a hair different, and a plain
-            // ">" then offered the very same report again at every launch.
-            guard let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, date.timeIntervalSince(seen) > 0.5 else { return nil }
-            return (url, date)
-        }
-        guard let newest = candidates.max(by: { $0.1 < $1.1 }), let raw = try? String(contentsOf: newest.0, encoding: .utf8) else { return nil }
-        let capped = raw.count > 150_000 ? String(raw.prefix(150_000)) + "\n…(truncated)" : raw
-        return Crash(file: newest.0, date: newest.1, text: Redactor.clean(capped))
-    }
-
-    static func markSeen(_ crash: Crash) {
-        UserDefaults.standard.set(crash.date.timeIntervalSince1970, forKey: seenKey)
-    }
-
-    /// At launch: depending on the user's setting, ask, send silently, or do nothing.
+extension CrashReporter {
+    /// After a relaunch the .ips may take a few seconds to appear.
     static func checkAtLaunch(store: ConfigStore) {
-        // After an automatic relaunch the crash report may not exist yet (macOS writes it a few seconds after the crash),
-        // so when the previous run ended abnormally keep looking for up to 90 s.
         let attempts = Watchdog.previousRunEnded ? 30 : 1
         func attempt(_ n: Int) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + (n == 0 ? 6 : 3)) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + (n == 0 ? 6 : 3)) {
                 guard let crash = pending() else { if n + 1 < attempts { attempt(n + 1) }; return }
-                handle(crash, store: store)
+                markSeen(crash)
+                DispatchQueue.main.async {
+                    let config = store.config
+                    handle(crash, mode: config.crashReports, ask: offer) { crash in
+                        guard Telemetry.isConfigured else { return }
+                        Telemetry.prepare(settings: .init(config), displays: NSScreen.screens.count, crash: crash) { report in
+                            Telemetry.send(kind: .crash, message: "", email: "", report: report) { out in
+                                log("feedback: crash report auto-sent ok=\(out.ok)")
+                            }
+                        }
+                    }
+                }
             }
         }
         attempt(0)
     }
 
-    private static func handle(_ crash: Crash, store: ConfigStore) {
-        markSeen(crash)
-        log("crash: offering the report \(crash.file.lastPathComponent) (mode \(store.config.crashReports))")
-        do {
-            switch store.config.crashReports {
-            case "never": return
-            case "auto":
-                guard Telemetry.isConfigured else { return }
-                var ctx = DiagnosticReport.context(store.config)
-                ctx["activity_before_crash"] = ["log": DiagnosticReport.activity(before: crash.date)]
-                Telemetry.send(kind: .crash, message: "Cala closed unexpectedly", email: nil, tags: [:], contexts: ctx,
-                               attachments: [.init(filename: "crash.ips", text: crash.text), .init(filename: "diagnostics.txt", text: DiagnosticReport.text(config: store.config, before: crash.date))],
-                               extras: CrashSummary.payload(crash.text)) { out in
-                    log("feedback: crash report auto-sent ok=\(out.ok)")
-                }
-            default:
-                let alert = NSAlert()
-                alert.alertStyle = .informational
-                alert.messageText = tx("Cala closed unexpectedly last time", "Cala se cerró inesperadamente la última vez")
-                alert.informativeText = tx("Want to help fix it by sending a report? You will see exactly what is sent first and can cancel. It does not include your files, windows or passwords.", "¿Quieres ayudar a arreglarlo enviando un informe? Antes verás exactamente qué se envía y podrás cancelar. No incluye tus archivos, ventanas ni contraseñas.")
-                alert.addButton(withTitle: tx("Review and send…", "Ver y enviar…"))
-                alert.addButton(withTitle: tx("Don't send", "No enviar"))
-                NSApp.activate(ignoringOtherApps: true)
-                if alert.runModal() == .alertFirstButtonReturn { FeedbackWindowController.shared.show(crash: crash) }
-            }
-        }
+    private static func offer(_ crash: Crash) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = tx("Cala closed unexpectedly last time", "Cala se cerró inesperadamente la última vez")
+        alert.informativeText = tx("Want to help fix it by sending a report? You will see exactly what is sent first and can cancel. It does not include your files, windows or passwords.", "¿Quieres ayudar a arreglarlo enviando un informe? Antes verás exactamente qué se envía y podrás cancelar. No incluye tus archivos, ventanas ni contraseñas.")
+        alert.addButton(withTitle: tx("Review and send…", "Ver y enviar…"))
+        alert.addButton(withTitle: tx("Don't send", "No enviar"))
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn { FeedbackWindowController.shared.show(crash: crash) }
     }
 }
 
@@ -242,37 +79,25 @@ struct FeedbackView: View {
     init(crash: CrashReporter.Crash?, close: @escaping () -> Void) {
         self.crash = crash
         self.close = close
-        let text = DiagnosticReport.text(config: ConfigStore.shared.config, before: crash?.date)
-        _preview = State(initialValue: text)
-        log("feedback: diagnostics prepared (\(text.count) characters)")
     }
+
     @State private var kind: Telemetry.Kind = .problem
     @State private var message = ""
     @State private var email = ""
     @State private var includeDiagnostics = true
-    /// The redacted diagnostics, built once when the window opens (it was filled in onAppear, which left it empty
-    /// in the preview sheet).
-    @State private var preview: String
+    @State private var report: DiagnosticReport?
+    @State private var preparing = false
     @State private var showPreview = false
     @State private var status = ""
     @State private var sending = false
     @State private var sent = false
     @State private var copied = false
 
-    private var config: Config { ConfigStore.shared.config }
     private var effectiveKind: Telemetry.Kind { crash != nil ? .crash : kind }
-
-    private var attachments: [Telemetry.Attachment] {
-        var out: [Telemetry.Attachment] = []
-        if let crash { out.append(.init(filename: "crash.ips", text: crash.text)) }
-        if includeDiagnostics || crash != nil { out.append(.init(filename: "diagnostics.txt", text: preview)) }
-        return out
-    }
-    private var fullText: String {
-        let head = "[\(effectiveKind.rawValue)] \(message)" + (email.isEmpty ? "" : "\nContact: \(email)")
-        return head + attachments.map { "\n\n=== \($0.filename) ===\n\($0.text)" }.joined()
-    }
-    private var canSend: Bool { !sending && !sent && (crash != nil || message.trimmingCharacters(in: .whitespacesAndNewlines).count >= 10) }
+    private var selectedReport: DiagnosticReport? { includeDiagnostics || crash != nil ? report : nil }
+    private var reportReady: Bool { report != nil || (crash == nil && !includeDiagnostics) }
+    private var fullText: String { Telemetry.preview(kind: effectiveKind, message: message, email: email, report: selectedReport) }
+    private var canSend: Bool { reportReady && !sending && !sent && (crash != nil || message.trimmingCharacters(in: .whitespacesAndNewlines).count >= 10) }
 
     private var fields: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -326,6 +151,7 @@ struct FeedbackView: View {
                     .font(.system(size: 12, weight: .medium))
             }
             .buttonStyle(.link)
+            .disabled(!reportReady)
             .sheet(isPresented: $showPreview) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(tx("What is sent", "Lo que se envía")).font(.system(size: 15, weight: .semibold))
@@ -342,7 +168,7 @@ struct FeedbackView: View {
                 .padding(20)
                 .frame(width: 520, height: 420)
             }
-            Text(tx("Your home folder, user name, Mac name and email addresses are removed from the technical text. Your window titles, files and credentials are not sent.", "Se quitan tu carpeta personal, tu nombre de usuario, el nombre del Mac y las direcciones de correo del texto técnico. No se envían los títulos de tus ventanas, tus archivos ni tus credenciales."))
+            Text(tx("Technical information includes selected app activity and crash details. Your message and optional contact address are included as written.", "La información técnica incluye actividad seleccionada de la app y detalles del fallo. El mensaje y el correo de contacto opcional se incluyen tal como los escribas."))
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !status.isEmpty { Text(status).font(.system(size: 12)).foregroundStyle(sent ? Color.green : StatusColor.color(.attention)).fixedSize(horizontal: false, vertical: true) }
             HStack {
@@ -353,6 +179,7 @@ struct FeedbackView: View {
                     NSPasteboard.general.setString(fullText, forType: .string)
                     copied = true
                 }
+                .disabled(!reportReady)
                 .help(tx("Copies exactly what would be sent, so you can paste it anywhere.", "Copia exactamente lo que se enviaría, para pegarlo donde quieras."))
                 if crash == nil && !sent && !sending && message.trimmingCharacters(in: .whitespacesAndNewlines).count < 10 && Telemetry.isConfigured {
                     Text(tx("Write at least a short sentence to send.", "Escribe al menos una frase corta para enviar."))
@@ -369,18 +196,19 @@ struct FeedbackView: View {
         }
         .padding(22)
         .frame(width: 560)
-
+        .onAppear {
+            guard !preparing, report == nil else { return }
+            preparing = true
+            Telemetry.prepare(settings: .init(ConfigStore.shared.config), displays: NSScreen.screens.count, crash: crash) { report in
+                self.report = report
+                preparing = false
+            }
+        }
     }
 
     private func send() {
         sending = true; status = ""
-        let note = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let text = note.isEmpty ? (crash != nil ? "Cala closed unexpectedly" : "(sin descripción)") : Redactor.clean(note)
-        var ctx = DiagnosticReport.context(config)
-        if let crash { ctx["activity_before_crash"] = ["log": DiagnosticReport.activity(before: crash.date)] }
-        Telemetry.send(kind: effectiveKind, message: text, email: email.trimmingCharacters(in: .whitespaces), tags: [:],
-                       contexts: ctx, attachments: attachments,
-                       extras: crash.map { CrashSummary.payload($0.text) } ?? [:]) { out in
+        Telemetry.send(kind: effectiveKind, message: message, email: email, report: selectedReport) { out in
             sending = false
             sent = out.ok
             status = out.ok ? tx("Sent. Thank you! This helps improve Cala.", "Enviado. ¡Gracias! Esto ayuda a mejorar Cala.") : tx("Could not send (\(out.detail)). Check your connection and try again.", "No se pudo enviar (\(out.detail)). Revisa tu conexión e inténtalo de nuevo.")

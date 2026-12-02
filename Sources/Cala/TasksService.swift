@@ -162,7 +162,7 @@ final class TasksService: ObservableObject {
                 SettingsWindowController.shared.show(detail: .tasks)
                 refresh(force: true)
             } catch {
-                log("tasks: sign-in failed \(error)")
+                log("tasks: sign-in failed \(error as? TasksError ?? .signInFailed)")
                 phase = email == nil ? .disconnected : previous
                 connectError = (error as? TasksError)?.message ?? TasksError.signInFailed.message
             }
@@ -504,7 +504,7 @@ final class TasksService: ObservableObject {
     }
 
     private func report(_ error: Error, _ message: String?) {
-        log("tasks: \(error)")
+        log("tasks: \(error as? TasksError ?? .offline)")
         guard email != nil else { return } // Disconnected meanwhile: nothing to say.
         if case TasksError.needsSignIn = error {
             phase = .needsSignIn
@@ -526,7 +526,7 @@ final class TasksService: ObservableObject {
     private func call<T: Decodable>(_ request: URLRequest) async throws -> T {
         let data = try await authorized(request)
         do { return try JSONDecoder().decode(T.self, from: data) } catch {
-            log("tasks: decode \(T.self) failed: \(error)")
+            log("tasks: decode \(T.self) failed")
             throw TasksError.badResponse
         }
     }
@@ -542,12 +542,22 @@ final class TasksService: ObservableObject {
         request.timeoutInterval = 20
         let data: Data, response: URLResponse
         let started = Date()
+        let route = ReportLog.Route(request: request)
+        let method = ReportLog.Method(rawValue: request.httpMethod ?? "GET")
+        func record(status: Int? = nil, bytes: Int? = nil, errorCode: Int? = nil) {
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            if let route, let method {
+                ReportLog.record(.tasks(method: method, route: route, status: status, durationMS: ms, bytes: bytes, errorCode: errorCode))
+            }
+            let result = errorCode.map { "failed code=\($0)" } ?? "status=\(status ?? 0) bytes=\(bytes ?? 0)"
+            log("tasks: \(method?.rawValue ?? "unknown") \(route?.rawValue ?? "unknown") \(result) \(ms) ms")
+        }
         do { (data, response) = try await URLSession.shared.data(for: request) } catch {
-            log("tasks: \(request.httpMethod ?? "GET") \(request.url?.path ?? "") failed \(error.localizedDescription)")
+            record(errorCode: (error as NSError).code)
             throw TasksError.offline
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        log("tasks: \(request.httpMethod ?? "GET") \(request.url?.path ?? "") \(status) \(Int(Date().timeIntervalSince(started) * 1000)) ms \(data.count) B")
+        record(status: status, bytes: data.count)
         switch TasksHTTPOutcome.of(status: status, body: data) {
         case .ok: return data
         case .unauthorized:
@@ -558,7 +568,6 @@ final class TasksService: ObservableObject {
         case .rateLimited: throw TasksError.rateLimited
         case .missingScope: throw TasksError.missingScope
         case .failed(let code):
-            log("tasks: HTTP \(code) \(String(decoding: data.prefix(300), as: UTF8.self).replacingOccurrences(of: "\n", with: " "))")
             throw TasksError.server(code)
         }
     }
@@ -661,7 +670,7 @@ final class TasksService: ObservableObject {
             try FileManager.default.createDirectory(at: AppPaths.supportDirectory, withIntermediateDirectories: true)
             try JSONEncoder().encode(saved).write(to: Self.stateURL, options: .atomic)
         } catch {
-            log("tasks: could not save state \(error)")
+            log("tasks: could not save state code=\((error as NSError).code)")
         }
     }
 }

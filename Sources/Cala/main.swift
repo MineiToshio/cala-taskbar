@@ -83,7 +83,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let modules = registry.launch(onboardingCompleted: OnboardingWindowController.completed,
                                       onboardingPending: OnboardingWindowController.pending, axTrusted: axTrusted)
         DispatchQueue.global(qos: .utility).async {
-            log("launch: version=\(Telemetry.appVersion()) accessibility=\(axTrusted) screenRecording=\(CGPreflightScreenCaptureAccess())")
+            let screenRecording = CGPreflightScreenCaptureAccess()
+            log("launch: version=\(Telemetry.appVersion()) accessibility=\(axTrusted) screenRecording=\(screenRecording)")
+            ReportLog.record(.launch(accessibility: axTrusted, screenRecording: screenRecording))
         }
         UpdateService.shared.start(store: store)
         UsageService.shared.finishStatusLineCleanup(config: store.config)

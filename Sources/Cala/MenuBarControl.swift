@@ -270,7 +270,7 @@ enum MenuBarDiagnostics {
             guard AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &kids) == .success, let list = kids as? [AXUIElement] else { continue }
             for item in list {
                 let x = point(item, kAXPositionAttribute).map { String(Int($0.x)) } ?? "?"
-                log("menubar-extra: x=\(x) app=\(app.localizedName ?? "?") (\(app.bundleIdentifier ?? "?")) title=\(string(item, kAXTitleAttribute)) desc=\(string(item, kAXDescriptionAttribute)) id=\(string(item, "AXIdentifier"))")
+                log("menubar-extra: x=\(x) app=\(app.localizedName ?? "?") (\(app.bundleIdentifier ?? "?"))")
                 found += 1
             }
         }

@@ -175,7 +175,9 @@ Los permisos quedan listados en *Ajustes del Sistema → Privacidad y seguridad*
 
 ## Privacidad
 
-Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores, Tareas se sincroniza con Google y Cala puede buscar actualizaciones en GitHub. *Reportar un problema* te permite previsualizar el mensaje, el correo de contacto opcional y los adjuntos de texto. Cala quita tu carpeta personal, tu nombre de usuario, el nombre del Mac y las direcciones de correo del texto técnico. Al enviar desde Cala, el informe también incluye contexto estructurado, como la versión de macOS, el modelo del Mac y el estado de los permisos. Si la versión que descargaste no tiene envío configurado, puedes **copiar el informe** y pegarlo en un [issue](https://github.com/MineiToshio/cala-taskbar/issues).
+Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores, Tareas se sincroniza con Google y Cala puede buscar actualizaciones en GitHub.
+
+*Reportar un problema* muestra el mensaje, el correo de contacto opcional y la información técnica que elijas incluir. Tu mensaje y correo se envían tal como aparecen en la vista previa. Si Cala se cierra inesperadamente, por defecto te pregunta antes de enviar un resumen con detalles seleccionados del fallo y actividad estructurada reciente. La información técnica no incluye datos de Google Tasks ni de Calendar. Si tu versión no permite el envío, puedes **copiar el informe** y pegarlo en un [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 
 **Correo:** las contraseñas de aplicación se guardan en el Llavero de macOS (servicio "Cala Mail") y Cala usa el servidor IMAP de tu proveedor para descargar correo y sincronizar acciones como marcar un mensaje como leído. Cala también puede cargar imágenes remotas. Puedes revocar el acceso cuando quieras borrando la contraseña de aplicación en tu cuenta de Google, Apple o Yahoo.
 

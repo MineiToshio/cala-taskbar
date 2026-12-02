@@ -175,7 +175,9 @@ Permissions stay listed in *System Settings → Privacy & Security*; you can rem
 
 ## Privacy
 
-Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers, Tasks syncs with Google, and Cala can check GitHub for updates. *Report a problem* previews the message, optional contact email and any text attachments. Cala redacts your home folder, user name, Mac name and email addresses from technical text. When sending through Cala, the report also includes structured context such as macOS version, Mac model and permission status. If the version you downloaded has no reporting destination set up, you can **copy the report** and paste it in an [issue](https://github.com/MineiToshio/cala-taskbar/issues).
+Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers, Tasks syncs with Google, and Cala can check GitHub for updates.
+
+*Report a problem* shows your message, optional contact email and any technical details you choose to include. Your message and email are sent as previewed. After a crash, Cala asks by default before sending a summary with selected crash details and recent structured activity. The technical details contain no Google Tasks or Calendar data. If sending is unavailable in your build, you can **copy the report** and paste it in an [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 
 **Mail:** app passwords are stored in the macOS Keychain (service "Cala Mail"), and Cala uses your provider’s IMAP server to download mail and sync actions like marking a message as read. Cala can also load remote images. You can revoke access at any time by deleting the app password in your Google, Apple or Yahoo account.
 

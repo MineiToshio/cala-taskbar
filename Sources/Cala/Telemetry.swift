@@ -4,24 +4,19 @@ import Foundation
 /// nothing is sent unless the user presses Send (or chose "send crash reports automatically").
 /// The DSN is not stored in the repository: `build.sh` writes it into the app's Info.plist from `CALA_SENTRY_DSN`.
 enum Telemetry {
-    struct Attachment {
-        let filename: String
-        let text: String
-    }
     enum Kind: String { case problem, suggestion, other, crash }
     struct Outcome {
         let ok: Bool
         let detail: String
     }
+    typealias Transport = (URLRequest, @escaping (Outcome) -> Void) -> Void
 
-    /// Only for tests: points the transport at a local server.
-    static var dsnOverride: String?
     static var dsn: String? {
-        if let dsnOverride { return dsnOverride }
         let value = Bundle.main.object(forInfoDictionaryKey: "CalaSentryDSN") as? String
         return value?.isEmpty == false ? value : nil
     }
     static var isConfigured: Bool { dsn.flatMap(endpoint) != nil }
+    private static let worker = DispatchQueue(label: "Cala.telemetry", qos: .utility)
 
     /// `https://<key>@<host>/<project>` -> `https://<host>/api/<project>/envelope/`
     static func endpoint(for dsn: String) -> URL? {
@@ -44,60 +39,82 @@ enum Telemetry {
         (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
     }
 
-    /// Builds the envelope: a header line, then each item as a header line plus its payload.
-    static func envelope(dsn: String, kind: Kind, message: String, email: String?, tags: [String: String],
-                         contexts: [String: Any], attachments: [Attachment], extras: [String: Any] = [:], now: Date = Date(), eventID: String = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()) -> Data {
-        var body = Data()
-        func line(_ d: Data) { body.append(d); body.append(10) }
+    /// Only DiagnosticReport can supply automatic data. User-provided text is kept verbatim.
+    static func envelope(dsn: String, kind: Kind, message: String, email: String, report: DiagnosticReport?,
+                         now: Date = Date()) -> Data {
+        let eventID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let stamp = ISO8601DateFormatter().string(from: now)
-        line(json(["event_id": eventID, "sent_at": stamp, "dsn": dsn]))
-
-        var ctx = contexts
-        var payload: [String: Any] = ["event_id": eventID, "timestamp": now.timeIntervalSince1970, "platform": "cocoa",
-                                      "release": "cala@" + appVersion(), "tags": tags.merging(["kind": kind.rawValue]) { a, _ in a }]
+        var contexts = Redactor.fields(report?.contexts ?? [:])
+        var payload: [String: Any] = [
+            "event_id": eventID, "timestamp": now.timeIntervalSince1970, "platform": "cocoa",
+            "release": "cala@" + Redactor.clean(appVersion()), "tags": ["kind": kind.rawValue],
+        ]
         if kind == .crash {
             payload["level"] = "fatal"
-            payload["message"] = message
-            payload["contexts"] = ctx
-            for (k, v) in extras { payload[k] = v }       // exception + fingerprint from the parsed crash report
-            let item = json(payload)
-            line(json(["type": "event", "length": item.count])); line(item)
+            payload["message"] = displayedMessage(message, kind: kind)
+            if let crash = report?.crash {
+                payload.merge(Redactor.fields(crash.eventFields)) { original, _ in original }
+            }
+            if !email.isEmpty { contexts["feedback"] = ["contact_email": email] }
         } else {
-            var feedback: [String: Any] = ["message": message, "source": "cala-app"]
-            if let email, !email.isEmpty { feedback["contact_email"] = email }
-            ctx["feedback"] = feedback
+            var feedback = ["message": message, "source": "cala-app"]
+            if !email.isEmpty { feedback["contact_email"] = email }
+            contexts["feedback"] = feedback
             payload["type"] = "feedback"
             payload["level"] = "info"
-            payload["contexts"] = ctx
-            let item = json(payload)
-            line(json(["type": "feedback", "length": item.count])); line(item)
         }
-        for a in attachments {
-            let data = Data(a.text.utf8)
-            line(json(["type": "attachment", "length": data.count, "filename": a.filename, "content_type": "text/plain"]))
-            line(data)
+        payload["contexts"] = contexts
+
+        let item = json(payload)
+        var body = Data()
+        for line in [json(["event_id": eventID, "sent_at": stamp, "dsn": dsn]),
+                     json(["type": kind == .crash ? "event" : "feedback", "length": item.count]), item] {
+            body.append(line)
+            body.append(10)
         }
         return body
     }
 
-    /// Calls back on the main thread.
-    static func send(kind: Kind, message: String, email: String?, tags: [String: String], contexts: [String: Any],
-                     attachments: [Attachment], extras: [String: Any] = [:], done: @escaping (Outcome) -> Void) {
-        guard let dsn, let url = endpoint(for: dsn) else {
-            DispatchQueue.main.async { done(Outcome(ok: false, detail: "not configured")) }
-            return
+    static func preview(kind: Kind, message: String, email: String, report: DiagnosticReport?) -> String {
+        let heading = "[\(kind.rawValue)] " + displayedMessage(message, kind: kind)
+        let contact = email.isEmpty ? "" : "\nContact: " + email
+        return heading + contact + (report.map { "\n\n" + $0.preview } ?? "")
+    }
+
+    private static func displayedMessage(_ message: String, kind: Kind) -> String {
+        kind == .crash && message.isEmpty ? "Cala closed unexpectedly" : message
+    }
+
+    static func prepare(settings: DiagnosticReport.Settings, displays: Int, crash: CrashReporter.Crash?,
+                        logURL: URL = ReportLog.url, done: @escaping (DiagnosticReport) -> Void) {
+        worker.async {
+            let report = DiagnosticReport(settings: settings, displays: displays, crash: crash, logURL: logURL)
+            DispatchQueue.main.async { done(report) }
         }
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.httpMethod = "POST"
-        request.setValue("application/x-sentry-envelope", forHTTPHeaderField: "Content-Type")
-        request.setValue("Sentry sentry_version=7, sentry_client=cala/\(appVersion()), sentry_key=\(key(of: dsn))", forHTTPHeaderField: "X-Sentry-Auth")
-        request.setValue("Cala/\(appVersion())", forHTTPHeaderField: "User-Agent")
-        request.httpBody = envelope(dsn: dsn, kind: kind, message: message, email: email, tags: tags, contexts: contexts, attachments: attachments, extras: extras)
+    }
+
+    /// Builds and submits the envelope on a worker, then calls back on the main thread.
+    static func send(kind: Kind, message: String, email: String, report: DiagnosticReport?,
+                     dsn: String? = Telemetry.dsn, transport: @escaping Transport = perform, done: @escaping (Outcome) -> Void) {
+        worker.async {
+            guard let dsn, let url = endpoint(for: dsn) else {
+                DispatchQueue.main.async { done(Outcome(ok: false, detail: "not configured")) }
+                return
+            }
+            var request = URLRequest(url: url, timeoutInterval: 20)
+            request.httpMethod = "POST"
+            request.setValue("application/x-sentry-envelope", forHTTPHeaderField: "Content-Type")
+            request.setValue("Sentry sentry_version=7, sentry_client=cala/\(appVersion()), sentry_key=\(key(of: dsn))", forHTTPHeaderField: "X-Sentry-Auth")
+            request.setValue("Cala/\(appVersion())", forHTTPHeaderField: "User-Agent")
+            request.httpBody = envelope(dsn: dsn, kind: kind, message: message, email: email, report: report)
+            transport(request) { outcome in DispatchQueue.main.async { done(outcome) } }
+        }
+    }
+
+    private static func perform(_ request: URLRequest, done: @escaping (Outcome) -> Void) {
         URLSession.shared.dataTask(with: request) { _, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            DispatchQueue.main.async {
-                done(Outcome(ok: error == nil && (200..<300).contains(status), detail: error?.localizedDescription ?? "HTTP \(status)"))
-            }
+            done(Outcome(ok: error == nil && (200..<300).contains(status), detail: error?.localizedDescription ?? "HTTP \(status)"))
         }.resume()
     }
 }
