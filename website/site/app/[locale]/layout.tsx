@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { SiteDocument } from '@/document';
+export { siteViewport as viewport } from '@/site';
 
 export default async function LocaleLayout({
   children,

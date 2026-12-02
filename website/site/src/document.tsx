@@ -12,12 +12,11 @@ export function SiteDocument({
   locale: Locale;
   analytics?: boolean;
 }) {
+  const analyticsKey = analytics && process.env.NEXT_PUBLIC_POSTHOG_KEY;
   return (
     <html lang={locale}>
-      <body>
-        {children}
-        {analytics && process.env.NEXT_PUBLIC_POSTHOG_KEY && <PostHogAnalytics />}
-      </body>
+      {analyticsKey && <head><PostHogAnalytics analyticsKey={analyticsKey} /></head>}
+      <body>{children}</body>
     </html>
   );
 }

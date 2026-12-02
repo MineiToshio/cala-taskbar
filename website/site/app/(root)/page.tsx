@@ -12,7 +12,9 @@ const redirect = `
   let calaLocale;
   try { calaLocale = localStorage.getItem('cala-website-language'); } catch {}
   if (calaLocale !== 'en' && calaLocale !== 'es') {
-    calaLocale = navigator.language.toLowerCase().startsWith('es') ? 'es' : 'en';
+    calaLocale = (navigator.languages?.length ? navigator.languages : [navigator.language])
+      .map(language => language.toLowerCase().split('-')[0])
+      .find(language => language === 'en' || language === 'es') || 'en';
   }
   location.replace('/' + calaLocale + '/' + location.search + location.hash);
 `;

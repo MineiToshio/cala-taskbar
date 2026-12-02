@@ -4,4 +4,8 @@ Desde `website/site`, ejecuta `npm install` y `npm run dev` para desarrollar. `n
 
 El build lee las cuatro páginas legales de `content/legal/`. En Vercel, configura `website/site` como directorio raíz y añade `cala.pandatrack.app` al proyecto. Crea en la zona DNS de `pandatrack.app` el registro que indique Vercel.
 
-`NEXT_PUBLIC_POSTHOG_KEY` es opcional. Usa la clave del proyecto web de Cala si quieres activar la medición. En Vercel, `/ingest` reenvía los eventos a PostHog. La redirección de Vercel usa el idioma del navegador. Cuando el alojamiento sirve el HTML de `/`, la página también puede leer la preferencia guardada en el navegador.
+`NEXT_PUBLIC_POSTHOG_KEY` es opcional. Si se configura, el sitio envía visitas, referencias y clics en Descargar al proxy `/ingest` de PostHog en EE. UU. Un script en el HTML empieza a capturar antes que la demo y usa solicitudes que pueden terminar al salir de la página. El identificador dura una visita y el script prescinde de cookies y de almacenamiento del navegador.
+
+Vercel sirve `/` como HTML estático. La página redirige según la preferencia guardada o, si no hay una, el primer idioma compatible de `navigator.languages`. Así se respeta el orden de idiomas del navegador sin intentar interpretar los pesos de `Accept-Language` con expresiones regulares. Las rutas `/en/` y `/es/` fijan su propio idioma.
+
+`npm run build` finaliza el export después de Next. Las páginas publicadas usan enlaces HTML y los scripts del sitio, por lo que se omiten los recursos de hidratación. El script de la demo se solicita desde el encabezado y se ejecuta tras leer el cuerpo, antes de `DOMContentLoaded`.

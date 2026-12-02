@@ -13,16 +13,19 @@ run(async()=>{const b=await launch(engine);try{
     assert.ok(count[0]<=70,lang+' permissions '+count[0]);assert.ok(count[1]<=90,lang+' privacy '+count[1]);
     console.log(engine,lang,'palabras visibles: Permisos',count[0],'(máx 70) · Privacidad',count[1],'(máx 90)');
   }
-  // Fix round #1: the Spanish route renders the card's sentence at load and follows a language switch.
-  const es=JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname,'..','src','i18n','es.json'),'utf8'));
-  const en=JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname,'..','src','i18n','en.json'),'utf8'));
-  await gotoHome(p,new URL('/es/?initial=1#permissions',url).href);
+  // The route wins over the browser language and any saved website preference.
+  const route=new URL(url);
+  route.searchParams.set('initial','1');route.hash='permissions';
+  const initial=route.pathname.split('/')[1], other=initial==='es'?'en':'es';
+  const copy={en:require('../src/i18n/en.json'),es:require('../src/i18n/es.json')};
+  await p.evaluate(lang=>localStorage.setItem('cala-website-language',lang),other);
+  await gotoHome(p,route.href);
   await p.locator('.perm-picker [data-perm]').first().waitFor();
-  assert.equal(await p.locator('#perm-sentence').textContent(),es.accessPurpose,'ES sentence at load');
-  await p.locator('#language').selectOption('en');
-  assert.equal(await p.locator('#perm-sentence').textContent(),en.accessPurpose,'EN sentence after switching');
-  await p.locator('#language').selectOption('es');
-  assert.equal(await p.locator('#perm-sentence').textContent(),es.accessPurpose,'ES sentence after switching back');
+  assert.equal(await p.locator('#perm-sentence').textContent(),copy[initial].accessPurpose,'sentence from route at load');
+  await p.locator('#language').selectOption(other);
+  assert.equal(await p.locator('#perm-sentence').textContent(),copy[other].accessPurpose,'sentence after switching');
+  await p.locator('#language').selectOption(initial);
+  assert.equal(await p.locator('#perm-sentence').textContent(),copy[initial].accessPurpose,'sentence after switching back');
   await p.locator('#language').selectOption('en');
   // Each chip selects its card; With / Without changes the demo's DOM; the disclosure expands.
   const chips=await p.evaluate(()=>[...document.querySelectorAll('.perm-picker [data-perm]')].map(c=>c.dataset.perm));

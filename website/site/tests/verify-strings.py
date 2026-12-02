@@ -59,6 +59,8 @@ assert en.keys() == es.keys(), sorted(en.keys() ^ es.keys())
 
 # Compare with the approved catalog instead of trying to infer runtime keys from JavaScript syntax.
 legal = {'legal.privacy', 'legal.terms', 'legal.privacyDescription', 'legal.termsDescription'}
+report_edits = {'lower.reportRedaction', 'lower.reportsOff', 'privacyCrashText', 'privacyReportsText'}
+report_faq = {'reportsQ', 'reportsA'}
 changed = {
     'en': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
            'copyLink': 'Copy link', 'copyError': 'Copy this link to open it on your Mac.'},
@@ -79,14 +81,15 @@ for key in en:
 approved_markup = RenderedCopy((design / 'index.html').read_text())
 for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
-    assert dictionary.keys() == approved.keys() | legal, f'{lang}: {sorted(dictionary.keys() ^ (approved.keys() | legal))}'
-    differences = [key for key, value in approved.items() if dictionary[key] != value]
+    expected_keys = approved.keys() | legal | report_faq
+    assert dictionary.keys() == expected_keys, f'{lang}: {sorted(dictionary.keys() ^ expected_keys)}'
+    differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits]
     assert not differences, (lang, differences)
 
     page = RenderedCopy((root / 'out' / lang / 'index.html').read_text())
     assert page.locale == lang, page.locale
     for kind in ('copy', 'labels'):
-        actual = [(key, value) for key, value in getattr(page, kind) if key not in legal]
+        actual = [(key, value) for key, value in getattr(page, kind) if key not in legal | report_faq]
         expected = [(key, dictionary[key]) for key, _ in getattr(approved_markup, kind)]
         assert actual == expected, (
             lang, kind, 'counts', len(actual), len(expected),
@@ -95,6 +98,9 @@ for lang, dictionary in values.items():
     legal_copy = sorted((key, value) for key, value in page.copy if key in legal)
     expected_legal = [(key, dictionary[key]) for key in ('legal.privacy', 'legal.terms') for _ in range(2)]
     assert legal_copy == expected_legal, (lang, legal_copy)
+    assert [(key, value) for key, value in page.copy if key in report_faq] == [
+        (key, dictionary[key]) for key in ('reportsQ', 'reportsA')
+    ]
     [(key, runtime)] = page.runtime
     assert load(runtime) == values, f'{lang}: deployed runtime dictionaries differ'
     print(f'{lang}: {len(dictionary)} keys, {len(page.copy)} rendered strings, {len(page.labels)} rendered labels, claim evidence and runtime parity')

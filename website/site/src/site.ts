@@ -9,7 +9,7 @@ export type LegalPageKind = 'privacy' | 'terms';
 
 export const origin = 'https://cala.pandatrack.app';
 export const downloadUrl = 'https://github.com/MineiToshio/cala-taskbar/releases/latest';
-export const licenseUrl = 'https://polyformproject.org/licenses/noncommercial/1.0.0/';
+export const licenseUrl = 'https://github.com/MineiToshio/cala-taskbar/blob/HEAD/LICENSE';
 
 export const homePaths = { en: '/en/', es: '/es/' };
 export const legalPaths = {
@@ -33,7 +33,7 @@ export function pageMetadata(
   title: string,
   description: string,
 ): Metadata {
-  const url = paths[locale];
+  const url = new URL(paths[locale], origin).href;
   const image = { url: '/og.png', width: 1200, height: 630, alt: 'Cala' };
 
   return {
@@ -55,6 +55,13 @@ export function pageMetadata(
     twitter: { card: 'summary_large_image', title, description, images: [image] },
   };
 }
+
+export const homeMetadata = Object.fromEntries(locales.map(locale => {
+  const copy = strings[locale];
+  return [locale, pageMetadata(locale, homePaths, copy.title, copy.heroLead)];
+})) as Record<Locale, Metadata>;
+
+export const siteViewport = { colorScheme: 'dark light' } as const;
 
 export function serializeScriptData(value: unknown) {
   return JSON.stringify(value).replace(/</g, '\\u003c');

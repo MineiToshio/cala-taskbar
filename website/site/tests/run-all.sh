@@ -42,7 +42,11 @@ done
 IFS= read -r port < "$scratch/server.log" || true
 if [[ ! "$port" =~ ^[0-9]+$ ]]; then
   cat "$scratch/server.log" >&2
-  exit 1
+  echo 'Serving the static export with Playwright request interception.'
+  export CALA_PLAYWRIGHT_PACKAGE="$CALA_PLAYWRIGHT_MODULE"
+  export CALA_STATIC_EXPORT="$PWD/out"
+  export CALA_PLAYWRIGHT_MODULE="$PWD/tests/intercept-export.cjs"
+  port=8765
 fi
 base="http://127.0.0.1:$port"
 failures=0

@@ -16,7 +16,7 @@ Todos los informes incluyen la versión y la compilación de Cala, la versión d
 
 Tras un fallo, Cala te pregunta antes de enviar un informe la próxima vez que se abre. La opción predeterminada se llama **Preguntarme**. Puedes revisar el informe y decidir si lo envías. En **Configuración → Ayuda y diagnóstico → Opciones avanzadas**, dentro de **Si Cala se cierra sola**, elige **Enviar sin preguntar** para enviar automáticamente los próximos informes de fallos, o **No enviar nunca** para desactivar su envío. Cada informe de fallo incluye el registro del fallo, el diagnóstico y la actividad reciente, que puede mencionar apps. Cala añade un resumen si puede leer la secuencia de llamadas registrada. Si envías el informe de fallo manualmente, puedes añadir un comentario. El campo de correo de respuesta solo se envía en los informes que no son de fallo.
 
-Cala envía los informes de fallos y problemas solo a Sentry. A partir de la versión 1.5.8, Cala elimina todos los datos de usuario de Google antes de enviar cualquiera de estos informes, incluidos los identificadores y títulos de Google Tasks y Google Calendar, las direcciones de correo de las cuentas de Google y los tokens de Google. Cala también oculta identificadores habituales, como las direcciones de correo y tu nombre de usuario local, en el texto técnico.
+Cala envía los informes de fallos y problemas solo a Sentry. Cala elimina todos los datos de usuario de Google antes de enviar cualquiera de estos informes, incluidos los identificadores y títulos de Google Tasks y Google Calendar, las direcciones de correo de las cuentas de Google y los tokens de Google. Cala también oculta identificadores habituales, como las direcciones de correo y tu nombre de usuario local, en el texto técnico.
 
 ## Google Tasks y calendario
 
@@ -42,7 +42,7 @@ Cala usa los datos de Google Tasks para gestionar tus tareas. No vendemos los da
 
 ## Estadísticas y descargas del sitio web
 
-Vercel aloja el sitio web. Cuando la medición está activada, el sitio envía las visitas a las páginas y los clics en Descargar a PostHog, en Estados Unidos, a través del proxy `/ingest` del propio sitio. Los eventos incluyen la dirección de la página, la página de procedencia cuando está disponible y datos como el navegador, el sistema operativo y el tamaño de la pantalla. Los clics en Descargar también incluyen el idioma del sitio y la ubicación del botón en la página.
+Vercel aloja el sitio web. Cuando la medición está activada, el sitio envía las visitas a las páginas y los clics en Descargar a PostHog, en Estados Unidos, a través del proxy `/ingest` del propio sitio. Los eventos incluyen la dirección de la página, la página de procedencia cuando está disponible y un identificador aleatorio para la visita actual. Los clics en Descargar también incluyen el idioma del sitio y la ubicación del botón en la página.
 
 PostHog mantiene en memoria los identificadores que usa para las estadísticas y no utiliza cookies de medición. No crea perfiles de visitantes anónimos. La grabación de sesiones y la captura automática de interacciones están desactivadas. El sitio recuerda el idioma, el tema y tus preferencias de bandeja de la demostración en el almacenamiento local de tu navegador.
 

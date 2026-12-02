@@ -1,4 +1,7 @@
 const strings = window.__CALA_STRINGS__ = JSON.parse(document.getElementById('cala-strings').textContent);
+const localizedHead = JSON.parse(document.getElementById('cala-head').textContent);
+const applicationScript = document.getElementById('cala-application');
+const applicationData = JSON.parse(applicationScript.textContent);
 const languageSelect = document.querySelector('#language');
 let language = document.documentElement.lang;
 function t(key) {
@@ -839,6 +842,8 @@ class Display {
   visibleFaces() {
     // The widget sheet shows only the widget it is about (the clock is always there for Calendar).
     if (this.name === 'widgets') return this.catalogActive && this.catalogActive !== 'calendar' ? [this.catalogActive] : [];
+    // Leave room for two pinned apps to reorder in the compact Setup demo.
+    if (this.name === 'themes' && this.small) return ['system'];
     const placement = this.placement();
     if (placement) {
       if (!placement.trayOn) return [];
@@ -902,9 +907,10 @@ class Display {
         ${active?.app === id ? 'data-active' : ''}>${appImage(id)}${id === 'mailApp' && this.dockMailBadge ? `<sup class="mail-app-badge">${this.dockMailBadge}</sup>` : ''}</button>`;
     }).join('');
     const trayOn = this.placement()?.trayOn !== false;
+    const clockOn = trayOn && !(this.name === 'themes' && this.small);
     this.nativeBar.innerHTML = `<div class="bar-leading"><button type="button" class="bar-start" data-action="start" aria-label="${a('startMenu')}">${icon('grid')}</button>${leading}</div><div class="bar-spacer"></div>
       <div class="bar-trailing">${trayOn && this.joinVisible() && !['tray','placement'].includes(this.name) && !sceneBars[this.name] ? this.joinFace() : ''}${this.availableMore().length ? this.face('more') : ''}
-      ${this.visibleFaces().map(id => this.face(id)).join('')}${trayOn ? this.face('calendar') : ''}
+      ${this.visibleFaces().map(id => this.face(id)).join('')}${clockOn ? this.face('calendar') : ''}
       <button class="desktop-edge" type="button" data-action="desktop" aria-label="${a('showDesktop')}"></button></div>`;
     this.updateClock();
     this.fitBar();
@@ -2761,7 +2767,10 @@ class Tour {
   paint(x,y,art) {
     this.x=x;this.y=y;
     const stage=this.stage.getBoundingClientRect();
-    Object.assign(this.cursor.style,{left:x-stage.left-2+'px',top:y-stage.top-1+'px'});
+    Object.assign(this.cursor.style,{
+      left:x-stage.left-this.stage.clientLeft-2+'px',
+      top:y-stage.top-this.stage.clientTop-1+'px',
+    });
     if (art && art !== this.art) {
       this.cursor.firstElementChild.innerHTML = art === 'arrow' ? pointerArt.slice(pointerArt.indexOf('<path'),pointerArt.indexOf('</svg>')) : handArt;
       this.art=art;
@@ -2821,6 +2830,42 @@ class Tour {
       delete this.cursor.dataset.travel;
     }
     this.paint(leg.aim.x,leg.aim.y,art);onMove?.(leg.aim.x,leg.aim.y);
+  }
+  async dragTo(aim,floor,follow) {
+    if (!aim) return;
+    if (reduce.matches) { follow(aim.x,aim.y); return; }
+    const cursor = this.cursor.getBoundingClientRect();
+    const from = {x:cursor.x+2,y:cursor.y+1};
+    const dx = aim.x-from.x, dy = aim.y-from.y;
+    const duration = dragTime(Math.hypot(dx,dy),floor);
+    const steps = Math.ceil(duration/16);
+    const points = Array.from({length:steps+1},(_,index) => {
+      const offset = index/steps, progress = dragEase(offset);
+      return {offset,translate:`${dx*progress}px ${dy*progress}px`};
+    });
+    this.paint(from.x,from.y,'hand');
+    // Sample the cursor on the browser's animation timeline, just like travel.
+    // Writing its position in a frame callback leaves an earlier observer
+    // reading the previous frame, which can report a jump after a missed frame.
+    const animation = this.cursor.animate(points,{duration,easing:'linear',fill:'forwards'});
+    this.animation = animation;
+    try {
+      for (;;) {
+        this.abort.signal.throwIfAborted();
+        const visual = this.cursor.getBoundingClientRect();
+        this.x = visual.x+2;
+        this.y = visual.y+1;
+        if (!this.paused) follow(this.x,this.y);
+        if (animation.playState === 'finished') {
+          this.paint(this.x,this.y,'hand');
+          break;
+        }
+        await Promise.race([frame(),animation.finished]);
+      }
+    } finally {
+      animation.cancel();
+      this.animation = null;
+    }
   }
   async press(node,action) {
     // The target is resolved again at press time: the bar may have re-rendered its buttons meanwhile.
@@ -2931,24 +2976,18 @@ class Tour {
         })) { finishTour(this,{restoreButton:true}); return; }
         const initial=s.windowFrame(model), origin={x:this.x,y:this.y};
         await this.wait(tourPace.grabDwell);
-        await this.progress(tourPace.pull,f=>{
-          this.paint(origin.x+f*40,origin.y,'hand');
-          model.freeFrame=s.clampFrame({...initial,left:initial.left+f*40});
+        const follow = (x,y) => {
+          model.freeFrame=s.clampFrame({...initial,left:initial.left+x-origin.x,top:initial.top+y-origin.y});
           s.placeWindow(model,node);
-        });
+        };
+        await this.dragTo({x:origin.x+40,y:origin.y},tourPace.pull,follow);
         this.keys(['shift'],['shift']);
         s.showZones(0,null);
         await this.wait(tourPace.overlayPause);
-        const from={x:this.x,y:this.y}, region0=s.region();
-        const goal={x:region0.x+region0.width*.75,y:region0.y+region0.height*.5};
-        await this.progress(dragTime(Math.hypot(goal.x-from.x,goal.y-from.y),tourPace.glide),f=>{
-          const region=s.region();
-          const end={x:region.x+region.width*.75,y:region.y+region.height*.5};
-          const ease=dragEase(f);
-          this.paint(from.x+(end.x-from.x)*ease,from.y+(end.y-from.y)*ease,'hand');
-          model.freeFrame=s.clampFrame({...initial,left:initial.left+this.x-origin.x,top:initial.top+this.y-origin.y});
-          s.placeWindow(model,node);
-          s.pickZone(this.x,this.y,false);
+        const region=s.region();
+        await this.dragTo({x:region.x+region.width*.75,y:region.y+region.height*.5},tourPace.glide,(x,y)=>{
+          follow(x,y);
+          s.pickZone(x,y,false);
         });
         await this.wait(tourPace.targetHold);
         s.drag=null;
@@ -3237,17 +3276,6 @@ async function startChapter(name,button) {
   try{
     // v12 pacing (brief §6): the same travel, settle, press and observe beats as the hero tour.
     const settlePress=async()=>{ if(reduce.matches)return; await demo.wait(tourPace.settle); cursor.dataset.pressed=''; await demo.wait(tourPace.press); delete cursor.dataset.pressed; };
-    const dragTo=async(resolve,floor,follow)=>{
-      if(reduce.matches){const aim=resolve();if(aim)follow?.(aim.x,aim.y);return;}
-      const from={x:demo.x,y:demo.y}, first=resolve();
-      // No visible target (the strip off-stage or collapsed): skip this leg instead of failing (v12 fix round #8).
-      if(!first)return false;
-      await demo.progress(dragTime(Math.hypot(first.x-from.x,first.y-from.y),floor),f=>{
-        const aim=resolve()||first, e=dragEase(f);
-        const x=from.x+(aim.x-from.x)*e, y=from.y+(aim.y-from.y)*e;
-        demo.paint(x,y,'hand');follow?.(x,y);
-      });
-    };
     if(name==='taskbar'){
       const safari=()=>scene.nativeBar.querySelector('[data-app=browser]');
       await toward(safari,'hand');
@@ -3288,24 +3316,23 @@ async function startChapter(name,button) {
       };
       // Grab, pull 40 px, overlay, pause.
       await demo.wait(tourPace.grabDwell);
-      await dragTo(()=>({x:start.x+40,y:start.y}),tourPace.pull,follow);
+      await demo.dragTo({x:start.x+40,y:start.y},tourPace.pull,follow);
       scene.showZones(scene.zoneLayout,null);
       await demo.wait(tourPace.overlayPause);
       // To the strip (≥ 1 s), onto Three columns (600 ms), dwell, hold with the toast, leave.
       const visible=node=>node&&demo.target(node);
-      const pill=()=>visible(scene.zonePicker.querySelector('.zone-pill'));
-      await dragTo(pill,tourPace.stripMove,follow);
+      await demo.dragTo(visible(scene.zonePicker.querySelector('.zone-pill')),tourPace.stripMove,follow);
       scene.expandPicker();
       const option=()=>scene.zonePicker.querySelector('[data-value="1"]');
-      await dragTo(()=>visible(option()),tourPace.stripOption,follow);
+      await demo.dragTo(visible(option()),tourPace.stripOption,follow);
       if(visible(option())){scene.startDwell(option());await demo.wait(uiTiming.zoneDwell+10);}
       else scene.chooseLayout(1);
       await demo.wait(tourPace.layoutHold);
       scene.collapsePicker();
       // Glide to the right column (≥ 1.2 s), hold 1 s on it, release.
       const field=scene.zoneDomain();
-      const goal=()=>({x:field.left+field.width*5/6,y:Math.min(innerHeight-8,field.top+field.height*.5)});
-      await dragTo(goal,tourPace.stripGlide,(x,y)=>{follow(x,y);if(!scene.zonePicker.contains(document.elementFromPoint(x,y)))scene.pickZone(x,y,false);});
+      const goal={x:field.left+field.width*5/6,y:Math.min(innerHeight-8,field.top+field.height*.5)};
+      await demo.dragTo(goal,tourPace.stripGlide,(x,y)=>{follow(x,y);if(!scene.zonePicker.contains(document.elementFromPoint(x,y)))scene.pickZone(x,y,false);});
       scene.zoneTarget=2;
       scene.paintZones();
       await demo.wait(tourPace.targetHold);
@@ -3802,11 +3829,29 @@ manualUrl.addEventListener('copy',event => {
 });
 
 
+function syncLocalizedHead() {
+  const {title,description,alternates,openGraph,twitter} = localizedHead[language];
+  document.title = title;
+  document.head.querySelector('link[rel=canonical]').href = alternates.canonical;
+  for (const [selector,content] of [
+    ['name=description',description],
+    ['property="og:title"',openGraph.title],
+    ['property="og:description"',openGraph.description],
+    ['property="og:url"',openGraph.url],
+    ['property="og:locale"',openGraph.locale],
+    ['property="og:locale:alternate"',openGraph.alternateLocale],
+    ['name="twitter:title"',twitter.title],
+    ['name="twitter:description"',twitter.description],
+  ]) document.head.querySelector(`meta[${selector}]`)?.setAttribute('content',content);
+  applicationData.inLanguage = language;
+  applicationScript.textContent = JSON.stringify(applicationData);
+}
+
 function setLanguage(code) {
   language = code === 'es' ? 'es' : 'en';
   languageSelect.value = language;
   document.documentElement.lang = language;
-  document.title = t('title');
+  syncLocalizedHead();
   translate(document);
   manualUrl.value = `https://cala.pandatrack.app/${language}/`;
   for (const link of document.querySelectorAll('[data-legal-page]')) link.href = link.dataset[language + 'Href'];
@@ -3856,18 +3901,9 @@ languageSelect.addEventListener('change',() => {
   setLanguage(languageSelect.value);
   history.replaceState(history.state, '', `/${language}/${location.search}${location.hash}`);
 });
-for (const link of document.querySelectorAll('[data-download]')) {
-  link.addEventListener('click', () => {
-    const placement = link.closest('section[id]')?.id;
-    window.posthog?.capture('download_clicked', {locale: language, placement});
-  });
-}
-requestAnimationFrame(() => {
-  startDisplays();
-  refreshFeatureLabels();
-  followHash(true);
-  const platform = navigator.userAgentData?.platform || navigator.userAgent;
-  document.querySelector('[data-mobile-copy]').hidden = /Mac/.test(platform) || !matchMedia('(pointer:coarse)').matches;
+window.addEventListener('popstate',() => {
+  const locale = location.pathname.split('/')[1];
+  if ((locale === 'en' || locale === 'es') && locale !== language) setLanguage(locale);
 });
 let copyTimer;
 for (const permission of document.querySelectorAll('.lower-switch')) {
@@ -3882,3 +3918,8 @@ for (const permission of document.querySelectorAll('.lower-switch')) {
     }
   });
 }
+const platform = navigator.userAgentData?.platform || navigator.userAgent;
+document.querySelector('[data-mobile-copy]').hidden = /Mac/.test(platform) || !matchMedia('(pointer:coarse)').matches;
+startDisplays();
+refreshFeatureLabels();
+followHash(true);

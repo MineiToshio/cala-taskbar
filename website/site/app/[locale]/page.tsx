@@ -1,7 +1,7 @@
 import Script from 'next/script';
 import { localizedMarkup } from '@/prototype/markup';
 import {
-  downloadUrl, homePaths, licenseUrl, locales, pageMetadata, serializeScriptData, strings, type Locale,
+  downloadUrl, homeMetadata, licenseUrl, locales, serializeScriptData, strings, type Locale,
 } from '@/site';
 
 type PageProps = { params: Promise<{ locale: Locale }> };
@@ -14,12 +14,12 @@ export function generateStaticParams() {
 
 export async function generateMetadata({ params }: PageProps) {
   const { locale } = await params;
-  const copy = strings[locale];
-  return pageMetadata(locale, homePaths, copy.title, copy.heroLead);
+  return homeMetadata[locale];
 }
 
 // Keep the bilingual runtime data distinct from the locale's pre-rendered copy.
-const runtimeStrings = serializeScriptData(strings).replaceAll(' ', '\\u0020');
+const runtimeStrings = serializeScriptData(strings);
+const runtimeHead = serializeScriptData(homeMetadata);
 
 export default async function Home({ params }: PageProps) {
   const { locale } = await params;
@@ -40,10 +40,12 @@ export default async function Home({ params }: PageProps) {
   return (
     <>
       <div suppressHydrationWarning dangerouslySetInnerHTML={{ __html: markup }} />
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeScriptData(application) }} />
+      <script id="cala-application" type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeScriptData(application) }} />
       <script id="cala-strings" type="application/json" dangerouslySetInnerHTML={{ __html: runtimeStrings }} />
-      {/* The demo canonicalizes initial deep links after Next has restored its URL. */}
-      <Script src="/site.js" strategy="afterInteractive" />
+      <script id="cala-head" type="application/json" dangerouslySetInnerHTML={{ __html: runtimeHead }} />
+      {process.env.NODE_ENV === 'development'
+        ? <Script src="/site.js" strategy="afterInteractive" />
+        : <script src="/site.js" />}
     </>
   );
 }

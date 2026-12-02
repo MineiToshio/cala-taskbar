@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { load } from 'cheerio';
-import { homePaths, legalPaths, origin, strings, type LegalPageKind, type Locale } from '@/site';
+import { homePaths, legalPaths, licenseUrl, origin, strings, type LegalPageKind, type Locale } from '@/site';
 
 const template = readFileSync(join(process.cwd(), 'src/prototype/body.html'), 'utf8');
 
@@ -28,6 +28,7 @@ export function localizedMarkup(locale: Locale) {
     const paths = legalPaths[node.attr('data-legal-page') as LegalPageKind];
     node.attr({ href: paths[locale], 'data-en-href': paths.en, 'data-es-href': paths.es });
   });
+  $('[data-license]').attr('href', licenseUrl);
   $('#language').find(`option[value="${locale}"]`).attr('selected', '');
   $('[data-manual-copy] input').attr('value', new URL(homePaths[locale], origin).href);
   const guide = locale === 'es'

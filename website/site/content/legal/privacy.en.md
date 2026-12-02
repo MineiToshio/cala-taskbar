@@ -16,7 +16,7 @@ Every report includes the Cala version and build, macOS version, Mac model, proc
 
 After a crash, Cala asks before sending a report when it next opens. This default is called **Ask me**. You can review the report, send it or decline. In **Settings → Help and diagnostics → Advanced options**, under **If Cala quits on its own**, choose **Send without asking** to send future crash reports automatically, or **Never send** to turn crash reporting off. Each crash report includes the crash log, diagnostics and recent activity, which can name apps. Cala adds a summary when it can read the stack trace. A crash report you send manually can include your comment. The reply email field is sent only with non-crash feedback.
 
-Cala sends crash and problem reports only to Sentry. Starting with version 1.5.8, Cala removes all Google user data before sending either kind of report, including Google Tasks and Google Calendar identifiers and titles, Google account email addresses and Google tokens. Cala also masks common identifiers such as email addresses and your local username in technical text.
+Cala sends crash and problem reports only to Sentry. Cala removes all Google user data before sending either kind of report, including Google Tasks and Google Calendar identifiers and titles, Google account email addresses and Google tokens. Cala also masks common identifiers such as email addresses and your local username in technical text.
 
 ## Google Tasks and calendar
 
@@ -42,7 +42,7 @@ Cala uses Google Tasks data to manage your tasks. We do not sell Google user dat
 
 ## Website analytics and downloads
 
-Vercel hosts the website. When analytics are enabled, the site sends page views and Download clicks through its own `/ingest` proxy to PostHog in the United States. Events include the page URL, the referring page when available, and details such as browser, operating system and screen size. Download clicks also include the site language and the button’s location on the page.
+Vercel hosts the website. When analytics are enabled, the site sends page views and Download clicks through its own `/ingest` proxy to PostHog in the United States. Events include the page URL, the referring page when available, and a random identifier for the current page visit. Download clicks also include the site language and the button’s location on the page.
 
 PostHog keeps its analytics identifiers in memory and uses no analytics cookies. It does not create profiles for anonymous visitors. Session recording and automatic capture of interactions are off. The site remembers your language, theme and demo tray preferences in your browser’s local storage.
 

@@ -1,18 +1,11 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
+  "buildCommand": "npm run build",
   "trailingSlash": true,
-  "redirects": [
-    {
-      "source": "/",
-      "has": [{ "type": "header", "key": "accept-language", "value": "[eE][sS](?:[-,;].*)?" }],
-      "destination": "/es/",
-      "statusCode": 302
-    },
-    { "source": "/", "destination": "/en/", "statusCode": 302 }
-  ],
   "rewrites": [
     { "source": "/ingest/static/:path*", "destination": "https://us-assets.i.posthog.com/static/:path*" },
+    { "source": "/ingest/array/:path*", "destination": "https://us-assets.i.posthog.com/array/:path*" },
     { "source": "/ingest/:path*", "destination": "https://us.i.posthog.com/:path*" }
   ],
   "headers": [
@@ -23,7 +16,6 @@
         { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
         { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" }
       ]
-    },
-    { "source": "/", "headers": [{ "key": "Vary", "value": "Accept-Language" }] }
+    }
   ]
 }

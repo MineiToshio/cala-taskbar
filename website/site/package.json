@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "next build && node finalize-export.mjs",
     "test:site": "bash tests/run-all.sh"
   },
   "engines": {
@@ -14,7 +14,6 @@
     "cheerio": "^1.1.2",
     "marked": "^17.0.0",
     "next": "16.4.6",
-    "posthog-js": "^1.300.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

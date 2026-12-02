@@ -1369,7 +1369,6 @@
   @media (max-width:767px) {
     .widget-tile[data-featured] { grid-column:span 2; }
     .cala-sheet { width:100vw; max-width:100vw; height:92svh; max-height:92svh; margin:auto 0 0; border-radius:12px 12px 0 0; }
-    .cala-sheet[open] { grid-template-rows:auto minmax(0,1fr) auto; }
     .sheet-body { grid-template-columns:minmax(0,1fr); overflow:auto; }
     .sheet-info { border-right:0; border-bottom:1px solid var(--line); padding:16px; }
     .sheet-stage .display[data-scene=widgets] { height:520px; }
@@ -1483,7 +1482,7 @@
     .privacy-grid { grid-template-columns:minmax(0,1fr); }
   }
 
-  /* v12 phones (brief §2): one 56 px header row with a Menu sheet; centred copy block with fixed frames. */
+  /* v12 phones (brief §2): one 56 px header row with a Menu sheet and centred copy. */
   .menu-button, .menu-sheet { display:none; }
   @media (max-width:767px) {
     .site-header .site-nav { display:none; }
@@ -1505,6 +1504,11 @@
     .hero-copy .specs { font-size:12px; margin-top:8px; }
   }
   @media (max-width:379px) { .hero-copy h1 { font-size:30px; } }
+  @media (max-width:374px) {
+    .hero-copy { height:auto; min-height:var(--stack-copy); }
+    .hero-action-cell { height:auto; min-height:112px; }
+    .hero-action-cell > #hero-rest { position:static; }
+  }
   @media (max-width:1023px) and (max-height:699px) {
     .hero-stage { --stack-copy:183px; }
     .hero-copy .hero-lead { display:none; }

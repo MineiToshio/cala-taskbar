@@ -370,9 +370,9 @@
           <p data-i18n="lower.usageTech">Cala reads available Codex quota data on your Mac. For a new reading it can ask your installed Codex tool, or contact chatgpt.com with your sign-in and account ID if the tool is missing. Claude checks use api.anthropic.com. Outside scheduled checks, renewing an expired sign-in can send a short prompt through Claude Code and use a little quota. Turn off Claude Code live updates separately to remove the optional command that sends quota readings from Claude Code to Cala on your Mac.</p>
           <p data-i18n="trayShared">System can still read disk space when Disk is hidden. The clock and Join share calendar access. Settings → Integrations → GitHub can check GitHub even when Projects is hidden.</p>
           <h3><span data-i18n="privacyReportsTitle">Reports</span></h3>
-          <p data-i18n="privacyReportsText">If your copy supports sending reports, reports sent from Cala include details about your device, language, permissions and settings, even when you leave out the diagnostics attachment. Crash reports include the crash log, diagnostics, a crash summary and recent activity log entries that can name apps. The preview shows your message, optional email and attachments.</p>
-          <p data-i18n="privacyCrashText">When your copy supports reporting and automatic crash reporting is on, Cala can send these details if it finds a new crash report when it next opens.</p>
-          <p data-i18n="lower.reportRedaction">Cala removes common identifiers from the technical text. Copy report includes your message, any email you entered and the attachments in the preview. Review what you copy before sharing it publicly.</p>
+          <p data-i18n="privacyReportsText"></p>
+          <p data-i18n="privacyCrashText"></p>
+          <p data-i18n="lower.reportRedaction"></p>
           <a class="lower-link" href="https://github.com/MineiToshio/cala-taskbar/issues" ><span data-i18n="issuesLink">View public issues on GitHub</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
         </div>
       </details>
@@ -414,9 +414,13 @@
             <summary><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></span><span data-i18n="uninstallQ">How do I uninstall it?</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
             <div><p data-i18n="uninstallA">Open Settings → Help and diagnostics → Uninstall Cala. Cala restores the Dock and menu bar, stops opening at login, clears its settings and tries to move itself to the Trash. If uninstalling a shared copy succeeds, it removes the app for everyone using that copy. Review permissions in System Settings → Privacy &amp; Security and alerts in Notifications. To remove saved credentials, disconnect Mail, Google Tasks, Vercel and Sentry in Cala before uninstalling. You can also revoke access with the provider.</p><p data-i18n="uninstallClaude">If Cala can’t remove the optional command that sends quota readings from Claude Code to Cala on your Mac, it may stop the uninstall.</p></div>
           </details>
+          <details class="lower-disclosure lower-question">
+            <summary><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><span data-i18n="reportsQ"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <div><p data-i18n="reportsA"></p></div>
+          </details>
           <details class="lower-disclosure lower-question" id="license">
             <summary><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><span data-i18n="licenseQ">Where can I read the license?</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
-            <div><p data-i18n="licenseA">Free · Source available</p><a class="lower-link" href="https://polyformproject.org/licenses/noncommercial/1.0.0/" ><span data-i18n="licenseLink">Read the license</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+            <div><p data-i18n="licenseA">Free · Source available</p><a class="lower-link" data-license><span data-i18n="licenseLink">Read the license</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
           </details>
         </div>
       </div>
@@ -440,7 +444,7 @@
       </nav>
     </div>
     <div class="lower-footer-bottom">
-      <a class="lower-link" href="https://polyformproject.org/licenses/noncommercial/1.0.0/" ><span data-i18n="sourceLicense">PolyForm Noncommercial 1.0.0</span><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></a>
+      <a class="lower-link" data-license><span data-i18n="sourceLicense">PolyForm Noncommercial 1.0.0</span><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></a>
       <a class="lower-link" href="#top"><span data-i18n="lower.backTop">Back to top</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
     </div>
   </div>
