@@ -1,0 +1,12 @@
+# Cala
+
+Cala is a free Mac taskbar for macOS 14 and later on Apple silicon and Intel. It lets you switch between open windows, arrange them with Zones, and open widgets from the tray.
+
+- English: https://cala.pandatrack.app/en/
+- Español: https://cala.pandatrack.app/es/
+- Privacy Policy: https://cala.pandatrack.app/en/privacy/
+- Política de privacidad: https://cala.pandatrack.app/es/privacidad/
+- Terms: https://cala.pandatrack.app/en/terms/
+- Términos: https://cala.pandatrack.app/es/terminos/
+- Source: https://github.com/MineiToshio/cala-taskbar
+- Download: https://github.com/MineiToshio/cala-taskbar/releases/latest

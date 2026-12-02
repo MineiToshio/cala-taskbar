@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x2=".25" y2="1">
+      <stop stop-color="#38c8ca"/>
+      <stop offset=".55" stop-color="#118a9b"/>
+      <stop offset="1" stop-color="#095668"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".55"/>
+      <stop offset=".52" stop-color="#fff" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".28"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".29" cy=".08" r=".7">
+      <stop stop-color="#fff" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shadow" x2="0" y2="1">
+      <stop offset=".6" stop-color="#161427" stop-opacity="0"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".26"/>
+    </linearGradient>
+    <linearGradient id="folder" x2=".25" y2="1">
+      <stop stop-color="#edfff9"/>
+      <stop offset="1" stop-color="#9df1e6"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" transform="translate(0 2.5)" fill="url(#shadow)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#tile)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#light)"/>
+  <path d="M32 4.25C53.4 4.25 59.25 10.1 59.25 31.5S53.4 58.75 32 58.75 4.75 52.9 4.75 31.5 10.6 4.25 32 4.25Z" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+  <path d="M12 23a5 5 0 0 1 5-5h10l5 5h14a5 5 0 0 1 5 5v10l-4 4H16l-4-12Z"
+        fill="#084d61"/>
+  <path d="M12 21a5 5 0 0 1 5-5h10l5 5h14a5 5 0 0 1 5 5v10l-4 4H16l-4-12Z"
+        fill="url(#folder)"/>
+  <path d="M12 26h37l-2 12H15Z" fill="#167787"/>
+  <path d="M15 30h13l4-4h18a3 3 0 0 1 3 4l-4 15a4 4 0 0 1-4 3H19a4 4 0 0 1-4-3l-3-11a3 3 0 0 1 3-4Z"
+        fill="#064a5a" opacity=".5" transform="translate(0 1.5)"/>
+  <path d="M15 30h13l4-4h18a3 3 0 0 1 3 4l-4 15a4 4 0 0 1-4 3H19a4 4 0 0 1-4-3l-3-11a3 3 0 0 1 3-4Z"
+        fill="url(#folder)"/>
+</svg>

@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cala app icon preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 26px 24px 28px;
+      background: #dfe5ef;
+      color: #182537;
+      font: 14px/1.4 system-ui, sans-serif;
+    }
+    main { max-width: 1000px; margin-inline: auto; }
+    h1 { margin: 0 0 18px; font-size: 25px; letter-spacing: -.035em; }
+    .samples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .panel {
+      width: 100%;
+      overflow: hidden;
+      table-layout: fixed;
+      border-collapse: separate;
+      border-spacing: 0;
+      border: 1px solid var(--line);
+      border-top: 0;
+      border-radius: 0 0 14px 14px;
+      background: var(--surface);
+      color: var(--ink);
+    }
+    .light { --surface: #f7f9fc; --line: #dce3ee; --ink: #182537; --muted: #54647b; }
+    .dark { --surface: #192232; --line: #2d394d; --ink: #f1f5fb; --muted: #b1bfd3; }
+    caption {
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-bottom: 0;
+      border-radius: 14px 14px 0 0;
+      background: var(--surface);
+      font-size: 15px;
+      font-weight: 700;
+      text-align: left;
+    }
+    thead th {
+      height: 28px;
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    thead th:first-child { width: auto; padding-left: 14px; text-align: left; }
+    thead th:nth-child(2), thead th:nth-child(3) { width: 42px; }
+    thead th:nth-child(4) { width: 51px; }
+    thead th:nth-child(5) { width: 62px; }
+    thead th:nth-child(6) { width: 76px; }
+    tbody th, td { height: 68px; padding: 0; border-top: 1px solid var(--line); }
+    tbody th { padding-left: 14px; font-size: 12px; font-weight: 650; text-align: left; }
+    small { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; font-weight: 400; }
+    img { display: block; margin-inline: auto; }
+    @media (max-width: 790px) {
+      main { max-width: 500px; }
+      .samples { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 420px) {
+      body { padding-inline: 10px; }
+      thead th:nth-child(2), thead th:nth-child(3) { width: 32px; }
+      thead th:nth-child(4) { width: 40px; }
+      thead th:nth-child(5) { width: 52px; }
+      thead th:nth-child(6) { width: 66px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Cala app icon preview</h1>
+    <div class="samples">
+      <table class="panel light">
+        <caption>Light background</caption>
+        <thead>
+          <tr>
+            <th scope="col">App</th>
+            <th scope="col">16 px</th>
+            <th scope="col">20 px</th>
+            <th scope="col">32 px</th>
+            <th scope="col">48 px</th>
+            <th scope="col">64 px</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">File manager<small>Open folder</small></th>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Web browser<small>Globe</small></th>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Email<small>Open envelope</small></th>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Notes<small>Card and pencil</small></th>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Image / PDF viewer<small>Framed landscape</small></th>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Terminal<small>Command prompt</small></th>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Lumen<small>Web browser</small></th>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Parley<small>Team chat</small></th>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="64" height="64"></td>
+          </tr>
+        </tbody>
+      </table>
+      <table class="panel dark">
+        <caption>Dark background</caption>
+        <thead>
+          <tr>
+            <th scope="col">App</th>
+            <th scope="col">16 px</th>
+            <th scope="col">20 px</th>
+            <th scope="col">32 px</th>
+            <th scope="col">48 px</th>
+            <th scope="col">64 px</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">File manager<small>Open folder</small></th>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/finder.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Web browser<small>Globe</small></th>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/safari.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Email<small>Open envelope</small></th>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/mail.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Notes<small>Card and pencil</small></th>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/notes.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Image / PDF viewer<small>Framed landscape</small></th>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/preview.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Terminal<small>Command prompt</small></th>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/terminal.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Lumen<small>Web browser</small></th>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/chrome.svg" alt="" width="64" height="64"></td>
+          </tr>
+          <tr>
+            <th scope="row">Parley<small>Team chat</small></th>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="16" height="16"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="20" height="20"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="32" height="32"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="48" height="48"></td>
+            <td><img src="../../public/app-icons/slack.svg" alt="" width="64" height="64"></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x2=".25" y2="1">
+      <stop stop-color="#6e7b8c"/>
+      <stop offset=".55" stop-color="#465568"/>
+      <stop offset="1" stop-color="#273241"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".55"/>
+      <stop offset=".52" stop-color="#fff" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".28"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".29" cy=".08" r=".7">
+      <stop stop-color="#fff" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shadow" x2="0" y2="1">
+      <stop offset=".6" stop-color="#161427" stop-opacity="0"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".26"/>
+    </linearGradient>
+    <linearGradient id="screen" x2=".2" y2="1">
+      <stop stop-color="#273849"/>
+      <stop offset="1" stop-color="#101921"/>
+    </linearGradient>
+    <linearGradient id="prompt" x2=".25" y2="1">
+      <stop stop-color="#e0ffec"/>
+      <stop offset="1" stop-color="#a5f3c8"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" transform="translate(0 2.5)" fill="url(#shadow)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#tile)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#light)"/>
+  <path d="M32 4.25C53.4 4.25 59.25 10.1 59.25 31.5S53.4 58.75 32 58.75 4.75 52.9 4.75 31.5 10.6 4.25 32 4.25Z" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+  <rect x="11.5" y="15.5" width="41" height="33" rx="8" fill="#0d141e" opacity=".55"/>
+  <rect x="11.5" y="13.5" width="41" height="33" rx="8" fill="url(#screen)" stroke="#96aabe" stroke-opacity=".55" stroke-width="1.5"/>
+  <path d="m19.5 23 9 7-9 7" fill="none" stroke="url(#prompt)" stroke-width="5"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="34" y="30" width="10" height="10" rx="1.75" fill="url(#prompt)"/>
+</svg>
