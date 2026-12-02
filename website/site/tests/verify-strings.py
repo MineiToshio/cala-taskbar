@@ -1,0 +1,100 @@
+import json
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+design = root.parent / 'design'
+langs = ('en', 'es')
+
+
+def unique(pairs):
+    mapping = dict(pairs)
+    assert len(pairs) == len(mapping), 'Duplicate JSON key'
+    return mapping
+
+
+def load(text):
+    return json.loads(text, object_pairs_hook=unique)
+
+
+class RenderedCopy(HTMLParser):
+    # Localized text nodes contain plain text, including decoded HTML entities.
+    def __init__(self, html):
+        super().__init__()
+        self.copy = []
+        self.labels = []
+        self.runtime = []
+        self.target = None
+        self.locale = None
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'html':
+            self.locale = attrs['lang']
+        if key := attrs.get('data-i18n-label'):
+            self.labels.append((key, attrs.get('aria-label')))
+        if key := attrs.get('data-i18n'):
+            assert self.target is None, f'Nested translated node: {key}'
+            self.target = (tag, self.copy, key, [])
+        if tag == 'script' and attrs.get('id') == 'cala-strings':
+            assert attrs['type'] == 'application/json'
+            self.target = (tag, self.runtime, attrs['id'], [])
+
+    def handle_data(self, data):
+        if self.target:
+            self.target[-1].append(data)
+
+    def handle_endtag(self, tag):
+        if self.target and self.target[0] == tag:
+            _, destination, key, chunks = self.target
+            destination.append((key, ''.join(chunks)))
+            self.target = None
+
+
+values = {lang: load((root / 'src/i18n' / f'{lang}.json').read_text()) for lang in langs}
+en, es = values.values()
+assert en.keys() == es.keys(), sorted(en.keys() ^ es.keys())
+
+# Compare with the approved catalog instead of trying to infer runtime keys from JavaScript syntax.
+legal = {'legal.privacy', 'legal.terms', 'legal.privacyDescription', 'legal.termsDescription'}
+changed = {
+    'en': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
+           'copyLink': 'Copy link', 'copyError': 'Copy this link to open it on your Mac.'},
+    'es': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
+           'copyLink': 'Copiar enlace', 'copyError': 'Copia este enlace para abrirlo en tu Mac.'},
+}
+inventory = (design / 'INVENTORY-v8.md').read_text()
+claim_prefixes = ('v10.', 'v11.', 'v12.')
+same = {'v11.demoTag', 'v11.keyTab', 'v12.content.files.dmg'}
+for key in en:
+    assert isinstance(en[key], str) and isinstance(es[key], str), key
+    assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', es[key])), key
+    if key.startswith(claim_prefixes):
+        assert f'`{key}`' in inventory, f'Missing claim evidence: {key}'
+        if key not in same and not key.startswith('v12.content.'):
+            assert en[key] != es[key], key
+
+approved_markup = RenderedCopy((design / 'index.html').read_text())
+for lang, dictionary in values.items():
+    approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
+    assert dictionary.keys() == approved.keys() | legal, f'{lang}: {sorted(dictionary.keys() ^ (approved.keys() | legal))}'
+    differences = [key for key, value in approved.items() if dictionary[key] != value]
+    assert not differences, (lang, differences)
+
+    page = RenderedCopy((root / 'out' / lang / 'index.html').read_text())
+    assert page.locale == lang, page.locale
+    for kind in ('copy', 'labels'):
+        actual = [(key, value) for key, value in getattr(page, kind) if key not in legal]
+        expected = [(key, dictionary[key]) for key, _ in getattr(approved_markup, kind)]
+        assert actual == expected, (
+            lang, kind, 'counts', len(actual), len(expected),
+            [(a, b) for a, b in zip(actual, expected) if a != b],
+        )
+    legal_copy = sorted((key, value) for key, value in page.copy if key in legal)
+    expected_legal = [(key, dictionary[key]) for key in ('legal.privacy', 'legal.terms') for _ in range(2)]
+    assert legal_copy == expected_legal, (lang, legal_copy)
+    [(key, runtime)] = page.runtime
+    assert load(runtime) == values, f'{lang}: deployed runtime dictionaries differ'
+    print(f'{lang}: {len(dictionary)} keys, {len(page.copy)} rendered strings, {len(page.labels)} rendered labels, claim evidence and runtime parity')

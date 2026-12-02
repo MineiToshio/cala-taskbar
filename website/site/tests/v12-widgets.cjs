@@ -1,0 +1,112 @@
+// brief-v12 §7: compact Widgets section — face grid, purpose filter, a sheet per widget and the Tray settings sheet.
+const assert=require('node:assert/strict');const {launch,watch,run,gotoHome}=require('./_v12lib.cjs');
+const [url,engine]=process.argv.slice(2);
+const copy=require('../src/i18n/'+new URL(url).pathname.split('/')[1]+'.json');
+const removed=['[data-move-downloads]','#move-disk-more','#feature-tray'];
+// Wait for the hash's smooth scroll to finish before clicking (a moving page sends clicks to the wrong tile).
+const settle=p=>p.waitForFunction(()=>{const y=scrollY;const same=window.__y===y;window.__y=y;return same&&Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<160;},null,{polling:150,timeout:5000});
+run(async()=>{const b=await launch(engine);try{
+  const p=await b.newPage({locale:'en-US',viewport:{width:1440,height:900},hasTouch:true});const errors=watch(p);
+  // Fix round #4: the whole section box (padding included), no holes in the grid, the filter on one row.
+  const height=()=>p.evaluate(()=>{const g=document.querySelector('#widget-grid'),cols=getComputedStyle(g).gridTemplateColumns.split(' ').length,
+      cells=[...g.children].reduce((n,t)=>n+(t.hasAttribute('data-featured')?2:1),0),rows=new Set([...g.children].map(t=>Math.round(t.getBoundingClientRect().top))).size,f=document.querySelector('.widget-filter');
+    return {h:document.getElementById('widgets').offsetHeight,rows,needed:Math.ceil(cells/cols),filterRows:new Set([...f.children].map(b=>Math.round(b.getBoundingClientRect().top))).size,
+      intro:document.querySelector('#widgets-intro').textContent,bg:getComputedStyle(document.querySelector('#widgets')).backgroundColor,body:getComputedStyle(document.body).backgroundColor};});
+  for(const [w,h,max] of [[1440,900,640],[390,844,1200]]){
+    await p.setViewportSize({width:w,height:h});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
+    for(const selector of removed)assert.equal(await p.locator(selector).count(),0,selector+' still in the page');
+    const r=await height();
+    assert.ok(r.h<=max,`${w}: section ${r.h} > ${max}`);
+    assert.equal(r.rows,r.needed,`${w}: grid rows ${r.rows} for ${r.needed} rows of cells (holes)`);
+    assert.equal(r.filterRows,1,`${w}: filter wraps`);
+    // Fix round #11: "Tap" on a touch screen (this page emulates one), "Click" with a mouse (v12-content.cjs).
+    assert.equal(r.intro,copy['v12.widgetsIntro']);
+    assert.ok(r.bg==='rgba(0, 0, 0, 0)'||r.bg===r.body,`background ${r.bg} vs ${r.body}`);
+    console.log(engine,w,'sección Widgets',Math.round(r.h),'px (máx',max+')');
+  }
+  await p.setViewportSize({width:1440,height:900});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
+  // Grid: 18 tiles, featured ones span 2 columns, every tile shows a face and a name.
+  const grid=await p.evaluate(()=>{const tiles=[...document.querySelectorAll('#widget-grid .widget-tile')];const one=tiles.find(t=>!t.hasAttribute('data-featured')).getBoundingClientRect().width;
+    return {n:tiles.length,cols:getComputedStyle(document.querySelector('#widget-grid')).gridTemplateColumns.split(' ').length,
+      featured:tiles.filter(t=>t.hasAttribute('data-featured')).map(t=>[t.dataset.widget,Math.round(t.getBoundingClientRect().width/one)]),
+      complete:tiles.every(t=>t.querySelector('.tile-face').children.length&&t.querySelector('.tile-name').textContent.trim())};});
+  assert.equal(grid.n,18);assert.ok(grid.complete);
+  assert.deepEqual(grid.featured.map(([id,span])=>[id,span>=2]),[['calendar',true],['projects',true]]);
+  // Filter: Development shows 4; All restores 18; arrows move the selection.
+  const visible=()=>p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].filter(t=>!t.hidden).length);
+  await p.locator('.widget-filter [data-filter=dev]').click();assert.equal(await visible(),4);
+  await p.keyboard.press('ArrowRight');assert.equal(await p.locator('.widget-filter [aria-selected=true]').getAttribute('data-filter'),'mac');
+  await p.keyboard.press('Home');assert.equal(await visible(),18);
+  // Every tile opens its sheet with the right panel; Esc closes and focus returns to the tile.
+  const ids=await p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].map(t=>t.dataset.widget));
+  for(const [i,id] of ids.entries()){
+    const tile=p.locator(`#widget-grid [data-widget="${id}"]`);
+    if(i%2)await tile.tap();else await tile.click();
+    await p.waitForFunction(()=>document.querySelector('#widget-sheet').open);
+    const s=await p.evaluate(()=>{const sc=displays.widgets,f=sc.flyout.getBoundingClientRect(),r=sc.root.getBoundingClientRect();return {panel:sc.panelId,visible:!sc.flyout.hidden,title:document.activeElement.id,
+      inside:f.left>=r.left+7.5&&f.right<=r.right-7.5&&f.top>=r.top-.5,wide:sc.flyout.scrollWidth>sc.flyout.clientWidth+1};});
+    // Every sheet shows its whole panel inside the stage, with no sideways overflow (Mail was cut at the edge).
+    assert.deepEqual([s.panel,s.visible,s.inside,s.wide],[id,true,true,false],id+' sheet panel');
+    if(s.panel!==null&&s.panel!==''){assert.ok(s.panel===id||s.panel==='more',id+' panel '+s.panel);assert.ok(s.visible);}
+    assert.equal(s.title,'sheet-title');
+    await p.keyboard.press('Escape');
+    await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
+    assert.equal(await p.evaluate(()=>document.activeElement.dataset.widget),id,'focus back on '+id);
+  }
+  // Fix round #2, #3 and #9: in light mode the sheet's replica is light like the hero; Mail shows its panel; the big clock reads.
+  await p.emulateMedia({colorScheme:'light'});
+  for(const id of ['calendar','mail']){
+    await p.locator(`#widget-grid [data-widget="${id}"]`).click();await p.waitForFunction(()=>document.querySelector('#widget-sheet').open);
+    const look=await p.evaluate(()=>{const lum=c=>{const m=c.match(/[\d.]+/g).map(Number).slice(0,3).map(v=>{v/=255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;});return .2126*m[0]+.7152*m[1]+.0722*m[2];};
+      const ratio=(a,b)=>{const x=lum(a),y=lum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
+      const face=document.querySelector('#widget-sheet .sheet-face .face-clock,#widget-sheet .sheet-face .face-reading,#widget-sheet .sheet-face');
+      return {sheet:getComputedStyle(displays.widgets.flyout).backgroundColor,hero:getComputedStyle(displays.hero.flyout.hidden?displays.hero.root.querySelector('.native-bar'):displays.hero.flyout).backgroundColor,
+        appearance:[displays.widgets.root.dataset.appearance,displays.hero.root.dataset.appearance],panel:displays.widgets.panelId,open:!displays.widgets.flyout.hidden,
+        hiddenNote:Boolean(document.querySelector('#hidden-widget')),face:ratio(getComputedStyle(face).color,(n=>{for(;n;n=n.parentElement){const c=getComputedStyle(n).backgroundColor,a=c.match(/[\d.]+/g).map(Number);if(a.length<4||a[3]>.5)return c;}return 'rgb(255,255,255)';})(face))};});
+    assert.equal(look.appearance[0],look.appearance[1],'sheet replica follows the page scheme like the hero');
+    assert.equal(look.appearance[0],'light');
+    assert.deepEqual([look.panel,look.open,look.hiddenNote],[id,true,false],id+' panel in the sheet');
+    assert.ok(look.face>=4.5,id+' face contrast '+look.face.toFixed(1));
+    await p.keyboard.press('Escape');await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
+  }
+  // The System panel inside the sheet is interactive: its segmented control changes the list.
+  await p.locator('#widget-grid [data-widget=system]').click();
+  const before=await p.evaluate(()=>displays.widgets.flyout.querySelector('.system-list-head ~ *')?.textContent||displays.widgets.flyout.textContent);
+  await p.locator('#widget-display [data-action=segment][data-value="metric:memory"]').first().click();
+  assert.notEqual(await p.evaluate(()=>displays.widgets.flyout.querySelector('.system-list-head ~ *')?.textContent||displays.widgets.flyout.textContent),before);
+  // Esc still closes the sheet after using the panel inside it.
+  await p.keyboard.press('Escape');await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open,null,{timeout:2000});
+  // Prev / Next cycle inside the filter.
+  await p.locator('.widget-filter [data-filter=dev]').click();
+  const dev=await p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].filter(t=>!t.hidden).map(t=>t.dataset.widget));
+  await p.locator(`#widget-grid [data-widget="${dev[0]}"]`).click();
+  const seen=[];for(let i=0;i<dev.length;i++){await p.locator('#sheet-next').click();seen.push(await p.locator('#sheet-title').textContent());}
+  assert.equal(new Set(seen).size,dev.length);
+  await p.locator('#sheet-prev').click();
+  assert.equal(await p.locator('#sheet-title').textContent(),seen.at(-2));
+  await p.locator('#sheet-close').click();await p.locator('.widget-filter [data-filter=all]').click();
+  // Deep link to Calendar shows Join.
+  await p.goto('about:blank');await gotoHome(p,url+'#widgets?w=calendar');await p.waitForFunction(()=>document.querySelector('#widget-sheet').open);
+  assert.ok(await p.evaluate(()=>{const j=displays.widgets.flyout.querySelector('[data-action=external][data-value=join]');return Boolean(j&&j.getBoundingClientRect().width);}),'Join visible');
+  await p.keyboard.press('Escape');await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open,null,{timeout:2000});
+  // Tray settings sheet: Disk → In More removes it from the mini bar; Reset → confirm brings it back.
+  await p.locator('#tray-sheet-open').click();await p.waitForFunction(()=>document.querySelector('#tray-sheet').open);
+  const diskInBar=()=>p.evaluate(()=>Boolean(displays.placement.nativeBar.querySelector('.bar-trailing > [data-face=disk]')));
+  const moveDisk=async to=>{await p.locator('#tray-settings [data-slot-row=disk]').click({button:'right'});await p.locator(`#tray-settings .settings-menu [data-slot-to=${to}]`).click();};
+  // The page's sample keeps Disk in More: bring it to the bar first, then send it back with the row menu.
+  if(!await diskInBar()){await moveDisk('bar');assert.equal(await diskInBar(),true,'Disk on the mini bar');}
+  await moveDisk('more');
+  assert.equal(await diskInBar(),false,'mini bar lost Disk');
+  await p.locator('#tray-settings [data-slot-reset]').click();
+  await p.locator('#tray-settings .settings-reset-dialog button[value=reset]').click();
+  await p.waitForTimeout(100);
+  // Reset restores the app's shipped order (barDefaults), which has Disk in the bar.
+  assert.equal(await p.evaluate(()=>barDefaults.includes('disk')),true);
+  assert.equal(await diskInBar(),true,'Disk back after reset');
+  await p.keyboard.press('Escape');
+  // #feature-tray lands on #widgets.
+  await p.goto('about:blank');await gotoHome(p,url+'#feature-tray');await p.waitForTimeout(1500);
+  assert.ok(await p.evaluate(()=>Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<80&&location.hash==='#widgets'),'alias');
+  assert.deepEqual(errors,[]);
+  console.log(engine,'→ 18 mosaicos (',grid.cols,'columnas a 1440), Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets');
+}finally{await b.close();}});

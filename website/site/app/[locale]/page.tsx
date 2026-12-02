@@ -1,3 +1,4 @@
+import Script from 'next/script';
 import { localizedMarkup } from '@/prototype/markup';
 import {
   downloadUrl, homePaths, licenseUrl, locales, pageMetadata, serializeScriptData, strings, type Locale,
@@ -41,7 +42,8 @@ export default async function Home({ params }: PageProps) {
       <div suppressHydrationWarning dangerouslySetInnerHTML={{ __html: markup }} />
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeScriptData(application) }} />
       <script id="cala-strings" type="application/json" dangerouslySetInnerHTML={{ __html: runtimeStrings }} />
-      <script src="/site.js" defer />
+      {/* The demo canonicalizes initial deep links after Next has restored its URL. */}
+      <Script src="/site.js" strategy="afterInteractive" />
     </>
   );
 }

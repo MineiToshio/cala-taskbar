@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build"
+    "build": "next build",
+    "test:site": "bash tests/run-all.sh"
   },
   "engines": {
     "node": ">=20.19.0"
