@@ -79,16 +79,16 @@ final class ZoneWindowMover: @unchecked Sendable {
                 window = hit
                 let source = field.map { "event field \($0)" }
                     ?? "window list (event fields 92=\(receiverID), 91=\(pointedID))"
-                log("zones: press candidate \(hit.key.windowID) from \(source)")
+                tap?.noteProbe(.notMoved, generation: generation, selection: "candidate \(hit.key.windowID) from \(source)")
             case .blocked(let blocker):
                 let owner = blocker.ownerName ?? "unknown owner"
                 let layer = blocker.layer.map(String.init) ?? "unknown"
-                log("zones: press blocked by \(owner), layer \(layer), bounds \(blocker.bounds)")
+                tap?.noteProbe(.noCandidate, generation: generation,
+                               selection: "blocked by \(owner), layer \(layer), bounds \(blocker.bounds)")
                 return
             case .empty:
                 return
             }
-            tap?.noteProbe(.notMoved, generation: generation)
             var initialTabWindowIDs: Set<CGWindowID>?
             if window.key.pid != ownPID,
                ZoneDragCandidate.mayDetachTab(at: point, in: window.frame) {
@@ -137,10 +137,7 @@ final class ZoneWindowMover: @unchecked Sendable {
             // Confirm external drags on the CG move, before any AX call: until the tap knows about the drag, a
             // right-click would reach the app (a context menu mid-drag).
             candidate = nil
-            guard tap.confirmDrag(generation: generation) else {
-                log("zones: drag detected, zones not shown (press ended before confirmation)")
-                return
-            }
+            guard tap.confirmDrag(generation: generation) else { return }
             drags = drags.filter { $0.key + 8 > generation }
             if let detached {
                 // Chromium can publish the AX window only after the tab has finished detaching.
@@ -305,10 +302,7 @@ final class ZoneWindowMover: @unchecked Sendable {
             }
             queue.async { [self] in
                 guard !cancellation.isCancelled else { return }
-                guard tap.confirmDrag(generation: generation) else {
-                    log("zones: drag detected, zones not shown (press ended during AppKit validation)")
-                    return
-                }
+                guard tap.confirmDrag(generation: generation) else { return }
                 drags = drags.filter { $0.key + 8 > generation }
                 let restored = records.restoreOnDrag(window.key, current: current, cursorX: cursorX,
                                                      initialFrameAX: window.frame)

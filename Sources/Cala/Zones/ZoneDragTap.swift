@@ -46,6 +46,7 @@ final class ZoneDragTap: @unchecked Sendable {
         var machine = ZoneDragMachine()
         var displays = Displays(cgFrames: [], values: [])
         var probeStatus = ProbeStatus.noCandidate
+        var probeSelection: String?
         var checkPending = false
         var syncPending = false
         /// The installed port, read by the callback to re-enable itself.
@@ -205,15 +206,19 @@ final class ZoneDragTap: @unchecked Sendable {
 
     /// Promotes the press to a window drag if it is still the current one. Called by the worker.
     func confirmDrag(generation: UInt64) -> Bool {
-        let (confirmed, sync) = state.withLockUnchecked { s -> (Bool, Bool) in
-            guard s.machine.confirmDrag(generation: generation) else { return (false, false) }
+        let result = state.withLockUnchecked { s -> (sync: Bool, selection: String?)? in
+            guard s.machine.confirmDrag(generation: generation) else { return nil }
             // Shift may already be held: let main show the overlay without waiting for the next event.
             let sync = !s.syncPending
             s.syncPending = true
-            return (true, sync)
+            let selection = s.probeSelection
+            s.probeSelection = nil
+            return (sync, selection)
         }
-        if sync { onSync() }
-        return confirmed
+        guard let result else { return false }
+        if result.sync { onSync() }
+        if let selection = result.selection { log("zones: drag confirmed (\(selection))") }
+        return true
     }
 
     /// The worker could not resolve the confirmed window: drop the drag and let main hide any overlay.
@@ -235,20 +240,27 @@ final class ZoneDragTap: @unchecked Sendable {
         }
     }
 
-    func noteProbe(_ status: ProbeStatus, generation: UInt64) {
+    func noteProbe(_ status: ProbeStatus, generation: UInt64, selection: String? = nil) {
         state.withLockUnchecked { s in
-            if s.machine.isPending(generation: generation) { s.probeStatus = status }
+            guard s.machine.isPending(generation: generation) else { return }
+            s.probeStatus = status
+            if let selection { s.probeSelection = selection }
         }
     }
 
     func endPending(generation: UInt64, timedOut: Bool = false) {
-        let status = state.withLockUnchecked { s -> ProbeStatus? in
+        let probe = state.withLockUnchecked { s -> (status: ProbeStatus, selection: String?)? in
             guard s.machine.endPending(generation: generation) else { return nil }
             s.checkPending = false
-            return s.probeStatus
+            let selection = s.probeSelection
+            s.probeSelection = nil
+            return (s.probeStatus, selection)
         }
-        guard let status else { return }
-        if timedOut { log("zones: window probe timed out before drag confirmation (\(status.rawValue))") }
+        guard let probe else { return }
+        if timedOut {
+            let selection = probe.selection.map { "; \($0)" } ?? ""
+            log("zones: window probe timed out before drag confirmation (\(probe.status.rawValue)\(selection))")
+        }
         onPendingEnd(generation)
     }
 
@@ -301,6 +313,7 @@ final class ZoneDragTap: @unchecked Sendable {
                 guard s.port != nil else { return nil }
                 s.checkPending = false
                 s.probeStatus = .noCandidate
+                s.probeSelection = nil
                 return s.machine.leftDown(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
             }
             if let gen {
@@ -331,6 +344,7 @@ final class ZoneDragTap: @unchecked Sendable {
             let (generation, release) = state.withLockUnchecked { s -> (UInt64, ZoneDragMachine.Release?) in
                 guard s.port != nil else { return (s.machine.generation, nil) }
                 s.checkPending = false
+                s.probeSelection = nil
                 let release = s.machine.leftUp(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
                 return (s.machine.generation, release)
             }
