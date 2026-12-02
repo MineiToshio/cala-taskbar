@@ -10,13 +10,13 @@ The Cala app has no usage analytics. It stores your settings on your Mac and pro
 
 ## Problem and crash reports
 
-If your copy of Cala supports reporting, you can use **Report a problem** to send a report yourself. When you press **Send**, Sentry receives your message, category and optional reply email. We use reports to investigate problems and your email to reply. A copy of Cala without reporting configured lets you copy the report to share yourself.
+If your copy of Cala supports sending, you can use **Report a problem** to send a report yourself. You can preview your message, optional contact email and any technical details you choose to include. Cala sends your message and optional contact email as you write them. We use reports to investigate problems and your email to reply. If sending is unavailable, you can copy the report and share it yourself.
 
-Every report includes the Cala version and build, macOS version, Mac model, processor architecture, memory, language and region, display count, permission status and selected Cala settings. Recent Cala logs are attached by default. You can review or omit them from a problem report.
+Reports share only selected technical details. These can include information about Cala, macOS and your Mac, permission status, selected settings and recent structured activity. A problem report includes these details by default, and you can omit them before sending.
 
-After a crash, Cala asks before sending a report when it next opens. This default is called **Ask me**. You can review the report, send it or decline. In **Settings → Help and diagnostics → Advanced options**, under **If Cala quits on its own**, choose **Send without asking** to send future crash reports automatically, or **Never send** to turn crash reporting off. Each crash report includes the crash log, diagnostics and recent activity, which can name apps. Cala adds a summary when it can read the stack trace. A crash report you send manually can include your comment. The reply email field is sent only with non-crash feedback.
+After a crash, Cala asks before sending a report when it next opens. This default is called **Ask me**. You can review the report, send it or decline. In **Settings → Help and diagnostics → Advanced options**, under **If Cala quits on its own**, choose **Send without asking** to send future crash reports automatically, or **Never send** to turn crash reporting off. Crash reports include a summary with selected crash details and recent structured activity. If you send a crash report yourself, you can add a message and an optional contact email.
 
-Cala sends crash and problem reports only to Sentry. Cala removes all Google user data before sending either kind of report, including Google Tasks and Google Calendar identifiers and titles, Google account email addresses and Google tokens. Cala also masks common identifiers such as email addresses and your local username in technical text.
+Cala sends crash and problem reports only to Sentry. The technical details exclude Google Tasks and Google Calendar data, including IDs, titles and account information.
 
 ## Google Tasks and calendar
 
