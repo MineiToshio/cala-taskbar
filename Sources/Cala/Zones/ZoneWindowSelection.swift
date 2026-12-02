@@ -14,36 +14,34 @@ enum ZoneWindowSelection {
             guard layer == 0, let id, let pid else { return nil }
             return ZoneDragCandidate.Window(key: .init(pid: pid, windowID: id), frame: bounds)
         }
+
+        func isDock(_ dockPID: pid_t?) -> Bool {
+            (dockPID != nil && pid == dockPID) || ownerName == "Dock"
+        }
     }
 
     enum Hit {
-        case window(ZoneDragCandidate.Window)
+        case window(ZoneDragCandidate.Window, eventField: Int?)
         case blocked(Window)
         case empty
     }
 
-    /// The event's receiving window takes precedence over visual stacking.
-    static func eventTarget(_ id: CGWindowID, in windows: [Window]) -> Hit {
-        guard id != 0, let window = windows.first(where: { $0.id == id }) else { return .empty }
-        if let normal = window.normalWindow { return .window(normal) }
-        return .blocked(window)
-    }
-
-    /// Fallback for events without a window ID. Windows are ordered front to back.
-    static func windowUnder(_ point: CGPoint, in windows: [Window], dockPID: pid_t?, displays: [CGRect]) -> Hit {
-        let visible = windows.filter { window in
-            window.alpha != 0 && window.bounds.contains(point)
-                && !ZoneDragCandidate.isDockDisplaySurface(owner: window.pid, dockPID: dockPID,
-                                                            frame: window.bounds, displays: displays)
+    /// Prefer the event's normal window, then walk the window list from front to back.
+    static func windowUnder(_ point: CGPoint, in windows: [Window], receiverID: CGWindowID = 0,
+                            pointedID: CGWindowID = 0, dockPID: pid_t?, displays: [CGRect]) -> Hit {
+        func preferred(_ id: CGWindowID) -> ZoneDragCandidate.Window? {
+            guard id != 0, let window = windows.first(where: { $0.id == id }),
+                  window.alpha != 0, window.bounds.contains(point), !window.isDock(dockPID) else { return nil }
+            return window.normalWindow
         }
-        let firstNormalPID = visible.first { $0.layer == 0 }?.pid
-        for window in visible {
-            if let normal = window.normalWindow { return .window(normal) }
-            // Treat low layers as overlays only when they cover their own app's normal window.
-            let isDock = (dockPID != nil && window.pid == dockPID) || window.ownerName == "Dock"
-            if !isDock, let layer = window.layer, (1..<24).contains(layer),
-               let pid = window.pid, pid == firstNormalPID { continue }
-            return .blocked(window)
+        if let normal = preferred(receiverID) { return .window(normal, eventField: 92) }
+        if let normal = preferred(pointedID) { return .window(normal, eventField: 91) }
+
+        for window in windows where window.alpha != 0 && window.bounds.contains(point) {
+            if ZoneDragCandidate.isDockDisplaySurface(owner: window.pid, dockPID: dockPID,
+                                                      frame: window.bounds, displays: displays) { continue }
+            if window.isDock(dockPID) || (window.layer ?? 0) >= 24 { return .blocked(window) }
+            if let normal = window.normalWindow { return .window(normal, eventField: nil) }
         }
         return .empty
     }

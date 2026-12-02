@@ -62,7 +62,7 @@ final class ZoneDragTap: @unchecked Sendable {
 
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
     // Set before install, read on the tap thread. Each must only dispatch.
-    private let onPress: (UInt64, CGPoint, CGWindowID) -> Void
+    private let onPress: (UInt64, CGPoint, CGWindowID, CGWindowID) -> Void
     private let onMoveCheck: (UInt64) -> Void
     private let onSync: () -> Void
     private let onRelease: (ZoneDragMachine.Release) -> Void
@@ -75,7 +75,7 @@ final class ZoneDragTap: @unchecked Sendable {
     private var runLoop: CFRunLoop?
     private var finished: DispatchSemaphore?
 
-    init(onPress: @escaping (UInt64, CGPoint, CGWindowID) -> Void, onMoveCheck: @escaping (UInt64) -> Void,
+    init(onPress: @escaping (UInt64, CGPoint, CGWindowID, CGWindowID) -> Void, onMoveCheck: @escaping (UInt64) -> Void,
          onSync: @escaping () -> Void, onRelease: @escaping (ZoneDragMachine.Release) -> Void,
          onPendingEnd: @escaping (UInt64) -> Void, onDisabled: @escaping (CGEventType) -> Void) {
         self.onPress = onPress
@@ -305,10 +305,8 @@ final class ZoneDragTap: @unchecked Sendable {
             }
             if let gen {
                 let receiver = event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
-                let hit = CGWindowID(exactly: receiver) ?? 0
-                let windowID = hit != 0 ? hit
-                    : CGWindowID(exactly: event.getIntegerValueField(.mouseEventWindowUnderMousePointer)) ?? 0
-                onPress(gen, p, windowID)
+                let pointed = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+                onPress(gen, p, CGWindowID(exactly: receiver) ?? 0, CGWindowID(exactly: pointed) ?? 0)
                 // Expire an unfinished probe even when the worker or AppKit is still busy or mouse-up is lost.
                 DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + Self.pendingLimit) { [weak self] in
                     self?.endPending(generation: gen, timedOut: true)

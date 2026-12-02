@@ -67,18 +67,19 @@ final class ZoneWindowMover: @unchecked Sendable {
         !cancellation.isCancelled && SessionActivity.shared.isOnConsole && tap?.isFromCurrentInstallation(generation) == true
     }
 
-    func press(generation: UInt64, at point: CGPoint, eventWindowID: CGWindowID) {
+    func press(generation: UInt64, at point: CGPoint, receiverID: CGWindowID, pointedID: CGWindowID) {
         queue.async { [self] in
             guard installationIsActive(generation) else { return }
             candidate = nil
             let windows = Self.onScreenWindows()
             let window: ZoneDragCandidate.Window
-            let hit = eventWindowID == 0
-                ? Self.windowUnder(point, in: windows)
-                : ZoneWindowSelection.eventTarget(eventWindowID, in: windows)
+            let hit = Self.windowUnder(point, in: windows, receiverID: receiverID, pointedID: pointedID)
             switch hit {
-            case .window(let hit):
+            case .window(let hit, let field):
                 window = hit
+                let source = field.map { "event field \($0)" }
+                    ?? "window list (event fields 92=\(receiverID), 91=\(pointedID))"
+                log("zones: press candidate \(hit.key.windowID) from \(source)")
             case .blocked(let blocker):
                 let owner = blocker.ownerName ?? "unknown owner"
                 let layer = blocker.layer.map(String.init) ?? "unknown"
@@ -221,13 +222,15 @@ final class ZoneWindowMover: @unchecked Sendable {
         }
     }
 
-    private static func windowUnder(_ point: CGPoint, in windows: [ZoneWindowSelection.Window]) -> ZoneWindowSelection.Hit {
+    private static func windowUnder(_ point: CGPoint, in windows: [ZoneWindowSelection.Window],
+                                    receiverID: CGWindowID, pointedID: CGWindowID) -> ZoneWindowSelection.Hit {
         let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
         // CoreGraphics display bounds: already top-left based and safe off the main thread (NSScreen is not).
         var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
         CGGetActiveDisplayList(16, &ids, &count)
         let displays = ids.prefix(Int(count)).map(CGDisplayBounds)
-        return ZoneWindowSelection.windowUnder(point, in: windows, dockPID: dockPID, displays: displays)
+        return ZoneWindowSelection.windowUnder(point, in: windows, receiverID: receiverID, pointedID: pointedID,
+                                               dockPID: dockPID, displays: displays)
     }
 
     private static func bounds(of id: CGWindowID) -> CGRect? {

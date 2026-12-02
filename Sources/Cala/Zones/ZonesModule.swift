@@ -108,7 +108,9 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
         let mover = ZoneWindowMover()
         let tap = ZoneDragTap(
-            onPress: { [weak mover] gen, point, windowID in mover?.press(generation: gen, at: point, eventWindowID: windowID) },
+            onPress: { [weak mover] gen, point, receiverID, pointedID in
+                mover?.press(generation: gen, at: point, receiverID: receiverID, pointedID: pointedID)
+            },
             onMoveCheck: { [weak mover] gen in mover?.checkMove(generation: gen) },
             onSync: { [weak self] in ZoneDragTap.performOnMainDuringDrag { self?.sync(run) } },
             onRelease: { [weak self] release in DispatchQueue.main.async { self?.release(release, run: run) } },
@@ -286,6 +288,13 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         self.session = session
         let palette = ZoneOverlay.Palette.make(theme: config.config.theme)
         for screen in changed { overlay.replace(overlayScreen(screen), palette: palette) }
+        if let snapshot = tap?.takeSnapshot(), snapshot.generation == session.generation, snapshot.zonesMode {
+            // Repaint the highlight without running the strip's dwell logic from its own layout notification.
+            let picked = stripSuspendsPicking(at: snapshot.point) ? nil
+                : updateTarget(point: snapshot.point, command: snapshot.command, show: false)
+            let index = self.session?.screens.first { $0.key == self.session?.screenKey }?.index
+            overlay.update(screen: index, target: picked?.target)
+        }
     }
 
     // MARK: Zones mode (main)

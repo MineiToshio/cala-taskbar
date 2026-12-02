@@ -845,9 +845,9 @@ do {
     expect("Drag start: an 8 pt top-right corner handle with fixed far edges does not confirm",
            !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 100, y: 70, width: 840, height: 629.5),
                                      press: CGPoint(x: 892, y: 108), pressFrame: start, cursor: CGPoint(x: 932, y: 78)))
-    expect("Drag start: a fixed edge on either resized axis blocks confirmation",
-           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 100, y: 130, width: 840, height: 560),
-                                     press: titlePress, pressFrame: start, cursor: titleCursor))
+    expect("Drag start: an 8 pt side handle with a fixed opposite edge does not confirm",
+           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 60, y: 100, width: 840, height: 600),
+                                     press: CGPoint(x: 108, y: 120), pressFrame: start, cursor: CGPoint(x: 68, y: 120)))
     expect("Drag start: a plain move confirms without title-band checks",
            ZoneWindowFit.isDragStart(from: start, to: start.offsetBy(dx: 3, dy: 0),
                                     press: start.origin, pressFrame: start, cursor: CGPoint(x: 103, y: 100)))
@@ -870,6 +870,20 @@ do {
 // MARK: Drag candidates
 
 do {
+    let leftTile = CGRect(x: 0, y: 25, width: 720, height: 875)
+    let rightTile = leftTile.offsetBy(dx: 720, dy: 0)
+    let leftRestored = CGRect(x: 0, y: 65, width: 600, height: 550)
+    let rightRestored = leftRestored.offsetBy(dx: 840, dy: 0)
+    let key = ZoneRestore.WindowKey(pid: 8, windowID: 10)
+    var left = ZoneDragCandidate(original: .init(key: key, frame: leftTile), point: CGPoint(x: 360, y: 45))
+    var right = ZoneDragCandidate(original: .init(key: key, frame: rightTile), point: CGPoint(x: 1080, y: 45))
+    expect("Drag candidate: untile from the left half confirms on the first sample",
+           left.originalMoved(to: leftRestored, at: CGPoint(x: 300, y: 85)))
+    expect("Drag candidate: untile from the right half confirms on the first sample",
+           right.originalMoved(to: rightRestored, at: CGPoint(x: 1140, y: 85)))
+}
+
+do {
     let frame = CGRect(x: 100, y: 100, width: 800, height: 600)
     let window = ZoneDragCandidate.Window(key: .init(pid: 8, windowID: 10), frame: frame)
     let press = CGPoint(x: 150, y: 110)
@@ -888,11 +902,13 @@ do {
                 bounds: CGRect = CGRect(x: 100, y: 900, width: 300, height: 80)) -> ZoneWindowSelection.Window {
         ZoneWindowSelection.Window(id: id, pid: pid, ownerName: owner, layer: layer, alpha: alpha, bounds: bounds)
     }
-    func hit(_ windows: [ZoneWindowSelection.Window]) -> ZoneWindowSelection.Hit {
-        ZoneWindowSelection.windowUnder(point, in: windows, dockPID: 7, displays: [display])
+    func hit(_ windows: [ZoneWindowSelection.Window], receiverID: CGWindowID = 0,
+             pointedID: CGWindowID = 0) -> ZoneWindowSelection.Hit {
+        ZoneWindowSelection.windowUnder(point, in: windows, receiverID: receiverID, pointedID: pointedID,
+                                       dockPID: 7, displays: [display])
     }
-    func pickedID(_ hit: ZoneWindowSelection.Hit) -> CGWindowID? {
-        if case .window(let picked) = hit { return picked.key.windowID }
+    func pickedID(_ hit: ZoneWindowSelection.Hit, from field: Int? = nil) -> CGWindowID? {
+        if case .window(let picked, let eventField) = hit, eventField == field { return picked.key.windowID }
         return nil
     }
     func blocker(_ hit: ZoneWindowSelection.Hit) -> ZoneWindowSelection.Window? {
@@ -900,32 +916,42 @@ do {
         return nil
     }
     let normal = window(1)
-    let overlay = window(2, layer: 3)
-    let inspector = window(3, layer: 3, pid: 9, owner: "Inspector")
+    let inspector = window(2, layer: 3)
+    let childOverlay = window(3, layer: 3, pid: 9)
     let otherNormal = window(4, pid: 9)
-    expect("Window selection: a same-app overlay is skipped over its own normal window",
-           pickedID(hit([overlay, normal])) == 1)
-    expect("Window selection: another app's inspector blocks the fallback",
-           blocker(hit([inspector, normal]))?.id == inspector.id)
-    expect("Window selection: an overlay blocks when the first layer-0 window below it is from another app",
-           blocker(hit([overlay, otherNormal, normal]))?.id == overlay.id)
-    expect("Window selection: the event ID selects its receiver despite the stacking order",
-           pickedID(ZoneWindowSelection.eventTarget(1, in: [inspector, otherNormal, normal])) == 1)
-    expect("Window selection: a floating event receiver blocks even over its own app",
-           blocker(ZoneWindowSelection.eventTarget(2, in: [overlay, normal]))?.id == overlay.id)
-    let missingTarget = ZoneWindowSelection.eventTarget(99, in: [normal])
-    expect("Window selection: a missing event receiver never substitutes another window", {
-        if case .empty = missingTarget { return true }
-        return false
-    }())
+    let inspectorHit = hit([inspector, normal])
+    expect("Window selection: a same-process inspector leaves its document as the candidate",
+           pickedID(inspectorHit) == 1)
+    if case .window(let selected, _) = inspectorHit {
+        var candidate = ZoneDragCandidate(original: selected, point: point)
+        expect("Drag candidate: moving an inspector does not confirm its stationary document",
+               !candidate.originalMoved(to: normal.bounds, at: CGPoint(x: 220, y: 945))
+                   && !candidate.originalMoved(to: normal.bounds, at: CGPoint(x: 247, y: 930)))
+    } else {
+        expect("Drag candidate: moving an inspector does not confirm its stationary document", false)
+    }
+    expect("Window selection: a child overlay is skipped over its parent across processes",
+           pickedID(hit([childOverlay, normal])) == 1)
+    expect("Window selection: field 92 prefers its normal receiver over field 91 and the window list",
+           pickedID(hit([inspector, otherNormal, normal], receiverID: 1, pointedID: 4), from: 92) == 1)
+    expect("Window selection: field 92 ignores a layer-3 window and falls back to the window list",
+           pickedID(hit([inspector, normal], receiverID: 2)) == 1)
+    let outside = window(5, bounds: normal.bounds.offsetBy(dx: 500, dy: 0))
+    expect("Window selection: field 91 is used when field 92 is outside the press point",
+           pickedID(hit([otherNormal, outside, normal], receiverID: 5, pointedID: 1), from: 91) == 1)
+    expect("Window selection: a missing event receiver falls back to the window list",
+           pickedID(hit([normal], receiverID: 99)) == 1)
     expect("Window selection: menus block at layer 24 and layer 101",
-           blocker(hit([window(2, layer: 24), normal]))?.layer == 24
+           blocker(hit([window(2, layer: 24), normal], receiverID: 2))?.layer == 24
                && blocker(hit([window(2, layer: 101), normal]))?.layer == 101)
     expect("Window selection: transparent windows are skipped even at menu level",
            pickedID(hit([window(2, layer: 101, alpha: 0), normal])) == 1)
     expect("Window selection: the full-display Dock surface is skipped but the Dock bar blocks",
            pickedID(hit([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal])) == 1
                && blocker(hit([window(2, layer: 20, pid: 7, owner: "Dock"), normal]))?.ownerName == "Dock")
+    expect("Window selection: field 92 pointing to the Dock falls back to the window list",
+           pickedID(hit([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal], receiverID: 2)) == 1
+               && blocker(hit([window(2, layer: 20, pid: 7, owner: "Dock"), normal], receiverID: 2))?.ownerName == "Dock")
 }
 
 do {

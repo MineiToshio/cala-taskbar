@@ -282,17 +282,30 @@ enum ZoneWindowFit {
                             cursor: CGPoint) -> Bool {
         guard originMoved(from: start, to: now) else { return false }
         guard sizeChanged(from: start, to: now) else { return true }
-        // A resize leaves an opposite edge fixed on an axis whose size changed.
-        let fixedWidthEdge = abs(now.width - start.width) >= 1
-            && (abs(now.minX - start.minX) <= 1 || abs(now.maxX - start.maxX) <= 1)
-        let fixedHeightEdge = abs(now.height - start.height) >= 1
-            && (abs(now.minY - start.minY) <= 1 || abs(now.maxY - start.maxY) <= 1)
-        guard !fixedWidthEdge, !fixedHeightEdge else { return false }
+        let fromLeft = press.x - pressFrame.minX
+        let fromRight = pressFrame.maxX - press.x
         let fromTop = press.y - pressFrame.minY
-        return pressFrame.contains(press) && fromTop >= resizeEdge && fromTop < titleBandHeight
-            && press.x - pressFrame.minX >= resizeEdge && pressFrame.maxX - press.x >= resizeEdge
-            && pressFrame.maxY - press.y >= resizeEdge
-            && now.contains(cursor) && cursor.y - now.minY < titleBandHeight
+        let fromBottom = pressFrame.maxY - press.y
+        guard pressFrame.contains(press), fromTop >= resizeEdge, fromTop < titleBandHeight,
+              fromLeft >= resizeEdge, fromRight >= resizeEdge, fromBottom >= resizeEdge,
+              now.contains(cursor), cursor.y - now.minY < titleBandHeight else { return false }
+
+        // A fixed edge only indicates a resize when the press was near the opposite, moving edge.
+        func grabbedHandle(from old: (min: CGFloat, max: CGFloat), to new: (min: CGFloat, max: CGFloat),
+                           pressFromMin: CGFloat, pressFromMax: CGFloat) -> Bool? {
+            guard abs((new.max - new.min) - (old.max - old.min)) >= 1 else { return nil }
+            let fixedMin = abs(old.min - new.min) <= 1
+            let fixedMax = abs(old.max - new.max) <= 1
+            guard fixedMin || fixedMax else { return nil }
+            return (fixedMin && pressFromMax <= 10) || (fixedMax && pressFromMin <= 10)
+        }
+        let horizontal = grabbedHandle(from: (start.minX, start.maxX), to: (now.minX, now.maxX),
+                                       pressFromMin: fromLeft, pressFromMax: fromRight)
+        let vertical = grabbedHandle(from: (start.minY, start.maxY), to: (now.minY, now.maxY),
+                                     pressFromMin: fromTop, pressFromMax: fromBottom)
+        // When both axes have a fixed edge, the handle is the corner at their moving edges.
+        let grabbedResizeHandle = (horizontal != nil || vertical != nil) && (horizontal ?? true) && (vertical ?? true)
+        return !grabbedResizeHandle
     }
 
     private static func originMoved(from start: CGRect, to now: CGRect) -> Bool {
