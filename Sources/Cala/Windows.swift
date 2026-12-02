@@ -2,6 +2,12 @@ import AppKit
 import ApplicationServices
 import ScreenCaptureKit
 
+@_silgen_name("CGSMainConnectionID")
+private func windowServerConnectionID() -> Int32
+
+@_silgen_name("CGSCopySpacesForWindows")
+private func CGSCopySpacesForWindows(_ connection: Int32, _ mask: Int32, _ windows: CFArray) -> CFArray
+
 private enum AXWindowLookup {
     typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
     static let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY)
@@ -127,6 +133,7 @@ enum WindowService {
         guard run?.isCancelled != true else { return [] }
         let app = AXUIElementCreateApplication(pid)
         guard let arr = attr(app, kAXWindowsAttribute) as? [AXUIElement] else { return cgWindows(for: pid) }
+        let hidden = NSRunningApplication(processIdentifier: pid)?.isHidden == true
         // For Cala itself only its real windows count (not the bar's own panels).
         let own = pid == ProcessInfo.processInfo.processIdentifier ? Set(TaskbarModel.ownWindows().map { CGWindowID($0.windowNumber) }) : nil
         var ax: [WinRef] = []
@@ -137,13 +144,18 @@ enum WindowService {
             if let own, !own.contains(id) { continue }
             let sub = attr(w, kAXSubroleAttribute) as? String
             if sub == "AXUnknown" || sub == "AXSystemDialog" { continue }
+            let min = attr(w, kAXMinimizedAttribute) as? Bool
+            // Mask 7 includes all Spaces, so windows on another Space still count.
+            if min == false, !hidden,
+               CFArrayGetCount(CGSCopySpacesForWindows(windowServerConnectionID(), 7, [NSNumber(value: id)] as CFArray)) == 0 {
+                continue
+            }
             let title = attr(w, kAXTitleAttribute) as? String ?? ""
-            let min = (attr(w, kAXMinimizedAttribute) as? Bool) ?? false
-            ax.append(WinRef(id: id, title: title, minimized: min, ax: w, pid: pid))
+            ax.append(WinRef(id: id, title: title, minimized: min ?? false, ax: w, pid: pid))
         }
         if !ax.isEmpty { return ax }
         // AX sees nothing: windows of a hidden app are still real, otherwise they are ghosts of closed windows.
-        return NSRunningApplication(processIdentifier: pid)?.isHidden == true ? cgWindows(for: pid) : []
+        return hidden ? cgWindows(for: pid) : []
     }
 
     static func press(_ el: AXUIElement, pid: pid_t, run: ModuleCancellation) {
