@@ -10,13 +10,13 @@ The Cala app has no usage analytics. It stores your settings on your Mac and pro
 
 ## Problem and crash reports
 
-If your copy of Cala supports reporting, **Report a problem** opens a form. When you press **Send**, Sentry receives your message, category and optional reply email. We use reports to investigate problems and your email to reply. A copy of Cala without reporting configured lets you copy the report to share yourself.
+If your copy of Cala supports reporting, you can use **Report a problem** to send a report yourself. When you press **Send**, Sentry receives your message, category and optional reply email. We use reports to investigate problems and your email to reply. A copy of Cala without reporting configured lets you copy the report to share yourself.
 
 Every report includes the Cala version and build, macOS version, Mac model, processor architecture, memory, language and region, display count, permission status and selected Cala settings. Recent Cala logs are attached by default. You can review or omit them from a problem report.
 
-When Cala reopens and finds a new crash log, the default is **Ask me**. You can review the report, send it or decline. In **Settings → Help and diagnostics → Advanced options**, choose **Send without asking** to send future crash reports to Sentry automatically, or **Never send** to turn crash reporting off. Each crash report includes the crash log, diagnostics and recent activity, which can name apps. Cala adds a summary when it can read the stack trace. A crash report you send manually can include your comment. The reply email field is sent only with non-crash feedback.
+After a crash, Cala asks before sending a report when it next opens. This default is called **Ask me**. You can review the report, send it or decline. In **Settings → Help and diagnostics → Advanced options**, under **If Cala quits on its own**, choose **Send without asking** to send future crash reports automatically, or **Never send** to turn crash reporting off. Each crash report includes the crash log, diagnostics and recent activity, which can name apps. Cala adds a summary when it can read the stack trace. A crash report you send manually can include your comment. The reply email field is sent only with non-crash feedback.
 
-Cala masks common identifiers such as email addresses and your local username in technical text. Its logs can still contain Google task or list IDs in request paths and excerpts from Google’s error responses. These can reach Sentry in a problem report with logs attached or in a crash report, including one sent automatically.
+Cala sends crash and problem reports only to Sentry. Starting with version 1.5.8, Cala removes all Google user data before sending either kind of report, including Google Tasks and Google Calendar identifiers and titles, Google account email addresses and Google tokens. Cala also masks common identifiers such as email addresses and your local username in technical text.
 
 ## Google Tasks and calendar
 
@@ -30,7 +30,7 @@ To disconnect, choose **Settings → Integrations → Tasks → Disconnect**. Ca
 
 Calendar uses a separate macOS permission. With full calendar access, Cala uses EventKit to read events from calendars on your Mac, including Google calendars you have added to macOS. You can choose which calendars appear in Cala. Cala shows titles, times and locations and looks for meeting links in event URLs, locations and notes. **Join** opens the meeting link. You can edit events in Calendar or withdraw Cala’s permission in macOS System Settings. Cala requests no Google Calendar API scope.
 
-Cala uses Google Tasks data to manage your tasks. If a report contains Google data, we use it to investigate the problem. We do not sell Google user data or use it for advertising. Cala’s use and transfer of information received from Google APIs will adhere to the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
+Cala uses Google Tasks data to manage your tasks. We do not sell Google user data or use it for advertising. Cala’s use and transfer of information received from Google APIs will adhere to the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
 
 ## Other connections
 
