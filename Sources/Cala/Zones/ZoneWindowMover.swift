@@ -72,14 +72,23 @@ final class ZoneWindowMover: @unchecked Sendable {
             guard installationIsActive(generation) else { return }
             candidate = nil
             let windows = Self.onScreenWindows()
-            guard let window = Self.windowUnder(point, in: windows) else { return }
+            let window: ZoneDragCandidate.Window
+            switch Self.windowUnder(point, in: windows) {
+            case .window(let hit):
+                window = hit
+            case .blocked(let blocker):
+                let owner = blocker.ownerName ?? "unknown owner"
+                let layer = blocker.layer.map(String.init) ?? "unknown"
+                log("zones: press blocked by \(owner), layer \(layer), bounds \(blocker.bounds)")
+                return
+            case .empty:
+                return
+            }
+            tap?.noteProbe(.notMoved, generation: generation)
             var initialTabWindowIDs: Set<CGWindowID>?
             if window.key.pid != ownPID,
                ZoneDragCandidate.mayDetachTab(at: point, in: window.frame) {
-                initialTabWindowIDs = Set(windows.compactMap { info -> CGWindowID? in
-                    guard (info[kCGWindowOwnerPID as String] as? pid_t) == window.key.pid else { return nil }
-                    return info[kCGWindowNumber as String] as? CGWindowID
-                })
+                initialTabWindowIDs = Set(windows.compactMap { $0.pid == window.key.pid ? $0.id : nil })
             }
             candidate = (generation, ZoneDragCandidate(original: window, point: point,
                                                        initialTabWindowIDs: initialTabWindowIDs))
@@ -100,19 +109,22 @@ final class ZoneWindowMover: @unchecked Sendable {
             let window = c.probe.original
             let now = Self.bounds(of: window.key.windowID)
             let detached: ZoneDragCandidate.Window?
-            if let now, c.probe.originalMoved(to: now) {
+            let hadSizeChange = c.probe.sawSizeChange
+            if let now, c.probe.originalMoved(to: now, at: point) {
                 if window.key.pid == ownPID {
+                    tap.noteProbe(.validating, generation: generation)
                     candidate = nil
                     confirmAppKitDrag(window, generation: generation, current: now, cursorX: point.x, tap: tap)
                     return
                 }
                 detached = nil
             } else {
+                if c.probe.sawSizeChange, !hadSizeChange { tap.noteProbe(.sizeOnly, generation: generation) }
+                candidate = c
                 let time = ProcessInfo.processInfo.systemUptime
                 guard c.probe.shouldRecheck(at: point, time: time) else { return }
                 let windows = Self.onScreenWindows().compactMap { info -> ZoneDragCandidate.Window? in
-                    guard (info[kCGWindowOwnerPID as String] as? pid_t) == window.key.pid else { return nil }
-                    return Self.normalWindow(info)
+                    info.pid == window.key.pid ? info.normalWindow : nil
                 }
                 detached = c.probe.recheck(windows: windows, at: point, time: time)
                 candidate = c
@@ -192,40 +204,27 @@ final class ZoneWindowMover: @unchecked Sendable {
 
     // MARK: Window lookup (worker)
 
-    private static func onScreenWindows() -> [[String: Any]] {
-        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+    private static func onScreenWindows() -> [ZoneWindowSelection.Window] {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
+        return windows.compactMap { info in
+            guard let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary) else { return nil }
+            return ZoneWindowSelection.Window(id: info[kCGWindowNumber as String] as? CGWindowID,
+                                              pid: info[kCGWindowOwnerPID as String] as? pid_t,
+                                              ownerName: info[kCGWindowOwnerName as String] as? String,
+                                              layer: info[kCGWindowLayer as String] as? Int,
+                                              alpha: info[kCGWindowAlpha as String] as? Double ?? 1, bounds: bounds)
+        }
     }
 
-    /// A higher-layer surface (menu, Dock or panel) above a normal window blocks the press.
-    private static func windowUnder(_ p: CGPoint, in windows: [[String: Any]]) -> ZoneDragCandidate.Window? {
+    private static func windowUnder(_ point: CGPoint, in windows: [ZoneWindowSelection.Window]) -> ZoneWindowSelection.Hit {
         let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
         // CoreGraphics display bounds: already top-left based and safe off the main thread (NSScreen is not).
         var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
         CGGetActiveDisplayList(16, &ids, &count)
         let displays = ids.prefix(Int(count)).map(CGDisplayBounds)
-        for info in windows {
-            guard let frame = visibleFrame(info), frame.contains(p) else { continue }
-            // The Dock keeps a click-through surface over the whole display it lives on (seen with autohide):
-            // it must not hide the window below, or no drag on that display ever reaches zones.
-            if ZoneDragCandidate.isDockDisplaySurface(owner: info[kCGWindowOwnerPID as String] as? pid_t,
-                                                     dockPID: dockPID, frame: frame, displays: displays) { continue }
-            return normalWindow(info)
-        }
-        return nil
-    }
-
-    private static func normalWindow(_ info: [String: Any]) -> ZoneDragCandidate.Window? {
-        guard (info[kCGWindowLayer as String] as? Int) == 0, let frame = visibleFrame(info),
-              let id = info[kCGWindowNumber as String] as? CGWindowID,
-              let pid = info[kCGWindowOwnerPID as String] as? pid_t else { return nil }
-        return ZoneDragCandidate.Window(key: .init(pid: pid, windowID: id), frame: frame)
-    }
-
-    private static func visibleFrame(_ info: [String: Any]) -> CGRect? {
-        if let alpha = info[kCGWindowAlpha as String] as? Double, alpha == 0 { return nil }
-        guard let bounds = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
-        return CGRect(dictionaryRepresentation: bounds)
+        return ZoneWindowSelection.windowUnder(point, in: windows, dockPID: dockPID, displays: displays)
     }
 
     private static func bounds(of id: CGWindowID) -> CGRect? {

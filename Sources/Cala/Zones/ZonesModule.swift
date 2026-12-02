@@ -70,6 +70,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private var retryTimer: Timer?
     private var sessionObserver: UUID?
     private var screenObserver: NSObjectProtocol?
+    private var layoutObserver: NSObjectProtocol?
     private var spaceObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
     private var configObserver: AnyCancellable?
@@ -121,6 +122,9 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
         configObserver = config.$config.map(\.zonesActivation).removeDuplicates()
             .sink { [weak tap] value in tap?.setActivation(ZoneActivation(config: value)) }
+        layoutObserver = NotificationCenter.default.addObserver(forName: Self.didChange, object: nil, queue: .main) {
+            [weak self] _ in self?.layoutsChanged()
+        }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.screensChanged(run) }
@@ -157,9 +161,11 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         mover?.stop()             // cancels queued AX work and drops snap records
         mover = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let layoutObserver { NotificationCenter.default.removeObserver(layoutObserver) }
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
         if let accessibilityObserver { DistributedNotificationCenter.default().removeObserver(accessibilityObserver) }
         screenObserver = nil
+        layoutObserver = nil
         spaceObserver = nil
         accessibilityObserver = nil
         configObserver?.cancel()
@@ -216,6 +222,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             tapProblemLogged = true
             return
         }
+        refreshDragDisplays()
         if tap.install() {
             tapProblemLogged = false
             log("zones: event tap active (mouse only, mask 0x\(String(ZoneDragTap.mask, radix: 16)))")
@@ -236,6 +243,26 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private func editorStateChanged() {
         tap?.setIgnoring(Self.editorOpen)
         if Self.editorOpen { endSession() }
+    }
+
+    /// The tap uses only this snapshot, so it never reads AppKit or the store during a click.
+    private func refreshDragDisplays() {
+        guard let tap, let store else { return }
+        let screens = NSScreen.screens
+        let keys = ZoneDisplays.keys(for: screens)
+        let displays = screens.map { screen in
+            let key = Self.displayKey(screen, keys: keys)
+            return ZoneDragTap.Display(key: key, frame: screen.frame,
+                                       zonesOn: ZoneDisplayPolicy.zonesOn(key: key, state: store.state))
+        }
+        tap.setDisplays(displays, primaryHeight: screens.first?.frame.height ?? 0)
+    }
+
+    private func layoutsChanged() {
+        refreshDragDisplays()
+        if let key = stripState?.key, let store, !ZoneDisplayPolicy.zonesOn(key: key, state: store.state) {
+            closeStrip()
+        }
     }
 
     // MARK: Zones mode (main)
@@ -326,17 +353,28 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         -> (target: ZonePicking.Target, usable: CGRect)? {
         guard var session, let height = Self.primaryHeight else { return nil }
         let point = ZoneGeometry.appKitPoint(fromCG: cgPoint, primaryHeight: height)
-        let index = ZoneGeometry.screenIndex(containing: point, frames: session.screens.map(\.frame))
+        let index = ZoneDisplayPolicy.displayIndex(atCG: cgPoint, primaryHeight: height, appKitFrames: session.screens.map(\.frame))
         let screen = index.map { session.screens[$0] }
+        let displayZonesOn = if let screen, let store {
+            ZoneDisplayPolicy.zonesOn(key: screen.key, state: store.state)
+        } else { false }
         session.screenKey = screen?.key
         var result: (ZonePicking.Target, CGRect)?
         self.session = session
         // The expanded layout strip takes the pointer: no zone is highlighted (and a release there snaps nothing).
-        if show, let screen, updateStrip(point: point, screen: screen) {
-            overlay.update(screen: screen.index, target: nil)
-            return nil
+        if show {
+            if let screen, let store,
+               ZoneDisplayPolicy.stripAllowed(displayZonesOn: displayZonesOn, stripSetting: config.config.zonesLayoutStrip,
+                                              hasLayouts: !store.state.layouts.isEmpty) {
+                if updateStrip(point: point, screen: screen, store: store) {
+                    overlay.update(screen: screen.index, target: nil)
+                    return nil
+                }
+            } else {
+                closeStrip()
+            }
         }
-        if let screen, !screen.zones.isEmpty {
+        if displayZonesOn, let screen, !screen.zones.isEmpty {
             // A pointer over the menu bar, Cala's bar strip or the Dock picks the nearest zone edge.
             let pick = ZoneWindowFit.clampPoint(point, into: screen.usable)
             let single = ZonePicking.chosen(pick, zones: screen.zones, usable: screen.usable)?.id
@@ -357,11 +395,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
     /// Shows the strip on the display under the cursor, expands it when the cursor enters it and collapses it when
     /// the cursor leaves. Returns true while the cursor is inside the expanded strip (zone picking suspended).
-    private func updateStrip(point: CGPoint, screen: SessionScreen) -> Bool {
-        guard config.config.zonesLayoutStrip, let store, !store.state.layouts.isEmpty else {
-            closeStrip()
-            return false
-        }
+    private func updateStrip(point: CGPoint, screen: SessionScreen, store: ZonesStore) -> Bool {
         if stripState?.screenIndex != screen.index { openStrip(on: screen, store: store) }
         guard var state = stripState else { return false }
         state.point = point
@@ -441,6 +475,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private func switchStripLayout(to index: Int) {
         guard var state = stripState, state.layouts.indices.contains(index), var session, let store,
               let screenPosition = session.screens.firstIndex(where: { $0.index == state.screenIndex }) else { return }
+        guard ZoneDisplayPolicy.zonesOn(key: state.key, state: store.state) else { closeStrip(); return }
         let id = state.layouts[index]
         setLayout(id, forDisplay: state.key)
         guard activeLayout(forDisplay: state.key) == id, let layout = store.state.layouts.first(where: { $0.id == id })
@@ -484,7 +519,9 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     }
 
     private func screensChanged(_ run: UUID) {
-        guard isRunning, runID == run, let current = session else { return }
+        guard isRunning, runID == run else { return }
+        refreshDragDisplays()
+        guard let current = session else { return }
         let rebuilt = makeSession(current.generation)
         if let key = current.screenKey, !rebuilt.screens.contains(where: { $0.key == key }) {
             cancelMode(run, reason: "its screen was disconnected")

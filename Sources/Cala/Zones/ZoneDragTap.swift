@@ -20,8 +20,34 @@ final class ZoneDragTap: @unchecked Sendable {
         var command: Bool
     }
 
+    struct Display {
+        var key: String
+        var frame: CGRect
+        var zonesOn: Bool
+    }
+
+    enum ProbeStatus: String {
+        case noCandidate = "no candidate"
+        case notMoved = "not moved"
+        case sizeOnly = "size-only change"
+        case validating = "waiting for AppKit validation"
+    }
+
+    private struct Displays {
+        var primaryHeight: CGFloat = 0
+        var frames: [CGRect] = []
+        var values: [Display] = []
+
+        func under(_ point: CGPoint) -> Display? {
+            ZoneDisplayPolicy.displayIndex(atCG: point, primaryHeight: primaryHeight, appKitFrames: frames)
+                .map { values[$0] }
+        }
+    }
+
     private struct State {
         var machine = ZoneDragMachine()
+        var displays = Displays()
+        var probeStatus = ProbeStatus.noCandidate
         var checkPending = false
         var syncPending = false
         /// The installed port, read by the callback to re-enable itself.
@@ -89,7 +115,7 @@ final class ZoneDragTap: @unchecked Sendable {
         }
         state.withLockUnchecked {
             let machine = Self.fresh(from: $0.machine)
-            $0 = State(machine: machine, port: port, firstGeneration: machine.generation)
+            $0 = State(machine: machine, displays: $0.displays, port: port, firstGeneration: machine.generation)
         }
         let ready = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
@@ -160,6 +186,11 @@ final class ZoneDragTap: @unchecked Sendable {
 
     // MARK: Any thread
 
+    func setDisplays(_ displays: [Display], primaryHeight: CGFloat) {
+        let snapshot = Displays(primaryHeight: primaryHeight, frames: displays.map(\.frame), values: displays)
+        state.withLockUnchecked { $0.displays = snapshot }
+    }
+
     func setActivation(_ activation: ZoneActivation) {
         state.withLockUnchecked { $0.machine.activation = activation }
     }
@@ -204,15 +235,21 @@ final class ZoneDragTap: @unchecked Sendable {
         }
     }
 
-    @discardableResult
-    func endPending(generation: UInt64) -> Bool {
-        let ended = state.withLockUnchecked { s in
-            guard s.machine.endPending(generation: generation) else { return false }
-            s.checkPending = false
-            return true
+    func noteProbe(_ status: ProbeStatus, generation: UInt64) {
+        state.withLockUnchecked { s in
+            if s.machine.isPending(generation: generation) { s.probeStatus = status }
         }
-        if ended { onPendingEnd(generation) }
-        return ended
+    }
+
+    func endPending(generation: UInt64, timedOut: Bool = false) {
+        let status = state.withLockUnchecked { s -> ProbeStatus? in
+            guard s.machine.endPending(generation: generation) else { return nil }
+            s.checkPending = false
+            return s.probeStatus
+        }
+        guard let status else { return }
+        if timedOut { log("zones: window probe timed out before drag confirmation (\(status.rawValue))") }
+        onPendingEnd(generation)
     }
 
     func isDragging(generation: UInt64) -> Bool {
@@ -263,15 +300,14 @@ final class ZoneDragTap: @unchecked Sendable {
             let gen = state.withLockUnchecked { s -> UInt64? in
                 guard s.port != nil else { return nil }
                 s.checkPending = false
+                s.probeStatus = .noCandidate
                 return s.machine.leftDown(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
             }
             if let gen {
                 onPress(gen, p)
                 // Expire an unfinished probe even when the worker or AppKit is still busy or mouse-up is lost.
                 DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + Self.pendingLimit) { [weak self] in
-                    if self?.endPending(generation: gen) == true {
-                        log("zones: window probe timed out before drag confirmation")
-                    }
+                    self?.endPending(generation: gen, timedOut: true)
                 }
             }
         case .leftMouseDragged:
@@ -299,14 +335,26 @@ final class ZoneDragTap: @unchecked Sendable {
             if let release { onRelease(release) }
             else { onPendingEnd(generation) }
         case .rightMouseDown:
-            let (swallow, sync) = state.withLockUnchecked { s -> (Bool, Bool) in
-                guard s.port != nil, s.machine.rightDown() else { return (false, false) }
+            let point = event.location
+            let click = state.withLockUnchecked { s -> (display: Display?, rightToggle: Bool, zonesMode: Bool, sync: Bool)? in
+                guard s.port != nil else { return nil }
+                let display = s.machine.phase == .dragging ? s.displays.under(point) : nil
+                guard s.machine.rightDown(at: point, cursorDisplayZonesOn: display?.zonesOn == true) else { return nil }
                 let sync = !s.syncPending
                 s.syncPending = true
-                return (true, sync)
+                return (display, s.machine.rightToggle, s.machine.zonesMode, sync)
             }
-            if sync { onSync() }
-            if swallow { return nil }
+            if let click {
+                if click.sync { onSync() }
+                DispatchQueue.global(qos: .utility).async {
+                    let key = click.display?.key ?? "none"
+                    let displayState = click.display?.zonesOn == true ? "on" : "off"
+                    let toggleState = click.rightToggle ? "on" : "off"
+                    let modeState = click.zonesMode ? "on" : "off"
+                    log("zones: right-click display \(key) (zones \(displayState)), toggle \(toggleState), mode \(modeState)")
+                }
+                return nil
+            }
         case .rightMouseUp:
             if state.withLockUnchecked({ $0.port != nil && $0.machine.rightUp() }) { return nil }
         default:

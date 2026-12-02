@@ -88,14 +88,15 @@ struct ZoneDragMachine {
     }
 
     /// Returns true when the event must be swallowed during a confirmed window drag.
-    mutating func rightDown() -> Bool {
+    mutating func rightDown(at point: CGPoint, cursorDisplayZonesOn: Bool) -> Bool {
         guard phase == .dragging, activation.allowsRightClick else {
             // This down reaches the app, so its up must too. A pending flag here is stale: its up was lost
             // upstream (remappers, a Bluetooth drop, two mice) and would otherwise eat this click's up.
             swallowRightUp = false
             return false
         }
-        rightToggle.toggle()
+        self.point = point
+        rightToggle = ZoneDisplayPolicy.rightClickToggle(currentlyOn: rightToggle, cursorDisplayZonesOn: cursorDisplayZonesOn)
         swallowRightUp = true
         return true
     }
@@ -167,6 +168,9 @@ struct ZoneDragCandidate {
     private static let tabBandHeight: CGFloat = 100
 
     let original: Window
+    private let pressPoint: CGPoint
+    private var movementStart: CGRect
+    private(set) var sawSizeChange = false
     private let initialTabWindowIDs: Set<CGWindowID>?
     private var lastPoint: CGPoint
     private var nextCheck: TimeInterval = 0
@@ -174,6 +178,8 @@ struct ZoneDragCandidate {
 
     init(original: Window, point: CGPoint, initialTabWindowIDs: Set<CGWindowID>? = nil) {
         self.original = original
+        self.pressPoint = point
+        self.movementStart = original.frame
         self.initialTabWindowIDs = initialTabWindowIDs
         self.lastPoint = point
     }
@@ -196,8 +202,15 @@ struct ZoneDragCandidate {
         CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: min(tabBandHeight, frame.height))
     }
 
-    func originalMoved(to frame: CGRect?) -> Bool {
-        frame.map { ZoneWindowFit.isMove(from: original.frame, to: $0) } ?? false
+    mutating func originalMoved(to frame: CGRect, at point: CGPoint) -> Bool {
+        let moved = ZoneWindowFit.isDragStart(from: movementStart, to: frame, press: pressPoint,
+                                              pressFrame: original.frame, cursor: point)
+        if ZoneWindowFit.sizeChanged(from: movementStart, to: frame) {
+            sawSizeChange = true
+            // Compare later movement to the latest size, while letting small same-size moves accumulate.
+            movementStart = frame
+        }
+        return moved
     }
 
     /// Take at most one full window-list sample every 40 ms, and only on cursor movement.
@@ -251,11 +264,33 @@ struct ZoneSpanAnchor {
 }
 
 enum ZoneWindowFit {
+    private static let titleBandHeight: CGFloat = 40
+    private static let resizeEdge: CGFloat = 6
+
     /// A drag counts as a window MOVE when the origin moved at least 3 pt and the size did not change
     /// (a size change is a resize, including left/top-edge resizes that also move the origin).
     static func isMove(from start: CGRect, to now: CGRect) -> Bool {
+        originMoved(from: start, to: now) && !sizeChanged(from: start, to: now)
+    }
+
+    static func sizeChanged(from start: CGRect, to now: CGRect) -> Bool {
+        abs(now.width - start.width) >= 1 || abs(now.height - start.height) >= 1
+    }
+
+    /// macOS can restore a tiled window to its former size as its title bar moves with the pointer.
+    static func isDragStart(from start: CGRect, to now: CGRect, press: CGPoint, pressFrame: CGRect,
+                            cursor: CGPoint) -> Bool {
+        guard originMoved(from: start, to: now) else { return false }
+        guard sizeChanged(from: start, to: now) else { return true }
+        let fromTop = press.y - pressFrame.minY
+        return pressFrame.contains(press) && fromTop >= resizeEdge && fromTop < titleBandHeight
+            && press.x - pressFrame.minX >= resizeEdge && pressFrame.maxX - press.x >= resizeEdge
+            && pressFrame.maxY - press.y >= resizeEdge
+            && now.contains(cursor) && cursor.y - now.minY < titleBandHeight
+    }
+
+    private static func originMoved(from start: CGRect, to now: CGRect) -> Bool {
         hypot(now.minX - start.minX, now.minY - start.minY) >= 3
-            && abs(now.width - start.width) < 1 && abs(now.height - start.height) < 1
     }
 
     /// Where a window of `size` goes when it cannot take the zone's size exactly: at the zone's minimum

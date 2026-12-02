@@ -597,6 +597,63 @@ expect("With no gap, Free add cascades from the newest zone and wraps at the scr
        && near(ZoneTiling.freeZoneRect(ZoneTemplates.zones("two-columns"), last: rect(0.7, 0.6, 0.3, 0.4), minSize: minT),
                rect(0, 0, 1.0 / 3, 0.5)))
 
+// MARK: Per-display activation
+
+do {
+    let laptop = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let external = CGRect(x: -3840, y: -98, width: 3840, height: 1080)
+    let laptopPoint = CGPoint(x: 100, y: 120)
+    let externalPoint = CGPoint(x: -200, y: 1040)
+    var state = ZoneTemplates.seedState()
+    state.activeByDisplay = ["laptop": ZonesState.off, "external": state.layouts[0].id.uuidString,
+                             "stale": UUID().uuidString]
+
+    expect("Display policy: Off, assigned, missing and stale assignments use layout resolution",
+           !ZoneDisplayPolicy.zonesOn(key: "laptop", state: state)
+               && ZoneDisplayPolicy.zonesOn(key: "external", state: state)
+               && ZoneDisplayPolicy.zonesOn(key: "missing", state: state)
+               && ZoneDisplayPolicy.zonesOn(key: "stale", state: state)
+               && !ZoneDisplayPolicy.zonesOn(key: "missing", state: ZonesState(layouts: [])))
+    expect("Display policy: CG lookup flips using the primary screen height",
+           ZoneDisplayPolicy.displayIndex(atCG: laptopPoint, primaryHeight: 982, appKitFrames: [laptop, external]) == 0
+               && ZoneDisplayPolicy.displayIndex(atCG: externalPoint, primaryHeight: 982, appKitFrames: [laptop, external]) == 1
+               && ZoneDisplayPolicy.displayIndex(atCG: CGPoint(x: 10, y: 1050), primaryHeight: 982,
+                                                appKitFrames: [laptop, external]) == 1
+               && ZoneDisplayPolicy.displayIndex(atCG: laptopPoint, primaryHeight: 982, appKitFrames: []) == nil)
+    expect("Display policy: strip requires an enabled display, a setting and layouts",
+           !ZoneDisplayPolicy.stripAllowed(displayZonesOn: false, stripSetting: true, hasLayouts: true)
+               && !ZoneDisplayPolicy.stripAllowed(displayZonesOn: true, stripSetting: false, hasLayouts: true)
+               && !ZoneDisplayPolicy.stripAllowed(displayZonesOn: true, stripSetting: true, hasLayouts: false)
+               && ZoneDisplayPolicy.stripAllowed(displayZonesOn: true, stripSetting: true, hasLayouts: true))
+    expect("Display policy: switch strip layout refuses the current Off assignment",
+           !ZoneDisplayPolicy.zonesOn(key: "laptop", state: state))
+
+    let keys = ["laptop", "external"]
+    func zonesOn(at point: CGPoint) -> Bool {
+        guard let index = ZoneDisplayPolicy.displayIndex(atCG: point, primaryHeight: 982, appKitFrames: [laptop, external])
+        else { return false }
+        return ZoneDisplayPolicy.zonesOn(key: keys[index], state: state)
+    }
+    var machine = ZoneDragMachine()
+    let externalDrag = machine.leftDown(at: externalPoint, shift: false, command: false)!
+    expect("Right click: activates on the enabled external display",
+           machine.confirmDrag(generation: externalDrag)
+               && machine.rightDown(at: externalPoint, cursorDisplayZonesOn: zonesOn(at: externalPoint))
+               && machine.zonesMode && machine.rightUp())
+    _ = machine.leftUp(at: externalPoint, shift: false, command: false)
+    let laptopDrag = machine.leftDown(at: laptopPoint, shift: false, command: false)!
+    expect("Right click: swallowed on Off without activating",
+           machine.confirmDrag(generation: laptopDrag)
+               && machine.rightDown(at: laptopPoint, cursorDisplayZonesOn: zonesOn(at: laptopPoint))
+               && !machine.zonesMode && machine.rightUp())
+    expect("Right click: a drag started on Off activates at the click on the external display",
+           machine.rightDown(at: externalPoint, cursorDisplayZonesOn: zonesOn(at: externalPoint))
+               && machine.point == externalPoint && machine.zonesMode && machine.rightUp())
+    expect("Right click: turns off even when the cursor is back on Off",
+           machine.rightDown(at: laptopPoint, cursorDisplayZonesOn: zonesOn(at: laptopPoint))
+               && !machine.zonesMode && machine.rightUp())
+}
+
 // MARK: Drag gesture state machine
 
 do {
@@ -609,19 +666,19 @@ do {
                && ZoneActivation.shift.allowsShift && !ZoneActivation.shift.allowsRightClick
                && ZoneActivation.both.allowsShift && ZoneActivation.both.allowsRightClick)
 
-    expect("Right click with no press passes through", !m.rightDown() && !m.rightUp())
+    expect("Right click with no press passes through", !m.rightDown(at: m.point, cursorDisplayZonesOn: true) && !m.rightUp())
     let g1 = m.leftDown(at: p, shift: false, command: false)
     expect("Left down asks the worker to probe a new generation", g1 == 1 && m.phase == .pressed)
     expect("Dragging while pressed asks for a move check", m.leftDragged(to: p, shift: false, command: false))
-    expect("Right click before the drag is confirmed passes (text selection, sliders)", !m.rightDown() && !m.rightUp())
+    expect("Right click before the drag is confirmed passes (text selection, sliders)", !m.rightDown(at: m.point, cursorDisplayZonesOn: true) && !m.rightUp())
     expect("A stale generation never confirms", !m.confirmDrag(generation: 99) && m.phase == .pressed)
     expect("Worker confirmation starts the drag", m.confirmDrag(generation: 1) && m.phase == .dragging && !m.zonesMode)
     expect("Dragging while dragging needs no move check", !m.leftDragged(to: p, shift: false, command: false))
-    expect("First right click is swallowed and turns zones mode on", m.rightDown() && m.zonesMode)
+    expect("First right click is swallowed and turns zones mode on", m.rightDown(at: m.point, cursorDisplayZonesOn: true) && m.zonesMode)
     expect("Its matching right up is swallowed too", m.rightUp())
     expect("A later right up without a swallowed down passes", !m.rightUp())
-    expect("Second right click is swallowed and turns zones mode off", m.rightDown() && !m.zonesMode && m.rightUp())
-    _ = m.rightDown(); _ = m.rightUp()
+    expect("Second right click is swallowed and turns zones mode off", m.rightDown(at: m.point, cursorDisplayZonesOn: true) && !m.zonesMode && m.rightUp())
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true); _ = m.rightUp()
     let r1 = m.leftUp(at: CGPoint(x: 5, y: 6), shift: false, command: true)
     expect("Release in zones mode reports a snap with the final point and ⌘",
            r1 == ZoneDragMachine.Release(generation: 1, point: CGPoint(x: 5, y: 6), zonesMode: true, command: true)
@@ -629,8 +686,8 @@ do {
 
     _ = m.leftDown(at: p, shift: false, command: false)
     _ = m.confirmDrag(generation: m.generation)
-    _ = m.rightDown()
-    _ = m.rightDown()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true)
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true)
     let r2 = m.leftUp(at: p, shift: false, command: false)
     expect("Release after the second right click does not snap", r2?.zonesMode == false)
     expect("Swallowed right up survives the left release (no orphan up)", m.rightUp())
@@ -642,7 +699,7 @@ do {
     m.activation = .shift
     _ = m.leftDown(at: p, shift: false, command: false)
     _ = m.confirmDrag(generation: m.generation)
-    expect("Shift mode: right click passes through", !m.rightDown() && !m.rightUp())
+    expect("Shift mode: right click passes through", !m.rightDown(at: m.point, cursorDisplayZonesOn: true) && !m.rightUp())
     _ = m.leftDragged(to: p, shift: true, command: false)
     expect("Shift mode: on while Shift is held", m.zonesMode)
     _ = m.leftDragged(to: p, shift: false, command: false)
@@ -660,16 +717,16 @@ do {
     _ = m.leftDown(at: p, shift: true, command: false)
     _ = m.confirmDrag(generation: m.generation)
     expect("Both: Shift held at confirmation turns zones mode on", m.zonesMode)
-    _ = m.rightDown(); _ = m.rightUp()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true); _ = m.rightUp()
     _ = m.leftDragged(to: p, shift: false, command: false)
     expect("Both: the right-click toggle holds after Shift is released", m.zonesMode)
 
-    _ = m.rightDown()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true)
     m.cancel(resetButtons: false)
     expect("Cancel goes idle, keeps the pending swallowed right up", m.phase == .idle && !m.zonesMode && m.rightUp())
     _ = m.leftDown(at: p, shift: false, command: false)
     _ = m.confirmDrag(generation: m.generation)
-    _ = m.rightDown()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true)
     m.cancel(resetButtons: true)
     expect("Cancel after a tap timeout forgets the pending right up", !m.rightUp())
 
@@ -685,17 +742,17 @@ do {
     m = ZoneDragMachine()
     _ = m.leftDown(at: p, shift: false, command: false)
     _ = m.confirmDrag(generation: m.generation)
-    expect("Pairing: swallowed right down", m.rightDown())
+    expect("Pairing: swallowed right down", m.rightDown(at: m.point, cursorDisplayZonesOn: true))
     _ = m.leftUp(at: p, shift: false, command: false)
     expect("Pairing: a stale pending up is cleared by the next unswallowed right down (its up was lost upstream)",
-           !m.rightDown() && !m.rightUp())
+           !m.rightDown(at: m.point, cursorDisplayZonesOn: true) && !m.rightUp())
 
     _ = m.leftDown(at: p, shift: false, command: false)
-    expect("Pairing: right down before confirmation passes", !m.rightDown())
+    expect("Pairing: right down before confirmation passes", !m.rightDown(at: m.point, cursorDisplayZonesOn: true))
     _ = m.confirmDrag(generation: m.generation)
     expect("Pairing: its up after confirmation passes too", !m.rightUp())
 
-    _ = m.rightDown()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true)
     m.activation = .shift
     expect("Pairing: activation changed between a swallowed down and its up still swallows the up", m.rightUp())
     m.activation = .both
@@ -703,14 +760,14 @@ do {
 
     _ = m.leftDown(at: p, shift: false, command: false)
     _ = m.confirmDrag(generation: m.generation)
-    _ = m.rightDown()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true)
     m.ignoring = true
     expect("Pairing: the editor opening mid-drag keeps the pending up swallowed", m.phase == .idle && m.rightUp())
     m.ignoring = false
 
     let gr = m.leftDown(at: p, shift: false, command: false)!
     _ = m.confirmDrag(generation: gr)
-    _ = m.rightDown()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true)
     expect("Reject: a stale generation is ignored", !m.reject(generation: gr &+ 1) && m.phase == .dragging)
     expect("Reject: drops the drag without a snap", m.reject(generation: gr) && m.phase == .idle && !m.zonesMode)
     expect("Reject: the swallowed right down still gets its up swallowed", m.rightUp())
@@ -718,7 +775,7 @@ do {
 
     _ = m.leftDown(at: p, shift: false, command: false)
     _ = m.confirmDrag(generation: m.generation)
-    _ = m.rightDown(); _ = m.rightUp()
+    _ = m.rightDown(at: m.point, cursorDisplayZonesOn: true); _ = m.rightUp()
     m.cancel(resetButtons: false)
     let rc = m.leftUp(at: p, shift: false, command: false)
     expect("Cancel mid-drag still reports the release, without zones mode (drag-out restore can finish)",
@@ -751,6 +808,27 @@ do {
     expect("Drag detection: a left-edge resize (origin and size change) is not",
            !ZoneWindowFit.isMove(from: start, to: CGRect(x: 60, y: 100, width: 840, height: 600)))
 
+    let titlePress = CGPoint(x: 150, y: 106)
+    let restored = CGRect(x: 140, y: 130, width: 550, height: 400)
+    let titleCursor = CGPoint(x: 190, y: 136)
+    expect("Drag start: an untile resize follows the cursor in the title band",
+           ZoneWindowFit.isDragStart(from: start, to: restored, press: titlePress, pressFrame: start, cursor: titleCursor))
+    expect("Drag start: the cursor must still be in the new title band for a resize",
+           !ZoneWindowFit.isDragStart(from: start, to: restored, press: titlePress, pressFrame: start,
+                                     cursor: CGPoint(x: 190, y: 210)))
+    expect("Drag start: a bottom-right resize does not confirm",
+           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 100, y: 100, width: 840, height: 640),
+                                     press: CGPoint(x: 899, y: 699), pressFrame: start, cursor: CGPoint(x: 939, y: 739)))
+    expect("Drag start: a top-edge resize does not confirm",
+           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 100, y: 80, width: 800, height: 620),
+                                     press: CGPoint(x: 150, y: 103), pressFrame: start, cursor: CGPoint(x: 150, y: 83)))
+    expect("Drag start: a side-edge resize in the title band does not confirm",
+           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 60, y: 100, width: 840, height: 600),
+                                     press: CGPoint(x: 101, y: 114), pressFrame: start, cursor: CGPoint(x: 61, y: 114)))
+    expect("Drag start: a plain move confirms without title-band checks",
+           ZoneWindowFit.isDragStart(from: start, to: start.offsetBy(dx: 3, dy: 0),
+                                    press: start.origin, pressFrame: start, cursor: CGPoint(x: 103, y: 100)))
+
     let usableAX = CGRect(x: 0, y: 25, width: 1440, height: 875)
     let zoneAX = CGRect(x: 720, y: 25, width: 720, height: 875)
     expect("Fit: a window bigger than the zone starts at the zone's corner, kept inside the screen",
@@ -767,6 +845,48 @@ do {
 }
 
 // MARK: Drag candidates
+
+do {
+    let frame = CGRect(x: 100, y: 100, width: 800, height: 600)
+    let window = ZoneDragCandidate.Window(key: .init(pid: 8, windowID: 10), frame: frame)
+    let press = CGPoint(x: 150, y: 110)
+    let resized = CGRect(x: 100, y: 100, width: 550, height: 400)
+    var candidate = ZoneDragCandidate(original: window, point: press)
+    expect("Drag candidate: a size-only sample rebases later movement and preserves small moves",
+           !candidate.originalMoved(to: resized, at: press) && candidate.sawSizeChange
+               && !candidate.originalMoved(to: resized.offsetBy(dx: 2, dy: 0), at: CGPoint(x: 152, y: 150))
+               && candidate.originalMoved(to: resized.offsetBy(dx: 4, dy: 0), at: CGPoint(x: 154, y: 150)))
+}
+
+do {
+    let display = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let point = CGPoint(x: 200, y: 950)
+    func window(_ id: CGWindowID, layer: Int = 0, alpha: Double = 1, pid: pid_t = 8, owner: String = "Codex",
+                bounds: CGRect = CGRect(x: 100, y: 900, width: 300, height: 80)) -> ZoneWindowSelection.Window {
+        ZoneWindowSelection.Window(id: id, pid: pid, ownerName: owner, layer: layer, alpha: alpha, bounds: bounds)
+    }
+    func hit(_ windows: [ZoneWindowSelection.Window]) -> ZoneWindowSelection.Hit {
+        ZoneWindowSelection.windowUnder(point, in: windows, dockPID: 7, displays: [display])
+    }
+    func pickedID(_ windows: [ZoneWindowSelection.Window]) -> CGWindowID? {
+        if case .window(let picked) = hit(windows) { return picked.key.windowID }
+        return nil
+    }
+    func blocker(_ windows: [ZoneWindowSelection.Window]) -> ZoneWindowSelection.Window? {
+        if case .blocked(let window) = hit(windows) { return window }
+        return nil
+    }
+    let normal = window(1)
+    expect("Window selection: the layer-3 overlay is skipped in favor of the layer-0 window",
+           pickedID([window(2, layer: 3), normal]) == 1)
+    expect("Window selection: menus block at layer 24 and layer 101",
+           blocker([window(2, layer: 24), normal])?.layer == 24 && blocker([window(2, layer: 101), normal])?.layer == 101)
+    expect("Window selection: transparent windows are skipped even at menu level",
+           pickedID([window(2, layer: 101, alpha: 0), normal]) == 1)
+    expect("Window selection: the full-display Dock surface is skipped but the Dock bar blocks",
+           pickedID([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal]) == 1
+               && blocker([window(2, layer: 20, pid: 7, owner: "Dock"), normal])?.ownerName == "Dock")
+}
 
 do {
     let id: CGWindowID = 20_529
@@ -789,12 +909,12 @@ do {
            !machine.endPending(generation: released) && machine.isPending(generation: timedOut))
     expect("A pending drag times out even without mouse-up and leaves right-click alone",
            machine.endPending(generation: timedOut) && machine.phase == .idle && !machine.zonesMode
-               && !machine.confirmDrag(generation: timedOut) && !machine.rightDown() && !machine.rightUp())
+               && !machine.confirmDrag(generation: timedOut) && !machine.rightDown(at: machine.point, cursorDisplayZonesOn: true) && !machine.rightUp())
 
     let next = machine.leftDown(at: p, shift: false, command: false)!
     expect("The next drag can activate zones and a timeout cannot cancel a confirmed drag",
            machine.confirmDrag(generation: next) && !machine.endPending(generation: next)
-               && machine.rightDown() && machine.rightUp()
+               && machine.rightDown(at: machine.point, cursorDisplayZonesOn: true) && machine.rightUp()
                && machine.leftUp(at: p, shift: false, command: false)?.zonesMode == true)
     machine.endSnapRelease(generation: timedOut)
     expect("Completion of a stale detached lookup leaves the current release alone", machine.snapReleaseGeneration == next)
@@ -807,24 +927,24 @@ do {
     let press = CGPoint(x: 140, y: 110)
     let point = CGPoint(x: 165, y: 130)
     let settings = ZoneDragCandidate.Window(key: .init(pid: getpid(), windowID: 10), frame: frame)
-    let candidate = ZoneDragCandidate(original: settings, point: press)
+    var candidate = ZoneDragCandidate(original: settings, point: press)
     var machine = ZoneDragMachine()
     let generation = machine.leftDown(at: press, shift: false, command: false)!
     let check = machine.leftDragged(to: point, shift: false, command: false)
     expect("Cala Settings: a stationary window leaves the right click alone",
-           check && !candidate.originalMoved(to: frame) && !machine.rightDown())
+           check && !candidate.originalMoved(to: frame, at: point) && !machine.rightDown(at: machine.point, cursorDisplayZonesOn: true))
     expect("Cala Settings: CG movement leaves the press pending until AppKit validation confirms it",
-           candidate.originalMoved(to: frame.offsetBy(dx: 25, dy: 20)) && !machine.zonesMode && !machine.rightDown()
+           candidate.originalMoved(to: frame.offsetBy(dx: 25, dy: 20), at: point) && !machine.zonesMode && !machine.rightDown(at: machine.point, cursorDisplayZonesOn: true)
                && machine.confirmDrag(generation: generation))
     expect("Cala Settings: right-click activates zones and the release requests a snap",
-           machine.rightDown() && machine.rightUp()
+           machine.rightDown(at: machine.point, cursorDisplayZonesOn: true) && machine.rightUp()
                && machine.leftUp(at: point, shift: false, command: false)?.zonesMode == true)
 
     let stale = machine.leftDown(at: press, shift: false, command: false)!
     _ = machine.leftUp(at: point, shift: false, command: false)
     let current = machine.leftDown(at: press, shift: true, command: false)!
     expect("Cala Settings: delayed AppKit validation cannot confirm a newer press",
-           !machine.confirmDrag(generation: stale) && !machine.zonesMode && !machine.rightDown()
+           !machine.confirmDrag(generation: stale) && !machine.zonesMode && !machine.rightDown(at: machine.point, cursorDisplayZonesOn: true)
                && machine.confirmDrag(generation: current) && machine.zonesMode)
 }
 
@@ -863,9 +983,9 @@ do {
     let visible = [original, window(11, frame), window(12, frame, pid: 80), window(13, frame),
                    window(14, frame), window(15, frame), window(16, frame), window(17, popup)]
     expect("Tab detach: the original stays put and a new ID alone does not confirm a drag",
-           check && !candidate.originalMoved(to: original.frame)
+           check && !candidate.originalMoved(to: original.frame, at: first)
                && candidate.shouldRecheck(at: first, time: 10)
-               && candidate.recheck(windows: visible, at: first, time: 10) == nil && !machine.rightDown())
+               && candidate.recheck(windows: visible, at: first, time: 10) == nil && !machine.rightDown(at: machine.point, cursorDisplayZonesOn: true))
 
     expect("Tab detach: fallback scans are rate limited and require cursor motion",
            !candidate.shouldRecheck(at: second, time: 10.01)
@@ -882,7 +1002,7 @@ do {
            adopted?.key == window(16, moved).key && adopted?.frame == moved)
     expect("Tab detach: adoption confirms the same press and the right-click snap survives to release",
            adopted != nil && machine.confirmDrag(generation: generation)
-               && machine.rightDown() && machine.rightUp()
+               && machine.rightDown(at: machine.point, cursorDisplayZonesOn: true) && machine.rightUp()
                && machine.leftUp(at: second, shift: false, command: false)
                    == ZoneDragMachine.Release(generation: generation, point: second, zonesMode: true, command: false))
     expect("Tab detach: AX lookup stays current after release and a new press cancels it",
@@ -902,7 +1022,7 @@ do {
         let matches = reversed ? Array(moving.reversed()) : moving
         let unresolved = ambiguous.recheck(windows: matches, at: second, time: 20.05)
         expect("Tab detach: two tab-like candidates stay pending (reversed: \(reversed))",
-               unresolved == nil && machine.phase == .pressed && !machine.zonesMode && !machine.rightDown())
+               unresolved == nil && machine.phase == .pressed && !machine.zonesMode && !machine.rightDown(at: machine.point, cursorDisplayZonesOn: true))
         let remaining = ambiguous.recheck(windows: [window(19, last.offsetBy(dx: 10, dy: 4))],
                                           at: third, time: 20.10)
         expect("Tab detach: the remaining candidate keeps its history (reversed: \(reversed))",
