@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x2=".25" y2="1">
+      <stop stop-color="#51bc8a"/>
+      <stop offset=".55" stop-color="#208452"/>
+      <stop offset="1" stop-color="#12452e"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".55"/>
+      <stop offset=".52" stop-color="#fff" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".28"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".29" cy=".08" r=".7">
+      <stop stop-color="#fff" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shadow" x2="0" y2="1">
+      <stop offset=".6" stop-color="#161427" stop-opacity="0"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".26"/>
+    </linearGradient>
+    <linearGradient id="window" x2=".25" y2="1">
+      <stop stop-color="#f3fff2"/>
+      <stop offset="1" stop-color="#b3e6c8"/>
+    </linearGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#fff4a1"/>
+      <stop offset="1" stop-color="#ffce61"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" transform="translate(0 2.5)" fill="url(#shadow)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#tile)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#light)"/>
+  <path d="M32 4.25C53.4 4.25 59.25 10.1 59.25 31.5S53.4 58.75 32 58.75 4.75 52.9 4.75 31.5 10.6 4.25 32 4.25Z" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+  <rect x="11" y="16" width="41" height="33" rx="6" fill="#073f33" opacity=".55"/>
+  <rect x="11" y="14" width="41" height="33" rx="6" fill="url(#window)"/>
+  <circle cx="17.5" cy="20.5" r="2" fill="#367861"/>
+  <rect x="23" y="18.5" width="23" height="4" rx="2" fill="#588a72"/>
+  <path d="M15 26h33v13a4 4 0 0 1-4 4H19a4 4 0 0 1-4-4Z" fill="#175448"/>
+  <path d="m29 28 2 22 6-6 5 8 5-3-5-8 9-2Z"
+        fill="url(#sun)" stroke="#124d40" stroke-width="2" stroke-linejoin="round"/>
+</svg>

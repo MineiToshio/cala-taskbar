@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x2=".25" y2="1">
+      <stop stop-color="#df87cc"/>
+      <stop offset=".55" stop-color="#a84a9d"/>
+      <stop offset="1" stop-color="#602b68"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".55"/>
+      <stop offset=".52" stop-color="#fff" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".28"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".29" cy=".08" r=".7">
+      <stop stop-color="#fff" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shadow" x2="0" y2="1">
+      <stop offset=".6" stop-color="#161427" stop-opacity="0"/>
+      <stop offset="1" stop-color="#161427" stop-opacity=".26"/>
+    </linearGradient>
+    <linearGradient id="bubble" x2=".25" y2="1">
+      <stop stop-color="#fff8ff"/>
+      <stop offset="1" stop-color="#f3c9ed"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" transform="translate(0 2.5)" fill="url(#shadow)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#tile)"/>
+  <path d="M32 3.5C54 3.5 60 9.5 60 31.5S54 59.5 32 59.5 4 53.5 4 31.5 10 3.5 32 3.5Z" fill="url(#light)"/>
+  <path d="M32 4.25C53.4 4.25 59.25 10.1 59.25 31.5S53.4 58.75 32 58.75 4.75 52.9 4.75 31.5 10.6 4.25 32 4.25Z" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+  <path d="M37 26h6a10 10 0 0 1 3 19.5V51l-8-5h-5a10 10 0 0 1-6-18Z" fill="#642756" opacity=".55" transform="translate(0 1.5)"/>
+  <path d="M37 26h6a10 10 0 0 1 3 19.5V51l-8-5h-5a10 10 0 0 1-6-18Z" fill="#e99ade"/>
+  <path d="M23 13h10a12 12 0 0 1 0 24h-8l-9 6v-8.2A12 12 0 0 1 23 13Z"
+        fill="#793167" opacity=".5" transform="translate(0 1.5)"/>
+  <path d="M23 13h10a12 12 0 0 1 0 24h-8l-9 6v-8.2A12 12 0 0 1 23 13Z"
+        fill="url(#bubble)"/>
+  <path d="M22 25h12" fill="none" stroke="#8e427d" stroke-width="3.5" stroke-linecap="round"/>
+</svg>
