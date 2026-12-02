@@ -8,7 +8,7 @@ Cala se distribuye bajo la [licencia PolyForm Noncommercial 1.0.0](https://polyf
 
 ## Garantía y responsabilidad
 
-En la medida en que lo permita la ley, Cala se proporciona «tal cual», sin garantías, y quien otorga la licencia no responde por daños derivados de estos términos ni del uso o la naturaleza de la app.
+En la medida en que lo permita la ley, Cala se ofrece «tal cual», sin garantías ni condiciones. Quien otorga la licencia no responde por los daños derivados de la licencia, del uso de la app o de su naturaleza.
 
 ## Servicios de terceros y marcas
 

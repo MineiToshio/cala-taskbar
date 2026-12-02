@@ -8,7 +8,7 @@ Cala is distributed under the [PolyForm Noncommercial License 1.0.0](https://pol
 
 ## Warranty and liability
 
-To the extent permitted by law, Cala is provided “as is,” without warranty, and its licensor is not liable for damages arising from these terms or from the use or nature of the app.
+To the extent the law allows, Cala comes “as is,” without warranties or conditions. Its licensor is not liable for damages arising from the license or from the use or nature of the app.
 
 ## Third-party services and trademarks
 
