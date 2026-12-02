@@ -88,7 +88,7 @@ struct ZoneDragMachine {
     }
 
     /// Returns true when the event must be swallowed during a confirmed window drag.
-    mutating func rightDown(at point: CGPoint, cursorDisplayZonesOn: Bool) -> Bool {
+    mutating func rightDown(at point: CGPoint) -> Bool {
         guard phase == .dragging, activation.allowsRightClick else {
             // This down reaches the app, so its up must too. A pending flag here is stale: its up was lost
             // upstream (remappers, a Bluetooth drop, two mice) and would otherwise eat this click's up.
@@ -96,7 +96,7 @@ struct ZoneDragMachine {
             return false
         }
         self.point = point
-        rightToggle = ZoneDisplayPolicy.rightClickToggle(currentlyOn: rightToggle, cursorDisplayZonesOn: cursorDisplayZonesOn)
+        rightToggle.toggle()
         swallowRightUp = true
         return true
     }

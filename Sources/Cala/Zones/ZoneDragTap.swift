@@ -354,8 +354,8 @@ final class ZoneDragTap: @unchecked Sendable {
             let point = event.location
             let click = state.withLockUnchecked { s -> (display: Display?, rightToggle: Bool, zonesMode: Bool, sync: Bool)? in
                 guard s.port != nil else { return nil }
-                let display = s.machine.phase == .dragging ? s.displays.under(point) : nil
-                guard s.machine.rightDown(at: point, cursorDisplayZonesOn: display?.zonesOn == true) else { return nil }
+                guard s.machine.rightDown(at: point) else { return nil }
+                let display = s.displays.under(point)
                 let sync = !s.syncPending
                 s.syncPending = true
                 return (display, s.machine.rightToggle, s.machine.zonesMode, sync)
