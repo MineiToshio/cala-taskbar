@@ -56,7 +56,9 @@ El incremento por defecto es `patch`. Puedes indicar `minor`, `major` o una vers
 
 `release.sh [commit]` compila en un checkout temporal del commit elegido (HEAD por defecto) y genera el DMG, su `.sha256` y `build/latest.json` firmado con el SHA completo del commit. Una vez terminado el build, `ship.sh` prepara el tag local y sube `main` y el tag juntos con un push atómico por HTTPS usando la sesión de `gh`.
 
-`publish-github.sh` monta y verifica una copia privada del DMG, comprueba el manifiesto y el tag, y sube los archivos y las notas a un borrador. Antes de publicarlo, `ship.sh` descarga el manifiesto del borrador, verifica la firma y lo compara con `build/latest.json`. Tras publicar, repite la comprobación desde la URL pública sin autenticación durante un máximo aproximado de tres minutos. Si falla, intenta devolver la publicación a borrador. Si pasa, ejecuta `./install.sh`.
+`publish-github.sh` monta y verifica una copia privada del DMG, comprueba el manifiesto y el tag, y sube los archivos y las notas a un borrador. Sube el mismo DMG como `Cala-<versión>.dmg` y como [`Cala.dmg`](https://github.com/MineiToshio/cala-taskbar/releases/latest/download/Cala.dmg), el enlace directo que apunta al último release. La suma `.sha256` y el manifiesto firmado corresponden al archivo con versión. Si se reintenta la subida al borrador, GitHub CLI reemplaza los archivos que ya existen.
+
+Antes de publicarlo, `ship.sh` comprueba que el borrador tiene `Cala.dmg`, descarga su manifiesto, verifica la firma y lo compara con `build/latest.json`. Tras publicar, repite la comprobación del manifiesto desde la URL pública sin autenticación durante un máximo aproximado de tres minutos. Si falla, intenta devolver la publicación a borrador. Si pasa, ejecuta `./install.sh` con el DMG con versión. Cuando termina la instalación y las notas en inglés contienen texto visible, imprime un recordatorio bilingüe para revisar si hay que actualizar `website/`.
 
 Si falla el build, la subida o la verificación, vuelve a ejecutar `./scripts/ship.sh` con el commit `Release <versión>` en HEAD. El script conserva la versión y reutiliza el tag y el borrador si ya existen. Si se interrumpió durante la comprobación pública, retoma esa comprobación. Cuando el release ya se publicó y solo falla la instalación, vuelve a ejecutar `./install.sh`.
 
@@ -67,7 +69,7 @@ Cala 1.0.0 se actualiza a mano una vez para instalar la primera versión que inc
 - La licencia es PolyForm Noncommercial 1.0.0 (`LICENSE`): uso y modificación gratis sin fines comerciales; vender o usar el código comercialmente requiere tu permiso. Como autor puedes vender Cala o cambiar la licencia de versiones futuras.
 - Opcional: `CALA_SENTRY_DSN` para que *Reportar un problema* envíe informes. Sin él, los usuarios usan *Copiar informe* y lo pegan en un issue.
 
-**Instalador de una línea:** `scripts/get-cala.sh` toma siempre la última release publicada (API de GitHub), verifica el `.sha256` que sube `publish-github.sh`, instala en `/Applications` si es escribible o en `~/Applications` si no lo es, y abre Cala sin el bloqueo de Gatekeeper (curl no marca la descarga). Necesita que el repo sea público y que la release tenga el `.dmg` y el `.dmg.sha256`. Para probarlo con un build local: `CALA_DMG_URL=file://$PWD/build/Cala-X.dmg CALA_SHA_URL=file://$PWD/build/Cala-X.dmg.sha256 bash scripts/get-cala.sh`.
+**Instalador de una línea:** `scripts/get-cala.sh` usa el tag del último release publicado para elegir el DMG con versión y su `.sha256` en la API de GitHub. Verifica la suma, instala en `/Applications` si es escribible o en `~/Applications` si no lo es, y abre Cala sin el bloqueo de Gatekeeper (curl no marca la descarga). Necesita un repo público con ambos archivos. Para probarlo con un build local: `CALA_DMG_URL=file://$PWD/build/Cala-X.dmg CALA_SHA_URL=file://$PWD/build/Cala-X.dmg.sha256 bash scripts/get-cala.sh`.
 
 **Cómo probar una versión antes de publicarla:** en otra Mac u otra cuenta de usuario, descarga el DMG del borrador y sigue el README tal cual. En la Mac donde se compiló no aparece el bloqueo de macOS (macOS recuerda que los archivos se crearon ahí), así que ahí no sirve como prueba.
 
@@ -136,7 +138,7 @@ export CALA_SENTRY_DSN="https://…@….ingest.sentry.io/…"   # opcional
 ./scripts/ship.sh minor
 ```
 
-La publicación incluye el DMG, su `.sha256` y `latest.json`. El DMG se notariza si se ejecuta ese paso. Para confirmar la notarización de una versión concreta, comprueba el DMG publicado. El actualizador verifica por separado la firma de `latest.json`.
+La publicación incluye el DMG con versión, su `.sha256`, `latest.json` y la copia `Cala.dmg`. El DMG se notariza si se ejecuta ese paso. Para confirmar la notarización de una versión concreta, comprueba el DMG publicado. El actualizador verifica por separado la firma de `latest.json` y descarga el DMG con versión que indica el manifiesto.
 
 Para probar la firma antes de tener las credenciales de notarización:
 ```bash

@@ -28,6 +28,132 @@ fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+python3 - "$out" <<'PY'
+import base64
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+fixture = Path(sys.argv[1]).resolve()
+for name, body in {
+    "curl": """#!/bin/bash
+url="${@: -1}"
+if [[ "$url" == https://api.github.com/repos/MineiToshio/cala-taskbar/releases/latest ]]; then
+  cat "$CALA_ASSET_FIXTURE/release.json"
+else
+  printf '%s\n' "$url" >> "$CALA_ASSET_FIXTURE/downloads"
+  while (( $# >= 2 )); do
+    if [[ "$1" == -o ]]; then
+      printf 'stub download\n' > "$2"
+      exit
+    fi
+    shift
+  done
+  exit 1
+fi
+""",
+    "hdiutil": "#!/bin/bash\nexit 1\n",
+}.items():
+    stub = fixture / name
+    stub.write_text(body)
+    stub.chmod(0o700)
+
+env = {**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}", "CALA_ASSET_FIXTURE": str(fixture)}
+for name in ("CALA_DMG_URL", "CALA_SHA_URL"):
+    env.pop(name, None)
+
+base = "https://github.com/MineiToshio/cala-taskbar/releases/download/v1.2.3/"
+versioned = ["Cala-1.2.3.dmg", "Cala-1.2.3.dmg.sha256"]
+downloads = fixture / "downloads"
+for assets, expected, message in [
+    (["Cala.dmg", "Cala-9.8.7.dmg.sha256", "latest.json", *versioned], versioned,
+     "does not match its published checksum"),
+    (["latest.json", *versioned], versioned, "does not match its published checksum"),
+    (["Cala.dmg", versioned[0], "Cala-9.8.7.dmg.sha256"], [],
+     "no versioned disk image and matching checksum"),
+]:
+    downloads.write_text("")
+    (fixture / "release.json").write_text(json.dumps({
+        "tag_name": "v1.2.3",
+        "assets": [{"browser_download_url": base + name} for name in assets],
+    }))
+    result = subprocess.run(["/bin/bash", "scripts/get-cala.sh"], env=env, capture_output=True, text=True)
+    assert result.returncode == 1 and message in result.stderr, (result.stdout, result.stderr)
+    assert downloads.read_text().splitlines() == [base + name for name in expected], assets
+print("PASS installer selects the versioned DMG and its matching checksum")
+
+# Resume with a saved feed, using only the publishing block and local command stubs.
+draft = fixture / "draft"
+draft.mkdir()
+ship = Path("scripts/ship.sh").read_text()
+start = ship.index("verify_draft() {")
+verifier = ship[start:ship.index("prepare_tag() {", start)]
+start = ship.index('if [[ "$release_state" != published ]]; then')
+publish = ship[start:ship.index("verify_public() {", start)]
+harness = r'''
+set -euo pipefail
+fixture=$1
+work=$fixture
+release_state=draft
+tag=v1.2.3
+repo=fixture
+asset=build/Cala-1.2.3.dmg
+pending_feed="$fixture/pending.json"
+release_head=fixture
+gh_cli=mock_gh
+signer=mock_signer
+fail() { print -u2 -r -- "$1 / $2"; exit 1; }
+push_release_refs() { return 0; }
+require_clean_head() { return 0; }
+mock_signer() { cmp -s "$5" "$pending_feed"; }
+mock_gh() {
+  case "$1 $2" in
+    'release view') cat "$fixture/assets.json" ;;
+    'release download') cp "$fixture/$7" "$9" ;;
+    'release edit') touch "$fixture/published" ;;
+    *) return 1 ;;
+  esac
+}
+'''
+name, checksum = versioned
+digest = "a" * 64
+manifest = json.dumps({"dmg": {"size": 512, "sha256": digest}}).encode()
+feed = json.dumps({"manifest": base64.b64encode(manifest).decode(), "signature": "fixture"})
+(draft / "pending.json").write_text(feed)
+(draft / "latest.json").write_text(feed)
+valid_dmg = {"name": name, "state": "uploaded", "size": 512, "digest": "sha256:" + digest}
+alias = {**valid_dmg, "name": "Cala.dmg"}
+checksum_asset = {"name": checksum, "state": "uploaded"}
+valid_checksum = f"{digest}  {name}\n"
+for case, assets, checksum_text in [
+    ("valid", [valid_dmg, alias, checksum_asset], valid_checksum),
+    ("stale alias", [valid_dmg, {**alias, "digest": "sha256:" + "b" * 64}, checksum_asset], valid_checksum),
+    ("missing versioned DMG", [alias, checksum_asset], valid_checksum),
+    ("incomplete DMG", [valid_dmg, {**alias, "state": "starter"}, checksum_asset], valid_checksum),
+    ("wrong DMG size", [{**valid_dmg, "size": 513}, alias, checksum_asset], valid_checksum),
+    ("missing checksum", [valid_dmg, alias], None),
+    ("wrong checksum", [valid_dmg, alias, checksum_asset], f"{'b' * 64}  {name}\n"),
+]:
+    (draft / "assets.json").write_text(json.dumps({"assets": assets}))
+    (draft / "published").unlink(missing_ok=True)
+    if checksum_text is None:
+        (draft / checksum).unlink(missing_ok=True)
+    else:
+        (draft / checksum).write_text(checksum_text)
+    result = subprocess.run(
+        ["/bin/zsh", "-c", harness + verifier + publish, "check-update", str(draft)],
+        cwd=draft, capture_output=True, text=True,
+    )
+    valid = case == "valid"
+    assert (draft / "published").exists() == valid, case
+    assert result.returncode == (0 if valid else 1), (case, result.stdout, result.stderr)
+    if not valid:
+        assert "Sigue como borrador. / Draft" in result.stderr and "It is still a draft." in result.stderr, case
+print("PASS resumed publishing refuses incomplete or mismatched draft assets")
+PY
+
 python3 - <<'PY'
 import re, subprocess
 from collections import defaultdict

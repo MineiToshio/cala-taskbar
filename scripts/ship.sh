@@ -258,9 +258,42 @@ asset="$build_dir/Cala-$version.dmg"
 
 verify_draft() {
   local expected=$1 downloaded="$work/draft-latest.json"
+  local metadata="$work/draft-assets.json" checksum="$work/draft-sha256"
   "$gh_cli" release download "$tag" -R "$repo" -p latest.json -O "$downloaded" --clobber &&
     "$signer" verify --keys packaging/update-public-keys --feed "$downloaded" &&
-    cmp -s "$downloaded" "$expected"
+    cmp -s "$downloaded" "$expected" &&
+    "$gh_cli" release view "$tag" -R "$repo" --json assets > "$metadata" &&
+    "$gh_cli" release download "$tag" -R "$repo" -p "${asset:t}.sha256" -O "$checksum" --clobber &&
+    python3 - "$downloaded" "$metadata" "$checksum" "${asset:t}" 2>/dev/null <<'PY'
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+
+feed, metadata, checksum = map(Path, sys.argv[1:4])
+name = sys.argv[4]
+manifest = json.loads(base64.b64decode(json.loads(feed.read_bytes())["manifest"], validate=True))
+dmg = manifest["dmg"]
+digest = dmg["sha256"].lower()
+if not re.fullmatch(r"[0-9a-f]{64}", digest):
+    sys.exit(1)
+
+# GitHub computes these digests from the uploaded bytes.
+assets = json.loads(metadata.read_bytes())["assets"]
+for filename in (name, "Cala.dmg", name + ".sha256"):
+    matches = [asset for asset in assets if asset["name"] == filename]
+    if len(matches) != 1 or matches[0]["state"] != "uploaded":
+        sys.exit(1)
+    remote = matches[0]
+    if filename != name + ".sha256" and (
+        remote["size"] != dmg["size"] or remote["digest"] != "sha256:" + digest
+    ):
+        sys.exit(1)
+
+fields = checksum.read_text(encoding="utf-8").split()
+sys.exit(fields != [digest, name])
+PY
 }
 
 prepare_tag() {
@@ -295,7 +328,8 @@ push_release_refs() {
 }
 
 if [[ "$release_state" != published ]]; then
-  if [[ "$release_state" == draft && -s "$pending_feed" ]] && verify_draft "$pending_feed"; then
+  expected_feed=$pending_feed
+  if [[ "$release_state" == draft && -s "$pending_feed" ]]; then
     push_release_refs
   else
     ./scripts/release.sh --checks-only ||
@@ -330,14 +364,7 @@ if [[ "$release_state" != published ]]; then
     get_release_state
     case "$release_state" in
       draft)
-        # Verify and upload the same private copy when updating an existing draft.
-        draft_assets="$work/draft-assets"
-        mkdir "$draft_assets" &&
-          cp "$asset" "$asset.sha256" "$build_dir/latest.json" "$draft_assets/" &&
-          CALA_BUILD_DIR="$draft_assets" ./scripts/publish-github.sh --dry-run "$tag" ||
-          fail "No se pudieron verificar los archivos para el borrador de $tag." "Could not verify the assets for draft $tag."
-        "$gh_cli" release upload "$tag" -R "$repo" --clobber \
-          "$draft_assets/${asset:t}" "$draft_assets/${asset:t}.sha256" "$draft_assets/latest.json" ||
+        ./scripts/publish-github.sh --update-draft "$tag" ||
           fail "No se pudieron completar los archivos del borrador de $tag." "Could not complete the draft assets for $tag." ;;
       '')
         ./scripts/publish-github.sh "$tag" ||
@@ -346,10 +373,13 @@ if [[ "$release_state" != published ]]; then
         fail "$tag ya está publicado. Si falta instalarlo, ejecuta ./install.sh." \
              "$tag is already published. If it still needs installation, run ./install.sh." ;;
     esac
-    verify_draft "$build_dir/latest.json" ||
-      fail "El manifiesto del borrador de $tag no pasó la verificación. El release sigue como borrador." \
-           "The draft feed for $tag failed verification. The release is still a draft."
+    expected_feed="$build_dir/latest.json"
+  fi
 
+  verify_draft "$expected_feed" ||
+    fail "Los archivos del borrador de $tag están incompletos o no coinciden con el manifiesto firmado. Sigue como borrador." \
+         "Draft $tag has missing assets or assets that do not match the signed feed. It is still a draft."
+  if [[ "$expected_feed" != "$pending_feed" ]]; then
     # Keep the verified feed across interruptions between publishing and the anonymous check.
     pending_tmp=$(mktemp "$state_dir/.feed.XXXXXXXX") &&
       cp "$work/draft-latest.json" "$pending_tmp" &&
@@ -429,3 +459,20 @@ if ! rm -f -- "$pending_feed.needs-passphrase" "$pending_feed.public"; then
   print -u2 'El release está publicado. No se pudo limpiar el estado local. / The release is published. Could not clean up local state.'
 fi
 print -r -- "Cala $version publicada e instalada. / Cala $version published and installed."
+if python3 - "docs/releases/$version.en.md" "docs/releases/$version.es.md" 2>/dev/null <<'PY'
+import re
+import sys
+from pathlib import Path
+
+for path in map(Path, sys.argv[1:]):
+    try:
+        notes = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        continue
+    if re.sub(r"<!--.*?(?:-->|\Z)", "", notes, flags=re.S).strip():
+        sys.exit(0)
+sys.exit(1)
+PY
+then
+  (print -r -- 'Revisa si la web (website/) debe reflejar estos cambios. / Check whether the website (website/) should reflect these changes.') || true
+fi

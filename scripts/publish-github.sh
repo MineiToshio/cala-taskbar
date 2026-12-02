@@ -1,15 +1,14 @@
 #!/bin/zsh
-# Uploads a verified DMG, checksum and signed feed as a draft, or verifies locally with --dry-run.
+# Uploads the verified release assets to a draft, or verifies them locally with --dry-run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-dry_run=0
-if [[ "${1:-}" == --dry-run ]]; then
-  dry_run=1
-  shift
-fi
+mode=create
+case "${1:-}" in
+  --dry-run|--update-draft) mode=${1#--}; shift ;;
+esac
 if (( $# > 1 )); then
-  echo "Usage: $0 [--dry-run] [vX.Y.Z]" >&2
+  echo "Usage: $0 [--dry-run|--update-draft] [vX.Y.Z]" >&2
   exit 1
 fi
 if (( $# )); then
@@ -62,7 +61,7 @@ for lang in en es; do
   git show "${commit}:docs/releases/$version.$lang.md" > "$work/$lang.md"
   [[ -s "$work/$lang.md" ]] || { echo "Missing release notes in $commit ($lang)" >&2; exit 1; }
 done
-if (( dry_run )); then
+if [[ "$mode" == dry-run ]]; then
   echo "Dry run passed for $tag ($commit). No release created."
   exit 0
 fi
@@ -74,6 +73,16 @@ remote_commit=$(awk -v ref="$ref" '$2 == ref { tag = $1 } $2 == ref "^{}" { peel
   END { print (peeled == "" ? tag : peeled) }' <<< "$remote_refs")
 [[ "$remote_commit" == "$commit" ]] || { echo "GitHub tag $tag points to a different commit" >&2; exit 1; }
 
+# Both downloads come from the private copy that passed verification above.
+cp "$work/$asset" "$work/Cala.dmg"
+assets=("$work/$asset" "$work/$asset.sha256" "$work/latest.json" "$work/Cala.dmg")
+if [[ "$mode" == update-draft ]]; then
+  [[ "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" == true ]] ||
+    { echo "Release $tag is not a draft" >&2; exit 1; }
+  gh release upload "$tag" "${assets[@]}" --repo "$repo" --clobber
+  exit 0
+fi
+
 {
   printf '## English\n\n'
   cat "$work/en.md"
@@ -81,6 +90,6 @@ remote_commit=$(awk -v ref="$ref" '$2 == ref { tag = $1 } $2 == ref "^{}" { peel
   cat "$work/es.md"
   printf '\n\n---\n\n[Install Cala](https://github.com/MineiToshio/cala-taskbar/blob/main/README.md#install) · [Instalar Cala](https://github.com/MineiToshio/cala-taskbar/blob/main/README.es.md#instalar)\n'
 } > "$work/notes.md"
-gh release create "$tag" "$work/$asset" "$work/$asset.sha256" "$work/latest.json" --repo "$repo" \
+gh release create "$tag" "${assets[@]}" --repo "$repo" \
   --verify-tag --draft --title "Cala $version" --notes-file "$work/notes.md"
 echo "Borrador creado. Revísalo y publícalo en GitHub: gh release view $tag --web"

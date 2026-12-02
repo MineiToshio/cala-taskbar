@@ -24,9 +24,15 @@ if [[ -z "${CALA_DMG_URL:-}" ]]; then
   say "› Looking for the latest version…"
   json=$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases/latest") \
     || fail "Could not reach GitHub. Check your connection, or download the DMG from https://github.com/$REPO/releases"
-  CALA_DMG_URL=$(printf '%s' "$json" | grep -o '"browser_download_url": *"[^"]*\.dmg"' | head -1 | sed 's/.*"\(https[^"]*\)"/\1/')
-  CALA_SHA_URL=$(printf '%s' "$json" | grep -o '"browser_download_url": *"[^"]*\.dmg\.sha256"' | head -1 | sed 's/.*"\(https[^"]*\)"/\1/')
-  [[ -n "$CALA_DMG_URL" && -n "$CALA_SHA_URL" ]] || fail "The latest release has no disk image. See https://github.com/$REPO/releases"
+  tag_pattern='"tag_name"[[:space:]]*:[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)"'
+  [[ "$json" =~ $tag_pattern ]] || fail "The latest release has no version tag. See https://github.com/$REPO/releases"
+  tag=${BASH_REMATCH[1]}
+  CALA_DMG_URL="https://github.com/$REPO/releases/download/$tag/Cala-${tag#v}.dmg"
+  CALA_SHA_URL="$CALA_DMG_URL.sha256"
+  urls=$(printf '%s' "$json" | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' | cut -d '"' -f 4) || urls=
+  if ! grep -Fxq "$CALA_DMG_URL" <<< "$urls" || ! grep -Fxq "$CALA_SHA_URL" <<< "$urls"; then
+    fail "The latest release has no versioned disk image and matching checksum. See https://github.com/$REPO/releases"
+  fi
 fi
 
 tmp=$(mktemp -d)
