@@ -271,13 +271,14 @@ enum Users {
         if !loaded.isEmpty { cacheLock.lock(); cachedList = loaded; cacheLock.unlock() }
         return loaded
     }
-    // Accessed only on the main queue; kept set through verification and any lock fallback.
+    // Main queue only. A cancelled AX attempt keeps its slot until it finishes dismissing its panel.
     private static var switchAttempt: ModuleCancellation?
+    private static var switchUsingAX = false
     private static var switchSucceeded = false
 
     static func cancelSwitch() {
         switchAttempt?.cancel()
-        switchAttempt = nil
+        if !switchUsingAX { switchAttempt = nil }
     }
 
     /// Ask loginwindow to switch users, then verify that our session left the console.
@@ -294,7 +295,7 @@ enum Users {
                     if switchAttempt === attempt { switchAttempt = nil }
                 }
             }
-            let pollInterval = 0.25
+            let pollInterval = FastUserSwitchAX.pollInterval
             func elapsed(_ start: ContinuousClock.Instant) -> Double {
                 let d = start.duration(to: .now).components
                 return Double(d.seconds) + Double(d.attoseconds) / 1e18
@@ -358,25 +359,72 @@ enum Users {
                 return own?["kCGSSessionOnConsoleKey"] as? Bool
             }
 
+            func pollForConsoleExit(since start: ContinuousClock.Instant) -> FastUserSwitchAX.ConsoleExit {
+                FastUserSwitchAX.pollForConsoleExit(since: start, isCancelled: { attempt.isCancelled }, onConsole: ownOnConsole)
+            }
+
+            func recordSwitch(_ outcome: String, since start: ContinuousClock.Instant) {
+                DispatchQueue.main.sync {
+                    if switchAttempt === attempt { switchSucceeded = true }
+                }
+                log("switch user: \(outcome) after \(String(format: "%.2f", elapsed(start))) s")
+            }
+
             func verifySwitch(since start: ContinuousClock.Instant, viaLoginWindow: Bool) {
-                // Zero means accepted, not switched. A delayed wake may have missed the entire switch.
-                repeat {
-                    Thread.sleep(forTimeInterval: pollInterval)
-                    guard !attempt.isCancelled else { return }
-                    if ownOnConsole() == false {
-                        DispatchQueue.main.sync {
-                            if switchAttempt === attempt { switchSucceeded = true }
-                        }
-                        let outcome = viaLoginWindow ? "login window shown" : "switched"
-                        log("switch user: \(outcome) after \(String(format: "%.2f", elapsed(start))) s")
-                        return
-                    }
-                    if elapsed(start) > 6 { unknown(); return }
-                } while elapsed(start) < 3
+                switch pollForConsoleExit(since: start) {
+                case .switched:
+                    recordSwitch(viaLoginWindow ? "login window shown" : "switched", since: start)
+                    return
+                case .cancelled: return
+                case .delayed: unknown(); return
+                case .stillWaiting: break
+                }
                 if viaLoginWindow {
                     fail("login window not verified after 3 s (still on console)", since: start, recheckConsole: ownOnConsole)
                 } else {
                     fail("switch not verified after 3 s (still on console or session data unavailable)", since: start)
+                }
+            }
+
+            func switchThroughControlCenter(fullName: String) -> Bool {
+                let admitted = DispatchQueue.main.sync {
+                    guard switchAttempt === attempt, !attempt.isCancelled else { return false }
+                    switchUsingAX = true
+                    return true
+                }
+                guard admitted else { return true }
+                defer {
+                    DispatchQueue.main.sync {
+                        if switchAttempt === attempt { switchUsingAX = false }
+                    }
+                }
+                let ax = FastUserSwitchAX(isCancelled: { attempt.isCancelled }, log: log)
+                func failedBeforePress(_ reason: String) -> Bool {
+                    let wasOnConsole = ownOnConsole()
+                    if wasOnConsole != false { ax.closePanel() }
+                    log("switch user: Control Center path failed at \(reason)")
+                    return attempt.isCancelled || wasOnConsole == false || ownOnConsole() == false
+                }
+                let selection = Result { try ax.pressAccount(shortName: name, fullName: fullName) }
+                switch selection {
+                case .failure(let error):
+                    return failedBeforePress(String(describing: error))
+                case .success(.rejected(let result)):
+                    return failedBeforePress("account: AXPress returned \(result.rawValue)")
+                case .success(.sent(let started)):
+                    switch pollForConsoleExit(since: started) {
+                    case .switched:
+                        recordSwitch("\(name) via Control Center", since: started)
+                        return true
+                    case .cancelled:
+                        log("switch user: Control Center press sent, verification cancelled")
+                    case .delayed:
+                        log("switch user: Control Center press sent, delayed console check; not falling back")
+                    case .stillWaiting:
+                        log("switch user: Control Center press sent, switch not verified after 3 s; not falling back")
+                    }
+                    if ownOnConsole() != false { ax.closePanel() }
+                    return true
                 }
             }
 
@@ -414,6 +462,10 @@ enum Users {
                     log("switch user: \(directOutcome)")
                     verifySwitch(since: start, viaLoginWindow: false)
                     return
+                }
+                if #available(macOS 27, *), result == 22, !attempt.isCancelled {
+                    let fullName = (dict[kODAttributeTypeFullName] as? [String])?.first ?? name
+                    if switchThroughControlCenter(fullName: fullName) { return }
                 }
             } else {
                 directOutcome = "\(name) via SACSwitchToUser -> unavailable"
