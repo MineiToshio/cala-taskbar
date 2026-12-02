@@ -282,6 +282,12 @@ enum ZoneWindowFit {
                             cursor: CGPoint) -> Bool {
         guard originMoved(from: start, to: now) else { return false }
         guard sizeChanged(from: start, to: now) else { return true }
+        // A resize leaves an opposite edge fixed on an axis whose size changed.
+        let fixedWidthEdge = abs(now.width - start.width) >= 1
+            && (abs(now.minX - start.minX) <= 1 || abs(now.maxX - start.maxX) <= 1)
+        let fixedHeightEdge = abs(now.height - start.height) >= 1
+            && (abs(now.minY - start.minY) <= 1 || abs(now.maxY - start.maxY) <= 1)
+        guard !fixedWidthEdge, !fixedHeightEdge else { return false }
         let fromTop = press.y - pressFrame.minY
         return pressFrame.contains(press) && fromTop >= resizeEdge && fromTop < titleBandHeight
             && press.x - pressFrame.minX >= resizeEdge && pressFrame.maxX - press.x >= resizeEdge

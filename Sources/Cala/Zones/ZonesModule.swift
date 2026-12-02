@@ -108,7 +108,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
         let mover = ZoneWindowMover()
         let tap = ZoneDragTap(
-            onPress: { [weak mover] gen, point in mover?.press(generation: gen, at: point) },
+            onPress: { [weak mover] gen, point, windowID in mover?.press(generation: gen, at: point, eventWindowID: windowID) },
             onMoveCheck: { [weak mover] gen in mover?.checkMove(generation: gen) },
             onSync: { [weak self] in ZoneDragTap.performOnMainDuringDrag { self?.sync(run) } },
             onRelease: { [weak self] release in DispatchQueue.main.async { self?.release(release, run: run) } },
@@ -259,10 +259,33 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     }
 
     private func layoutsChanged() {
+        guard let store else { return }
         refreshDragDisplays()
-        if let key = stripState?.key, let store, !ZoneDisplayPolicy.zonesOn(key: key, state: store.state) {
-            closeStrip()
+        if var state = stripState {
+            if let layout = store.layout(forDisplay: state.key),
+               let current = state.layouts.firstIndex(of: layout.id) {
+                if state.current != current {
+                    state.current = current
+                    stripState = state
+                    strip.setCurrent(current)
+                }
+            } else {
+                closeStrip()
+            }
         }
+        guard var session else { return }
+        var changed: [SessionScreen] = []
+        for index in session.screens.indices {
+            let zones = store.layout(forDisplay: session.screens[index].key)?.zones ?? []
+            guard session.screens[index].zones != zones else { continue }
+            session.screens[index].zones = zones
+            changed.append(session.screens[index])
+        }
+        guard !changed.isEmpty else { return }
+        if changed.contains(where: { $0.key == session.screenKey }) { session.anchor.reset() }
+        self.session = session
+        let palette = ZoneOverlay.Palette.make(theme: config.config.theme)
+        for screen in changed { overlay.replace(overlayScreen(screen), palette: palette) }
     }
 
     // MARK: Zones mode (main)
@@ -310,13 +333,14 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     }
 
     private func showOverlay(_ session: Session) {
+        overlay.show(session.screens.map(overlayScreen), palette: .make(theme: config.config.theme))
+    }
+
+    private func overlayScreen(_ screen: SessionScreen) -> ZoneOverlay.Screen {
         let gap = CGFloat(config.config.zonesGap)
-        let screens = session.screens.map { screen in
-            ZoneOverlay.Screen(index: screen.index, usable: screen.usable, zones: screen.zones.map { zone in
-                (zone.id, ZoneGeometry.applyGap(ZoneGeometry.frame(for: zone.rect, in: screen.usable), gap: gap, usable: screen.usable))
-            })
-        }
-        overlay.show(screens, palette: .make(theme: config.config.theme))
+        return ZoneOverlay.Screen(index: screen.index, usable: screen.usable, zones: screen.zones.map { zone in
+            (zone.id, ZoneGeometry.applyGap(ZoneGeometry.frame(for: zone.rect, in: screen.usable), gap: gap, usable: screen.usable))
+        })
     }
 
     private func endSession() {
@@ -473,25 +497,13 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     /// Persists the display's new layout (like a Settings change), crossfades the overlay to its zones, shows its
     /// name and keeps zones mode on, so the window can be dropped into a zone of the new layout.
     private func switchStripLayout(to index: Int) {
-        guard var state = stripState, state.layouts.indices.contains(index), var session, let store,
-              let screenPosition = session.screens.firstIndex(where: { $0.index == state.screenIndex }) else { return }
-        guard ZoneDisplayPolicy.zonesOn(key: state.key, state: store.state) else { closeStrip(); return }
-        let id = state.layouts[index]
-        setLayout(id, forDisplay: state.key)
-        guard activeLayout(forDisplay: state.key) == id, let layout = store.state.layouts.first(where: { $0.id == id })
-        else { return }
-        state.current = index
-        stripState = state
-        strip.setCurrent(index)
-        var screen = session.screens[screenPosition]
-        screen.zones = layout.zones
-        session.screens[screenPosition] = screen
-        session.anchor.reset()
-        self.session = session
-        let gap = CGFloat(config.config.zonesGap)
-        overlay.replace(ZoneOverlay.Screen(index: screen.index, usable: screen.usable, zones: layout.zones.map { zone in
-            (zone.id, ZoneGeometry.applyGap(ZoneGeometry.frame(for: zone.rect, in: screen.usable), gap: gap, usable: screen.usable))
-        }), palette: .make(theme: config.config.theme))
+        guard let state = stripState, state.layouts.indices.contains(index), let store,
+              let screen = session?.screens.first(where: { $0.index == state.screenIndex }) else { return }
+        guard let layout = ZoneDisplayPolicy.stripLayoutToSwitch(to: state.layouts[index], forDisplay: state.key, state: store.state)
+        else { closeStrip(); return }
+        // The store notification updates the session and overlay for every source of layout changes.
+        setLayout(layout.id, forDisplay: state.key)
+        guard activeLayout(forDisplay: state.key) == layout.id else { return }
         let body = strip.expandedBody ?? ZoneStripGeometry.collapsed(usable: screen.usable, pill: strip.pillSize).body
         toast.show(ZoneEditorSession.displayName(layout), below: body.minY, centerX: screen.usable.midX)
         log("zones: layout strip switched a display to \(layout.name)")

@@ -67,13 +67,16 @@ final class ZoneWindowMover: @unchecked Sendable {
         !cancellation.isCancelled && SessionActivity.shared.isOnConsole && tap?.isFromCurrentInstallation(generation) == true
     }
 
-    func press(generation: UInt64, at point: CGPoint) {
+    func press(generation: UInt64, at point: CGPoint, eventWindowID: CGWindowID) {
         queue.async { [self] in
             guard installationIsActive(generation) else { return }
             candidate = nil
             let windows = Self.onScreenWindows()
             let window: ZoneDragCandidate.Window
-            switch Self.windowUnder(point, in: windows) {
+            let hit = eventWindowID == 0
+                ? Self.windowUnder(point, in: windows)
+                : ZoneWindowSelection.eventTarget(eventWindowID, in: windows)
+            switch hit {
             case .window(let hit):
                 window = hit
             case .blocked(let blocker):
@@ -124,7 +127,7 @@ final class ZoneWindowMover: @unchecked Sendable {
                 let time = ProcessInfo.processInfo.systemUptime
                 guard c.probe.shouldRecheck(at: point, time: time) else { return }
                 let windows = Self.onScreenWindows().compactMap { info -> ZoneDragCandidate.Window? in
-                    info.pid == window.key.pid ? info.normalWindow : nil
+                    info.pid == window.key.pid && info.alpha != 0 ? info.normalWindow : nil
                 }
                 detached = c.probe.recheck(windows: windows, at: point, time: time)
                 candidate = c

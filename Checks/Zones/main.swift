@@ -620,13 +620,27 @@ do {
                && ZoneDisplayPolicy.displayIndex(atCG: CGPoint(x: 10, y: 1050), primaryHeight: 982,
                                                 appKitFrames: [laptop, external]) == 1
                && ZoneDisplayPolicy.displayIndex(atCG: laptopPoint, primaryHeight: 982, appKitFrames: []) == nil)
+    let below = CGRect(x: 0, y: -600, width: 1512, height: 600)
+    expect("Display policy: the shared CG row belongs to the lower display",
+           ZoneDisplayPolicy.displayIndex(atCG: CGPoint(x: 100, y: 981), primaryHeight: 982,
+                                          appKitFrames: [laptop, below]) == 0
+               && ZoneDisplayPolicy.displayIndex(atCG: CGPoint(x: 100, y: 982), primaryHeight: 982,
+                                                 appKitFrames: [laptop, below]) == 1)
+    let right = laptop.offsetBy(dx: laptop.width, dy: 0)
+    expect("Display policy: the shared CG column belongs to the right-hand display",
+           ZoneDisplayPolicy.displayIndex(atCG: CGPoint(x: 1511, y: 100), primaryHeight: 982,
+                                          appKitFrames: [laptop, right]) == 0
+               && ZoneDisplayPolicy.displayIndex(atCG: CGPoint(x: 1512, y: 100), primaryHeight: 982,
+                                                 appKitFrames: [laptop, right]) == 1)
     expect("Display policy: strip requires an enabled display, a setting and layouts",
            !ZoneDisplayPolicy.stripAllowed(displayZonesOn: false, stripSetting: true, hasLayouts: true)
                && !ZoneDisplayPolicy.stripAllowed(displayZonesOn: true, stripSetting: false, hasLayouts: true)
                && !ZoneDisplayPolicy.stripAllowed(displayZonesOn: true, stripSetting: true, hasLayouts: false)
                && ZoneDisplayPolicy.stripAllowed(displayZonesOn: true, stripSetting: true, hasLayouts: true))
-    expect("Display policy: switch strip layout refuses the current Off assignment",
-           !ZoneDisplayPolicy.zonesOn(key: "laptop", state: state))
+    let nextLayout = state.layouts[1].id
+    expect("Display policy: the strip switch guard refuses a valid layout when the display is now Off",
+           ZoneDisplayPolicy.stripLayoutToSwitch(to: nextLayout, forDisplay: "laptop", state: state) == nil
+               && ZoneDisplayPolicy.stripLayoutToSwitch(to: nextLayout, forDisplay: "external", state: state)?.id == nextLayout)
 
     let keys = ["laptop", "external"]
     func zonesOn(at point: CGPoint) -> Bool {
@@ -825,6 +839,15 @@ do {
     expect("Drag start: a side-edge resize in the title band does not confirm",
            !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 60, y: 100, width: 840, height: 600),
                                      press: CGPoint(x: 101, y: 114), pressFrame: start, cursor: CGPoint(x: 61, y: 114)))
+    expect("Drag start: an 8 pt top-left corner handle with fixed far edges does not confirm",
+           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 70, y: 80, width: 830, height: 620),
+                                     press: CGPoint(x: 108, y: 108), pressFrame: start, cursor: CGPoint(x: 78, y: 88)))
+    expect("Drag start: an 8 pt top-right corner handle with fixed far edges does not confirm",
+           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 100, y: 70, width: 840, height: 629.5),
+                                     press: CGPoint(x: 892, y: 108), pressFrame: start, cursor: CGPoint(x: 932, y: 78)))
+    expect("Drag start: a fixed edge on either resized axis blocks confirmation",
+           !ZoneWindowFit.isDragStart(from: start, to: CGRect(x: 100, y: 130, width: 840, height: 560),
+                                     press: titlePress, pressFrame: start, cursor: titleCursor))
     expect("Drag start: a plain move confirms without title-band checks",
            ZoneWindowFit.isDragStart(from: start, to: start.offsetBy(dx: 3, dy: 0),
                                     press: start.origin, pressFrame: start, cursor: CGPoint(x: 103, y: 100)))
@@ -868,24 +891,41 @@ do {
     func hit(_ windows: [ZoneWindowSelection.Window]) -> ZoneWindowSelection.Hit {
         ZoneWindowSelection.windowUnder(point, in: windows, dockPID: 7, displays: [display])
     }
-    func pickedID(_ windows: [ZoneWindowSelection.Window]) -> CGWindowID? {
-        if case .window(let picked) = hit(windows) { return picked.key.windowID }
+    func pickedID(_ hit: ZoneWindowSelection.Hit) -> CGWindowID? {
+        if case .window(let picked) = hit { return picked.key.windowID }
         return nil
     }
-    func blocker(_ windows: [ZoneWindowSelection.Window]) -> ZoneWindowSelection.Window? {
-        if case .blocked(let window) = hit(windows) { return window }
+    func blocker(_ hit: ZoneWindowSelection.Hit) -> ZoneWindowSelection.Window? {
+        if case .blocked(let window) = hit { return window }
         return nil
     }
     let normal = window(1)
-    expect("Window selection: the layer-3 overlay is skipped in favor of the layer-0 window",
-           pickedID([window(2, layer: 3), normal]) == 1)
+    let overlay = window(2, layer: 3)
+    let inspector = window(3, layer: 3, pid: 9, owner: "Inspector")
+    let otherNormal = window(4, pid: 9)
+    expect("Window selection: a same-app overlay is skipped over its own normal window",
+           pickedID(hit([overlay, normal])) == 1)
+    expect("Window selection: another app's inspector blocks the fallback",
+           blocker(hit([inspector, normal]))?.id == inspector.id)
+    expect("Window selection: an overlay blocks when the first layer-0 window below it is from another app",
+           blocker(hit([overlay, otherNormal, normal]))?.id == overlay.id)
+    expect("Window selection: the event ID selects its receiver despite the stacking order",
+           pickedID(ZoneWindowSelection.eventTarget(1, in: [inspector, otherNormal, normal])) == 1)
+    expect("Window selection: a floating event receiver blocks even over its own app",
+           blocker(ZoneWindowSelection.eventTarget(2, in: [overlay, normal]))?.id == overlay.id)
+    let missingTarget = ZoneWindowSelection.eventTarget(99, in: [normal])
+    expect("Window selection: a missing event receiver never substitutes another window", {
+        if case .empty = missingTarget { return true }
+        return false
+    }())
     expect("Window selection: menus block at layer 24 and layer 101",
-           blocker([window(2, layer: 24), normal])?.layer == 24 && blocker([window(2, layer: 101), normal])?.layer == 101)
+           blocker(hit([window(2, layer: 24), normal]))?.layer == 24
+               && blocker(hit([window(2, layer: 101), normal]))?.layer == 101)
     expect("Window selection: transparent windows are skipped even at menu level",
-           pickedID([window(2, layer: 101, alpha: 0), normal]) == 1)
+           pickedID(hit([window(2, layer: 101, alpha: 0), normal])) == 1)
     expect("Window selection: the full-display Dock surface is skipped but the Dock bar blocks",
-           pickedID([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal]) == 1
-               && blocker([window(2, layer: 20, pid: 7, owner: "Dock"), normal])?.ownerName == "Dock")
+           pickedID(hit([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal])) == 1
+               && blocker(hit([window(2, layer: 20, pid: 7, owner: "Dock"), normal]))?.ownerName == "Dock")
 }
 
 do {

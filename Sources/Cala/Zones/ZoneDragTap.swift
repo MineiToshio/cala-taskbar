@@ -21,9 +21,9 @@ final class ZoneDragTap: @unchecked Sendable {
     }
 
     struct Display {
-        var key: String
-        var frame: CGRect
-        var zonesOn: Bool
+        let key: String
+        let frame: CGRect
+        let zonesOn: Bool
     }
 
     enum ProbeStatus: String {
@@ -34,19 +34,17 @@ final class ZoneDragTap: @unchecked Sendable {
     }
 
     private struct Displays {
-        var primaryHeight: CGFloat = 0
-        var frames: [CGRect] = []
-        var values: [Display] = []
+        let cgFrames: [CGRect]
+        let values: [Display]
 
         func under(_ point: CGPoint) -> Display? {
-            ZoneDisplayPolicy.displayIndex(atCG: point, primaryHeight: primaryHeight, appKitFrames: frames)
-                .map { values[$0] }
+            ZoneDisplayPolicy.displayIndex(atCG: point, cgFrames: cgFrames).map { values[$0] }
         }
     }
 
     private struct State {
         var machine = ZoneDragMachine()
-        var displays = Displays()
+        var displays = Displays(cgFrames: [], values: [])
         var probeStatus = ProbeStatus.noCandidate
         var checkPending = false
         var syncPending = false
@@ -64,7 +62,7 @@ final class ZoneDragTap: @unchecked Sendable {
 
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
     // Set before install, read on the tap thread. Each must only dispatch.
-    private let onPress: (UInt64, CGPoint) -> Void
+    private let onPress: (UInt64, CGPoint, CGWindowID) -> Void
     private let onMoveCheck: (UInt64) -> Void
     private let onSync: () -> Void
     private let onRelease: (ZoneDragMachine.Release) -> Void
@@ -77,7 +75,7 @@ final class ZoneDragTap: @unchecked Sendable {
     private var runLoop: CFRunLoop?
     private var finished: DispatchSemaphore?
 
-    init(onPress: @escaping (UInt64, CGPoint) -> Void, onMoveCheck: @escaping (UInt64) -> Void,
+    init(onPress: @escaping (UInt64, CGPoint, CGWindowID) -> Void, onMoveCheck: @escaping (UInt64) -> Void,
          onSync: @escaping () -> Void, onRelease: @escaping (ZoneDragMachine.Release) -> Void,
          onPendingEnd: @escaping (UInt64) -> Void, onDisabled: @escaping (CGEventType) -> Void) {
         self.onPress = onPress
@@ -187,8 +185,10 @@ final class ZoneDragTap: @unchecked Sendable {
     // MARK: Any thread
 
     func setDisplays(_ displays: [Display], primaryHeight: CGFloat) {
-        let snapshot = Displays(primaryHeight: primaryHeight, frames: displays.map(\.frame), values: displays)
-        state.withLockUnchecked { $0.displays = snapshot }
+        let cgFrames = displays.map { ZoneGeometry.axRect(fromAppKit: $0.frame, primaryHeight: primaryHeight) }
+        var snapshot = Displays(cgFrames: cgFrames, values: displays)
+        state.withLockUnchecked { swap(&$0.displays, &snapshot) }
+        withExtendedLifetime(snapshot) {} // Release the previous snapshot outside the lock.
     }
 
     func setActivation(_ activation: ZoneActivation) {
@@ -304,7 +304,11 @@ final class ZoneDragTap: @unchecked Sendable {
                 return s.machine.leftDown(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
             }
             if let gen {
-                onPress(gen, p)
+                let receiver = event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
+                let hit = CGWindowID(exactly: receiver) ?? 0
+                let windowID = hit != 0 ? hit
+                    : CGWindowID(exactly: event.getIntegerValueField(.mouseEventWindowUnderMousePointer)) ?? 0
+                onPress(gen, p, windowID)
                 // Expire an unfinished probe even when the worker or AppKit is still busy or mouse-up is lost.
                 DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + Self.pendingLimit) { [weak self] in
                     self?.endPending(generation: gen, timedOut: true)

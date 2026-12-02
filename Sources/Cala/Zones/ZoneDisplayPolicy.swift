@@ -14,8 +14,18 @@ enum ZoneDisplayPolicy {
         displayZonesOn && stripSetting && hasLayouts
     }
 
+    static func stripLayoutToSwitch(to id: UUID, forDisplay key: String, state: ZonesState) -> ZoneLayout? {
+        guard zonesOn(key: key, state: state) else { return nil }
+        return state.layouts.first { $0.id == id }
+    }
+
     static func displayIndex(atCG point: CGPoint, primaryHeight: CGFloat, appKitFrames: [CGRect]) -> Int? {
-        let appKitPoint = ZoneGeometry.appKitPoint(fromCG: point, primaryHeight: primaryHeight)
-        return ZoneGeometry.screenIndex(containing: appKitPoint, frames: appKitFrames)
+        let cgFrames = appKitFrames.map { ZoneGeometry.axRect(fromAppKit: $0, primaryHeight: primaryHeight) }
+        return displayIndex(atCG: point, cgFrames: cgFrames)
+    }
+
+    static func displayIndex(atCG point: CGPoint, cgFrames: [CGRect]) -> Int? {
+        // CGRect containment includes the minimum and excludes the maximum on each axis.
+        ZoneGeometry.screenIndex(containing: point, frames: cgFrames)
     }
 }
