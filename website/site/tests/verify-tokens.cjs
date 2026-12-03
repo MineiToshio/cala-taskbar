@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const {chromium} = require(process.env.CALA_PLAYWRIGHT_MODULE || 'playwright');
+const {chromium, webkit} = require(process.env.CALA_PLAYWRIGHT_MODULE || 'playwright');
 
 const dir = path.resolve(__dirname, '../../design');
 const url = process.argv[2];
@@ -91,10 +91,13 @@ function cssValue(type, value) {
 
 async function main() {
   assertNonemptyExports();
-  const browser = await chromium.launch({
-    executablePath: process.env.CALA_CHROMIUM_EXECUTABLE || undefined,
-    args: JSON.parse(process.env.CALA_CHROMIUM_ARGS || '[]'),
-  });
+  // CALA_ENGINE=webkit checks the same computed geometry and motion in WebKit.
+  const browser = process.env.CALA_ENGINE === 'webkit'
+    ? await webkit.launch({executablePath: process.env.CALA_WEBKIT || undefined})
+    : await chromium.launch({
+      executablePath: process.env.CALA_CHROMIUM_EXECUTABLE || undefined,
+      args: JSON.parse(process.env.CALA_CHROMIUM_ARGS || '[]'),
+    });
   const errors = [];
   try {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
@@ -133,6 +136,11 @@ async function main() {
                 for (const name of ['background', 'border', 'border-top', 'outline', 'gap', 'font', 'animation', 'padding-inline']) {
                   names.add(name);
                 }
+              }
+              // WebKit lists transform-origin as its -x/-y/-z longhands; Chromium as one property.
+              if (names.has('transform-origin-x')) {
+                for (const axis of ['x', 'y', 'z']) names.delete('transform-origin-' + axis);
+                names.add('transform-origin');
               }
               for (const shorthand of ['font','background']) {
                 if (rule.style.getPropertyValue(shorthand) && ![...rule.style].some(name=>name.startsWith(shorthand+'-') && rule.style.getPropertyValue(name).trim())) names.add(shorthand);
@@ -276,6 +284,8 @@ async function main() {
         item.native === 'Sources/Cala/' + file && item.script === script && +item.value === value), 'falta ficha Swift ' + key);
     }
     await page.emulateMedia({reducedMotion: 'no-preference'});
+    // WebKit updates an existing MediaQueryList at the next rendering update.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const effective = await timingProbes(page);
     for (const [index, sample] of effective.previews.entries()) {
       const scene = ['hero', 'taskbar', 'switcher', 'zones'][index];
@@ -378,7 +388,13 @@ async function main() {
     for (const declaration of unaccounted) discrepancies.push('CSS sin ficha JSON · ' + declaration);
     const recordedFrames = Object.values(tokens.motion.keyframes).map(group => group.$extensions[extension].keyframes);
     const recordedProperties = Object.values(tokens.motion.interpolation).map(group => group.$extensions[extension].propertyRule);
-    for (const [label, recorded] of [['keyframes', recordedFrames], ['properties', recordedProperties]]) {
+    // The recorded rules hold Chromium's serialization. Reserialize them in the engine under test.
+    const reserialized = await page.evaluate(groups => groups.map(rules => rules.map(rule => {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(rule);
+      return sheet.cssRules.length === 1 ? sheet.cssRules[0].cssText : rule;
+    })), [recordedFrames, recordedProperties]);
+    for (const [label, recorded] of [['keyframes', reserialized[0]], ['properties', reserialized[1]]]) {
       const canonical = JSON.stringify(inventory.source[label]);
       if (canonical !== JSON.stringify(inventory.extracted[label]) || canonical !== JSON.stringify(recorded)) {
         discrepancies.push(label);

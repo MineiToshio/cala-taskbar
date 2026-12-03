@@ -2,6 +2,8 @@
 
 Desde la raíz, ejecuta `bash website/site/tests/run-all.sh`. Desde `website/site`, el equivalente es `npm run test:site`. Usa `--no-build` o `npm run test:site -- --no-build` para probar el export existente. El runner usa Python 3, Node y Chromium de Playwright. Cuando el entorno impide abrir un puerto local, Playwright sirve el mismo export por intercepción de solicitudes. `CALA_PLAYWRIGHT_MODULE` puede apuntar al directorio del paquete instalado, `CALA_CHROMIUM_ARGS` admite un array JSON de opciones y `CALA_TEST_TMPDIR` indica dónde guardar los archivos temporales. El build de pruebas desactiva la clave de PostHog.
 
+Para Safari, `CALA_ENGINE=webkit npm run test:site` ejecuta en WebKit las suites de navegador, `production` y `verify-tokens`; `CALA_WEBKIT` puede indicar el ejecutable. Instala el navegador con `node "$CALA_PLAYWRIGHT_MODULE/cli.js" install webkit`. `performance`, `verify-mutations` y `baseline` usan CDP y siguen en Chromium. WebKit descarta la entrada sintética mientras la pantalla del Mac está bloqueada.
+
 ## Auditoría del port
 
 | Suite | Aserciones adaptadas y motivo |

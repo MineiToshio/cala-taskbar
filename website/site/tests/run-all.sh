@@ -9,6 +9,11 @@ case "${1:-}" in
 esac
 
 export CALA_PLAYWRIGHT_MODULE="${CALA_PLAYWRIGHT_MODULE:-playwright}"
+# CALA_ENGINE=webkit runs the browser suites in WebKit (CALA_WEBKIT optionally names
+# its executable). production and verify-tokens follow it too; performance,
+# verify-mutations and baseline need CDP throttling or tracing and always use Chromium.
+engine="${CALA_ENGINE:-chromium}"
+case "$engine" in chromium|webkit) ;; *) echo "CALA_ENGINE must be chromium or webkit" >&2; exit 2 ;; esac
 export CALA_CHROMIUM_ARGS="${CALA_CHROMIUM_ARGS:-[]}"
 scratch=$(mktemp -d "${CALA_TEST_TMPDIR:-${TMPDIR:-$PWD}}/cala-site-tests.XXXXXX")
 export TMPDIR="$scratch"
@@ -63,9 +68,9 @@ run() {
 run verify-strings python3 tests/verify-strings.py
 run finalize-export node tests/finalize-export.cjs
 run performance node tests/performance.cjs "$base/en/" "$scratch/performance.json"
-run verify-tokens node tests/verify-tokens.cjs "$base/en/"
-run verify-mutations python3 tests/verify-mutations.py "$base/en/"
-run production node tests/production.cjs "$base"
+run "verify-tokens ($engine)" env CALA_ENGINE="$engine" node tests/verify-tokens.cjs "$base/en/"
+run verify-mutations env CALA_ENGINE=chromium python3 tests/verify-mutations.py "$base/en/"
+run "production ($engine)" node tests/production.cjs "$base" "$engine"
 
 bilingual=' windows edges tour v11-callouts v11-tour-widgets v12-autohide v12-widgets '
 dual_routes=' matrix tour-pace v11-hero-frames v12-mobile v12-content v12-privacy-permissions '
@@ -75,9 +80,9 @@ for suite in matrix windows edges scroll tour tour-pace \
   v12-widgets v12-setup v12-privacy-permissions v12-zones-demo; do
   label='/en/'
   if [[ "$dual_routes" == *" $suite "* ]]; then label='/en/, /es/'; fi
-  run "$suite ($label)" node "tests/$suite.cjs" "$base/en/" chromium
+  run "$suite ($label, $engine)" node "tests/$suite.cjs" "$base/en/" "$engine"
   if [[ "$bilingual" == *" $suite "* ]]; then
-    run "$suite (/es/)" node "tests/$suite.cjs" "$base/es/" chromium
+    run "$suite (/es/, $engine)" node "tests/$suite.cjs" "$base/es/" "$engine"
   fi
 done
 run baseline node tests/baseline.cjs "$base/en/" out "$scratch/baseline.json"

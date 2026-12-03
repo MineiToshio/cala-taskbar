@@ -5,6 +5,8 @@ const { launch, run, watch } = require('./_v12lib.cjs');
 const { devices } = require(process.env.CALA_PLAYWRIGHT_MODULE);
 
 const base = process.argv[2];
+// WebKit has no CDP: touch drags there use touch PointerEvents on the hit element (as in v12-mobile).
+const engine = process.argv[3] || 'chromium';
 const origin = 'https://cala.pandatrack.app';
 const download = 'https://github.com/MineiToshio/cala-taskbar/releases/latest/download/Cala.dmg';
 const license = 'https://github.com/MineiToshio/cala-taskbar/blob/HEAD/LICENSE';
@@ -139,7 +141,16 @@ async function assertAnalytics(page) {
 }
 
 async function assertPhoneControls(page) {
-  const cdp = await page.context().newCDPSession(page);
+  const cdp = engine === 'chromium' ? await page.context().newCDPSession(page) : null;
+  const synth = (type, x, y) => page.evaluate(([type, x, y]) => {
+    document.elementFromPoint(x, y).dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, composed: true, pointerId: 7, pointerType: 'touch', isPrimary: true,
+      clientX: x, clientY: y, buttons: type === 'pointerup' ? 0 : 1,
+    }));
+  }, [type, x, y]);
+  const touch = (type, x, y) => cdp
+    ? cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] })
+    : synth({ touchStart: 'pointerdown', touchMove: 'pointermove', touchEnd: 'pointerup' }[type], x, y);
   for (const width of [375, 320]) {
     await page.setViewportSize({ width, height: 812 });
     await page.goto(base + '/es/#widgets?w=calendar');
@@ -188,14 +199,9 @@ async function assertPhoneControls(page) {
     const y = second.y + second.height / 2;
     const start = second.x + second.width / 2;
     const end = first.x + first.width / 4;
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: start, y }] });
-    for (let step = 1; step <= 6; step++) {
-      await cdp.send('Input.dispatchTouchEvent', {
-        type: 'touchMove',
-        touchPoints: [{ x: start + (end - start) * step / 6, y }],
-      });
-    }
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await touch('touchStart', start, y);
+    for (let step = 1; step <= 6; step++) await touch('touchMove', start + (end - start) * step / 6, y);
+    await touch('touchEnd', end, y);
     assert.deepEqual(await order(), before.reverse(), width + ' px Setup touch reorder');
   }
 }
@@ -210,7 +216,7 @@ async function assertCopyDevices() {
     ['Android', devices['Pixel 7'], true],
     ['desktop Mac', { userAgent: mac, viewport: { width: 1440, height: 900 } }, false],
   ]) {
-    const browser = await launch('chromium');
+    const browser = await launch(engine);
     try {
       const page = await browser.newPage({ ...options, reducedMotion: 'reduce' });
       await page.addInitScript(desktopIpad => {
@@ -288,7 +294,7 @@ async function assertAlternates(page, localized) {
 
 run(async () => {
   await assertCopyDevices();
-  const browser = await launch('chromium');
+  const browser = await launch(engine);
   try {
     // Use English system settings and an Android viewport for both routes.
     const page = await browser.newPage({
