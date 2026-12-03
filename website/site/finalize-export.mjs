@@ -7,6 +7,9 @@ const runtime = readFileSync('public/site.js', 'utf8');
 const runtimeId = 'cala-scene';
 const stylesheetLinks = 'link[rel~="stylesheet" i][href]';
 const inlineStyles = 'head > style[data-cala-stylesheet]';
+// Vercel appends a deployment-skew query (?dpl=…) to Next asset URLs. Match
+// and resolve exported files by path only.
+const assetPath = href => href?.replace(/[?#].*$/s, '');
 const runtimeScripts = $ => $('script').filter((_, node) =>
   node.attribs.id === runtimeId || /(?:^|\/)site\.js(?:[?#]|$)/.test(node.attribs.src ?? ''));
 
@@ -15,19 +18,20 @@ function inlineHomeStyles($, file) {
   $(stylesheetLinks).each((_, node) => {
     const link = $(node);
     const href = link.attr('href');
-    if (!link.parent().is('head') || !/^\/_next\/static\/chunks\/[\w.-]+\.css$/.test(href)) {
+    const path = assetPath(href);
+    if (!link.parent().is('head') || !/^\/_next\/static\/chunks\/[\w.-]+\.css$/.test(path)) {
       throw new Error(`${file}: unexpected external stylesheet ${href}`);
     }
-    const css = readFileSync(join('out', href), 'utf8');
+    const css = readFileSync(join('out', path), 'utf8');
     if (!css.trim()) throw new Error(`${file}: empty stylesheet ${href}`);
-    styles.set(href, css);
-    const style = $('<style>').attr('data-cala-stylesheet', href).text(css);
+    styles.set(path, css);
+    const style = $('<style>').attr('data-cala-stylesheet', path).text(css);
     const media = link.attr('media');
     if (media !== undefined) style.attr('media', media);
     link.replaceWith(style);
   });
   $('link[rel~="preload" i][as="style" i]').filter((_, node) =>
-    styles.has(node.attribs.href)).remove();
+    styles.has(assetPath(node.attribs.href))).remove();
   return styles;
 }
 

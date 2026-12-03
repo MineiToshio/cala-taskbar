@@ -51,22 +51,24 @@ try {
   writeFileSync(legal, legalHtml);
   for (const path of [en, es]) {
     writeFileSync(path, home(markup + strings + placeholder + '<script>self.__next_f.push([])</script>',
-      '<script src="/_next/static/chunks/hydration.js" async></script>' +
-      `<link rel="preload" as="style" href="${stylesheet}">` + cssLink +
-      `<link rel="stylesheet" href="${printStylesheet}" media="print">`));
+      '<script src="/_next/static/chunks/hydration.js?dpl=dpl_test" async></script>' +
+      // Vercel appends a deployment-skew query to Next asset URLs.
+      `<link rel="preload" as="style" href="${stylesheet}?dpl=dpl_test">` +
+      `<link rel="stylesheet" href="${stylesheet}?dpl=dpl_test">` +
+      `<link rel="stylesheet" href="${printStylesheet}#print" media="print">`));
   }
   const result = finalize();
   assert.equal(result.status, 0, result.stderr);
   for (const path of [en, es]) {
     const html = readFileSync(path, 'utf8');
     assert.ok(html.endsWith(strings + '<script id="cala-scene">' + runtime + '</script></body></html>'));
-    assert.doesNotMatch(html, /site\.js|__next_f|blocking=|<link/);
+    assert.doesNotMatch(html, /site\.js|__next_f|blocking=|<link|dpl=|#print/);
     assert.ok(html.includes(
       `<style data-cala-stylesheet="${stylesheet}">${css}</style>` +
       `<style data-cala-stylesheet="${printStylesheet}" media="print">${printCss}</style>`));
   }
   assert.equal(readFileSync(legal, 'utf8'), legalHtml.replace('<!doctype', '<!DOCTYPE'));
-  console.log('Finalizer verifies home scripts and inline styles, and preserves the legal stylesheet link');
+  console.log('Finalizer verifies home scripts and inline styles (including ?dpl= hrefs), and preserves the legal stylesheet link');
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
