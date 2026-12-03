@@ -6,7 +6,7 @@ const { devices } = require(process.env.CALA_PLAYWRIGHT_MODULE);
 
 const base = process.argv[2];
 const origin = 'https://cala.pandatrack.app';
-const download = 'https://github.com/MineiToshio/cala-taskbar/releases/latest';
+const download = 'https://github.com/MineiToshio/cala-taskbar/releases/latest/download/Cala.dmg';
 const license = 'https://github.com/MineiToshio/cala-taskbar/blob/HEAD/LICENSE';
 const paths = {
   home: { en: '/en/', es: '/es/' },

@@ -27,7 +27,7 @@
   "demo.window-maximize": "Maximize {window}",
   "demo.window-minimize": "Minimize {window}",
   "demo.window-restore": "Restore size of {window}",
-  "dmgStep1": "On the GitHub release page, download the Cala file ending in .dmg.",
+  "dmgStep1": "Download Cala.dmg from GitHub. It is always the latest release.",
   "dmgStep2": "Open the DMG and drag Cala into Applications.",
   "dmgTitle": "Download the disk image",
   "documents": "Documents",

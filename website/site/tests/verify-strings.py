@@ -61,6 +61,8 @@ assert en.keys() == es.keys(), sorted(en.keys() ^ es.keys())
 legal = {'legal.privacy', 'legal.terms', 'legal.privacyDescription', 'legal.termsDescription'}
 report_edits = {'lower.reportRedaction', 'lower.reportsOff', 'privacyCrashText', 'privacyReportsText'}
 report_faq = {'reportsQ', 'reportsA'}
+# Edits after approval: the stable Cala.dmg download and app changes through 1.5.16 (HANDOFF.md).
+app_sync_edits = {'dmgStep1'}
 changed = {
     'en': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
            'copyLink': 'Copy link', 'copyError': 'Copy this link to open it on your Mac.'},
@@ -72,7 +74,7 @@ claim_prefixes = ('v10.', 'v11.', 'v12.')
 same = {'v11.demoTag', 'v11.keyTab', 'v12.content.files.dmg'}
 for key in en:
     assert isinstance(en[key], str) and isinstance(es[key], str), key
-    if key in legal | report_edits | report_faq:
+    if key in legal | report_edits | report_faq | app_sync_edits:
         assert en[key].strip() and es[key].strip(), f'Empty production string: {key}'
     assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', es[key])), key
     if key.startswith(claim_prefixes):
@@ -85,7 +87,7 @@ for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
     expected_keys = approved.keys() | legal | report_faq
     assert dictionary.keys() == expected_keys, f'{lang}: {sorted(dictionary.keys() ^ expected_keys)}'
-    differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits]
+    differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits | app_sync_edits]
     assert not differences, (lang, differences)
 
     page = RenderedCopy((root / 'out' / lang / 'index.html').read_text())

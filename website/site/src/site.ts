@@ -9,8 +9,8 @@ export type LegalPageKind = 'privacy' | 'terms';
 
 export const origin = 'https://cala.pandatrack.app';
 export const latestReleaseUrl = 'https://github.com/MineiToshio/cala-taskbar/releases/latest';
-// Append /download/Cala.dmg when releases publish a stable-name asset.
-export const downloadUrl = latestReleaseUrl;
+// Each release publishes the same asset name, so this always fetches the latest DMG.
+export const downloadUrl = `${latestReleaseUrl}/download/Cala.dmg`;
 export const licenseUrl = 'https://github.com/MineiToshio/cala-taskbar/blob/HEAD/LICENSE';
 
 export const homePaths = { en: '/en/', es: '/es/' };
