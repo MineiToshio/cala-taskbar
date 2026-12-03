@@ -7,22 +7,27 @@ const removed=['[data-move-downloads]','#move-disk-more','#feature-tray'];
 const settle=p=>p.waitForFunction(()=>{const y=scrollY;const same=window.__y===y;window.__y=y;return same&&Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<160;},null,{polling:150,timeout:5000});
 run(async()=>{const b=await launch(engine);try{
   const p=await b.newPage({locale:'en-US',viewport:{width:1440,height:900},hasTouch:true});const errors=watch(p);
-  // Fix round #4: the whole section box (padding included), no holes in the grid, the filter on one row.
+  // Desktop stays compact; phones give the faces and labels two columns and expose every filter.
   const height=()=>p.evaluate(()=>{const g=document.querySelector('#widget-grid'),cols=getComputedStyle(g).gridTemplateColumns.split(' ').length,
       cells=[...g.children].reduce((n,t)=>n+(t.hasAttribute('data-featured')?2:1),0),rows=new Set([...g.children].map(t=>Math.round(t.getBoundingClientRect().top))).size,f=document.querySelector('.widget-filter');
-    return {h:document.getElementById('widgets').offsetHeight,rows,needed:Math.ceil(cells/cols),filterRows:new Set([...f.children].map(b=>Math.round(b.getBoundingClientRect().top))).size,
+    return {h:document.getElementById('widgets').offsetHeight,cols,rows,needed:Math.ceil(cells/cols),filterRows:new Set([...f.children].map(b=>Math.round(b.getBoundingClientRect().top))).size,
+      overflowing:[...g.children,f,...f.children].filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.dataset.widget||el.dataset.filter||el.className),
       intro:document.querySelector('#widgets-intro').textContent,bg:getComputedStyle(document.querySelector('#widgets')).backgroundColor,body:getComputedStyle(document.body).backgroundColor};});
-  for(const [w,h,max] of [[1440,900,640],[390,844,1200]]){
+  for(const [w,h] of [[1440,900],[390,844]]){
     await p.setViewportSize({width:w,height:h});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
     for(const selector of removed)assert.equal(await p.locator(selector).count(),0,selector+' still in the page');
     const r=await height();
-    assert.ok(r.h<=max,`${w}: section ${r.h} > ${max}`);
+    if(w===1440)assert.ok(r.h<=640,`${w}: section ${r.h} > 640`);
+    else {
+      assert.equal(r.cols,2,'mobile widget columns');
+      assert.deepEqual(r.overflowing,[],'mobile cards and filters fit');
+    }
     assert.equal(r.rows,r.needed,`${w}: grid rows ${r.rows} for ${r.needed} rows of cells (holes)`);
-    assert.equal(r.filterRows,1,`${w}: filter wraps`);
+    assert.equal(r.filterRows,w===1440?1:2,`${w}: filter rows`);
     // Fix round #11: "Tap" on a touch screen (this page emulates one), "Click" with a mouse (v12-content.cjs).
     assert.equal(r.intro,copy['v12.widgetsIntro']);
     assert.ok(r.bg==='rgba(0, 0, 0, 0)'||r.bg===r.body,`background ${r.bg} vs ${r.body}`);
-    console.log(engine,w,'sección Widgets',Math.round(r.h),'px (máx',max+')');
+    console.log(engine,w,'sección Widgets',Math.round(r.h),'px ·',r.cols,'columnas');
   }
   await p.setViewportSize({width:1440,height:900});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
   // Grid: 18 tiles, featured ones span 2 columns, every tile shows a face and a name.

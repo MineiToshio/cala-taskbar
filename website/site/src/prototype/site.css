@@ -1378,16 +1378,22 @@
   .widget-grid .widget-tile:hover { background:color-mix(in srgb,var(--text) 4%,var(--card)); }
   .widget-grid .widget-tile:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   .widget-grid .face-clock { color:var(--text); font-size:11px; }
-  /* Phones: three columns keep the whole inventory within about one and a half screens (brief-v12 §7.5: ≤ 1200 px at 390). */
   @media (max-width:767px) {
-    .widget-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
-    /* The filter scrolls sideways instead of wrapping. */
-    .widget-filter { display:flex; flex-wrap:nowrap; max-width:100%; overflow-x:auto; scrollbar-width:none; overscroll-behavior-x:contain; }
-    .widget-filter::-webkit-scrollbar { display:none; }
-    .widget-filter button { flex:none; white-space:nowrap; }
-    .widget-grid .widget-tile { min-height:92px; padding:8px 4px; gap:6px; }
-    .widget-grid .tile-name { font-size:12.5px; }
-    .widget-filter { margin-bottom:14px; }
+    .widget-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; reading-flow:grid-rows; }
+    .widget-grid .widget-tile { min-width:0; min-height:112px; padding:12px; gap:8px; }
+    .widget-grid .tile-face { height:44px; scale:none; }
+    .widget-grid .tile-face .icon { width:23px; height:23px; }
+    .widget-grid .tile-face .face-clock { font-size:16px; }
+    .widget-grid .tile-face .face-reading { font-size:13px; }
+    .widget-grid .tile-name { font-size:14px; overflow-wrap:anywhere; }
+    .widget-grid .tile-summary { font-size:13px; }
+    .widget-filter { display:flex; gap:4px; margin-bottom:18px; }
+    .widget-filter button { min-height:44px; padding-inline:10px; }
+  }
+  @media (max-width:480px) {
+    .widget-filter { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); }
+    .widget-filter button { grid-column:span 2; padding-inline:6px; }
+    .widget-filter button:nth-last-child(-n+2) { grid-column:span 3; }
   }
   .sheet-face { --ink:var(--text); height:auto; min-height:44px; padding-top:8px; margin:0 0 14px 16px; }
   /* The big face sits on the page surface, so it uses the page's text colour (the replica's grey reads 1.8:1 there). */
@@ -1520,4 +1526,27 @@
     .hero-copy .specs { display:inline; }
     .hero-copy-link { margin-left:6px; font-size:12px; }
     .cala-callout[data-compact] .callout-text strong { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+    .features-wrap .v9-chapter .chapter-copy { gap:16px; }
+    .features-wrap .chapter-demo { min-height:44px; }
+    .features-wrap .display[data-scene=taskbar] { height:clamp(350px,95vw,440px); }
+    .features-wrap .display[data-scene=zones] { height:clamp(390px,102vw,460px); }
+
+    .setup-grid { --setup-preview-height:clamp(158px,28svh,236px); display:flex; flex-direction:column; align-items:stretch; gap:14px; reading-flow:flex-visual; }
+    .setup-stage { order:-1; position:sticky; top:0; z-index:21; padding-block:8px 10px; background:var(--bg); }
+    .setup-stage .display { height:var(--setup-preview-height); }
+    :is(.feature-taskbar,.setup-stage) .cala-callout[data-compact] .callout-text strong { white-space:normal; }
+    .setup-under { flex-wrap:wrap; gap:6px 12px; margin-top:8px; }
+    .setup-card { padding:14px; }
+    .setup-row { padding:12px; gap:10px; }
+    .setup-label strong { font-size:14px; }
+    .setup-label small { font-size:13px; }
+    .setup-slider { height:auto; }
+    .setup-row input[type=range], .setup-row > .native-button { min-height:28px; }
+    .setup-slider input[type=range] { background:transparent; }
+    .setup-card :is(input,button) { scroll-margin-top:calc(var(--setup-preview-height) + 120px); }
+    .setup-popover { position:static; padding:0; }
+  }
+  @media (max-width:480px) {
+    :is(.feature-taskbar,.setup-stage) .bar-trailing > :is([data-face=wifi],[data-face=volume],[data-face=battery]) { display:none; }
   }

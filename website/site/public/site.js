@@ -502,6 +502,11 @@ const heroPlaces = {
 const heroCompactPlaces = {files:[.06,8,.88], studio:[.06,32,.88], terminal:[.06,56,.88], notes:[.06,56,.88], 'mail-window':[.06,56,.88], 'preview-window':[.06,56,.88], library:[.06,56,.88]};
 // The Taskbar chapter has its own desktop: two Safari windows and Notes, none of the hero's Finder scene.
 const scenePlaces = {themes:{studio:[.30,.08,.52],library:[.06,.20,.46]},taskbar:{studio:[.38,.16,.46],library:[.05,.07,.42],notes:[.71,.05,.25]},switcher:{files:[.04,.06,.42],studio:[.28,.14,.46],terminal:[.62,.36,.34]}};
+// Phones have room for wide, staggered windows with each title bar exposed.
+const compactFeaturePlaces = {
+  taskbar:{notes:[.14,16,.82],library:[.04,50,.84],studio:[.07,84,.90]},
+  switcher:{terminal:[.12,16,.84],files:[.04,50,.85],studio:[.10,84,.86]}
+};
 // v11 Features: reduced but real bar configurations, as a user can set them (fewer pinned apps; tray items hidden).
 const sceneBars = {
   taskbar:{apps:['files','browser','notes'],faces:['wifi','volume','battery']},
@@ -1070,6 +1075,12 @@ class Display {
         if (window.id === 'notes') return {left:8,top:10,width,height:Math.round(H*.5)};
         const top = Math.round(H*.28);
         return {left:8,top,width,height:Math.max(120,Math.min(Math.round(width*.62),H-top-10))};
+      }
+      const compact = this.small && phoneLayout.matches && compactFeaturePlaces[this.name]?.[window.id];
+      if (compact && !window.frame) {
+        const [x,top,fraction] = compact;
+        const width = this.root.clientWidth * fraction;
+        return {left:this.root.clientWidth*x,top,width,height:width*.62};
       }
       const [x,y,fraction] = window.place;
       const width = Math.min(560,this.root.clientWidth * (this.small ? Math.max(.62,fraction) : fraction));
@@ -2486,7 +2497,20 @@ function setupValue(key,value) {
   if (key === 'width') { scene.previewWidth = +value; if (scene.previewApp) scene.preview(scene.previewApp); }
   if (key === 'delay') scene.previewDelay = +value;
 }
-for (const [key,input] of Object.entries(setupInputs)) input.addEventListener('input',() => setupValue(key,input.value));
+for (const [key,input] of Object.entries(setupInputs)) input.addEventListener('input',() => {
+  setupValue(key,input.value);
+  const scene = mountedDisplays.themes;
+  if (!scene || !phoneLayout.matches) return;
+  // A touch user cannot hover Safari while adjusting a preview slider.
+  if (key === 'width') {
+    clearTimeout(scene.previewOpen);
+    if (!scene.previewApp) scene.preview('browser');
+  }
+  if (key === 'delay') {
+    scene.closePreview();
+    scene.schedulePreview('browser');
+  }
+});
 function setupAlign(mode) {
   for (const button of document.querySelectorAll('[data-align]')) button.setAttribute('aria-checked',String(button.dataset.align === mode));
   mountedDisplays.themes?.nativeBar.setAttribute('data-align',mode);
