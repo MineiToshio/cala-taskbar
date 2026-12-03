@@ -9,6 +9,7 @@ struct TrayPane: View {
     let open: (SettingsDetail) -> Void
     @Environment(\.settingsSnapshot) private var snapshot
     @State private var confirmReset = false
+    @State private var userRowHeight = SettingsDetailRowLayout.height
 
     private let headingHeight: CGFloat = 36
     private let handleWidth: CGFloat = 42
@@ -32,7 +33,6 @@ struct TrayPane: View {
                     .accessibilityValue(String(store.config.moreColumns))
                 }
             }
-            LoginFocusSetting()
             Button(tx("Reset order and placement…", "Restablecer orden y ubicación…")) { confirmReset = true }
                 .alert(tx("Reset tray order and placement?", "¿Restablecer orden y ubicación de la Bandeja?"), isPresented: $confirmReset) {
                     Button(tx("Reset", "Restablecer"), role: .destructive) {
@@ -63,6 +63,9 @@ struct TrayPane: View {
         let rows = groups.flatMap(\.rows)
         let height = rows.reduce(CGFloat.zero) { height, row in
             if case .heading = row { return height + headingHeight }
+            if row.itemID == trayUser && store.config.place(trayUser) != .hidden {
+                return height + userRowHeight
+            }
             return height + SettingsDetailRowLayout.height
         }
 
@@ -82,7 +85,18 @@ struct TrayPane: View {
                         if let info = TrayItems.info(id),
                            let group = groups.first(where: { $0.place == store.config.place(id) }),
                            let index = group.items.firstIndex(of: id) {
-                            itemRow(info, group: group, index: index)
+                            if id == trayUser && group.place != .hidden {
+                                VStack(spacing: 0) {
+                                    itemRow(info, group: group, index: index)
+                                    LoginFocusSetting()
+                                }
+                                .fixedSize(horizontal: false, vertical: true)
+                                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) {
+                                    userRowHeight = $0
+                                }
+                            } else {
+                                itemRow(info, group: group, index: index)
+                            }
                         }
                     }
                 }
@@ -285,7 +299,20 @@ private struct LoginFocusSetting: View {
 
     var body: some View {
         Group {
-            if showsCard { Card { row } }
+            if showsCard {
+                Card {
+                    row
+                    Text(tx("On macOS 27, enable this so the login window selects the account you chose.",
+                            "En macOS 27, actívalo para que la ventana de inicio de sesión marque la cuenta que elegiste."))
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                    Text(tx("Once per Mac, for every account.", "Una vez por Mac, para todas las cuentas."))
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                }
+                .padding(.bottom, 8)
+            }
         }
         .onAppear { refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in refresh() }
