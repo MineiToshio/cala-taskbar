@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct TrayPane: View {
     @ObservedObject var store: ConfigStore
@@ -31,6 +32,7 @@ struct TrayPane: View {
                     .accessibilityValue(String(store.config.moreColumns))
                 }
             }
+            LoginFocusSetting()
             Button(tx("Reset order and placement…", "Restablecer orden y ubicación…")) { confirmReset = true }
                 .alert(tx("Reset tray order and placement?", "¿Restablecer orden y ubicación de la Bandeja?"), isPresented: $confirmReset) {
                     Button(tx("Reset", "Restablecer"), role: .destructive) {
@@ -247,6 +249,98 @@ struct TrayPane: View {
         config.trayLayout = updated.layout
         config.trayOrder = updated.order
         store.config = config
+    }
+}
+
+private struct LoginFocusSetting: View {
+    @AppStorage(LoginFocusHelper.directSwitchFailedKey) private var sawDirectSwitchFailure = false
+    @State private var status: LoginFocusHelper.Status?
+    @State private var busy = false
+    @State private var actionFailed = false
+
+    private var caption: String {
+        switch status {
+        case .current:
+            return tx("When macOS shows the login screen, the account you chose is ready for its password.",
+                      "Cuando macOS muestra la pantalla de inicio de sesión, la cuenta que elegiste queda lista para ingresar su contraseña.")
+        case .outdated:
+            return tx("An update is available. Enter an administrator password to install it.",
+                      "Hay una actualización disponible. Introduce una contraseña de administrador para instalarla.")
+        case .unreachable:
+            return tx("The helper isn't responding. Reinstall it or remove it.",
+                      "El ayudante no responde. Vuelve a instalarlo o quítalo.")
+        case .absent:
+            return tx("Select the account you chose on the login screen. Enable the helper once with an administrator password.",
+                      "Marca en la pantalla de inicio de sesión la cuenta que elegiste. Activa el ayudante una vez con una contraseña de administrador.")
+        case nil:
+            return tx("Checking the helper…", "Comprobando el ayudante…")
+        }
+    }
+
+    private var showsCard: Bool {
+        let macOS27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        return ProcessInfo.processInfo.isOperatingSystemAtLeast(macOS27) || sawDirectSwitchFailure ||
+            (status.map { $0 != .absent } ?? LoginFocusHelper.hasInstalledFiles)
+    }
+
+    var body: some View {
+        Group {
+            if showsCard { Card { row } }
+        }
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .alert(tx("Cala couldn't change the helper", "Cala no pudo cambiar el ayudante"), isPresented: $actionFailed) {
+            Button(tx("OK", "Aceptar"), role: .cancel) {}
+        }
+    }
+
+    private var row: some View {
+        SettingRow(title: tx("Select account at login", "Marcar cuenta al iniciar sesión"), caption: caption) {
+            HStack(spacing: 8) {
+                switch status {
+                case .absent:
+                    Button(tx("Enable helper…", "Activar ayudante…")) { manage(.install) }
+                case .outdated:
+                    Button(tx("Update helper…", "Actualizar ayudante…")) { manage(.install) }
+                case .unreachable:
+                    Button(tx("Reinstall helper…", "Reinstalar ayudante…")) { manage(.install) }
+                case .current, nil:
+                    EmptyView()
+                }
+                if let status, status != .absent {
+                    Button(tx("Remove helper…", "Quitar ayudante…")) { manage(.remove) }
+                }
+            }
+            .controlSize(.small)
+            .disabled(busy)
+        }
+    }
+
+    private func refresh() {
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.global(qos: .utility).async {
+            let latest = LoginFocusHelper.status()
+            DispatchQueue.main.async {
+                status = latest
+                busy = false
+            }
+        }
+    }
+
+    private func manage(_ action: LoginFocusHelper.Action) {
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let success = LoginFocusHelper.manage(action)
+            let latest = LoginFocusHelper.status()
+            DispatchQueue.main.async {
+                status = latest
+                actionFailed = !success
+                busy = false
+            }
+        }
     }
 }
 

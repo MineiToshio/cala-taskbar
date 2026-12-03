@@ -214,7 +214,23 @@ enum Uninstaller {
         alert.addButton(withTitle: tx("Uninstall", "Desinstalar")).hasDestructiveAction = true
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        run(store: store)
+        guard LoginFocusHelper.hasInstalledFiles else { run(store: store); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let removed = LoginFocusHelper.manage(.remove)
+            DispatchQueue.main.async {
+                if removed {
+                    run(store: store)
+                } else {
+                    let alert = NSAlert()
+                    alert.messageText = tx("Cala couldn't remove its login helper", "Cala no pudo quitar su ayudante de inicio de sesión")
+                    alert.informativeText = tx("If you continue, the helper stays in /Library. To remove it later, put Cala back from the Trash, open it, and choose Settings → Tray → Remove helper.",
+                                               "Si continúas, el ayudante seguirá en /Library. Para quitarlo más adelante, recupera Cala de la Papelera, ábrela y elige Ajustes → Bandeja → Quitar ayudante.")
+                    alert.addButton(withTitle: tx("Cancel", "Cancelar"))
+                    alert.addButton(withTitle: tx("Uninstall anyway", "Desinstalar de todos modos")).hasDestructiveAction = true
+                    if alert.runModal() == .alertSecondButtonReturn { run(store: store) }
+                }
+            }
+        }
     }
 
     private static func run(store: ConfigStore) {

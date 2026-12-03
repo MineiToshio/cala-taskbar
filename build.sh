@@ -86,6 +86,7 @@ if [[ -n "${CALA_GOOGLE_CLIENT_ID:-}" ]]; then
 fi
 
 [[ "$BUNDLE_ID" =~ '^[A-Za-z0-9.-]+$' ]] || { echo "CALA_BUNDLE_ID must be letters, digits, dots and hyphens" >&2; exit 1; }
+(( ${#BUNDLE_ID} <= 220 )) || { echo "CALA_BUNDLE_ID must be at most 220 characters" >&2; exit 1; }
 [[ "$VERSION" =~ '^[0-9]+(\.[0-9]+){0,2}$' ]] || { echo "CALA_VERSION must look like 1.2.3" >&2; exit 1; }
 [[ "$BUILD_NUMBER" =~ '^[0-9]+$' ]] || { echo "CALA_BUILD_NUMBER must be an integer" >&2; exit 1; }
 if [[ -n "${CALA_BUILD_DIR:-}" ]]; then
@@ -97,11 +98,30 @@ else
   scratch_root="$PWD/.build"
 fi
 
+LOGIN_FOCUS_ID="$BUNDLE_ID.login-focus"
+login_focus_dir="$scratch_root/login-focus"
+mkdir -p "$login_focus_dir"
+login_focus_bins=()
+for arch in "${ARCHS[@]}"; do
+  echo "› build cala-login-focus ($arch)"
+  swiftc -O -target "$arch-apple-macosx14.0" -module-cache-path "$login_focus_dir/modules" \
+    -o "$login_focus_dir/$arch" Sources/Cala/LoginFocusXPC.swift Helpers/cala-login-focus/*.swift
+  login_focus_bins+=("$login_focus_dir/$arch")
+done
+lipo -create "${login_focus_bins[@]}" -output "$login_focus_dir/cala-login-focus"
+login_focus_sign=(--options runtime --identifier "$LOGIN_FOCUS_ID")
+if [[ "$IDENTITY" != "-" ]]; then login_focus_sign+=(--timestamp); fi
+codesign --force --sign "$IDENTITY" "${login_focus_sign[@]}" "$login_focus_dir/cala-login-focus"
+login_focus_sum=$(shasum -a 256 < "$login_focus_dir/cala-login-focus")
+print -rn -- "${login_focus_sum%% *}" > "$login_focus_dir/sha256"
+
 swift_build() {
   local arch=$1
   shift
   swift build -c release --triple "$arch-apple-macosx14.0" \
-    --scratch-path "$scratch_root/$arch" "${swift_flags[@]}" "$@"
+    --scratch-path "$scratch_root/$arch" "${swift_flags[@]}" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __cala_focus_sh -Xlinker "$PWD/packaging/login-focus-admin.sh" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __cala_focus_sha -Xlinker "$login_focus_dir/sha256" "$@"
 }
 
 if (( ${#ARCHS} > 1 )); then
@@ -141,6 +161,8 @@ mkdir -p "$APP/Contents/Helpers"
 cp -X packaging/Helpers/cala-keychain "$APP/Contents/Helpers/cala-keychain"
 UPDATE_HELPER="$APP/Contents/Helpers/cala-update"
 lipo -create "${update_bins[@]}" -output "$UPDATE_HELPER"
+LOGIN_FOCUS_HELPER="$APP/Contents/Helpers/cala-login-focus"
+cp -X "$login_focus_dir/cala-login-focus" "$LOGIN_FOCUS_HELPER"
 for lang in en es; do
   mkdir -p "$APP/Contents/Resources/$lang.lproj"
   cp "packaging/$lang.lproj/InfoPlist.strings" "$APP/Contents/Resources/$lang.lproj/"
@@ -200,6 +222,7 @@ fi
 codesign --verify --strict "$APP"
 codesign --verify --strict "$HELPER"
 codesign --verify --strict "$UPDATE_HELPER"
+codesign --verify --strict "$LOGIN_FOCUS_HELPER"
 
 # The helper serves the app whose CFBundleIdentifier its bundle declares, signed with that identifier, and (when the
 # helper has a Team ID) only that team. Anything inconsistent here would leave Mail without its passwords: fail.
@@ -208,7 +231,9 @@ plist_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents
 [[ "$plist_id" == "$BUNDLE_ID" ]] || { echo "Info.plist id $plist_id != $BUNDLE_ID" >&2; exit 1; }
 [[ "$(sig "$APP" Identifier)" == "$BUNDLE_ID" ]] || { echo "app signing identifier $(sig "$APP" Identifier) != $BUNDLE_ID" >&2; exit 1; }
 [[ "$(sig "$HELPER" Identifier)" == local.cala.keychain ]] || { echo "helper identifier is $(sig "$HELPER" Identifier)" >&2; exit 1; }
+[[ "$(sig "$LOGIN_FOCUS_HELPER" Identifier)" == "$LOGIN_FOCUS_ID" ]] || { echo "Login focus helper identifier mismatch" >&2; exit 1; }
 app_team=$(sig "$APP" TeamIdentifier); helper_team=$(sig "$HELPER" TeamIdentifier)
+[[ "$(sig "$LOGIN_FOCUS_HELPER" TeamIdentifier)" == "$app_team" ]] || { echo "Login focus helper Team ID mismatch" >&2; exit 1; }
 if [[ "$IDENTITY" == "-" ]]; then
   [[ "$app_team" == "not set" && "$helper_team" == "not set" ]] || { echo "ad-hoc build with a Team ID (app $app_team, helper $helper_team)" >&2; exit 1; }
 else

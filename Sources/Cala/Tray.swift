@@ -381,6 +381,7 @@ enum Users {
             }
 
             let directOutcome: String
+            let loginFocusName: String?
             if let switchSym = dlsym(login, "SACSwitchToUser") {
                 // ControlCenter passes an OD attribute dump: dsAttrTypeStandard keys, array values.
                 let wanted: [String] = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeGUID, kODAttributeTypeJPEGPhoto,
@@ -415,13 +416,19 @@ enum Users {
                     verifySwitch(since: start, viaLoginWindow: false)
                     return
                 }
+                let key = LoginFocusHelper.directSwitchFailedKey
+                if !UserDefaults.standard.bool(forKey: key) { UserDefaults.standard.set(true, forKey: key) }
+                loginFocusName = first
             } else {
                 directOutcome = "\(name) via SACSwitchToUser -> unavailable"
+                loginFocusName = nil
             }
 
             guard let loginWindowSym = dlsym(login, "SACSwitchToLoginWindow") else {
                 fail("\(directOutcome); SACSwitchToLoginWindow unavailable"); return
             }
+            guard !attempt.isCancelled else { return }
+            if let loginFocusName { LoginFocusHelper.prioritize(loginFocusName) }
             guard !attempt.isCancelled else { return }
             typealias LoginWindowFn = @convention(c) () -> Int32
             let start = ContinuousClock.now

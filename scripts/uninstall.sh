@@ -4,6 +4,26 @@
 set -uo pipefail
 ID=${CALA_BUNDLE_ID:-local.cala}
 SUPPORT="$HOME/Library/Application Support"
+[[ "$ID" =~ '^[A-Za-z0-9.-]+$' && ${#ID} -le 220 ]] || { print -u2 'Invalid CALA_BUNDLE_ID'; exit 64; }
+label="$ID.login-focus"
+if [[ -e "/Library/LaunchDaemons/$label.plist" || -L "/Library/LaunchDaemons/$label.plist" ||
+      -e "/Library/PrivilegedHelperTools/$label" || -L "/Library/PrivilegedHelperTools/$label" ]]; then
+  admin_script_path="${0:A:h}/../packaging/login-focus-admin.sh"
+  as_admin=()
+  (( EUID == 0 )) || as_admin=(/usr/bin/sudo)
+  if [[ -f "$admin_script_path" ]]; then
+    admin_script=$(/bin/cat "$admin_script_path") || exit 1
+    "${as_admin[@]}" /bin/zsh -f -c "$admin_script" cala-login-focus remove "$ID"
+  elif ! "${as_admin[@]}" /bin/launchctl bootout "system/$label" 2>/dev/null &&
+       /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+    false
+  else
+    "${as_admin[@]}" /bin/rm -f "/Library/PrivilegedHelperTools/$label" "/Library/LaunchDaemons/$label.plist"
+  fi || {
+    print -u2 'No se pudo quitar el ayudante de Cala. / Could not remove the Cala helper.'
+    exit 1
+  }
+fi
 
 pkill -x Cala 2>/dev/null; sleep 1
 # Stop the crash watchdog from reopening it, then make sure it is gone.
