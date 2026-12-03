@@ -62,7 +62,7 @@ legal = {'legal.privacy', 'legal.terms', 'legal.privacyDescription', 'legal.term
 report_edits = {'lower.reportRedaction', 'lower.reportsOff', 'privacyCrashText', 'privacyReportsText'}
 report_faq = {'reportsQ', 'reportsA'}
 # Edits after approval: the stable Cala.dmg download and app changes through 1.5.16 (HANDOFF.md).
-app_sync_edits = {'dmgStep1'}
+app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs'}
 changed = {
     'en': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
            'copyLink': 'Copy link', 'copyError': 'Copy this link to open it on your Mac.'},

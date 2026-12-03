@@ -148,3 +148,10 @@ This list uses the inventory’s approximate app 1.5.4 cutoff and covers the rel
 ## Keep claims in sync with Cala
 
 For each release, compare [the backing inventory](INVENTORY-v8.md#10-tabla-de-respaldo) with [Sources/Cala](../../Sources/Cala) and [both languages of the release notes](../../docs/releases). Re-check every affected string, geometry, timing, limit, requirement and conditional privacy flow. Record the app version, current Swift file:line and release note with each changed claim. Update EN and ES together, refresh native captures with test data when needed, and rerun copy, token and browser checks. Keep the approved archive as the design baseline.
+
+**Synced through app 1.5.16** (site strings in `website/site/src/i18n/{en,es}.json`):
+
+- **1.5.15–1.5.16 · Switch Profile on macOS 27.** The User widget’s requirement now says to enable the login helper once per Mac in Settings → Tray → User with an administrator password, so the login screen selects the chosen account (`v9.widget.user.needs`). [1.5.15 EN](../../docs/releases/1.5.15.en.md) · [ES](../../docs/releases/1.5.15.es.md) · [1.5.16 EN](../../docs/releases/1.5.16.en.md) · [ES](../../docs/releases/1.5.16.es.md) · `Settings/TraySettings.swift:268–340`
+- **1.5.15 · Uninstall.** The FAQ answer says uninstalling removes the login helper if it was enabled (`uninstallA`). `Lifecycle.swift:217–219`
+- **No site change.** 1.5.9 (no blank preview for hidden windows), 1.5.10–1.5.11 (right-click while dragging, screens with zones Off, tiled and overlay windows), 1.5.12 (app-data prompts, menu bar panel click-away, “Other icons that are still there”) and 1.5.12–1.5.14 (interim Switch Profile paths, superseded by 1.5.15) fix or change behavior that the site’s copy, demos, replicas, FAQ and legal pages do not show or describe.
+- **Download.** The Download button uses `releases/latest/download/Cala.dmg`; the footer Releases link keeps the releases page (`website/site/src/site.ts`).
