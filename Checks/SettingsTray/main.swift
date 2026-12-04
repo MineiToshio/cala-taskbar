@@ -8,6 +8,26 @@ func expect(_ name: String, _ actual: [String], _ expected: [String]) {
     print("PASS \(name)")
 }
 
+// ConfigStore references the app logger. These checks only decode Config and never open the store.
+func log(_ message: String) { print(message) }
+
+let preWeatherConfig = """
+    {
+      "trayOrder": ["__t_user", "__t_disk", "__t_wifi", "__t_kb", "__t_bt", "__t_bright", "__t_vol",
+                    "__t_usage_combined", "__t_system", "__t_docker", "__t_servers", "__t_projects",
+                    "__t_mail", "__t_tasks", "__t_batt", "__t_downloads", "__t_trash"],
+      "trayLayout": {"__t_user": "bar", "__t_disk": "more", "__t_wifi": "hidden"}
+    }
+    """
+let upgraded = try JSONDecoder().decode(Config.self, from: Data(preWeatherConfig.utf8))
+let upgradedHidden = upgraded.orderedTrayIDs.filter { upgraded.place($0) == .hidden }
+expect("Weather appears once in Hidden alongside items hidden before the upgrade", upgradedHidden, [trayWeather, trayWifi])
+expect("Adding Weather preserves the previous tray order", upgraded.orderedTrayIDs.filter { $0 != trayWeather }, upgraded.trayOrder)
+guard upgraded.barTrayIDs.first == trayUser, upgraded.moreTrayIDs.first == trayDisk else {
+    fatalError("FAIL adding Weather must preserve the saved bar and More placements")
+}
+print("PASS Adding Weather preserves the saved bar and More placements")
+
 expect("Moving Wi-Fi preserves the relative positions of unknown saved IDs",
        mergingTrayOrder(["future-first", "wifi", "future-middle", "volume", "future-last"], with: ["volume", "wifi"]),
        ["future-first", "volume", "future-middle", "wifi", "future-last"])

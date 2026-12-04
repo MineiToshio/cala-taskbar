@@ -92,9 +92,24 @@ if len(entries) != len(expected_integrations) or set(entries) != expected_integr
 home = details.split("var home: SettingsPane", 1)[1].split("var title:", 1)[0]
 routes = {pane: set(re.findall(r"\.(\w+)", cases))
           for cases, pane in re.findall(r"case ([^:]+): \.(\w+)", home)}
-if routes.get("integrations") != expected_integrations or not {"projects", "weather"} <= routes.get("tray", set()):
-    fail("integration details must return to Integrations and Projects and Weather must be under Tray")
-print("PASS settings audit: 7 integration detail routes")
+expected_tray_home = {"cpuMemory", "disk", "weather", "projects", "user"}
+if routes != {"integrations": expected_integrations, "tray": expected_tray_home}:
+    fail("detail pages must return to their respective home panes")
+
+tray = (root / "Settings/TraySettings.swift").read_text()
+tray_routes = tray.split("private func detailForItem", 1)[1].split("private func itemCaption", 1)[0]
+expected_tray_routes = {
+    "traySystem": "cpuMemory", "trayDisk": "disk", "trayWeather": "weather", "trayProjects": "projects",
+    "trayMail": "mail", "trayTasks": "tasks", "trayUsage": "usage", "trayUser": "user",
+}
+if dict(re.findall(r"case (\w+): \.(\w+)", tray_routes)) != expected_tray_routes:
+    fail("expected all eight configurable Tray items to open their detail pages")
+if not re.search(r"case \.user: LoginFocusSetting\(\)", details):
+    fail("the User detail page must contain the login-focus setting")
+tray_rows = tray.split("private func itemList", 1)[1].split("private func detailForItem", 1)[0]
+if re.search(r"\b(LoginFocusSetting|userRowHeight)\b", tray) or re.search(r"\btrayUser\b", tray_rows):
+    fail("User must use the same Tray row layout as the other items")
+print("PASS settings audit: 7 integration detail routes and 8 Tray detail routes, including User")
 layout = (root / "TrayLayout.swift").read_text()
 if not re.search(r"TrayItemInfo\(id: trayWeather,.*?defaultPlace: \.hidden\)", layout, re.S):
     fail("Weather must default to Hidden")
@@ -111,5 +126,6 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-settings-tray" \
-    Sources/Cala/TrayOrder.swift "$plan" Checks/SettingsTray/main.swift
+    Sources/Cala/{TrayOrder,TrayLayout,Config,ModulePlan,WeatherCore,AppPaths,CalendarText}.swift \
+    "$plan" Checks/SettingsTray/main.swift
 "$out/cala-settings-tray"
