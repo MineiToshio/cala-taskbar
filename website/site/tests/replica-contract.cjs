@@ -49,15 +49,12 @@ const behaviors = {
 const siteTimings = {callout:{stay:4000,stayCompact:3000,fade:140,gap:10,inset:8},hud:{linger:500,fade:120}};
 // v12 pacing (brief-v12 §6): every beat of the tour and the Show demos. Minimums, except dragSpeed (a maximum).
 const tourPace = {
-  // v12 fix round: about 400 ms before each action and about 1.4 s to watch each result; Finder is clicked within about 3 s.
-  minimum: {captionLead:600,settle:400,press:140,observe:1400,observeSurface:1400,betweenSteps:300,previewPeek:450,optionToTab:600,tabInterval:1000,
+  // Individual actions retain their beats. The visitor decides how long to inspect each completed result.
+  minimum: {settle:400,press:140,observeSurface:1400,previewPeek:450,optionToTab:600,tabInterval:1000,
     holdRelease:700,grabDwell:450,pull:500,overlayPause:800,glide:1400,targetHold:1000,peekSweep:900,typing:220,stripMove:1000,stripOption:600,
     layoutHold:900,stripGlide:1200},
   maximum: {dragSpeed:450},
-  // The last widget panel closes after the end card shows, within 1.5 s (v11 red team #5).
-  widgetClose: [600,1500],
-  // About 25 s for the 4 steps (owner: about 26 s or less).
-  total: [20000,26000],
+  activeMax: 26000,
   // Waits follow the wall clock: at 2 fps a 1200 ms wait still lasts 1200 ms, and a 400 ms pause adds 400 ms.
   clock: {fps:2,wait:1200,pausedWait:600,pause:400,tolerance:250},
 };

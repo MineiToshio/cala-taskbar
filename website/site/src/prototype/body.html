@@ -160,7 +160,7 @@
           <div id="hero-rest">
             <div class="hero-actions">
               <a class="button button-primary" data-download><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="download"></span></a>
-              <button class="button" id="tour-start" type="button" data-guide-control><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="demo.start"></span></button>
+              <button class="button" id="tour-start" type="button" aria-controls="tour-buttons" data-guide-control><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="demo.start"></span></button>
             </div>
             <p class="specs" data-i18n="specs"></p>
             <button hidden class="hero-copy-link" type="button" data-mobile-copy data-i18n="copyLink"></button>
@@ -170,29 +170,30 @@
               <button type="button" class="button" data-close-copy><span data-i18n="closeCopy"></span></button>
             </div>
           </div>
-          <div id="tour-buttons" data-guide-control inert hidden>
-            <p class="tour-caption"><span id="tour-count" aria-hidden="true"></span> <output id="tour-progress"></output> <kbd id="tour-key" hidden></kbd></p>
-            <div class="tour-actions">
-              <button class="button" id="tour-back" type="button" data-i18n="v10.back"></button>
-              <button class="button" id="tour-next" type="button" data-i18n="demo.next"></button>
-              <button class="button" id="tour-pause" type="button" data-i18n="demo.pause"></button>
-              <button class="button" id="tour-close" type="button" data-i18n="v10.endTour"></button>
-            </div>
-          </div>
-          <div id="tour-end-card" data-guide-control inert hidden>
-            <p class="tour-caption" data-i18n="v10.yourTurn"></p>
-            <div class="tour-actions">
-              <button class="button" id="tour-again" type="button" data-i18n="v10.startAgain"></button>
-              <a class="lower-link" href="#features" data-i18n="v10.allFeatures"></a>
-            </div>
-          </div>
         </div>
       </div>
       <p class="hero-samples" data-i18n="normal"></p>
       <div class="hero-display display" data-scene="hero" data-i18n-label="v9.taskbarTitle"></div>
+      <span class="tour-highlight" hidden aria-hidden="true"></span>
       <div class="guide-pointer tour-pointer" hidden aria-hidden="true"><svg viewBox="0 0 18 24"></svg></div>
       <div class="key-hud" hidden aria-hidden="true"><span class="cala-key" data-key="option"><kbd>⌥</kbd><small data-i18n="v11.keyOption"></small></span><span class="cala-key" data-key="tab"><kbd>Tab</kbd><small data-i18n="v11.keyTab"></small></span><span class="cala-key" data-key="shift"><kbd>⇧</kbd><small data-i18n="v11.keyShift"></small></span></div>
     </div>
+    <section id="tour-buttons" class="tour-coach" data-guide-control hidden>
+      <div class="tour-coach-content">
+        <div class="tour-coach-top">
+          <p id="tour-count"></p>
+          <div class="tour-dots" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+          <button class="tour-close" id="tour-close" type="button" data-i18n-label="v10.endTour"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+        </div>
+        <h2 id="tour-title"></h2>
+        <p id="tour-progress"></p>
+        <div class="tour-actions">
+          <button class="button" id="tour-back" type="button" data-i18n="v10.back"></button>
+          <button class="button button-primary" id="tour-next" type="button"><span></span></button>
+        </div>
+      </div>
+    </section>
+    <p class="sr-only" id="tour-announcement" role="status" aria-live="polite" aria-atomic="true"></p>
   </section>
 
   <section id="features" class="section wrap features-wrap" aria-labelledby="features-title">

@@ -179,7 +179,7 @@ async function main() {
       site: {callout: typeof calloutTiming === 'object' ? {...calloutTiming} : null, hud: typeof hudTiming === 'object' ? {...hudTiming} : null},
     }));
     {
-      // v12: every pacing token meets its minimum (or maximum), and the estimated tour length stays in range.
+      // Animation beats satisfy the pacing contract independently of how long the visitor reads.
       const pace = live.pace;
       required(Boolean(pace), 'ritmo del tour presente');
       if (pace) {
@@ -187,8 +187,6 @@ async function main() {
           required(pace[key] >= value, 'ritmo ' + key + ' ≥ ' + value + ' ms, encontrado ' + pace[key]);
         for (const [key,value] of Object.entries(contract.tourPace.maximum))
           required(pace[key] <= value, 'ritmo ' + key + ' ≤ ' + value + ', encontrado ' + pace[key]);
-        required(pace.widgetClose >= contract.tourPace.widgetClose[0] && pace.widgetClose <= contract.tourPace.widgetClose[1],
-          'cierre del último widget tras la visita entre ' + contract.tourPace.widgetClose.join(' y ') + ' ms, encontrado ' + pace.widgetClose);
         // Drags ease in and out (peak = dragPeak × average), so a segment of d px lasts at least dragPeak·d/dragSpeed;
         // a peak below 1.25 would be a straight constant-speed drag, so 1.25 is the floor the estimate allows.
         required(Array.isArray(live.dragSamples) && [100,450,900].every((d,i) => live.dragSamples[i] >= Math.ceil(d * 1.25 / contract.tourPace.maximum.dragSpeed * 1000)),
@@ -197,16 +195,16 @@ async function main() {
           'arrastres guiados: pendiente medida ' + live.dragSlope + ' y duraciones ' + JSON.stringify(live.dragSamples));
         required(live.travelSlope !== null && live.travelSlope <= live.travel.easePeak + .01,
           'pico de la curva del puntero ' + live.travelSlope + ' ≤ easePeak ' + live.travel.easePeak);
-        const travelAt = d => Math.max(Math.max(live.travel.min,Math.min(live.travel.max,live.travel.base + live.travel.perPx * d)),Math.ceil(d * live.travel.easePeak / live.travel.topSpeed));
-        const press = pace.settle + pace.press, tap = pace.keyTap;
-        // Typical hops at 1440 × 900: start → Finder 250 px, Finder → Documents 500 px, window → clock 500 px, clock → CPU 200 px; glide 600 px.
-        const glide = Math.max(pace.glide,Math.ceil(600 * live.dragSlope / pace.dragSpeed * 1000));
-        const total = pace.appear + 4 * pace.captionLead + 3 * pace.betweenSteps
-          + (travelAt(250) + pace.previewPeek + press + pace.observe)
-          + (pace.optionToTab + tap + pace.tabInterval + tap + pace.holdRelease + pace.observe)
-          + (travelAt(500) + press + pace.grabDwell + pace.pull + pace.overlayPause + glide + pace.targetHold + pace.observeSurface)
-          + (travelAt(500) + travelAt(200) + 2 * press + 2 * pace.observeSurface);
-        required(total >= contract.tourPace.total[0] && total <= contract.tourPace.total[1], 'duración estimada del tour ' + total + ' ms');
+        const travelAt = d => Math.max(live.travel.min,Math.min(live.travel.max,live.travel.base+live.travel.perPx*d),
+          Math.ceil(d*live.travel.easePeak/live.travel.topSpeed),Math.ceil(d*live.travelSlope/live.travel.hardCap));
+        const press = pace.settle+pace.press, tap = pace.keyTap;
+        // Typical desktop legs. Only Calendar's intermediate dwell counts as active playback.
+        const glide = Math.max(pace.glide,Math.ceil(600*live.dragSlope/pace.dragSpeed*1000));
+        const active = pace.appear+travelAt(250)+pace.previewPeek+press
+          + pace.optionToTab+2*tap+pace.tabInterval+pace.holdRelease
+          + travelAt(500)+press+pace.grabDwell+pace.pull+pace.overlayPause+glide+pace.targetHold
+          + travelAt(500)+travelAt(200)+2*press+pace.observeSurface;
+        required(active <= contract.tourPace.activeMax, 'duración activa estimada del tour ' + active + ' ms');
       }
     }
     {

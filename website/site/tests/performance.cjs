@@ -6,13 +6,24 @@ const [url,out]=process.argv.slice(2);
  const b=await chromium.launch({args:JSON.parse(process.env.CALA_CHROMIUM_ARGS)});
  try{
   const p=await b.newPage({locale:"en-US",viewport:{width:1440,height:900},reducedMotion:'reduce'});
+  const pending=new Set(), failed=[];
+  p.on('request',request=>pending.add(request));
+  p.on('requestfinished',request=>pending.delete(request));
+  p.on('requestfailed',request=>{pending.delete(request);failed.push(request.url());});
   const cdp=await p.context().newCDPSession(p);
   await cdp.send('Emulation.setCPUThrottlingRate',{rate:4});
   await gotoHome(p,url);
   await p.locator('[data-scene=hero] .bar-app[data-app=files]').click();
-  // Measure steady-state dragging after the export's independent assets load.
+  // With intercepted requests, wait for the export's assets directly before sampling steady-state dragging.
   // baseline.cjs separately measures the first interaction from a cold load.
-  await p.waitForLoadState('networkidle');
+  await p.evaluate(async()=>{
+    await document.fonts.ready;
+    await Promise.all([...document.querySelectorAll('[data-scene=hero] img')].map(img=>img.decode()));
+  });
+  const deadline=Date.now()+30000;
+  while(pending.size && Date.now()<deadline)await p.waitForTimeout(20);
+  assert.deepEqual([...pending].map(request=>request.url()),[],'export still loading');
+  assert.deepEqual(failed,[],'export asset requests failed');
   const title=p.locator('[data-scene=hero] [data-window=files] .sample-title');
   const r=await title.boundingBox();
   const x=r.x+r.width*.55,y=r.y+r.height/2;

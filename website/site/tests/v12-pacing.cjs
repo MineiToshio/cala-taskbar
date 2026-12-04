@@ -1,7 +1,8 @@
 // brief-v12 §6 and the v12 fix round: the pointer pace, sampled every frame through the hero tour and each Show demo.
-// About 400 ms before each action, at least 1.4 s to watch each result, Finder clicked within about 3 s, the tour ≤ 26 s,
+// About 400 ms before each action, intermediate surfaces visible for 1.4 s, Finder clicked within about 3 s,
 // and no frame faster than 1000 px/s as an outside sampler measures it.
 const assert=require('node:assert/strict');const {launch,watch,run,gotoHome}=require('./_v12lib.cjs');
+const {tourPace}=require('./replica-contract.cjs');
 const [url,engine]=process.argv.slice(2);
 // Records every visible guide pointer per animation frame, plus the surfaces and the Zones overlay of its scene.
 const sampler=()=>{
@@ -18,7 +19,7 @@ const sampler=()=>{
       rows.push({id:root?.name,x:r.x,y:r.y,anim:p.hasAttribute('data-travel'),pressed:p.hasAttribute('data-pressed'),surface:root?surfaces(root):false,
         overlay:root?.zoneOverlay?!root.zoneOverlay.hidden:false,mark:mark&&!mark.hidden?mark.style.left+','+mark.style.top:''});
     }
-    window.__frames.push({t,now:performance.now(),end:!document.querySelector('#tour-end-card').inert,rows});
+    window.__frames.push({t,now:performance.now(),rows});
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
@@ -64,20 +65,39 @@ run(async()=>{const b=await launch(engine);try{
   };
   // Hero tour.
   const start=p.locator('#tour-start');
-  await start.evaluate(button=>button.addEventListener('click',()=>{
-    window.tourStartedAt=performance.now();
-  },{capture:true,once:true}));
+  await p.evaluate(()=>{
+    const coach=document.querySelector('#tour-buttons');
+    let started;
+    window.activeTourSteps=[];
+    document.addEventListener('click',event=>{
+      if(event.target.closest('#tour-start,#tour-next')){
+        started=performance.now();
+        window.tourStartedAt ??= started;
+      }
+    },true);
+    new MutationObserver(()=>{
+      if(started!==undefined && !coach.hidden && !coach.hasAttribute('data-playing')){
+        window.activeTourSteps.push(performance.now()-started);
+        started=undefined;
+      }
+    }).observe(coach,{attributes:true,attributeFilter:['data-playing','hidden']});
+  });
   await start.click();
-  await p.waitForFunction(()=>!document.querySelector('#tour-end-card').inert,null,{timeout:60000});
-  const {frames,started}=await p.evaluate(()=>({frames:window.__frames.splice(0),started:window.tourStartedAt}));
-  // Finder is clicked within about 3 s and the whole tour lasts about 26 s or less.
-  const firstPress=frames.find(f=>f.rows.some(r=>r.id==='hero'&&r.pressed)).now-started, length=frames.find(f=>f.end).now-started;
+  const next=p.locator('#tour-buttons:not([data-playing]) #tour-next');
+  for(let step=1;step<4;step++)await next.click();
+  await next.waitFor();
+  const {frames,started,steps}=await p.evaluate(()=>({frames:window.__frames.splice(0),started:window.tourStartedAt,steps:window.activeTourSteps}));
+  const firstPress=frames.find(f=>f.rows.some(r=>r.id==='hero'&&r.pressed)).now-started;
   assert.ok(firstPress<=3200,'Finder clicked at '+firstPress);
-  assert.ok(length<=26000,'tour length '+length);
-  console.log(engine,'recorrido: Finder pulsado a',Math.round(firstPress),'ms · duración',Math.round(length),'ms');
+  assert.equal(steps.length,4);
+  assert.ok(steps.every(ms=>ms>0));
+  const active=steps.reduce((sum,ms)=>sum+ms,0);
+  assert.ok(active<=tourPace.activeMax,'active tour length '+active);
+  console.log(engine,'recorrido: Finder pulsado a',Math.round(firstPress),'ms · reproducción activa',Math.round(active),'ms');
   const tour=analyse(frames,'hero','tour');
   report('recorrido',tour);
   assert.ok(tour.glideGap>=800-20,'tour: overlay before glide '+tour.glideGap);assert.ok(tour.holds.some(h=>h>=1000-20),'tour: target hold '+tour.holds);
+  await next.click();
   // Each Show demo.
   for(const name of ['taskbar','switcher','zones']){
     await p.evaluate(n=>document.querySelector(`[data-demo=${n}]`).scrollIntoView({block:'center'}),name);await p.waitForTimeout(400);

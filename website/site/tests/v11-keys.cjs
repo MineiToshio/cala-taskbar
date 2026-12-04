@@ -23,6 +23,7 @@ const press=locator=>process.env.CALA_DOM_INPUT?locator.evaluate(el=>el.click())
   for(const [w,h] of [[1280,720],[1440,900],[1920,1080],[390,844]]){
     await p.setViewportSize({width:w,height:h});await gotoHome(p,url);
     await press(p.locator('#tour-start'));
+    await press(p.locator('#tour-buttons:not([data-playing]) #tour-next'));
     await p.waitForFunction(()=>!displays.hero.switcher.hidden,null,{timeout:15000});
     const samples=[];
     while(await p.evaluate(()=>!displays.hero.switcher.hidden)){samples.push(await measure());await p.waitForTimeout(150);}

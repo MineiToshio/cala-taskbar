@@ -948,11 +948,97 @@
   .tour-pointer { transition:none; transform-origin:2px 1px; }
   .tour-pointer svg { display:block; width:100%; height:100%; filter:drop-shadow(0 1px 1.5px rgb(0 0 0/.45)); }
   .tour-pointer[data-pressed] { scale:.92; }
-  .tour-caption { min-height:35px; font-size:15px; line-height:1.2; font-weight:600; }
-  #tour-count { white-space:nowrap; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
-  .tour-actions { display:flex; gap:6px; align-items:center; }
-  .hero-copy .tour-actions .button { min-height:32px; font-size:13px; }
-  #tour-key { padding:1px 3px; border:1px solid var(--line); border-radius:4px; white-space:nowrap; }
+  #intro { position:relative; }
+  .tour-coach {
+    --tour-slide-x:0px;
+    --tour-slide-y:-5px;
+    position:relative;
+    z-index:40;
+    width:min(380px,calc(100% - 24px));
+    margin:12px auto 0;
+    padding:12px 16px 14px;
+    border:1px solid var(--control-line);
+    border-radius:var(--r-card);
+    background:var(--card);
+    box-shadow:var(--shadow);
+  }
+  .tour-coach[data-side] {
+    position:absolute;
+    width:min(304px,calc(100% - 24px));
+    margin:0;
+    left:var(--tour-x,0px);
+    top:var(--tour-y,0px);
+  }
+  /* Keep the coach's hit area while its controls and copy are out of view. */
+  .tour-coach[data-playing] { opacity:0; }
+  .tour-coach::before, .tour-coach::after {
+    content:"";
+    position:absolute;
+    left:var(--tour-tip-x);
+    top:var(--tour-tip-y);
+    width:11px;
+    height:14px;
+    translate:0 -50%;
+    rotate:var(--tour-tip-angle);
+    transform-origin:left center;
+    clip-path:polygon(0 0,100% 50%,0 100%);
+    background:var(--control-line);
+    pointer-events:none;
+  }
+  .tour-coach::after {
+    width:9px;
+    height:12px;
+    background:var(--card);
+  }
+  .tour-coach[data-side=left] { --tour-slide-x:5px; --tour-slide-y:0px; }
+  .tour-coach[data-side=right] { --tour-slide-x:-5px; --tour-slide-y:0px; }
+  .tour-coach[data-side=above] { --tour-slide-y:5px; }
+  .tour-coach-top, .tour-actions { display:flex; align-items:center; gap:8px; }
+  #tour-count { color:var(--muted); font-size:13px; font-weight:650; font-variant-numeric:tabular-nums; }
+  .tour-dots { display:flex; gap:4px; margin-inline-start:auto; }
+  .tour-dots span { width:6px; height:6px; border-radius:6px; background:var(--control-line); }
+  .tour-dots [data-visited] { background:var(--accent); }
+  .tour-dots [data-current] { width:14px; }
+  .tour-close {
+    display:grid;
+    place-items:center;
+    flex:none;
+    width:44px;
+    height:44px;
+    margin:-6px -8px -6px 0;
+    border:0;
+    border-radius:var(--r-control);
+    background:none;
+    color:var(--muted);
+    cursor:pointer;
+  }
+  .tour-close:hover { background:var(--raised); color:var(--text); }
+  .tour-close .icon { width:19px; height:19px; }
+  #tour-title { margin-block:4px; font-size:19px; letter-spacing:-.02em; }
+  #tour-progress { color:var(--muted); font-size:14px; line-height:1.4; }
+  .tour-actions { justify-content:flex-end; flex-wrap:wrap; margin-top:12px; }
+  .tour-actions .button { min-height:44px; padding:0 14px; font-size:14px; }
+  .tour-actions .button:disabled { opacity:.48; cursor:default; }
+  .tour-highlight {
+    position:absolute;
+    z-index:38;
+    pointer-events:none;
+    border:2px solid var(--mint);
+    border-radius:var(--r-control);
+    box-shadow:0 0 0 1px var(--navy-deep);
+  }
+  @media (prefers-reduced-motion:no-preference) {
+    .tour-coach:not([data-playing]) { animation:tour-coach-in 200ms ease-out both; }
+    .tour-highlight { animation:tour-highlight-pulse 600ms ease-out; }
+  }
+  @keyframes tour-coach-in {
+    from { opacity:0; translate:var(--tour-slide-x) var(--tour-slide-y); }
+    to { opacity:1; translate:0 0; }
+  }
+  @keyframes tour-highlight-pulse {
+    from { box-shadow:0 0 0 1px var(--navy-deep),0 0 0 0 var(--mint); }
+    to { box-shadow:0 0 0 1px var(--navy-deep),0 0 0 9px transparent; }
+  }
 
   html { scroll-padding-top:16px; }
   @media (prefers-reduced-motion:no-preference) { html { scroll-behavior:smooth; } }
@@ -1047,7 +1133,6 @@
     .display[data-scene=placement] { height:348px; }
   }
 
-  .hero-action-cell > [data-inactive] { visibility:hidden; pointer-events:none; overflow:hidden; }
   @media (max-width:520px) {
     .replica.hero-display .native-bar .join-pill { margin-inline:3px; padding-inline:6px; gap:4px; }
     .replica.hero-display .native-bar .join-pill small { max-width:54px; }
@@ -1148,21 +1233,10 @@
   .cala-key[data-key=shift] kbd { width:88px; }
   .cala-key small { font-size:12px; font-weight:600; line-height:1.2; color:rgb(255 255 255/.85); text-shadow:0 1px 1px rgb(0 0 0/.7); white-space:nowrap; }
   .cala-key[data-down] kbd, button.cala-key[aria-pressed=true] kbd { background:#8de4cd; border-bottom-width:1px; transform:translateY(3px); }
-  #tour-key kbd[data-down] { background:var(--mint); border-color:var(--mint); color:#10192b; }
   @media (max-width:1023px) {
     .cala-key kbd { height:48px; width:58px; font-size:20px; }
     .cala-key[data-key=tab] kbd { width:84px; }
     .cala-key[data-key=shift] kbd { width:70px; }
-  }
-  #tour-key { display:inline-flex; gap:4px; padding:0; border:0; vertical-align:middle; }
-  #tour-key[hidden] { display:none; }
-  #tour-key kbd { min-width:26px; height:22px; padding:0 5px; font-size:12px; border-color:var(--control-line); background:var(--raised); color:var(--text); box-shadow:inset 0 -2px 0 var(--line); }
-  @media (min-width:1024px) {
-  }
-  #tour-buttons { display:flex; flex-direction:column; justify-content:space-between; }
-  #tour-buttons .tour-caption { min-height:0; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
-  @media (max-width:1023px) {
-    .tour-caption { font-size:14px; line-height:1.25; }
   }
 
   /* v10 fix: each chapter is one v7 card, copy and controls above a flush stage, so a control and its result share the screen. */
@@ -1273,8 +1347,6 @@
     .callout-tail { box-shadow:inset -.5px -.5px 0 rgb(0 0 0/.08); }
     .cala-callout[data-below] .callout-tail { box-shadow:inset .5px .5px 0 rgb(0 0 0/.08); }
   }
-  .hero-copy .tour-actions { justify-content:center; }
-  .hero-copy #tour-buttons, .hero-copy #tour-end-card { align-items:center; }
 
   /* v11 Features (brief §6): heading and one sentence, a quiet Show demo, then a clean 12 px stage. No card, no tools. */
   .features-wrap .v9-chapter, .features-wrap .v9-chapter:nth-of-type(even) { grid-template-columns:minmax(0,1fr); gap:0; margin-block:0 120px; border:0; border-radius:0; background:none; box-shadow:none; overflow:visible; }

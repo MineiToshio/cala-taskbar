@@ -1,6 +1,6 @@
 const {gotoHome}=require('./_v12lib.cjs');
 // brief-v11 §3: tour step 4 opens Calendar, then CPU and memory; each press tip hit-tests its face; System stays open
-// at the end without touching the action cell (four frames); the CPU-in-More fallback; the third arrival prompt.
+// until Finish without touching the action cell (four frames); the CPU-in-More fallback; the third arrival prompt.
 const assert=require('node:assert/strict');
 const {chromium,webkit}=require(process.env.CALA_PLAYWRIGHT_MODULE);
 const [url,engine]=process.argv.slice(2);
@@ -22,10 +22,13 @@ const instrument=()=>{
  try{
   const p=await browser.newPage({locale:'en-US',viewport:{width:1440,height:900}});
   const errors=[];p.on('pageerror',e=>errors.push(e.message));p.on('console',m=>{if(m.type()==='error')errors.push(m.text())});
+  const next=p.locator('#tour-buttons:not([data-playing]) #tour-next');
   const runTour=async()=>{
     await p.evaluate(instrument);
     await press(p.locator('#tour-start'));
-    await p.waitForFunction(()=>!document.querySelector('#tour-end-card').inert,null,{timeout:60000});
+    for(let step=1;step<4;step++){await next.waitFor();await press(next);}
+    await next.waitFor();
+    await p.waitForFunction(()=>window.__panels.at(-1)==='system');
     return p.evaluate(()=>{window.__stopPanels();const f=displays.hero.flyout.getBoundingClientRect(),c=document.querySelector('.hero-action-cell').getBoundingClientRect();
       return {presses:window.__presses.filter(x=>x.step===3),panels:window.__panels.join('>'),open:displays.hero.flyout.hidden?'':displays.hero.flyout.dataset.panel,
         clear:!(f.left<c.right&&f.right>c.left&&f.top<c.bottom&&f.bottom>c.top)};});
@@ -37,11 +40,15 @@ const instrument=()=>{
     assert.deepEqual(r.presses.map(x=>[x.face,x.ok]),w<768?[['calendar',true],['more',true],['system',true]]:[['calendar',true],['system',true]],w+' '+JSON.stringify(r));
     assert.equal(r.panels,w<768?'calendar>more>system':'calendar>system',w+' '+r.panels);
     assert.equal(r.open,'system');assert.ok(r.clear,w+' System over the action cell');
-    // Red team #5: the panel closes within 1.5 s of the end card and uncovers the snapped Documents window.
-    await p.waitForTimeout(1500);
-    const after=await p.evaluate(()=>{const s=displays.hero,n=s.windowNodes.get('files'),q=n.getBoundingClientRect(),hit=document.elementFromPoint(q.x+q.width/2,q.y+q.height/2);return {closed:s.flyout.hidden,files:n.contains(hit)};});
-    assert.deepEqual(after,{closed:true,files:true},w+' after the end card');
-    console.log(engine,w+'×'+h,'paso 4 →',r.panels,'· pulsaciones sobre la cara: sí · System abierto sin tocar la celda y cerrado ≤ 1,5 s tras la tarjeta final');
+    // Finish closes System and uncovers the snapped Documents window.
+    await press(next);
+    const after=await p.evaluate(()=>{
+      const s=displays.hero,n=s.windowNodes.get('files'),q=n.getBoundingClientRect(),hit=document.elementFromPoint(q.x+q.width/2,q.y+q.height/2);
+      const start=document.querySelector('#tour-start'),r=start.getBoundingClientRect();
+      return {closed:s.flyout.hidden,files:n.contains(hit),start:document.activeElement===start && r.top>=0 && r.bottom<=innerHeight};
+    });
+    assert.deepEqual(after,{closed:true,files:true,start:true},w+' after Finish');
+    console.log(engine,w+'×'+h,'paso 4 →',r.panels,'· cada pulsación sobre su control · System visible hasta Terminar');
   }
   // CPU and memory moved to More: the guide opens More first, then CPU inside it.
   await p.setViewportSize({width:1440,height:900});await gotoHome(p,url);

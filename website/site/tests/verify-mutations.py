@@ -50,7 +50,7 @@ rejects('Duración del puntero ×2',{script:source.replace(playback,playback.rep
 assert source.count("const travelEasing = 'cubic-bezier(.45,0,.25,1)';")==1
 rejects('Curva del puntero más brusca',{script:source.replace("const travelEasing = 'cubic-bezier(.45,0,.25,1)';","const travelEasing = 'cubic-bezier(.9,0,.1,1)';")},'curva efectiva del puntero')
 for token,bad,clue in [('tabInterval:1000,','tabInterval:450,','ritmo tabInterval'),('glide:1400,','glide:400,','ritmo glide'),
-                       ('overlayPause:800,','overlayPause:100,','ritmo overlayPause'),('observe:1400,','observe:500,','ritmo observe'),('observeSurface:1400,','observeSurface:600,','ritmo observeSurface'),('settle:400,','settle:100,','ritmo settle'),
+                       ('overlayPause:800,','overlayPause:100,','ritmo overlayPause'),('observeSurface:1400,','observeSurface:600,','ritmo observeSurface'),('settle:400,','settle:100,','ritmo settle'),
                        ('dragSpeed:450,','dragSpeed:1200,','ritmo dragSpeed'),('targetHold:1000,','targetHold:200,','ritmo targetHold')]:
     assert source.count(token)==1,token
     rejects('Ritmo '+token+' → '+bad,{script:source.replace(token,bad)},clue)
@@ -73,8 +73,6 @@ rejects('Aviso 4 s → 1,5 s',{script:source.replace('stay:4000,','stay:1500,')}
 leave="      if (this.previewApp && !event.relatedTarget?.closest?.('.preview-panel,.bar-app')) {"
 assert source.count(leave)==1
 rejects('Vista previa abierta a lo largo de la barra',{script:source.replace(leave,"      if (false) {")},'cierre al salir del icono en la barra')
-assert source.count('widgetClose:1200')==1
-rejects('Panel final abierto 5 s',{script:source.replace('widgetClose:1200','widgetClose:5000')},'cierre del último widget')
 for token,bad,clue in [('previewWidth:420,','previewWidth:560,','size-previewWidth esperado 420'),('switcherMaxCard:360,','switcherMaxCard:480,','size-switcherMaxCard esperado 360'),
                        ('minScale:0.42','minScale:0.9','size-minScale esperado 0.42')]:
     assert source.count(token)==1,token

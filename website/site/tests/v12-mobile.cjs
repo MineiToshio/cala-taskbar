@@ -82,13 +82,25 @@ run(async()=>{const b=await launch(engine);try{
   assert.ok(co.h<=48,'compact callout '+co.h);assert.equal(co.overlap,false);
   assert.deepEqual(errors,[]);
   console.log(engine,'390×844 toque Finder → Documentos, mantener Safari → vista previa, tarjeta 2 al frente, reloj → Calendario',Math.round(cal.w),'px, título +80 px, desplazamiento vertical, aviso',Math.round(co.h),'px');
-  // Tour to the end card; keycaps visible during step 2.
+  // Advance through the tour; keycaps are visible during step 2.
   const tp=p,terr=errors;await gotoHome(tp,url);
   await tp.evaluate(()=>{document.querySelector('[data-scene=hero]').scrollIntoView({block:'start'});scrollTo(0,0);});await tp.locator('#tour-start').tap();
+  const next=tp.locator('#tour-buttons:not([data-playing]) #tour-next');
+  await next.tap();
   let keycaps=false;
   for(let i=0;i<80&&!keycaps;i++){await tp.waitForTimeout(250);keycaps=await tp.evaluate(()=>{const k=document.querySelector('.hero-stage > .key-hud');if(!k||k.hidden)return false;const q=k.getBoundingClientRect(),s=displays.hero.region(),key=k.querySelector('.cala-key:not([hidden])').getBoundingClientRect();return key.height>=48&&q.top>=s.top&&q.bottom<=s.bottom&&q.left>=0&&q.right<=innerWidth;});}
   assert.ok(keycaps,'keycaps visible in the stage during step 2');
-  await tp.waitForFunction(()=>!document.querySelector('#tour-end-card').inert,null,{timeout:60000});
+  await next.tap();await next.tap();
+  await next.waitFor();
+  const final=await tp.evaluate(()=>({
+    count:document.querySelector('#tour-count').textContent,
+    button:document.querySelector('#tour-next').textContent,
+    panel:displays.hero.flyout.hidden?'':displays.hero.panelId,
+    lang:document.documentElement.lang,
+  }));
+  assert.deepEqual(final,final.lang==='es'
+    ? {count:'Paso 4 de 4',button:'Terminar',panel:'system',lang:'es'}
+    : {count:'Step 4 of 4',button:'Finish',panel:'system',lang:'en'});
   assert.deepEqual(terr,[]);
   console.log(engine,'390×844 recorrido hasta la tarjeta final; teclas dentro del escenario en el paso 2');
 }finally{await b.close();}});
