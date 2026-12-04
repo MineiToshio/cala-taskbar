@@ -274,9 +274,10 @@ private extension UsageForecast {
                      earliestScenarioCrossing: range?.lowerBound ?? nominal.crossing?.date ?? conservative.crossing?.date)
     }
 
-    static func scenarioRisk(nominal: Integration, conservative: Integration, short: Bool, supported: Bool) -> RiskEvidence {
+    static func scenarioRisk(nominal: Integration, conservative: Integration, short: Bool,
+                             supported: Bool, nominalAlone: Bool = false) -> RiskEvidence {
         guard let crossing = nominal.crossing else { return .low }
-        let backed = conservative.used >= 99.5 || crossing.secondsBeforeReset <= (short ? 900 : hour)
+        let backed = nominalAlone || conservative.used >= 99.5 || crossing.secondsBeforeReset <= (short ? 900 : hour)
         return supported && backed ? .material : .unresolved
     }
 
@@ -785,7 +786,7 @@ private extension UsageForecast {
                 let timing = scenarioTiming(reset: current.reset, nominal: nominal, conservative: conservative)
                 let dateHold = profileTimeHold(sameHour: support.sameHour, duration: duration)
                 let risk = scenarioRisk(nominal: nominal, conservative: conservative, short: short,
-                                        supported: dateHold == nil)
+                                        supported: dateHold == nil, nominalAlone: true)
                 let decision = presentation(timing: timing, short: short, risk: risk, dateHold: dateHold, rangeHold: .profileOnly)
                 return .init(expectedUsed: nominal.hitsAtReset ? 100 : min(100, nominal.used),
                              exhaustProbability: nil, eta: nil, etaRange: nil,
@@ -983,8 +984,14 @@ private extension UsageForecast {
                                                  liveDebit: liveCycleDebit, liveDays: liveCycleDays.count,
                                                  minimumDebit: minimumDebit, separatedDebit: separatedDebit)
             let dateHold = quickTimeHold(evidence, short: short)
-            let materialSupport = dateHold == nil || (dateHold == .quickPersistence && conservative.used >= 99.5)
-            let risk = scenarioRisk(nominal: nominal, conservative: conservative, short: short, supported: materialSupport)
+            // Sustained live use can warrant an undated notice while a weekly date still needs
+            // the stricter span, days and scenario-agreement gates.
+            let sustainedWeeklyUse = !short && evidence.liveDirectSeconds + epsilon >= 6 * hour
+                && evidence.liveDebit + epsilon >= evidence.minimumDebit && evidence.separatedDebit
+            let materialSupport = dateHold == nil || sustainedWeeklyUse
+                || (dateHold == .quickPersistence && conservative.used >= 99.5)
+            let risk = scenarioRisk(nominal: nominal, conservative: conservative, short: short,
+                                    supported: materialSupport, nominalAlone: sustainedWeeklyUse)
             let decision = presentation(timing: timing, short: short, risk: risk, dateHold: dateHold, rangeEligible: true)
             let remaining = current.reset.timeIntervalSince(now) / Double(current.series.meter.durationSeconds)
             let warning = conservative.used + epsilon >= 100 || (current.used >= 85 && remaining + epsilon >= 0.25)

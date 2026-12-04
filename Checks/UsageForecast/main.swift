@@ -680,6 +680,14 @@ do {
     check(single.timing?.range != nil && single.display == .riskWithoutTime && single.timeHold == .quickPersistence
           && persistent.display == .range, "only persistent weekly use authorizes the otherwise comparable range")
 
+    let busyMorning = dense(through: 8, debit: {
+        [0, 3, 6].contains(Int($0.timeIntervalSince(begin) / hour)) ? 8 : 0
+    })
+    let earlySustained = forecast(busyMorning.rows, busyMorning.reading, at: busyMorning.reading.date, in: lima)
+    check(earlySustained.display == .riskWithoutTime && earlySustained.timeHold == .quickSpan
+          && earlySustained.timing?.nominal != nil,
+          "sustained weekly use can report risk before there is evidence to publish a date")
+
     let mostlyUsed = dense(through: 26, debit: {
         [0, 5].contains(Int($0.timeIntervalSince(begin) / hour)) ? 2 : 0
     }, startingAt: 94)
@@ -724,7 +732,7 @@ do {
           "a flat rate at 99.6% shows a positive projected balance")
     for margin in [3_599.0, 3_600.0, 3_601.0] {
         let boundary = profileForecast(used: 50 + 0.5 * margin / hour)
-        check(boundary.display == (margin <= 3_600 ? .nearReset : .insufficient)
+        check(boundary.display == (margin <= 3_600 ? .nearReset : .riskWithoutTime)
               && close(boundary.timing?.nominal?.secondsBeforeReset, margin)
               && boundary.timing?.conservative == nil, "weekly single-scenario boundary follows exact seconds")
     }

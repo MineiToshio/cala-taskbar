@@ -19,11 +19,9 @@ extension UsagePace {
         let predicts = predictiveETA(state, window, now: now) != nil || quickWarning(state, window, now: now)
         return (line(state, window, now: now), hasContext && predicts)
         #else
-        let cap = meter.durationSeconds == short ? current.bindingWeekly : current.companion
         let rendered = Self.forecastLine(result, window: window, meter: meter, now: now,
                                          calendar: BacktestClock.calendar, locale: BacktestClock.locale,
-                                         language: "es", uses24HourClock: true,
-                                         capConfirmed: QuotaCapBand(cap, at: now).nearLimit)
+                                         language: "es", uses24HourClock: true)
         return (rendered, hasContext && predictiveETA(state, window, now: now) != nil)
         #endif
     }
