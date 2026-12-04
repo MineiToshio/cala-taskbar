@@ -358,6 +358,7 @@ struct TrayMoreCells: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var projects = ProjectsService.shared
+    @ObservedObject private var weather = WeatherService.shared
     /// While an icon is dragged: it and the order the grid previews.
     @State private var dragged: String?
     @State private var dragOrder: [String]?
@@ -444,7 +445,8 @@ struct TrayMoreCells: View {
     }
 
     private func cell(_ id: String, columns: Int) -> some View {
-        let title = trayItemTitle(id) ?? TrayItems.info(id)?.title ?? ""
+        let title = trayItemTitle(id, currentWeather: weather.forecast?.current, weatherUnit: store.config.weatherUnit)
+            ?? TrayItems.info(id)?.title ?? ""
         let lifted = dragged == id
         return Button {
             fm.fromMore = true; fm.kind = id; fm.token += 1

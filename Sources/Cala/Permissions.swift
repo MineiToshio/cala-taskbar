@@ -34,8 +34,8 @@ enum PermissionKind: String, CaseIterable, Identifiable {
                                   "Dibuja las miniaturas de las ventanas al pasar el mouse por una app. Cala nunca graba ni envía tu pantalla.")
         case .calendar: tx("Shows your next events in the clock panel and a Join button before video calls. Events stay on this Mac.",
                            "Muestra tus próximos eventos en el panel del reloj y un botón Unirse antes de las videollamadas. Los eventos no salen de este Mac.")
-        case .location: tx("macOS only reveals Wi-Fi network names to apps with Location. Cala does not read where you are.",
-                           "macOS solo deja ver los nombres de las redes Wi-Fi a las apps con Ubicación. Cala no lee dónde estás.")
+        case .location: tx("Cala uses Location to display Wi-Fi network names and, if you choose Use my location in Weather, to get an approximate forecast location.",
+                           "Cala usa Ubicación para mostrar los nombres de las redes Wi-Fi y, si eliges Usar mi ubicación en Clima, para obtener una ubicación aproximada para el pronóstico.")
         case .bluetooth: tx("Lists and connects your paired Bluetooth devices from the tray.",
                             "Lista y conecta tus dispositivos Bluetooth vinculados desde la bandeja.")
         case .automation: tx("Counts and empties the Trash and restarts the Mac when you ask, through Finder.",

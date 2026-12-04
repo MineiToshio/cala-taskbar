@@ -26,6 +26,9 @@ Swift 5 language mode (`swift-tools-version: 5.9`), macOS 14+. SwiftPM executabl
 | `Formatting.swift` | Shared disk byte and binary memory formatting |
 | `SystemFixtures.swift` | Debug-only sample panel models and PNG rendering |
 | `TrayLayout.swift` | Tray item catalog, defaults, and the bar / ^ / hidden placement and ordering stored in `Config` |
+| `WeatherCore.swift` | Foundation-only Open-Meteo models, weather codes, temperature units and refresh policy |
+| `WeatherService.swift` | Shared forecast, wake handling, city search and the optional one-shot location lookup |
+| `WeatherViews.swift`, `Settings/WeatherSettings.swift` | Tray icon, forecast flyout, city search and temperature and location settings |
 | `Overflow.swift` | "^" panel, Downloads panel, Trash (through Finder AppleScript) and the `flyoutRefit` notification |
 | `MailMIME.swift` | Pure Foundation mail parsing: providers, accounts, MIME decoding, IMAP response framing, avatars |
 | `MailIMAP.swift` | IMAP client for one persistent connection per account: login, incremental sync, IDLE with a DONE-acknowledgement link check, moves and flag writes, partial bodies, prefetch, attachment chunks, older pages; `MailIMAPTuning` (`.fast` in production, `.conservative` for injected transports). See [mail.md](mail.md) |
@@ -111,6 +114,7 @@ Cala is four modules behind one protocol (`CalaModule`: `id`, `isRunning`, `star
 | `power` | Battery | `IOPSNotificationCreateRunLoopSource` on the main run loop | Source removed; no battery reads |
 | `system` | CPU and memory | `SystemMonitor` sampling every 3 s, its energy timer, `RestartAdvisor` | `SystemMonitor.stop()` (energy timer, process panel), no advisor refresh, `notifyutil … openSystemPanel` ignored |
 | `disk` | Disk | `DiskService` folder scan (started when the Disk panel appears, from the bar or from More) | A scan in flight is cancelled; `DiskService.refresh` (also the Cleanup window's forced rescan) does nothing |
+| `weather` | Weather | `WeatherService` shares one forecast while its item or flyout is visible. Refreshes every 45 min. On failure, retries start at 2 min and double up to 60 min. Wake resets the schedule, and opening the flyout can retry after 1 min. | Forecast and location tasks are cancelled, and the wake observer is removed. City search is disabled. |
 | `docker` | Docker | `DockerService` engine discovery, event stream and reconnect watcher (see [Docker](#docker)) | Requests, the event stream and timers are cancelled. Workspace observers are removed. |
 | `usage` | Claude & Codex | `UsageService` (fetches, file watchers, 5 s maintenance timer, wake observers, the history's delayed flush), `UsagePace` (forecasts, quota notifications), the tray's wake refresh and the bar's `$providers` subscription | All stopped, including a pending history write retry (`UsageQuotaHistory.cancelScheduledFlush`): no fetches, no notifications; Settings shows "Detection paused" |
 | `mail` | Mail | `MailService` IMAP sync, network path monitor, wake observer, Keychain notice, the warm message web view | Sync stopped, watched Keychain reads dropped, the warm web view released; **the cached bodies are kept**. Turning the tray off always calls `MailService.stop()` (closing a Settings sign-in socket even while Mail was hidden) and purges the bodies 3 s later (`purgeCache`); a tray start inside those 3 s cancels it (`cancelPendingPurge`) |
@@ -251,9 +255,10 @@ The check executables live outside the SwiftPM app target. `scripts/release.sh` 
 | `scripts/check-docker.sh` | Foundation-only Docker discovery, API models, HTTP and event framing, crash rules and shell quoting. Use `--transport` for a local test socket and `--live` for read-only ping and container-list requests through the app client. |
 | `scripts/check-tasks.sh` | Foundation-only Google Tasks due days, labels, ordering, JSON, OAuth URL and bodies, loopback parser, requests and HTTP outcomes (`Checks/Tasks`) |
 | `scripts/check-report-redaction.sh` | Structured diagnostics, scrubber performance and final manual and crash envelopes through a fake transport (`Checks/ReportRedaction`) |
-| `scripts/check-settings.sh` | 67 serialized keys (48 Settings, 5 elsewhere in the UI, 14 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
+| `scripts/check-settings.sh` | 70 serialized keys (50 Settings, 6 elsewhere in the UI, 14 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
 | `scripts/check-statusline.sh` | Claude settings ownership, backups and concurrent edit handling (`Checks/ClaudeStatusLine`) |
 | `scripts/check-update.sh` | Build comparisons, relaunch blockers and login-item migration (`Checks/Update`) |
+| `scripts/check-weather.sh` | Foundation-only forecast and geocoding decoding, nullable readings, weather symbols, local units and refresh scheduling (`Checks/Weather`) |
 | `scripts/check-zones.sh` | Foundation/CoreGraphics geometry, templates, editor operations, drag and layout-strip state, ID repair and backup recovery (`Checks/Zones`) |
 
 The debug `--render-system <dir>` entry point runs before `AppDelegate` and uses `NSHostingView` to capture system panel fixtures as PNGs.

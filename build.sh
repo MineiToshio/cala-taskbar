@@ -197,8 +197,8 @@ $update_test_plist
 <key>NSCalendarsFullAccessUsageDescription</key><string>Cala shows your upcoming events in the clock panel and a Join button before video calls. Events stay on this Mac.</string>
 <key>NSCalendarsUsageDescription</key><string>Cala shows your upcoming events in the clock panel. Events stay on this Mac.</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Cala lists and connects your paired Bluetooth devices from the tray.</string>
-<key>NSLocationWhenInUseUsageDescription</key><string>macOS only shows Wi-Fi network names to apps with Location. Cala does not read where you are.</string>
-<key>NSLocationUsageDescription</key><string>macOS only shows Wi-Fi network names to apps with Location. Cala does not read where you are.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Cala uses Location to display Wi-Fi network names and, if you choose Use my location in Weather, to get an approximate forecast location.</string>
+<key>NSLocationUsageDescription</key><string>Cala uses Location to display Wi-Fi network names and, if you choose Use my location in Weather, to get an approximate forecast location.</string>
 </dict></plist>
 PL
 plutil -lint -s "$APP/Contents/Info.plist"

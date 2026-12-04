@@ -18,6 +18,7 @@ settings = {
         hideMenuBar restoreMenuBarOnQuit menuBarHiddenIcons
     """,
     "Settings/TraySettings.swift": "trayLayout trayOrder moreColumns monitorBarMetric diskFolders restartAdvice",
+    "Settings/WeatherSettings.swift": "weatherUnit weatherDevicePlace",
     "Settings/ProjectsSettings.swift": "projectsNotify preferredCodeEditor",
     "Settings/UsageSettings.swift": """
         usageEnabled usageClaudeEnabled usageCodexEnabled usageClaudeConfigDir usageCodexHome
@@ -29,6 +30,7 @@ settings = {
     "MailViews.swift": "mailLoadsRemoteImages",
 }
 other_ui = {
+    "WeatherService.swift": "weatherCity",
     "Model.swift": "pinned order",
     "ProjectsService.swift": "projectsPinned projectsSnoozed",
     "Zones/ZoneEditor.swift": "zonesEditorGrid",
@@ -62,8 +64,8 @@ hidden = keys_in(internal)
 all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
-if (len(direct), len(external), len(hidden), len(all_keys)) != (48, 5, 14, 67):
-    fail("expected 48 Settings keys, 5 elsewhere in the UI, and 14 internal keys")
+if (len(direct), len(external), len(hidden), len(all_keys)) != (50, 6, 14, 70):
+    fail("expected 70 keys: 50 in Settings, 6 elsewhere in the UI, and 14 internal")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 
@@ -80,7 +82,7 @@ for file in settings:
         if re.search(rf"\bconfig\.{key}\b", source):
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
-print("PASS settings audit: 67/67 keys (48 Settings, 5 other UI, 14 internal)")
+print("PASS settings audit: 70/70 keys (50 Settings, 6 other UI, 14 internal)")
 details = (root / "Settings/SettingsDetails.swift").read_text()
 integrations = re.search(r"static let integrations: \[Self\] = \[([^]]+)\]", details)
 expected_integrations = {"mail", "tasks", "calendar", "usage", "github", "vercel", "sentry"}
@@ -90,9 +92,13 @@ if len(entries) != len(expected_integrations) or set(entries) != expected_integr
 home = details.split("var home: SettingsPane", 1)[1].split("var title:", 1)[0]
 routes = {pane: set(re.findall(r"\.(\w+)", cases))
           for cases, pane in re.findall(r"case ([^:]+): \.(\w+)", home)}
-if routes.get("integrations") != expected_integrations or "projects" not in routes.get("tray", set()):
-    fail("integration details must return to Integrations and Projects must stay under Tray")
+if routes.get("integrations") != expected_integrations or not {"projects", "weather"} <= routes.get("tray", set()):
+    fail("integration details must return to Integrations and Projects and Weather must be under Tray")
 print("PASS settings audit: 7 integration detail routes")
+layout = (root / "TrayLayout.swift").read_text()
+if not re.search(r"TrayItemInfo\(id: trayWeather,.*?defaultPlace: \.hidden\)", layout, re.S):
+    fail("Weather must default to Hidden")
+print("PASS settings audit: Weather defaults to Hidden")
 
 PY
 

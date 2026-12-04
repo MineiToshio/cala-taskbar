@@ -6,7 +6,7 @@ Cala is a set of four modules. Each one starts and stops on its own, live, from 
 | Module | What it is | Permissions |
 |---|---|---|
 | **Bar** | The taskbar at the bottom of every screen (everything under "Bar basics" onwards) | Accessibility, Screen Recording |
-| **Tray** | The right side of the bar: Wi-Fi, sound, battery, disk, calendar, usage, mail. Runs with the Taskbar. Its switch stays editable while the Taskbar is off. | Optional ones asked when used |
+| **Tray** | The right side of the bar: Wi-Fi, sound, battery, disk, optional weather, calendar, usage, mail. Runs with the Taskbar. Its switch stays editable while the Taskbar is off. | Optional ones asked when used |
 | **Switcher** | Option+Tab (optionally Cmd+Tab) window switcher | Accessibility, Screen Recording |
 | **Zones** | Drag a window and drop it into a zone of a layout. See [zones.md](zones.md) | Accessibility only |
 
@@ -57,7 +57,7 @@ The resizable Settings window has eight rows in one sidebar, in the order below.
 - **Zones:** **Edit zones…** opens the editor. Below it are the layout for each display, snapping gesture, gap, layout strip and help for macOS edge tiling.
 - **Taskbar:** auto-hide, the macOS Dock and menu bar, a live bar demo with icon size and transparency, preview delay and width, and alignment per display. **Reset taskbar appearance…** confirms before resetting the shared theme and the four visual settings.
 - **Window switcher:** **Option + Tab** readiness based on the shortcut’s event tap and permissions. The status distinguishes waiting for Accessibility, retrying the shortcut, and ready with or without thumbnails. This page also has **Also use Command + Tab** and instructions for search and window actions.
-- **Tray:** item placement and order. Rows with chevrons open item details, including Projects, CPU and memory, Disk, Mail, Tasks and Claude & Codex. Click a row outside its handle, then use its back row to return. Using the Tray requires the Taskbar.
+- **Tray:** item placement and order. Rows with chevrons open item details, including Projects, CPU and memory, Disk, Weather, Mail, Tasks and Claude & Codex. Click a row outside its handle, then use its back row to return. Using the Tray requires the Taskbar.
 - **Integrations:** **Mail**, **Tasks**, **Calendar** and **Claude & Codex** open in the right column. The back button returns to the list used to open the detail.
 - **Permissions:** access status and the module or feature that uses each grant.
 - **Help and diagnostics:** version, releases, feedback and welcome replay. **Advanced options** contains recovery, diagnostic files, Quit and Uninstall.
@@ -129,6 +129,12 @@ Bars are rebuilt automatically when screens are connected or disconnected. Hover
 - Cala only reads calendars, keeps event snapshots in memory, and neither logs nor caches event content. Internet Accounts handles account credentials and synchronization; macOS’s full-access permission is required to read events, though this feature never writes them.
 
 The calendar flyout and permission messages follow Settings → General → Language. With System selected, Cala uses Spanish when the first preferred language is Spanish, and English otherwise. Dates and times use the current locale.
+
+## Weather
+
+Weather starts hidden. In **Settings → Tray**, move **Weather** to the bar or More, then open its settings and search for a city. Search results show the region and country where available. You can also turn on **Use my location** to get an approximate location once. Cala remembers your selected city if you turn that option off. To update your approximate location after moving, turn the option off and on again.
+
+The tray shows current conditions and temperature. Click it to see yesterday’s estimate, today and the next five days, with daily lows and highs in the city’s time zone. Switch between Celsius and Fahrenheit in the Weather settings. Open-Meteo supplies the data and GeoNames supplies the city names. Cala checks for new readings every 45 minutes when the widget is visible. If a request fails, the panel keeps the latest reading and shows when it was taken.
 
 ## Disk space
 A drive icon with the **free percentage** sits next to the battery (orange under 20%, red under 10%). Click it for the storage panel: available space (including purgeable, like System Settings), a used / purgeable / free bar and a list of where the space goes: Applications, Xcode and simulators, caches, app data, Claude Code (`~/.claude`), Codex (`~/.codex`), npm / cargo / gradle / bun caches and Homebrew, plus any extra folders you add in Settings → Tray → Disk (for example where your projects or git worktrees live). Click a row to open that folder in Finder. Sizes are measured in the background when the panel opens (at most once every 10 minutes, or "Volver a medir"). It also lists `/Users/Shared` and other macOS user accounts (e.g. a work session), shown as "≥" when their permissions hide some files. "Tu carpeta personal (resto)" covers Documents, Downloads, Desktop and the rest of your home (macOS asks permission once per protected folder), and a last row, "Sistema y otros (no medido)", is the used space minus everything measured (macOS itself, system data, the Trash), so the rows add up to the used total.

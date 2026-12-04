@@ -63,8 +63,8 @@ report_edits = {'lower.reportRedaction', 'lower.reportsOff', 'privacyCrashText',
 report_faq = {'reportsQ', 'reportsA'}
 tour_copy = {'tour.count', 'tour.finish', 'tour.finderTitle', 'tour.switchTitle', 'tour.zonesTitle', 'tour.widgetsTitle'}
 tour_controls = {'v10.back', 'demo.next', 'demo.pause', 'v10.endTour', 'v10.yourTurn', 'v10.startAgain', 'v10.allFeatures'}
-# Edits after approval: the stable Cala.dmg download and app changes through 1.5.16 (HANDOFF.md).
-app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs'}
+# Edits after approval: the stable Cala.dmg download and app changes through 1.5.17 (HANDOFF.md).
+app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose'}
 changed = {
     'en': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
            'copyLink': 'Copy link', 'copyError': 'Copy this link to open it on your Mac.'},
