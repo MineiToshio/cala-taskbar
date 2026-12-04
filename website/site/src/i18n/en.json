@@ -635,6 +635,8 @@
   "native.weatherCity": "Lima",
   "native.weatherC": "°C",
   "native.weatherF": "°F",
+  "native.weatherCLabel": "Celsius (°C)",
+  "native.weatherFLabel": "Fahrenheit (°F)",
   "native.weatherUnit": "Temperature unit",
   "native.weatherMin": "Low",
   "native.weatherMax": "High",
@@ -655,6 +657,7 @@
   "native.weatherWind": "Wind",
   "native.weatherCloudCover": "Cloud cover",
   "native.weatherSouth": "S",
+  "native.weatherSouthLabel": "South",
   "native.weatherWindValue": "{speed} {unit} · {direction}",
   "native.weatherKMH": "km/h",
   "native.weatherMPH": "mph"

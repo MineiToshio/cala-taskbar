@@ -149,7 +149,7 @@ This list uses the inventory’s approximate app 1.5.4 cutoff and covers the rel
 
 For each release, compare [the backing inventory](INVENTORY-v8.md#10-tabla-de-respaldo) with [Sources/Cala](../../Sources/Cala) and [both languages of the release notes](../../docs/releases). Re-check every affected string, geometry, timing, limit, requirement and conditional privacy flow. Record the app version, current Swift file:line and release note with each changed claim. Update EN and ES together, refresh native captures with test data when needed, and rerun copy, token and browser checks. Keep the approved archive as the design baseline.
 
-**Synced through app 1.5.18** (site strings in `website/site/src/i18n/{en,es}.json`):
+The last full-site sync covers app 1.5.18. Weather was synced separately through 1.5.20. Site strings live in `website/site/src/i18n/{en,es}.json`.
 
 - **1.5.20 · Weather.** The catalog demos Lima with current conditions, today’s high and low, feels-like temperature, six hourly columns, a seven-day forecast starting today, and tiles for UV index, humidity, wind and cloud cover. The panel and bar share colored condition icons. Celsius pairs with km/h and Fahrenheit with mph. The FAQ explains how to move Weather from Hidden to the bar. Since 1.5.18, Weather uses the Mac’s approximate location by default and keeps previously chosen cities. [App panel](../../Sources/Cala/WeatherViews.swift#L190) · [1.5.20 EN](../../docs/releases/1.5.20.en.md) · [ES](../../docs/releases/1.5.20.es.md)
 

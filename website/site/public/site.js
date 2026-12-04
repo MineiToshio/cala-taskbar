@@ -35,9 +35,9 @@ const row = (symbol, title, sub = '', action = '', value = '', end = '', disable
 const toggle = (title, checked, id) => `<button type="button" class="native-toggle" role="switch" aria-label="${a(title)}" aria-checked="${checked}" data-action="toggle" data-value="${id}"></button>`;
 const slider = (key, value, first, last, max = 100, step = 1) =>
   `<div class="native-slider">${icon(first)}<input type="range" aria-label="${a(key)}" data-range="${key}" min="0" max="${max}" step="${step}" value="${value}" style="--fill:${value / max * 100}%">${icon(last)}</div>`;
-const segments = (group, choices, active, blue = false) =>
+const segments = (group, choices, active, blue = false, names = {}) =>
   `<div class="native-segments" ${blue ? 'data-blue' : ''}>${choices.map(value =>
-    `<button type="button" data-action="segment" data-value="${group}:${value}" aria-pressed="${active === value}">${a(value)}</button>`).join('')}</div>`;
+    `<button type="button" data-action="segment" data-value="${group}:${value}" aria-pressed="${active === value}"${names[value] ? ` aria-label="${a(names[value])}"` : ''}>${a(value)}</button>`).join('')}</div>`;
 const check = icon('check', 'icon native-check');
 const divider = '<hr>';
 
@@ -270,12 +270,12 @@ function calendarPanel(scene) {
 
 const weatherCurrent = {condition:'Cloudy', temperature:27, feelsLike:30, uv:8, humidity:75, wind:13, clouds:80};
 const weatherHourly = [
-  [11, 'Cloudy', 5, 27],
-  [12, 'PartlyCloudy', 3, 28],
-  [13, 'Clear', 0, 28],
-  [14, 'PartlyCloudy', 2, 28],
-  [15, 'Cloudy', 5, 27],
-  [16, 'Cloudy', 5, 26]
+  ['Cloudy', 5, 27],
+  ['PartlyCloudy', 3, 28],
+  ['Clear', 0, 28],
+  ['PartlyCloudy', 2, 28],
+  ['Cloudy', 5, 27],
+  ['Cloudy', 5, 26]
 ];
 const weatherForecast = [
   ['Cloudy', 5, 25, 28],
@@ -287,7 +287,12 @@ const weatherForecast = [
   ['Rain', 58, 23, 26]
 ];
 const weatherGlyphs = {Clear:'sun', PartlyCloudy:'weather-partly-cloudy', Cloudy:'weather-overcast', Rain:'weather-rain'};
-const weatherIcon = condition => icon(weatherGlyphs[condition], 'icon weather-icon');
+const weatherNightGlyphs = {Clear:'weather-moon', PartlyCloudy:'weather-partly-cloudy-night'};
+const weatherIcon = (condition, {announce = false, night = false} = {}) => {
+  const glyph = (night && weatherNightGlyphs[condition]) || weatherGlyphs[condition];
+  if (!announce) return icon(glyph,'icon weather-icon');
+  return `<svg class="icon weather-icon" role="img" aria-label="${a('weather' + condition)}"><use href="#i-${glyph}"/></svg>`;
+};
 const weatherTemperature = (celsius, unit, compact = false) =>
   Math.round(unit === 'weatherF' ? celsius * 9 / 5 + 32 : celsius) + (compact ? '°' : app(unit));
 const weatherPercent = value => esc(new Intl.NumberFormat(replicaLocale(),{style:'percent'}).format(value / 100));
@@ -303,10 +308,18 @@ function weatherPanel(scene) {
   const weekLow = Math.min(...weatherForecast.map(([, , min]) => min));
   const weekHigh = Math.max(...weatherForecast.map(([, , , max]) => max));
   const rangePercent = value => (value - weekLow) / (weekHigh - weekLow) * 100;
-  const hour = new Intl.DateTimeFormat(replicaLocale(),{hour:'numeric',hour12:true,timeZone:'UTC'});
-  const weekday = new Intl.DateTimeFormat(replicaLocale(),{weekday:'long',timeZone:'America/Lima'});
+  const timeZone = 'America/Lima';
+  const locale = replicaLocale();
+  const hourLabel = new Intl.DateTimeFormat(locale,{hour:'numeric',timeZone});
+  const localHour = new Intl.DateTimeFormat('en',{hour:'numeric',hourCycle:'h23',timeZone});
+  const weekday = new Intl.DateTimeFormat(locale,{weekday:'long',timeZone});
   const now = Date.now();
-  const units = `<div role="group" aria-label="${a('weatherUnit')}">${segments('weatherUnit',['weatherC','weatherF'],unit)}</div>`;
+  // Lima uses a whole-hour UTC offset, so UTC hour boundaries also mark local forecast slots.
+  const hourMs = 3_600_000;
+  const firstHour = Math.ceil(now / hourMs) * hourMs;
+  const units = `<div role="group" aria-label="${a('weatherUnit')}">${segments('weatherUnit',['weatherC','weatherF'],unit,false,{
+    weatherC:'weatherCLabel', weatherF:'weatherFLabel'
+  })}</div>`;
   const title = (key, glyph) => `<h4 class="native-line weather-section-title">${icon(glyph)}${a(key)}</h4>`;
   const tile = (key, glyph, value, detail = '') =>
     `<div class="native-card"><dt class="native-line subtle">${icon(glyph)}${a(key)}</dt><dd>${value}${detail}</dd></div>`;
@@ -324,13 +337,16 @@ function weatherPanel(scene) {
     </div>
     <section class="native-card weather-section">
       ${title('weatherHourly','clock')}
-      <ul class="weather-hours tabular" role="list">${weatherHourly.map(([time,condition,precip,tempC]) => `
-        <li>
-          <time datetime="${String(time).padStart(2,'0')}:00">${esc(hour.format(time * 3_600_000))}</time>
-          ${weatherIcon(condition)}<span class="sr-only">${a('weather' + condition)}</span>
+      <ul class="weather-hours tabular" role="list">${weatherHourly.map(([condition,precip,tempC],i) => {
+        const time = new Date(firstHour + i * hourMs);
+        const hour = Number(localHour.format(time));
+        return `<li>
+          <time datetime="${time.toISOString()}">${esc(hourLabel.format(time))}</time>
+          ${weatherIcon(condition,{announce:true,night:hour < 6 || hour >= 18})}
           <span class="sr-only">${a('weatherPrecipitation')}</span>${weatherPrecipitation(precip)}
           <strong>${temp(tempC)}</strong>
-        </li>`).join('')}</ul>
+        </li>`;
+      }).join('')}</ul>
     </section>
     <section class="native-card weather-section">
       ${title('weatherDaily','calendar')}
@@ -339,9 +355,9 @@ function weatherPanel(scene) {
         <thead><tr><td></td><th scope="col"><span class="sr-only">${a('weatherPrecipitation')}</span></th><th scope="col"><span class="sr-only">${a('weatherCondition')}</span></th>
           <th scope="col"><span class="sr-only">${a('weatherMin')}</span></th><td></td><th scope="col"><span class="sr-only">${a('weatherMax')}</span></th></tr></thead>
         <tbody>${weatherForecast.map(([condition,precip,min,max],i) => `
-          <tr><th scope="row">${i === 0 ? a('weatherToday') : esc(weekday.format(now + i * 86_400_000))}</th>
+          <tr><th scope="row">${i === 0 ? a('weatherToday') : esc(weekday.format(now + i * 24 * hourMs))}</th>
             <td>${weatherPrecipitation(precip)}</td>
-            <td>${weatherIcon(condition)}<span class="sr-only">${a('weather' + condition)}</span></td>
+            <td>${weatherIcon(condition,{announce:true})}</td>
             <td class="subtle weather-low">${temp(min)}</td>
             <td><div class="native-track weather-range" aria-hidden="true" style="--start:${rangePercent(min)}%;--share:${rangePercent(max) - rangePercent(min)}%"><i></i></div></td>
             <td class="weather-high">${temp(max)}</td></tr>`).join('')}</tbody>
@@ -351,9 +367,10 @@ function weatherPanel(scene) {
       ${tile('weatherUV','sun',current.uv + ' · ' + a('weatherUVVeryHigh'),
         `<span class="weather-uv-scale" aria-hidden="true" style="--marker:${current.uv / 11 * 100}%"></span>`)}
       ${tile('weatherHumidity','weather-humidity',weatherPercent(current.humidity))}
-      ${tile('weatherWind','weather-wind',label('weatherWindValue',{
+      ${tile('weatherWind','weather-wind',fill(a('weatherWindValue'),{
         speed:Math.round(current.wind * (fahrenheit ? 0.621371 : 1)),
-        unit:app(fahrenheit ? 'weatherMPH' : 'weatherKMH'), direction:app('weatherSouth')
+        unit:a(fahrenheit ? 'weatherMPH' : 'weatherKMH'),
+        direction:`<span aria-hidden="true">${a('weatherSouth')}</span><span class="sr-only">${a('weatherSouthLabel')}</span>`
       }))}
       ${tile('weatherCloudCover','weather-cloud',weatherPercent(current.clouds))}
     </dl>` + foot('gear','weatherSettings');

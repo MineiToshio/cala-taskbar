@@ -570,8 +570,8 @@
   .replica .native-segments button { flex:1; font-size:11.5px; font-weight:500; white-space:nowrap; padding:3px 8px; border-radius:5px; }
   .native-segments button[aria-pressed=true] { background:color-mix(in srgb,var(--ink) 16%,transparent); }
   .native-segments[data-blue] button[aria-pressed=true] { background:var(--control); color:white; }
-  .flyout[data-panel=weather] { --weather-cloud:#e1e6ef; --weather-rain:#7ac4ff; --weather-sun:var(--status-attention); }
-  .replica[data-appearance=light] .flyout[data-panel=weather] { --weather-cloud:var(--secondary); --weather-rain:#0866c1; }
+  .flyout[data-panel=weather] { --weather-cloud:#e1e6ef; --weather-rain:#7ac4ff; --weather-sun:var(--status-attention); --weather-moon:#bfccff; --weather-range-fill:#419fff; }
+  .replica[data-appearance=light] .flyout[data-panel=weather] { --weather-cloud:var(--secondary); --weather-rain:#0866c1; --weather-moon:#5068b0; --weather-range-fill:var(--control); }
   .weather-icon { color:var(--weather-sun); }
   .weather-face-icon { --weather-cloud:#e1e6ef; --weather-sun:#ffb340; --weather-rain:#7ac4ff; display:grid; place-items:center; width:24px; height:24px; border-radius:50%; background:#25272d; box-shadow:inset 0 0 0 1px #ffffff29; }
   .weather-current { display:flex; align-items:center; justify-content:space-between; gap:var(--s3); }
@@ -598,7 +598,8 @@
   .weather-forecast th[scope=row] { text-align:start; font-weight:500; }
   .weather-forecast tbody tr:first-child th, .weather-high { font-weight:650; }
   .replica .weather-forecast .weather-icon { width:19px; height:19px; }
-  .weather-range i { margin-inline-start:var(--start); background:var(--control); }
+  .weather-range { --fill:var(--weather-range-fill); }
+  .weather-range i { margin-inline-start:var(--start); }
   .weather-tiles { margin:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--s2); }
   .weather-tiles dt { gap:var(--s1); font-size:11.5px; font-weight:550; }
   .weather-tiles dd { margin:var(--s1) 0 0; font-size:14px; font-weight:650; }
