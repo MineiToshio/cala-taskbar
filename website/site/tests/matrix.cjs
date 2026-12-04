@@ -58,6 +58,38 @@ const [url,engine,shots]=process.argv.slice(2);
     assert.deepEqual(errors,[]);
     console.log(engine+' '+width+'×'+height+' '+locale+' '+colorScheme+' → 19 widgets, 0 errores, 0 desbordamientos');
   }
+  for(const [width,height,before,first,next,tomorrow] of [
+    [375,812,'2026-12-04T17:59:00Z','2026-12-04T18:00:00Z','2026-12-04T19:00:00Z','Saturday'],
+    [390,844,'2026-12-05T04:59:00Z','2026-12-05T05:00:00Z','2026-12-05T06:00:00Z','Sunday'],
+    [412,915,'2026-12-04T17:59:00Z','2026-12-04T18:00:00Z','2026-12-04T19:00:00Z','Saturday']
+  ]){
+    await page.setViewportSize({width,height});
+    await page.clock.setSystemTime(new Date(before));
+    await gotoHome(page,new URL('/en/?weather-live=1',url).href);
+    await page.locator('#widget-grid [data-widget=weather]').press('Enter');
+    const panel=page.locator('#widget-display [data-panel=weather]');
+    const hour=panel.locator('.weather-hours time').first();
+    assert.equal(await hour.getAttribute('datetime'),new Date(first).toISOString());
+    const settings=panel.locator('[data-value=weatherSettings]');
+    await panel.getByRole('button',{name:'Celsius (°C)'}).press('Tab');
+    assert.equal(await panel.getByRole('button',{name:'Fahrenheit (°F)'}).evaluate(el=>document.activeElement===el),true);
+    await page.keyboard.press('Tab');
+    assert.equal(await settings.evaluate(el=>document.activeElement===el),true);
+    await settings.scrollIntoViewIfNeeded();
+    const scroll=el=>[el.scrollTop,el.closest('.sheet-body').scrollTop];
+    const position=await panel.evaluate(scroll);
+    if(width<412)assert.ok(position[0]>0,`${width}px Weather panel scrolls`);
+    await page.clock.fastForward(120_000);
+    assert.equal(await hour.getAttribute('datetime'),new Date(next).toISOString());
+    assert.equal(await panel.locator('tbody th').nth(1).textContent(),tomorrow);
+    assert.equal(await settings.evaluate(el=>document.activeElement===el),true);
+    assert.deepEqual(await panel.evaluate(scroll),position,`${width}px Weather scroll stays in place`);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>document.activeElement?.dataset.widget==='weather');
+    await page.clock.fastForward(3_600_000);
+    assert.equal(await hour.getAttribute('datetime'),new Date(next).toISOString(),'closed panel forecast stays untouched');
+    console.log(`${width}px → actualización con el panel abierto, teclado y desplazamiento verificados`);
+  }
   for(const [locale,region,midnight,weekdays] of [
     ['en','en-GB','00',['Today','Saturday','Sunday','Monday','Tuesday','Wednesday','Thursday','Friday']],
     ['es','es-ES','0',['Hoy','sábado','domingo','lunes','martes','miércoles','jueves','viernes']]
@@ -80,6 +112,14 @@ const [url,engine,shots]=process.argv.slice(2);
       ]),`${region} forecast at ${instant}`);
       assert.deepEqual(await page.locator('#widget-display .weather-forecast tbody th').allTextContents(),
         [weekdays[0],...weekdays.slice(1+dayOffset,7+dayOffset)],`${region} forecast weekdays at ${instant}`);
+      const limaDay=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Lima',day:'numeric',month:'numeric',year:'numeric'});
+      const dailyRain=await page.locator('#widget-display .weather-forecast .weather-precip').allTextContents();
+      const maximums=new Map(dailyRain.map((value,i)=>[limaDay.format(Date.parse(instant)+i*86_400_000),parseInt(value,10)]));
+      const hourlyRain=await page.locator('#widget-display .weather-hours .weather-precip').allTextContents();
+      for(const [i,value] of hourlyRain.entries()){
+        const time=actual[i][0], max=maximums.get(limaDay.format(new Date(time)));
+        assert.ok(parseInt(value,10)<=max,`${region} at ${time}: hourly rain ${value} exceeds the day's ${max}%`);
+      }
     }
     console.log(`${region} → seis horas futuras en Lima, formato de 24 horas y cambio de día verificados`);
   }

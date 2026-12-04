@@ -87,6 +87,7 @@ run(async()=>{const b=await launch(engine);try{
   await p.locator('.widget-filter [data-filter=day]').click();
   const weather=p.locator('#widget-grid [data-widget=weather]');
   assert.equal(await weather.locator('.face-reading').textContent(),'27°C');
+  await p.clock.setFixedTime(new Date('2026-12-04T17:53:00Z'));
   await weather.press('Enter');
   const panel=p.locator('#widget-display [data-panel=weather]');
   const forecast=p.getByRole('table',{name:copy['native.weatherDaily']});
@@ -102,7 +103,7 @@ run(async()=>{const b=await launch(engine);try{
   const conditions=items=>items.getByRole('img').evaluateAll(icons=>icons.map(icon=>icon.getAttribute('aria-label')));
   const percentages=async items=>(await items.locator('.weather-precip').allTextContents()).map(value=>value.replace(/\s/g,''));
   assert.deepEqual(await conditions(hours),conditionLabels.map(key=>copy['native.weather'+key]));
-  assert.deepEqual(await percentages(hours),['5%','3%','0%','2%','5%','5%']);
+  assert.deepEqual(await percentages(hours),['5%','5%','5%','2%','2%','2%']);
   assert.equal(await days.count(),7);
   assert.equal(await days.first().getByRole('rowheader').textContent(),copy['native.weatherToday']);
   assert.deepEqual(await conditions(days),[...conditionLabels,'Rain'].map(key=>copy['native.weather'+key]));
@@ -179,6 +180,7 @@ run(async()=>{const b=await launch(engine);try{
   assert.equal(await face.locator('.face-reading').textContent(),'27°C');
   assert.deepEqual(await readings(),metric);
   await p.keyboard.press('Escape');await p.waitForFunction(()=>document.activeElement?.dataset.widget==='weather');
+  await p.clock.setFixedTime(new Date());
   await p.setViewportSize({width:1440,height:900});
   await p.emulateMedia({reducedMotion:'no-preference'});
   // A keyboard activation from the FAQ switches away from Development and restores focus on close.
