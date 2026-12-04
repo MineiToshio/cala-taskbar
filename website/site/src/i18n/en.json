@@ -48,7 +48,7 @@
   "licenseLink": "Read the license",
   "licenseQ": "Where can I read the license?",
   "location": "Location",
-  "locationPurpose": "macOS needs it to show Wi-Fi network names.",
+  "locationPurpose": "Shows Wi-Fi network names and lets Weather use your approximate location if you opt in.",
   "locationWithout": "Network names stay hidden.",
   "lower.accountCard": "No Cala account",
   "lower.applications": "Applications",

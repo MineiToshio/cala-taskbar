@@ -1,7 +1,11 @@
 import AppKit
 import SwiftUI
 
-private var weatherLocale: Locale { Locale(identifier: tx("en", "es")) }
+private var weatherLocale: Locale {
+    var components = Locale.Components(locale: .current)
+    components.languageComponents.languageCode = Locale.LanguageCode(tx("en", "es"))
+    return Locale(components: components)
+}
 
 private extension WeatherPlace {
     var displayName: String { name.isEmpty ? tx("Current location", "Ubicación actual") : name }
@@ -21,6 +25,16 @@ private extension WeatherCondition {
         case .unknown: tx("Conditions unavailable", "Condiciones no disponibles")
         }
     }
+}
+
+func weatherTrayTitle(_ current: WeatherForecast.Current?, unit: WeatherUnit) -> String {
+    let title = TrayItems.weather.title
+    guard let current else { return title }
+    var parts = [title, current.condition.title]
+    if let temperature = current.temperature {
+        parts.append(unit.temperature(temperature, locale: weatherLocale, separator: " "))
+    }
+    return parts.joined(separator: ", ")
 }
 
 struct WeatherTrayFace: View {
@@ -52,7 +66,7 @@ struct WeatherPane: View {
                 TimelineView(.everyMinute) { context in
                     forecastRows(forecast, now: context.date)
                 }
-                let timestamp = formatDate(forecast.readingTime, as: "MMM d, HH:mm", in: forecast.timezone)
+                let timestamp = formatDate(forecast.readingTime, as: "MMM d jmm", in: forecast.timezone)
                 Text(tx("Last reading · \(timestamp)", "Última lectura · \(timestamp)")).font(.caption).flyoutSecondary()
             } else if service.place != nil && !service.forecastFailed {
                 Text(tx("Loading weather…", "Cargando el clima…")).flyoutSecondary()
@@ -71,11 +85,13 @@ struct WeatherPane: View {
                     Link(tx("Weather data: Open-Meteo", "Datos: Open-Meteo"), destination: URL(string: "https://open-meteo.com/")!)
                     Text("·")
                     Link("CC BY 4.0", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
+                    Text("·")
+                    Link(tx("Places: GeoNames", "Ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
                 }
                 .font(.caption2).flyoutSecondary()
             }
         }
-        .onAppear { service.refreshIfDue(visible: true) }
+        .onAppear { service.refreshIfDue(visible: true, openingPanel: true) }
     }
 
     private func forecastRows(_ forecast: WeatherForecast, now: Date) -> some View {

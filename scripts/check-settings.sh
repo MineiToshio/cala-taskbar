@@ -65,7 +65,7 @@ all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
 if (len(direct), len(external), len(hidden), len(all_keys)) != (50, 6, 14, 70):
-    fail("expected 48 Settings keys, 5 elsewhere in the UI, and 14 internal keys")
+    fail("expected 70 keys: 50 in Settings, 6 elsewhere in the UI, and 14 internal")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 

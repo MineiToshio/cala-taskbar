@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import CoreLocation
 import Foundation
@@ -14,13 +15,14 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
     @Published private(set) var locating = false
     @Published private(set) var locationIssue: LocationIssue?
 
-    enum LocationIssue { case denied, unavailable }
+    enum LocationIssue { case denied, unavailable, timedOut }
 
     private let store = ConfigStore.shared
     private let session: URLSession = {
         let settings = URLSessionConfiguration.ephemeral
         settings.timeoutIntervalForRequest = 20
         settings.timeoutIntervalForResource = 30
+        settings.waitsForConnectivity = true
         settings.urlCache = nil
         settings.httpShouldSetCookies = false
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "macOS"
@@ -28,10 +30,11 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         return URLSession(configuration: settings)
     }()
     private var forecastTask: Task<Void, Never>?
-    private var nextRefresh = Date.distantPast
-    private var retryDelay: TimeInterval = 0
+    private var refreshPolicy = WeatherRefreshPolicy()
+    private var wakeObserver: NSObjectProtocol?
     private var manager: CLLocationManager?
     private var locationRequested = false
+    private var locationTimeout: Task<Void, Never>?
     private var cityNameTask: Task<Void, Never>?
 
     private var networkAllowed: Bool {
@@ -39,21 +42,29 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
     }
 
     func start() {
+        guard !enabled else { return }
         enabled = true
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshPolicy.reset() }
+        }
         updatePlace()
     }
 
     func stop() {
         enabled = false
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
         forecastTask?.cancel()
         forecastTask = nil
         cancelLocationLookup()
     }
 
-    func refreshIfDue(visible: Bool, now: Date = .now) {
+    func refreshIfDue(visible: Bool, openingPanel: Bool = false) {
         guard networkAllowed else { return }
         updatePlace()
-        guard visible, let place, forecastTask == nil, now >= nextRefresh,
+        guard visible, let place, forecastTask == nil, refreshPolicy.isDue(at: .now, openingPanel: openingPanel),
               let url = WeatherAPI.forecastURL(for: place) else { return }
         forecastTask = Task {
             defer { if !Task.isCancelled { forecastTask = nil } }
@@ -63,13 +74,11 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
                 guard !Task.isCancelled, networkAllowed, selectedPlace() == place else { return }
                 forecast = result
                 forecastFailed = false
-                retryDelay = 0
-                nextRefresh = Date().addingTimeInterval(45 * 60)
+                refreshPolicy.recordSuccess(at: .now)
             } catch {
                 guard !Task.isCancelled, networkAllowed, selectedPlace() == place else { return }
                 forecastFailed = true
-                retryDelay = min(max(60 * 60, retryDelay * 2), 6 * 60 * 60)
-                nextRefresh = Date().addingTimeInterval(retryDelay)
+                refreshPolicy.recordFailure(at: .now)
             }
         }
     }
@@ -106,6 +115,14 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         guard !locating, store.config.weatherDevicePlace == nil else { return }
         locating = true
         let manager = locationManager()
+        locationTimeout = Task {
+            do { try await Task.sleep(for: .seconds(15)) }
+            catch { return }
+            guard !Task.isCancelled, self.manager === manager, locating else { return }
+            cancelLocationLookup()
+            locationIssue = .timedOut
+            updatePlace()
+        }
         if manager.authorizationStatus == .notDetermined {
             manager.requestWhenInUseAuthorization()
         } else {
@@ -121,13 +138,11 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
 
     private func updatePlace() {
         let selected = selectedPlace()
-        guard place != selected else { return }
+        guard refreshPolicy.updateLocation(from: place, to: selected) else { return }
         forecastTask?.cancel()
         forecastTask = nil
         forecast = nil
         forecastFailed = false
-        retryDelay = 0
-        nextRefresh = .distantPast
         place = selected
     }
 
@@ -152,6 +167,8 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
     }
 
     private func cancelLocationLookup() {
+        locationTimeout?.cancel()
+        locationTimeout = nil
         manager?.delegate = nil
         manager?.stopUpdatingLocation()
         manager = nil
@@ -212,6 +229,8 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
                 guard !Task.isCancelled, networkAllowed else { return }
                 let name = await cityName(for: rounded)
                 guard !Task.isCancelled, networkAllowed, manager.authorizationStatus == .authorizedAlways else { return }
+                locationTimeout?.cancel()
+                locationTimeout = nil
                 store.config.weatherDevicePlace = name.flatMap {
                     WeatherPlace(name: $0, latitude: rounded.latitude, longitude: rounded.longitude)
                 } ?? rounded

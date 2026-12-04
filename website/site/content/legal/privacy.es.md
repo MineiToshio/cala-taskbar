@@ -1,12 +1,12 @@
 # Política de privacidad
 
-Vigente desde el 1 de diciembre de 2026.
+Vigente desde el 4 de diciembre de 2026.
 
 PandaTrack es el responsable del tratamiento de datos de la app y el sitio web de Cala. Puedes escribirnos a [hello@pandatrack.app](mailto:hello@pandatrack.app).
 
 ## Qué se queda en tu Mac
 
-La app Cala no recopila estadísticas de uso. Guarda tus ajustes en tu Mac y procesa allí la información de las ventanas, sus vistas previas y las lecturas del sistema y del disco. Cala usa el permiso de Ubicación de macOS para mostrar los nombres de las redes Wi-Fi cercanas. Desde Cala puedes conectarte a una red Wi-Fi o a un dispositivo Bluetooth enlazado.
+La app Cala no recopila estadísticas de uso. Guarda tus ajustes en tu Mac y procesa allí la información de las ventanas, sus vistas previas y las lecturas del sistema y del disco. Cala usa el permiso de Ubicación de macOS para mostrar los nombres de las redes Wi-Fi cercanas. Si activas **Usar mi ubicación** en Clima, Cala también solicita tu ubicación aproximada una vez para el pronóstico. Desde Cala puedes conectarte a una red Wi-Fi o a un dispositivo Bluetooth enlazado.
 
 ## Informes de problemas y fallos
 

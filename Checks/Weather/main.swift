@@ -53,7 +53,56 @@ expect("Missing daily values decode without discarding other days",
 expect("After local midnight the cached dates move with the forecast window",
        forecast.days(around: iso.date(from: "2026-11-02T06:00:00Z")!).count == 6)
 
+let partial = try JSONDecoder().decode(WeatherForecast.self, from: data(at: "Checks/Weather/open-meteo-null-current.json"))
+expect("Null current temperature, code and daylight keep the timestamp and all seven days",
+       partial.current.temperature == nil && partial.current.code == nil && partial.current.isDay == nil &&
+       partial.current.condition == .unknown && partial.readingTime == forecast.readingTime && partial.days.count == 7)
+
+let now = forecast.readingTime
+func after(_ seconds: TimeInterval) -> Date { now.addingTimeInterval(seconds) }
+var refresh = WeatherRefreshPolicy()
+expect("Weather starts due", refresh.isDue(at: now))
+refresh.recordFailure(at: now)
+expect("The first background retry is after two minutes",
+       refresh.retryDelay == 120 && !refresh.isDue(at: after(119)) && refresh.isDue(at: after(120)))
+expect("Reopening the forecast can retry after one minute",
+       !refresh.isDue(at: after(59), openingPanel: true) &&
+       refresh.isDue(at: after(60), openingPanel: true) && !refresh.isDue(at: after(60)))
+
+refresh.recordFailure(at: after(120))
+expect("A second failure doubles the delay and starts a fresh quiet period",
+       refresh.retryDelay == 240 && refresh.nextRefresh == after(360) &&
+       !refresh.isDue(at: after(179), openingPanel: true))
+for _ in 0..<6 { refresh.recordFailure(at: refresh.nextRefresh) }
+expect("Repeated failures cap the delay at one hour", refresh.retryDelay == 3600)
+
+let wake = refresh.nextRefresh.addingTimeInterval(-1800)
+refresh.reset()
+expect("Wake clears the backoff and makes the next visible refresh due immediately",
+       refresh.retryDelay == 0 && refresh.isDue(at: wake))
+refresh.recordFailure(at: wake)
+expect("The first failure after waking retries in two minutes", refresh.retryDelay == 120)
+
+let recovered = wake.addingTimeInterval(120)
+refresh.recordSuccess(at: recovered)
+expect("Success returns to the 45-minute schedule and closes the early retry",
+       refresh.retryDelay == 0 && !refresh.isDue(at: recovered.addingTimeInterval(60), openingPanel: true) &&
+       !refresh.isDue(at: recovered.addingTimeInterval(2699)) && refresh.isDue(at: recovered.addingTimeInterval(2700)))
+refresh.recordFailure(at: recovered.addingTimeInterval(2700))
+expect("A failure after a success starts the backoff at two minutes again", refresh.retryDelay == 120)
+
 let place = WeatherPlace(name: "Lima", latitude: -12.0464, longitude: -77.0428)!
+expect("Selecting a new forecast location resets its schedule",
+       refresh.updateLocation(from: nil, to: place) && refresh.isDue(at: now) && refresh.retryDelay == 0)
+refresh.recordSuccess(at: now)
+let previous = (location: place, unit: WeatherUnit.celsius)
+let updated = (location: previous.location, unit: WeatherUnit.fahrenheit)
+expect("Switching temperature units updates the label without scheduling another fetch",
+       !refresh.updateLocation(from: previous.location, to: updated.location) &&
+       refresh.nextRefresh == after(2700) && !refresh.isDue(at: after(60), openingPanel: true) &&
+       previous.unit.temperature(12, locale: english, separator: " ") == "12 °C" &&
+       updated.unit.temperature(12, locale: english, separator: " ") == "54 °F")
+
 let query = URLComponents(url: WeatherAPI.forecastURL(for: place)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
 expect("Forecast requests two-decimal coordinates, one past day, six forecast days and a local timezone",
        query.contains(URLQueryItem(name: "latitude", value: "-12.05")) &&

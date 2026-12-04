@@ -1,12 +1,12 @@
 # Privacy Policy
 
-Effective 1 December 2026.
+Effective 4 December 2026.
 
 PandaTrack is the data controller for the Cala app and website. Contact us at [hello@pandatrack.app](mailto:hello@pandatrack.app).
 
 ## What stays on your Mac
 
-The Cala app has no usage analytics. It stores your settings on your Mac and processes window information, window previews, system readings and disk readings locally. Cala uses macOS Location permission to show nearby Wi-Fi network names. You can use Cala to join a Wi-Fi network or connect a paired Bluetooth device.
+The Cala app has no usage analytics. It stores your settings on your Mac and processes window information, window previews, system readings and disk readings locally. Cala uses macOS Location permission to show nearby Wi-Fi network names. If you turn on **Use my location** in Weather, Cala also requests your approximate location once for the forecast. You can use Cala to join a Wi-Fi network or connect a paired Bluetooth device.
 
 ## Problem and crash reports
 

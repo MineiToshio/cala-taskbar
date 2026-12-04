@@ -3,6 +3,7 @@ import SwiftUI
 struct WeatherSettingsPane: View {
     @ObservedObject var store: ConfigStore
     @ObservedObject private var service = WeatherService.shared
+    @Environment(\.settingsSnapshot) private var snapshot
     @State private var query = ""
     @State private var searchID: UUID?
     @State private var results: [WeatherGeocoding.City] = []
@@ -12,6 +13,42 @@ struct WeatherSettingsPane: View {
 
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var usingLocation: Bool { service.locating || store.config.weatherDevicePlace != nil }
+
+    private var setupHint: String? {
+        let modules = snapshot?.modules ?? store.config.modules
+        if !modules.bar && !modules.tray {
+            return tx("Turn on the Taskbar and Tray in Settings to use Weather.",
+                      "Activa la Barra de tareas y la Bandeja en Ajustes para usar Clima.")
+        }
+        if !modules.bar {
+            return tx("Turn on the Taskbar in Settings to use Weather.", "Activa la Barra de tareas en Ajustes para usar Clima.")
+        }
+        if !modules.tray {
+            return tx("Turn on the Tray in Settings to use Weather.", "Activa la Bandeja en Ajustes para usar Clima.")
+        }
+        if store.config.place(trayWeather) == .hidden {
+            return tx("Move Weather to the bar or More in Tray settings to search for a city.",
+                      "Mueve Clima a la barra o a Más en los ajustes de Bandeja para buscar una ciudad.")
+        }
+        return nil
+    }
+
+    private func locationMessage(_ issue: WeatherService.LocationIssue) -> String {
+        switch issue {
+        case .denied:
+            tx("Location access is off. You can still choose a city.", "El acceso a la ubicación está desactivado. Puedes elegir una ciudad.")
+        case .unavailable:
+            tx("Couldn’t find your location. You can still choose a city.", "No se pudo obtener tu ubicación. Puedes elegir una ciudad.")
+        case .timedOut:
+            if let name = service.place?.name {
+                tx("Getting your location took too long. Using \(name) instead.",
+                   "La búsqueda de tu ubicación tardó demasiado. Se usará \(name).")
+            } else {
+                tx("Getting your location took too long. Choose a city for the forecast.",
+                   "La búsqueda de tu ubicación tardó demasiado. Elige una ciudad para ver el pronóstico.")
+            }
+        }
+    }
 
     var body: some View {
         Card {
@@ -50,15 +87,10 @@ struct WeatherSettingsPane: View {
             if service.locating {
                 Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…")).foregroundStyle(.secondary)
             } else if let issue = service.locationIssue {
-                Text(issue == .denied
-                     ? tx("Location access is off. You can still choose a city.", "El acceso a la ubicación está desactivado. Puedes elegir una ciudad.")
-                     : tx("Couldn’t find your location. You can still choose a city.", "No se pudo obtener tu ubicación. Puedes elegir una ciudad."))
-                    .foregroundStyle(.secondary)
+                Text(locationMessage(issue)).foregroundStyle(.secondary)
             }
-            if !service.enabled {
-                Text(tx("Move Weather to the bar or More in Tray settings to search for a city.",
-                        "Mueve Clima a la barra o a Más en los ajustes de Bandeja para buscar una ciudad."))
-                    .foregroundStyle(.secondary)
+            if let setupHint {
+                Text(setupHint).foregroundStyle(.secondary)
             }
             HStack {
                 TextField(tx("City name", "Nombre de la ciudad"), text: $query,

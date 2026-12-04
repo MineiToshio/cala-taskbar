@@ -9,12 +9,44 @@ enum WeatherUnit: String, Codable {
         self == .celsius ? celsius : celsius * 9 / 5 + 32
     }
 
-    func temperature(_ celsius: Double?, locale: Locale) -> String {
+    func temperature(_ celsius: Double?, locale: Locale, separator: String = "") -> String {
         guard let celsius else { return "—" }
         let value = convert(celsius).rounded()
         let number = (value == 0 ? 0 : value).formatted(.number.locale(locale).precision(.fractionLength(0)))
-        return number + symbol
+        return number + separator + symbol
     }
+}
+
+struct WeatherRefreshPolicy {
+    private(set) var nextRefresh = Date.distantPast
+    private(set) var retryDelay: TimeInterval = 0
+    private var lastFailure: Date?
+
+    func isDue(at now: Date, openingPanel: Bool = false) -> Bool {
+        if now >= nextRefresh { return true }
+        guard openingPanel, let lastFailure else { return false }
+        return now.timeIntervalSince(lastFailure) >= 60
+    }
+
+    mutating func recordSuccess(at now: Date) {
+        retryDelay = 0
+        lastFailure = nil
+        nextRefresh = now.addingTimeInterval(45 * 60)
+    }
+
+    mutating func recordFailure(at now: Date) {
+        retryDelay = min(max(2 * 60, retryDelay * 2), 60 * 60)
+        lastFailure = now
+        nextRefresh = now.addingTimeInterval(retryDelay)
+    }
+
+    mutating func updateLocation(from previous: WeatherPlace?, to selected: WeatherPlace?) -> Bool {
+        guard previous != selected else { return false }
+        reset()
+        return true
+    }
+
+    mutating func reset() { self = Self() }
 }
 
 enum WeatherCondition {
@@ -86,9 +118,9 @@ struct WeatherGeocoding: Decodable {
 struct WeatherForecast: Decodable {
     struct Current: Decodable {
         let time: String
-        let temperature: Double
-        let code: Int
-        let isDay: Int
+        let temperature: Double?
+        let code: Int?
+        let isDay: Int?
 
         enum CodingKeys: String, CodingKey {
             case time
