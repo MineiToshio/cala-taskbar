@@ -102,6 +102,10 @@ final class UsagePace {
         var help: String? = nil
         var warn: Bool { tone == .attention }
 
+        var spokenText: String {
+            [accessibilityText ?? text, detail].compactMap { $0 }.joined(separator: ". ")
+        }
+
         var measuredWidth: CGFloat {
             let font = NSFont.systemFont(ofSize: tone.fontSize, weight: tone.hasIcon ? .semibold : .regular)
             let measured = NSMutableAttributedString(string: text, attributes: [.font: font])
@@ -130,6 +134,21 @@ final class UsagePace {
     struct CachedForecast {
         let result: ForecastResult
         let calculatedAt: Date
+
+        /// Recheck at the next change in what the card can say about this exact reading.
+        var nextPresentationChange: Date? {
+            guard let timing = result.timing else { return nil }
+            let boundaries: [Date]
+            switch result.display {
+            case .range:
+                boundaries = timing.range.map { [$0.lowerBound, $0.upperBound] } ?? []
+            case .nearReset, .point:
+                boundaries = timing.nominal.map { [$0.date] } ?? []
+            default:
+                return nil
+            }
+            return boundaries.first { $0 > calculatedAt && $0 < timing.reset }
+        }
     }
 
     struct Entry {
@@ -197,6 +216,7 @@ final class UsagePace {
     private var refreshTimer: Timer?
     private var computing = false
     private var activeForecasts = Set<UUID>()
+    private var scheduledForecasts = Set<UUID>()
     private var sleeping = false
     private var refreshedAfter = Date.distantPast
 
@@ -252,6 +272,7 @@ final class UsagePace {
         bag.removeAll()
         refreshTimer?.invalidate()
         refreshTimer = nil
+        scheduledForecasts.removeAll()
         worker.async { self.legacyHistory?.save(now: Date(), force: true) }
         entries.removeAll()
         nextAllowed.removeAll()
@@ -357,6 +378,7 @@ final class UsagePace {
     private func refreshForecasts() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        scheduledForecasts.removeAll()
         guard let run, !sleeping, !computing else { return }
         let now = Date()
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -370,12 +392,19 @@ final class UsagePace {
                 return meterKey
             }
         })
-        let due = ready.filter { nextAllowed[$0] == nil }
+        let deadlines = ready.map { meter in
+            let throttle = nextAllowed[meter] ?? uptime
+            let boundary = entries[meter]?.cached?.nextPresentationChange
+            let presentation = boundary.map { uptime + $0.timeIntervalSince(now) } ?? throttle
+            return (meter: meter, deadline: min(throttle, presentation))
+        }
+        let due = deadlines.filter { $0.deadline <= uptime }.map(\.meter)
         guard !due.isEmpty else {
-            if let next = ready.compactMap({ nextAllowed[$0] }).min() {
+            if let next = deadlines.map(\.deadline).min() {
                 let timer = Timer(timeInterval: max(0.01, next - uptime), repeats: false) { [weak self] _ in
                     self?.refreshForecasts()
                 }
+                scheduledForecasts = Set(ready.compactMap { entries[$0]?.key.generation })
                 RunLoop.main.add(timer, forMode: .common)
                 refreshTimer = timer
             }
@@ -477,10 +506,9 @@ final class UsagePace {
         let exact = forecast(state, window, now: now)
         let carried = exact == nil ? forecast(state, window, now: now, display: true) : nil
         let calculating = entry.map {
-            matches($0, state, window, now: now) && (activeForecasts.contains($0.key.generation) || refreshTimer != nil)
+            matches($0, state, window, now: now)
+                && (activeForecasts.contains($0.key.generation) || scheduledForecasts.contains($0.key.generation))
         } ?? false
-        let cap = meter?.durationSeconds == 18_000 ? entry?.current.bindingWeekly : entry?.current.companion
-        let capConfirmed = cap.map { QuotaCapBand($0, at: now).nearLimit } ?? false
         let locale = Locale.current
         let clock = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: locale) ?? "HH"
         var calendar = Calendar.current
@@ -488,7 +516,7 @@ final class UsagePace {
         return Self.forecastLine(exact ?? (carried?.display == .remaining ? carried : nil),
                                  window: window, meter: meter, now: now, calendar: calendar,
                                  locale: locale, language: appLanguage, uses24HourClock: !clock.contains("a"),
-                                 pending: calculating, capConfirmed: capConfirmed)
+                                 pending: calculating)
     }
 
     /// Whether forecasts are computed for the meter at all: the 5-hour and weekly windows.
@@ -498,11 +526,11 @@ final class UsagePace {
 
     static func forecastLine(_ result: ForecastResult?, window: UsageWindow, meter: QuotaMeter?, now: Date,
                              calendar: Calendar, locale: Locale, language: String?, uses24HourClock: Bool,
-                             pending: Bool = false, capConfirmed: Bool = false) -> Line {
+                             pending: Bool = false) -> Line {
         let short = (meter?.durationSeconds ?? (window.presentationOrder.0 == 0 ? 18_000 : 604_800)) == 18_000
         let format = ForecastText(now: now, calendar: calendar, locale: locale, language: language,
                                   uses24HourClock: uses24HourClock, short: short)
-        return format.line(result, window: window, pending: pending, capConfirmed: capConfirmed)
+        return format.line(result, window: window, pending: pending)
     }
 
     private struct ForecastText {
@@ -515,7 +543,7 @@ final class UsagePace {
 
         func tx(_ en: String, _ es: String) -> String { calendarText(en, es, preferredLanguage: language) }
 
-        func line(_ result: ForecastResult?, window: UsageWindow, pending: Bool, capConfirmed: Bool) -> Line {
+        func line(_ result: ForecastResult?, window: UsageWindow, pending: Bool) -> Line {
             let unavailable = Line(text: tx("Not enough data yet", "Aún no hay datos suficientes"), tone: .quiet)
             let waiting = pending ? Line(text: tx("Calculating…", "Calculando…"), tone: .quiet) : unavailable
             if window.used == 100 || result?.display == .exhausted {
@@ -523,12 +551,7 @@ final class UsagePace {
             }
             guard let result else { return waiting }
             if result.hold == .capLimited {
-                let text = capConfirmed
-                    ? (short ? tx("Limited by the weekly quota", "Limitado por la cuota semanal")
-                             : tx("Limited by the 5-hour quota", "Limitado por la cuota de 5 horas"))
-                    : (short ? tx("Waiting for weekly quota data", "Faltan datos de la cuota semanal")
-                             : tx("Waiting for 5-hour quota data", "Faltan datos de la cuota de 5 horas"))
-                return Line(text: text, tone: .quiet)
+                return Line(text: capText(result.capEvidence), tone: .quiet)
             }
 
             let detail: String?
@@ -552,26 +575,22 @@ final class UsagePace {
             case .remaining:
                 return balance(result, window: window, estimate: estimate, detail: detail) ?? unavailable
             case .insufficient:
-                if let probability = result.exhaustProbability, probability < 0.2, timing?.nominal != nil {
-                    return balance(result, window: window, estimate: estimate, detail: nil) ?? unavailable
-                }
-                let replayRisk = (result.exhaustProbability ?? 0) >= 0.2 && result.hitWeeks >= 2 && result.effectiveWeeks >= 2
-                // A broad two-curve quick range can exceed the date-width ceiling. Require evidence
-                // of live days and cycle age before using even the non-temporal risk summary.
-                let broadQuickRange = result.readiness == .quick && result.learningDays >= 2
-                    && reset.timeIntervalSince(now) <= (short ? 3.5 : 144) * 3600
-                    && (range.map { $0.upperBound.timeIntervalSince($0.lowerBound) > (short ? 3 : 72) * 3600 } ?? false)
-                guard (replayRisk || broadQuickRange), let crossing = timing?.nominal?.date,
-                      now < crossing, crossing < reset else { return unavailable }
-                return fitted([tx("May run out before reset · timing uncertain", "Podría agotarse antes del reinicio · hora incierta"), summary],
-                              tone: .normal, detail: detail, accessible: summary + ". " + estimate)
+                return unavailable
+            case .riskWithoutTime:
+                guard now < reset else { return waiting }
+                let text = tx("You may hit the limit before reset · no date yet",
+                              "Podrías agotar la cuota antes del reinicio · aún sin fecha")
+                let compact = tx("May run out before reset · no date yet", "Podría agotarse antes del reinicio · sin fecha")
+                let accessible = summary + ". " + tx("There is not enough evidence for a date yet",
+                                                       "Aún faltan datos para estimar una fecha") + ". " + estimate
+                return fitted([text, compact], tone: .normal, detail: detail, accessible: accessible,
+                              help: timeHoldText(result.timeHold))
             case .nearReset:
                 guard reset > now else { return waiting }
                 let suffix = initial ? " · " + tx("early est.", "est. inicial") : ""
                 guard let date = timing?.nominal?.date else {
-                    let text = result.expectedUsed == 100
-                        ? tx("You'd hit the limit at reset", "Llegarías al límite al reiniciar")
-                        : tx("You'd reach reset with <1% left", "Llegarías al reinicio con <1 %")
+                    guard timing?.nominalHitsAtReset == true else { return unavailable }
+                    let text = tx("You'd hit the limit at reset", "Llegarías al límite al reiniciar")
                     return fitted([text + suffix, text], tone: .quiet, detail: detail, accessible: text + " · " + estimate)
                 }
                 guard now < date, date < reset else { return waiting }
@@ -611,10 +630,42 @@ final class UsagePace {
             let left = 100 - used
             let current = Int((100 - window.used).rounded())
             let rounded = left < 5 ? max(1, Int(left.rounded())) : Int((left / 5).rounded()) * 5
-            let figure = left < 1 || current == 0 ? "<1%" : "~\(min(current, rounded))%"
+            let belowOne = left < 1 || current == 0
+            let figure = belowOne ? tx("<1%", "<1 %") : "~\(min(current, rounded))%"
             let tail = " · " + estimate
-            let text = tx("\(figure) left at reset", "\(figure) restante al reinicio") + tail
-            return fitted([text], tone: .normal, detail: detail, accessible: text, figure: figure, qualifier: tail)
+            let balance = belowOne ? tx("You'd reach reset with \(figure) left", "Llegarías al reinicio con \(figure)")
+                : tx("\(figure) left at reset", "\(figure) restante al reinicio")
+            let text = balance + tail
+            let help = result.capEvidence == .blocked
+                ? tx("This quota is blocked until reset", "Esta cuota está bloqueada hasta el reinicio") : nil
+            return fitted([text], tone: .normal, detail: detail, accessible: text, help: help, figure: figure, qualifier: tail)
+        }
+
+        private func capText(_ evidence: ForecastCapEvidence?) -> String {
+            switch evidence {
+            case .blocked:
+                return short ? tx("Limited by the weekly quota", "Limitado por la cuota semanal")
+                    : tx("Limited by the 5-hour quota", "Limitado por la cuota de 5 horas")
+            case .nearLimit:
+                return short ? tx("Weekly quota is near its limit", "La cuota semanal está cerca del límite")
+                    : tx("5-hour quota is near its limit", "La cuota de 5 horas está cerca del límite")
+            case .missing, nil:
+                return short ? tx("Waiting for weekly quota data", "Faltan datos de la cuota semanal")
+                    : tx("Waiting for 5-hour quota data", "Faltan datos de la cuota de 5 horas")
+            }
+        }
+
+        private func timeHoldText(_ hold: ForecastTimeHold?) -> String? {
+            switch hold {
+            case .quickSpan, .quickDirect, .quickDays, .profileSupport, .replaySupport:
+                return tx("More readings are needed to estimate when", "Hacen falta más lecturas para estimar cuándo")
+            case .quickDebit, .quickPersistence:
+                return tx("More sustained use is needed to estimate when", "Hace falta observar un uso más sostenido para estimar cuándo")
+            case .scenarioAgreement, .wideRange:
+                return tx("The estimates differ too much to show a time", "Las estimaciones difieren demasiado para mostrar una hora")
+            case .profileOnly, .unresolvedRisk, nil:
+                return nil
+            }
         }
 
         private func rangeLine(_ range: ClosedRange<Date>, reset: Date, result: ForecastResult,
@@ -627,10 +678,14 @@ final class UsagePace {
             let tone: Line.Tone = result.confidence == .learned
                 && reset.timeIntervalSince(range.upperBound) > (short ? 900 : 3600) ? .attention : .normal
             let summary = tx("You may hit the limit before reset", "Podrías agotar la cuota antes del reinicio")
-            let fullMargin = marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(range.lowerBound))
-            let accessible = summary + ". " + interval(range) + " · \(fullMargin) "
-                + tx("before reset", "antes del reinicio") + " · " + estimate
-            let description = help(accessible, result: result, reset: reset, includeInterval: false)
+            let beforeReset = tx("before reset", "antes del reinicio")
+            let endOffset = hasOffsetChange(range)
+            let end = clock(range.upperBound, day: .full, offset: endOffset)
+            let spokenInterval = inside ? tx("May run out by \(end)", "Podría agotarse de aquí a \(end)") : interval(range)
+            let accessible = (inside ? "" : summary + ". ") + spokenInterval + " · \(margin) \(beforeReset) · " + estimate
+            let originalMargin = marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(range.lowerBound))
+            let original = interval(range) + " · \(originalMargin) \(beforeReset) · " + estimate
+            let description = help(original, result: result, reset: reset, includeInterval: false)
             let before = tx("before reset", "antes")
             let lower = roundedLabel(range.lowerBound, rule: .down, reset: reset)
             let upper = roundedLabel(range.upperBound, rule: .up, reset: reset)
@@ -650,17 +705,19 @@ final class UsagePace {
                     if lower == upper {
                         candidates = [tx("Around \(a)", "En torno a \(a)") + " · \(margin) \(before)" + suffix]
                     } else if lower < upper {
-                        let full = tx("May run out between \(a) and \(end)", "Podría agotarse entre \(a) y \(end)") + " · \(margin) \(before)"
-                        let shorter = tx("May run out between \(a) and \(end)", "Podría agotarse entre \(a) y \(end)")
-                            + " · \(margin) " + tx("early", "antes")
-                        let compact = "\(a)–\(end) · \(margin) " + tx("early", "antes")
+                        let phrase = tx("May run out between \(a) and \(end)", "Podría agotarse entre \(a) y \(end)")
+                        let full = "\(phrase) · \(margin) \(beforeReset)"
+                        let shorter = "\(phrase) · \(margin) \(before)"
+                        let dates = "\(a)–\(end)"
+                        let conditional = tx("May run out \(dates)", "Podría agotarse \(dates)") + " · \(margin) \(before)"
+                        let compact = "\(dates) · \(margin) " + tx("early", "antes")
                         let numericA = clock(lower, day: hideDay ? .none : .numeric, compact: true, offset: offset)
                         let numericB = clock(upper, day: calendar.isDate(lower, inSameDayAs: upper) ? .none : .numeric,
                                              compact: true, offset: offset)
                         let numeric = "\(numericA)–\(numericB)·\(marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(earliest), compact: true)) "
                             + tx("early", "antes")
-                        candidates = [full + suffix, shorter + suffix, compact + suffix, numeric + (confidence ? " · est." : ""),
-                                      full, shorter, compact, (confidence ? "≈" : "") + numeric]
+                        candidates = [full + suffix, shorter + suffix, conditional + suffix, full, shorter, conditional,
+                                      compact + suffix, numeric + (confidence ? " · est." : ""), compact, numeric]
                     }
                 }
             }
@@ -680,7 +737,7 @@ final class UsagePace {
         }
 
         private func help(_ description: String, result: ForecastResult, reset: Date, includeInterval: Bool = true) -> String {
-            var parts = [description]
+            var parts = description.isEmpty ? [] : [description]
             if let timing = result.timing {
                 if includeInterval, let range = timing.range { parts.append(interval(range)) }
                 switch timing.rangeSource {
@@ -877,16 +934,14 @@ final class UsagePace {
     }
 
     static func predictiveCrossing(_ result: ForecastResult, meter: QuotaMeter, reset: Date, now: Date) -> Date? {
-        // Keep the established robust learned alert even when the card presents a range.
-        // Quick warnings and initial scenarios are diagnostic or visual signals only.
-        guard result.confidence == .learned, result.display != .nearReset,
-              result.display == .point || result.readiness == .likely,
-              let timing = result.timing, let crossing = timing.nominal, let range = timing.range else { return nil }
-        let end = min(reset, timing.reset)
+        // The learned alert has its own evidence gate and can coexist with a range on the card.
+        guard result.confidence == .learned, result.readiness == .likely, result.display != .nearReset,
+              let eta = result.eta, let range = result.etaRange else { return nil }
+        let end = min(reset, result.timing?.reset ?? reset)
         let nearBand = meter.durationSeconds == 18_000 ? 900.0 : 3600.0
-        guard now < crossing.date, crossing.date.timeIntervalSince(now) <= 3600, crossing.date < end,
+        guard now < eta, eta.timeIntervalSince(now) <= 3600, eta < end,
               end.timeIntervalSince(range.upperBound) > nearBand else { return nil }
-        return crossing.date
+        return eta
     }
 
     private func predictiveETA(_ state: UsageState, _ window: UsageWindow, now: Date) -> Date? {

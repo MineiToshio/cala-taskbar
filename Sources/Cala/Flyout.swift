@@ -858,7 +858,7 @@ struct UsagePane: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityValue(
                     tx("\(remaining)% left", "\(remaining)% restante")
-                    + (forecastLine.map { ". " + ($0.accessibilityText ?? $0.text) + ($0.detail.map { ". " + $0 } ?? "") } ?? "")
+                    + (forecastLine.map { ". " + $0.spokenText } ?? "")
                 )
                 .accessibilityHint(forecastLine?.help ?? "")
             }

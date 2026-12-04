@@ -471,11 +471,13 @@ do {
 
     func forecast(_ display: ForecastDisplay, readiness: ForecastReadiness = .provisional,
                   confidence: ForecastConfidence = .initial, expected: Double? = 100, days: Int = 0,
-                  reset: Date = .distantFuture, nominal: Date? = nil, range: ClosedRange<Date>? = nil) -> ForecastResult {
+                  reset: Date = .distantFuture, nominal: Date? = nil, range: ClosedRange<Date>? = nil,
+                  hitsAtReset: Bool = false) -> ForecastResult {
         let crossing = nominal.map { ForecastCrossing(date: $0, secondsBeforeReset: reset.timeIntervalSince($0)) }
         let timing = ForecastTiming(reset: reset, nominal: crossing,
                                     conservative: range.map { .init(date: $0.upperBound, secondsBeforeReset: reset.timeIntervalSince($0.upperBound)) },
-                                    range: range, rangeSource: range.map { _ in confidence == .learned ? .historicalPaths : .scenarios })
+                                    range: range, rangeSource: range.map { _ in confidence == .learned ? .historicalPaths : .scenarios },
+                                    nominalHitsAtReset: hitsAtReset)
         return .init(expectedUsed: expected, readiness: readiness, hitWeeks: 0, effectiveWeeks: 0,
                      learningDays: days, confidence: confidence, display: display, timing: timing)
     }
@@ -483,11 +485,11 @@ do {
     var widthFailures: [String] = []
     func line(_ result: ForecastResult?, _ window: UsageWindow, language: String, at now: Date = cut,
               meter: QuotaMeter? = nil, calendar: Calendar? = nil, clock24: Bool = true,
-              pending: Bool = false, capConfirmed: Bool = false) -> UsagePace.Line {
+              pending: Bool = false) -> UsagePace.Line {
         let row = UsagePace.forecastLine(result, window: window, meter: meter ?? weekly, now: now,
                                          calendar: calendar ?? lima,
                                          locale: Locale(identifier: language == "es" ? "en_US" : "es_PE"),
-                                         language: language, uses24HourClock: clock24, pending: pending, capConfirmed: capConfirmed)
+                                         language: language, uses24HourClock: clock24, pending: pending)
         let detailWidth = (row.detail as NSString?)?.size(withAttributes: [.font: NSFont.systemFont(ofSize: 9.5)]).width ?? 0
         if row.measuredWidth > row.tone.textBudget || detailWidth > 316 { widthFailures.append(row.text) }
         return row
@@ -498,6 +500,11 @@ do {
                                 nominal: claudeDates.lowerBound, range: claudeDates)
     let codexDate = date("2026-12-10T14:29:22Z")
     let codexResult = forecast(.nearReset, reset: codexReset, nominal: codexDate)
+    var riskOnly = forecast(.riskWithoutTime, reset: claudeReset, nominal: claudeDates.lowerBound, range: claudeDates)
+    riskOnly.timeHold = .scenarioAgreement
+    var uncertain = riskOnly
+    uncertain.display = .insufficient
+    uncertain.timeHold = .unresolvedRisk
     let nearTexts = [
         ("es", true, "Podría agotarse jue 09:29 · ~5 min antes", "~1 h antes"),
         ("en", false, "May run out Thu 9:29 AM · ~5 min before reset", "~1 h before reset")
@@ -514,13 +521,17 @@ do {
                line(codexResult, codex, language: language, at: codexDate).tone == .quiet
                && line(codexResult, codex, language: language, at: codexDate, pending: true).text
                   == calendarText("Calculating…", "Calculando…", preferredLanguage: language))
-        let noHit = forecast(.nearReset, expected: 99.6, reset: codexReset)
-        let atReset = forecast(.nearReset, reset: codexReset)
-        expect("Near-reset balance and exact exhaustion have distinct text (\(language))",
-               line(noHit, codex, language: language).text.contains("<1")
-               && line(atReset, codex, language: language).text.hasPrefix(calendarText("You'd hit the limit at reset",
-                                                                                      "Llegarías al límite al reiniciar",
-                                                                                      preferredLanguage: language)))
+        let atReset = forecast(.nearReset, reset: codexReset, hitsAtReset: true)
+        let exact = calendarText("You'd hit the limit at reset", "Llegarías al límite al reiniciar", preferredLanguage: language)
+        let belowOne = calendarText("You'd reach reset with <1% left", "Llegarías al reinicio con <1 %", preferredLanguage: language)
+        expect("Only the exact-hit flag shows an arrival at reset (\(language))",
+               line(atReset, codex, language: language).text.hasPrefix(exact)
+               && !line(forecast(.nearReset, reset: codexReset), codex, language: language).text.hasPrefix(exact))
+        for used in [99.5, 99.99] {
+            let noHit = forecast(.remaining, expected: used, reset: codexReset)
+            expect("A projected positive sub-percent balance retains its own copy at \(used)% (\(language))",
+                   line(noHit, codex, language: language).text.hasPrefix(belowOne))
+        }
     }
 
     for language in ["es", "en"] {
@@ -530,15 +541,28 @@ do {
                row.tone == .normal && claude.used == 61 && row.text.contains(spanish ? "lun 7 dic" : "Mon Dec 7")
                && row.text.contains("09:00") && row.text.contains("18:15") && row.text.contains("~9–18 h")
                && row.detail == (spanish ? "Aún aprendiendo · 7 de 14 días con datos" : "Still learning · 7 of 14 days with data")
-               && row.accessibilityText?.contains(spanish ? "Podrías agotar la cuota antes del reinicio" : "You may hit the limit before reset") == true
+               && row.spokenText.contains(spanish ? "Podrías agotar la cuota antes del reinicio" : "You may hit the limit before reset")
+               && row.spokenText.contains(row.detail ?? "")
+               && row.help?.contains(spanish ? "dos escenarios" : "two usage scenarios") == true
+               && row.help?.contains("09:00") == true && row.help?.contains("18:07") == true
                && UsagePace.predictiveCrossing(claudeResult, meter: weekly, reset: claudeReset, now: cut) == nil)
         let twelve = line(claudeResult, claude, language: language, clock24: false)
         expect("12-hour clock and UI-language meridiem (\(language)): \(twelve.text)",
                twelve.text.contains("9:00") && twelve.text.contains("6:15")
                && twelve.accessibilityText?.filter { !$0.isWhitespace }.contains(spanish ? "p.m." : "PM") == true)
         let inside = line(claudeResult, claude, language: language, at: claudeDates.lowerBound.addingTimeInterval(60))
-        expect("An open range keeps its future end (\(language)): \(inside.text)",
-               inside.text.contains("18:15") && !inside.text.contains("09:00"))
+        expect("An open range keeps its future end in the row and spoken value (\(language)): \(inside.text)",
+               inside.text.contains("18:15") && !inside.text.contains("09:00")
+               && inside.spokenText.contains(spanish ? "de aquí a" : "run out by")
+               && !inside.spokenText.contains("09:00") && inside.help?.contains("09:00") == true)
+        let risk = line(riskOnly, claude, language: language)
+        let noRisk = line(uncertain, claude, language: language)
+        expect("Engine risk without a date stays distinct from insufficient evidence (\(language)): \(risk.text)",
+               risk.tone == .normal && risk.text.contains(spanish ? "sin fecha" : "no date yet")
+               && !risk.text.contains("09:00") && !risk.spokenText.contains("09:00")
+               && risk.help?.contains(spanish ? "difieren" : "differ") == true
+               && noRisk.tone == .quiet && noRisk.text == (spanish ? "Aún no hay datos suficientes" : "Not enough data yet")
+               && UsagePace.predictiveCrossing(riskOnly, meter: weekly, reset: claudeReset, now: cut) == nil)
         expect("An expired range shows insufficient data (\(language))",
                line(claudeResult, claude, language: language, at: claudeDates.upperBound).text
                == (spanish ? "Aún no hay datos suficientes" : "Not enough data yet"))
@@ -572,10 +596,22 @@ do {
         expect("No valid clock minute uses a relative expression (\(language))",
                line(close, subWindow, language: language, at: subNow).text.contains(spanish ? "menos de 1 min" : "less than 1 min"))
 
-        let waiting = line(UsageForecast.capLimited, shortWindow, language: language, meter: short)
-        let limited = line(UsageForecast.capLimited, shortWindow, language: language, meter: short, capConfirmed: true)
-        expect("Companion data and confirmed cap have different copy (\(language))",
+        var lowRisk = forecast(.remaining, expected: 80, reset: claudeReset, nominal: claudeDates.lowerBound)
+        lowRisk.exhaustProbability = 0.01
+        expect("A nominal crossing from a rare replay keeps the engine's projected balance (\(language))",
+               line(lowRisk, claude, language: language).figure == "~20%")
+        var blocked = forecast(.remaining, expected: shortWindow.used, reset: shortReset)
+        blocked.capEvidence = .blocked
+        let noDebit = line(blocked, shortWindow, language: language, at: midnight, meter: short)
+        expect("A hard block through reset preserves the balance and explains the block (\(language))",
+               noDebit.figure == "~40%" && noDebit.help == (spanish ? "Esta cuota está bloqueada hasta el reinicio"
+                                                                     : "This quota is blocked until reset"))
+        let waiting = line(UsageForecast.capLimited(.missing), shortWindow, language: language, meter: short)
+        let closeCap = line(UsageForecast.capLimited(.nearLimit), shortWindow, language: language, meter: short)
+        let limited = line(UsageForecast.capLimited(.blocked), shortWindow, language: language, meter: short)
+        expect("Missing, near and blocked companion evidence have distinct copy (\(language))",
                waiting.text == (spanish ? "Faltan datos de la cuota semanal" : "Waiting for weekly quota data")
+               && closeCap.text == (spanish ? "La cuota semanal está cerca del límite" : "Weekly quota is near its limit")
                && limited.text == (spanish ? "Limitado por la cuota semanal" : "Limited by the weekly quota"))
     }
 
@@ -623,31 +659,25 @@ do {
         }
     }
 
-    // Positive 5-hour case through the engine on both sides of midnight. A prior
-    // live session supplies the other day even when the current session stays on one date.
+    // Same rapid 5-hour evidence, with and without crossing midnight in the current cycle.
     for start in [date("2026-11-23T14:00:00Z"), date("2026-11-24T04:00:00Z")] {
         let series = QuotaSeries(provider: .claude, profile: .init(rawValue: "short-fixture"), plan: "max",
                                  meter: short, timeZoneID: lima.timeZone.identifier)
         let reset = start.addingTimeInterval(5 * hour)
-        let at = start.addingTimeInterval(1.5 * hour)
-        let previous = start.addingTimeInterval(-day)
-        let earlyCycle = QuotaCycle(reset: previous.addingTimeInterval(5 * hour), segmentStart: previous)
+        let at = start.addingTimeInterval(2 * hour)
         let cycle = QuotaCycle(reset: reset, segmentStart: start)
-        let prior = QuotaObservation(series: series, date: previous.addingTimeInterval(1799), used: 0,
-                                     reset: earlyCycle.reset, source: .api, companion: .absent, bindingWeekly: .absent)
-        var rows = [QuotaBucket(series: series, cycle: earlyCycle, start: previous, deltaHundredths: 0,
-                                coveredSeconds: 1800, quietSeconds: 0, flags: [], latest: .init(prior))]
-        for index in 0..<3 {
+        var rows: [QuotaBucket] = []
+        for index in 0..<4 {
             let bucketStart = start.addingTimeInterval(Double(index) * 1800)
             let observation = QuotaObservation(series: series, date: bucketStart.addingTimeInterval(1799),
-                                               used: Double(30 + 20 * index), reset: reset, source: .api,
+                                               used: 27.5 + 17.5 * Double(index), reset: reset, source: .api,
                                                companion: .absent, bindingWeekly: .absent)
-            rows.append(.init(series: series, cycle: cycle, start: bucketStart, deltaHundredths: 2000,
+            rows.append(.init(series: series, cycle: cycle, start: bucketStart, deltaHundredths: 1750,
                               coveredSeconds: 1800, quietSeconds: 0, flags: [], latest: .init(observation)))
         }
-        let current = QuotaObservation(series: series, date: at, used: 70, reset: reset, source: .api,
+        let current = QuotaObservation(series: series, date: at, used: 80, reset: reset, source: .api,
                                        companion: .absent, bindingWeekly: .absent)
-        let window = UsageWindow(id: "session", title: "Session", used: 70, resetsAt: reset, durationMinutes: 300)
+        let window = UsageWindow(id: "session", title: "Session", used: 80, resetsAt: reset, durationMinutes: 300)
         let result = UsageForecast().forecast(snapshot: .init(buckets: rows), current: current, calendar: lima, now: at)
         for language in ["es", "en"] {
             let row = line(result, window, language: language, at: at, meter: short)
@@ -672,15 +702,30 @@ do {
 
     let lower = cut.addingTimeInterval(3599)
     let alertRange = lower...lower.addingTimeInterval(5 * hour)
-    for display in [ForecastDisplay.range, .point, .nearReset] {
-        var alert = forecast(display, readiness: .likely, confidence: .learned,
-                             reset: claudeReset, nominal: lower, range: alertRange)
-        expect("Learned alert eligibility is independent of a point or range row (\(display))",
+    for display in [ForecastDisplay.range, .point, .nearReset, .riskWithoutTime] {
+        var alert = forecast(display, readiness: .likely, confidence: .learned, reset: claudeReset,
+                             nominal: cut.addingTimeInterval(5 * hour), range: alertRange)
+        alert.eta = lower
+        alert.etaRange = alertRange
+        expect("The independent learned ETA drives alerts (\(display))",
                (UsagePace.predictiveCrossing(alert, meter: weekly, reset: claudeReset, now: cut) == lower) == (display != .nearReset))
-        alert.timing = forecast(display, reset: claudeReset, nominal: cut.addingTimeInterval(3601), range: alertRange).timing
+        alert.eta = cut.addingTimeInterval(3601)
         expect("No predicted alert over one hour away (\(display))",
                UsagePace.predictiveCrossing(alert, meter: weekly, reset: claudeReset, now: cut) == nil)
+        alert.eta = lower
+        alert.etaRange = nil
+        expect("A visual forecast alone supplies no alert evidence (\(display))",
+               UsagePace.predictiveCrossing(alert, meter: weekly, reset: claudeReset, now: cut) == nil)
     }
+
+    let before = UsagePace.CachedForecast(result: claudeResult, calculatedAt: cut)
+    let inside = UsagePace.CachedForecast(result: claudeResult, calculatedAt: claudeDates.lowerBound)
+    let after = UsagePace.CachedForecast(result: claudeResult, calculatedAt: claudeDates.upperBound)
+    expect("The refresh scheduler revisits both range boundaries once",
+           before.nextPresentationChange == claudeDates.lowerBound && inside.nextPresentationChange == claudeDates.upperBound
+           && after.nextPresentationChange == nil)
+    let nearBoundary = UsagePace.CachedForecast(result: codexResult, calculatedAt: cut)
+    expect("The refresh scheduler revisits the near-reset crossing", nearBoundary.nextPresentationChange == codexDate)
 
     func render(_ line: UsagePace.Line, to output: URL? = nil) throws -> CGFloat {
         try MainActor.assumeIsolated {
@@ -710,6 +755,16 @@ do {
     let singleRowHeight = try render(plain)
     let offscreenHeight = try render(offscreen)
     expect("SwiftUI offscreen keeps a two-date 12-hour forecast on one line", offscreenHeight == singleRowHeight)
+
+    if let output = ProcessInfo.processInfo.environment["CALA_FORECAST_SHOTS"] {
+        for (name, result) in [("riskwithouttime", riskOnly), ("insufficient", uncertain)] {
+            let row = line(result, claude, language: "es")
+            let destination = URL(fileURLWithPath: output).appendingPathComponent("shot-\(name).png")
+            let height = try render(row, to: destination)
+            let baseline = try render(.init(text: "Una línea", tone: row.tone))
+            expect("SwiftUI \(name) fits one forecast row", height == baseline && row.measuredWidth <= row.tone.textBudget)
+        }
+    }
 
     // Optional local replay. The ordinary check uses the result fixtures above. The replay reads
     // the frozen diagnostic cache and opens a temporary copy of its maintenance-capable history.
@@ -896,6 +951,31 @@ do {
     expect("A reading whose reset wobbles by a second keeps the result visible while it recomputes",
            state.orderedWindows.first.flatMap { pace.line(state, $0, now: clock)?.text } == "~70% left at reset · quick estimate"
            && pace.throttled(.codex, meter))
+
+    if let currentKey = pace.entry(.codex, meter)?.key {
+        let starts = clock.addingTimeInterval(60)
+        let ends = clock.addingTimeInterval(120)
+        let temporal = ForecastResult(expectedUsed: 100, readiness: .quick, hitWeeks: 0, effectiveWeeks: 0,
+                                      confidence: .initial, display: .range,
+                                      timing: .init(reset: resetAt, nominal: nil, conservative: nil,
+                                                    range: starts...ends, rangeSource: .scenarios))
+        let currentWindow = state.orderedWindows[0]
+        pace.record(.init(result: temporal, calculatedAt: clock), for: currentKey, started: ProcessInfo.processInfo.systemUptime)
+        expect("A fresh unchanged reading keeps the end after a range starts",
+               pace.line(state, currentWindow, now: starts)?.spokenText.contains("May run out by") == true)
+        expect("An expired range without work drops its time, and a stale reading uses age",
+               pace.line(state, currentWindow, now: ends)?.text == "Not enough data yet"
+               && pace.line(state, currentWindow, now: clock.addingTimeInterval(1800)) == nil)
+        var updated = state
+        let newer = reading(12, reset: resetAt, at: clock.addingTimeInterval(-20))
+        updated.acceptReading(newer, original: nil)
+        pace.apply(.observations(observations(newer)))
+        expect("A new live reading does not carry a previous reading's time",
+               pace.line(updated, updated.orderedWindows[0], now: clock)?.text == "Not enough data yet")
+        if let updatedKey = pace.entry(.codex, meter)?.key {
+            pace.record(.init(result: shown, calculatedAt: clock), for: updatedKey, started: ProcessInfo.processInfo.systemUptime)
+        }
+    }
 
     let claudeSeries = QuotaSeries(provider: .claude, profile: QuotaProfileID(rawValue: "coordinator"), plan: "max",
                                    meter: meter, timeZoneID: zone)
