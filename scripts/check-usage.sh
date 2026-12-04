@@ -13,6 +13,6 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-usage" \
     Sources/Cala/{Usage,UsageResets,UsagePace,UsageWindow,UsageJSON,UsagePaceHistory,UsageForecastTypes,UsageQuotaHistory,UsageCodexBackfill,Zstd,UsageForecast}.swift \
-    Sources/Cala/{CalendarText,AppPaths,Config,ClaudeStatusLine,ModulePlan}.swift \
+    Sources/Cala/{CalendarText,AppPaths,Config,WeatherCore,ClaudeStatusLine,ModulePlan}.swift \
     Checks/UsagePace/{main,Resets}.swift
 "$out/cala-usage" "$out"

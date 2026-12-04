@@ -6,6 +6,7 @@ import Foundation
 // Tray item ids. One home for all of them so the plan below can be checked without AppKit.
 let trayKB = "__t_kb", trayWifi = "__t_wifi", trayBT = "__t_bt", trayBright = "__t_bright", trayVol = "__t_vol"
 let trayUsage = "__t_usage_combined", traySystem = "__t_system", trayDisk = "__t_disk"
+let trayWeather = "__t_weather"
 let trayDocker = "__t_docker", trayServers = "__t_servers", trayProjects = "__t_projects", trayMail = "__t_mail", trayTasks = "__t_tasks"
 let trayBatt = "__t_batt", trayUser = "__t_user", trayDownloads = "__t_downloads", trayTrash = "__t_trash"
 let trayClock = "__t_clock", trayJoin = "__t_join", trayMore = "__t_more"
@@ -22,6 +23,8 @@ enum TrayService: String, CaseIterable {
     case system
     /// The folder-size scan of the Disk panel.
     case disk
+    /// Open-Meteo conditions and the local forecast.
+    case weather
     /// Docker engine discovery, event stream and reconnect watcher.
     case docker
     /// The libproc scan of listening ports for the Local servers panel.
@@ -43,6 +46,7 @@ enum TrayService: String, CaseIterable {
         case .power: return [trayBatt]
         case .system: return [traySystem]
         case .disk: return [trayDisk]
+        case .weather: return [trayWeather]
         case .docker: return [trayDocker]
         case .servers: return [trayServers]
         case .projects: return [trayProjects]

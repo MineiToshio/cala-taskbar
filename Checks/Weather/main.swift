@@ -1,0 +1,81 @@
+import Foundation
+
+func expect(_ name: String, _ success: Bool) {
+    guard success else { fatalError("FAIL \(name)") }
+    print("PASS \(name)")
+}
+
+let symbols: [([Int], String, String)] = [
+    ([0], "sun.max.fill", "moon.stars.fill"),
+    ([1, 2], "cloud.sun.fill", "cloud.moon.fill"),
+    ([3], "cloud.fill", "cloud.fill"),
+    ([45, 48], "cloud.fog.fill", "cloud.fog.fill"),
+    ([51, 53, 55, 56, 57], "cloud.drizzle.fill", "cloud.drizzle.fill"),
+    ([61, 63, 65, 66, 67, 80, 81, 82], "cloud.rain.fill", "cloud.rain.fill"),
+    ([71, 73, 75, 77, 85, 86], "cloud.snow.fill", "cloud.snow.fill"),
+    ([95, 96, 99], "cloud.bolt.rain.fill", "cloud.bolt.rain.fill"),
+]
+for (codes, day, night) in symbols {
+    expect("WMO \(codes) maps to \(day) / \(night)", codes.allSatisfy {
+        let condition = WeatherCondition(code: $0)
+        return condition.symbol() == day && condition.symbol(isDay: false) == night
+    })
+}
+expect("Unknown or missing codes have a neutral symbol",
+       WeatherCondition(code: 100).symbol() == "thermometer" && WeatherCondition(code: nil).symbol() == "thermometer")
+
+let english = Locale(identifier: "en")
+expect("Temperatures convert locally from Celsius",
+       WeatherUnit.celsius.convert(12.5) == 12.5 && WeatherUnit.fahrenheit.convert(0) == 32 &&
+       WeatherUnit.fahrenheit.convert(-40) == -40 && WeatherUnit.fahrenheit.convert(100) == 212)
+expect("Conversion precedes display rounding and units appear in the label",
+       WeatherUnit.celsius.temperature(-0.1, locale: english) == "0°C" &&
+       WeatherUnit.fahrenheit.temperature(10.5, locale: english) == "51°F" &&
+       WeatherUnit.celsius.temperature(nil, locale: english) == "—")
+
+func data(at path: String) throws -> Data { try Data(contentsOf: URL(fileURLWithPath: path)) }
+
+let forecast = try JSONDecoder().decode(WeatherForecast.self, from: data(at: "Checks/Weather/open-meteo.json"))
+let days = forecast.days(around: forecast.readingTime)
+let iso = ISO8601DateFormatter()
+expect("Current reading uses the city’s timezone across the DST change and UTC midnight",
+       forecast.timezone.identifier == "America/New_York" &&
+       forecast.readingTime == iso.date(from: "2026-11-02T03:15:00Z") &&
+       forecast.current.temperature == 10.5 && forecast.current.isDay == 0 &&
+       forecast.current.condition.symbol(isDay: false) == "cloud.moon.fill")
+expect("Forecast includes yesterday’s estimate, today, and five future days in the city’s timezone",
+       days.count == 7 && days.first?.date == iso.date(from: "2026-10-31T04:00:00Z") &&
+       days.first?.minimum == 6.2 && days.first?.maximum == 15.9 &&
+       days[1].date == iso.date(from: "2026-11-01T04:00:00Z") &&
+       days.last?.date == iso.date(from: "2026-11-06T05:00:00Z"))
+expect("Missing daily values decode without discarding other days",
+       days.last?.minimum == nil && days.last?.maximum == nil && days.last?.condition == .unknown)
+expect("After local midnight the cached dates move with the forecast window",
+       forecast.days(around: iso.date(from: "2026-11-02T06:00:00Z")!).count == 6)
+
+let place = WeatherPlace(name: "Lima", latitude: -12.0464, longitude: -77.0428)!
+let query = URLComponents(url: WeatherAPI.forecastURL(for: place)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+expect("Forecast requests two-decimal coordinates, one past day, six forecast days and a local timezone",
+       query.contains(URLQueryItem(name: "latitude", value: "-12.05")) &&
+       query.contains(URLQueryItem(name: "longitude", value: "-77.04")) &&
+       query.contains(URLQueryItem(name: "past_days", value: "1")) &&
+       query.contains(URLQueryItem(name: "forecast_days", value: "6")) &&
+       query.contains(URLQueryItem(name: "timezone", value: "auto")))
+let search = URLComponents(url: WeatherAPI.geocodingURL(query: "León & Oeste", language: "es")!,
+                           resolvingAgainstBaseURL: false)?.queryItems ?? []
+expect("City search preserves its text and language as separate query parameters",
+       search.contains(URLQueryItem(name: "name", value: "León & Oeste")) &&
+       search.contains(URLQueryItem(name: "language", value: "es")))
+let noCities = try JSONDecoder().decode(WeatherGeocoding.self, from: Data("{}".utf8))
+expect("A geocoding response with no results decodes", noCities.results == nil)
+
+if CommandLine.arguments.count == 3 {
+    let liveForecast = try JSONDecoder().decode(WeatherForecast.self, from: data(at: CommandLine.arguments[1]))
+    let liveDays = liveForecast.days(around: liveForecast.readingTime)
+    expect("Live Open-Meteo forecast · \(liveDays.count) days · \(liveForecast.timezone.identifier)",
+           liveDays.count == 7 && liveForecast.timezone.identifier == "America/Lima")
+    let liveGeocoding = try JSONDecoder().decode(WeatherGeocoding.self, from: data(at: CommandLine.arguments[2]))
+    let cities = liveGeocoding.results ?? []
+    expect("Live Open-Meteo geocoding · \(cities.count) matches",
+           cities.contains { $0.name == "Lima" && $0.country == "Perú" && $0.place != nil })
+}

@@ -139,7 +139,7 @@ func expectServices(_ name: String, _ actual: Set<TrayService>, _ expected: Set<
     print("PASS \(name)")
 }
 
-let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayDocker, trayServers, trayProjects, trayMail,
+let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayWeather, trayDocker, trayServers, trayProjects, trayMail,
                  trayTasks, trayBatt, trayUser, trayDownloads, trayTrash]
 func shown(hiding hidden: Set<String>, more: Set<String> = []) -> Set<String> {
     TrayServicePlan.visibleItems(placeable) { hidden.contains($0) ? .hidden : (more.contains($0) ? .more : .bar) }
@@ -172,7 +172,22 @@ expectServices("Hiding every placeable item keeps only the clock's calendar",
                TrayServicePlan.wanted(visible: shown(hiding: Set(placeable)), welcomeDone: true), [.calendar])
 expectServices("Hiding Wi-Fi, Battery, CPU and Disk stops their services",
                TrayServicePlan.wanted(visible: shown(hiding: [trayWifi, trayBatt, traySystem, trayDisk]), welcomeDone: true),
-               [.docker, .servers, .projects, .usage, .mail, .tasks, .calendar])
+               [.weather, .docker, .servers, .projects, .usage, .mail, .tasks, .calendar])
+expectServices("Weather in the bar runs its own service",
+               TrayServicePlan.wanted(visible: [trayWeather], welcomeDone: true), [.weather])
+let onlyWeather = Set(placeable).subtracting([trayWeather])
+expectServices("Weather in More runs its own service",
+               TrayServicePlan.wanted(visible: shown(hiding: onlyWeather, more: [trayWeather]),
+                                      welcomeDone: true), [.weather, .calendar])
+let hiddenWeather = shown(hiding: [trayWeather])
+expectServices("Hiding Weather stops only weather",
+               TrayServicePlan.wanted(visible: hiddenWeather, welcomeDone: true), everything.subtracting([.weather]))
+let hideWeather = TrayServicePlan.transition(from: everything, to: everything.subtracting([.weather]))
+guard hideWeather.stop == [.weather], hideWeather.start.isEmpty,
+      !TrayServicePlan.acceptsClick(trayWeather, shown: hiddenWeather, placeable: placeable) else {
+    fatalError("FAIL hiding Weather stops its service and blocks late clicks")
+}
+print("PASS Hiding Weather stops its service and blocks late clicks")
 expectServices("Items without a service change nothing when hidden",
                TrayServicePlan.wanted(visible: shown(hiding: [trayKB, trayBT, trayBright, trayVol, trayUser, trayDownloads, trayTrash]),
                                       welcomeDone: true), everything)

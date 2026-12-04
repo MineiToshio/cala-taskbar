@@ -23,6 +23,9 @@ enum TrayItems {
     static let usage = TrayItemInfo(id: trayUsage, englishTitle: "Claude & Codex", spanishTitle: "Claude y Codex",
                                     symbol: "chart.bar.fill", defaultPlace: .bar)
 
+    static let weather = TrayItemInfo(id: trayWeather, englishTitle: "Weather", spanishTitle: "Clima",
+                                      symbol: WeatherCondition.unknown.symbol(), defaultPlace: .hidden)
+
     /// Default left-to-right order.
     static let all: [TrayItemInfo] = [
         TrayItemInfo(id: trayKB, englishTitle: "Keyboard", spanishTitle: "Teclado", symbol: "keyboard", defaultPlace: .more),
@@ -33,6 +36,7 @@ enum TrayItems {
         usage,
         TrayItemInfo(id: traySystem, englishTitle: "CPU and memory", spanishTitle: "CPU y memoria", symbol: "cpu", defaultPlace: .bar),
         TrayItemInfo(id: trayDisk, englishTitle: "Disk", spanishTitle: "Disco", symbol: "internaldrive", defaultPlace: .bar),
+        weather,
         TrayItemInfo(id: trayDocker, englishTitle: "Docker", symbol: "", defaultPlace: .bar),
         TrayItemInfo(id: trayServers, englishTitle: "Local servers", spanishTitle: "Servidores locales", symbol: "server.rack",
                      defaultPlace: .bar),

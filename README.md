@@ -4,7 +4,7 @@
 
 # Cala
 
-**A taskbar for your Mac.** Your apps at the bottom with up to six window previews per app, and on the right Wi‑Fi, sound, battery, disk, calendar and a panel that tells you why your Mac is slow.
+**A taskbar for your Mac.** Your apps at the bottom with up to six window previews per app, and on the right Wi‑Fi, sound, battery, disk, calendar, optional weather and a panel that tells you why your Mac is slow.
 
 **Cala is a set of modules you switch on separately:** the bar and its tray, the Option+Tab window switcher, and **Zones**, which snaps the windows you drag into layouts. Zones and the switcher can run without the bar. The tray requires the bar.
 
@@ -30,7 +30,7 @@ Free · Source available · No Cala account required · macOS 14 or later · App
 
 **Option + Tab** shows up to 20 windows, including minimized ones. Type to search them. Outside search, press W to close one, Q to quit its app, or M to minimize or restore it.
 
-**The tray on the right** has Wi‑Fi, Bluetooth, sound, brightness, battery, disk, keyboard, Downloads, Trash, and a clock with your upcoming events and a button to join the video call. Left-click a tray icon to open its panel. Right-click or Control-click an item in the bar for **Move to More** or **Hide**, or an item in More (⌃) for **Move to bar** or **Hide**. Both menus include **Tray settings…**. Right-click **More** for the bar menu, or **Join** for **Hide for this meeting** and **Calendar settings…**.
+**The tray on the right** has Wi‑Fi, Bluetooth, sound, brightness, battery, disk, keyboard, Downloads, Trash, and a clock with your upcoming events and a button to join the video call. Add **Weather** in **Settings → Tray** for current conditions and a forecast. Left-click a tray icon to open its panel. Right-click or Control-click an item in the bar for **Move to More** or **Hide**, or an item in More (⌃) for **Move to bar** or **Hide**. Both menus include **Tray settings…**. Right-click **More** for the bar menu, or **Join** for **Hide for this meeting** and **Calendar settings…**.
 
 **Docker** appears in the tray when Cala detects a local setup. Click the whale to manage containers, images and volumes.
 
@@ -137,7 +137,7 @@ Cala asks for each permission with a sentence on what it is for and a button tha
 | **Accessibility** | See, focus, minimize and close windows; Option+Tab; move windows into zones | The bar still opens your apps, without managing windows; Zones cannot move windows |
 | **Screen Recording** | Window thumbnails | No thumbnails. Cala never records or sends your screen |
 | Calendar | Upcoming events and the Join button | The clock shows no events |
-| Location | macOS only reveals Wi‑Fi network names with this permission | No network names |
+| Location | Wi‑Fi network names and optional approximate location for Weather | No network names. You can still choose a city for Weather |
 | Bluetooth | See and connect your devices | They are not listed |
 | Control Finder | Count and empty the Trash, restart | Those actions are unavailable |
 | Notifications | Claude or Codex quota alerts | No alerts |
@@ -160,7 +160,7 @@ The old entry (account = your email, without `v2:`) is left in place, because ma
 
 - **Settings**: right-click an empty part of the bar → *Settings…*, click the Cala icon in the menu bar, or open Cala again from Applications. The icon always shows when the bar is off. With the bar on, it shows if Zones is active and its icon is enabled in *Settings → Zones*.
 - **Modules**: *Settings → General → What Cala does* shows switches, status and direct links for Zones, Taskbar, Window switcher and Tray. The same pages stay available when modules are off and offer an **Enable** action. Open **Integrations** for Mail, Tasks, Calendar and Claude & Codex.
-- **Tray:** press and drag a tray icon in the bar to reorder it. In Settings, drag a handle within or between **In the bar**, **In More** and **Hidden** to set order and placement. Drop at the top of a group or into an empty one. The rows for CPU and memory, Disk, Projects, Mail, Tasks and Claude & Codex open a detail with a back button when you click their chevron or anywhere outside the handle.
+- **Tray:** press and drag a tray icon in the bar to reorder it. In Settings, drag a handle within or between **In the bar**, **In More** and **Hidden** to set order and placement. Drop at the top of a group or into an empty one. The rows for CPU and memory, Disk, Weather, Projects, Mail, Tasks and Claude & Codex open a detail with a back button when you click their chevron or anywhere outside the handle.
 - **Open at login**: chosen in the welcome or in *Settings → General*. It shows up in *System Settings → General → Login Items*.
 - **Language**: English or Spanish, following your Mac by default. Change it in *Settings → General → Language*.
 - **Taskbar**: *Settings → Taskbar* holds Dock and menu bar hiding, icon size, transparency, previews and alignment per display. To change the shared theme, open *General → Cala theme*.

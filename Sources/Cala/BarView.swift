@@ -466,6 +466,8 @@ struct TrayItemFace: View {
                 }
                 .foregroundStyle(diskTint(d))
             }
+        case trayWeather:
+            WeatherTrayFace()
         case trayDocker:
             DockerTrayMark(state: docker.glyph, showCount: true)
         case trayServers:

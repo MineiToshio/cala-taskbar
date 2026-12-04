@@ -4,7 +4,7 @@
 
 # Cala
 
-**Una barra de tareas para tu Mac.** Tus apps abajo con hasta seis vistas previas por app, y a la derecha Wi‑Fi, sonido, batería, disco, calendario y un panel que te explica por qué tu Mac va lento.
+**Una barra de tareas para tu Mac.** Tus apps abajo con hasta seis vistas previas por app, y a la derecha Wi‑Fi, sonido, batería, disco, calendario, clima opcional y un panel que te explica por qué tu Mac va lento.
 
 **Cala es un conjunto de módulos que activas por separado:** la barra y su bandeja, el selector de ventanas de Opción+Tab y **Zonas**, que encaja en distribuciones las ventanas que arrastras. Zonas y el selector pueden funcionar sin la barra. La bandeja necesita la barra.
 
@@ -30,7 +30,7 @@ Gratis · Código visible · No requiere una cuenta de Cala · macOS 14 o más n
 
 **Opción + Tab** muestra hasta 20 ventanas, incluidas las minimizadas. Escribe para buscarlas. Fuera de la búsqueda, pulsa W para cerrar una, Q para salir de su app o M para minimizar o restaurar.
 
-**La bandeja de la derecha** tiene Wi‑Fi, Bluetooth, sonido, brillo, batería, disco, teclado, descargas, papelera y un reloj con tus próximos eventos y un botón para unirte a la videollamada. Haz clic izquierdo en un icono de la bandeja para abrir su panel. Haz clic derecho o Control-clic en un elemento de la barra para **Mover a Más** u **Ocultar**, o en un elemento de Más (⌃) para **Mover a la barra** u **Ocultar**. Ambos menús incluyen **Configurar bandeja…**. Haz clic derecho en **Más** para abrir el menú de la barra, o en **Unirse** para ver **Ocultar en esta reunión** y **Configurar calendario…**.
+**La bandeja de la derecha** tiene Wi‑Fi, Bluetooth, sonido, brillo, batería, disco, teclado, descargas, papelera y un reloj con tus próximos eventos y un botón para unirte a la videollamada. Añade **Clima** en **Configuración → Bandeja** para ver el tiempo actual y el pronóstico. Haz clic izquierdo en un icono de la bandeja para abrir su panel. Haz clic derecho o Control-clic en un elemento de la barra para **Mover a Más** u **Ocultar**, o en un elemento de Más (⌃) para **Mover a la barra** u **Ocultar**. Ambos menús incluyen **Configurar bandeja…**. Haz clic derecho en **Más** para abrir el menú de la barra, o en **Unirse** para ver **Ocultar en esta reunión** y **Configurar calendario…**.
 
 **Docker** aparece en la bandeja cuando Cala detecta una instalación local. Haz clic en la ballena para gestionar contenedores, imágenes y volúmenes.
 
@@ -137,7 +137,7 @@ Cala pide cada permiso con una frase que explica para qué sirve y un botón que
 | **Accesibilidad** | Ver, enfocar, minimizar y cerrar ventanas; Opción+Tab; mover ventanas a zonas | La barra igual abre tus apps, sin manejar ventanas; Zonas no puede mover ventanas |
 | **Grabación de pantalla** | Miniaturas de las ventanas | No hay miniaturas. Cala nunca graba ni envía tu pantalla |
 | Calendario | Próximos eventos y botón Unirse | El reloj no muestra eventos |
-| Ubicación | macOS solo deja ver nombres de redes Wi‑Fi con este permiso | No se ven nombres de redes |
+| Ubicación | Nombres de redes Wi‑Fi y ubicación aproximada opcional para Clima | No se ven nombres de redes. Puedes elegir una ciudad para Clima |
 | Bluetooth | Ver y conectar tus dispositivos | No se listan |
 | Controlar Finder | Contar y vaciar la Papelera, reiniciar | Esas acciones no están |
 | Notificaciones | Avisos de cuota de Claude o Codex | Sin avisos |
@@ -160,7 +160,7 @@ La entrada antigua (cuenta = tu correo, sin `v2:`) se queda, porque macOS no dej
 
 - **Configuración**: clic derecho en una zona vacía de la barra → *Configuración…*, haz clic en el icono de Cala en la barra de menús o vuelve a abrir Cala desde Aplicaciones. El icono siempre aparece cuando la barra está apagada. Con la barra encendida, aparece si Zonas está activa y su icono está habilitado en *Configuración → Zonas*.
 - **Módulos**: *Configuración → General → Qué hace Cala* muestra los interruptores, estados y accesos a Zonas, Barra de tareas, Selector de ventanas y Bandeja. Las páginas siguen disponibles con los módulos apagados y ofrecen la acción **Activar**. Abre **Integraciones** para configurar Correo, Tareas, Calendario y Claude y Codex.
-- **Bandeja:** pulsa y arrastra un icono de la bandeja en la barra para reordenarlo. En Configuración, arrastra desde el asa dentro de un grupo o entre **En la barra**, **En Más** y **Ocultos**. Puedes soltar al inicio de un grupo o en uno vacío. Las filas de CPU y memoria, Disco, Proyectos, Correo, Tareas y Claude y Codex abren un detalle con botón para volver al pulsar el chevrón o cualquier parte de la fila fuera del asa.
+- **Bandeja:** pulsa y arrastra un icono de la bandeja en la barra para reordenarlo. En Configuración, arrastra desde el asa dentro de un grupo o entre **En la barra**, **En Más** y **Ocultos**. Puedes soltar al inicio de un grupo o en uno vacío. Las filas de CPU y memoria, Disco, Clima, Proyectos, Correo, Tareas y Claude y Codex abren un detalle con botón para volver al pulsar el chevrón o cualquier parte de la fila fuera del asa.
 - **Abrir al iniciar sesión**: se elige en la bienvenida o en *Configuración → General*. Aparece en *Ajustes del Sistema → General → Ítems de inicio*.
 - **Idioma**: español o inglés; por defecto, el de tu Mac. Se cambia en *Configuración → General → Idioma*.
 - **Barra de tareas**: en *Configuración → Barra de tareas* se ajustan la ocultación del Dock y de la barra de menús, el tamaño de los iconos, la transparencia, las vistas previas y la alineación por pantalla. El tema compartido está en *General → Tema de Cala*.
