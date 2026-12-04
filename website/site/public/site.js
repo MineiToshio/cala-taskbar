@@ -504,7 +504,7 @@ const heroCompactPlaces = {files:[.06,8,.88], studio:[.06,32,.88], terminal:[.06
 const scenePlaces = {themes:{studio:[.30,.08,.52],library:[.06,.20,.46]},taskbar:{studio:[.38,.16,.46],library:[.05,.07,.42],notes:[.71,.05,.25]},switcher:{files:[.04,.06,.42],studio:[.28,.14,.46],terminal:[.62,.36,.34]}};
 // Phones have room for wide, staggered windows with each title bar exposed.
 const compactFeaturePlaces = {
-  taskbar:{notes:[.14,16,.82],library:[.04,50,.84],studio:[.07,84,.90]},
+  taskbar:{notes:[.14,16,.82],library:[.04,50,.84],studio:[.07,84,.90,220]},
   switcher:{terminal:[.12,16,.84],files:[.04,50,.85],studio:[.10,84,.86]}
 };
 // v11 Features: reduced but real bar configurations, as a user can set them (fewer pinned apps; tray items hidden).
@@ -1079,9 +1079,9 @@ class Display {
       }
       const compact = this.small && phoneLayout.matches && compactFeaturePlaces[this.name]?.[window.id];
       if (compact && !window.frame) {
-        const [x,top,fraction] = compact;
+        const [x,top,fraction,minHeight = 0] = compact;
         const width = this.root.clientWidth * fraction;
-        return {left:this.root.clientWidth*x,top,width,height:width*.62};
+        return {left:this.root.clientWidth*x,top,width,height:Math.max(width*.62,minHeight)};
       }
       const [x,y,fraction] = window.place;
       const width = Math.min(560,this.root.clientWidth * (this.small ? Math.max(.62,fraction) : fraction));
