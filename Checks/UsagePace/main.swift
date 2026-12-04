@@ -598,6 +598,16 @@ do {
         expect("No valid clock minute uses the same relative expression in the row, VoiceOver, and help (\(language))",
                subRow.text.contains(relative) && subRow.spokenText.contains(relative) && subRow.help?.contains(relative) == true)
 
+        let beforeMinute = date("2026-12-04T02:19:15Z")
+        let crossing = date("2026-12-04T02:19:25Z")
+        for reset in [date("2026-12-04T02:20:00Z"), date("2026-12-04T02:20:01Z")] {
+            subWindow.resetsAt = reset
+            let result = forecast(.nearReset, reset: reset, nominal: crossing)
+            let row = line(result, subWindow, language: language, at: beforeMinute)
+            expect("A ten-second crossing uses relative copy even when the next minute can be printed (\(language), \(reset))",
+                   row.text.contains(relative) && row.spokenText.contains(relative) && row.help?.hasPrefix(row.spokenText) == true)
+        }
+
         var lowRisk = forecast(.remaining, expected: 80, reset: claudeReset, nominal: claudeDates.lowerBound)
         lowRisk.exhaustProbability = 0.01
         expect("A nominal crossing from a rare replay keeps the engine's projected balance (\(language))",
@@ -974,7 +984,8 @@ do {
     }
     pace.record(.init(result: shown, calculatedAt: clock), for: firstEntry.key, started: ProcessInfo.processInfo.systemUptime)
 
-    let wobbled = reading(11, reset: resetAt.addingTimeInterval(-0.638), at: clock.addingTimeInterval(-270))
+    let wobbledReset = resetAt.addingTimeInterval(-0.638)
+    let wobbled = reading(11, reset: wobbledReset, at: clock.addingTimeInterval(-270))
     state.acceptReading(wobbled, original: nil)
     pace.apply(.observations(observations(wobbled)))
     expect("A reading whose reset wobbles by a second keeps the result visible while it recomputes",
@@ -986,7 +997,7 @@ do {
         let ends = clock.addingTimeInterval(120)
         let temporal = ForecastResult(expectedUsed: 100, readiness: .quick, hitWeeks: 0, effectiveWeeks: 0,
                                       confidence: .initial, display: .range,
-                                      timing: .init(reset: resetAt, nominal: nil, conservative: nil,
+                                      timing: .init(reset: currentKey.observation.reset, nominal: nil, conservative: nil,
                                                     range: starts...ends, rangeSource: .scenarios))
         let currentWindow = state.orderedWindows[0]
         pace.record(.init(result: temporal, calculatedAt: clock), for: currentKey, started: ProcessInfo.processInfo.systemUptime)
@@ -998,7 +1009,7 @@ do {
         var minuteReadings = state
         let expected = pace.line(state, currentWindow, now: clock)?.text
         for offset in [-210.0, -150, -90, -30] {
-            let sample = reading(11, reset: resetAt, at: clock.addingTimeInterval(offset))
+            let sample = reading(11, reset: wobbledReset, at: clock.addingTimeInterval(offset))
             minuteReadings.acceptReading(sample, original: nil)
             pace.apply(.observations(observations(sample)))
             expect("Weekly minute reading at \(offset) s keeps a future range and bypasses the five-minute throttle",
@@ -1008,7 +1019,7 @@ do {
         }
         // Another reading arrives while a refresh for the previous one is in flight.
         guard let running = pace.entry(.codex, meter) else { fatalError("Missing weekly refresh") }
-        let newest = reading(11, reset: resetAt, at: clock.addingTimeInterval(-25))
+        let newest = reading(11, reset: wobbledReset, at: clock.addingTimeInterval(-25))
         minuteReadings.acceptReading(newest, original: nil)
         pace.apply(.observations(observations(newest)))
         pace.record(.init(result: temporal, calculatedAt: clock), for: running.key, started: ProcessInfo.processInfo.systemUptime)
@@ -1019,7 +1030,7 @@ do {
         expect("The carried range disappears at its start even when its end is still ahead",
                pace.line(minuteReadings, newestWindow, now: starts)?.text == "Not enough data yet")
         var updated = state
-        let newer = reading(12, reset: resetAt, at: clock.addingTimeInterval(-20))
+        let newer = reading(12, reset: wobbledReset, at: clock.addingTimeInterval(-20))
         updated.acceptReading(newer, original: nil)
         pace.apply(.observations(observations(newer)))
         expect("A changed balance invalidates the previous reading's time",
@@ -1083,6 +1094,57 @@ do {
     expect("A 24-hour meter says no estimate instead of calculating forever",
            pace.entry(.codex, dailyMeter) != nil && !UsagePace.plans(dailyMeter)
            && dailyState.orderedWindows.first.flatMap { pace.line(dailyState, $0, now: clock)?.text } == "Not enough data yet")
+    pace.apply(.discontinuity(nil))
+
+    let originalReset = QuotaObservation.resetAnchor(clock.addingTimeInterval(30 * 60))
+    let movedReset = originalReset.addingTimeInterval(9 * 60)
+    let crossing = originalReset.addingTimeInterval(-5 * 60)
+    let original = reading(5, reset: originalReset, at: clock.addingTimeInterval(-120))
+    var nearResetState = UsageState(provider: .codex, signedIn: true)
+    nearResetState.acceptReading(original, original: nil)
+    pace.apply(.observations(observations(original)))
+    guard let originalEntry = pace.entry(.codex, meter) else { fatalError("Missing near-reset entry") }
+    let nearReset = ForecastResult(expectedUsed: 100, readiness: .provisional, hitWeeks: 0, effectiveWeeks: 0,
+                                   confidence: .initial, display: .nearReset,
+                                   timing: .init(reset: originalReset, nominal: .init(date: crossing, secondsBeforeReset: 5 * 60),
+                                                 conservative: nil, range: nil, rangeSource: nil))
+    pace.record(.init(result: nearReset, calculatedAt: clock), for: originalEntry.key, started: ProcessInfo.processInfo.systemUptime)
+    let originalLine = pace.line(nearResetState, nearResetState.orderedWindows[0], now: clock)
+    let moved = reading(5, reset: movedReset, at: clock.addingTimeInterval(-60))
+    nearResetState.acceptReading(moved, original: nil)
+    pace.apply(.observations(observations(moved)))
+    guard let movedEntry = pace.entry(.codex, meter) else { fatalError("Missing entry after the reset moved") }
+    expect("A nine-minute reset shift within the same cycle withdraws the previous five-minute margin",
+           originalLine?.text.contains("~5 min before reset") == true && movedEntry.key.cycle == originalEntry.key.cycle
+           && pace.line(nearResetState, nearResetState.orderedWindows[0], now: clock)?.text == "Not enough data yet"
+           && !pace.throttled(.codex, meter))
+
+    let exactReset = ForecastResult(expectedUsed: 100, readiness: .provisional, hitWeeks: 0, effectiveWeeks: 0,
+                                    confidence: .initial, display: .nearReset,
+                                    timing: .init(reset: movedReset, nominal: nil, conservative: nil,
+                                                  range: nil, rangeSource: nil, nominalHitsAtReset: true))
+    pace.record(.init(result: exactReset, calculatedAt: clock), for: movedEntry.key, started: ProcessInfo.processInfo.systemUptime)
+    let exactLine = pace.line(nearResetState, nearResetState.orderedWindows[0], now: clock)
+    let repeated = reading(5, reset: movedReset, at: clock.addingTimeInterval(-1))
+    nearResetState.acceptReading(repeated, original: nil)
+    pace.apply(.observations(observations(repeated)))
+    let repeatedWindow = nearResetState.orderedWindows[0]
+    expect("An exact arrival at reset survives an identical balance and anchor until the reset",
+           exactLine?.text.hasPrefix("You'd hit the limit at reset") == true
+           && pace.line(nearResetState, repeatedWindow, now: clock)?.text == exactLine?.text
+           && pace.entry(.codex, meter)?.cached == nil
+           && pace.line(nearResetState, repeatedWindow, now: movedReset) == nil)
+    guard let repeatedEntry = pace.entry(.codex, meter) else { fatalError("Missing repeated near-reset entry") }
+    var changedCompanion = repeatedEntry.current
+    changedCompanion.companion = .present(.active(used: 90, reset: movedReset))
+    let changedDuration = UsageJSON.codex(["primary": ["used_percent": 5, "window_minutes": 300,
+                                                       "resets_at": movedReset.timeIntervalSince1970],
+                                           "plan_type": "pro"], at: repeated.date, format: "local")
+    guard let shortObservation = observations(changedDuration).first else { fatalError("Missing changed duration") }
+    expect("Changing the companion or meter duration withdraws a carried arrival at reset",
+           UsagePace.Entry.advanced(repeatedEntry, with: changedCompanion).displayed(at: clock) == nil
+           && shortObservation.series.meter != meter
+           && UsagePace.Entry.advanced(repeatedEntry, with: shortObservation).displayed(at: clock) == nil)
     pace.apply(.discontinuity(nil))
 }
 

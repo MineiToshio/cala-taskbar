@@ -74,12 +74,18 @@ struct UsageForecast: UsageForecasting {
         guard result.readiness == .learning else { return result }
         // Include a reading exactly on a bucket boundary when identifying the current segment.
         let currentWindow = current.reset.addingTimeInterval(-Double(meter.durationSeconds) - QuotaObservation.explicitResetJitter)
-        let segment = snapshot.buckets(for: current.series, in: currentWindow..<current.date.addingTimeInterval(0.001))
+        var segment = snapshot.buckets(for: current.series, in: currentWindow..<current.date.addingTimeInterval(0.001))
             .last { row in
                 row.cycle.segmentStart <= current.date && !row.flags.contains(.provisional)
                     && row.latest?.attribution != .provisional
                     && QuotaObservation.sameCycle(row.cycle.reset, current.reset)
             }?.cycle
+        // The current counter can arrive before history records the start of its new segment.
+        if let previous = snapshot.latestQuota(for: current.series, atOrBefore: current.date),
+           previous.cycle == segment, previous.sample.attribution == current.attribution,
+           current.used < previous.sample.used - 1 {
+            segment = QuotaCycle(reset: current.reset, segmentStart: current.date)
+        }
         var quick = run.quick(rows, through: availableThrough, segment: segment)
         quick.availablePathCount = max(availablePaths, result.availablePathCount)
         return quick

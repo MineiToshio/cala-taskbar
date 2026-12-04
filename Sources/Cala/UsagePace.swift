@@ -138,7 +138,10 @@ final class UsagePace {
         var timelineStart: Date? {
             switch result.display {
             case .range: return result.timing?.range?.lowerBound
-            case .nearReset, .point: return result.timing?.nominal?.date
+            case .nearReset:
+                guard let timing = result.timing else { return nil }
+                return timing.nominal?.date ?? (timing.nominalHitsAtReset ? timing.reset : nil)
+            case .point: return result.timing?.nominal?.date
             default: return nil
             }
         }
@@ -172,11 +175,12 @@ final class UsagePace {
             if let cached { return cached }
             guard let (forecast, observation) = carried else { return nil }
             if forecast.result.display == .remaining { return forecast }
-            // Keep a timed forecast only while its first crossing is still ahead and the
-            // balance and cap inputs that produced it are unchanged.
+            // The cycle tolerates reset jitter. A timed forecast also needs the same reset
+            // anchor, balance and cap inputs because they determine the displayed margin.
             guard let start = forecast.timelineStart, now < start,
                   !UsagePace.isStale(observation.date, meter: observation.series.meter, now: now),
-                  current.used == observation.used, current.companion == observation.companion,
+                  current.reset == observation.reset, current.used == observation.used,
+                  current.companion == observation.companion,
                   current.bindingWeekly == observation.bindingWeekly,
                   current.hardBlockUntil == observation.hardBlockUntil else { return nil }
             return forecast
@@ -616,7 +620,7 @@ final class UsagePace {
                 let margin = marginText(reset.timeIntervalSince(date))
                 let prefix = tx("May run out", "Podría agotarse")
                 let relativeText = relative(date, margin: margin)
-                let label = minuteLabel(date, reset: reset)
+                let label = date.timeIntervalSince(now) < 60 ? nil : minuteLabel(date, reset: reset)
                 let text = label.map {
                     let day: Day = short && calendar.isDate($0, inSameDayAs: now) ? .none : .weekday
                     return "\(prefix) " + clock($0, day: day) + " · \(margin) " + tx("before reset", "antes")

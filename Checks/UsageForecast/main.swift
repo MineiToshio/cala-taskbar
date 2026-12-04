@@ -836,12 +836,19 @@ do {
     let shortReset = begin.addingTimeInterval(5 * hour)
     let drop = begin.addingTimeInterval(2 * hour)
     let beforeDrop = liveCycle(shortKey, from: begin, to: drop, reset: shortReset, start: 20, in: lima) { _ in 37.5 }
-    check(beforeDrop.used == 95, "the preceding segment reaches 95% used")
+    check(beforeDrop.rows.last?.latest?.used == 95, "the snapshot ends with 95% used")
+    let dropReading = current(79, for: shortKey, at: drop, reset: shortReset)
+    let unsavedDrop = forecast(beforeDrop.rows, dropReading, at: drop, in: lima)
+    check(unsavedDrop.display == .insufficient && unsavedDrop.hold == .warmingUp && unsavedDrop.timing == nil,
+          "a current reading at 79% cannot inherit evidence from a snapshot that still ends at 95%")
+    let toleratedDrop = forecast(beforeDrop.rows, current(94, for: shortKey, at: drop, reset: shortReset),
+                                 at: drop, in: lima)
+    check(toleratedDrop.readiness == .quick, "a one-point drop keeps the segment continuous")
+
     let firstAfterDrop = QuotaBucket(series: shortKey, cycle: QuotaCycle(reset: shortReset, segmentStart: drop),
                                     start: drop, deltaHundredths: 0, coveredSeconds: 0, quietSeconds: 0,
                                     flags: [], latest: sample(drop, 79))
-    let dropped = forecast(beforeDrop.rows + [firstAfterDrop], current(79, for: shortKey, at: drop, reset: shortReset),
-                           at: drop, in: lima)
+    let dropped = forecast(beforeDrop.rows + [firstAfterDrop], dropReading, at: drop, in: lima)
     check(dropped.display == .insufficient && dropped.hold == .warmingUp,
           "a regression on a bucket boundary starts a new evidence segment")
 
