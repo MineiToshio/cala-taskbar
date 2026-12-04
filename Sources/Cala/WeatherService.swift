@@ -13,6 +13,7 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
     @Published private(set) var forecast: WeatherForecast?
     @Published private(set) var forecastFailed = false
     @Published private(set) var locating = false
+    @Published private(set) var waitingForLocationPermission = false
     @Published private(set) var locationIssue: LocationIssue?
 
     enum LocationIssue { case denied, unavailable, timedOut }
@@ -30,10 +31,9 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         return URLSession(configuration: settings)
     }()
     private var forecastTask: Task<Void, Never>?
-    private var refreshPolicy = WeatherRefreshPolicy()
+    private var policy = WeatherLocationPolicy()
     private var wakeObserver: NSObjectProtocol?
     private var manager: CLLocationManager?
-    private var locationRequested = false
     private var locationTimeout: Task<Void, Never>?
     private var cityNameTask: Task<Void, Never>?
     private var cityNameTimeout: Task<Void, Never>?
@@ -42,14 +42,21 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         enabled && store.config.place(trayWeather) != .hidden && ModulePlan.effective(store.config.modules).tray
     }
 
+    private var automaticLocationAllowed: Bool {
+        networkAllowed && store.config.weatherLocationMode == .automatic
+    }
+
     func start() {
         guard !enabled else { return }
         enabled = true
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshPolicy.reset() }
+            MainActor.assumeIsolated {
+                self?.refreshAfterWake()
+            }
         }
+        if automaticLocationAllowed { updateAuthorization(from: locationManager()) }
         updatePlace()
     }
 
@@ -57,86 +64,85 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         enabled = false
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
-        forecastTask?.cancel()
-        forecastTask = nil
-        cancelLocationLookup()
+        cancelForecastRequest()
+        resetLocation()
+    }
+
+    private func refreshAfterWake() {
+        guard networkAllowed else { return }
+        cancelForecastRequest()
+        policy.resetForWake()
+        refreshLocationIfDue(visible: false, forced: true)
     }
 
     func refreshIfDue(visible: Bool, openingPanel: Bool = false) {
         guard networkAllowed else { return }
+        refreshLocationIfDue(visible: visible)
         updatePlace()
-        guard visible, let place, forecastTask == nil, refreshPolicy.isDue(at: .now, openingPanel: openingPanel),
+        guard visible, !locating, let place, forecastTask == nil, policy.forecast.isDue(at: .now, openingPanel: openingPanel),
               let url = WeatherAPI.forecastURL(for: place) else { return }
         forecastTask = Task {
             defer { if !Task.isCancelled { forecastTask = nil } }
-            guard networkAllowed, selectedPlace() == place else { return }
+            guard networkAllowed, place.hasSameCoordinates(as: selectedPlace()) else { return }
             do {
                 let result = try await request(WeatherForecast.self, from: url)
-                guard !Task.isCancelled, networkAllowed, selectedPlace() == place else { return }
+                guard !Task.isCancelled, networkAllowed, place.hasSameCoordinates(as: selectedPlace()) else { return }
                 forecast = result
                 forecastFailed = false
-                refreshPolicy.recordSuccess(at: .now)
+                policy.forecast.recordSuccess(at: .now)
             } catch {
-                guard !Task.isCancelled, networkAllowed, selectedPlace() == place else { return }
+                guard !Task.isCancelled, networkAllowed, place.hasSameCoordinates(as: selectedPlace()) else { return }
                 forecastFailed = true
-                refreshPolicy.recordFailure(at: .now)
+                policy.forecast.recordFailure(at: .now)
             }
         }
     }
 
     func search(query: String, language: String) async throws -> [WeatherGeocoding.City] {
-        guard networkAllowed, let url = WeatherAPI.geocodingURL(query: query, language: language) else {
+        guard networkAllowed, store.config.weatherLocationMode == .manual,
+              let url = WeatherAPI.geocodingURL(query: query, language: language) else {
             throw CancellationError()
         }
         let result = try await request(WeatherGeocoding.self, from: url)
-        guard networkAllowed else { throw CancellationError() }
+        guard networkAllowed, store.config.weatherLocationMode == .manual else { throw CancellationError() }
         return result.results ?? []
     }
 
     func selectCity(_ city: WeatherPlace) {
-        guard networkAllowed else { return }
-        cancelLocationLookup()
-        locationIssue = nil
-        var config = store.config
-        config.weatherCity = city
-        config.weatherDevicePlace = nil
-        store.config = config
+        guard networkAllowed, store.config.weatherLocationMode == .manual else { return }
+        store.config.weatherCity = city
         updatePlace()
     }
 
-    func setUseMyLocation(_ use: Bool) {
-        guard networkAllowed else { return }
-        locationIssue = nil
-        if !use {
-            cancelLocationLookup()
-            store.config.weatherDevicePlace = nil
-            updatePlace()
-            return
-        }
-        guard !locating, store.config.weatherDevicePlace == nil else { return }
-        locating = true
-        let manager = locationManager()
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
-        } else {
-            handleAuthorization(manager)
-        }
+    func setLocationMode(_ mode: WeatherLocationMode) {
+        guard store.config.weatherLocationMode != mode else { return }
+        var config = store.config
+        config.weatherLocationMode = mode
+        if mode == .manual { config.weatherDevicePlace = nil }
+        store.config = config
+        resetLocation()
+        if automaticLocationAllowed { updateAuthorization(from: locationManager()) }
+        updatePlace()
     }
 
     private func selectedPlace() -> WeatherPlace? {
-        if let device = store.config.weatherDevicePlace,
-           locationManager().authorizationStatus == .authorizedAlways { return device }
-        return store.config.weatherCity
+        let config = store.config
+        return policy.forecastPlace(mode: config.weatherLocationMode, manual: config.weatherCity, device: config.weatherDevicePlace)
     }
 
     private func updatePlace() {
         let selected = selectedPlace()
-        guard refreshPolicy.updateLocation(from: place, to: selected) else { return }
+        if policy.forecast.updateLocation(from: place, to: selected) {
+            cancelForecastRequest()
+            forecast = nil
+            forecastFailed = false
+        }
+        if place != selected { place = selected }
+    }
+
+    private func cancelForecastRequest() {
         forecastTask?.cancel()
         forecastTask = nil
-        forecast = nil
-        forecastFailed = false
-        place = selected
     }
 
     private func request<T: Decodable>(_ type: T.Type, from url: URL) async throws -> T {
@@ -159,14 +165,24 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         return manager
     }
 
-    private func cancelLocationLookup() {
-        locationTimeout?.cancel()
-        locationTimeout = nil
+    private func resetLocation() {
+        cancelLocationLookup()
+        discardLocationManager()
+        policy.resetLocation()
+        waitingForLocationPermission = false
+        locationIssue = nil
+    }
+
+    private func discardLocationManager() {
         manager?.delegate = nil
         manager?.stopUpdatingLocation()
         manager = nil
+    }
+
+    private func cancelLocationLookup() {
+        locationTimeout?.cancel()
+        locationTimeout = nil
         cancelCityNameLookup()
-        locationRequested = false
         locating = false
     }
 
@@ -177,34 +193,66 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         cityNameTask = nil
     }
 
-    private func handleAuthorization(_ manager: CLLocationManager) {
-        guard networkAllowed, self.manager === manager else { return }
+    private func refreshLocationIfDue(visible: Bool, forced: Bool = false) {
+        guard automaticLocationAllowed, forced || !locating,
+              policy.shouldCheckLocation(mode: store.config.weatherLocationMode, at: .now, visible: visible, forced: forced) else { return }
+        if locating {
+            cancelLocationLookup()
+            discardLocationManager()
+        }
+        let manager = locationManager()
+        updateAuthorization(from: manager)
+        if policy.authorization == .unknown { failLocation(.unavailable) }
+        guard policy.authorization == .authorized else { return }
+        locating = true
+        locationTimeout = Task {
+            do { try await Task.sleep(for: .seconds(15)) }
+            catch { return }
+            guard !Task.isCancelled, automaticLocationAllowed, self.manager === manager else { return }
+            discardLocationManager() // Ignore late callbacks from this one-shot request.
+            failLocation(.timedOut)
+            updateAuthorization(from: locationManager()) // Keep observing permission changes during backoff.
+        }
+        manager.requestLocation()
+    }
+
+    private func updateAuthorization(from manager: CLLocationManager) {
+        guard automaticLocationAllowed, self.manager === manager else { return }
         switch manager.authorizationStatus {
-        case .authorizedAlways:
-            if locating && !locationRequested {
-                locationRequested = true
-                locationTimeout = Task {
-                    do { try await Task.sleep(for: .seconds(15)) }
-                    catch { return }
-                    guard !Task.isCancelled, self.manager === manager, locating else { return }
-                    cancelLocationLookup()
-                    locationIssue = .timedOut
-                    updatePlace()
-                }
-                manager.requestLocation()
-            }
-        case .denied, .restricted:
-            revokeLocation()
-        case .notDetermined:
-            if store.config.weatherDevicePlace != nil { revokeLocation() }
-        @unknown default: break
+        case .authorizedAlways: applyAuthorization(.authorized)
+        case .denied, .restricted: applyAuthorization(.denied)
+        case .notDetermined: applyAuthorization(.waiting)
+        @unknown default: applyAuthorization(.unknown)
         }
     }
 
-    private func revokeLocation() {
+    private func applyAuthorization(_ status: WeatherLocationPolicy.Authorization) {
+        guard policy.updateAuthorization(status) else { return }
+        waitingForLocationPermission = status == .waiting
+        switch status {
+        case .authorized:
+            if locationIssue == .denied { locationIssue = nil }
+            updatePlace()
+        case .waiting:
+            cancelLocationLookup()
+            locationIssue = nil
+            updatePlace()
+            manager?.requestWhenInUseAuthorization()
+        case .denied:
+            cancelLocationLookup()
+            if store.config.weatherDevicePlace != nil { store.config.weatherDevicePlace = nil }
+            locationIssue = .denied
+            updatePlace()
+        case .unknown:
+            cancelLocationLookup()
+            updatePlace()
+        }
+    }
+
+    private func failLocation(_ issue: LocationIssue) {
         cancelLocationLookup()
-        if store.config.weatherDevicePlace != nil { store.config.weatherDevicePlace = nil }
-        locationIssue = .denied
+        policy.recordLocationFailure(at: .now)
+        locationIssue = issue
         updatePlace()
     }
 
@@ -228,58 +276,66 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         }
     }
 
-    private func finishCityNameLookup(with place: WeatherPlace, manager: CLLocationManager) {
-        guard networkAllowed, self.manager === manager, locating,
+    private func finishLocation(with place: WeatherPlace, manager: CLLocationManager) {
+        guard automaticLocationAllowed, self.manager === manager, locating,
               manager.authorizationStatus == .authorizedAlways else { return }
-        cancelCityNameLookup()
-        store.config.weatherDevicePlace = place
-        locating = false
+        cancelLocationLookup()
+        policy.recordLocationSuccess(at: .now)
+        if store.config.weatherDevicePlace != place { store.config.weatherDevicePlace = place }
+        locationIssue = nil
         updatePlace()
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        MainActor.assumeIsolated { handleAuthorization(manager) }
+        MainActor.assumeIsolated { updateAuthorization(from: manager) }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         MainActor.assumeIsolated {
-            guard networkAllowed, self.manager === manager, locating, cityNameTask == nil else { return }
+            guard automaticLocationAllowed, self.manager === manager, locating, cityNameTask == nil,
+                  manager.authorizationStatus == .authorizedAlways else { return }
             locationTimeout?.cancel()
             locationTimeout = nil
-            guard let coordinates = locations.last?.coordinate,
-                  let rounded = WeatherPlace(name: "", latitude: coordinates.latitude, longitude: coordinates.longitude) else {
-                cancelLocationLookup()
-                locationIssue = .unavailable
+            guard let location = locations.last, location.horizontalAccuracy >= 0,
+                  let rounded = WeatherPlace(name: "", latitude: location.coordinate.latitude,
+                                             longitude: location.coordinate.longitude) else {
+                failLocation(.unavailable)
+                return
+            }
+            let stable = rounded.stabilized(against: store.config.weatherDevicePlace)
+            if !stable.name.isEmpty {
+                finishLocation(with: stable, manager: manager)
                 return
             }
             cityNameTimeout = Task {
                 do { try await Task.sleep(for: .seconds(5)) }
                 catch { return }
                 guard !Task.isCancelled else { return }
-                finishCityNameLookup(with: rounded, manager: manager)
+                finishLocation(with: stable, manager: manager)
             }
             cityNameTask = Task {
-                guard !Task.isCancelled, networkAllowed else { return }
-                let name = await cityName(for: rounded)
+                guard !Task.isCancelled, automaticLocationAllowed,
+                      manager.authorizationStatus == .authorizedAlways else { return }
+                let name = await cityName(for: stable)
                 guard !Task.isCancelled else { return }
                 let place = name.flatMap {
-                    WeatherPlace(name: $0, latitude: rounded.latitude, longitude: rounded.longitude)
-                } ?? rounded
-                finishCityNameLookup(with: place, manager: manager)
+                    WeatherPlace(name: $0, latitude: stable.latitude, longitude: stable.longitude)
+                } ?? stable
+                finishLocation(with: place, manager: manager)
             }
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         MainActor.assumeIsolated {
-            guard networkAllowed, self.manager === manager, locating else { return }
-            if (error as? CLError)?.code == .denied {
-                handleAuthorization(manager)
-                if !locating { return }
+            guard automaticLocationAllowed, self.manager === manager, locating else { return }
+            if manager.authorizationStatus != .authorizedAlways {
+                updateAuthorization(from: manager)
+            } else if (error as? CLError)?.code == .denied {
+                applyAuthorization(.denied)
+            } else if cityNameTask == nil {
+                failLocation(.unavailable)
             }
-            guard cityNameTask == nil else { return }
-            cancelLocationLookup()
-            locationIssue = .unavailable
         }
     }
 }

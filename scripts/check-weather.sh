@@ -10,5 +10,5 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-weather" \
-    Sources/Cala/WeatherCore.swift Checks/Weather/main.swift
+    Sources/Cala/{WeatherCore,Config,ModulePlan,AppPaths,CalendarText}.swift Checks/Weather/main.swift
 "$out/cala-weather" "$@"

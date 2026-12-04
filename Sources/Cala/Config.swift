@@ -104,6 +104,7 @@ struct Config: Codable, Equatable {
     /// Extra folders measured in the storage panel (e.g. where your projects or git worktrees live).
     var diskFolders: [String] = []
     var weatherUnit: WeatherUnit = .celsius
+    var weatherLocationMode: WeatherLocationMode = .automatic
     var weatherCity: WeatherPlace?
     var weatherDevicePlace: WeatherPlace?
     var calendarEnabled = true
@@ -115,7 +116,7 @@ struct Config: Codable, Equatable {
     var recoveredFromInvalidFields = false
 
     enum CodingKeys: String, CodingKey {
-        case language, weatherUnit, weatherCity, weatherDevicePlace
+        case language, weatherUnit, weatherLocationMode, weatherCity, weatherDevicePlace
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
         case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
@@ -213,6 +214,9 @@ extension Config {
         weatherUnit = field(WeatherUnit.self, .weatherUnit) ?? weatherUnit
         weatherCity = field(WeatherPlace.self, .weatherCity)
         weatherDevicePlace = field(WeatherPlace.self, .weatherDevicePlace)
+        // A device place in an older config means the user enabled “Use my location”.
+        weatherLocationMode = field(WeatherLocationMode.self, .weatherLocationMode)
+            ?? (weatherCity != nil && weatherDevicePlace == nil ? .manual : .automatic)
         calendarEnabled = field(Bool.self, .calendarEnabled) ?? calendarEnabled
         calendarJoinEnabled = field(Bool.self, .calendarJoinEnabled) ?? calendarJoinEnabled
         calendarDays = field(Int.self, .calendarDays) ?? calendarDays
