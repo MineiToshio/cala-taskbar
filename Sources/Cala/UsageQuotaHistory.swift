@@ -296,6 +296,9 @@ final class UsageQuotaHistory {
     static let retention: TimeInterval = 112 * 86_400
     private static let week: TimeInterval = 7 * 86_400
     private static let version = 1
+    /// A row's sample time is stored as an offset from its bucket start, and that round trip can land a fraction of a
+    /// microsecond early. A sample this close below its cycle start or first hit is that reading, not damage.
+    private static let sampleDateTolerance: TimeInterval = 0.001
     /// Bumped when the archive importer changes what it accepts; older imports are then rebuilt from the archive.
     /// 2: compressed rollouts, jitter-tolerant cycles, and no unlabeled history across several accounts.
     /// 3: rollouts are identified by their session_meta creator; fresh restarts and stale-snapshot blips are one account.
@@ -963,22 +966,31 @@ private extension UsageQuotaHistory {
                     && validCap(sample.bindingWeekly)
                     && (sample.hardBlockUntil == nil || UsageJSON.boundedDate(sample.hardBlockUntil) != nil)
             }
-            if let sample = row.sample {
-                guard validSample(sample) else { continue }
+            var sample = row.sample
+            if let decoded = row.sample {
+                // Lift a rounded-down sample back onto the bound it was recorded at, so the checks below hold exactly.
+                let bound = max(start, cycle.segmentStart, row.details?.firstHit ?? .distantPast)
+                let settled = decoded.date < bound && bound.timeIntervalSince(decoded.date) <= Self.sampleDateTolerance
+                    ? QuotaBucketSample(date: bound, used: decoded.used, source: decoded.source,
+                                        attribution: decoded.attribution, companion: decoded.companion,
+                                        bindingWeekly: decoded.bindingWeekly, hardBlockUntil: decoded.hardBlockUntil)
+                    : decoded
+                guard validSample(settled) else { continue }
+                sample = settled
             }
             let earlier = row.details?.companionSamples ?? []
             guard earlier.allSatisfy({ validSample($0) && $0.companion != .unknown }),
                   zip(earlier, earlier.dropFirst()).allSatisfy({ $0.date < $1.date }),
-                  earlier.last.map({ $0.date < (row.sample?.date ?? .distantPast) }) ?? true else { continue }
+                  earlier.last.map({ $0.date < (sample?.date ?? .distantPast) }) ?? true else { continue }
             if let hit = row.details?.firstHit {
                 guard row.flags.contains(.censored), hit >= max(start, cycle.segmentStart), hit < min(end, cycle.reset),
-                      hit <= (row.sample?.date ?? .distantPast) else { continue }
+                      hit <= (sample?.date ?? .distantPast) else { continue }
             }
             let key = QuotaRowKey(series: identity, cycle: cycle, start: start)
             guard shard.rows[key] == nil else { continue }
             var stored = QuotaStoredRow(key, imported: row.imported)
             stored.apply(.init(key: key, debit: row.debit, direct: row.direct, quiet: row.quiet,
-                               flags: row.flags, sample: row.sample))
+                               flags: row.flags, sample: sample))
             if let hit = row.details?.firstHit { stored.bucket.firstHit = hit }
             stored.bucket.earlierCompanionSamples = earlier
             shard.rows[key] = stored

@@ -160,6 +160,83 @@ do {
           "invalid or malformed shard rows leave other meters intact")
 }
 
+// A row whose sample is the cycle's first reading keeps it through a restart. The sample date is stored as an offset
+// from the bucket start, so the round trip can land a fraction of a microsecond below the exact segment start.
+do {
+    var state: UInt64 = 0x5EED_CA1A
+    func random() -> Double {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return Double((z ^ (z >> 31)) >> 11) / Double(1 << 53)
+    }
+    let short = QuotaSeries(provider: .claude, profile: profile, plan: "max", meter: session, timeZoneID: utc)
+    var dropped = 0, below = 0, droppedHits = 0, belowHits = 0
+    for trial in 0..<1_000 {
+        let first = now.addingTimeInterval(-1_800 - random() * 259_200)
+        let anchor = first.addingTimeInterval(3_600 + random() * 10_000)
+        let start = QuotaObservation.bucketStart(first, series: short)
+        for saturated in [false, true] {
+            let name = "first-reading-\(saturated ? "hit" : "row")-\(trial)"
+            let history = store(name)
+            // The next reading, a bucket later, commits the first row to its shard instead of the live tail.
+            history.ingest([observation(first, saturated ? 100 : 40, short, reset: anchor),
+                            observation(first.addingTimeInterval(1_800), saturated ? 100 : 41, short, reset: anchor)], now: now)
+            guard let row = buckets(history, short).first(where: { $0.start == start }),
+                  row.cycle.segmentStart == first, row.latest?.date == first,
+                  !saturated || row.firstHit == first, history.flush() else {
+                check(false, "first-reading fixture \(trial) records its row")
+                continue
+            }
+            let restored = buckets(store(name), short).filter { $0.start == start }
+            if restored.isEmpty {
+                if saturated { droppedHits += 1 } else { dropped += 1 }
+            } else if let sample = restored[0].latest?.date,
+                      sample < restored[0].cycle.segmentStart || (saturated && sample < restored[0].firstHit!) {
+                if saturated { belowHits += 1 } else { below += 1 }
+            }
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
+    }
+    check(dropped == 0 && below == 0,
+          "a cycle's first reading survives restart (dropped \(dropped), below segment start \(below) of 1000)")
+    check(droppedHits == 0 && belowHits == 0,
+          "a first reading at 100% survives restart (dropped \(droppedHits), below first hit \(belowHits) of 1000)")
+
+    // Shift the stored sample before its cycle start: a sub-millisecond rounding error is clamped, a second is damage.
+    func shifted(_ seconds: Double) throws -> [QuotaBucket] {
+        let name = "first-reading-shift-\(seconds)"
+        let first = date(10).addingTimeInterval(0.123_456)
+        let history = store(name)
+        history.ingest([observation(first, 40, short, reset: date(200)), observation(date(50), 41, short, reset: date(200))],
+                       now: now)
+        check(history.flush(), "write the shifted-sample fixture")
+        let directory = root.appendingPathComponent(name)
+        let manifestURL = directory.appendingPathComponent("manifest.json")
+        var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+        var files = manifest["files"] as! [String: [String: Any]]
+        let week = files.keys.first!
+        let shardURL = directory.appendingPathComponent(files[week]!["name"] as! String)
+        var shard = try JSONSerialization.jsonObject(with: Data(contentsOf: shardURL)) as! [String: Any]
+        var rows = shard["rows"] as! [[Any]]
+        let index = rows.firstIndex { ($0[2] as? Double) == date(0).timeIntervalSince1970 }!
+        rows[index][8] = (rows[index][8] as! Double) + seconds
+        shard["rows"] = rows
+        let data = try JSONSerialization.data(withJSONObject: shard)
+        try data.write(to: shardURL)
+        files[week]!["bytes"] = data.count
+        manifest["files"] = files
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+        return buckets(store(name), short).filter { $0.start == date(0) }
+    }
+    let rounded = try shifted(-0.000_5)
+    check(rounded.count == 1 && rounded[0].latest?.date == rounded[0].cycle.segmentStart,
+          "a sample half a millisecond before its cycle start is clamped to it")
+    let damaged = try shifted(-1)
+    check(damaged.isEmpty, "a sample a second before its cycle start is still damaged")
+}
+
 do {
     let history = store("alternating-rollout")
     history.ingest([observation(t, 10),
