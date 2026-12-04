@@ -149,7 +149,9 @@ This list uses the inventory’s approximate app 1.5.4 cutoff and covers the rel
 
 For each release, compare [the backing inventory](INVENTORY-v8.md#10-tabla-de-respaldo) with [Sources/Cala](../../Sources/Cala) and [both languages of the release notes](../../docs/releases). Re-check every affected string, geometry, timing, limit, requirement and conditional privacy flow. Record the app version, current Swift file:line and release note with each changed claim. Update EN and ES together, refresh native captures with test data when needed, and rerun copy, token and browser checks. Keep the approved archive as the design baseline.
 
-**Synced through app 1.5.16** (site strings in `website/site/src/i18n/{en,es}.json`):
+**Synced through app 1.5.18** (site strings in `website/site/src/i18n/{en,es}.json`):
+
+- **1.5.17–1.5.18 · Weather.** The catalog demos the current temperature and seven forecast rows in Celsius and Fahrenheit. The FAQ explains how to move Weather from Hidden to the bar. Since 1.5.18, Weather uses the Mac’s approximate location by default and keeps previously chosen cities. [1.5.17 EN](../../docs/releases/1.5.17.en.md) · [ES](../../docs/releases/1.5.17.es.md)
 
 - **1.5.15–1.5.16 · Switch Profile on macOS 27.** The User widget’s requirement now says to enable the login helper once per Mac in Settings → Tray → User with an administrator password, so the login screen selects the chosen account (`v9.widget.user.needs`). [1.5.15 EN](../../docs/releases/1.5.15.en.md) · [ES](../../docs/releases/1.5.15.es.md) · [1.5.16 EN](../../docs/releases/1.5.16.en.md) · [ES](../../docs/releases/1.5.16.es.md) · `Settings/TraySettings.swift:268–340`
 - **1.5.15 · Uninstall.** The FAQ answer says uninstalling removes the login helper if it was enabled (`uninstallA`). `Lifecycle.swift:217–219`
