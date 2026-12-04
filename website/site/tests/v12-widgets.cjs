@@ -13,7 +13,7 @@ run(async()=>{const b=await launch(engine);try{
     return {h:document.getElementById('widgets').offsetHeight,cols,rows,needed:Math.ceil(cells/cols),filterRows:new Set([...f.children].map(b=>Math.round(b.getBoundingClientRect().top))).size,
       overflowing:[...g.children,f,...f.children].filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.dataset.widget||el.dataset.filter||el.className),
       intro:document.querySelector('#widgets-intro').textContent,bg:getComputedStyle(document.querySelector('#widgets')).backgroundColor,body:getComputedStyle(document.body).backgroundColor};});
-  for(const [w,h] of [[1440,900],[390,844]]){
+  for(const [w,h] of [[1440,900],[375,812],[390,844],[412,915]]){
     await p.setViewportSize({width:w,height:h});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
     for(const selector of removed)assert.equal(await p.locator(selector).count(),0,selector+' still in the page');
     const r=await height();
@@ -30,18 +30,18 @@ run(async()=>{const b=await launch(engine);try{
     console.log(engine,w,'sección Widgets',Math.round(r.h),'px ·',r.cols,'columnas');
   }
   await p.setViewportSize({width:1440,height:900});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
-  // Grid: 18 tiles, featured ones span 2 columns, every tile shows a face and a name.
+  // Grid: 19 tiles, featured ones span 2 columns, every tile shows a face and a name.
   const grid=await p.evaluate(()=>{const tiles=[...document.querySelectorAll('#widget-grid .widget-tile')];const one=tiles.find(t=>!t.hasAttribute('data-featured')).getBoundingClientRect().width;
     return {n:tiles.length,cols:getComputedStyle(document.querySelector('#widget-grid')).gridTemplateColumns.split(' ').length,
       featured:tiles.filter(t=>t.hasAttribute('data-featured')).map(t=>[t.dataset.widget,Math.round(t.getBoundingClientRect().width/one)]),
       complete:tiles.every(t=>t.querySelector('.tile-face').children.length&&t.querySelector('.tile-name').textContent.trim())};});
-  assert.equal(grid.n,18);assert.ok(grid.complete);
+  assert.equal(grid.n,19);assert.ok(grid.complete);
   assert.deepEqual(grid.featured.map(([id,span])=>[id,span>=2]),[['calendar',true],['projects',true]]);
-  // Filter: Development shows 4; All restores 18; arrows move the selection.
+  // Filter: Development shows 4; All restores 19; arrows move the selection.
   const visible=()=>p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].filter(t=>!t.hidden).length);
   await p.locator('.widget-filter [data-filter=dev]').click();assert.equal(await visible(),4);
   await p.keyboard.press('ArrowRight');assert.equal(await p.locator('.widget-filter [aria-selected=true]').getAttribute('data-filter'),'mac');
-  await p.keyboard.press('Home');assert.equal(await visible(),18);
+  await p.keyboard.press('Home');assert.equal(await visible(),19);
   // Every tile opens its sheet with the right panel; Esc closes and focus returns to the tile.
   const ids=await p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].map(t=>t.dataset.widget));
   for(const [i,id] of ids.entries()){
@@ -81,6 +81,68 @@ run(async()=>{const b=await launch(engine);try{
   assert.notEqual(await p.evaluate(()=>displays.widgets.flyout.querySelector('.system-list-head ~ *')?.textContent||displays.widgets.flyout.textContent),before);
   // Esc still closes the sheet after using the panel inside it.
   await p.keyboard.press('Escape');await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open,null,{timeout:2000});
+  // Weather shows a seven-day sample and updates the panel and faces on a keyboard unit change.
+  await p.setViewportSize({width:375,height:812});
+  await p.emulateMedia({reducedMotion:'reduce'});
+  await p.locator('.widget-filter [data-filter=day]').click();
+  const weather=p.locator('#widget-grid [data-widget=weather]');
+  assert.equal(await weather.locator('.face-reading').textContent(),'21°C');
+  await weather.press('Enter');
+  const forecast=p.getByRole('table',{name:copy['native.weatherSample']});
+  await forecast.waitFor();
+  assert.equal(await p.locator('#sheet-title').textContent(),copy['v9.widget.weather.name']);
+  assert.equal(await forecast.locator('tbody tr').count(),7);
+  assert.ok((await forecast.locator('tbody th').nth(0).textContent()).includes(copy['native.weatherYesterday']));
+  assert.ok((await forecast.locator('tbody th').nth(1).textContent()).includes(copy['native.weatherToday']));
+  assert.deepEqual(await forecast.locator('tbody tr').nth(1).locator('td').allTextContents(),['18°C','23°C']);
+  assert.equal(await forecast.locator('tbody th svg use').count(),7);
+  assert.equal(await p.locator('#widget-display .flyout small').textContent(),copy['native.weatherCredits']);
+  const face=p.locator('#widget-display .native-bar [data-face=weather]');
+  assert.ok((await face.getAttribute('aria-label')).includes(copy['native.weatherCloudy']));
+  assert.equal(await face.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest('.sheet-body').getBoundingClientRect().bottom),true,'mobile Weather bar above the sheet footer');
+  const units=p.getByRole('group',{name:copy['native.weatherUnit']});
+  const celsius=units.getByRole('button',{name:'°C'});
+  const fahrenheit=units.getByRole('button',{name:'°F'});
+  const unitBorder=button=>button.evaluate(el=>{
+    const style=getComputedStyle(el);
+    return [style.borderTopWidth,style.borderTopColor,style.color];
+  });
+  const [borderWidth,borderColor,textColor]=await unitBorder(celsius);
+  assert.equal(borderWidth,'2px');
+  assert.equal(borderColor,textColor,'the selected unit has a visible outline in light mode');
+  assert.equal((await unitBorder(fahrenheit))[1],'rgba(0, 0, 0, 0)');
+  await fahrenheit.press('Space');
+  assert.equal(await fahrenheit.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await unitBorder(fahrenheit),[borderWidth,borderColor,textColor]);
+  assert.equal((await unitBorder(celsius))[1],'rgba(0, 0, 0, 0)');
+  assert.equal(await fahrenheit.evaluate(el=>document.activeElement===el),true);
+  assert.equal(await face.locator('.face-reading').textContent(),'70°F');
+  assert.match(await face.getAttribute('aria-label'),/70°F/);
+  assert.deepEqual(await forecast.locator('tbody tr').nth(1).locator('td').allTextContents(),['64°F','73°F']);
+  await face.press('Enter');assert.equal(await forecast.isVisible(),false);
+  await face.press('Enter');assert.equal(await forecast.isVisible(),true);
+  await celsius.press('Enter');
+  assert.equal(await face.locator('.face-reading').textContent(),'21°C');
+  await p.keyboard.press('Escape');await p.waitForFunction(()=>document.activeElement?.dataset.widget==='weather');
+  await p.setViewportSize({width:1440,height:900});
+  await p.emulateMedia({reducedMotion:'no-preference'});
+  // A keyboard activation from the FAQ switches away from Development and restores focus on close.
+  const devTab=p.locator('.widget-filter [data-filter=dev]');
+  await devTab.press('Enter');
+  assert.equal(await weather.isHidden(),true);
+  const weatherLink=p.getByRole('link',{name:copy.weatherDemoLink});
+  await p.locator('summary').filter({hasText:copy.weatherQ}).press('Enter');
+  await weatherLink.press('Enter');
+  await forecast.waitFor();
+  assert.equal(await p.locator('.widget-filter [aria-selected=true]').getAttribute('data-filter'),'day');
+  await p.locator('#sheet-prev').press('Enter');
+  assert.equal(await p.locator('#sheet-title').textContent(),copy['v9.widget.calendar.name']);
+  await p.locator('#sheet-next').press('Enter');
+  assert.equal(await p.locator('#sheet-title').textContent(),copy['v9.widget.weather.name']);
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(()=>document.activeElement?.id==='weather-demo-link');
+  assert.equal(await weatherLink.isVisible(),true);
+  assert.equal(await weather.isVisible(),true);
   // Prev / Next cycle inside the filter.
   await p.locator('.widget-filter [data-filter=dev]').click();
   const dev=await p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].filter(t=>!t.hidden).map(t=>t.dataset.widget));
@@ -96,6 +158,7 @@ run(async()=>{const b=await launch(engine);try{
   await p.keyboard.press('Escape');await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open,null,{timeout:2000});
   // Tray settings sheet: Disk → In More removes it from the mini bar; Reset → confirm brings it back.
   await p.locator('#tray-sheet-open').click();await p.waitForFunction(()=>document.querySelector('#tray-sheet').open);
+  assert.equal(await p.locator('#tray-settings [data-slot-group=hidden] [data-slot-row=weather]').count(),1);
   const diskInBar=()=>p.evaluate(()=>Boolean(displays.placement.nativeBar.querySelector('.bar-trailing > [data-face=disk]')));
   const moveDisk=async to=>{await p.locator('#tray-settings [data-slot-row=disk]').click({button:'right'});await p.locator(`#tray-settings .settings-menu [data-slot-to=${to}]`).click();};
   // The page's sample keeps Disk in More: bring it to the bar first, then send it back with the row menu.
@@ -108,10 +171,19 @@ run(async()=>{const b=await launch(engine);try{
   // Reset restores the app's shipped order (barDefaults), which has Disk in the bar.
   assert.equal(await p.evaluate(()=>barDefaults.includes('disk')),true);
   assert.equal(await diskInBar(),true,'Disk back after reset');
+  assert.equal(await p.locator('#tray-settings [data-slot-group=hidden] [data-slot-row=weather]').count(),1);
   await p.keyboard.press('Escape');
+  // Restoring a saved layout from before Weather preserves custom settings and adds it to Hidden.
+  await p.evaluate(()=>{
+    const saved=JSON.parse(localStorage.getItem('cala-website-tray'));
+    saved.hidden=saved.hidden.filter(id=>id!=='weather');
+    saved.columns=8;
+    localStorage.setItem('cala-website-tray',JSON.stringify(saved));
+  });
   // #feature-tray lands on #widgets.
   await p.goto('about:blank');await gotoHome(p,url+'#feature-tray');await p.waitForTimeout(1500);
   assert.ok(await p.evaluate(()=>Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<80&&location.hash==='#widgets'),'alias');
+  assert.deepEqual(await p.evaluate(()=>[trayPlacement.columns,trayPlacement.hidden]),[8,['weather']]);
   assert.deepEqual(errors,[]);
-  console.log(engine,'→ 18 mosaicos (',grid.cols,'columnas a 1440), Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets');
+  console.log(engine,'→ 19 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets');
 }finally{await b.close();}});
