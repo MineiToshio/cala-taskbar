@@ -135,6 +135,14 @@ final class UsagePace {
         let result: ForecastResult
         let calculatedAt: Date
 
+        var timelineStart: Date? {
+            switch result.display {
+            case .range: return result.timing?.range?.lowerBound
+            case .nearReset, .point: return result.timing?.nominal?.date
+            default: return nil
+            }
+        }
+
         /// Recheck at the next change in what the card can say about this exact reading.
         var nextPresentationChange: Date? {
             guard let timing = result.timing else { return nil }
@@ -157,12 +165,29 @@ final class UsagePace {
         private(set) var highWater: Double
         /// The result computed for exactly the current observation. Alerts use only this.
         private(set) var cached: CachedForecast?
-        /// The latest result for an earlier reading of the same series and cycle, shown while the
-        /// current reading is recomputed so the card never blanks between readings. Display only.
-        private(set) var carried: CachedForecast?
+        /// The latest result for an earlier reading of the same series and cycle. Display only.
+        private(set) var carried: (forecast: CachedForecast, observation: QuotaObservation)?
 
-        /// What the card shows: the current result, else the carried one.
-        var displayed: CachedForecast? { cached ?? carried }
+        func displayed(at now: Date) -> CachedForecast? {
+            if let cached { return cached }
+            guard let (forecast, observation) = carried else { return nil }
+            if forecast.result.display == .remaining { return forecast }
+            // Keep a timed forecast only while its first crossing is still ahead and the
+            // balance and cap inputs that produced it are unchanged.
+            guard let start = forecast.timelineStart, now < start,
+                  !UsagePace.isStale(observation.date, meter: observation.series.meter, now: now),
+                  current.used == observation.used, current.companion == observation.companion,
+                  current.bindingWeekly == observation.bindingWeekly,
+                  current.hardBlockUntil == observation.hardBlockUntil else { return nil }
+            return forecast
+        }
+
+        func forecastDeadline(now: Date, uptime: TimeInterval, nextAllowed: TimeInterval?) -> TimeInterval {
+            guard let cached else { return uptime }
+            let throttle = nextAllowed ?? uptime
+            guard let boundary = cached.nextPresentationChange else { return throttle }
+            return min(throttle, uptime + boundary.timeIntervalSince(now))
+        }
 
         init(key: ForecastKey) {
             self.key = key
@@ -171,9 +196,9 @@ final class UsagePace {
 
         mutating func update(_ observation: QuotaObservation) {
             if current != observation {
-                key = ForecastKey(observation: observation, cycle: key.cycle)
-                if let cached { carried = cached }
+                if let cached { carried = (cached, current) }
                 cached = nil
+                key = ForecastKey(observation: observation, cycle: key.cycle)
             }
             highWater = max(highWater, observation.used)
         }
@@ -183,9 +208,9 @@ final class UsagePace {
                 cached = forecast
                 carried = nil
             } else if completedKey.cycle == key.cycle, completedKey.observation.series == current.series,
-                      forecast.calculatedAt >= (carried?.calculatedAt ?? .distantPast) {
+                      forecast.calculatedAt >= (carried?.forecast.calculatedAt ?? .distantPast) {
                 // A result that finished after a newer reading arrived still describes this cycle.
-                carried = forecast
+                carried = (forecast, completedKey.observation)
             }
         }
 
@@ -327,11 +352,12 @@ final class UsagePace {
 
     /// Whether a recompute of the meter waits for its throttle.
     func throttled(_ provider: UsageProvider, _ meter: QuotaMeter) -> Bool {
-        nextAllowed[MeterKey(provider: provider, meter: meter)].map { $0 > ProcessInfo.processInfo.systemUptime } ?? false
+        let key = MeterKey(provider: provider, meter: meter)
+        let uptime = ProcessInfo.processInfo.systemUptime
+        return entries[key].map { $0.forecastDeadline(now: Date(), uptime: uptime, nextAllowed: nextAllowed[key]) > uptime } ?? false
     }
 
-    /// Records a finished computation and throttles the next one of its meter. A computation that finished after its
-    /// entry was replaced (a discontinuity, a new cycle or login) throttles nothing, so the new entry computes now.
+    /// Records a finished computation and sets the interval for refreshing an unchanged reading.
     func record(_ forecast: CachedForecast, for key: ForecastKey, started: TimeInterval) {
         let series = key.observation.series
         let meter = MeterKey(provider: series.provider, meter: series.meter)
@@ -352,12 +378,7 @@ final class UsagePace {
             if let old = previous?.current, old.date > current.date ||
                 (old.date == current.date && old.source.rawValue > current.source.rawValue) { continue }
 
-            let next = Entry.advanced(previous, with: current)
-            // A new cycle or series has nothing to show, so it computes now instead of waiting for the throttle.
-            if previous.map({ $0.key.cycle != next.key.cycle || $0.current.series != next.current.series }) ?? true {
-                nextAllowed[meter] = nil
-            }
-            entries[meter] = next
+            entries[meter] = Entry.advanced(previous, with: current)
         }
     }
 
@@ -392,11 +413,8 @@ final class UsagePace {
                 return meterKey
             }
         })
-        let deadlines = ready.map { meter in
-            let throttle = nextAllowed[meter] ?? uptime
-            let boundary = entries[meter]?.cached?.nextPresentationChange
-            let presentation = boundary.map { uptime + $0.timeIntervalSince(now) } ?? throttle
-            return (meter: meter, deadline: min(throttle, presentation))
+        let deadlines = ready.compactMap { meter in
+            entries[meter].map { (meter: meter, deadline: $0.forecastDeadline(now: now, uptime: uptime, nextAllowed: nextAllowed[meter])) }
         }
         let due = deadlines.filter { $0.deadline <= uptime }.map(\.meter)
         guard !due.isEmpty else {
@@ -434,6 +452,7 @@ final class UsagePace {
                 self.computing = false
                 self.activeForecasts.removeAll()
                 if !run.isCancelled { self.complete(results) }
+                // Observations received during the batch are already coalesced in entries.
                 self.refreshForecasts()
             }
         }
@@ -472,7 +491,7 @@ final class UsagePace {
         guard let meter = state.observation(for: window)?.meter,
               let entry = entries[MeterKey(provider: state.provider, meter: meter)],
               matches(entry, state, window, now: now),
-              let cached = display ? entry.displayed : entry.cached else { return nil }
+              let cached = display ? entry.displayed(at: now) : entry.cached else { return nil }
         let current = entry.current
         // Time can change a cap regime without a new provider observation.
         for cap in [current.companion, current.bindingWeekly] {
@@ -503,17 +522,17 @@ final class UsagePace {
             return Line(text: tx("Waiting for data in the new time zone", "Esperando datos de la nueva zona"), tone: .quiet)
         }
 
-        let exact = forecast(state, window, now: now)
-        let carried = exact == nil ? forecast(state, window, now: now, display: true) : nil
+        let result = forecast(state, window, now: now, display: true)
         let calculating = entry.map {
             matches($0, state, window, now: now)
-                && (activeForecasts.contains($0.key.generation) || scheduledForecasts.contains($0.key.generation))
+                && (activeForecasts.contains($0.key.generation) || scheduledForecasts.contains($0.key.generation)
+                    || (computing && $0.cached == nil && Self.plans($0.current.series.meter)))
         } ?? false
         let locale = Locale.current
         let clock = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: locale) ?? "HH"
         var calendar = Calendar.current
         calendar.timeZone = .current
-        return Self.forecastLine(exact ?? (carried?.display == .remaining ? carried : nil),
+        return Self.forecastLine(result,
                                  window: window, meter: meter, now: now, calendar: calendar,
                                  locale: locale, language: appLanguage, uses24HourClock: !clock.contains("a"),
                                  pending: calculating)
@@ -595,13 +614,17 @@ final class UsagePace {
                 }
                 guard now < date, date < reset else { return waiting }
                 let margin = marginText(reset.timeIntervalSince(date))
-                let exact = clock(date, day: .full)
                 let prefix = tx("May run out", "Podría agotarse")
-                let before = tx("before reset", "antes")
-                let text = minuteLabel(date, reset: reset).map { "\(prefix) " + clock($0, day: short && calendar.isDate($0, inSameDayAs: now) ? .none : .weekday) + " · \(margin) \(before)" }
-                    ?? relative(date, margin: margin)
-                let accessible = "\(prefix) \(exact) · \(margin) " + tx("before reset", "antes del reinicio") + " · " + estimate
-                return fitted([text + suffix, text, relative(date, margin: margin)],
+                let relativeText = relative(date, margin: margin)
+                let label = minuteLabel(date, reset: reset)
+                let text = label.map {
+                    let day: Day = short && calendar.isDate($0, inSameDayAs: now) ? .none : .weekday
+                    return "\(prefix) " + clock($0, day: day) + " · \(margin) " + tx("before reset", "antes")
+                } ?? relativeText
+                let spoken = label == nil ? relativeText
+                    : "\(prefix) " + clock(date, day: .full) + " · \(margin) " + tx("before reset", "antes del reinicio")
+                let accessible = spoken + " · " + estimate
+                return fitted([text + suffix, text, relativeText],
                               tone: .quiet, detail: detail, accessible: accessible, help: help(accessible, result: result, reset: reset))
             case .range:
                 guard let range, range.upperBound < reset, now < range.upperBound else { return waiting }
@@ -681,17 +704,20 @@ final class UsagePace {
             let beforeReset = tx("before reset", "antes del reinicio")
             let endOffset = hasOffsetChange(range)
             let end = clock(range.upperBound, day: .full, offset: endOffset)
-            let spokenInterval = inside ? tx("May run out by \(end)", "Podría agotarse de aquí a \(end)") : interval(range)
-            let accessible = (inside ? "" : summary + ". ") + spokenInterval + " · \(margin) \(beforeReset) · " + estimate
-            let originalMargin = marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(range.lowerBound))
-            let original = interval(range) + " · \(originalMargin) \(beforeReset) · " + estimate
-            let description = help(original, result: result, reset: reset, includeInterval: false)
-            let before = tx("before reset", "antes")
+            let relativeText = relative(range.upperBound, margin: margin, upperBound: true)
             let lower = roundedLabel(range.lowerBound, rule: .down, reset: reset)
             let upper = roundedLabel(range.upperBound, rule: .up, reset: reset)
-            let relativeText = relative(range.upperBound, margin: margin, upperBound: true)
+            let relativeEnd = inside && (upper == nil || hasOffsetChange(now...max(range.upperBound, upper ?? range.upperBound)))
+            let spokenInterval = inside ? tx("May run out by \(end)", "Podría agotarse de aquí a \(end)") : interval(range)
+            let spoken = relativeEnd ? relativeText : (inside ? "" : summary + ". ") + spokenInterval + " · \(margin) \(beforeReset)"
+            let accessible = spoken + " · " + estimate
+            let originalMargin = marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(range.lowerBound))
+            let original = interval(range) + " · \(originalMargin) \(beforeReset) · " + estimate
+            let description = help(relativeEnd ? accessible + ". " + original : original,
+                                   result: result, reset: reset, includeInterval: false)
+            let before = tx("before reset", "antes")
             var candidates: [String] = []
-            if let upper {
+            if let upper, !relativeEnd {
                 let sameDay = calendar.isDate(earliest, inSameDayAs: upper)
                 let hideDay = short && sameDay && calendar.isDate(upper, inSameDayAs: now)
                 let b = clock(upper, day: inside && !hideDay ? .full : (sameDay ? .none : .full))
@@ -710,11 +736,11 @@ final class UsagePace {
                         let shorter = "\(phrase) · \(margin) \(before)"
                         let dates = "\(a)–\(end)"
                         let conditional = tx("May run out \(dates)", "Podría agotarse \(dates)") + " · \(margin) \(before)"
-                        let compact = "\(dates) · \(margin) " + tx("early", "antes")
+                        let compact = "≈\(dates) · \(margin) " + tx("early", "antes")
                         let numericA = clock(lower, day: hideDay ? .none : .numeric, compact: true, offset: offset)
                         let numericB = clock(upper, day: calendar.isDate(lower, inSameDayAs: upper) ? .none : .numeric,
                                              compact: true, offset: offset)
-                        let numeric = "\(numericA)–\(numericB)·\(marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(earliest), compact: true)) "
+                        let numeric = "≈\(numericA)–\(numericB)·\(marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(earliest), compact: true)) "
                             + tx("early", "antes")
                         candidates = [full + suffix, shorter + suffix, conditional + suffix, full, shorter, conditional,
                                       compact + suffix, numeric + (confidence ? " · est." : ""), compact, numeric]
@@ -835,8 +861,15 @@ final class UsagePace {
         private func relative(_ date: Date, margin: String, upperBound: Bool = false) -> String {
             let seconds = date.timeIntervalSince(now)
             let duration = seconds < 60 ? tx("less than 1 min", "menos de 1 min") : marginText(seconds)
-            let when = upperBound ? tx("May run out within \(duration)", "Podría agotarse en hasta \(duration)")
-                : tx("May run out in \(duration)", "Podría agotarse en \(duration)")
+            let when: String
+            if upperBound, (60..<3600).contains(seconds) {
+                let minutes = Int((seconds / 60).rounded(.up))
+                when = tx("May run out in the next \(minutes) min", "Podría agotarse en los próximos \(minutes) min")
+            } else if upperBound, seconds >= 60 {
+                when = tx("May run out within \(duration)", "Podría agotarse en hasta \(duration)")
+            } else {
+                when = tx("May run out in \(duration)", "Podría agotarse en \(duration)")
+            }
             return "\(when) · \(margin) " + tx("before reset", "antes")
         }
 
@@ -940,7 +973,7 @@ final class UsagePace {
         let end = min(reset, result.timing?.reset ?? reset)
         let nearBand = meter.durationSeconds == 18_000 ? 900.0 : 3600.0
         guard now < eta, eta.timeIntervalSince(now) <= 3600, eta < end,
-              end.timeIntervalSince(range.upperBound) > nearBand else { return nil }
+              result.display == .range || end.timeIntervalSince(range.upperBound) > nearBand else { return nil }
         return eta
     }
 

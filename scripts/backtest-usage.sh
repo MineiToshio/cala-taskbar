@@ -3,7 +3,8 @@ set -euo pipefail
 
 usage() {
     print -u2 'Usage: scripts/backtest-usage.sh <sessions-root> [as-of-ISO8601]'
-    print -u2 '       scripts/backtest-usage.sh [--codex-sessions <root>] [--cala-history <copy> [--cala-cache <copy>]] [--as-of <ISO8601>] [--format text|ndjson|summary]'
+    print -u2 '       scripts/backtest-usage.sh [--codex-sessions <root>] [--cala-history <copy> [--cala-cache <copy>]] [--as-of <ISO8601>] [--format text|ndjson|summary] [--summary-output <path>]'
+    print -u2 'Set CALA_BACKTEST_ZONE to override the local timezone for Codex rollouts.'
     exit 2
 }
 
@@ -52,6 +53,8 @@ compile() {
     for unit in "${historyFlags[@]}"; do
         sources+=("$source_dir/${unit}.swift")
     done
+    # Config in the current build includes weather settings. The pinned baseline predates them.
+    if [[ -f "$source_dir/WeatherCore.swift" ]]; then sources+=("$source_dir/WeatherCore.swift"); fi
 
     cat "$source_dir/UsageQuotaHistory.swift" Checks/UsageBacktest/HistoryHook.swift.inc > "$prepared/UsageQuotaHistory.swift"
     # The legacy renderer consults the process clock preferences directly. Its temporary copy

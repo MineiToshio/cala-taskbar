@@ -21,4 +21,5 @@ done
 for required in --cala-history --cala-cache --codex-sessions --as-of; do
     [[ -n "${args[$required]:-}" ]] || usage
 done
+export CALA_BACKTEST_ZONE="${CALA_BACKTEST_ZONE:-America/Lima}"
 exec "${0:A:h}/backtest-usage.sh" "${original[@]}"

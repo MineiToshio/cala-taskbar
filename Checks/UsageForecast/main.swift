@@ -485,15 +485,9 @@ let quickTimed = engine.forecast(snapshot: quickSnapshot, current: current(quick
 let quickMS = Double(DispatchTime.now().uptimeNanoseconds - quickClock) / 1_000_000
 check(quickTimed.readiness == .quick && quickMS < 10, "quick estimate benchmark under 10 ms")
 
-// Provider resets arrive with fractional seconds, so one cycle's readings carry resets a second apart.
+// The stored segment has one reset anchor even when the current reading's reset wobbles.
 do {
-    let wobbleReset = weeklyReset.addingTimeInterval(-1)
-    let early = liveCycle(from: mondayNine, to: mondayNine.addingTimeInterval(hour / 2), reset: weeklyReset) { _ in 1 }
-    let late = liveCycle(from: mondayNine.addingTimeInterval(hour / 2), to: mondayNine.addingTimeInterval(hour),
-                         reset: wobbleReset, start: early.used) { _ in 1 }
     let end = mondayNine.addingTimeInterval(hour)
-    let wobbled = forecast(early.rows + late.rows, current(late.used, at: end, reset: wobbleReset), at: end)
-    check(wobbled.readiness == .quick && (wobbled.expectedUsed ?? 100) < 40, "±1 s resets reach the quick estimate after an hour")
     let single = liveCycle(from: mondayNine, to: end, reset: weeklyReset) { _ in 1 }
     for offset in [-1.0, 1.0] {
         let result = forecast(single.rows, current(single.used, at: end, reset: weeklyReset.addingTimeInterval(offset)), at: end)
@@ -838,6 +832,36 @@ do {
           && shortEvidence(from: begin, minutes: 90, direct: 60).display == .range
           && shortEvidence(from: begin, minutes: 91, direct: 61).display == .range,
           "short span/direct thresholds are 90/60 minutes and exclude quiet exposure")
+
+    let shortReset = begin.addingTimeInterval(5 * hour)
+    let drop = begin.addingTimeInterval(2 * hour)
+    let beforeDrop = liveCycle(shortKey, from: begin, to: drop, reset: shortReset, start: 20, in: lima) { _ in 37.5 }
+    check(beforeDrop.used == 95, "the preceding segment reaches 95% used")
+    let firstAfterDrop = QuotaBucket(series: shortKey, cycle: QuotaCycle(reset: shortReset, segmentStart: drop),
+                                    start: drop, deltaHundredths: 0, coveredSeconds: 0, quietSeconds: 0,
+                                    flags: [], latest: sample(drop, 79))
+    let dropped = forecast(beforeDrop.rows + [firstAfterDrop], current(79, for: shortKey, at: drop, reset: shortReset),
+                           at: drop, in: lima)
+    check(dropped.display == .insufficient && dropped.hold == .warmingUp,
+          "a regression on a bucket boundary starts a new evidence segment")
+
+    let minuteLater = drop.addingTimeInterval(60)
+    let newMinute = liveCycle(shortKey, from: drop, to: minuteLater, reset: shortReset, start: 79, in: lima) { _ in 0 }
+    let postDropReading = current(newMinute.used, for: shortKey, at: minuteLater, reset: shortReset)
+    let postDrop = forecast(beforeDrop.rows + newMinute.rows, postDropReading, at: minuteLater, in: lima)
+    check(postDrop.display == .insufficient && postDrop.hold == .warmingUp && postDrop.timing == nil,
+          "one minute after a drop from 95% to 79% cannot inherit earlier evidence for the same reset")
+
+    let recoveredAt = drop.addingTimeInterval(hour)
+    let recovered = liveCycle(shortKey, from: drop, to: recoveredAt, reset: shortReset, start: 79, in: lima) { _ in 4 }
+    let recoveredReading = current(recovered.used, for: shortKey, at: recoveredAt, reset: shortReset)
+    let withoutEarlierSegment = forecast(recovered.rows, recoveredReading, at: recoveredAt, in: lima)
+    let withEarlierSegment = forecast(beforeDrop.rows + recovered.rows, recoveredReading, at: recoveredAt, in: lima)
+    check(withEarlierSegment.quickEvidence == withoutEarlierSegment.quickEvidence
+          && withEarlierSegment.quickEvidence?.liveDebit == 4 && withEarlierSegment.quickEvidence?.liveDirectSeconds == hour
+          && withEarlierSegment.display != .range
+          && (withEarlierSegment.expectedUsed ?? 0) > (withoutEarlierSegment.expectedUsed ?? 100),
+          "the earlier segment still trains rates without contributing duration, debit, or persistence")
 
     let lateReplays = weeks(8, for: key, preceding: begin, debit: { index, slot in
         if index <= 2 { return slot == 24 ? 25 : 0 }

@@ -72,7 +72,15 @@ struct UsageForecast: UsageForecasting {
         let combined = History(rows: rows, gaps: gaps, since: earliest, through: availableThrough, run: run, trusted: false)
         let result = run.evaluate(combined, trusted: false)
         guard result.readiness == .learning else { return result }
-        var quick = run.quick(rows, through: availableThrough)
+        // Include a reading exactly on a bucket boundary when identifying the current segment.
+        let currentWindow = current.reset.addingTimeInterval(-Double(meter.durationSeconds) - QuotaObservation.explicitResetJitter)
+        let segment = snapshot.buckets(for: current.series, in: currentWindow..<current.date.addingTimeInterval(0.001))
+            .last { row in
+                row.cycle.segmentStart <= current.date && !row.flags.contains(.provisional)
+                    && row.latest?.attribution != .provisional
+                    && QuotaObservation.sameCycle(row.cycle.reset, current.reset)
+            }?.cycle
+        var quick = run.quick(rows, through: availableThrough, segment: segment)
         quick.availablePathCount = max(availablePaths, result.availablePathCount)
         return quick
     }
@@ -864,18 +872,18 @@ private extension UsageForecast {
         /// rate over the last 28 days where a slot has at least 30 minutes of evidence. The low estimate uses a
         /// pseudo-exposure of at least half the remaining prior hours and half the own rates. The old warning
         /// metric also counts 85% used with a quarter of the window left.
-        func quick(_ rows: ArraySlice<QuotaBucket>, through availableThrough: Date) -> ForecastResult {
+        func quick(_ rows: ArraySlice<QuotaBucket>, through availableThrough: Date, segment: QuotaCycle?) -> ForecastResult {
             guard !band.nearLimit else { return UsageForecast.capLimited(band == .full ? .blocked : .nearLimit) }
+            guard let segment else { return UsageForecast.warmingUp }
             guard let horizon = grid.calendar.date(byAdding: .day, value: -28, to: now) else { return UsageForecast.learning }
             var debit = 0.0
             var exposure = 0.0
             var ownDebit = Array(repeating: 0.0, count: 168)
             var ownSeconds = Array(repeating: 0.0, count: 168)
             var days: Set<Int> = []
-            var cycleStart: Date?
-            var cycleSeconds = 0.0
-            var cycleDirect = 0.0
-            var cycleDebit = 0.0
+            var segmentSeconds = 0.0
+            var segmentDirect = 0.0
+            var segmentDebit = 0.0
             var liveCycleFirst: Date?
             var openingUsed = current.used
             var liveCycleDays: Set<Int> = []
@@ -897,10 +905,10 @@ private extension UsageForecast {
                       row.deltaHundredths >= 0, row.coveredSeconds >= 0, row.quietSeconds >= 0 else { continue }
                 // Only days with an actual live reading count, not backfill or quiet bridges.
                 let liveDay = sample.flatMap { $0.attribution == .live ? grid.position($0.date).date : nil }
-                let currentCycle = QuotaObservation.sameCycle(row.cycle.reset, current.reset)
+                let currentSegment = row.cycle == segment
                 if let liveDay {
                     days.insert(liveDay)
-                    if currentCycle, let sample {
+                    if currentSegment, let sample {
                         liveCycleDays.insert(liveDay)
                         if sample.date < (liveCycleFirst ?? .distantFuture) {
                             liveCycleFirst = sample.date
@@ -917,11 +925,10 @@ private extension UsageForecast {
                 exposure += seconds * Self.prior(slot, short: short) / hour
                 ownDebit[slot] += row.delta
                 ownSeconds[slot] += seconds
-                if currentCycle {
-                    cycleStart = min(cycleStart ?? row.cycle.segmentStart, row.cycle.segmentStart)
-                    cycleSeconds += seconds
-                    cycleDirect += min(row.coveredSeconds, seconds)
-                    cycleDebit += row.delta
+                if currentSegment {
+                    segmentSeconds += seconds
+                    segmentDirect += min(row.coveredSeconds, seconds)
+                    segmentDebit += row.delta
                     if liveDay != nil {
                         liveCycleDirect += min(row.coveredSeconds, seconds)
                         liveCycleDebit += row.delta
@@ -935,12 +942,11 @@ private extension UsageForecast {
                     }
                 }
             }
-            // One hour of live readings in this cycle, or at least three (dense intervals are at most
+            // One hour of readings in this segment, or at least three (dense intervals are at most
             // 20 minutes, so 30 resolved minutes need three readings) over 30 minutes with some use.
-            guard let cycleStart else { return UsageForecast.warmingUp }
-            let span = current.date.timeIntervalSince(cycleStart)
-            guard (span + epsilon >= hour && cycleSeconds + epsilon >= 0.75 * hour)
-                    || (span + epsilon >= 1_800 && cycleDirect + epsilon >= 1_800 && cycleDebit > 0) else {
+            let span = current.date.timeIntervalSince(segment.segmentStart)
+            guard (span + epsilon >= hour && segmentSeconds + epsilon >= 0.75 * hour)
+                    || (span + epsilon >= 1_800 && segmentDirect + epsilon >= 1_800 && segmentDebit > 0) else {
                 return UsageForecast.warmingUp
             }
 

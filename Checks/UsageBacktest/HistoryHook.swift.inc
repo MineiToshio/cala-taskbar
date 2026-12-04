@@ -3,7 +3,6 @@
 extension UsageQuotaHistory {
     static func backtestSnapshot(_ observations: [ReplayObservation], cuts: [ContinuityCut], now: Date)
         -> (QuotaHistorySnapshot, Inventory) {
-        var cursor = QuotaCursor()
         var rows: [QuotaRowKey: QuotaStoredRow] = [:]
         var gaps: [QuotaGap] = []
         let boundaries = cuts.filter { $0.date <= now }.map { QuotaBoundary(date: $0.date, breaksQuiet: $0.breaksQuiet) }
@@ -11,19 +10,40 @@ extension UsageQuotaHistory {
         var admitted = 0
         var inferred = 0
         var excluded = 0
-        for reading in retained(observations, at: now) {
-            guard reading.observedAt >= earliest, let quota = reading.quota.normalized(now: now) else {
-                excluded += 1
-                continue
+        let available = observations.filter { $0.availableAt <= now && $0.observedAt <= now }
+        for readings in Dictionary(grouping: available, by: \.series).values {
+            let live = retained(readings.filter { $0.attribution == .live }, at: now)
+            let archive = readings.filter { $0.attribution != .live }.sorted {
+                ($0.observedAt, -$0.attribution.rawValue, $0.reset, $0.used)
+                    < ($1.observedAt, -$1.attribution.rawValue, $1.reset, $1.used)
             }
-            admitted += 1
-            if reading.inferredReset { inferred += 1 }
-            let change = cursor.ingest(quota, across: boundaries)
-            for cell in change.cells {
-                let key = cell.key
-                rows[key, default: QuotaStoredRow(key, imported: quota.attribution != .live)].apply(cell)
+            var liveCutoff = Date.distantFuture
+            for (imported, partition) in [(false, live), (true, archive)] {
+                var cursor = QuotaCursor()
+                var previousDate: Date?
+                for reading in partition {
+                    guard reading.observedAt >= earliest, let quota = reading.quota.normalized(now: now) else {
+                        excluded += 1
+                        continue
+                    }
+                    guard quota.date != previousDate else { continue }
+                    previousDate = quota.date
+                    admitted += 1
+                    if reading.inferredReset { inferred += 1 }
+                    if !imported && liveCutoff == .distantFuture {
+                        liveCutoff = QuotaObservation.bucketStart(quota.date, series: quota.series)
+                    }
+                    let cutoff = imported ? liveCutoff : .distantFuture
+                    let change = cursor.ingest(quota, across: imported ? [] : boundaries)
+                    for cell in change.cells where cell.key.start >= earliest && cell.key.start < cutoff {
+                        let key = cell.key
+                        rows[key, default: QuotaStoredRow(key, imported: imported)].apply(cell)
+                    }
+                    if let gap = change.gap, gap.start >= earliest, gap.end < cutoff { gaps.append(gap) }
+                    // As in production, the first imported endpoint past the seam may bound earlier cells.
+                    if quota.date >= cutoff { break }
+                }
             }
-            if let gap = change.gap { gaps.append(gap) }
         }
         let buckets = rows.values.map(\.bucket)
         let inventory = backtestInventory(buckets, gaps: gaps, admitted: admitted, excluded: excluded, inferred: inferred)

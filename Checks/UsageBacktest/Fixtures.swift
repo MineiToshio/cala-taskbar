@@ -35,6 +35,28 @@ func runFixtures(baselineFixture: String, version: String) throws {
     try require(known.buckets(for: series, in: fullRange) == expected.buckets(for: series, in: fullRange),
                 "future endpoints contribute no bucket debit or exposure")
 
+    func provisional(_ minutes: Double, used: Double) -> ReplayObservation {
+        let reading = sample(minutes / 60, used: used, duration: short).quota
+        return ReplayObservation(QuotaObservation(series: reading.series, date: reading.date, used: used,
+                                                   reset: reading.reset, source: .rollout, attribution: .provisional))
+    }
+    let firstAPI = sample(40.0 / 60, used: 10, duration: short)
+    let lastAPI = sample(50.0 / 60, used: 14, duration: short)
+    let mixedReadings = [provisional(25, used: 1), provisional(29, used: 2), provisional(34, used: 7),
+                         firstAPI, provisional(45, used: 95), provisional(50, used: 96), lastAPI]
+    let (mixed, _) = UsageQuotaHistory.backtestSnapshot(mixedReadings, cuts: [], now: lastAPI.observedAt)
+    let (liveOnly, _) = UsageQuotaHistory.backtestSnapshot([firstAPI, lastAPI], cuts: [], now: lastAPI.observedAt)
+    let mixedRows = mixed.buckets(for: firstAPI.series, in: fullRange)
+    let apiRows = mixedRows.filter { !$0.flags.contains(.provisional) }
+    try require(apiRows == Array(liveOnly.buckets(for: firstAPI.series, in: fullRange))
+                && apiRows.count == 1 && apiRows.first?.coveredSeconds == 600 && apiRows.first?.deltaHundredths == 400,
+                "API–provisional–API retains the complete direct API pair")
+    let importRows = mixedRows.filter { $0.flags.contains(.provisional) }
+    try require(importRows.count == 1 && importRows.first?.start == fixtureStart
+                && importRows.first?.coveredSeconds == 300 && importRows.first?.deltaHundredths == 200
+                && importRows.first?.latest?.date == fixtureStart.addingTimeInterval(29 * 60),
+                "the imported endpoint bounds earlier exposure, and the first live bucket takes precedence")
+
     let checkpointRows = [sample(16.8, used: 8), sample(42, used: 10, delay: 60), sample(41.7, used: 9),
                           sample(83.4, used: 15), sample(126, used: 20), sample(151.2, used: 30)]
     let terminal = sample(168 - 1.0/60, used: 34)

@@ -335,17 +335,17 @@ do {
     let first = QuotaObservation(series: series, date: now, used: 20, reset: weeklyReset, source: .api)
     let second = QuotaObservation(series: series, date: now.addingTimeInterval(300), used: 21, reset: weeklyReset, source: .api)
     var carry = UsagePace.Entry.advanced(nil, with: first)
-    expect("First launch has nothing to show until a result exists", carry.displayed == nil)
+    expect("First launch has nothing to show until a result exists", carry.displayed(at: now) == nil)
     carry.cache(.init(result: quickResult, calculatedAt: now), for: carry.key)
     carry = UsagePace.Entry.advanced(carry, with: second)
     expect("A new reading keeps showing the previous result instead of blanking",
-           carry.displayed?.result == quickResult && carry.cached == nil)
+           carry.displayed(at: now)?.result == quickResult && carry.cached == nil)
     expect("Alerts are not driven by the carried-over result", carry.cached == nil)
     let fresh = ForecastResult(expectedUsed: 30, exhaustProbability: nil, eta: nil, etaRange: nil, readiness: .quick,
                                hitWeeks: 0, effectiveWeeks: 0, learningDays: 1, quickWarning: true)
     carry.cache(.init(result: fresh, calculatedAt: now.addingTimeInterval(301)), for: carry.key)
     expect("The recompute for the new reading replaces the carried result",
-           carry.displayed?.result == fresh && carry.cached?.result == fresh && carry.carried == nil)
+           carry.displayed(at: now)?.result == fresh && carry.cached?.result == fresh && carry.carried == nil)
 
     let third = QuotaObservation(series: series, date: now.addingTimeInterval(600), used: 22, reset: weeklyReset, source: .api)
     let stale = UsagePace.Entry.advanced(carry, with: third)
@@ -353,7 +353,7 @@ do {
     var inFlightCarry = UsagePace.Entry.advanced(stale, with: late)
     inFlightCarry.cache(.init(result: quickResult, calculatedAt: now.addingTimeInterval(901)), for: stale.key)
     expect("A result finishing after a newer reading is carried for display, never cached for alerts",
-           inFlightCarry.displayed?.result == quickResult && inFlightCarry.cached == nil)
+           inFlightCarry.displayed(at: now)?.result == quickResult && inFlightCarry.cached == nil)
 
     let otherPlan = QuotaSeries(provider: .codex, profile: QuotaProfileID(rawValue: "test"), plan: "plus",
                                 meter: series.meter, timeZoneID: "UTC")
@@ -361,13 +361,13 @@ do {
                                    meter: series.meter, timeZoneID: "UTC")
     for changed in [otherPlan, otherAccount] {
         let moved = QuotaObservation(series: changed, date: now.addingTimeInterval(600), used: 21, reset: weeklyReset, source: .api)
-        expect("A series change clears the carried result", UsagePace.Entry.advanced(carry, with: moved).displayed == nil)
+        expect("A series change clears the carried result", UsagePace.Entry.advanced(carry, with: moved).displayed(at: now) == nil)
     }
     let nextReset = QuotaObservation(series: series, date: now.addingTimeInterval(600), used: 0,
                                      reset: weeklyReset.addingTimeInterval(week), source: .api)
-    expect("A new resets_at clears the pre-reset result", UsagePace.Entry.advanced(carry, with: nextReset).displayed == nil)
+    expect("A new resets_at clears the pre-reset result", UsagePace.Entry.advanced(carry, with: nextReset).displayed(at: now) == nil)
     let dropped = QuotaObservation(series: series, date: now.addingTimeInterval(600), used: 2, reset: weeklyReset, source: .api)
-    expect("A counter that drops at a reset clears the pre-reset result", UsagePace.Entry.advanced(carry, with: dropped).displayed == nil)
+    expect("A counter that drops at a reset clears the pre-reset result", UsagePace.Entry.advanced(carry, with: dropped).displayed(at: now) == nil)
 }
 
 var exhaustedOpus = opus
@@ -593,8 +593,10 @@ do {
         var subWindow = codex
         subWindow.resetsAt = subMinute
         let close = forecast(.nearReset, reset: subMinute, nominal: subDate)
-        expect("No valid clock minute uses a relative expression (\(language))",
-               line(close, subWindow, language: language, at: subNow).text.contains(spanish ? "menos de 1 min" : "less than 1 min"))
+        let subRow = line(close, subWindow, language: language, at: subNow)
+        let relative = spanish ? "en menos de 1 min" : "in less than 1 min"
+        expect("No valid clock minute uses the same relative expression in the row, VoiceOver, and help (\(language))",
+               subRow.text.contains(relative) && subRow.spokenText.contains(relative) && subRow.help?.contains(relative) == true)
 
         var lowRisk = forecast(.remaining, expected: 80, reset: claudeReset, nominal: claudeDates.lowerBound)
         lowRisk.exhaustProbability = 0.01
@@ -698,7 +700,28 @@ do {
         expect("Repeated wall time keeps offsets and uses absolute margins (\(language)): \(dstRow.text)",
                dstRow.text.contains("-04:00") && dstRow.text.contains("-05:00") && dstRow.text.contains("~2 h")
                && dstRow.accessibilityText?.contains("-05:00") == true)
+        let inside = line(dstResult, dstWindow, language: language, at: date("2026-11-01T05:55:00Z"),
+                          meter: short, calendar: dst)
+        let relative = language == "es" ? "en los próximos 15 min" : "in the next 15 min"
+        expect("An active range across the repeated hour uses the absolute time left (\(language)): \(inside.text)",
+               inside.text.contains(relative) && inside.spokenText.contains(relative)
+               && inside.help?.contains(relative) == true && inside.help?.contains("-05:00") == true)
     }
+
+    let soonReset = cut.addingTimeInterval(115 * 60)
+    let soonETA = cut.addingTimeInterval(50 * 60)
+    let soonRange = cut.addingTimeInterval(40 * 60)...cut.addingTimeInterval(60 * 60)
+    var learnedRange = forecast(.range, readiness: .likely, confidence: .learned, reset: soonReset,
+                                nominal: soonETA, range: soonRange)
+    learnedRange.eta = soonETA
+    learnedRange.etaRange = soonRange
+    let legacyEligible = learnedRange.readiness == .likely && cut < soonETA && soonETA < soonReset
+        && soonETA.timeIntervalSince(cut) <= hour
+    expect("The learned weekly range with 55 minutes after its late end stays eligible in v1 and v2",
+           legacyEligible && UsagePace.predictiveCrossing(learnedRange, meter: weekly, reset: soonReset, now: cut) == soonETA)
+    learnedRange.confidence = .initial
+    expect("The same range with initial confidence cannot send a predictive alert",
+           UsagePace.predictiveCrossing(learnedRange, meter: weekly, reset: soonReset, now: cut) == nil)
 
     let lower = cut.addingTimeInterval(3599)
     let alertRange = lower...lower.addingTimeInterval(5 * hour)
@@ -749,12 +772,18 @@ do {
         }
     }
     let plain = UsagePace.Line(text: "One line")
-    let long = forecast(.range, reset: claudeReset, nominal: cut.addingTimeInterval(hour),
-                        range: cut.addingTimeInterval(hour)...claudeReset.addingTimeInterval(-60))
-    let offscreen = line(long, claude, language: "es", clock24: false)
+    let twoDates = date("2026-12-05T16:45:00Z")...date("2026-12-07T00:30:00Z")
+    let long = forecast(.range, reset: claudeReset, nominal: twoDates.lowerBound, range: twoDates)
     let singleRowHeight = try render(plain)
-    let offscreenHeight = try render(offscreen)
-    expect("SwiftUI offscreen keeps a two-date 12-hour forecast on one line", offscreenHeight == singleRowHeight)
+    for language in ["es", "en"] {
+        let offscreen = line(long, claude, language: language, clock24: false)
+        let offscreenHeight = try render(offscreen)
+        let conditional = offscreen.text.hasPrefix("≈") || offscreen.text.hasPrefix(language == "es" ? "Podría" : "May")
+        expect("The two-date initial 12-hour estimate fits one SwiftUI row and stays conditional (\(language)): \(offscreen.text)",
+               offscreenHeight == singleRowHeight && offscreen.measuredWidth <= offscreen.tone.textBudget && conditional
+               && offscreen.text.contains("11:45") && offscreen.text.contains("7:30")
+               && offscreen.spokenText.contains(language == "es" ? "estimación inicial" : "early estimate"))
+    }
 
     if let output = ProcessInfo.processInfo.environment["CALA_FORECAST_SHOTS"] {
         for (name, result) in [("riskwithouttime", riskOnly), ("insufficient", uncertain)] {
@@ -896,7 +925,7 @@ do {
     for step in 1...8 {
         wobble = UsagePace.Entry.advanced(wobble, with: api(Double(step) * 15, 5 + Double(step) / 4,
                                                             reset: base.addingTimeInterval(step % 2 == 0 ? 0 : -1)))
-        kept = kept && wobble.displayed?.result == shown && wobble.key.cycle.reset == base
+        kept = kept && wobble.displayed(at: now)?.result == shown && wobble.key.cycle.reset == base
     }
     expect("Readings alternating 03:00:00 and 02:59:59 keep the previous result on the card", kept)
 }
@@ -919,7 +948,7 @@ do {
                                        timeZoneID: zone, source: .api, attribution: .live, now: clock)
     }
     var state = UsageState(provider: .codex, signedIn: true)
-    let first = reading(10, reset: resetAt, at: clock.addingTimeInterval(-60))
+    let first = reading(10, reset: resetAt, at: clock.addingTimeInterval(-360))
     state.acceptReading(first, original: nil)
     let firstObservations = observations(first)
     pace.apply(.observations(firstObservations))
@@ -945,12 +974,12 @@ do {
     }
     pace.record(.init(result: shown, calculatedAt: clock), for: firstEntry.key, started: ProcessInfo.processInfo.systemUptime)
 
-    let wobbled = reading(11, reset: resetAt.addingTimeInterval(-0.638), at: clock.addingTimeInterval(-30))
+    let wobbled = reading(11, reset: resetAt.addingTimeInterval(-0.638), at: clock.addingTimeInterval(-270))
     state.acceptReading(wobbled, original: nil)
     pace.apply(.observations(observations(wobbled)))
     expect("A reading whose reset wobbles by a second keeps the result visible while it recomputes",
            state.orderedWindows.first.flatMap { pace.line(state, $0, now: clock)?.text } == "~70% left at reset · quick estimate"
-           && pace.throttled(.codex, meter))
+           && !pace.throttled(.codex, meter))
 
     if let currentKey = pace.entry(.codex, meter)?.key {
         let starts = clock.addingTimeInterval(60)
@@ -966,11 +995,34 @@ do {
         expect("An expired range without work drops its time, and a stale reading uses age",
                pace.line(state, currentWindow, now: ends)?.text == "Not enough data yet"
                && pace.line(state, currentWindow, now: clock.addingTimeInterval(1800)) == nil)
+        var minuteReadings = state
+        let expected = pace.line(state, currentWindow, now: clock)?.text
+        for offset in [-210.0, -150, -90, -30] {
+            let sample = reading(11, reset: resetAt, at: clock.addingTimeInterval(offset))
+            minuteReadings.acceptReading(sample, original: nil)
+            pace.apply(.observations(observations(sample)))
+            expect("Weekly minute reading at \(offset) s keeps a future range and bypasses the five-minute throttle",
+                   expected != nil && pace.line(minuteReadings, minuteReadings.orderedWindows[0], now: clock)?.text == expected
+                   && pace.entry(.codex, meter)?.current.date == sample.date
+                   && !pace.throttled(.codex, meter) && pace.entry(.codex, meter)?.cached == nil)
+        }
+        // Another reading arrives while a refresh for the previous one is in flight.
+        guard let running = pace.entry(.codex, meter) else { fatalError("Missing weekly refresh") }
+        let newest = reading(11, reset: resetAt, at: clock.addingTimeInterval(-25))
+        minuteReadings.acceptReading(newest, original: nil)
+        pace.apply(.observations(observations(newest)))
+        pace.record(.init(result: temporal, calculatedAt: clock), for: running.key, started: ProcessInfo.processInfo.systemUptime)
+        let newestWindow = minuteReadings.orderedWindows[0]
+        expect("Completing superseded work queues the latest reading immediately and retains the valid range for display only",
+               pace.entry(.codex, meter)?.current.date == newest.date && pace.entry(.codex, meter)?.cached == nil
+               && !pace.throttled(.codex, meter) && pace.line(minuteReadings, newestWindow, now: clock)?.text == expected)
+        expect("The carried range disappears at its start even when its end is still ahead",
+               pace.line(minuteReadings, newestWindow, now: starts)?.text == "Not enough data yet")
         var updated = state
         let newer = reading(12, reset: resetAt, at: clock.addingTimeInterval(-20))
         updated.acceptReading(newer, original: nil)
         pace.apply(.observations(observations(newer)))
-        expect("A new live reading does not carry a previous reading's time",
+        expect("A changed balance invalidates the previous reading's time",
                pace.line(updated, updated.orderedWindows[0], now: clock)?.text == "Not enough data yet")
         if let updatedKey = pace.entry(.codex, meter)?.key {
             pace.record(.init(result: shown, calculatedAt: clock), for: updatedKey, started: ProcessInfo.processInfo.systemUptime)
@@ -983,13 +1035,13 @@ do {
                                                reset: QuotaObservation.resetAnchor(resetAt), source: .api)]))
     pace.apply(.discontinuity(.claude))
     expect("A Claude discontinuity clears only Claude's entry",
-           pace.entry(.claude, meter) == nil && pace.entry(.codex, meter)?.displayed?.result == shown)
+           pace.entry(.claude, meter) == nil && pace.entry(.codex, meter)?.displayed(at: clock)?.result == shown)
 
     let nextReset = clock.addingTimeInterval(week - hour)
     let fresh = reading(0, reset: nextReset, at: clock.addingTimeInterval(-10))
     pace.apply(.observations(observations(fresh)))
     expect("A new cycle computes at once instead of waiting for the throttle",
-           !pace.throttled(.codex, meter) && pace.entry(.codex, meter)?.displayed == nil)
+           !pace.throttled(.codex, meter) && pace.entry(.codex, meter)?.displayed(at: clock) == nil)
     // A computation that started before a discontinuity and finished after it must not throttle the new login.
     guard let stale = pace.entry(.codex, meter) else { fatalError("Missing Codex entry") }
     pace.apply(.discontinuity(.codex))
@@ -998,7 +1050,7 @@ do {
                                                             timeZoneID: zone, source: .api, attribution: .live, now: clock)))
     pace.record(.init(result: shown, calculatedAt: clock), for: stale.key, started: ProcessInfo.processInfo.systemUptime)
     expect("A late result for a replaced entry neither throttles nor shows on the new one",
-           !pace.throttled(.codex, meter) && pace.entry(.codex, meter)?.displayed == nil)
+           !pace.throttled(.codex, meter) && pace.entry(.codex, meter)?.displayed(at: clock) == nil)
 
     pace.apply(.discontinuity(nil))
     expect("A global discontinuity clears every provider", pace.entry(.codex, meter) == nil)
@@ -1017,7 +1069,7 @@ do {
     traveling.acceptReading(wobbled, original: nil)
     pace.apply(.observations(observations(wobbled)))
     expect("A compatible new-zone reading cannot carry over the old-zone result",
-           pace.entry(.codex, meter)?.displayed == nil)
+           pace.entry(.codex, meter)?.displayed(at: clock) == nil)
     pace.apply(.discontinuity(nil))
 
     // A meter the forecast never plans (here a 24-hour window) has no pending computation to announce.

@@ -38,7 +38,7 @@ private func prepare(work: String, historyPath: String, cachePath: String, sessi
               FileManager.default.isReadableFile(atPath: root.path) else {
             throw BacktestError.invalid("Sessions root must be a readable directory.")
         }
-        let calendar = replayCalendar(ProcessInfo.processInfo.environment["CALA_BACKTEST_ZONE"] ?? "America/Lima")
+        let calendar = replayCalendar(ProcessInfo.processInfo.environment["CALA_BACKTEST_ZONE"] ?? TimeZone.current.identifier)
         let key = QuotaImportKey(profile: QuotaProfileID(rawValue: "rollout-1"), timeZoneID: calendar.timeZone.identifier)
         let authURL = root.deletingLastPathComponent().appendingPathComponent("auth.json")
         let login = (try? Data(contentsOf: authURL)).flatMap(UsageJSON.object).flatMap(UsageJSON.codexAccount)
