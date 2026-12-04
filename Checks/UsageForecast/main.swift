@@ -845,6 +845,18 @@ do {
                                  at: drop, in: lima)
     check(toleratedDrop.readiness == .quick, "a one-point drop keeps the segment continuous")
 
+    let minuteLater = drop.addingTimeInterval(60)
+    let roundedDrop = QuotaBucket(series: shortKey, cycle: beforeDrop.rows.last!.cycle, start: drop,
+                                  deltaHundredths: 0, coveredSeconds: 0, quietSeconds: 0, flags: [], latest: sample(drop, 94))
+    let cumulativeDrop = current(93, for: shortKey, at: minuteLater, reset: shortReset)
+    let pendingDrop = forecast(beforeDrop.rows + [roundedDrop], cumulativeDrop, at: minuteLater, in: lima)
+    let newSegment = QuotaBucket(series: shortKey, cycle: QuotaCycle(reset: shortReset, segmentStart: minuteLater),
+                                 start: drop, deltaHundredths: 0, coveredSeconds: 0, quietSeconds: 0,
+                                 flags: [], latest: sample(minuteLater, 93))
+    let recordedDrop = forecast(beforeDrop.rows + [roundedDrop, newSegment], cumulativeDrop, at: minuteLater, in: lima)
+    check(pendingDrop == recordedDrop && pendingDrop.display == .insufficient && pendingDrop.hold == .warmingUp,
+          "95% → 94% → 93% opens the same new segment before and after history records 93%")
+
     let firstAfterDrop = QuotaBucket(series: shortKey, cycle: QuotaCycle(reset: shortReset, segmentStart: drop),
                                     start: drop, deltaHundredths: 0, coveredSeconds: 0, quietSeconds: 0,
                                     flags: [], latest: sample(drop, 79))
@@ -852,7 +864,6 @@ do {
     check(dropped.display == .insufficient && dropped.hold == .warmingUp,
           "a regression on a bucket boundary starts a new evidence segment")
 
-    let minuteLater = drop.addingTimeInterval(60)
     let newMinute = liveCycle(shortKey, from: drop, to: minuteLater, reset: shortReset, start: 79, in: lima) { _ in 0 }
     let postDropReading = current(newMinute.used, for: shortKey, at: minuteLater, reset: shortReset)
     let postDrop = forecast(beforeDrop.rows + newMinute.rows, postDropReading, at: minuteLater, in: lima)

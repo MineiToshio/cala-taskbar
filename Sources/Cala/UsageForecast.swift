@@ -1,5 +1,12 @@
 import Foundation
 
+extension QuotaObservation {
+    /// A rounded counter can fall one point below the segment's highest reading.
+    func continuesCounter(from highWater: Double) -> Bool {
+        used >= highWater - 1
+    }
+}
+
 struct UsageForecast: UsageForecasting {
     func forecast(snapshot: QuotaHistorySnapshot, current: QuotaObservation, calendar: Calendar, now: Date) -> ForecastResult {
         let meter = current.series.meter
@@ -74,17 +81,26 @@ struct UsageForecast: UsageForecasting {
         guard result.readiness == .learning else { return result }
         // Include a reading exactly on a bucket boundary when identifying the current segment.
         let currentWindow = current.reset.addingTimeInterval(-Double(meter.durationSeconds) - QuotaObservation.explicitResetJitter)
-        var segment = snapshot.buckets(for: current.series, in: currentWindow..<current.date.addingTimeInterval(0.001))
-            .last { row in
-                row.cycle.segmentStart <= current.date && !row.flags.contains(.provisional)
-                    && row.latest?.attribution != .provisional
-                    && QuotaObservation.sameCycle(row.cycle.reset, current.reset)
-            }?.cycle
+        let currentRows = snapshot.buckets(for: current.series, in: currentWindow..<current.date.addingTimeInterval(0.001))
+        var segment = currentRows.last { row in
+            row.cycle.segmentStart <= current.date && !row.flags.contains(.provisional)
+                && row.latest?.attribution != .provisional
+                && QuotaObservation.sameCycle(row.cycle.reset, current.reset)
+        }?.cycle
         // The current counter can arrive before history records the start of its new segment.
-        if let previous = snapshot.latestQuota(for: current.series, atOrBefore: current.date),
-           previous.cycle == segment, previous.sample.attribution == current.attribution,
-           current.used < previous.sample.used - 1 {
-            segment = QuotaCycle(reset: current.reset, segmentStart: current.date)
+        if let activeSegment = segment {
+            var highWater = 0.0
+            for row in currentRows where row.cycle == activeSegment && !row.flags.contains(.provisional) {
+                if let latest = row.latest, latest.date <= current.date, latest.attribution == current.attribution {
+                    highWater = max(highWater, latest.used)
+                }
+                for sample in row.earlierCompanionSamples where sample.date <= current.date && sample.attribution == current.attribution {
+                    highWater = max(highWater, sample.used)
+                }
+            }
+            if !current.continuesCounter(from: highWater) {
+                segment = QuotaCycle(reset: current.reset, segmentStart: current.date)
+            }
         }
         var quick = run.quick(rows, through: availableThrough, segment: segment)
         quick.availablePathCount = max(availablePaths, result.availablePathCount)

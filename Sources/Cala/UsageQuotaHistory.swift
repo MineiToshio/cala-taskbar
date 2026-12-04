@@ -109,7 +109,7 @@ private struct QuotaCursor: Codable {
                 && anchor.reset.timeIntervalSince(observation.date) <= Double(meter.durationSeconds)
                 && observation.used >= highWater
         } ?? false
-        let continuous = equivalentReset && sameAttribution && !breaksQuiet && observation.used >= highWater - 1
+        let continuous = equivalentReset && sameAttribution && !breaksQuiet && observation.continuesCounter(from: highWater)
         if !continuous {
             cycle = QuotaCycle(reset: observation.reset, segmentStart: observation.date)
             highWater = observation.used
