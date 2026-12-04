@@ -22,9 +22,9 @@ const [url,engine,shots]=process.argv.slice(2);
       }
       return {overflow:document.documentElement.scrollWidth-innerWidth,rows:ids.length,locale:document.documentElement.lang};
     });
-    assert.deepEqual(metrics,{overflow:0,rows:18,locale});
+    assert.deepEqual(metrics,{overflow:0,rows:19,locale});
     assert.deepEqual(errors,[]);
-    console.log(engine+' '+width+'×'+height+' '+locale+' '+colorScheme+' → 18 filas, 0 errores, 0 desbordamientos');
+    console.log(engine+' '+width+'×'+height+' '+locale+' '+colorScheme+' → 19 widgets, 0 errores, 0 desbordamientos');
   }
   for(const [width,height] of [[320,640],[768,1024],[1024,768]]){
     await page.setViewportSize({width,height});await gotoHome(page,url+'?stress=1');

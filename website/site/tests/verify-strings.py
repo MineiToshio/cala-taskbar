@@ -65,6 +65,15 @@ tour_copy = {'tour.count', 'tour.finish', 'tour.finderTitle', 'tour.switchTitle'
 tour_controls = {'v10.back', 'demo.next', 'demo.pause', 'v10.endTour', 'v10.yourTurn', 'v10.startAgain', 'v10.allFeatures'}
 # Edits after approval: the stable Cala.dmg download and app changes through 1.5.17 (HANDOFF.md).
 app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose'}
+weather_faq = ('weatherQ', 'weatherA', 'weatherDemoLink')
+weather_copy = set(weather_faq) | {
+    'v9.widget.weather.name', 'v9.widget.weather.benefit', 'v9.widget.weather.needs',
+} | {
+    'native.weather' + suffix for suffix in (
+        'City', 'C', 'F', 'Unit', 'Sample', 'Min', 'Max', 'Yesterday', 'Today',
+        'Cloudy', 'Clear', 'Rain', 'Settings', 'Credits',
+    )
+}
 changed = {
     'en': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
            'copyLink': 'Copy link', 'copyError': 'Copy this link to open it on your Mac.'},
@@ -76,7 +85,7 @@ claim_prefixes = ('v10.', 'v11.', 'v12.')
 same = {'v11.demoTag', 'v11.keyTab', 'v12.content.files.dmg'}
 for key in en:
     assert isinstance(en[key], str) and isinstance(es[key], str), key
-    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy:
+    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy | weather_copy:
         assert en[key].strip() and es[key].strip(), f'Empty production string: {key}'
     assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', es[key])), key
     if key == 'tour.count':
@@ -90,7 +99,7 @@ for key in en:
 approved_markup = RenderedCopy((design / 'index.html').read_text())
 for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
-    expected_keys = approved.keys() | legal | report_faq | tour_copy
+    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy
     assert dictionary.keys() == expected_keys, f'{lang}: {sorted(dictionary.keys() ^ expected_keys)}'
     differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits | app_sync_edits]
     assert not differences, (lang, differences)
@@ -98,7 +107,8 @@ for lang, dictionary in values.items():
     page = RenderedCopy((root / 'out' / lang / 'index.html').read_text())
     assert page.locale == lang, page.locale
     for kind in ('copy', 'labels'):
-        actual = [(key, value) for key, value in getattr(page, kind) if key not in legal | report_faq | tour_controls]
+        actual = [(key, value) for key, value in getattr(page, kind)
+                  if key not in legal | report_faq | tour_controls | set(weather_faq)]
         expected = [(key, dictionary[key]) for key, _ in getattr(approved_markup, kind) if key not in tour_controls]
         assert actual == expected, (
             lang, kind, 'counts', len(actual), len(expected),
@@ -109,6 +119,9 @@ for lang, dictionary in values.items():
     assert legal_copy == expected_legal, (lang, legal_copy)
     assert [(key, value) for key, value in page.copy if key in report_faq] == [
         (key, dictionary[key]) for key in ('reportsQ', 'reportsA')
+    ]
+    assert [(key, value) for key, value in page.copy if key in weather_faq] == [
+        (key, dictionary[key]) for key in weather_faq
     ]
     assert [(key, value) for key, value in page.copy if key in tour_controls] == [('v10.back', dictionary['v10.back'])]
     assert [(key, value) for key, value in page.labels if key in tour_controls] == [('v10.endTour', dictionary['v10.endTour'])]

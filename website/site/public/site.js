@@ -47,7 +47,7 @@ const widgets = [
   ['projects','code',380], ['mail','envelope',380], ['tasks','checklist',380], ['battery','battery',316],
   ['keyboard','keyboard',316], ['bluetooth','bluetooth',316], ['brightness','sun',316],
   ['user','person',316], ['downloads','download-circle',316], ['trash','trash',316],
-  ['calendar','calendar',380], ['join','video',380]
+  ['weather','weather-cloud',304], ['calendar','calendar',380], ['join','video',380]
 ];
 const widgetById = Object.fromEntries(widgets.map(widget => [widget[0],widget]));
 const widgetName = id => caption('widget.' + id + '.name');
@@ -268,6 +268,35 @@ function calendarPanel(scene) {
     (offset ? row('refresh',a('backToday'),'','month','reset') : '') + foot('gear','notificationSettings');
 }
 
+const weatherCurrent = ['Cloudy', 'weather-cloud', 21];
+const weatherForecast = [
+  ['Cloudy', 'weather-cloud', 17, 21],
+  ['Cloudy', 'weather-cloud', 18, 23],
+  ['Clear', 'sun', 18, 24],
+  ['Clear', 'sun', 19, 25],
+  ['Cloudy', 'weather-cloud', 19, 23],
+  ['Rain', 'weather-rain', 18, 22],
+  ['Cloudy', 'weather-cloud', 18, 23]
+];
+function weatherTemperature(celsius, unit) {
+  return Math.round(unit === 'weatherF' ? celsius * 9 / 5 + 32 : celsius) + app(unit);
+}
+function weatherPanel(scene) {
+  const unit = scene.sample.weatherUnit;
+  const weekday = new Intl.DateTimeFormat(replicaLocale(), {weekday:'long',timeZone:'America/Lima'});
+  const units = `<div role="group" aria-label="${a('weatherUnit')}">${segments('weatherUnit',['weatherC','weatherF'],unit)}</div>`;
+  return head('weatherCity',units) + divider +
+    `<table class="weather-forecast" aria-label="${a('weatherSample')}">
+      <thead><tr><td></td><th scope="col">${a('weatherMin')}</th><th scope="col">${a('weatherMax')}</th></tr></thead>
+      <tbody>${weatherForecast.map(([condition,glyph,min,max],i) => {
+        const day = i < 2 ? a(i === 0 ? 'weatherYesterday' : 'weatherToday') : esc(weekday.format(Date.now() + (i - 1) * 86_400_000));
+        return `<tr><th scope="row">${icon(glyph)}${day}<span class="sr-only">, ${a('weather' + condition)}</span></th>
+          <td>${weatherTemperature(min,unit)}</td><td>${weatherTemperature(max,unit)}</td></tr>`;
+      }).join('')}</tbody>
+    </table>` + divider + foot('location','weatherSettings') +
+    `<small class="subtle">${a('weatherCredits')}</small>`;
+}
+
 function serverPanel(scene) {
   const samples = [['component-library','Vite',5173,'bolt',215],['studio-web','Next.js',3000,'triangle',300],['studio-data','PostgreSQL',5432,'database',100]];
   const visible = samples.filter(([name]) => !scene.sample.stopped.includes(name));
@@ -440,7 +469,7 @@ function tasksPanel(scene) {
 const widgetPanels = {
   system:systemPanel,'system-details':systemDetails,disk:diskPanel,'claude-codex':quotasPanel,
   calendar:calendarPanel,join:calendarPanel,servers:serverPanel,docker:dockerPanel,
-  projects:projectPanel,mail:mailPanel,tasks:tasksPanel
+  projects:projectPanel,mail:mailPanel,tasks:tasksPanel,weather:weatherPanel
 };
 // SB: display, bar, live thumbnail, switcher and Zones share the same model.
 const scheme = matchMedia('(prefers-color-scheme:light)');
@@ -522,7 +551,7 @@ const sceneSeeds = {
 function samples() {
   return {
     wifi:true,network:'Studio Network',sound:true,volume:63,brightness:68,bluetooth:true,devices:['Studio Headphones'],
-    lowPower:false,keyboard:'US',profile:'Alex Rivera',trash:4,metric:'processor',systemExpanded:false,month:0,stopped:[],
+    lowPower:false,keyboard:'US',profile:'Alex Rivera',trash:4,metric:'processor',systemExpanded:false,month:0,stopped:[],weatherUnit:'weatherC',
     docker:true,dockerChanges:{},dockerRemoved:new Set(),dockerConfirm:null,dockerCollapsed:[],dockerTab:'containers',projectTab:'activity',projectOpen:null,
     mailRead:[],mailRemoved:[],mailSelected:[],mailOpen:null,mailUnread:[],taskList:'Studio',taskDetails:{},taskDates:fixtureTaskDates('Studio'),taskDone:[],taskAdding:false,taskEditing:null,taskEdits:{},customTasks:[]
   };
@@ -893,6 +922,7 @@ class Display {
     if (id === 'system') return reading('cpu','21%');
     if (id === 'disk') return reading('disk','29%');
     if (id === 'battery') return reading('battery','72%');
+    if (id === 'weather') return reading(weatherCurrent[1],weatherTemperature(weatherCurrent[2],this.sample.weatherUnit));
     if (id === 'docker') return '<span class="docker-face' + (this.sample.docker && !this.sample.dockerRemoved.has('redis') && !this.sample.dockerChanges.redis ? ' docker-running' : '') + '">' + reading('whale',this.sample.docker ? String(visibleContainers(this.sample).filter(([name,,on]) => this.sample.dockerChanges[name] ?? on).length) : '') + '</span>';
     if (id === 'servers') return reading('rack',this.sample.stopped.length < 3 ? String(3-this.sample.stopped.length) : '');
     if (id === 'mail') return reading('envelope',String(sampleMessages.filter((_,i)=>unreadMail(this.sample,i)).length || ''));
@@ -902,9 +932,13 @@ class Display {
     return icon(widgetById[id][1]);
   }
   face(id,inMore = false,index = 0) {
-    const name = id === 'more' ? a('more') : widgetName(id);
+    const name = this.faceLabel(id);
     const tab = inMore ? index > 0 ? -1 : 0 : 0;
     return `<button type="button" class="tray-face" data-face="${id}" tabindex="${tab}" aria-label="${name}">${this.faceBody(id)}</button>`;
+  }
+  faceLabel(id) {
+    if (id === 'weather') return [widgetName(id),a('weather' + weatherCurrent[0]),weatherTemperature(weatherCurrent[2],this.sample.weatherUnit)].join(', ');
+    return id === 'more' ? a('more') : widgetName(id);
   }
   renderBar() {
     const active = this.windows.find(window => window.id === this.front && !window.closed && !window.minimized);
@@ -947,6 +981,7 @@ class Display {
     this.root.querySelectorAll('[data-face]').forEach(button => {
       if (['join','calendar'].includes(button.dataset.face)) return;
       button.innerHTML = this.faceBody(button.dataset.face);
+      if (button.dataset.face === 'weather') button.setAttribute('aria-label',this.faceLabel('weather'));
     });
   }
   updateClock() {
@@ -2327,7 +2362,12 @@ class Display {
         const [key,option] = value.split(':');
         s[key] = option;
         if (key === 'metric') s.systemExpanded = false;
-        update(); return;
+        update();
+        if (key === 'weatherUnit' && this.name === 'widgets') {
+          updateWidget('weather');
+          widgetGrid.querySelector('[data-widget=weather] .tile-face').innerHTML=tileFace('weather');
+        }
+        return;
       }
       case 'network': s.network = value; break;
       case 'device': s.devices = s.devices.includes(value) ? s.devices.filter(device => device !== value) : [...s.devices,value]; break;
@@ -3596,7 +3636,7 @@ async function startChapter(name,button) {
 }
 for(const button of document.querySelectorAll('[data-demo]'))button.addEventListener('click',()=>startChapter(button.dataset.demo,button).catch(console.error));
 const groups = [
-  ['day',()=>t('v10.groupDay'),['calendar','mail','tasks']],
+  ['day',()=>t('v10.groupDay'),['calendar','weather','mail','tasks']],
   ['dev',()=>t('v10.groupDev'),['claude-codex','projects','servers','docker']],
   ['mac',()=>t('v10.groupMac'),['system','disk','battery','downloads','trash']],
   ['quick',()=>t('v10.groupQuick'),['wifi','bluetooth','volume','brightness','keyboard','user']]
@@ -3607,18 +3647,22 @@ const tags={
   docker:()=>t('v10.tagDocker'),battery:()=>t('v10.tagBattery'),brightness:()=>t('v10.tagBrightness')
 };
 const placementKeys=['bar','more','hidden'];
-const shippedOrder=()=>({bar:[...barDefaults],more:['keyboard','bluetooth','brightness','user','downloads','trash'],hidden:[]});
+const shippedOrder=()=>({bar:[...barDefaults],more:[...moreDefaults],hidden:['weather']});
 const initialPlacement=()=>{
   try{
     const saved=JSON.parse(preference('cala-website-tray'));
+    if(!placementKeys.every(key=>Array.isArray(saved?.[key])))throw new Error('Invalid tray placement');
     const ids=placementKeys.flatMap(key=>saved[key]);
-    if(new Set(ids).size===17 && ids.length===17 && ids.every(id=>widgetOrder.includes(id)&&id!=='calendar')
-        && Number.isInteger(saved.columns) && saved.columns>=3 && saved.columns<=10 && typeof saved.trayOn==='boolean')return saved;
+    if(new Set(ids).size===ids.length && ids.every(id=>widgetOrder.includes(id)&&id!=='calendar')
+        && Number.isInteger(saved.columns) && saved.columns>=3 && saved.columns<=10 && typeof saved.trayOn==='boolean'){
+      if(ids.length===widgetOrder.length-1)return saved;
+      if(ids.length===widgetOrder.length-2 && !ids.includes('weather'))return {...saved,hidden:[...saved.hidden,'weather']};
+    }
   }catch{}
   return {
     bar:['wifi','volume','claude-codex','system','servers','projects','battery'],
     more:['keyboard','bluetooth','brightness','disk','docker','tasks','user','downloads','trash'],
-    hidden:['mail'],columns:6,trayOn:true
+    hidden:['mail','weather'],columns:6,trayOn:true
   };
 };
 const trayPlacement=initialPlacement();
@@ -3707,6 +3751,7 @@ widgetFilter.addEventListener('keydown',event=>{
 });
 function updateWidget(id){
   currentWidget=id;
+  widgetSheet.dataset.catalogWidget=id;
   widgetSheet.querySelector('.sheet-face').innerHTML=tileFace(id);
   document.querySelector('#sheet-title').textContent=t('v9.widget.'+id+'.name');
   widgetSheet.querySelector('.sheet-benefit').innerHTML=widgetBenefit(id);
@@ -3784,7 +3829,7 @@ traySheet.addEventListener('close',()=>{
 
 const slotHeading={bar:'slotBar',more:'slotMore',hidden:'slotHidden'};
 const slotMove={bar:'slotToBar',more:'slotToMore',hidden:'slotToHidden'};
-const details=new Set(['claude-codex','system','projects','disk','mail','tasks']);
+const details=new Set(['claude-codex','system','projects','disk','mail','tasks','weather']);
 let pickedSlot,slotDrag,slotPress,slotSuppress=false,slotMenuSource;
 const handleArt='<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>';
 function renderTraySettings(){
