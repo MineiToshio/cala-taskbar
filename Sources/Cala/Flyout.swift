@@ -845,14 +845,12 @@ struct UsagePane: View {
                     Text(resetLabel(window, now: now)).font(.system(size: 10.5)).monospacedDigit().flyoutSecondary()
                         .fixedSize(horizontal: false, vertical: true)
                     if let forecastLine {
-                        VStack(alignment: .leading, spacing: 2) {
-                            UsageForecastLine(line: forecastLine)
-                            if let detail = forecastLine.detail {
-                                Text(detail).font(.system(size: 9.5)).flyoutTertiary()
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .accessibilityHidden(true)
+                        UsageForecastRow(line: forecastLine, secondary: FlyoutStyle.secondary(dark: scheme == .dark),
+                                         tertiary: FlyoutStyle.tertiary(dark: scheme == .dark),
+                                         iconColor: StatusColor.color(forecastLine.tone == .critical ? .critical : .attention,
+                                                                      dark: scheme == .dark))
+                            .accessibilityHidden(true)
+                            .help(forecastLine.help ?? forecastLine.text)
                     } else if let staleDate, staleDate != state.reading?.date {
                         Text(age(staleDate, now: now)).font(.system(size: 10.5)).flyoutSecondary()
                     }
@@ -860,8 +858,9 @@ struct UsagePane: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityValue(
                     tx("\(remaining)% left", "\(remaining)% restante")
-                    + (forecastLine.map { ". " + $0.text + ($0.detail.map { ". " + $0 } ?? "") } ?? "")
+                    + (forecastLine.map { ". " + ($0.accessibilityText ?? $0.text) + ($0.detail.map { ". " + $0 } ?? "") } ?? "")
                 )
+                .accessibilityHint(forecastLine?.help ?? "")
             }
             if let error = state.error {
                 Label(error, systemImage: "exclamationmark.circle").font(.system(size: 11)).flyoutSecondary()
@@ -888,43 +887,6 @@ struct UsagePane: View {
         }
         .padding(12)
         .flyoutSection()
-    }
-}
-
-/// The forecast under a quota bar: the figure carries the weight, the qualifier steps back,
-/// and a warning gets one tinted symbol while its words stay in primary text.
-private struct UsageForecastLine: View {
-    @Environment(\.colorScheme) private var scheme
-    let line: UsagePace.Line
-    var body: some View {
-        let dark = scheme == .dark
-        switch line.tone {
-        case .quiet:
-            Text(line.text).font(.system(size: 10.5)).flyoutSecondary()
-                .fixedSize(horizontal: false, vertical: true)
-        case .normal:
-            Text(styled(dark: dark)).font(.system(size: 11.5)).foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-        case .attention, .critical:
-            let critical = line.tone == .critical
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: critical ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(StatusColor.color(critical ? .critical : .attention, dark: dark))
-                Text(line.text).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-    private func styled(dark: Bool) -> AttributedString {
-        var s = AttributedString(line.text)
-        if let figure = line.figure, let r = s.range(of: figure) {
-            s[r].font = Font.system(size: 11.5, weight: .semibold).monospacedDigit()
-        }
-        if let qualifier = line.qualifier, let r = s.range(of: qualifier, options: .backwards) {
-            s[r].foregroundColor = FlyoutStyle.secondary(dark: dark)
-        }
-        return s
     }
 }
 
