@@ -292,8 +292,12 @@ let shortResult = forecast(shortRows, shortReading, at: shortNow)
 check(shortResult.readiness == .likely && close(shortResult.exhaustProbability, 1), "same-phase five-hour forecast")
 check(shortResult.eta == shortNow.addingTimeInterval(hour) && shortResult.etaRange?.lowerBound == shortResult.eta,
       "stable short crossing has a median and interval")
-check(forecast(sessions(11), shortReading, at: shortNow).readiness == .learning, "requires twelve sessions")
-check(forecast(sessions(12), shortReading, at: shortNow).readiness == .likely, "twelve eligible sessions qualify")
+let elevenSessions = forecast(sessions(11), shortReading, at: shortNow)
+let twelveSessions = forecast(sessions(12), shortReading, at: shortNow)
+check(elevenSessions.readiness == .learning && elevenSessions.availablePathCount == 11 && elevenSessions.usedPathCount == 0,
+      "eleven comparable sessions fall back without using those paths")
+check(twelveSessions.readiness == .likely && twelveSessions.availablePathCount == 12 && twelveSessions.usedPathCount == 12,
+      "twelve comparable sessions are used")
 let wideShort = forecast(sessions(shift: 2.5), shortReading, at: shortNow)
 check(wideShort.readiness == .provisional && wideShort.eta == nil, "four-hour time match is provisional")
 check(forecast(sessions(shift: 4.5), shortReading, at: shortNow).readiness == .learning, "time match never exceeds four hours")
@@ -303,7 +307,7 @@ let betweenSamples = current(94, for: short, at: shortNow.addingTimeInterval(15 
 let clippedShort = forecast(shortRows, betweenSamples, at: betweenSamples.date)
 check(clippedShort.eta == betweenSamples.date.addingTimeInterval(hour), "interpolates mapped phase between samples")
 let uncertainShort = current(94, for: short, at: shortNow, reset: shortReset, binding: .unknown)
-check(forecast(shortRows, uncertainShort, at: shortNow).readiness == .learning, "unknown weekly state blocks a short forecast")
+check(forecast(shortRows, uncertainShort, at: shortNow).capEvidence == .missing, "unknown weekly state needs evidence")
 let bindingFull = current(94, for: short, at: shortNow, reset: shortReset, binding: fullAt(shortNow))
 func fullAt(_ date: Date) -> QuotaCapState { .present(.active(used: 100, reset: date.addingTimeInterval(day))) }
 check(forecast(shortRows, bindingFull, at: shortNow).readiness == .learning, "does not mix incompatible binding states")
@@ -611,6 +615,341 @@ print("Quick first hour (weekly): " + scenarioText.joined(separator: "; ") + Str
 print(String(format: "Quick estimate: 1%% at 1 h Monday 09:00 weekly → %.1f%% (day %d); 30%% after 1 day weekly → %.1f%% (warning %@); 20%% after 1 h on 5-hour → %.1f%%; DST weeks → %.1f%% / %.1f%%; benchmark %.3f ms",
              firstHour.expectedUsed ?? .nan, firstHour.learningDays, firstDay.expectedUsed ?? .nan,
              firstDay.quickWarning ? "yes" : "no", shortQuick.expectedUsed ?? .nan, dstResults[0], dstResults[1], quickMS))
+
+// Presentation fixtures use the same local zone and explicit clock as the diagnosis.
+do {
+    var lima = Calendar(identifier: .gregorian)
+    lima.timeZone = TimeZone(identifier: "America/Lima")!
+    let begin = lima.date(from: DateComponents(year: 2026, month: 11, day: 23, hour: 9))!
+    let end = begin.addingTimeInterval(week)
+    let key = series("display-fixtures", zone: lima.timeZone.identifier)
+
+    // Model the bucket rows emitted by dense API intervals, including direct intervals with zero debit.
+    func dense(through hours: Double, debit: (Date) -> Double, cap: QuotaCapState = .absent,
+               startingAt used: Double = 0) -> (rows: [QuotaBucket], reading: QuotaObservation) {
+        let cut = begin.addingTimeInterval(hours * hour)
+        let live = liveCycle(key, from: begin, to: cut, reset: end, in: lima, perHour: debit)
+        let rows = live.rows.map { bucket -> QuotaBucket in
+            var row = bucket
+            row.coveredSeconds += row.quietSeconds
+            row.quietSeconds = 0
+            row.latest = row.latest.map { sample($0.date, $0.used + used, cap) }
+            return row
+        }
+        return (rows, current(used + live.used, for: key, at: cut, reset: end, companion: cap))
+    }
+
+    // A. Three 20-minute intervals fit in a single resolved bucket.
+    let first = dense(through: 1, debit: { _ in 1 })
+    let small = forecast(first.rows, first.reading, at: first.reading.date, in: lima)
+    check(small.readiness == .quick && small.confidence == .initial && small.display == .remaining
+          && small.expectedUsed == firstHour.expectedUsed && (1...15).contains(small.expectedUsed ?? 100),
+          "1 pp in one hour yields the same opening balance")
+    check(small.timing?.reset == end && small.timing?.nominal == nil && small.timing?.conservative == nil
+          && small.timing?.range == nil && small.timing?.rangeSource == nil && small.pathCount == 0,
+          "little early use has a projected balance and no crossing")
+    let twentyMinutes = dense(through: 1 / 3, debit: { _ in 0.6 })
+    let warm = forecast(twentyMinutes.rows, twentyMinutes.reading, at: twentyMinutes.reading.date, in: lima)
+    check(close(twentyMinutes.reading.used, 0.2) && warm.confidence == .insufficient
+          && warm.display == .insufficient && warm.timing == nil && warm.hold == .warmingUp,
+          "one twenty-minute interval does not project a balance")
+
+    // B. A two-hour burst after nine idle hours, in a weekly-only Codex-like cycle.
+    let spike = dense(through: 11, debit: { $0.timeIntervalSince(begin) >= 9 * hour ? 2.5 : 0 }, cap: .unknown)
+    let peak = forecast(spike.rows, spike.reading, at: spike.reading.date, in: lima)
+    check(spike.reading.used == 5 && peak.readiness == .quick && peak.confidence == .initial && peak.display == .remaining
+          && (peak.expectedUsed ?? 100) < 35 && peak.timing?.nominal == nil && peak.timing?.conservative == nil,
+          "a strong two-hour burst still leaves a projected balance without a date")
+    let earlyHigh = dense(through: 35 / 60, debit: { _ in 5 }, cap: .unknown, startingAt: 85)
+    let high = forecast(earlyHigh.rows, earlyHigh.reading, at: earlyHigh.reading.date, in: lima)
+    check(high.readiness == .quick && high.quickWarning && high.timing?.nominal != nil
+          && high.confidence == .initial && high.display == .insufficient,
+          "the legacy warning and an early nominal crossing cannot publish a date at 35 minutes")
+
+    let singleBurst = dense(through: 26, debit: { $0 == begin ? 10 : 0 }, startingAt: 84)
+    let persistentUse = dense(through: 26, debit: {
+        [0, 5, 10, 17].contains(Int($0.timeIntervalSince(begin) / hour)) ? 2.5 : 0
+    }, startingAt: 84)
+    let single = forecast(singleBurst.rows, singleBurst.reading, at: singleBurst.reading.date, in: lima)
+    let persistent = forecast(persistentUse.rows, persistentUse.reading, at: persistentUse.reading.date, in: lima)
+    check(single.quickEvidence?.liveDebit == persistent.quickEvidence?.liveDebit
+          && single.quickEvidence?.liveSpanSeconds == persistent.quickEvidence?.liveSpanSeconds
+          && single.quickEvidence?.liveDirectSeconds == persistent.quickEvidence?.liveDirectSeconds
+          && single.quickEvidence?.liveDays == persistent.quickEvidence?.liveDays,
+          "the isolated spike and persistent usage match in debit, coverage and days")
+    check(single.timing?.range != nil && single.display == .riskWithoutTime && single.timeHold == .quickPersistence
+          && persistent.display == .range, "only persistent weekly use authorizes the otherwise comparable range")
+
+    let mostlyUsed = dense(through: 26, debit: {
+        [0, 5].contains(Int($0.timeIntervalSince(begin) / hour)) ? 2 : 0
+    }, startingAt: 94)
+    let later = forecast(mostlyUsed.rows, mostlyUsed.reading, at: mostlyUsed.reading.date, in: lima)
+    check(later.quickEvidence?.minimumDebit == 3 && later.quickEvidence?.liveDebit == 4
+          && later.display == .range, "an observed 94% opening with persistent usage can publish on fewer than ten points")
+
+    let currentOnly = dense(through: 26, debit: {
+        [0, 5, 10, 17].contains(Int($0.timeIntervalSince(begin) / hour)) ? 5 : 0
+    }, startingAt: 40)
+    let currentRate = forecast(currentOnly.rows, currentOnly.reading, at: currentOnly.reading.date, in: lima)
+    let pastStart = begin.addingTimeInterval(-week)
+    let priorCycle = liveCycle(key, from: pastStart, to: pastStart.addingTimeInterval(day), reset: begin, in: lima) { _ in 2 }
+    let fullRate = forecast(priorCycle.rows + currentOnly.rows, currentOnly.reading, at: currentOnly.reading.date, in: lima)
+    check(currentRate.quickEvidence == fullRate.quickEvidence && currentRate.timing?.range == nil && fullRate.display == .range,
+          "past-cycle rates can change the range without changing the current-cycle live evidence")
+
+    let profile = weeks(8, for: key, preceding: begin, cap: { _, _ in .unknown }, debit: { _, _ in 0.5 })
+    let profileCut = end.addingTimeInterval(-100 * hour)
+    func profileForecast(used: Double) -> ForecastResult {
+        forecast(profile, current(used, for: key, at: profileCut, reset: end, companion: .unknown), at: profileCut, in: lima)
+    }
+    let near = profileForecast(used: 50.25)
+    check(near.readiness == .provisional && near.confidence == .initial && near.display == .nearReset
+          && near.pathCount == 0 && near.exhaustProbability == nil && near.eta == nil && near.etaRange == nil,
+          "complete hour-of-day profile can show near-reset evidence without a replay probability")
+    check(close(near.expectedUsed, 100) && close(near.timing?.nominal?.secondsBeforeReset, 1_800)
+          && near.timing?.conservative == nil && near.timing?.range == nil, "profile scales only future debit in its conservative scenario")
+    let resetOnly = profileForecast(used: 50)
+    check(resetOnly.display == .nearReset && resetOnly.timing?.nominal == nil && resetOnly.timing?.nominalHitsAtReset == true,
+          "deterministic arrival exactly at reset is distinguishable from a pre-reset ETA")
+    for final in [99.49, 99.50, 99.99] {
+        let positiveBalance = profileForecast(used: final - 50)
+        check(close(positiveBalance.expectedUsed, final) && positiveBalance.display == .remaining
+              && positiveBalance.timing?.nominal == nil && positiveBalance.timing?.nominalHitsAtReset == false,
+              "a positive projected balance of less than 1 pp retains its unrounded value without an ETA")
+    }
+    let flatRows = weeks(8, for: key, preceding: begin, cap: { _, _ in .unknown }, debit: { _, _ in 0 })
+    let plateau = forecast(flatRows, current(99.6, for: key, at: profileCut, reset: end, companion: .unknown),
+                           at: profileCut, in: lima)
+    check(plateau.display == .remaining && plateau.expectedUsed == 99.6 && plateau.timing?.nominalHitsAtReset == false,
+          "a flat rate at 99.6% shows a positive projected balance")
+    for margin in [3_599.0, 3_600.0, 3_601.0] {
+        let boundary = profileForecast(used: 50 + 0.5 * margin / hour)
+        check(boundary.display == (margin <= 3_600 ? .nearReset : .insufficient)
+              && close(boundary.timing?.nominal?.secondsBeforeReset, margin)
+              && boundary.timing?.conservative == nil, "weekly single-scenario boundary follows exact seconds")
+    }
+    check(UsageForecast.profileTimeHold(sameHour: 799, duration: 1_000) == .profileSupport
+          && UsageForecast.profileTimeHold(sameHour: 800, duration: 1_000) == nil, "the profile date gate includes exactly 80%")
+    check(profileForecast(used: 30).display == .remaining, "a supported profile far from the limit shows its balance")
+    let profileEarly = profileForecast(used: 70)
+    check(profileEarly.display == .riskWithoutTime && profileEarly.timeHold == .profileOnly
+          && profileEarly.timing?.rangeSource == .scenarios
+          && close(profileEarly.timing?.conservative?.secondsBeforeReset, 25 * hour),
+          "a profile may retain an early range for diagnostics but does not present it")
+
+    // C. Freeze the scenario summaries to cover presentation boundaries independently of the replay fit.
+    func timing(nominal: Double, margins: ClosedRange<Double>) -> ForecastTiming {
+        func crossing(_ margin: Double) -> ForecastCrossing {
+            .init(date: end.addingTimeInterval(-margin), secondsBeforeReset: margin)
+        }
+        let conservative = crossing(margins.lowerBound)
+        return .init(reset: end, nominal: crossing(nominal), conservative: conservative,
+                     range: crossing(margins.upperBound).date...conservative.date, rangeSource: .historicalPaths)
+    }
+    func decide(_ nominal: Double, _ margins: ClosedRange<Double>, short: Bool = false, point: Bool = true) -> ForecastDisplay {
+        UsageForecast.presentation(timing: timing(nominal: nominal, margins: margins), short: short,
+                                   risk: .material, rangeEligible: true, pointEligible: point).display
+    }
+    check(decide(59 * 60, (45 * 60)...3_600) == .nearReset, "the complete weekly envelope is within the last hour")
+    check(decide(3_600, 3_600...3_600) == .nearReset, "weekly nominal at the exact 3,600-second border is near reset")
+    check(decide(900, 900...900, short: true) == .nearReset, "short nominal at the exact 900-second border is near reset")
+    check(decide(840, 840...840, short: true) == .nearReset, "short nominal at fourteen minutes is near reset")
+    check(decide(960, 960...960, short: true) == .point, "short nominal at sixteen minutes is outside the band")
+    check(decide(901, 901...901, short: true) == .point, "short point just outside the near-reset band")
+    check(decide(48 * hour, (46 * hour)...(50 * hour)) == .point, "a tight learned envelope two days early is a point")
+    check(decide(48 * hour, (46 * hour)...(50 * hour), point: false) == .range, "same range without strong point evidence stays a range")
+    check(decide(48 * hour, (46 * hour)...(51 * hour)) == .range, "five hours wide two days early stays a range")
+    check(decide(59 * 60, (45 * 60)...(120 * 60)) == .range, "a weekly range can touch the quiet band")
+    check(decide(59 * 60, (45 * 60)...(74 * hour)) == .riskWithoutTime, "an overly broad crossing range retains risk")
+    let replayMargins = (47 * hour)...(49 * hour)
+    let temporal = timing(nominal: 48 * hour, margins: replayMargins)
+    for (probability, hitWeeks, expected) in [
+        (0.0, 0, ForecastDisplay.remaining), (0.01, 2, .remaining), (0.2.nextDown, 2, .remaining),
+        (0.20, 1, .remaining), (0.20, 2, .range), (0.8.nextDown, 3, .range), (0.80, 2, .range), (0.80, 3, .point)
+    ] {
+        let material = UsageForecast.materialReplayRisk(probability: probability, hitWeeks: hitWeeks)
+        let strong = UsageForecast.strongReplayRisk(probability: probability, hitWeeks: hitWeeks)
+        let display = UsageForecast.presentation(timing: temporal, short: false, risk: material ? .material : .low,
+                                                 rangeEligible: material, pointEligible: strong).display
+        check(display == expected, "conditional dates preserve the balance below material risk and require strong mass for a point")
+    }
+    let lateMedian = ForecastCrossing(date: end.addingTimeInterval(-295), secondsBeforeReset: 295)
+    let partialTail = ForecastTiming(reset: end, nominal: lateMedian, conservative: nil, range: nil, rangeSource: nil,
+                                     earliestScenarioCrossing: end.addingTimeInterval(-2 * day))
+    check(UsageForecast.presentation(timing: partialTail, short: false, risk: .material).display == .riskWithoutTime,
+          "the earliest replay crossing blocks the quiet band even without the complete envelope")
+    check(UsageForecast.firstCrossing(used: 99, spans: [(end.addingTimeInterval(-hour), end, 1)], reset: end) == nil,
+          "a deterministic crossing exactly at reset produces no crossing")
+    check(UsageForecast.firstCrossing(used: 99.01, spans: [(end.addingTimeInterval(-hour), end, 1)], reset: end)
+          .map { close($0.secondsBeforeReset, 36) && $0.date < end } == true, "a crossing inside the final hour interpolates in real seconds")
+    let delayedRate = [(end.addingTimeInterval(-2 * hour), end, 2.0)]
+    let increasedRate = [(end.addingTimeInterval(-2 * hour), end, 4.0)]
+    let slowerCrossing = UsageForecast.firstCrossing(used: 97, spans: delayedRate, reset: end)
+    let fasterCrossing = UsageForecast.firstCrossing(used: 97, spans: increasedRate, reset: end)
+    check(close(slowerCrossing?.secondsBeforeReset, 0.5 * hour) && close(fasterCrossing?.secondsBeforeReset, 1.25 * hour),
+          "increasing a nonnegative rate advances its crossing")
+    let utcDate = ISO8601DateFormatter()
+    let firstRepeatedHour = utcDate.date(from: "2026-11-01T05:50:00Z")!
+    let secondRepeatedHour = utcDate.date(from: "2026-11-01T06:10:00Z")!
+    let eastern = TimeZone(identifier: "America/New_York")!
+    let fallReset = secondRepeatedHour.addingTimeInterval(30)
+    let subMinute = UsageForecast.firstCrossing(used: 99, spans: [(firstRepeatedHour, fallReset, 3)], reset: fallReset)
+    check(subMinute?.date == secondRepeatedHour && subMinute?.secondsBeforeReset == 30
+          && eastern.secondsFromGMT(for: firstRepeatedHour) != eastern.secondsFromGMT(for: secondRepeatedHour),
+          "the repeated local hour and a subminute margin use unrounded absolute time")
+    let afterTravel = series("display-fixtures", zone: eastern.identifier)
+    let travelReading = current(persistentUse.reading.used, for: afterTravel, at: persistentUse.reading.date, reset: end)
+    var easternCalendar = lima
+    easternCalendar.timeZone = eastern
+    let fromNewZone = forecast(persistentUse.rows, travelReading, at: travelReading.date, in: easternCalendar)
+    check(fromNewZone.display == .insufficient && fromNewZone.timing == nil, "a new zone cannot reuse the previous zone's history")
+
+    let shortKey = series("display-short", duration: 18_000, zone: lima.timeZone.identifier)
+    func shortEvidence(from start: Date, minutes: Double, direct: Double? = nil) -> ForecastResult {
+        let cut = start.addingTimeInterval(minutes * 60)
+        let reset = start.addingTimeInterval(5 * hour)
+        let live = liveCycle(shortKey, from: start, to: cut, reset: reset, start: 10, in: lima) { _ in 40 }
+        let rows = live.rows.enumerated().map { index, bucket -> QuotaBucket in
+            var row = bucket
+            if index == 0 { row.latest = sample(start, 10) }
+            if let direct {
+                row.coveredSeconds = row.coveredSeconds * direct / minutes
+                row.quietSeconds = bucket.coveredSeconds - row.coveredSeconds
+            }
+            return row
+        }
+        return forecast(rows, current(live.used, for: shortKey, at: cut, reset: reset), at: cut, in: lima)
+    }
+    let beforeMidnight = begin.addingTimeInterval(14 * hour)
+    let sameDay = shortEvidence(from: begin, minutes: 90)
+    let overnight = shortEvidence(from: beforeMidnight, minutes: 90)
+    check(sameDay.display == .range && overnight.display == .range && sameDay.quickEvidence?.liveDays == 1
+          && overnight.quickEvidence?.liveDays == 2, "90 min of persistent session use publishes with either local day count")
+    check(shortEvidence(from: begin, minutes: 89).timeHold == .quickSpan
+          && shortEvidence(from: begin, minutes: 91, direct: 59).timeHold == .quickDirect
+          && shortEvidence(from: begin, minutes: 90, direct: 60).display == .range
+          && shortEvidence(from: begin, minutes: 91, direct: 61).display == .range,
+          "short span/direct thresholds are 90/60 minutes and exclude quiet exposure")
+
+    let lateReplays = weeks(8, for: key, preceding: begin, debit: { index, slot in
+        if index <= 2 { return slot == 24 ? 25 : 0 }
+        return slot == 164 ? 19.9 : 0
+    }, resolved: { index, slot in index > 2 && slot == 164 ? 0.5 : 1 })
+    let replayCut = begin.addingTimeInterval(18 * hour)
+    let replayReading = current(80, for: key, at: replayCut, reset: end)
+    let variedEarlyReplays = weeks(8, for: key, preceding: begin, debit: { index, slot in
+        slot == (index.isMultiple(of: 2) ? 119 : 124) ? 40 : 0
+    })
+    let severalDays = forecast(variedEarlyReplays, replayReading, at: replayCut, in: lima)
+    check(severalDays.confidence == .learned && severalDays.display == .range
+          && severalDays.timing?.marginRangeSeconds == (43.5 * hour)...(48.5 * hour)
+          && severalDays.readiness == .likely && severalDays.eta != nil && severalDays.etaRange != nil,
+          "five hours of replay spread retain a range more than a day before reset")
+    check(before.confidence == .learned && before.display == .nearReset && before.timing?.rangeSource == .historicalPaths
+          && exactly.timing?.nominal == nil, "learned hits near reset keep their timing without presenting a date")
+
+    let reversed = forecast(lateReplays, replayReading, at: replayCut, in: lima)
+    if let timing = reversed.timing, let nominal = timing.nominal, let observed = timing.conservative {
+        check(nominal.date > observed.date && observed.date > replayCut && nominal.date < end
+              && timing.range?.contains(nominal.date) == true && timing.range?.contains(observed.date) == true
+              && timing.rangeSource == .historicalPaths,
+              "conditional medians may reverse but both belong to the three-scenario envelope")
+    } else {
+        check(false, "the reversed conditional fixture must generate both historical medians")
+    }
+    check(heavy.confidence == .learned && heavy.display == .point && heavy.timing?.rangeSource == .historicalPaths
+          && heavy.timing?.nominal?.date == heavy.eta && heavy.pathCount == 8, "replay promotion retains the legacy ETA and reports its paths")
+    check(burst.display == .remaining && burst.timing?.nominal != nil && burst.exhaustProbability != nil,
+          "an actual rare replay hit preserves a projected balance and a diagnostic p50")
+    check(ambiguous.confidence == .initial && ambiguous.display == .riskWithoutTime && ambiguous.pathCount == 8
+          && ambiguous.timing?.nominal != nil && ambiguous.timing?.conservative == nil && ambiguous.timing?.range == nil,
+          "provisional replays retain the nominal date when the observed scenario never hits")
+    for matchingWeeks in 0...3 {
+        let capRows = weeks(8, for: key, preceding: begin, cap: { index, date in
+            if index <= matchingWeeks { return .present(.inactive) }
+            return .present(.active(used: 10, reset: date.addingTimeInterval(2 * hour)))
+        })
+        let capReading = current(30, for: key, at: replayCut, reset: end, companion: .present(.inactive))
+        let selection = forecast(capRows, capReading, at: replayCut, in: lima)
+        check(selection.availablePathCount == matchingWeeks && selection.usedPathCount == (matchingWeeks < 3 ? 0 : 3)
+              && (selection.effectiveWeeks < 2) == (matchingWeeks < 3),
+              "weekly profile fallback reports drawable paths separately below two effective weeks")
+    }
+    let thinRisk = weeks(8, for: key, preceding: begin, cap: { index, date in
+        if index == 1 { return .present(.inactive) }
+        return .present(.active(used: 10, reset: date.addingTimeInterval(2 * hour)))
+    }, debit: { index, slot in index == 1 && slot == 24 ? 25 : 0 })
+    let thinOrigin = current(80, for: key, at: replayCut, reset: end, companion: .present(.inactive))
+    let thinRiskResult = forecast(thinRisk, thinOrigin, at: replayCut, in: lima)
+    check(thinRiskResult.availablePathCount == 1 && thinRiskResult.usedPathCount == 0
+          && thinRiskResult.exhaustProbability == nil && thinRiskResult.display == .remaining
+          && thinRiskResult.timing?.nominal == nil && (thinRiskResult.expectedUsed ?? 100) < 100,
+          "a hit in the only replay candidate does not suppress the independent profile balance")
+
+    // D. Guards apply ahead of presentation even at a high observed counter.
+    let withoutCoverage = current(90, for: key, at: begin.addingTimeInterval(3 * hour), reset: end)
+    let thin = forecast([], withoutCoverage, at: withoutCoverage.date, in: lima)
+    check(thin.display == .insufficient && thin.expectedUsed == nil && thin.timing == nil, "90% with no coverage has no temporal estimate")
+    check(burstHour.display == .insufficient && burstHour.timing?.nominal != nil && burstHour.timing?.conservative == nil,
+          "a high quick nominal alone abstains")
+    check(nearResult.display == .insufficient && nearResult.hold == .capLimited && nearResult.timing == nil
+          && nearResult.capEvidence == .nearLimit,
+          "the companion hold is preserved")
+    check(entirelyBlocked.display == .remaining && entirelyBlocked.confidence == .initial
+          && entirelyBlocked.timing?.reset == blocked.reset && entirelyBlocked.timing?.nominal == nil
+          && entirelyBlocked.capEvidence == .blocked,
+          "blocking through reset returns the current balance without a crossing")
+    var almostBlocked = current(99.7, for: key, at: begin, reset: end)
+    almostBlocked.hardBlockUntil = end
+    let heldBalance = forecast([], almostBlocked, at: begin, in: lima)
+    check(heldBalance.display == .remaining && heldBalance.expectedUsed == 99.7 && heldBalance.capEvidence == .blocked,
+          "an explicit block preserves a low positive balance")
+    check(forecast([], bindingFull, at: shortNow).capEvidence == .blocked,
+          "an observed full binding quota differs from a missing binding reading")
+    let exhausted = forecast([], current(100, for: key, at: begin, reset: end), at: begin, in: lima)
+    check(exhausted.display == .exhausted && exhausted.confidence == .insufficient && exhausted.eta == nil,
+          "actual exhaustion is an observation")
+    var rejected = first.reading
+    rejected.attribution = .verifiedArchive
+    let invalidReadings = [rejected, current(-1, for: key, at: begin, reset: end),
+                           current(90, for: key, at: begin, reset: begin),
+                           current(90, for: key, at: begin, reset: end, companion: .present(.unknown))]
+    check(invalidReadings.allSatisfy {
+        let result = forecast(first.rows, $0, at: $0.date, in: lima)
+        return result.display == .insufficient && result.timing == nil
+    }, "rejected or expired readings and unresolved caps have no ETA")
+    check(forecast([], invalidReadings.last!, at: begin, in: lima).capEvidence == .missing,
+          "an unresolved cap identifies missing evidence")
+
+    // E. Freeze each scenario's debit up to the crossing hour and its rate in that hour.
+    let cut = lima.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 21, minute: 19, second: 21))!
+    let nominalSlot = lima.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 9))!
+    let conservativeSlot = nominalSlot.addingTimeInterval(9 * hour)
+    let claudeReset = conservativeSlot.addingTimeInterval(9 * hour)
+    func frozenCurve(slot: Date, priorDebit: Double, slotRate: Double) -> ForecastCrossing? {
+        UsageForecast.firstCrossing(used: 61, spans: [
+            (cut, slot, priorDebit * hour / slot.timeIntervalSince(cut)),
+            (slot, slot.addingTimeInterval(hour), slotRate)
+        ], reset: claudeReset)
+    }
+    let nominal = frozenCurve(slot: nominalSlot, priorDebit: 38.98275514544082, slotRate: 1.3446729857436737)
+    let conservative = frozenCurve(slot: conservativeSlot, priorDebit: 38.95337982181691, slotRate: 0.360985990597405)
+    if let nominal, let conservative {
+        check(close(nominal.secondsBeforeReset, 64_754, within: 2)
+              && close(conservative.secondsBeforeReset, 31_935, within: 2)
+              && close(nominal.date.timeIntervalSince(nominalSlot), 46, within: 2)
+              && close(conservative.date.timeIntervalSince(conservativeSlot), 465, within: 2)
+              && cut < nominal.date && conservative.date < claudeReset,
+              "Claude at 61% reaches quota on Monday with 9–18 hours of margin")
+        let timing = ForecastTiming(reset: claudeReset, nominal: nominal, conservative: conservative,
+                                    range: nominal.date...conservative.date, rangeSource: .scenarios)
+        check(timing.marginRangeSeconds == conservative.secondsBeforeReset...nominal.secondsBeforeReset
+              && UsageForecast.presentation(timing: timing, short: false, risk: .material, rangeEligible: true).display == .range,
+              "deterministic range inverts date order for the margin and stays an initial range")
+    } else {
+        check(false, "both frozen Claude scenarios must cross")
+    }
+}
 
 // Build the full row-budget snapshot before the timed call. The selected short meter keeps
 // 16 weeks of half-hours; other streams fill the snapshot without entering its calculation.

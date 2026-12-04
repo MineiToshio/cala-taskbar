@@ -14,18 +14,20 @@ struct UsageForecast: UsageForecasting {
               current.reset.timeIntervalSince(current.date) <= Double(meter.durationSeconds) + 2 else { return Self.learning }
         if current.used == 100 {
             return .init(expectedUsed: 100, exhaustProbability: nil, eta: nil, etaRange: nil,
-                         readiness: .exhausted, hitWeeks: 0, effectiveWeeks: 0)
+                         readiness: .exhausted, hitWeeks: 0, effectiveWeeks: 0, display: .exhausted)
         }
 
         let start = max(now, min(current.hardBlockUntil ?? now, current.reset))
         if start == current.reset {
             return .init(expectedUsed: current.used, exhaustProbability: 0, eta: nil, etaRange: nil,
-                         readiness: .normal, hitWeeks: 0, effectiveWeeks: 0)
+                         readiness: .normal, hitWeeks: 0, effectiveWeeks: 0, confidence: .initial, display: .remaining,
+                         timing: .init(reset: current.reset, nominal: nil, conservative: nil, range: nil, rangeSource: nil),
+                         capEvidence: .blocked)
         }
 
         let cap = short ? current.bindingWeekly : current.companion
         let band = QuotaCapBand(cap, at: now)
-        guard band != .unresolved, !short || band != .unknown else { return Self.capLimited }
+        guard band != .unresolved, !short || band != .unknown else { return Self.capLimited(.missing) }
 
         var local = calendar
         local.timeZone = zone
@@ -54,18 +56,25 @@ struct UsageForecast: UsageForecasting {
             }.filter {
                 $0.date <= now && now.timeIntervalSince($0.date) <= 1_800 && Applicability($0.companion) != .unknown
             }.max { $0.date < $1.date }
-            if let latest, QuotaCapBand(latest.companion, at: now).nearLimit { return Self.capLimited }
+            if let latest {
+                let recentBand = QuotaCapBand(latest.companion, at: now)
+                if recentBand.nearLimit { return Self.capLimited(recentBand == .full ? .blocked : .nearLimit) }
+            }
         }
 
+        var availablePaths = 0
         if band != .unknown {
             let trusted = History(rows: rows, gaps: gaps, since: earliest, through: availableThrough, run: run, trusted: true)
             let result = run.evaluate(trusted, trusted: true)
             if result.readiness != .learning { return result }
+            availablePaths = result.availablePathCount
         }
         let combined = History(rows: rows, gaps: gaps, since: earliest, through: availableThrough, run: run, trusted: false)
         let result = run.evaluate(combined, trusted: false)
         guard result.readiness == .learning else { return result }
-        return run.quick(rows, through: availableThrough)
+        var quick = run.quick(rows, through: availableThrough)
+        quick.availablePathCount = max(availablePaths, result.availablePathCount)
+        return quick
     }
 
     /// Past cycles of the series that a provider restart cut short: the next cycle began more than the reset jitter
@@ -138,8 +147,73 @@ struct UsageForecast: UsageForecasting {
                                                 readiness: .learning, hitWeeks: 0, effectiveWeeks: 0)
     static let warmingUp = ForecastResult(expectedUsed: nil, exhaustProbability: nil, eta: nil, etaRange: nil,
                                           readiness: .learning, hitWeeks: 0, effectiveWeeks: 0, hold: .warmingUp)
-    static let capLimited = ForecastResult(expectedUsed: nil, exhaustProbability: nil, eta: nil, etaRange: nil,
-                                           readiness: .learning, hitWeeks: 0, effectiveWeeks: 0, hold: .capLimited)
+    static func capLimited(_ evidence: ForecastCapEvidence) -> ForecastResult {
+        .init(expectedUsed: nil, exhaustProbability: nil, eta: nil, etaRange: nil,
+              readiness: .learning, hitWeeks: 0, effectiveWeeks: 0, hold: .capLimited, capEvidence: evidence)
+    }
+
+    static func firstCrossing(used: Double, spans: [(start: Date, end: Date, ratePerHour: Double)],
+                              reset: Date) -> ForecastCrossing? {
+        integrate(used: used, spans: spans, reset: reset).crossing
+    }
+
+    enum RiskEvidence {
+        case low, unresolved, material
+    }
+
+    static func presentation(timing: ForecastTiming, short: Bool, risk: RiskEvidence,
+                             dateHold: ForecastTimeHold? = nil, rangeEligible: Bool = false, pointEligible: Bool = false,
+                             rangeHold: ForecastTimeHold = .scenarioAgreement)
+        -> (display: ForecastDisplay, hold: ForecastTimeHold?) {
+        if timing.nominalHitsAtReset {
+            return dateHold == nil ? (.nearReset, nil) : (.insufficient, dateHold)
+        }
+        switch risk {
+        case .low: return (.remaining, nil)
+        case .unresolved: return (.insufficient, dateHold ?? .unresolvedRisk)
+        case .material: break
+        }
+        if let dateHold { return (.riskWithoutTime, dateHold) }
+
+        let nearBand = short ? 900.0 : hour
+        let margins = timing.marginRangeSeconds
+        let earliestMargin = timing.earliestScenarioCrossing.map { timing.reset.timeIntervalSince($0) }
+        if let nominal = timing.nominal, nominal.secondsBeforeReset <= nearBand,
+           max(earliestMargin ?? 0, margins?.upperBound ?? 0) <= nearBand {
+            return (.nearReset, nil)
+        }
+        if let margins {
+            let width = margins.upperBound - margins.lowerBound
+            if pointEligible, timing.nominal != nil, margins.lowerBound > nearBand, width <= (short ? 0.5 : 4) * hour {
+                return (.point, nil)
+            }
+            if rangeEligible, margins.upperBound > nearBand {
+                return width <= (short ? 3 : 72) * hour ? (.range, nil) : (.riskWithoutTime, .wideRange)
+            }
+        }
+        return (.riskWithoutTime, rangeHold)
+    }
+
+    static func profileTimeHold(sameHour: TimeInterval, duration: TimeInterval) -> ForecastTimeHold? {
+        sameHour + epsilon >= 0.8 * duration ? nil : .profileSupport
+    }
+
+    static func quickTimeHold(_ evidence: ForecastQuickEvidence, short: Bool) -> ForecastTimeHold? {
+        guard evidence.liveSpanSeconds + epsilon >= (short ? 1.5 : 24) * hour else { return .quickSpan }
+        guard evidence.liveDirectSeconds + epsilon >= (short ? 1 : 6) * hour else { return .quickDirect }
+        guard evidence.liveDebit + epsilon >= evidence.minimumDebit else { return .quickDebit }
+        guard short || evidence.liveDays >= 2 else { return .quickDays }
+        guard evidence.separatedDebit else { return .quickPersistence }
+        return nil
+    }
+
+    static func materialReplayRisk(probability: Double, hitWeeks: Int) -> Bool {
+        probability >= 0.2 && hitWeeks >= 2
+    }
+
+    static func strongReplayRisk(probability: Double, hitWeeks: Int) -> Bool {
+        probability >= 0.8 && hitWeeks >= 3
+    }
 }
 
 private extension QuotaCapBand {
@@ -157,6 +231,54 @@ private extension UsageForecast {
     static let hour = 3_600.0
     static let day = 86_400.0
     static let epsilon = 0.000_001
+
+    typealias RateSpan = (start: Date, end: Date, ratePerHour: Double)
+
+    struct Integration {
+        let used: Double
+        let crossing: ForecastCrossing?
+        let hitsAtReset: Bool
+    }
+
+    static func integrate(used: Double, spans: [RateSpan], reset: Date) -> Integration {
+        var total = used
+        var crossing: ForecastCrossing?
+        var hitsAtReset = false
+        for span in spans {
+            let end = min(span.end, reset)
+            let duration = end.timeIntervalSince(span.start)
+            guard duration > 0 else { continue }
+            let beforeSpan = total
+            total += span.ratePerHour * duration / hour
+            if crossing == nil, beforeSpan < 100, span.ratePerHour > 0, total >= 100 || end == reset {
+                let offset = (100 - beforeSpan) / span.ratePerHour * hour
+                guard offset <= duration + epsilon else { continue }
+                let date = span.start.addingTimeInterval(total >= 100 ? min(offset, duration) : offset)
+                let margin = reset.timeIntervalSince(date)
+                if margin > epsilon, total >= 100 {
+                    crossing = .init(date: date, secondsBeforeReset: margin)
+                } else if end == reset, abs(margin) <= epsilon {
+                    hitsAtReset = true
+                }
+            }
+        }
+        return .init(used: total, crossing: crossing, hitsAtReset: hitsAtReset)
+    }
+
+    static func scenarioTiming(reset: Date, nominal: Integration, conservative: Integration) -> ForecastTiming {
+        let range = nominal.crossing.flatMap { first in conservative.crossing.map { second in
+            min(first.date, second.date)...max(first.date, second.date)
+        } }
+        return .init(reset: reset, nominal: nominal.crossing, conservative: conservative.crossing, range: range,
+                     rangeSource: range.map { _ in .scenarios }, nominalHitsAtReset: nominal.hitsAtReset,
+                     earliestScenarioCrossing: range?.lowerBound ?? nominal.crossing?.date ?? conservative.crossing?.date)
+    }
+
+    static func scenarioRisk(nominal: Integration, conservative: Integration, short: Bool, supported: Bool) -> RiskEvidence {
+        guard let crossing = nominal.crossing else { return .low }
+        let backed = conservative.used >= 99.5 || crossing.secondsBeforeReset <= (short ? 900 : hour)
+        return supported && backed ? .material : .unresolved
+    }
 
     static func decay(_ seconds: Double) -> Double { exp2(-max(0, seconds) / (28 * day)) }
 
@@ -517,9 +639,12 @@ private extension UsageForecast {
         let hitWeeks: Int
         let median: Double?
         let range: ClosedRange<Double>?
+        let earliest: Double?
 
         var risk: Bool { probability + epsilon >= 0.2 && hitWeeks >= 2 }
         var likely: Bool { probability + epsilon >= 0.8 && hitWeeks >= 3 }
+        var material: Bool { materialReplayRisk(probability: probability, hitWeeks: hitWeeks) }
+        var strong: Bool { strongReplayRisk(probability: probability, hitWeeks: hitWeeks) }
 
         init(paths: [Path], weights: [Double], duration: Double, trial: KeyPath<Replay, Trial>) {
             var expected = 0.0
@@ -539,6 +664,7 @@ private extension UsageForecast {
             self.probability = min(1, probability)
             hitWeeks = weeks.count
             times.sort { $0.0 < $1.0 }
+            earliest = times.first?.0
             median = UsageForecast.sortedQuantile(times, total: probability, at: 0.5)
             if let low = UsageForecast.sortedQuantile(times, total: probability, at: 0.1),
                let high = UsageForecast.sortedQuantile(times, total: probability, at: 0.9) {
@@ -636,7 +762,11 @@ private extension UsageForecast {
                 let matches = sessionPaths(history, profile: profile)
                 paths = matches.paths
                 wide = matches.wide
-                guard paths.count >= 12 else { return UsageForecast.learning }
+                guard paths.count >= 12 else {
+                    var result = UsageForecast.learning
+                    result.availablePathCount = paths.count
+                    return result
+                }
             } else {
                 paths = band == .unknown ? [] : weeklyPaths(history, profile: profile)
                 wide = false
@@ -644,21 +774,45 @@ private extension UsageForecast {
 
             let weights = Weights(paths, short: short)
             if !short, weights.effectiveWeeks + epsilon < 2 {
-                guard !band.nearLimit, let point = support.point else { return UsageForecast.learning }
-                return .init(expectedUsed: point, exhaustProbability: nil, eta: nil, etaRange: nil,
-                             readiness: .provisional, hitWeeks: 0, effectiveWeeks: weights.effectiveWeeks)
+                guard !band.nearLimit, let spans = support.spans else {
+                    var result = UsageForecast.learning
+                    result.availablePathCount = paths.count
+                    return result
+                }
+                let nominal = integrate(used: current.used, spans: spans, reset: current.reset)
+                let conservative = integrate(used: current.used, spans: spans.map { ($0.start, $0.end, 0.8 * $0.ratePerHour) },
+                                             reset: current.reset)
+                let timing = scenarioTiming(reset: current.reset, nominal: nominal, conservative: conservative)
+                let dateHold = profileTimeHold(sameHour: support.sameHour, duration: duration)
+                let risk = scenarioRisk(nominal: nominal, conservative: conservative, short: short,
+                                        supported: dateHold == nil)
+                let decision = presentation(timing: timing, short: short, risk: risk, dateHold: dateHold, rangeHold: .profileOnly)
+                return .init(expectedUsed: nominal.hitsAtReset ? 100 : min(100, nominal.used),
+                             exhaustProbability: nil, eta: nil, etaRange: nil,
+                             readiness: .provisional, hitWeeks: 0, effectiveWeeks: weights.effectiveWeeks,
+                             confidence: .initial, display: decision.display, timing: timing, pathCount: paths.count,
+                             availablePathCount: paths.count, timeHold: decision.hold)
             }
 
             let nominal = Outcome(paths: paths, weights: weights.paths, duration: duration, trial: \.nominal)
-            var result = ForecastResult(expectedUsed: max(current.used, nominal.expected),
-                                        exhaustProbability: nominal.probability, eta: nil, etaRange: nil,
-                                        readiness: .provisional, hitWeeks: nominal.hitWeeks, effectiveWeeks: weights.effectiveWeeks)
-            guard trusted, !wide, weights.weeks >= 4, weights.effectiveWeeks + epsilon >= 3.5,
-                  support.repeated + epsilon >= 0.8 * duration else { return result }
-
             let low = Outcome(paths: paths, weights: weights.paths, duration: duration, trial: \.observed)
             let high = Outcome(paths: paths, weights: weights.paths, duration: duration, trial: \.upper)
-            guard low.risk == high.risk else { return result }
+            let learned = trusted && !wide && weights.weeks >= 4 && weights.effectiveWeeks + epsilon >= 3.5
+                && support.repeated + epsilon >= 0.8 * duration && low.risk == high.risk
+            let timing = replayTiming(nominal: nominal, observed: low, upper: high)
+            let dateHold: ForecastTimeHold? = weights.effectiveWeeks + epsilon < 2 ? .replaySupport
+                : (low.material || high.material ? nil : .scenarioAgreement)
+            let decision = presentation(timing: timing, short: short, risk: nominal.material ? .material : .low,
+                                        dateHold: dateHold, rangeEligible: low.material,
+                                        pointEligible: learned && nominal.strong && low.strong && high.strong)
+            var result = ForecastResult(expectedUsed: max(current.used, nominal.expected),
+                                        exhaustProbability: nominal.probability, eta: nil, etaRange: nil,
+                                        readiness: .provisional, hitWeeks: nominal.hitWeeks, effectiveWeeks: weights.effectiveWeeks,
+                                        confidence: learned ? .learned : .initial, display: decision.display,
+                                        timing: timing, pathCount: paths.count, availablePathCount: paths.count,
+                                        usedPathCount: paths.count, timeHold: decision.hold)
+            guard learned else { return result }
+
             guard nominal.risk, low.risk, high.risk else {
                 result.readiness = .normal
                 return result
@@ -678,6 +832,25 @@ private extension UsageForecast {
             return result
         }
 
+        private func replayTiming(nominal: Outcome, observed: Outcome, upper: Outcome) -> ForecastTiming {
+            func crossing(_ offset: Double?) -> ForecastCrossing? {
+                guard let offset else { return nil }
+                let date = start.addingTimeInterval(offset)
+                return .init(date: date, secondsBeforeReset: current.reset.timeIntervalSince(date))
+            }
+
+            var range: ClosedRange<Date>?
+            if let middle = nominal.range, let low = observed.range, let high = upper.range {
+                let left = min(middle.lowerBound, low.lowerBound, high.lowerBound)
+                let right = max(middle.upperBound, low.upperBound, high.upperBound)
+                range = start.addingTimeInterval(left)...start.addingTimeInterval(right)
+            }
+            let earliest = [nominal.earliest, observed.earliest, upper.earliest].compactMap { $0 }.min()
+            return .init(reset: current.reset, nominal: crossing(nominal.median), conservative: crossing(observed.median),
+                         range: range, rangeSource: range.map { _ in .historicalPaths },
+                         earliestScenarioCrossing: earliest.map { start.addingTimeInterval($0) })
+        }
+
         /// Cold-start estimate used while the learned profile is not ready. The default activity profile
         /// spreads the remaining window by typical local hours instead of extrapolating the rate 24/7:
         ///
@@ -688,10 +861,10 @@ private extension UsageForecast {
         /// `shrink` is a zero-debit pseudo-exposure, max(2 h weekly / ½ h 5-hour, 0.2 · remaining prior hours · (1 − w)),
         /// that discounts a first burst against what is left of the window and fades as own days accumulate. `ownRate` is the user's own hour-of-week
         /// rate over the last 28 days where a slot has at least 30 minutes of evidence. The low estimate uses a
-        /// pseudo-exposure of at least half the remaining prior hours and half the own rates; it alone, or 85%
-        /// used with a quarter of the window left, raises the warning.
+        /// pseudo-exposure of at least half the remaining prior hours and half the own rates. The old warning
+        /// metric also counts 85% used with a quarter of the window left.
         func quick(_ rows: ArraySlice<QuotaBucket>, through availableThrough: Date) -> ForecastResult {
-            guard !band.nearLimit else { return UsageForecast.capLimited }
+            guard !band.nearLimit else { return UsageForecast.capLimited(band == .full ? .blocked : .nearLimit) }
             guard let horizon = grid.calendar.date(byAdding: .day, value: -28, to: now) else { return UsageForecast.learning }
             var debit = 0.0
             var exposure = 0.0
@@ -702,6 +875,13 @@ private extension UsageForecast {
             var cycleSeconds = 0.0
             var cycleDirect = 0.0
             var cycleDebit = 0.0
+            var liveCycleFirst: Date?
+            var openingUsed = current.used
+            var liveCycleDays: Set<Int> = []
+            var liveCycleDirect = 0.0
+            var liveCycleDebit = 0.0
+            var firstDebitBucket: Date?
+            var separatedDebit = false
             // Same applicability rule as History: a cycle keeps its last known companion/binding state.
             var applicability: [QuotaCycle: Applicability] = [:]
             for row in rows where row.start >= horizon && row.start < availableThrough {
@@ -715,7 +895,18 @@ private extension UsageForecast {
                 guard accepts(applicability[row.cycle] ?? .unknown),
                       row.deltaHundredths >= 0, row.coveredSeconds >= 0, row.quietSeconds >= 0 else { continue }
                 // Only days with an actual live reading count, not backfill or quiet bridges.
-                if let sample, sample.attribution == .live { days.insert(grid.position(sample.date).date) }
+                let liveDay = sample.flatMap { $0.attribution == .live ? grid.position($0.date).date : nil }
+                let currentCycle = QuotaObservation.sameCycle(row.cycle.reset, current.reset)
+                if let liveDay {
+                    days.insert(liveDay)
+                    if currentCycle, let sample {
+                        liveCycleDays.insert(liveDay)
+                        if sample.date < (liveCycleFirst ?? .distantFuture) {
+                            liveCycleFirst = sample.date
+                            openingUsed = max(0, sample.used - row.delta)
+                        }
+                    }
+                }
                 let start = max(row.start, row.cycle.segmentStart)
                 let end = min(row.end, row.cycle.reset, availableThrough)
                 let seconds = min(row.coveredSeconds + row.quietSeconds, max(0, end.timeIntervalSince(start)))
@@ -725,11 +916,22 @@ private extension UsageForecast {
                 exposure += seconds * Self.prior(slot, short: short) / hour
                 ownDebit[slot] += row.delta
                 ownSeconds[slot] += seconds
-                if QuotaObservation.sameCycle(row.cycle.reset, current.reset) {
+                if currentCycle {
                     cycleStart = min(cycleStart ?? row.cycle.segmentStart, row.cycle.segmentStart)
                     cycleSeconds += seconds
                     cycleDirect += min(row.coveredSeconds, seconds)
                     cycleDebit += row.delta
+                    if liveDay != nil {
+                        liveCycleDirect += min(row.coveredSeconds, seconds)
+                        liveCycleDebit += row.delta
+                        if row.delta >= 1, row.coveredSeconds > 0 {
+                            if let first = firstDebitBucket {
+                                separatedDebit = separatedDebit || row.start.timeIntervalSince(first) >= 2 * Double(bucketSeconds)
+                            } else {
+                                firstDebitBucket = row.start
+                            }
+                        }
+                    }
                 }
             }
             // One hour of live readings in this cycle, or at least three (dense intervals are at most
@@ -742,14 +944,14 @@ private extension UsageForecast {
             }
 
             var remainingPrior = 0.0
-            var spans: [(slot: Int, seconds: Double)] = []
+            var spans: [(slot: Int, start: Date, end: Date)] = []
             var position = start
             while position < current.reset {
                 let bounds = grid.bounds(position, seconds: 3_600)
                 let end = min(bounds.end, current.reset)
                 let slot = grid.position(bounds.start).slot
                 let seconds = end.timeIntervalSince(position)
-                spans.append((slot, seconds))
+                spans.append((slot, position, end))
                 remainingPrior += seconds * Self.prior(slot, short: short) / hour
                 position = end
             }
@@ -760,21 +962,38 @@ private extension UsageForecast {
             let shrink = max(base, 0.2 * remainingPrior * (1 - own))
             let rate = debit / (exposure + shrink)
             let lowRate = debit / (exposure + max(4 * base, shrink, 0.5 * remainingPrior))
-            var expected = current.used
-            var low = current.used
-            for (slot, seconds) in spans {
+            var nominalSpans: [RateSpan] = []
+            var conservativeSpans: [RateSpan] = []
+            for (slot, start, end) in spans {
                 let prior = Self.prior(slot, short: short)
                 let ownRate = ownSeconds[slot] + epsilon >= 1_800 ? ownDebit[slot] * hour / ownSeconds[slot] : nil
                 let nominal = ownRate.map { (1 - own) * rate * prior + own * $0 } ?? rate * prior
                 let conservative = ownRate.map { (1 - own) * lowRate * prior + own * 0.5 * $0 } ?? lowRate * prior
-                expected += nominal * seconds / hour
-                low += conservative * seconds / hour
+                nominalSpans.append((start, end, nominal))
+                conservativeSpans.append((start, end, conservative))
             }
+            let nominal = integrate(used: current.used, spans: nominalSpans, reset: current.reset)
+            let conservative = integrate(used: current.used, spans: conservativeSpans, reset: current.reset)
+            let timing = scenarioTiming(reset: current.reset, nominal: nominal, conservative: conservative)
+            let liveSpan = liveCycleFirst.map { max(0, current.date.timeIntervalSince($0)) } ?? 0
+            // Near exhaustion, ten observed points may be impossible. Require half the opening
+            // balance, with at least one point in each of two separated buckets.
+            let minimumDebit = openingUsed >= 90 ? max(2, (100 - openingUsed) / 2) : 10
+            let evidence = ForecastQuickEvidence(liveSpanSeconds: liveSpan, liveDirectSeconds: liveCycleDirect,
+                                                 liveDebit: liveCycleDebit, liveDays: liveCycleDays.count,
+                                                 minimumDebit: minimumDebit, separatedDebit: separatedDebit)
+            let dateHold = quickTimeHold(evidence, short: short)
+            let materialSupport = dateHold == nil || (dateHold == .quickPersistence && conservative.used >= 99.5)
+            let risk = scenarioRisk(nominal: nominal, conservative: conservative, short: short, supported: materialSupport)
+            let decision = presentation(timing: timing, short: short, risk: risk, dateHold: dateHold, rangeEligible: true)
             let remaining = current.reset.timeIntervalSince(now) / Double(current.series.meter.durationSeconds)
-            let warning = low + epsilon >= 100 || (current.used >= 85 && remaining + epsilon >= 0.25)
-            return ForecastResult(expectedUsed: min(100, max(current.used, expected)), exhaustProbability: nil, eta: nil,
+            let warning = conservative.used + epsilon >= 100 || (current.used >= 85 && remaining + epsilon >= 0.25)
+            return ForecastResult(expectedUsed: nominal.hitsAtReset ? 100 : min(100, max(current.used, nominal.used)),
+                                  exhaustProbability: nil, eta: nil,
                                   etaRange: nil, readiness: .quick, hitWeeks: 0, effectiveWeeks: 0,
-                                  learningDays: min(14, days.count), quickWarning: warning)
+                                  learningDays: min(14, days.count), quickWarning: warning,
+                                  confidence: .initial, display: decision.display, timing: timing,
+                                  timeHold: decision.hold, quickEvidence: evidence)
         }
 
         /// Default hour-of-week activity in local time (relative, peak 1). Weekdays: nights 00–07 near zero,
@@ -792,11 +1011,11 @@ private extension UsageForecast {
             return floor + (1 - floor) * shape
         }
 
-        private func remainingSupport(_ profile: Profile) -> (sameHour: Double, repeated: Double, point: Double?) {
+        private func remainingSupport(_ profile: Profile) -> (sameHour: Double, repeated: Double, spans: [RateSpan]?) {
             var position = start
             var sameHour = 0.0
             var repeated = 0.0
-            var total = current.used
+            var spans: [RateSpan] = []
             var supported = true
             while position < current.reset {
                 let bounds = grid.bounds(position, seconds: 3_600)
@@ -805,13 +1024,13 @@ private extension UsageForecast {
                 if let prior = profile.slots[grid.position(bounds.start).slot] {
                     if prior.sameHour { sameHour += seconds }
                     if prior.weeks >= 2 { repeated += seconds }
-                    total += prior.rate * seconds / hour
+                    spans.append((position, end, prior.rate))
                 } else {
                     supported = false
                 }
                 position = end
             }
-            return (sameHour, repeated, supported ? min(100, total) : nil)
+            return (sameHour, repeated, supported ? spans : nil)
         }
 
         private func weeklyPaths(_ history: History, profile: Profile) -> [Path] {

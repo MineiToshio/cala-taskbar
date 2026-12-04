@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import SwiftUI
 import UserNotifications
 
 /// Display metadata travels with the accepted balance, including across a cache round trip.
@@ -82,8 +83,14 @@ final class UsagePace {
 
     struct Line {
         /// How prominent the line is; the flyout maps it to font and colour.
-        enum Tone: Equatable { case quiet, normal, attention, critical }
-        let text: String                 // full sentence: VoiceOver and checks
+        enum Tone: Equatable {
+            case quiet, normal, attention, critical
+
+            var hasIcon: Bool { self == .attention || self == .critical }
+            var textBudget: CGFloat { hasIcon ? 302 : 316 }
+            var fontSize: CGFloat { self == .quiet ? 10.5 : 11.5 }
+        }
+        let text: String
         var tone: Tone = .normal
         /// A smaller secondary line, e.g. the quick estimate's learning progress.
         var detail: String? = nil
@@ -91,7 +98,22 @@ final class UsagePace {
         var figure: String? = nil
         /// Trailing part of `text` drawn in secondary colour (" · quick estimate").
         var qualifier: String? = nil
+        var accessibilityText: String? = nil
+        var help: String? = nil
         var warn: Bool { tone == .attention }
+
+        var measuredWidth: CGFloat {
+            let font = NSFont.systemFont(ofSize: tone.fontSize, weight: tone.hasIcon ? .semibold : .regular)
+            let measured = NSMutableAttributedString(string: text, attributes: [.font: font])
+            if let figure {
+                let range = (text as NSString).range(of: figure)
+                if range.location != NSNotFound {
+                    measured.addAttribute(.font, value: NSFont.monospacedDigitSystemFont(ofSize: tone.fontSize,
+                                                                                        weight: .semibold), range: range)
+                }
+            }
+            return measured.size().width
+        }
     }
 
     private struct MeterKey: Hashable {
@@ -174,6 +196,7 @@ final class UsagePace {
     private var states: [UsageState] = []
     private var refreshTimer: Timer?
     private var computing = false
+    private var activeForecasts = Set<UUID>()
     private var sleeping = false
     private var refreshedAfter = Date.distantPast
 
@@ -361,6 +384,7 @@ final class UsagePace {
 
         let batch = due.compactMap { entries[$0] }
         computing = true
+        activeForecasts = Set(batch.map { $0.key.generation })
         worker.async { [weak self] in
             let snapshot = UsageService.shared.quotaHistorySnapshot()
             let engine: any UsageForecasting = UsageForecast()
@@ -379,6 +403,7 @@ final class UsagePace {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.computing = false
+                self.activeForecasts.removeAll()
                 if !run.isCancelled { self.complete(results) }
                 self.refreshForecasts()
             }
@@ -442,28 +467,28 @@ final class UsagePace {
         guard !window.isResetting(now), observation?.inactive != true,
               staleReadingDate(state, window, now: now) == nil else { return nil }
         if window.used == 100 { return Line(text: tx("Quota used up", "Cuota agotada"), tone: .critical) }
-        let short = observation?.meter?.durationSeconds == 18_000
-        let result = observation == nil ? nil : forecast(state, window, now: now, display: true)
-        if let line = Self.coldLine(result, window: window, short: short, pending: result == nil && pending(state, window, now: now)) {
-            return line
+
+        let meter = observation?.meter
+        let entry = meter.flatMap { entries[MeterKey(provider: state.provider, meter: $0)] }
+        if let entry, entry.current.series.timeZoneID != TimeZone.current.identifier {
+            return Line(text: tx("Waiting for data in the new time zone", "Esperando datos de la nueva zona"), tone: .quiet)
         }
-        guard let observation, let result else { return nil }
-        let none = Line(text: tx("No estimate yet", "Sin estimación por ahora"), tone: .quiet)
-        switch result.readiness {
-        case .learning, .exhausted, .quick: return none
-        case .normal, .provisional:
-            guard let expected = result.expectedUsed, expected.isFinite else { return none }
-            let remaining = Self.displayedRemaining(expected, window: window)
-            if remaining <= 10 { return Self.highUse() }
-            return Self.remainingLine(remaining, qualifier: result.readiness == .provisional
-                ? tx("early estimate", "estimación inicial") : tx("based on your usual use", "según tu uso habitual"))
-        case .risk, .likely:
-            if let eta = validETA(result, reset: window.resetsAt, observation: observation, now: now),
-               let phrase = etaPhrase(eta, reset: window.resetsAt, observation: observation, now: now) {
-                return Line(text: tx("Likely to run out \(phrase)", "Probablemente se agote \(phrase)"), tone: .attention)
-            }
-            return Line(text: tx("You may hit the limit before reset", "Podrías agotar la cuota antes del reinicio"), tone: .attention)
-        }
+
+        let exact = forecast(state, window, now: now)
+        let carried = exact == nil ? forecast(state, window, now: now, display: true) : nil
+        let calculating = entry.map {
+            matches($0, state, window, now: now) && (activeForecasts.contains($0.key.generation) || refreshTimer != nil)
+        } ?? false
+        let cap = meter?.durationSeconds == 18_000 ? entry?.current.bindingWeekly : entry?.current.companion
+        let capConfirmed = cap.map { QuotaCapBand($0, at: now).nearLimit } ?? false
+        let locale = Locale.current
+        let clock = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: locale) ?? "HH"
+        var calendar = Calendar.current
+        calendar.timeZone = .current
+        return Self.forecastLine(exact ?? (carried?.display == .remaining ? carried : nil),
+                                 window: window, meter: meter, now: now, calendar: calendar,
+                                 locale: locale, language: appLanguage, uses24HourClock: !clock.contains("a"),
+                                 pending: calculating, capConfirmed: capConfirmed)
     }
 
     /// Whether forecasts are computed for the meter at all: the 5-hour and weekly windows.
@@ -471,91 +496,300 @@ final class UsagePace {
         meter.durationSeconds == 18_000 || meter.durationSeconds == 604_800
     }
 
-    /// A current reading whose forecast is still being computed.
-    private func pending(_ state: UsageState, _ window: UsageWindow, now: Date) -> Bool {
-        guard let meter = state.observation(for: window)?.meter, Self.plans(meter),
-              let entry = entries[MeterKey(provider: state.provider, meter: meter)] else { return false }
-        return matches(entry, state, window, now: now)
+    static func forecastLine(_ result: ForecastResult?, window: UsageWindow, meter: QuotaMeter?, now: Date,
+                             calendar: Calendar, locale: Locale, language: String?, uses24HourClock: Bool,
+                             pending: Bool = false, capConfirmed: Bool = false) -> Line {
+        let short = (meter?.durationSeconds ?? (window.presentationOrder.0 == 0 ? 18_000 : 604_800)) == 18_000
+        let format = ForecastText(now: now, calendar: calendar, locale: locale, language: language,
+                                  uses24HourClock: uses24HourClock, short: short)
+        return format.line(result, window: window, pending: pending, capConfirmed: capConfirmed)
     }
 
-    /// Text for every state before the learned profile: no result yet, a hold, exhaustion or a quick estimate.
-    /// Returns nil for the learned readiness levels. `pending` means a current reading is being computed.
-    static func coldLine(_ result: ForecastResult?, window: UsageWindow, short: Bool, pending: Bool = false) -> Line? {
-        guard let result else {
-            return pending ? Line(text: tx("Calculating…", "Calculando…"), tone: .quiet)
-                : Line(text: tx("No estimate yet", "Sin estimación por ahora"), tone: .quiet)
-        }
-        switch result.readiness {
-        case .exhausted: return Line(text: tx("Quota used up", "Cuota agotada"), tone: .critical)
-        case .learning:
-            switch result.hold {
-            case .warmingUp: return Line(text: tx("Calculating… a few minutes", "Calculando… unos minutos"), tone: .quiet)
-            case .capLimited:
-                return short ? Line(text: tx("Limited by the weekly quota", "Limitado por la cuota semanal"), tone: .quiet)
-                    : Line(text: tx("Limited by the 5-hour quota", "Limitado por la cuota de 5 horas"), tone: .quiet)
-            case .none: return Line(text: tx("No estimate yet", "Sin estimación por ahora"), tone: .quiet)
+    private struct ForecastText {
+        let now: Date
+        let calendar: Calendar
+        let locale: Locale
+        let language: String?
+        let uses24HourClock: Bool
+        let short: Bool
+
+        func tx(_ en: String, _ es: String) -> String { calendarText(en, es, preferredLanguage: language) }
+
+        func line(_ result: ForecastResult?, window: UsageWindow, pending: Bool, capConfirmed: Bool) -> Line {
+            let unavailable = Line(text: tx("Not enough data yet", "Aún no hay datos suficientes"), tone: .quiet)
+            let waiting = pending ? Line(text: tx("Calculating…", "Calculando…"), tone: .quiet) : unavailable
+            if window.used == 100 || result?.display == .exhausted {
+                return Line(text: tx("Quota used up", "Cuota agotada"), tone: .critical)
             }
-        case .quick:
-            guard let expected = result.expectedUsed, expected.isFinite else {
-                return Line(text: tx("No estimate yet", "Sin estimación por ahora"), tone: .quiet)
+            guard let result else { return waiting }
+            if result.hold == .capLimited {
+                let text = capConfirmed
+                    ? (short ? tx("Limited by the weekly quota", "Limitado por la cuota semanal")
+                             : tx("Limited by the 5-hour quota", "Limitado por la cuota de 5 horas"))
+                    : (short ? tx("Waiting for weekly quota data", "Faltan datos de la cuota semanal")
+                             : tx("Waiting for 5-hour quota data", "Faltan datos de la cuota de 5 horas"))
+                return Line(text: text, tone: .quiet)
             }
-            let day = result.learningDays
-            let detail = day >= 14 ? tx("Still refining the estimate", "Aún afinando la estimación")
-                : tx("Still learning your pattern · day \(max(1, day)) of 14", "Aún aprendiendo tu patrón · día \(max(1, day)) de 14")
-            if result.quickWarning {
-                return Line(text: tx("You may hit the limit before reset", "Podrías agotar la cuota antes del reinicio"),
-                            tone: .attention, detail: detail)
+
+            let detail: String?
+            if result.readiness != .quick || result.learningDays == 0 { detail = nil }
+            else if result.learningDays >= 14 {
+                detail = tx("Refining the estimate · 14+ days with data", "Afinando la estimación · 14+ días con datos")
+            } else {
+                let days = result.learningDays
+                detail = tx("Still learning · \(days) of 14 days with data", "Aún aprendiendo · \(days) de 14 días con datos")
             }
-            let remaining = displayedRemaining(expected, window: window)
-            // A quick number this low is not trustworthy without the near-certain warning.
-            if remaining <= 10 { return highUse(detail: detail) }
-            return remainingLine(remaining, qualifier: tx("quick estimate", "estimación rápida"), detail: detail)
-        default: return nil
+            let estimate = result.confidence == .learned ? tx("based on your usual use", "según tu uso habitual")
+                : result.readiness == .quick ? tx("quick estimate", "estimación rápida")
+                : tx("early estimate", "estimación inicial")
+            let initial = result.confidence == .initial
+            let summary = tx("You may hit the limit before reset", "Podrías agotar la cuota antes del reinicio")
+            let timing = result.timing
+            let reset = timing.map { min($0.reset, window.resetsAt ?? $0.reset) } ?? .distantPast
+            let range = timing?.range
+
+            switch result.display {
+            case .remaining:
+                return balance(result, window: window, estimate: estimate, detail: detail) ?? unavailable
+            case .insufficient:
+                if let probability = result.exhaustProbability, probability < 0.2, timing?.nominal != nil {
+                    return balance(result, window: window, estimate: estimate, detail: nil) ?? unavailable
+                }
+                let replayRisk = (result.exhaustProbability ?? 0) >= 0.2 && result.hitWeeks >= 2 && result.effectiveWeeks >= 2
+                // A broad two-curve quick range can exceed the date-width ceiling. Require evidence
+                // of live days and cycle age before using even the non-temporal risk summary.
+                let broadQuickRange = result.readiness == .quick && result.learningDays >= 2
+                    && reset.timeIntervalSince(now) <= (short ? 3.5 : 144) * 3600
+                    && (range.map { $0.upperBound.timeIntervalSince($0.lowerBound) > (short ? 3 : 72) * 3600 } ?? false)
+                guard (replayRisk || broadQuickRange), let crossing = timing?.nominal?.date,
+                      now < crossing, crossing < reset else { return unavailable }
+                return fitted([tx("May run out before reset · timing uncertain", "Podría agotarse antes del reinicio · hora incierta"), summary],
+                              tone: .normal, detail: detail, accessible: summary + ". " + estimate)
+            case .nearReset:
+                guard reset > now else { return waiting }
+                let suffix = initial ? " · " + tx("early est.", "est. inicial") : ""
+                guard let date = timing?.nominal?.date else {
+                    let text = result.expectedUsed == 100
+                        ? tx("You'd hit the limit at reset", "Llegarías al límite al reiniciar")
+                        : tx("You'd reach reset with <1% left", "Llegarías al reinicio con <1 %")
+                    return fitted([text + suffix, text], tone: .quiet, detail: detail, accessible: text + " · " + estimate)
+                }
+                guard now < date, date < reset else { return waiting }
+                let margin = marginText(reset.timeIntervalSince(date))
+                let exact = clock(date, day: .full)
+                let prefix = tx("May run out", "Podría agotarse")
+                let before = tx("before reset", "antes")
+                let text = minuteLabel(date, reset: reset).map { "\(prefix) " + clock($0, day: short && calendar.isDate($0, inSameDayAs: now) ? .none : .weekday) + " · \(margin) \(before)" }
+                    ?? relative(date, margin: margin)
+                let accessible = "\(prefix) \(exact) · \(margin) " + tx("before reset", "antes del reinicio") + " · " + estimate
+                return fitted([text + suffix, text, relative(date, margin: margin)],
+                              tone: .quiet, detail: detail, accessible: accessible, help: help(accessible, result: result, reset: reset))
+            case .range:
+                guard let range, range.upperBound < reset, now < range.upperBound else { return waiting }
+                return rangeLine(range, reset: reset, result: result, estimate: estimate, detail: detail)
+            case .point:
+                guard let date = timing?.nominal?.date, now < date, date < reset else { return waiting }
+                let margin = marginText(reset.timeIntervalSince(date))
+                let prefix = tx("Likely out", "Se agotaría")
+                let before = tx("before reset", "antes")
+                let stamp = roundedLabel(date, rule: .toNearestOrAwayFromZero, reset: reset).map {
+                    clock($0, day: short && calendar.isDate($0, inSameDayAs: now) ? .none : .full, approximate: true)
+                }
+                let candidates = stamp.map { ["\(prefix) \($0) · \(margin) \(before)", "\($0) · \(margin) \(before)"] } ?? []
+                let accessible = "\(prefix) \(clock(date, day: .full)) · \(margin) " + tx("before reset", "antes del reinicio")
+                    + " · " + estimate
+                let description = help(accessible, result: result, reset: reset)
+                return fitted(candidates + [relative(date, margin: margin), summary], tone: .attention,
+                              detail: detail, accessible: description)
+            case .exhausted: return unavailable // Observed exhaustion handled above.
+            }
         }
-    }
 
-    private static func displayedRemaining(_ expected: Double, window: UsageWindow) -> Int {
-        100 - displayedUsed(expected, window: window)
-    }
-
-    private static func highUse(detail: String? = nil) -> Line {
-        Line(text: tx("High use · may run out before reset", "Uso alto · podría agotarse antes del reinicio"), detail: detail)
-    }
-
-    private static func remainingLine(_ remaining: Int, qualifier: String, detail: String? = nil) -> Line {
-        let figure = "~\(remaining)%", tail = " · " + qualifier
-        return Line(text: tx("\(figure) left at reset", "\(figure) restante al reinicio") + tail,
-                    detail: detail, figure: figure, qualifier: tail)
-    }
-
-    private static func displayedUsed(_ expected: Double, window: UsageWindow) -> Int {
-        let rounded = (min(100, max(0, expected)) / 5).rounded() * 5
-        return max(Int(rounded), 100 - Int((100 - window.used).rounded()))
-    }
-
-    private func validETA(_ result: ForecastResult, reset: Date?, observation: UsageWindowObservation, now: Date) -> Date? {
-        guard result.readiness == .likely, let eta = result.eta, let reset,
-              now < eta, eta < min(reset, observation.reset ?? reset) else { return nil }
-        return eta
-    }
-
-    private func etaPhrase(_ eta: Date, reset: Date?, observation: UsageWindowObservation, now: Date) -> String? {
-        if observation.meter?.durationSeconds == 18_000 {
-            let offset = Double(TimeZone.current.secondsFromGMT(for: eta))
-            let rounded = ((eta.timeIntervalSince1970 + offset) / 1800).rounded() * 1800 - offset
-            let time = Date(timeIntervalSince1970: rounded)
-            guard let reset, now < time, time < min(reset, observation.reset ?? reset) else { return nil }
-            let clock = time.formatted(.dateTime.hour().minute())
-            return tx("around \(clock)", "hacia las \(clock)")
+        private func balance(_ result: ForecastResult, window: UsageWindow, estimate: String, detail: String?) -> Line? {
+            guard let used = result.expectedUsed, used.isFinite, (0..<100).contains(used),
+                  (0..<100).contains(window.used) else { return nil }
+            let left = 100 - used
+            let current = Int((100 - window.used).rounded())
+            let rounded = left < 5 ? max(1, Int(left.rounded())) : Int((left / 5).rounded()) * 5
+            let figure = left < 1 || current == 0 ? "<1%" : "~\(min(current, rounded))%"
+            let tail = " · " + estimate
+            let text = tx("\(figure) left at reset", "\(figure) restante al reinicio") + tail
+            return fitted([text], tone: .normal, detail: detail, accessible: text, figure: figure, qualifier: tail)
         }
-        var locale = Locale.Components(locale: .current)
-        locale.languageComponents.languageCode = Locale.LanguageCode(tx("en", "es"))
-        let day = eta.formatted(.dateTime.weekday(.wide).locale(Locale(components: locale)))
-        switch Calendar.current.component(.hour, from: eta) {
-        case 6..<12: return tx("around \(day) morning", "el \(day) por la mañana")
-        case 12..<18: return tx("around \(day) afternoon", "el \(day) por la tarde")
-        case 18..<24: return tx("around \(day) evening", "el \(day) por la noche")
-        default: return tx("early \(day) morning", "el \(day) de madrugada")
+
+        private func rangeLine(_ range: ClosedRange<Date>, reset: Date, result: ForecastResult,
+                               estimate: String, detail: String?) -> Line {
+            let inside = now >= range.lowerBound
+            let earliest = max(now, range.lowerBound)
+            let margin = marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(earliest))
+            let confidence = result.confidence == .initial && result.readiness != .quick
+            let suffix = confidence ? " · " + tx("early est.", "inicial") : ""
+            let tone: Line.Tone = result.confidence == .learned
+                && reset.timeIntervalSince(range.upperBound) > (short ? 900 : 3600) ? .attention : .normal
+            let summary = tx("You may hit the limit before reset", "Podrías agotar la cuota antes del reinicio")
+            let fullMargin = marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(range.lowerBound))
+            let accessible = summary + ". " + interval(range) + " · \(fullMargin) "
+                + tx("before reset", "antes del reinicio") + " · " + estimate
+            let description = help(accessible, result: result, reset: reset, includeInterval: false)
+            let before = tx("before reset", "antes")
+            let lower = roundedLabel(range.lowerBound, rule: .down, reset: reset)
+            let upper = roundedLabel(range.upperBound, rule: .up, reset: reset)
+            let relativeText = relative(range.upperBound, margin: margin, upperBound: true)
+            var candidates: [String] = []
+            if let upper {
+                let sameDay = calendar.isDate(earliest, inSameDayAs: upper)
+                let hideDay = short && sameDay && calendar.isDate(upper, inSameDayAs: now)
+                let b = clock(upper, day: inside && !hideDay ? .full : (sameDay ? .none : .full))
+                if inside {
+                    let text = tx("May run out by \(b)", "Podría agotarse de aquí a \(b)") + " · \(margin) \(before)"
+                    candidates = [text + suffix, text]
+                } else if let lower {
+                    let offset = hasOffsetChange(lower...max(lower, upper))
+                    let a = clock(lower, day: hideDay ? .none : .full, offset: offset)
+                    let end = clock(upper, day: calendar.isDate(lower, inSameDayAs: upper) ? .none : .full, offset: offset)
+                    if lower == upper {
+                        candidates = [tx("Around \(a)", "En torno a \(a)") + " · \(margin) \(before)" + suffix]
+                    } else if lower < upper {
+                        let full = tx("May run out between \(a) and \(end)", "Podría agotarse entre \(a) y \(end)") + " · \(margin) \(before)"
+                        let shorter = tx("May run out between \(a) and \(end)", "Podría agotarse entre \(a) y \(end)")
+                            + " · \(margin) " + tx("early", "antes")
+                        let compact = "\(a)–\(end) · \(margin) " + tx("early", "antes")
+                        let numericA = clock(lower, day: hideDay ? .none : .numeric, compact: true, offset: offset)
+                        let numericB = clock(upper, day: calendar.isDate(lower, inSameDayAs: upper) ? .none : .numeric,
+                                             compact: true, offset: offset)
+                        let numeric = "\(numericA)–\(numericB)·\(marginText(reset.timeIntervalSince(range.upperBound), reset.timeIntervalSince(earliest), compact: true)) "
+                            + tx("early", "antes")
+                        candidates = [full + suffix, shorter + suffix, compact + suffix, numeric + (confidence ? " · est." : ""),
+                                      full, shorter, compact, (confidence ? "≈" : "") + numeric]
+                    }
+                }
+            }
+            return fitted(candidates + [relativeText + suffix, relativeText, summary], tone: tone, detail: detail,
+                          accessible: accessible, help: description)
+        }
+
+        private func hasOffsetChange(_ range: ClosedRange<Date>) -> Bool {
+            calendar.timeZone.secondsFromGMT(for: range.lowerBound) != calendar.timeZone.secondsFromGMT(for: range.upperBound)
+        }
+
+        private func interval(_ range: ClosedRange<Date>) -> String {
+            let offset = hasOffsetChange(range)
+            let a = clock(range.lowerBound, day: .full, offset: offset)
+            let b = clock(range.upperBound, day: .full, offset: offset)
+            return tx("Between \(a) and \(b)", "Entre \(a) y \(b)")
+        }
+
+        private func help(_ description: String, result: ForecastResult, reset: Date, includeInterval: Bool = true) -> String {
+            var parts = [description]
+            if let timing = result.timing {
+                if includeInterval, let range = timing.range { parts.append(interval(range)) }
+                switch timing.rangeSource {
+                case .historicalPaths:
+                    parts.append(tx("Based on comparable past usage", "Según tramos de uso anteriores comparables"))
+                case .scenarios:
+                    parts.append(tx("Based on two usage scenarios", "Según dos escenarios de uso"))
+                case nil:
+                    if result.display == .nearReset && result.readiness == .provisional && timing.nominal != nil {
+                        parts.append(tx("Based on your usual usage rate. With less use, you could have quota left at reset",
+                                        "Según tu ritmo de uso habitual. Con menos uso, podrías llegar al reinicio con cuota"))
+                    }
+                }
+            }
+            parts.append(tx("Resets", "Se reinicia") + " " + clock(reset, day: .full))
+            return parts.joined(separator: ". ")
+        }
+
+        private enum Day { case none, weekday, full, numeric }
+
+        private func clock(_ date: Date, day: Day, compact: Bool = false, offset: Bool = false,
+                           approximate: Bool = false) -> String {
+            let formatter = DateFormatter()
+            var components = Locale.Components(locale: locale)
+            components.languageComponents.languageCode = Locale.LanguageCode(tx("en", "es"))
+            formatter.locale = Locale(components: components)
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            switch day {
+            case .none: formatter.dateFormat = ""
+            case .weekday: formatter.dateFormat = "EEE"
+            case .full: formatter.dateFormat = tx("EEE MMM d", "EEE d MMM")
+            case .numeric: formatter.dateFormat = tx("EEE M/d", "EEE d/M")
+            }
+            let prefix = day == .none ? "" : formatter.string(from: date).replacingOccurrences(of: ".", with: "") + " "
+            formatter.dateFormat = uses24HourClock ? "HH:mm" : "h:mm a"
+            if compact, !uses24HourClock, tx("en", "es") == "en" {
+                formatter.amSymbol = "a"
+                formatter.pmSymbol = "p"
+                formatter.dateFormat = "h:mma"
+            }
+            let time = formatter.string(from: date)
+            formatter.dateFormat = "XXXXX"
+            return prefix + (approximate ? "~" : "") + time + (offset ? " " + formatter.string(from: date) : "")
+        }
+
+        private func minuteLabel(_ date: Date, reset: Date) -> Date? {
+            let seconds = date.timeIntervalSince1970
+            let floor = Date(timeIntervalSince1970: (seconds / 60).rounded(.down) * 60)
+            if now < floor, floor < reset { return floor }
+            let ceil = floor.addingTimeInterval(60)
+            return now < ceil && ceil < reset ? ceil : nil
+        }
+
+        private func roundedLabel(_ date: Date, rule: FloatingPointRoundingRule, reset: Date) -> Date? {
+            let step = short ? 300.0 : 900.0
+            let offset = Double(calendar.timeZone.secondsFromGMT(for: date))
+            let local = date.timeIntervalSince1970 + offset
+            let rounded = Date(timeIntervalSince1970: (local / step).rounded(rule) * step - offset)
+            if now < rounded, rounded < reset, calendar.timeZone.secondsFromGMT(for: rounded) == Int(offset) { return rounded }
+            return minuteLabel(date, reset: reset)
+        }
+
+        private func marginText(_ low: TimeInterval, _ high: TimeInterval? = nil, compact: Bool = false) -> String {
+            func unit(_ seconds: TimeInterval) -> Double {
+                seconds >= 172_800 ? 86_400 : seconds >= 3600 ? 3600 : 60
+            }
+            func suffix(_ divisor: Double, _ count: Int) -> String {
+                if divisor == 86_400 {
+                    return compact ? "d" : tx(count == 1 ? "day" : "days", count == 1 ? "día" : "días")
+                }
+                return divisor == 3600 ? "h" : compact ? "m" : "min"
+            }
+            func number(_ seconds: TimeInterval, _ divisor: Double) -> Int {
+                max(1, Int((seconds / divisor).rounded()))
+            }
+            let separator = compact ? "" : " "
+            let upper = high ?? low
+            let firstUnit = unit(low)
+            // Keep hours for both ends until the smaller margin reaches two days.
+            let secondUnit = firstUnit == 60 && upper >= 3600 ? 3600.0 : firstUnit
+            let a = number(low, firstUnit)
+            let b = number(upper, secondUnit)
+            let last = "\(b)\(separator)\(suffix(secondUnit, b))"
+            if upper < 60 { return "<1\(separator)\(suffix(60, 1))" }
+            if low < 60 {
+                return compact ? "<1m–\(last)" : tx("under 1 min to \(last)", "de menos de 1 min a \(last)")
+            }
+            if firstUnit != secondUnit {
+                return "~\(a)\(separator)\(suffix(firstUnit, a))–\(last)"
+            }
+            return a == b ? "~\(last)" : "~\(a)–\(last)"
+        }
+
+        private func relative(_ date: Date, margin: String, upperBound: Bool = false) -> String {
+            let seconds = date.timeIntervalSince(now)
+            let duration = seconds < 60 ? tx("less than 1 min", "menos de 1 min") : marginText(seconds)
+            let when = upperBound ? tx("May run out within \(duration)", "Podría agotarse en hasta \(duration)")
+                : tx("May run out in \(duration)", "Podría agotarse en \(duration)")
+            return "\(when) · \(margin) " + tx("before reset", "antes")
+        }
+
+        private func fitted(_ candidates: [String], tone: Line.Tone, detail: String?, accessible: String,
+                            help: String? = nil, figure: String? = nil, qualifier: String? = nil) -> Line {
+            let text = candidates.first { candidate in
+                Line(text: candidate, tone: tone, figure: figure).measuredWidth <= tone.textBudget
+            } ?? candidates.last!
+            return Line(text: text, tone: tone, detail: detail, figure: figure, qualifier: qualifier,
+                        accessibilityText: accessible, help: help ?? accessible)
         }
     }
 
@@ -642,39 +876,31 @@ final class UsagePace {
         }
     }
 
+    static func predictiveCrossing(_ result: ForecastResult, meter: QuotaMeter, reset: Date, now: Date) -> Date? {
+        // Keep the established robust learned alert even when the card presents a range.
+        // Quick warnings and initial scenarios are diagnostic or visual signals only.
+        guard result.confidence == .learned, result.display != .nearReset,
+              result.display == .point || result.readiness == .likely,
+              let timing = result.timing, let crossing = timing.nominal, let range = timing.range else { return nil }
+        let end = min(reset, timing.reset)
+        let nearBand = meter.durationSeconds == 18_000 ? 900.0 : 3600.0
+        guard now < crossing.date, crossing.date.timeIntervalSince(now) <= 3600, crossing.date < end,
+              end.timeIntervalSince(range.upperBound) > nearBand else { return nil }
+        return crossing.date
+    }
+
     private func predictiveETA(_ state: UsageState, _ window: UsageWindow, now: Date) -> Date? {
         let threshold = Double(store?.config.usageAlertThreshold ?? 20)
         guard 100 - window.used > threshold, let observation = state.observation(for: window),
-              let result = forecast(state, window, now: now),
-              let eta = validETA(result, reset: window.resetsAt, observation: observation, now: now), eta.timeIntervalSince(now) <= 3600 else { return nil }
-        return eta
-    }
-
-    /// A quick estimate warns only when exhaustion is nearly certain, and never with a time.
-    private func quickWarning(_ state: UsageState, _ window: UsageWindow, now: Date) -> Bool {
-        let threshold = Double(store?.config.usageAlertThreshold ?? 20)
-        guard 100 - window.used > threshold, let result = forecast(state, window, now: now) else { return false }
-        return result.readiness == .quick && result.quickWarning
+              let meter = observation.meter, let reset = window.resetsAt, let observationReset = observation.reset,
+              let result = forecast(state, window, now: now) else { return nil }
+        return Self.predictiveCrossing(result, meter: meter, reset: min(reset, observationReset), now: now)
     }
 
     private func evaluatePrediction(_ state: UsageState, now: Date) {
         for window in state.orderedWindows {
-            guard let context = Self.alertContext(state, window, now: now) else { continue }
-            guard let eta = predictiveETA(state, window, now: now) else {
-                guard quickWarning(state, window, now: now) else { continue }
-                // Shares the predictive kind, so one cycle never gets both a quick and an ETA warning.
-                fire(context, kind: "proj",
-                     title: tx("\(state.provider.title): you may hit the limit before reset",
-                               "\(state.provider.title): podrías agotar la cuota antes del reinicio"),
-                     body: tx("\(window.localizedTitle) · resets in \(context.resetIn)", "\(window.localizedTitle) · se reinicia en \(context.resetIn)")) { [weak self] in
-                    guard let self, let current = self.states.first(where: { $0.provider == state.provider && $0.available }),
-                          let visible = current.orderedWindows.first(where: {
-                              Self.alertContext(current, $0, now: Date())?.sameCycle(as: context) == true
-                          }) else { return false }
-                    return self.quickWarning(current, visible, now: Date())
-                }
-                continue
-            }
+            guard let context = Self.alertContext(state, window, now: now),
+                  let eta = predictiveETA(state, window, now: now) else { continue }
             let remaining = UsagePaceProjection.formatted(eta.timeIntervalSince(now))
             fire(context, kind: "proj",
                  title: tx("\(state.provider.title): estimated to hit the limit in \(remaining)",
@@ -794,5 +1020,53 @@ struct UsageLegacyHistory {
             lastSaved = now
             dirty = false
         } catch { log("usage: legacy history write failed") }
+    }
+}
+
+/// The existing forecast and learning rows, shared with the offscreen usage check.
+struct UsageForecastRow: View {
+    let line: UsagePace.Line
+    let secondary: Color
+    let tertiary: Color
+    let iconColor: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            forecast
+            if let detail = line.detail {
+                Text(detail).font(.system(size: 9.5)).foregroundStyle(tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder private var forecast: some View {
+        switch line.tone {
+        case .quiet:
+            Text(line.text).font(.system(size: line.tone.fontSize)).foregroundStyle(secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .normal:
+            Text(styled).font(.system(size: line.tone.fontSize)).foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .attention, .critical:
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Image(systemName: line.tone == .critical ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(iconColor)
+                Text(line.text).font(.system(size: line.tone.fontSize, weight: .semibold)).foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var styled: AttributedString {
+        var text = AttributedString(line.text)
+        if let figure = line.figure, let range = text.range(of: figure) {
+            text[range].font = Font.system(size: line.tone.fontSize, weight: .semibold).monospacedDigit()
+        }
+        if let qualifier = line.qualifier, let range = text.range(of: qualifier, options: .backwards) {
+            text[range].foregroundColor = secondary
+        }
+        return text
     }
 }

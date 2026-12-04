@@ -255,10 +255,60 @@ enum ForecastReadiness: Equatable, Sendable {
     case learning, quick, provisional, normal, risk, likely, exhausted
 }
 
+enum ForecastConfidence: Equatable, Sendable {
+    case insufficient, initial, learned
+}
+
+enum ForecastDisplay: Equatable, Sendable {
+    case insufficient, remaining, nearReset, range, point, exhausted, riskWithoutTime
+}
+
+struct ForecastCrossing: Equatable, Sendable {
+    let date: Date
+    let secondsBeforeReset: TimeInterval
+}
+
+enum ForecastRangeSource: Equatable, Sendable {
+    case scenarios, historicalPaths
+}
+
+struct ForecastTiming: Equatable, Sendable {
+    let reset: Date
+    let nominal: ForecastCrossing?
+    let conservative: ForecastCrossing?
+    let range: ClosedRange<Date>?
+    let rangeSource: ForecastRangeSource?
+    var nominalHitsAtReset = false
+    var earliestScenarioCrossing: Date? = nil
+
+    var marginRangeSeconds: ClosedRange<TimeInterval>? {
+        range.map { reset.timeIntervalSince($0.upperBound)...reset.timeIntervalSince($0.lowerBound) }
+    }
+}
+
+enum ForecastTimeHold: Equatable, Sendable {
+    case quickSpan, quickDirect, quickDebit, quickDays, quickPersistence
+    case profileSupport, profileOnly, replaySupport, scenarioAgreement, wideRange, unresolvedRisk
+}
+
+struct ForecastQuickEvidence: Equatable, Sendable {
+    let liveSpanSeconds: TimeInterval
+    let liveDirectSeconds: TimeInterval
+    let liveDebit: Double
+    let liveDays: Int
+    let minimumDebit: Double
+    let separatedDebit: Bool
+}
+
+enum ForecastCapEvidence: Equatable, Sendable {
+    case missing, nearLimit, blocked
+}
+
 /// Forecast values in percentage points, probability (0...1), and absolute crossing times.
 struct ForecastResult: Equatable, Sendable {
     var expectedUsed: Double?
     var exhaustProbability: Double?
+    /// Legacy ETA fields for compatibility and the independent learned alert gate.
     var eta: Date?
     var etaRange: ClosedRange<Date>?
     var readiness: ForecastReadiness
@@ -266,10 +316,19 @@ struct ForecastResult: Equatable, Sendable {
     var effectiveWeeks: Double
     /// `quick` only: distinct local days with live data for the series, capped at 14.
     var learningDays = 0
-    /// `quick` only: exhaustion before reset is nearly certain. Never carries an ETA.
+    /// Legacy quick warning signal for compatibility and diagnostics. It does not select the new alert.
     var quickWarning = false
     /// `learning` only: why there is no number yet.
     var hold: ForecastHold = .none
+    var confidence: ForecastConfidence = .insufficient
+    var display: ForecastDisplay = .insufficient
+    var timing: ForecastTiming? = nil
+    var pathCount: Int = 0
+    var availablePathCount: Int = 0
+    var usedPathCount: Int = 0
+    var timeHold: ForecastTimeHold? = nil
+    var quickEvidence: ForecastQuickEvidence? = nil
+    var capEvidence: ForecastCapEvidence? = nil
 }
 
 /// Why a `learning` result has no number: a short warm-up, the companion or binding quota, or neither.
