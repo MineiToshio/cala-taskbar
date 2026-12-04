@@ -35,6 +35,21 @@ expect("Conversion precedes display rounding and units appear in the label",
        WeatherUnit.celsius.temperature(-0.1, locale: english) == "0°C" &&
        WeatherUnit.fahrenheit.temperature(10.5, locale: english) == "51°F" &&
        WeatherUnit.celsius.temperature(nil, locale: english) == "—")
+expect("Wind uses km/h with Celsius and converts to mph with Fahrenheit",
+       WeatherUnit.celsius.windSymbol == "km/h" && WeatherUnit.celsius.windSpeed(13.4) == 13.4 &&
+       WeatherUnit.fahrenheit.windSymbol == "mph" && abs(WeatherUnit.fahrenheit.windSpeed(16.09344) - 10) < 0.0001)
+expect("Wind direction uses eight compass sectors and wraps north",
+       WeatherWindDirection(degrees: 0) == .north && WeatherWindDirection(degrees: 359) == .north &&
+       WeatherWindDirection(degrees: 360) == .north && WeatherWindDirection(degrees: 23) == .northeast &&
+       WeatherWindDirection(degrees: 225) == .southwest && WeatherWindDirection(degrees: nil) == nil &&
+       WeatherWindDirection(degrees: 361) == nil)
+
+let uvLevels: [WeatherUVLevel] = [.low, .low, .low, .moderate, .moderate, .moderate, .high, .high,
+                                 .veryHigh, .veryHigh, .veryHigh, .extreme, .extreme]
+expect("Rounded UV readings use the five WHO bands at their boundaries",
+       uvLevels.enumerated().allSatisfy { WeatherUVLevel(index: Double($0.offset)) == $0.element } &&
+       WeatherUVLevel(index: 2.49) == .low && WeatherUVLevel(index: 2.5) == .moderate &&
+       WeatherUVLevel(index: 10.5) == .extreme)
 
 func data(at path: String) throws -> Data { try Data(contentsOf: URL(fileURLWithPath: path)) }
 
@@ -45,21 +60,44 @@ expect("Current reading uses the city’s timezone across the DST change and UTC
        forecast.timezone.identifier == "America/New_York" &&
        forecast.readingTime == iso.date(from: "2026-11-02T03:15:00Z") &&
        forecast.current.temperature == 10.5 && forecast.current.isDay == 0 &&
-       forecast.current.condition.symbol(isDay: false) == "cloud.moon.fill")
-expect("Forecast includes yesterday’s estimate, today, and five future days in the city’s timezone",
-       days.count == 7 && days.first?.date == iso.date(from: "2026-10-31T04:00:00Z") &&
-       days.first?.minimum == 6.2 && days.first?.maximum == 15.9 &&
-       days[1].date == iso.date(from: "2026-11-01T04:00:00Z") &&
-       days.last?.date == iso.date(from: "2026-11-06T05:00:00Z"))
+       forecast.current.condition.symbol(isDay: false) == "cloud.moon.fill" && days.first?.condition == .rain)
+expect("Current conditions include feels-like temperature, UV, humidity, wind and cloud cover",
+       forecast.current.apparentTemperature == 8.4 && forecast.current.uvIndex == 0 && forecast.current.humidity == 82 &&
+       forecast.current.windSpeed == 13.4 && forecast.current.windDirection == 225 && forecast.current.cloudCover == 45)
+expect("Daily forecast starts today and includes six more days and peak precipitation probability",
+       days.count == 7 && days.first?.date == iso.date(from: "2026-11-01T04:00:00Z") &&
+       days.first?.minimum == 7.3 && days.first?.maximum == 16.2 && days.first?.precipitationProbability == 90 &&
+       days[1].date == iso.date(from: "2026-11-02T05:00:00Z") &&
+       days.last?.date == iso.date(from: "2026-11-07T05:00:00Z"))
 expect("Missing daily values decode without discarding other days",
-       days.last?.minimum == nil && days.last?.maximum == nil && days.last?.condition == .unknown)
+       days.last?.minimum == nil && days.last?.maximum == nil && days.last?.condition == .unknown &&
+       days.last?.precipitationProbability == nil)
 expect("After local midnight the cached dates move with the forecast window",
        forecast.days(around: iso.date(from: "2026-11-02T06:00:00Z")!).count == 6)
 
+let hours = Array(forecast.upcomingHours(from: forecast.readingTime))
+expect("Hourly forecast slices six future slots across local midnight and parses each new field",
+       hours.count == 6 && hours.first?.date == iso.date(from: "2026-11-02T04:00:00Z") &&
+       hours.first?.temperature == 10.2 && hours.first?.condition == .mostlyClear && hours.first?.isDay == 0 &&
+       hours.first?.precipitationProbability == 0 && hours.last?.date == iso.date(from: "2026-11-02T09:00:00Z"))
+expect("Hourly timestamps use the fixed offset from Open-Meteo during the fall clock change",
+       forecast.hours.first?.date == iso.date(from: "2026-11-01T05:00:00Z") &&
+       forecast.hours[1].date == iso.date(from: "2026-11-01T06:00:00Z"))
+let finalHour = iso.date(from: "2026-11-02T12:00:00Z")!
+expect("Hourly slicing includes an exact hour, handles a short forecast, and expires past the end",
+       forecast.upcomingHours(from: hours[0].date).first?.id == hours[0].id &&
+       forecast.upcomingHours(from: finalHour).count == 1 &&
+       forecast.upcomingHours(from: finalHour.addingTimeInterval(1)).isEmpty)
+
 let partial = try JSONDecoder().decode(WeatherForecast.self, from: data(at: "Checks/Weather/open-meteo-null-current.json"))
-expect("Null current temperature, code and daylight keep the timestamp and all seven days",
+expect("Null current readings keep the timestamp and all seven days",
        partial.current.temperature == nil && partial.current.code == nil && partial.current.isDay == nil &&
+       partial.current.apparentTemperature == nil && partial.current.uvIndex == nil && partial.current.humidity == nil &&
+       partial.current.windSpeed == nil && partial.current.windDirection == nil && partial.current.cloudCover == nil &&
        partial.current.condition == .unknown && partial.readingTime == forecast.readingTime && partial.days.count == 7)
+expect("Null hourly readings keep the hour and represent unavailable values",
+       partial.hours.count == 1 && partial.hours.first?.temperature == nil && partial.hours.first?.condition == .unknown &&
+       partial.hours.first?.precipitationProbability == nil && partial.hours.first?.isDay == nil)
 
 let now = forecast.readingTime
 func after(_ seconds: TimeInterval) -> Date { now.addingTimeInterval(seconds) }
@@ -218,12 +256,23 @@ expect("Device coordinates are rounded before reverse geocoding and in the forec
        deviceQuery.contains(URLQueryItem(name: "longitude", value: "-77.01")))
 
 let query = URLComponents(url: WeatherAPI.forecastURL(for: place)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
-expect("Forecast requests two-decimal coordinates, one past day, six forecast days and a local timezone",
+expect("Forecast requests two-decimal coordinates, seven days from today and a local timezone",
        query.contains(URLQueryItem(name: "latitude", value: "-12.05")) &&
        query.contains(URLQueryItem(name: "longitude", value: "-77.04")) &&
-       query.contains(URLQueryItem(name: "past_days", value: "1")) &&
-       query.contains(URLQueryItem(name: "forecast_days", value: "6")) &&
-       query.contains(URLQueryItem(name: "timezone", value: "auto")))
+       !query.contains { $0.name == "past_days" } &&
+       query.contains(URLQueryItem(name: "forecast_days", value: "7")) &&
+       query.contains(URLQueryItem(name: "timezone", value: "auto")) &&
+       query.contains(URLQueryItem(name: "temperature_unit", value: "celsius")) &&
+       query.contains(URLQueryItem(name: "wind_speed_unit", value: "kmh")))
+func fields(_ name: String) -> Set<String> {
+    Set(query.first { $0.name == name }?.value?.components(separatedBy: ",") ?? [])
+}
+expect("Forecast requests the current weather and detail fields",
+       fields("current") == ["temperature_2m", "apparent_temperature", "weather_code", "is_day", "uv_index",
+                             "relative_humidity_2m", "wind_speed_10m", "wind_direction_10m", "cloud_cover"])
+expect("Forecast requests hourly conditions and daily highs, lows and precipitation probabilities",
+       fields("hourly") == ["temperature_2m", "weather_code", "is_day", "precipitation_probability"] &&
+       fields("daily") == ["weather_code", "temperature_2m_min", "temperature_2m_max", "precipitation_probability_max"])
 let search = URLComponents(url: WeatherAPI.geocodingURL(query: "León & Oeste", language: "es")!,
                            resolvingAgainstBaseURL: false)?.queryItems ?? []
 expect("City search preserves its text and language as separate query parameters",

@@ -34,6 +34,25 @@ struct WeatherSettingsPane: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            weatherCard
+            Text(LocalizedStringKey(tx(
+                "Weather data: [Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))",
+                "Datos meteorológicos: [Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))"
+            )))
+            .font(.caption).foregroundStyle(.secondary).padding(.leading, 4)
+        }
+        .task(id: searchID) {
+            guard let searchID else { return }
+            await search(searchTerm, id: searchID)
+        }
+        .onChange(of: service.enabled) { _, enabled in
+            if !enabled { clearSearch() }
+        }
+        .onChange(of: locationMode) { _, _ in clearSearch() }
+    }
+
+    private var weatherCard: some View {
         Card {
             SettingRow(title: tx("Temperature unit", "Unidad de temperatura")) {
                 Picker(tx("Temperature unit", "Unidad de temperatura"), selection: $store.config.weatherUnit) {
@@ -56,14 +75,6 @@ struct WeatherSettingsPane: View {
                 locationDetails.padding(16)
             }
         }
-        .task(id: searchID) {
-            guard let searchID else { return }
-            await search(searchTerm, id: searchID)
-        }
-        .onChange(of: service.enabled) { _, enabled in
-            if !enabled { clearSearch() }
-        }
-        .onChange(of: locationMode) { _, _ in clearSearch() }
     }
 
     private var locationDetails: some View {
@@ -83,7 +94,11 @@ struct WeatherSettingsPane: View {
             } else if service.locating {
                 Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…")).foregroundStyle(.secondary)
             }
-            if locationMode == .manual { citySearch.disabled(!service.enabled) }
+            if locationMode == .manual {
+                citySearch.disabled(!service.enabled)
+                Link(tx("City data: GeoNames", "Datos de ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
+                    .font(.caption2)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -123,8 +138,6 @@ struct WeatherSettingsPane: View {
                     }.buttonStyle(.plain)
                 }
             }
-            Link(tx("City data: GeoNames", "Datos de ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
-                .font(.caption2)
         }
     }
 

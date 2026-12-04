@@ -71,6 +71,35 @@ enum WeatherUnit: String, Codable {
         let number = (value == 0 ? 0 : value).formatted(.number.locale(locale).precision(.fractionLength(0)))
         return number + separator + symbol
     }
+
+    var windSymbol: String { self == .celsius ? "km/h" : "mph" }
+
+    func windSpeed(_ kilometersPerHour: Double) -> Double {
+        self == .celsius ? kilometersPerHour : kilometersPerHour / 1.609344
+    }
+}
+
+enum WeatherUVLevel: Int {
+    case low, moderate, high, veryHigh, extreme
+
+    init(index: Double) {
+        switch index.rounded() {
+        case ..<3: self = .low
+        case ..<6: self = .moderate
+        case ..<8: self = .high
+        case ..<11: self = .veryHigh
+        default: self = .extreme
+        }
+    }
+}
+
+enum WeatherWindDirection: Int {
+    case north, northeast, east, southeast, south, southwest, west, northwest
+
+    init?(degrees: Int?) {
+        guard let degrees, (0...360).contains(degrees) else { return nil }
+        self.init(rawValue: Int((Double(degrees) / 45).rounded()) % 8)
+    }
 }
 
 struct WeatherRefreshPolicy {
@@ -106,12 +135,13 @@ struct WeatherRefreshPolicy {
 }
 
 enum WeatherCondition {
-    case clear, partlyCloudy, cloudy, fog, drizzle, rain, snow, thunderstorm, unknown
+    case clear, mostlyClear, partlyCloudy, cloudy, fog, drizzle, rain, snow, thunderstorm, unknown
 
     init(code: Int?) {
         switch code {
         case 0: self = .clear
-        case 1, 2: self = .partlyCloudy
+        case 1: self = .mostlyClear
+        case 2: self = .partlyCloudy
         case 3: self = .cloudy
         case 45, 48: self = .fog
         case 51, 53, 55, 56, 57: self = .drizzle
@@ -125,7 +155,7 @@ enum WeatherCondition {
     func symbol(isDay: Bool = true) -> String {
         switch self {
         case .clear: isDay ? "sun.max.fill" : "moon.stars.fill"
-        case .partlyCloudy: isDay ? "cloud.sun.fill" : "cloud.moon.fill"
+        case .mostlyClear, .partlyCloudy: isDay ? "cloud.sun.fill" : "cloud.moon.fill"
         case .cloudy: "cloud.fill"
         case .fog: "cloud.fog.fill"
         case .drizzle: "cloud.drizzle.fill"
@@ -200,16 +230,39 @@ struct WeatherForecast: Decodable {
     struct Current: Decodable {
         let time: String
         let temperature: Double?
+        let apparentTemperature: Double?
         let code: Int?
         let isDay: Int?
+        let uvIndex: Double?
+        let humidity: Int?
+        let windSpeed: Double?
+        let windDirection: Int?
+        let cloudCover: Int?
 
         enum CodingKeys: String, CodingKey {
             case time
             case temperature = "temperature_2m"
+            case apparentTemperature = "apparent_temperature"
             case code = "weather_code"
             case isDay = "is_day"
+            case uvIndex = "uv_index"
+            case humidity = "relative_humidity_2m"
+            case windSpeed = "wind_speed_10m"
+            case windDirection = "wind_direction_10m"
+            case cloudCover = "cloud_cover"
         }
 
+        var condition: WeatherCondition { WeatherCondition(code: code) }
+    }
+
+    struct Hour: Identifiable {
+        let date: Date
+        let temperature: Double?
+        let code: Int?
+        let isDay: Int?
+        let precipitationProbability: Int?
+
+        var id: Date { date }
         var condition: WeatherCondition { WeatherCondition(code: code) }
     }
 
@@ -218,9 +271,26 @@ struct WeatherForecast: Decodable {
         let minimum: Double?
         let maximum: Double?
         let code: Int?
+        let precipitationProbability: Int?
 
         var id: Date { date }
         var condition: WeatherCondition { WeatherCondition(code: code) }
+    }
+
+    private struct Hourly: Decodable {
+        let time: [String]
+        let temperatures: [Double?]
+        let codes: [Int?]
+        let daylight: [Int?]
+        let precipitationProbabilities: [Int?]
+
+        enum CodingKeys: String, CodingKey {
+            case time
+            case temperatures = "temperature_2m"
+            case codes = "weather_code"
+            case daylight = "is_day"
+            case precipitationProbabilities = "precipitation_probability"
+        }
     }
 
     private struct Daily: Decodable {
@@ -228,18 +298,21 @@ struct WeatherForecast: Decodable {
         let minimum: [Double?]
         let maximum: [Double?]
         let codes: [Int?]
+        let precipitationProbabilities: [Int?]
 
         enum CodingKeys: String, CodingKey {
             case time
             case minimum = "temperature_2m_min"
             case maximum = "temperature_2m_max"
             case codes = "weather_code"
+            case precipitationProbabilities = "precipitation_probability_max"
         }
     }
 
     let timezone: TimeZone
     let current: Current
     let readingTime: Date
+    let hours: [Hour]
     let days: [Day]
 
     var calendar: Calendar {
@@ -248,7 +321,10 @@ struct WeatherForecast: Decodable {
         return calendar
     }
 
-    private enum CodingKeys: String, CodingKey { case timezone, current, daily }
+    private enum CodingKeys: String, CodingKey {
+        case timezone, current, hourly, daily
+        case utcOffset = "utc_offset_seconds"
+    }
 
     init(from decoder: Decoder) throws {
         let response = try decoder.container(keyedBy: CodingKeys.self)
@@ -262,32 +338,57 @@ struct WeatherForecast: Decodable {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = timezone
+        // ISO times use a single offset for the whole response, even across DST transitions.
+        let utcOffset = try response.decode(Int.self, forKey: .utcOffset)
+        guard let responseTimezone = TimeZone(secondsFromGMT: utcOffset) else {
+            throw DecodingError.dataCorruptedError(forKey: .utcOffset, in: response, debugDescription: "Invalid UTC offset")
+        }
+        formatter.timeZone = responseTimezone
         formatter.dateFormat = "yyyy-MM-dd'T'HH:mm"
         guard let readingTime = formatter.date(from: current.time) else {
             throw DecodingError.dataCorruptedError(forKey: .current, in: response, debugDescription: "Invalid reading time")
         }
         self.readingTime = readingTime
 
+        let hourly = try response.decode(Hourly.self, forKey: .hourly)
+        let hourCount = hourly.time.count
+        guard [hourly.temperatures.count, hourly.codes.count, hourly.daylight.count,
+               hourly.precipitationProbabilities.count].allSatisfy({ $0 == hourCount }) else {
+            throw DecodingError.dataCorruptedError(forKey: .hourly, in: response, debugDescription: "Mismatched hourly columns")
+        }
+        hours = try hourly.time.enumerated().map { index, value in
+            guard let date = formatter.date(from: value) else {
+                throw DecodingError.dataCorruptedError(forKey: .hourly, in: response, debugDescription: "Invalid forecast hour")
+            }
+            return Hour(date: date, temperature: hourly.temperatures[index], code: hourly.codes[index],
+                        isDay: hourly.daylight[index], precipitationProbability: hourly.precipitationProbabilities[index])
+        }
+
         let daily = try response.decode(Daily.self, forKey: .daily)
-        guard daily.time.count == daily.minimum.count, daily.time.count == daily.maximum.count,
-              daily.time.count == daily.codes.count else {
+        let dayCount = daily.time.count
+        guard [daily.minimum.count, daily.maximum.count, daily.codes.count,
+               daily.precipitationProbabilities.count].allSatisfy({ $0 == dayCount }) else {
             throw DecodingError.dataCorruptedError(forKey: .daily, in: response, debugDescription: "Mismatched daily columns")
         }
+        // Daily values are labeled by local calendar date.
+        formatter.timeZone = timezone
         formatter.dateFormat = "yyyy-MM-dd"
         days = try daily.time.enumerated().map { index, value in
             guard let date = formatter.date(from: value) else {
                 throw DecodingError.dataCorruptedError(forKey: .daily, in: response, debugDescription: "Invalid forecast date")
             }
-            return Day(date: date, minimum: daily.minimum[index], maximum: daily.maximum[index], code: daily.codes[index])
+            return Day(date: date, minimum: daily.minimum[index], maximum: daily.maximum[index], code: daily.codes[index],
+                       precipitationProbability: daily.precipitationProbabilities[index])
         }
     }
 
     func days(around now: Date) -> [Day] {
         let today = calendar.startOfDay(for: now)
-        guard let yesterday = calendar.date(byAdding: .day, value: -1, to: today),
-              let end = calendar.date(byAdding: .day, value: 6, to: today) else { return [] }
-        return days.filter { $0.date >= yesterday && $0.date < end }
+        return Array(days.lazy.filter { $0.date >= today }.prefix(7))
+    }
+
+    func upcomingHours(from now: Date) -> ArraySlice<Hour> {
+        hours.drop(while: { $0.date < now }).prefix(6)
     }
 }
 
@@ -296,9 +397,10 @@ enum WeatherAPI {
         guard let rounded = WeatherPlace(name: place.name, latitude: place.latitude, longitude: place.longitude) else { return nil }
         return url(host: "api.open-meteo.com", path: "/v1/forecast", parameters: [
             ("latitude", String(rounded.latitude)), ("longitude", String(rounded.longitude)),
-            ("current", "temperature_2m,weather_code,is_day"),
-            ("daily", "weather_code,temperature_2m_min,temperature_2m_max"),
-            ("past_days", "1"), ("forecast_days", "6"), ("timezone", "auto"), ("temperature_unit", "celsius"),
+            ("current", "temperature_2m,apparent_temperature,weather_code,is_day,uv_index,relative_humidity_2m,wind_speed_10m,wind_direction_10m,cloud_cover"),
+            ("hourly", "temperature_2m,weather_code,is_day,precipitation_probability"),
+            ("daily", "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max"),
+            ("forecast_days", "7"), ("timezone", "auto"), ("temperature_unit", "celsius"), ("wind_speed_unit", "kmh"),
         ])
     }
 

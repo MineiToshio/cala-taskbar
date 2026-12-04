@@ -38,6 +38,7 @@ private extension WeatherCondition {
     var title: String {
         switch self {
         case .clear: tx("Clear", "Despejado")
+        case .mostlyClear: tx("Mostly clear", "Mayormente despejado")
         case .partlyCloudy: tx("Partly cloudy", "Parcialmente nublado")
         case .cloudy: tx("Cloudy", "Nublado")
         case .fog: tx("Fog", "Niebla")
@@ -47,6 +48,37 @@ private extension WeatherCondition {
         case .thunderstorm: tx("Thunderstorm", "Tormenta eléctrica")
         case .unknown: tx("Conditions unavailable", "Condiciones no disponibles")
         }
+    }
+}
+
+private struct WeatherIcon: View {
+    @Environment(\.colorScheme) private var scheme
+    let condition: WeatherCondition
+    var isDay = true
+    let size: CGFloat
+
+    var body: some View {
+        let dark = scheme == .dark
+        let cloud = BarTheme.hex(dark ? 0xE1E6EF : 0x646D7B)
+        let sun = StatusColor.color(.attention, dark: dark)
+        let moon = BarTheme.hex(dark ? 0xBFCCFF : 0x5068B0)
+        let rain = BarTheme.hex(dark ? 0x7AC4FF : 0x0866C1)
+        let snow = BarTheme.hex(dark ? 0x8CE8F4 : 0x15768D)
+        let thunder = BarTheme.hex(dark ? 0xC4AEFF : 0x7447BA)
+        let colors: (Color, Color, Color) = switch condition {
+        case .clear: isDay ? (sun, sun, sun) : (moon, moon, moon)
+        case .mostlyClear, .partlyCloudy: (cloud, isDay ? sun : moon, cloud)
+        case .cloudy, .fog: (cloud, cloud, cloud)
+        case .drizzle, .rain: (cloud, rain, rain)
+        case .snow: (cloud, snow, snow)
+        case .thunderstorm: (thunder, sun, rain)
+        case .unknown: (.primary, .primary, .primary)
+        }
+        Image(systemName: condition.symbol(isDay: isDay))
+            .symbolRenderingMode(.palette)
+            .foregroundStyle(colors.0, colors.1, colors.2)
+            .font(.system(size: size))
+            .accessibilityHidden(true)
     }
 }
 
@@ -65,13 +97,19 @@ struct WeatherTrayFace: View {
     @ObservedObject private var store = ConfigStore.shared
 
     var body: some View {
-        let current = service.forecast?.current
-        let condition = current?.condition ?? .unknown
+        WeatherTrayReading(current: service.forecast?.current, unit: store.config.weatherUnit)
+    }
+}
+
+struct WeatherTrayReading: View {
+    let current: WeatherForecast.Current?
+    let unit: WeatherUnit
+
+    var body: some View {
         VStack(spacing: 3) {
-            Image(systemName: condition.symbol(isDay: current?.isDay != 0)).font(.system(size: 14))
-                .accessibilityLabel(condition.title)
+            WeatherIcon(condition: current?.condition ?? .unknown, isDay: current?.isDay != 0, size: 14)
             if let current {
-                Text(store.config.weatherUnit.temperature(current.temperature, locale: weatherLocale))
+                Text(unit.temperature(current.temperature, locale: weatherLocale))
                     .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
             }
         }
@@ -84,15 +122,17 @@ struct WeatherPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Header(title: service.place?.displayName ?? TrayItems.weather.title)
             if let forecast = service.forecast {
                 TimelineView(.everyMinute) { context in
-                    forecastRows(forecast, now: context.date)
+                    WeatherForecastContent(title: service.place?.displayName ?? TrayItems.weather.title,
+                                           forecast: forecast, unit: store.config.weatherUnit, now: context.date)
                 }
-                let timestamp = formatDate(forecast.readingTime, as: "MMM d jmm", in: forecast.timezone)
-                Text(tx("Last reading · \(timestamp)", "Última lectura · \(timestamp)")).font(.caption).flyoutSecondary()
-            } else if service.place != nil && !service.forecastFailed {
-                Text(tx("Loading weather…", "Cargando el clima…")).flyoutSecondary()
+            } else {
+                Header(title: service.place?.displayName ?? TrayItems.weather.title)
+                    .accessibilityAddTraits(.isHeader)
+                if service.place != nil && !service.forecastFailed {
+                    Text(tx("Loading weather…", "Cargando el clima…")).flyoutSecondary()
+                }
             }
             if service.forecastFailed {
                 Text(tx("Couldn’t update the weather. Cala will try again.", "No se pudo actualizar el clima. Cala volverá a intentarlo."))
@@ -114,62 +154,292 @@ struct WeatherPane: View {
                 (NSApp.delegate as? AppDelegate)?.tray.flyout?.hide()
                 SettingsWindowController.shared.show(detail: .weather)
             }
-            if service.place != nil {
-                HStack(spacing: 5) {
-                    Link(tx("Weather data: Open-Meteo", "Datos: Open-Meteo"), destination: URL(string: "https://open-meteo.com/")!)
-                    Text("·")
-                    Link("CC BY 4.0", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
-                    if store.config.weatherLocationMode == .manual {
-                        Text("·")
-                        Link(tx("Places: GeoNames", "Ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
-                    }
-                }
-                .font(.caption2).flyoutSecondary()
-            }
         }
         .onAppear { service.refreshIfDue(visible: true, openingPanel: true) }
     }
+}
 
-    private func forecastRows(_ forecast: WeatherForecast, now: Date) -> some View {
-        let calendar = forecast.calendar
-        let yesterday = calendar.date(byAdding: .day, value: -1, to: now)
-        let unit = store.config.weatherUnit
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Spacer()
-                Text(tx("Min", "Mín")).frame(width: 48, alignment: .trailing)
-                Text(tx("Max", "Máx")).frame(width: 48, alignment: .trailing)
-            }.font(.caption).flyoutSecondary().accessibilityHidden(true)
-            ForEach(forecast.days(around: now)) { day in
-                let dayName = if calendar.isDate(day.date, inSameDayAs: now) {
-                    tx("Today", "Hoy")
-                } else if let yesterday, calendar.isDate(day.date, inSameDayAs: yesterday) {
-                    tx("Yesterday (estimate)", "Ayer (estimación)")
+struct WeatherForecastContent: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: String
+    let forecast: WeatherForecast
+    let unit: WeatherUnit
+    let now: Date
+
+    var body: some View {
+        let days = forecast.days(around: now)
+        let today = days.first { forecast.calendar.isDate($0.date, inSameDayAs: now) }
+        let hours = forecast.upcomingHours(from: now)
+        let timestamp = dateLabel(forecast.readingTime, format: "MMM d jmm")
+        VStack(alignment: .leading, spacing: 8) {
+            Header(title: title).accessibilityAddTraits(.isHeader)
+            currentConditions(today: today)
+            forecastSection(tx("Hourly forecast", "Pronóstico por hora"), icon: "clock") {
+                if hours.isEmpty {
+                    Text(tx("Hourly forecast unavailable", "Pronóstico por hora no disponible"))
+                        .font(.caption).flyoutSecondary()
                 } else {
-                    formatDate(day.date, as: "EEEE", in: forecast.timezone)
+                    HStack(spacing: 2) {
+                        ForEach(hours) { hour in hourlyColumn(hour) }
+                    }
                 }
-                let minimum = unit.temperature(day.minimum, locale: weatherLocale)
-                let maximum = unit.temperature(day.maximum, locale: weatherLocale)
-                HStack {
-                    Image(systemName: day.condition.symbol()).frame(width: 20)
-                    Text(dayName)
-                    Spacer(minLength: 4)
-                    Text(minimum).frame(width: 48, alignment: .trailing)
-                    Text(maximum).frame(width: 48, alignment: .trailing)
+            }
+            if !days.isEmpty {
+                forecastSection(tx("Daily forecast", "Pronóstico diario"), icon: "calendar") {
+                    dailyRows(days, today: today?.id)
                 }
-                .monospacedDigit().font(.system(size: 12))
+            }
+            details
+            Text(tx("Last reading · \(timestamp)", "Última lectura · \(timestamp)"))
+                .font(.caption).flyoutSecondary()
+        }
+    }
+
+    private func currentConditions(today: WeatherForecast.Day?) -> some View {
+        let current = forecast.current
+        let maximum = temperature(today?.maximum)
+        let minimum = temperature(today?.minimum)
+        let feelsLike = temperature(current.apparentTemperature)
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(unit.temperature(current.temperature, locale: weatherLocale)).monospacedDigit()
+                    .font(.system(size: 34, weight: .semibold))
+                    .accessibilityLabel(tx("Current temperature, \(spokenTemperature(current.temperature))",
+                                           "Temperatura actual, \(spokenTemperature(current.temperature))"))
+                Text(current.condition.title).font(.system(size: 14, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 4) {
+                    Label(maximum, systemImage: "arrow.up").labelStyle(.titleAndIcon)
+                    Text("/")
+                    Label(minimum, systemImage: "arrow.down").labelStyle(.titleAndIcon)
+                }
+                .font(.system(size: 12, weight: .medium)).monospacedDigit()
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(tx("\(dayName), \(day.condition.title), minimum \(minimum), maximum \(maximum)",
-                                       "\(dayName), \(day.condition.title), mínima \(minimum), máxima \(maximum)"))
+                .accessibilityLabel(temperatureRange(minimum: today?.minimum, maximum: today?.maximum))
+                .help(tx("Today’s high and low", "Máxima y mínima de hoy"))
+                Text(tx("Feels like \(feelsLike)", "Sensación térmica \(feelsLike)"))
+                    .font(.system(size: 12)).flyoutSecondary()
+                    .accessibilityLabel(tx("Feels like \(spokenTemperature(current.apparentTemperature))",
+                                           "Sensación térmica \(spokenTemperature(current.apparentTemperature))"))
+            }
+            Spacer(minLength: 0)
+            WeatherIcon(condition: current.condition, isDay: current.isDay != 0, size: 48)
+                .frame(width: 74)
+        }
+    }
+
+    private func forecastSection<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(title, systemImage: icon).font(.system(size: 12, weight: .semibold)).flyoutSecondary()
+                .accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .flyoutSection()
+    }
+
+    private func hourlyColumn(_ hour: WeatherForecast.Hour) -> some View {
+        let time = dateLabel(hour.date, format: "j")
+        return VStack(spacing: 3) {
+            Text(time).font(.system(size: 10.5, weight: .medium)).lineLimit(1).minimumScaleFactor(0.75)
+            WeatherIcon(condition: hour.condition, isDay: hour.isDay != 0, size: 16).frame(height: 20)
+            precipitation(hour.precipitationProbability, size: 10)
+            Text(temperature(hour.temperature)).font(.system(size: 12, weight: .semibold))
+        }
+        .monospacedDigit()
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(time), \(hour.condition.title), \(precipitationLabel(hour.precipitationProbability)), \(spokenTemperature(hour.temperature))")
+    }
+
+    private func dailyRows(_ days: [WeatherForecast.Day], today: Date?) -> some View {
+        let low = days.compactMap(\.minimum).min() ?? 0
+        let high = days.compactMap(\.maximum).max() ?? low
+        let span = max(1, high - low)
+        return VStack(spacing: 0) {
+            ForEach(days) { day in
+                let isToday = day.id == today
+                let dayName = isToday ? tx("Today", "Hoy") : dateLabel(day.date, format: "EEEE")
+                HStack(spacing: 6) {
+                    Text(dayName).fontWeight(isToday ? .semibold : .regular).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    precipitation(day.precipitationProbability, size: 11).frame(width: 47, alignment: .trailing)
+                    WeatherIcon(condition: day.condition, size: 14).frame(width: 20)
+                    Text(temperature(day.minimum)).flyoutSecondary().lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(width: 30, alignment: .trailing)
+                    rangeBar(minimum: day.minimum, maximum: day.maximum, low: low, span: span)
+                        .frame(width: 40, height: 4)
+                    Text(temperature(day.maximum)).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(width: 30, alignment: .trailing)
+                }
+                .font(.system(size: 12)).monospacedDigit().frame(minHeight: 19)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(dayName), \(day.condition.title), \(precipitationLabel(day.precipitationProbability)), \(temperatureRange(minimum: day.minimum, maximum: day.maximum))")
+                if day.id != days.last?.id { Divider().accessibilityHidden(true) }
             }
         }
     }
 
-    private func formatDate(_ date: Date, as format: String, in timezone: TimeZone) -> String {
+    private func rangeBar(minimum: Double?, maximum: Double?, low: Double, span: Double) -> some View {
+        GeometryReader { geometry in
+            Capsule().fill(Color.primary.opacity(0.09))
+                .overlay(alignment: .leading) {
+                    if let minimum, let maximum, maximum >= minimum {
+                        let width = geometry.size.width - geometry.size.height
+                        Capsule().fill(FlyoutStyle.controlAccent(dark: scheme == .dark))
+                            .frame(width: geometry.size.height + width * (maximum - minimum) / span)
+                            .offset(x: width * (minimum - low) / span)
+                    }
+                }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var details: some View {
+        let current = forecast.current
+        let direction = WeatherWindDirection(degrees: current.windDirection)
+        let windSpeed = current.windSpeed.map { number(unit.windSpeed($0)) + " " + unit.windSymbol }
+        let wind = [windSpeed, direction?.abbreviation].compactMap { $0 }.joined(separator: " · ")
+        let windLabel = [windSpeed, direction?.title].compactMap { $0 }.joined(separator: ", ")
+        return Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+            GridRow {
+                uvTile(current.uvIndex)
+                detailTile(tx("Humidity", "Humedad"), icon: "humidity", value: percent(current.humidity))
+            }
+            GridRow {
+                detailTile(tx("Wind", "Viento"), icon: "wind", value: wind.isEmpty ? "—" : wind,
+                           spokenValue: windLabel.isEmpty ? unavailable : windLabel)
+                detailTile(tx("Cloud cover", "Nubosidad"), icon: "cloud", value: percent(current.cloudCover))
+            }
+        }
+    }
+
+    private func uvTile(_ index: Double?) -> some View {
+        let title = tx("UV index", "Índice UV")
+        let value = index.map { "\(number($0.rounded())) · \(WeatherUVLevel(index: $0).title)" } ?? "—"
+        return detailTile(title, icon: "sun.max", value: value) {
+            if let index { uvScale(index) }
+        }
+    }
+
+    private func uvScale(_ index: Double) -> some View {
+        let dark = scheme == .dark
+        let colors: [Color] = [StatusColor.color(.ok, dark: dark), BarTheme.hex(dark ? 0xF6D75C : 0xDAB000),
+                               StatusColor.color(.attention, dark: dark), StatusColor.color(.critical, dark: dark),
+                               BarTheme.hex(dark ? 0xC4AEFF : 0x7447BA)]
+        return GeometryReader { geometry in
+            Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                .frame(height: 4)
+                .frame(height: geometry.size.height)
+                .overlay(alignment: .leading) {
+                    Circle().fill(FlyoutStyle.card(dark: dark))
+                        .overlay(Circle().strokeBorder(Color.primary, lineWidth: 1))
+                        .frame(width: 8, height: 8)
+                        .offset(x: (geometry.size.width - 8) * min(1, max(0, index.rounded() / 11)))
+                }
+        }
+        .frame(height: 8)
+        .accessibilityHidden(true)
+    }
+
+    private func detailTile(_ title: String, icon: String, value: String, spokenValue: String? = nil) -> some View {
+        detailTile(title, icon: icon, value: value, spokenValue: spokenValue) { EmptyView() }
+    }
+
+    private func detailTile<Content: View>(_ title: String, icon: String, value: String, spokenValue: String? = nil,
+                                          @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(title, systemImage: icon).font(.system(size: 11, weight: .medium)).flyoutSecondary()
+            Text(value).font(.system(size: 14, weight: .semibold)).monospacedDigit()
+            content()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .flyoutSection()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(spokenValue ?? (value == "—" ? unavailable : value))
+    }
+
+    private func precipitation(_ probability: Int?, size: CGFloat) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: "umbrella.fill").font(.system(size: size - 1))
+            Text(percent(probability)).font(.system(size: size)).fixedSize()
+        }
+        .flyoutSecondary()
+        .help(precipitationLabel(probability))
+    }
+
+    private var unavailable: String { tx("unavailable", "no disponible") }
+
+    private func number(_ value: Double) -> String {
+        value.formatted(.number.locale(weatherLocale).precision(.fractionLength(0)))
+    }
+
+    private func percent(_ value: Int?) -> String {
+        value.map { "\($0) %" } ?? "—"
+    }
+
+    private func precipitationLabel(_ value: Int?) -> String {
+        let label = value.map { percent($0) } ?? unavailable
+        return tx("Chance of precipitation \(label)", "Probabilidad de precipitación \(label)")
+    }
+
+    private func temperature(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        let rounded = unit.convert(value).rounded()
+        return number(rounded == 0 ? 0 : rounded) + "°"
+    }
+
+    private func spokenTemperature(_ value: Double?) -> String {
+        guard let value else { return unavailable }
+        return unit.temperature(value, locale: weatherLocale, separator: " ")
+    }
+
+    private func temperatureRange(minimum: Double?, maximum: Double?) -> String {
+        let min = spokenTemperature(minimum)
+        let max = spokenTemperature(maximum)
+        return tx("High \(max), low \(min)", "Máxima \(max), mínima \(min)")
+    }
+
+    private func dateLabel(_ date: Date, format: String) -> String {
         let formatter = DateFormatter()
         formatter.locale = weatherLocale
-        formatter.timeZone = timezone
+        formatter.timeZone = forecast.timezone
         formatter.setLocalizedDateFormatFromTemplate(format)
         return formatter.string(from: date)
+    }
+}
+
+private extension WeatherUVLevel {
+    var title: String {
+        switch self {
+        case .low: tx("Low", "Bajo")
+        case .moderate: tx("Moderate", "Moderado")
+        case .high: tx("High", "Alto")
+        case .veryHigh: tx("Very high", "Muy alto")
+        case .extreme: tx("Extreme", "Extremo")
+        }
+    }
+}
+
+private extension WeatherWindDirection {
+    var abbreviation: String {
+        let names = tx("N NE E SE S SW W NW", "N NE E SE S SO O NO")
+        return String(names.split(separator: " ")[rawValue])
+    }
+
+    var title: String {
+        switch self {
+        case .north: tx("from the north", "del norte")
+        case .northeast: tx("from the northeast", "del noreste")
+        case .east: tx("from the east", "del este")
+        case .southeast: tx("from the southeast", "del sureste")
+        case .south: tx("from the south", "del sur")
+        case .southwest: tx("from the southwest", "del suroeste")
+        case .west: tx("from the west", "del oeste")
+        case .northwest: tx("from the northwest", "del noroeste")
+        }
     }
 }
