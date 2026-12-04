@@ -134,6 +134,18 @@ struct WeatherRefreshPolicy {
     mutating func reset() { self = Self() }
 }
 
+enum WeatherDaylight {
+    case day, night, unknown
+
+    init(_ value: Int?) {
+        switch value {
+        case 1: self = .day
+        case 0: self = .night
+        default: self = .unknown
+        }
+    }
+}
+
 enum WeatherCondition {
     case clear, mostlyClear, partlyCloudy, cloudy, fog, drizzle, rain, snow, thunderstorm, unknown
 
@@ -152,19 +164,28 @@ enum WeatherCondition {
         }
     }
 
-    func symbol(isDay: Bool = true) -> String {
-        switch self {
-        case .clear: isDay ? "sun.max.fill" : "moon.stars.fill"
-        case .mostlyClear, .partlyCloudy: isDay ? "cloud.sun.fill" : "cloud.moon.fill"
-        case .cloudy: "cloud.fill"
-        case .fog: "cloud.fog.fill"
-        case .drizzle: "cloud.drizzle.fill"
-        case .rain: "cloud.rain.fill"
-        case .snow: "cloud.snow.fill"
-        case .thunderstorm: "cloud.bolt.rain.fill"
-        case .unknown: "thermometer"
+    func symbol(daylight: WeatherDaylight = .day) -> String {
+        switch (self, daylight) {
+        case (.clear, .day): "sun.max.fill"
+        case (.clear, .night): "moon.stars.fill"
+        case (.clear, .unknown), (.unknown, _): "thermometer"
+        case (.mostlyClear, .day), (.partlyCloudy, .day): "cloud.sun.fill"
+        case (.mostlyClear, .night), (.partlyCloudy, .night): "cloud.moon.fill"
+        case (.mostlyClear, .unknown), (.partlyCloudy, .unknown), (.cloudy, _): "cloud.fill"
+        case (.fog, _): "cloud.fog.fill"
+        case (.drizzle, _): "cloud.drizzle.fill"
+        case (.rain, _): "cloud.rain.fill"
+        case (.snow, _): "cloud.snow.fill"
+        case (.thunderstorm, _): "cloud.bolt.rain.fill"
         }
     }
+}
+
+func weatherPercent(_ value: Int?, locale: Locale) -> String {
+    guard let value else { return "—" }
+    // Some regions, including es_US, use a different percent spacing from Cala’s Spanish interface.
+    let percentLocale = locale.language.languageCode?.identifier == "es" ? Locale(identifier: "es") : locale
+    return (Double(value) / 100).formatted(.percent.locale(percentLocale).precision(.fractionLength(0)))
 }
 
 struct WeatherPlace: Codable, Equatable {
@@ -253,6 +274,7 @@ struct WeatherForecast: Decodable {
         }
 
         var condition: WeatherCondition { WeatherCondition(code: code) }
+        var daylight: WeatherDaylight { WeatherDaylight(isDay) }
     }
 
     struct Hour: Identifiable {
@@ -264,6 +286,16 @@ struct WeatherForecast: Decodable {
 
         var id: Date { date }
         var condition: WeatherCondition { WeatherCondition(code: code) }
+        var daylight: WeatherDaylight { WeatherDaylight(isDay) }
+    }
+
+    struct HourLabel: Identifiable {
+        let hour: Hour
+        let time: String
+        let offset: String?
+
+        var id: Date { hour.id }
+        var spokenTime: String { offset.map { "\(time), \($0)" } ?? time }
     }
 
     struct Day: Identifiable {
@@ -278,11 +310,11 @@ struct WeatherForecast: Decodable {
     }
 
     private struct Hourly: Decodable {
-        let time: [String]
-        let temperatures: [Double?]
-        let codes: [Int?]
-        let daylight: [Int?]
-        let precipitationProbabilities: [Int?]
+        let time: [String?]?
+        let temperatures: [Double?]?
+        let codes: [Int?]?
+        let daylight: [Int?]?
+        let precipitationProbabilities: [Int?]?
 
         enum CodingKeys: String, CodingKey {
             case time
@@ -294,11 +326,11 @@ struct WeatherForecast: Decodable {
     }
 
     private struct Daily: Decodable {
-        let time: [String]
-        let minimum: [Double?]
-        let maximum: [Double?]
-        let codes: [Int?]
-        let precipitationProbabilities: [Int?]
+        let time: [String?]?
+        let minimum: [Double?]?
+        let maximum: [Double?]?
+        let codes: [Int?]?
+        let precipitationProbabilities: [Int?]?
 
         enum CodingKeys: String, CodingKey {
             case time
@@ -350,36 +382,29 @@ struct WeatherForecast: Decodable {
         }
         self.readingTime = readingTime
 
-        let hourly = try response.decode(Hourly.self, forKey: .hourly)
-        let hourCount = hourly.time.count
-        guard [hourly.temperatures.count, hourly.codes.count, hourly.daylight.count,
-               hourly.precipitationProbabilities.count].allSatisfy({ $0 == hourCount }) else {
-            throw DecodingError.dataCorruptedError(forKey: .hourly, in: response, debugDescription: "Mismatched hourly columns")
-        }
-        hours = try hourly.time.enumerated().map { index, value in
-            guard let date = formatter.date(from: value) else {
-                throw DecodingError.dataCorruptedError(forKey: .hourly, in: response, debugDescription: "Invalid forecast hour")
-            }
-            return Hour(date: date, temperature: hourly.temperatures[index], code: hourly.codes[index],
-                        isDay: hourly.daylight[index], precipitationProbability: hourly.precipitationProbabilities[index])
+        let hourly = try response.decodeIfPresent(Hourly.self, forKey: .hourly)
+        hours = (hourly?.time ?? []).enumerated().compactMap { index, value in
+            guard let value, let date = formatter.date(from: value) else { return nil }
+            return Hour(date: date, temperature: Self.measurement(hourly?.temperatures, at: index),
+                        code: Self.measurement(hourly?.codes, at: index), isDay: Self.measurement(hourly?.daylight, at: index),
+                        precipitationProbability: Self.measurement(hourly?.precipitationProbabilities, at: index))
         }
 
-        let daily = try response.decode(Daily.self, forKey: .daily)
-        let dayCount = daily.time.count
-        guard [daily.minimum.count, daily.maximum.count, daily.codes.count,
-               daily.precipitationProbabilities.count].allSatisfy({ $0 == dayCount }) else {
-            throw DecodingError.dataCorruptedError(forKey: .daily, in: response, debugDescription: "Mismatched daily columns")
-        }
+        let daily = try response.decodeIfPresent(Daily.self, forKey: .daily)
         // Daily values are labeled by local calendar date.
         formatter.timeZone = timezone
         formatter.dateFormat = "yyyy-MM-dd"
-        days = try daily.time.enumerated().map { index, value in
-            guard let date = formatter.date(from: value) else {
-                throw DecodingError.dataCorruptedError(forKey: .daily, in: response, debugDescription: "Invalid forecast date")
-            }
-            return Day(date: date, minimum: daily.minimum[index], maximum: daily.maximum[index], code: daily.codes[index],
-                       precipitationProbability: daily.precipitationProbabilities[index])
+        days = (daily?.time ?? []).enumerated().compactMap { index, value in
+            guard let value, let date = formatter.date(from: value) else { return nil }
+            return Day(date: date, minimum: Self.measurement(daily?.minimum, at: index),
+                       maximum: Self.measurement(daily?.maximum, at: index), code: Self.measurement(daily?.codes, at: index),
+                       precipitationProbability: Self.measurement(daily?.precipitationProbabilities, at: index))
         }
+    }
+
+    private static func measurement<T>(_ column: [T?]?, at index: Int) -> T? {
+        guard let column, column.indices.contains(index) else { return nil }
+        return column[index]
     }
 
     func days(around now: Date) -> [Day] {
@@ -389,6 +414,32 @@ struct WeatherForecast: Decodable {
 
     func upcomingHours(from now: Date) -> ArraySlice<Hour> {
         hours.drop(while: { $0.date < now }).prefix(6)
+    }
+
+    func dateLabel(_ date: Date, template: String, locale: Locale) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timezone
+        formatter.setLocalizedDateFormatFromTemplate(template)
+        return formatter.string(from: date)
+    }
+
+    func hourLabels(from now: Date, locale: Locale) -> [HourLabel] {
+        // A clock time can occur at two different UTC instants when clocks move back.
+        func localTime(_ date: Date) -> Date {
+            date.addingTimeInterval(TimeInterval(timezone.secondsFromGMT(for: date)))
+        }
+        let times = Dictionary(grouping: hours, by: { localTime($0.date) })
+        let offsetFormatter = DateFormatter()
+        offsetFormatter.locale = locale
+        offsetFormatter.timeZone = timezone
+        offsetFormatter.dateFormat = "O"
+        return upcomingHours(from: now).map { hour in
+            let template = calendar.component(.minute, from: hour.date) == 0 ? "j" : "jmm"
+            let repeated = times[localTime(hour.date)]?.contains { $0.date != hour.date } == true
+            return HourLabel(hour: hour, time: dateLabel(hour.date, template: template, locale: locale),
+                             offset: repeated ? offsetFormatter.string(from: hour.date) : nil)
+        }
     }
 }
 
@@ -400,7 +451,7 @@ enum WeatherAPI {
             ("current", "temperature_2m,apparent_temperature,weather_code,is_day,uv_index,relative_humidity_2m,wind_speed_10m,wind_direction_10m,cloud_cover"),
             ("hourly", "temperature_2m,weather_code,is_day,precipitation_probability"),
             ("daily", "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max"),
-            ("forecast_days", "7"), ("timezone", "auto"), ("temperature_unit", "celsius"), ("wind_speed_unit", "kmh"),
+            ("forecast_days", "8"), ("timezone", "auto"), ("temperature_unit", "celsius"), ("wind_speed_unit", "kmh"),
         ])
     }
 

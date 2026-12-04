@@ -54,7 +54,7 @@ private extension WeatherCondition {
 private struct WeatherIcon: View {
     @Environment(\.colorScheme) private var scheme
     let condition: WeatherCondition
-    var isDay = true
+    var daylight: WeatherDaylight = .day
     let size: CGFloat
 
     var body: some View {
@@ -66,15 +66,20 @@ private struct WeatherIcon: View {
         let snow = BarTheme.hex(dark ? 0x8CE8F4 : 0x15768D)
         let thunder = BarTheme.hex(dark ? 0xC4AEFF : 0x7447BA)
         let colors: (Color, Color, Color) = switch condition {
-        case .clear: isDay ? (sun, sun, sun) : (moon, moon, moon)
-        case .mostlyClear, .partlyCloudy: (cloud, isDay ? sun : moon, cloud)
+        case .clear:
+            switch daylight {
+            case .day: (sun, sun, sun)
+            case .night: (moon, moon, moon)
+            case .unknown: (.primary, .primary, .primary)
+            }
+        case .mostlyClear, .partlyCloudy: (cloud, daylight == .day ? sun : moon, cloud)
         case .cloudy, .fog: (cloud, cloud, cloud)
         case .drizzle, .rain: (cloud, rain, rain)
         case .snow: (cloud, snow, snow)
         case .thunderstorm: (thunder, sun, rain)
         case .unknown: (.primary, .primary, .primary)
         }
-        Image(systemName: condition.symbol(isDay: isDay))
+        Image(systemName: condition.symbol(daylight: daylight))
             .symbolRenderingMode(.palette)
             .foregroundStyle(colors.0, colors.1, colors.2)
             .font(.system(size: size))
@@ -107,7 +112,11 @@ struct WeatherTrayReading: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            WeatherIcon(condition: current?.condition ?? .unknown, isDay: current?.isDay != 0, size: 14)
+            WeatherIcon(condition: current?.condition ?? .unknown, daylight: current?.daylight ?? .unknown, size: 14)
+                .environment(\.colorScheme, .dark)
+                .frame(width: 20, height: 20)
+                .background(FlyoutStyle.surface(dark: true), in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
             if let current {
                 Text(unit.temperature(current.temperature, locale: weatherLocale))
                     .font(.system(size: 9.5, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
@@ -119,8 +128,14 @@ struct WeatherTrayReading: View {
 struct WeatherPane: View {
     @ObservedObject private var service = WeatherService.shared
     @ObservedObject private var store = ConfigStore.shared
+    let maxHeight: CGFloat
 
     var body: some View {
+        WeatherPanelViewport(maxHeight: maxHeight) { content }
+            .onAppear { service.refreshIfDue(visible: true, openingPanel: true) }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let forecast = service.forecast {
                 TimelineView(.everyMinute) { context in
@@ -155,7 +170,20 @@ struct WeatherPane: View {
                 SettingsWindowController.shared.show(detail: .weather)
             }
         }
-        .onAppear { service.refreshIfDue(visible: true, openingPanel: true) }
+    }
+}
+
+struct WeatherPanelViewport<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }.scrollIndicators(.visible, axes: .vertical)
+                .frame(height: maxHeight)
+        }
+        .frame(maxHeight: maxHeight, alignment: .top)
     }
 }
 
@@ -169,7 +197,7 @@ struct WeatherForecastContent: View {
     var body: some View {
         let days = forecast.days(around: now)
         let today = days.first { forecast.calendar.isDate($0.date, inSameDayAs: now) }
-        let hours = forecast.upcomingHours(from: now)
+        let hours = forecast.hourLabels(from: now, locale: weatherLocale)
         let timestamp = dateLabel(forecast.readingTime, format: "MMM d jmm")
         VStack(alignment: .leading, spacing: 8) {
             Header(title: title).accessibilityAddTraits(.isHeader)
@@ -179,8 +207,9 @@ struct WeatherForecastContent: View {
                     Text(tx("Hourly forecast unavailable", "Pronóstico por hora no disponible"))
                         .font(.caption).flyoutSecondary()
                 } else {
-                    HStack(spacing: 2) {
-                        ForEach(hours) { hour in hourlyColumn(hour) }
+                    let showsOffsets = hours.contains { $0.offset != nil }
+                    HStack(alignment: .top, spacing: 2) {
+                        ForEach(hours) { hour in hourlyColumn(hour, showsOffsets: showsOffsets) }
                     }
                 }
             }
@@ -223,7 +252,7 @@ struct WeatherForecastContent: View {
                                            "Sensación térmica \(spokenTemperature(current.apparentTemperature))"))
             }
             Spacer(minLength: 0)
-            WeatherIcon(condition: current.condition, isDay: current.isDay != 0, size: 48)
+            WeatherIcon(condition: current.condition, daylight: current.daylight, size: 48)
                 .frame(width: 74)
         }
     }
@@ -239,18 +268,24 @@ struct WeatherForecastContent: View {
         .flyoutSection()
     }
 
-    private func hourlyColumn(_ hour: WeatherForecast.Hour) -> some View {
-        let time = dateLabel(hour.date, format: "j")
+    private func hourlyColumn(_ label: WeatherForecast.HourLabel, showsOffsets: Bool) -> some View {
+        let hour = label.hour
         return VStack(spacing: 3) {
-            Text(time).font(.system(size: 10.5, weight: .medium)).lineLimit(1).minimumScaleFactor(0.75)
-            WeatherIcon(condition: hour.condition, isDay: hour.isDay != 0, size: 16).frame(height: 20)
+            VStack(spacing: 0) {
+                Text(label.time).font(.system(size: 10.5, weight: .medium))
+                if showsOffsets {
+                    Text(label.offset ?? " ").font(.system(size: 9)).flyoutSecondary()
+                }
+            }
+            .lineLimit(1).minimumScaleFactor(0.75)
+            WeatherIcon(condition: hour.condition, daylight: hour.daylight, size: 16).frame(height: 20)
             precipitation(hour.precipitationProbability, size: 10)
             Text(temperature(hour.temperature)).font(.system(size: 12, weight: .semibold))
         }
         .monospacedDigit()
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(time), \(hour.condition.title), \(precipitationLabel(hour.precipitationProbability)), \(spokenTemperature(hour.temperature))")
+        .accessibilityLabel("\(label.spokenTime), \(hour.condition.title), \(precipitationLabel(hour.precipitationProbability)), \(spokenTemperature(hour.temperature))")
     }
 
     private func dailyRows(_ days: [WeatherForecast.Day], today: Date?) -> some View {
@@ -262,8 +297,12 @@ struct WeatherForecastContent: View {
                 let isToday = day.id == today
                 let dayName = isToday ? tx("Today", "Hoy") : dateLabel(day.date, format: "EEEE")
                 HStack(spacing: 6) {
-                    Text(dayName).fontWeight(isToday ? .semibold : .regular).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ViewThatFits(in: .horizontal) {
+                        Text(dayName).fixedSize()
+                        Text(dateLabel(day.date, format: "EEE")).lineLimit(1)
+                    }
+                    .fontWeight(isToday ? .semibold : .regular)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     precipitation(day.precipitationProbability, size: 11).frame(width: 47, alignment: .trailing)
                     WeatherIcon(condition: day.condition, size: 14).frame(width: 20)
                     Text(temperature(day.minimum)).flyoutSecondary().lineLimit(1).minimumScaleFactor(0.8)
@@ -378,7 +417,7 @@ struct WeatherForecastContent: View {
     }
 
     private func percent(_ value: Int?) -> String {
-        value.map { "\($0) %" } ?? "—"
+        weatherPercent(value, locale: weatherLocale)
     }
 
     private func precipitationLabel(_ value: Int?) -> String {
@@ -404,11 +443,7 @@ struct WeatherForecastContent: View {
     }
 
     private func dateLabel(_ date: Date, format: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = weatherLocale
-        formatter.timeZone = forecast.timezone
-        formatter.setLocalizedDateFormatFromTemplate(format)
-        return formatter.string(from: date)
+        forecast.dateLabel(date, template: format, locale: weatherLocale)
     }
 }
 

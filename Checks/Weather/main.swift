@@ -21,7 +21,7 @@ let symbols: [([Int], String, String)] = [
 for (codes, day, night) in symbols {
     expect("WMO \(codes) maps to \(day) / \(night)", codes.allSatisfy {
         let condition = WeatherCondition(code: $0)
-        return condition.symbol() == day && condition.symbol(isDay: false) == night
+        return condition.symbol() == day && condition.symbol(daylight: .night) == night
     })
 }
 expect("Unknown or missing codes have a neutral symbol",
@@ -53,14 +53,15 @@ expect("Rounded UV readings use the five WHO bands at their boundaries",
 
 func data(at path: String) throws -> Data { try Data(contentsOf: URL(fileURLWithPath: path)) }
 
-let forecast = try JSONDecoder().decode(WeatherForecast.self, from: data(at: "Checks/Weather/open-meteo.json"))
+let forecastData = try data(at: "Checks/Weather/open-meteo.json")
+let forecast = try JSONDecoder().decode(WeatherForecast.self, from: forecastData)
 let days = forecast.days(around: forecast.readingTime)
 let iso = ISO8601DateFormatter()
 expect("Current reading uses the city’s timezone across the DST change and UTC midnight",
        forecast.timezone.identifier == "America/New_York" &&
        forecast.readingTime == iso.date(from: "2026-11-02T03:15:00Z") &&
        forecast.current.temperature == 10.5 && forecast.current.isDay == 0 &&
-       forecast.current.condition.symbol(isDay: false) == "cloud.moon.fill" && days.first?.condition == .rain)
+       forecast.current.condition.symbol(daylight: forecast.current.daylight) == "cloud.moon.fill" && days.first?.condition == .rain)
 expect("Current conditions include feels-like temperature, UV, humidity, wind and cloud cover",
        forecast.current.apparentTemperature == 8.4 && forecast.current.uvIndex == 0 && forecast.current.humidity == 82 &&
        forecast.current.windSpeed == 13.4 && forecast.current.windDirection == 225 && forecast.current.cloudCover == 45)
@@ -72,8 +73,10 @@ expect("Daily forecast starts today and includes six more days and peak precipit
 expect("Missing daily values decode without discarding other days",
        days.last?.minimum == nil && days.last?.maximum == nil && days.last?.condition == .unknown &&
        days.last?.precipitationProbability == nil)
-expect("After local midnight the cached dates move with the forecast window",
-       forecast.days(around: iso.date(from: "2026-11-02T06:00:00Z")!).count == 6)
+let afterMidnight = forecast.days(around: iso.date(from: "2026-11-02T05:00:00Z")!)
+expect("Eight cached days keep seven visible when the city rolls over to the next day",
+       forecast.days.count == 8 && afterMidnight.count == 7 && afterMidnight.first?.date == days[1].date &&
+       afterMidnight.last?.date == iso.date(from: "2026-11-08T05:00:00Z"))
 
 let hours = Array(forecast.upcomingHours(from: forecast.readingTime))
 expect("Hourly forecast slices six future slots across local midnight and parses each new field",
@@ -83,6 +86,26 @@ expect("Hourly forecast slices six future slots across local midnight and parses
 expect("Hourly timestamps use the fixed offset from Open-Meteo during the fall clock change",
        forecast.hours.first?.date == iso.date(from: "2026-11-01T05:00:00Z") &&
        forecast.hours[1].date == iso.date(from: "2026-11-01T06:00:00Z"))
+let repeatedHours = forecast.hourLabels(from: forecast.hours[0].date, locale: Locale(identifier: "en_US"))
+expect("Repeated local hours have distinct offsets and spoken labels while other hours stay short",
+       repeatedHours[0].id != repeatedHours[1].id && repeatedHours[0].time == repeatedHours[1].time &&
+       repeatedHours[0].offset == "GMT-4" && repeatedHours[1].offset == "GMT-5" &&
+       repeatedHours[0].spokenTime == "\(repeatedHours[0].time), GMT-4" &&
+       repeatedHours[1].spokenTime == "\(repeatedHours[1].time), GMT-5" &&
+       repeatedHours.dropFirst(2).allSatisfy { $0.offset == nil && $0.spokenTime == $0.time })
+expect("The second repeated hour keeps its offset after the first hour passes",
+       forecast.hourLabels(from: forecast.hours[1].date, locale: english).first?.offset == "GMT-5")
+let wednesday = iso.date(from: "2026-11-04T05:00:00Z")!
+let spanish = Locale(identifier: "es_ES")
+expect("Weekdays can be abbreviated visually while retaining their localized full names",
+       forecast.dateLabel(wednesday, template: "EEEE", locale: english) == "Wednesday" &&
+       forecast.dateLabel(wednesday, template: "EEE", locale: english) == "Wed" &&
+       forecast.dateLabel(wednesday, template: "EEEE", locale: spanish) == "miércoles" &&
+       forecast.dateLabel(wednesday, template: "EEE", locale: spanish) == "mié")
+expect("Precipitation percentages respect locale spacing and preserve zero and unavailable values",
+       weatherPercent(95, locale: english) == "95%" && weatherPercent(95, locale: spanish) == "95\u{00A0}%" &&
+       weatherPercent(95, locale: Locale(identifier: "es_US")) == "95\u{00A0}%" &&
+       weatherPercent(0, locale: english) == "0%" && weatherPercent(nil, locale: spanish) == "—")
 let finalHour = iso.date(from: "2026-11-02T12:00:00Z")!
 expect("Hourly slicing includes an exact hour, handles a short forecast, and expires past the end",
        forecast.upcomingHours(from: hours[0].date).first?.id == hours[0].id &&
@@ -98,6 +121,62 @@ expect("Null current readings keep the timestamp and all seven days",
 expect("Null hourly readings keep the hour and represent unavailable values",
        partial.hours.count == 1 && partial.hours.first?.temperature == nil && partial.hours.first?.condition == .unknown &&
        partial.hours.first?.precipitationProbability == nil && partial.hours.first?.isDay == nil)
+
+func withForecastChanges(_ change: (inout [String: Any]) -> Void) throws -> WeatherForecast {
+    var response = try JSONSerialization.jsonObject(with: forecastData) as! [String: Any]
+    change(&response)
+    return try JSONDecoder().decode(WeatherForecast.self, from: JSONSerialization.data(withJSONObject: response))
+}
+
+let missingHourly = try withForecastChanges { $0.removeValue(forKey: "hourly") }
+expect("An absent hourly block keeps the current reading and all eight daily rows",
+       missingHourly.hours.isEmpty && missingHourly.current.temperature == 10.5 && missingHourly.days.count == 8)
+let missingDaily = try withForecastChanges { $0.removeValue(forKey: "daily") }
+expect("An absent daily block keeps the current reading and hourly rows",
+       missingDaily.days.isEmpty && missingDaily.current.temperature == 10.5 && missingDaily.hours.count == forecast.hours.count)
+
+let missingColumns = try withForecastChanges { response in
+    var hourly = response["hourly"] as! [String: Any]
+    hourly.removeValue(forKey: "precipitation_probability")
+    response["hourly"] = hourly
+    var daily = response["daily"] as! [String: Any]
+    daily.removeValue(forKey: "temperature_2m_min")
+    response["daily"] = daily
+}
+expect("Absent measurement columns keep valid rows and the remaining measurements",
+       missingColumns.current.temperature == 10.5 && missingColumns.hours.count == forecast.hours.count &&
+       missingColumns.hours.first?.temperature == 13 && missingColumns.hours.allSatisfy { $0.precipitationProbability == nil } &&
+       missingColumns.days.count == 8 && missingColumns.days.first?.maximum == 16.2 &&
+       missingColumns.days.allSatisfy { $0.minimum == nil })
+
+let unevenColumns = try withForecastChanges { response in
+    var hourly = response["hourly"] as! [String: Any]
+    hourly["time"] = ["2026-11-01T00:00", "invalid", "2026-11-01T21:00"]
+    hourly["precipitation_probability"] = [90, 80]
+    response["hourly"] = hourly
+    var daily = response["daily"] as! [String: Any]
+    daily["time"] = ["2026-11-01", NSNull(), "2026-11-03"] as [Any]
+    response["daily"] = daily
+}
+expect("Short columns and invalid dates preserve valid rows without shifting their measurements",
+       unevenColumns.hours.count == 2 && unevenColumns.hours.last?.temperature == 11.1 &&
+       unevenColumns.hours.last?.precipitationProbability == nil && unevenColumns.days.count == 2 &&
+       unevenColumns.days.last?.maximum == 18.1)
+
+let missingDaylight = try withForecastChanges { response in
+    var current = response["current"] as! [String: Any]
+    current.removeValue(forKey: "is_day")
+    response["current"] = current
+    var hourly = response["hourly"] as! [String: Any]
+    hourly.removeValue(forKey: "is_day")
+    response["hourly"] = hourly
+}
+let unknownHour = missingDaylight.upcomingHours(from: forecast.readingTime).first!
+expect("A missing daylight flag uses a neutral icon for both the current reading and hourly forecasts",
+       missingDaylight.current.daylight == .unknown &&
+       missingDaylight.current.condition.symbol(daylight: missingDaylight.current.daylight) == "cloud.fill" &&
+       unknownHour.daylight == .unknown && unknownHour.condition.symbol(daylight: unknownHour.daylight) == "cloud.fill" &&
+       WeatherCondition.clear.symbol(daylight: WeatherDaylight(nil)) == "thermometer")
 
 let now = forecast.readingTime
 func after(_ seconds: TimeInterval) -> Date { now.addingTimeInterval(seconds) }
@@ -256,11 +335,11 @@ expect("Device coordinates are rounded before reverse geocoding and in the forec
        deviceQuery.contains(URLQueryItem(name: "longitude", value: "-77.01")))
 
 let query = URLComponents(url: WeatherAPI.forecastURL(for: place)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
-expect("Forecast requests two-decimal coordinates, seven days from today and a local timezone",
+expect("Forecast requests two-decimal coordinates, eight days from today and a local timezone",
        query.contains(URLQueryItem(name: "latitude", value: "-12.05")) &&
        query.contains(URLQueryItem(name: "longitude", value: "-77.04")) &&
        !query.contains { $0.name == "past_days" } &&
-       query.contains(URLQueryItem(name: "forecast_days", value: "7")) &&
+       query.contains(URLQueryItem(name: "forecast_days", value: "8")) &&
        query.contains(URLQueryItem(name: "timezone", value: "auto")) &&
        query.contains(URLQueryItem(name: "temperature_unit", value: "celsius")) &&
        query.contains(URLQueryItem(name: "wind_speed_unit", value: "kmh")))

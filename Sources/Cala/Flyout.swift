@@ -9,6 +9,7 @@ final class FlyoutModel: ObservableObject {
     @Published var kind = ""
     @Published var token = 0
     @Published var availableHeight: CGFloat = 700
+    @Published var roomAboveBar: CGFloat = 700
     @Published var mailReaderSize = CGSize(width: 672, height: 620)
     @Published var mailMessage: MailMessage?
     @Published var dockerConfirmation: DockerConfirmation?
@@ -96,6 +97,7 @@ struct FlyoutView: View {
     @ObservedObject var fm: FlyoutModel
     @ObservedObject var model: TaskbarModel
     let onTrayFrames: ([String: CGRect]) -> Void
+    private let inset: CGFloat = 18
 
     var body: some View {
         let readingMail = fm.kind == trayMail && fm.mailMessage != nil
@@ -113,7 +115,7 @@ struct FlyoutView: View {
             case trayBatt: BatteryPane(model: model)
             case trayBright: BrightPane()
             case trayDisk: DiskPane(model: model)
-            case trayWeather: WeatherPane()
+            case trayWeather: WeatherPane(maxHeight: max(0, fm.roomAboveBar - 2 * inset - (fm.fromMore ? 22 : 0)))
             case trayDocker:
                 DockerPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0), confirmation: $fm.dockerConfirmation)
             case trayMail:
@@ -137,9 +139,9 @@ struct FlyoutView: View {
         .id(fm.token)
         // Buttons with no style of their own still show the pointing hand (FlyoutPointer).
         .buttonStyle(.automaticPointer)
-        .padding(18)
+        .padding(inset)
         .frame(width: readingMail ? fm.mailReaderSize.width : paneWidth)
-        .frame(minHeight: fm.kind == trayMail || fm.kind == trayMore ? 0 : fm.minHeight, alignment: .top)
+        .frame(minHeight: minimumHeight, alignment: .top)
         .flyoutControls()
         .themedPopup()
         .fixedSize()
@@ -149,6 +151,14 @@ struct FlyoutView: View {
         // hover and drags in the panels stutter.
         .onGeometryChange(for: CGSize.self, of: { $0.size }) { _ in
             NotificationCenter.default.post(name: .flyoutRefit, object: nil)
+        }
+    }
+
+    private var minimumHeight: CGFloat {
+        switch fm.kind {
+        case trayMail, trayMore: 0
+        case trayWeather: min(fm.minHeight, fm.roomAboveBar)
+        default: fm.minHeight
         }
     }
 
@@ -532,6 +542,7 @@ final class FlyoutController {
         self.barTop = barTop; self.centerX = centerX; self.screenFrame = screen.frame
         fm.availableHeight = max(300, screen.visibleFrame.height - 90)
         let roomAboveBar = screen.visibleFrame.maxY - barTop - 14
+        fm.roomAboveBar = max(0, roomAboveBar)
         fm.mailReaderSize = CGSize(width: min(672, screen.visibleFrame.width - 16),
                                    height: floor(min(screen.visibleFrame.height * 0.8, roomAboveBar)))
         fittedMailReader = false
