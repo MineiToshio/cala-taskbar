@@ -260,7 +260,7 @@ enum ForecastConfidence: Equatable, Sendable {
 }
 
 enum ForecastDisplay: Equatable, Sendable {
-    case insufficient, remaining, nearReset, range, point, exhausted
+    case insufficient, remaining, nearReset, range, point, exhausted, riskWithoutTime
 }
 
 struct ForecastCrossing: Equatable, Sendable {
@@ -278,17 +278,37 @@ struct ForecastTiming: Equatable, Sendable {
     let conservative: ForecastCrossing?
     let range: ClosedRange<Date>?
     let rangeSource: ForecastRangeSource?
+    var nominalHitsAtReset = false
+    var earliestScenarioCrossing: Date? = nil
 
     var marginRangeSeconds: ClosedRange<TimeInterval>? {
         range.map { reset.timeIntervalSince($0.upperBound)...reset.timeIntervalSince($0.lowerBound) }
     }
 }
 
+enum ForecastTimeHold: Equatable, Sendable {
+    case quickSpan, quickDirect, quickDebit, quickDays, quickPersistence
+    case profileSupport, profileOnly, replaySupport, scenarioAgreement, wideRange, unresolvedRisk
+}
+
+struct ForecastQuickEvidence: Equatable, Sendable {
+    let liveSpanSeconds: TimeInterval
+    let liveDirectSeconds: TimeInterval
+    let liveDebit: Double
+    let liveDays: Int
+    let minimumDebit: Double
+    let separatedDebit: Bool
+}
+
+enum ForecastCapEvidence: Equatable, Sendable {
+    case missing, nearLimit, blocked
+}
+
 /// Forecast values in percentage points, probability (0...1), and absolute crossing times.
 struct ForecastResult: Equatable, Sendable {
     var expectedUsed: Double?
     var exhaustProbability: Double?
-    /// Legacy ETA fields for compatibility. Presentation and alerts use display, timing and confidence.
+    /// Legacy ETA fields for compatibility and the independent learned alert gate.
     var eta: Date?
     var etaRange: ClosedRange<Date>?
     var readiness: ForecastReadiness
@@ -304,6 +324,11 @@ struct ForecastResult: Equatable, Sendable {
     var display: ForecastDisplay = .insufficient
     var timing: ForecastTiming? = nil
     var pathCount: Int = 0
+    var availablePathCount: Int = 0
+    var usedPathCount: Int = 0
+    var timeHold: ForecastTimeHold? = nil
+    var quickEvidence: ForecastQuickEvidence? = nil
+    var capEvidence: ForecastCapEvidence? = nil
 }
 
 /// Why a `learning` result has no number: a short warm-up, the companion or binding quota, or neither.
