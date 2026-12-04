@@ -7,8 +7,31 @@ private var weatherLocale: Locale {
     return Locale(components: components)
 }
 
-private extension WeatherPlace {
-    var displayName: String { name.isEmpty ? tx("Current location", "Ubicación actual") : name }
+extension WeatherPlace {
+    var displayName: String {
+        guard name.isEmpty else { return name }
+        let format = FloatingPointFormatStyle<Double>.number.locale(weatherLocale).precision(.fractionLength(2))
+        let latitude = self.latitude.formatted(format)
+        let longitude = self.longitude.formatted(format)
+        return tx("Current location", "Ubicación actual") + " (\(latitude) · \(longitude))"
+    }
+}
+
+extension WeatherService.LocationIssue {
+    func message(fallback: WeatherPlace?, inSettings: Bool = false) -> String {
+        let reason = switch self {
+        case .denied: tx("Location access is off.", "El acceso a la ubicación está desactivado.")
+        case .unavailable: tx("Couldn’t find your location.", "No se pudo obtener tu ubicación.")
+        case .timedOut: tx("Getting your location took too long.", "La búsqueda de tu ubicación tardó demasiado.")
+        }
+        if let name = fallback?.displayName {
+            return reason + " " + tx("Using \(name) for the forecast.", "Se usa \(name) para el pronóstico.")
+        }
+        let hint = inSettings
+            ? tx("Switch to Choose a city to pick one.", "Cambia a Elegir una ciudad para seleccionar una.")
+            : tx("Choose a city in Weather settings.", "Elige una ciudad en los ajustes de Clima.")
+        return reason + " " + hint
+    }
 }
 
 private extension WeatherCondition {
@@ -75,8 +98,19 @@ struct WeatherPane: View {
                 Text(tx("Couldn’t update the weather. Cala will try again.", "No se pudo actualizar el clima. Cala volverá a intentarlo."))
                     .font(.caption).flyoutSecondary()
             }
-            Row(icon: "location", title: service.place == nil ? tx("Set a city…", "Elegir una ciudad…")
-                : tx("Weather settings…", "Ajustes de clima…")) {
+            if let issue = service.locationIssue {
+                Text(issue.message(fallback: service.place)).font(.caption).flyoutSecondary()
+                Row(icon: "location", title: tx("Open Location Services…", "Abrir Localización…")) {
+                    PermissionCenter.shared.openSettings(.location)
+                }
+            } else if service.waitingForLocationPermission {
+                Text(tx("Waiting for Location permission…", "Esperando el permiso de ubicación…"))
+                    .font(.caption).flyoutSecondary()
+            } else if service.locating && service.place == nil {
+                Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…"))
+                    .font(.caption).flyoutSecondary()
+            }
+            Row(icon: "gearshape", title: tx("Weather settings…", "Ajustes de Clima…")) {
                 (NSApp.delegate as? AppDelegate)?.tray.flyout?.hide()
                 SettingsWindowController.shared.show(detail: .weather)
             }
@@ -85,8 +119,10 @@ struct WeatherPane: View {
                     Link(tx("Weather data: Open-Meteo", "Datos: Open-Meteo"), destination: URL(string: "https://open-meteo.com/")!)
                     Text("·")
                     Link("CC BY 4.0", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
-                    Text("·")
-                    Link(tx("Places: GeoNames", "Ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
+                    if store.config.weatherLocationMode == .manual {
+                        Text("·")
+                        Link(tx("Places: GeoNames", "Ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
+                    }
                 }
                 .font(.caption2).flyoutSecondary()
             }

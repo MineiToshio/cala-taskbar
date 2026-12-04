@@ -2,14 +2,14 @@ import AppKit
 import SwiftUI
 
 enum SettingsDetail: String, Identifiable {
-    case cpuMemory, disk, weather, projects, mail, tasks, calendar, usage, github, vercel, sentry
+    case cpuMemory, disk, weather, projects, mail, tasks, calendar, usage, user, github, vercel, sentry
 
     static let integrations: [Self] = [.mail, .tasks, .calendar, .usage, .github, .vercel, .sentry]
     var id: String { rawValue }
 
     var home: SettingsPane {
         switch self {
-        case .cpuMemory, .disk, .weather, .projects: .tray
+        case .cpuMemory, .disk, .weather, .projects, .user: .tray
         case .mail, .tasks, .calendar, .usage, .github, .vercel, .sentry: .integrations
         }
     }
@@ -24,6 +24,7 @@ enum SettingsDetail: String, Identifiable {
         case .tasks: tx("Tasks", "Tareas")
         case .calendar: tx("Calendar", "Calendario")
         case .usage: TrayItems.usage.title
+        case .user: TrayItems.user.title
         case .github: ProjectsSource.github.rawValue
         case .vercel: ProjectsProvider.vercel.name
         case .sentry: ProjectsProvider.sentry.name
@@ -40,6 +41,7 @@ enum SettingsDetail: String, Identifiable {
         case .tasks: "checklist"
         case .calendar: "calendar"
         case .usage: TrayItems.usage.symbol
+        case .user: TrayItems.user.symbol
         case .github: "chevron.left.forwardslash.chevron.right"
         case .vercel: "triangle.fill"
         case .sentry: "exclamationmark.triangle"
@@ -63,7 +65,7 @@ enum SettingsDetail: String, Identifiable {
         case .github: tx("GitHub CLI session", "Sesión de GitHub CLI")
         case .vercel: tx("Deployments", "Despliegues")
         case .sentry: tx("Production issues", "Incidencias de producción")
-        case .cpuMemory, .disk, .weather, .projects: ""
+        case .cpuMemory, .disk, .weather, .projects, .user: ""
         }
     }
 
@@ -79,7 +81,7 @@ enum SettingsDetail: String, Identifiable {
             tx("Upcoming events from the calendars in the taskbar clock.", "Próximos eventos de los calendarios del reloj de la barra de tareas.")
         case .usage:
             tx("Claude and Codex plan usage in one tray control.", "El uso de tus planes de Claude y Codex en un solo control de la bandeja.")
-        case .cpuMemory, .disk, .weather, .projects, .github, .vercel, .sentry: nil
+        case .cpuMemory, .disk, .weather, .projects, .user, .github, .vercel, .sentry: nil
         }
     }
 }
@@ -164,7 +166,7 @@ struct SettingsDetailPage: View {
                     Text(subtitle).font(.system(size: 13)).foregroundStyle(.secondary)
                 }
             }
-            if !ModulePlan.effective(modules).tray {
+            if detail != .user && !ModulePlan.effective(modules).tray {
                 TrayDependencyCard(store: store)
                 InactiveSettingsNote()
             }
@@ -185,9 +187,118 @@ struct SettingsDetailPage: View {
         case .tasks: TasksSettingsPane(service: TasksService.shared)
         case .calendar: CalendarSettingsPane(store: store)
         case .usage: UsageSettingsPane(store: store)
+        case .user: LoginFocusSetting()
         case .github: ProjectsGitHubSettings()
         case .vercel: ProjectsTokenSettings(provider: .vercel)
         case .sentry: ProjectsTokenSettings(provider: .sentry)
+        }
+    }
+}
+
+private struct LoginFocusSetting: View {
+    @AppStorage(LoginFocusHelper.directSwitchFailedKey) private var sawDirectSwitchFailure = false
+    @State private var status: LoginFocusHelper.Status?
+    @State private var busy = false
+    @State private var actionFailed = false
+
+    private var caption: String {
+        switch status {
+        case .current:
+            return tx("When macOS shows the login screen, the account you chose is ready for its password.",
+                      "Cuando macOS muestra la pantalla de inicio de sesión, la cuenta que elegiste queda lista para ingresar su contraseña.")
+        case .outdated:
+            return tx("An update is available. Enter an administrator password to install it.",
+                      "Hay una actualización disponible. Introduce una contraseña de administrador para instalarla.")
+        case .unreachable:
+            return tx("The helper isn't responding. Reinstall it or remove it.",
+                      "El ayudante no responde. Vuelve a instalarlo o quítalo.")
+        case .absent:
+            return tx("Select the account you chose on the login screen. Enable the helper once with an administrator password.",
+                      "Marca en la pantalla de inicio de sesión la cuenta que elegiste. Activa el ayudante una vez con una contraseña de administrador.")
+        case nil:
+            return tx("Checking the helper…", "Comprobando el ayudante…")
+        }
+    }
+
+    private var showsHelperControls: Bool {
+        let macOS27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        return ProcessInfo.processInfo.isOperatingSystemAtLeast(macOS27) || sawDirectSwitchFailure ||
+            (status.map { $0 != .absent } ?? LoginFocusHelper.hasInstalledFiles)
+    }
+
+    var body: some View {
+        Card {
+            if showsHelperControls {
+                row
+                Text(tx("On macOS 27, enable this so the login window selects the account you chose.",
+                        "En macOS 27, actívalo para que la ventana de inicio de sesión marque la cuenta que elegiste."))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                Text(tx("Once per Mac, for every account.", "Una vez por Mac, para todas las cuentas."))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+            } else {
+                Text(tx("On this version of macOS, Cala can switch directly to the account you choose without a helper.",
+                        "En esta versión de macOS, Cala puede cambiar directamente a la cuenta que elijas sin ayudante."))
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+        }
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .alert(tx("Cala couldn't change the helper", "Cala no pudo cambiar el ayudante"), isPresented: $actionFailed) {
+            Button(tx("OK", "Aceptar"), role: .cancel) {}
+        }
+    }
+
+    private var row: some View {
+        SettingRow(title: tx("Select account at login", "Marcar cuenta al iniciar sesión"), caption: caption) {
+            HStack(spacing: 8) {
+                switch status {
+                case .absent:
+                    Button(tx("Enable helper…", "Activar ayudante…")) { manage(.install) }
+                case .outdated:
+                    Button(tx("Update helper…", "Actualizar ayudante…")) { manage(.install) }
+                case .unreachable:
+                    Button(tx("Reinstall helper…", "Reinstalar ayudante…")) { manage(.install) }
+                case .current, nil:
+                    EmptyView()
+                }
+                if let status, status != .absent {
+                    Button(tx("Remove helper…", "Quitar ayudante…")) { manage(.remove) }
+                }
+            }
+            .controlSize(.small)
+            .disabled(busy)
+        }
+    }
+
+    private func refresh() {
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.global(qos: .utility).async {
+            let latest = LoginFocusHelper.status()
+            DispatchQueue.main.async {
+                status = latest
+                busy = false
+            }
+        }
+    }
+
+    private func manage(_ action: LoginFocusHelper.Action) {
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let success = LoginFocusHelper.manage(action)
+            let latest = LoginFocusHelper.status()
+            DispatchQueue.main.async {
+                status = latest
+                actionFailed = !success
+                busy = false
+            }
         }
     }
 }

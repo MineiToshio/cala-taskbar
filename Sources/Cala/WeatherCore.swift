@@ -1,5 +1,61 @@
 import Foundation
 
+enum WeatherLocationMode: String, Codable {
+    case automatic, manual
+}
+
+struct WeatherLocationPolicy {
+    enum Authorization { case unknown, waiting, authorized, denied }
+
+    private static let retryMinutes = [5, 10, 20, 45]
+    private var retryIndex = 0
+    private var nextCheck = Date.distantPast
+    private(set) var authorization: Authorization = .unknown
+    var forecast = WeatherRefreshPolicy()
+
+    func forecastPlace(mode: WeatherLocationMode, manual: WeatherPlace?, device: WeatherPlace?) -> WeatherPlace? {
+        mode == .automatic && authorization == .authorized ? device ?? manual : manual
+    }
+
+    func shouldCheckLocation(mode: WeatherLocationMode, at now: Date, visible: Bool, forced: Bool = false) -> Bool {
+        guard mode == .automatic else { return false }
+        return forced || (visible && now >= nextCheck && authorization != .denied && authorization != .waiting)
+    }
+
+    @discardableResult
+    mutating func updateAuthorization(_ status: Authorization) -> Bool {
+        guard status != authorization else { return false }
+        authorization = status
+        resetLocationSchedule()
+        return true
+    }
+
+    mutating func recordLocationSuccess(at now: Date) {
+        retryIndex = 0
+        nextCheck = now.addingTimeInterval(45 * 60)
+    }
+
+    mutating func recordLocationFailure(at now: Date) {
+        nextCheck = now.addingTimeInterval(TimeInterval(Self.retryMinutes[retryIndex] * 60))
+        retryIndex = min(retryIndex + 1, Self.retryMinutes.count - 1)
+    }
+
+    mutating func resetForWake() {
+        forecast.reset()
+        resetLocationSchedule()
+    }
+
+    mutating func resetLocation() {
+        authorization = .unknown
+        resetLocationSchedule()
+    }
+
+    private mutating func resetLocationSchedule() {
+        retryIndex = 0
+        nextCheck = .distantPast
+    }
+}
+
 enum WeatherUnit: String, Codable {
     case celsius, fahrenheit
 
@@ -41,7 +97,7 @@ struct WeatherRefreshPolicy {
     }
 
     mutating func updateLocation(from previous: WeatherPlace?, to selected: WeatherPlace?) -> Bool {
-        guard previous != selected else { return false }
+        guard previous != selected, previous?.hasSameCoordinates(as: selected) != true else { return false }
         reset()
         return true
     }
@@ -86,11 +142,36 @@ struct WeatherPlace: Codable, Equatable {
     let latitude: Double
     let longitude: Double
 
+    private enum CodingKeys: String, CodingKey { case name, latitude, longitude }
+
     init?(name: String, latitude: Double, longitude: Double) {
         guard (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
         self.name = name
         self.latitude = (latitude * 100).rounded() / 100
         self.longitude = (longitude * 100).rounded() / 100
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let name = try values.decode(String.self, forKey: .name)
+        let latitude = try values.decode(Double.self, forKey: .latitude)
+        let longitude = try values.decode(Double.self, forKey: .longitude)
+        guard let place = Self(name: name, latitude: latitude, longitude: longitude) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid weather coordinates"))
+        }
+        self = place
+    }
+
+    func hasSameCoordinates(as other: WeatherPlace?) -> Bool {
+        latitude == other?.latitude && longitude == other?.longitude
+    }
+
+    // A fix can cross a rounding boundary while the Mac is stationary. Keep the last cell in that case.
+    func stabilized(against previous: WeatherPlace?) -> WeatherPlace {
+        guard let previous else { return self }
+        let latitudeSteps = Int((abs(latitude - previous.latitude) * 100).rounded())
+        let longitudeSteps = Int((abs(longitude - previous.longitude) * 100).rounded())
+        return latitudeSteps <= 1 && min(longitudeSteps, 36_000 - longitudeSteps) <= 1 ? previous : self
     }
 }
 

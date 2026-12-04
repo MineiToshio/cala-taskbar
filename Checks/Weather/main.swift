@@ -1,5 +1,8 @@
 import Foundation
 
+// Config decoding is exercised without initializing the app's ConfigStore.
+func log(_ message: String) { print(message) }
+
 func expect(_ name: String, _ success: Bool) {
     guard success else { fatalError("FAIL \(name)") }
     print("PASS \(name)")
@@ -78,7 +81,7 @@ expect("Repeated failures cap the delay at one hour", refresh.retryDelay == 3600
 
 let wake = refresh.nextRefresh.addingTimeInterval(-1800)
 refresh.reset()
-expect("Wake clears the backoff and makes the next visible refresh due immediately",
+expect("Resetting the forecast clears the backoff and makes the next visible refresh due immediately",
        refresh.retryDelay == 0 && refresh.isDue(at: wake))
 refresh.recordFailure(at: wake)
 expect("The first failure after waking retries in two minutes", refresh.retryDelay == 120)
@@ -92,6 +95,94 @@ refresh.recordFailure(at: recovered.addingTimeInterval(2700))
 expect("A failure after a success starts the backoff at two minutes again", refresh.retryDelay == 120)
 
 let place = WeatherPlace(name: "Lima", latitude: -12.0464, longitude: -77.0428)!
+let devicePlace = WeatherPlace(name: "", latitude: -12.1234, longitude: -77.0098)!
+let decoder = JSONDecoder()
+func decodeConfig(_ json: String) throws -> Config { try decoder.decode(Config.self, from: Data(json.utf8)) }
+let emptyConfig = try decodeConfig("{}")
+expect("New and empty settings default to this Mac’s location",
+       Config().weatherLocationMode == .automatic && emptyConfig.weatherLocationMode == .automatic)
+let savedCity = "\"weatherCity\": {\"name\": \"Lima\", \"latitude\": -12.05, \"longitude\": -77.04}"
+let legacyManual = try decodeConfig("{\(savedCity)}")
+expect("An existing manual city stays selected on upgrade",
+       legacyManual.weatherLocationMode == .manual && legacyManual.weatherCity == place)
+let legacyAutomatic = try decodeConfig("""
+    {\(savedCity), "weatherDevicePlace": {"name": "", "latitude": -12.12, "longitude": -77.01}}
+    """)
+expect("Previous device-location opt-in stays automatic and retains the manual fallback",
+       legacyAutomatic.weatherLocationMode == .automatic && legacyAutomatic.weatherCity == place &&
+       legacyAutomatic.weatherDevicePlace == devicePlace)
+let explicitAutomatic = try decodeConfig("{\(savedCity), \"weatherLocationMode\": \"automatic\"}")
+let reloadedAutomatic = try decoder.decode(Config.self, from: JSONEncoder().encode(explicitAutomatic))
+expect("Explicit automatic mode survives a reload with a saved city and no device fix",
+       reloadedAutomatic.weatherLocationMode == .automatic && reloadedAutomatic.weatherCity == place)
+
+var location = WeatherLocationPolicy()
+location.updateAuthorization(.authorized)
+func automaticPlace(_ policy: WeatherLocationPolicy, manual: WeatherPlace? = place) -> WeatherPlace? {
+    policy.forecastPlace(mode: .automatic, manual: manual, device: devicePlace)
+}
+func locationDue(_ policy: WeatherLocationPolicy, at time: Date, visible: Bool = true, forced: Bool = false) -> Bool {
+    policy.shouldCheckLocation(mode: .automatic, at: time, visible: visible, forced: forced)
+}
+expect("Automatic forecasts use the device place when available",
+       automaticPlace(location) == devicePlace)
+expect("The initial automatic location check waits for visibility",
+       locationDue(location, at: now) && !locationDue(location, at: now, visible: false))
+expect("Automatic forecasts use the manual city before the first device fix",
+       location.forecastPlace(mode: .automatic, manual: place, device: nil) == place)
+expect("Manual forecasts use the chosen city even if the device place is available",
+       location.forecastPlace(mode: .manual, manual: place, device: devicePlace) == place)
+
+location.recordLocationSuccess(at: now)
+location.recordLocationFailure(at: after(2700))
+expect("A transient location error keeps the last device fix with or without a manual city",
+       automaticPlace(location) == devicePlace && automaticPlace(location, manual: nil) == devicePlace)
+location.recordLocationFailure(at: after(3000))
+expect("A timeout keeps the last device fix while the request manager is replaced",
+       !location.updateAuthorization(.authorized) && automaticPlace(location) == devicePlace &&
+       !locationDue(location, at: after(3599)) && locationDue(location, at: after(3600)))
+location.updateAuthorization(.denied)
+expect("Denied location uses the manual city and blocks the cached device coordinates and periodic requests",
+       automaticPlace(location) == place && automaticPlace(location, manual: nil) == nil &&
+       !locationDue(location, at: after(7200)))
+location.updateAuthorization(.waiting)
+expect("Waiting for permission prevents periodic requests",
+       !locationDue(location, at: after(7200)))
+location.updateAuthorization(.authorized)
+expect("An authorization change makes location due and resets the first retry to five minutes",
+       locationDue(location, at: now))
+location.recordLocationFailure(at: now)
+expect("The first failure after authorization changes waits five minutes",
+       !locationDue(location, at: after(299)) && locationDue(location, at: after(300)))
+
+location.recordLocationSuccess(at: now)
+expect("Automatic checks run on the 45-minute schedule only when visible",
+       !locationDue(location, at: after(2699)) && locationDue(location, at: after(2700)) &&
+       !locationDue(location, at: after(7200), visible: false))
+var attempt = after(2700)
+for minutes in [5, 10, 20, 45, 45] {
+    location.recordLocationFailure(at: attempt)
+    attempt = attempt.addingTimeInterval(TimeInterval(minutes * 60))
+    expect("Location failure backs off for \(minutes) minutes and waits until visible",
+           !locationDue(location, at: attempt.addingTimeInterval(-1)) && locationDue(location, at: attempt) &&
+           !locationDue(location, at: attempt, visible: false))
+}
+location.recordLocationSuccess(at: attempt)
+location.recordLocationFailure(at: attempt.addingTimeInterval(2700))
+expect("Location success resets backoff to five minutes",
+       !locationDue(location, at: attempt.addingTimeInterval(2999)) &&
+       locationDue(location, at: attempt.addingTimeInterval(3000)))
+location.recordLocationFailure(at: attempt.addingTimeInterval(3000))
+location.forecast.recordFailure(at: attempt)
+location.resetForWake()
+expect("Wake resets the forecast backoff in automatic mode and forces a location check even while hidden",
+       automaticPlace(location) == devicePlace && location.forecast.isDue(at: attempt) &&
+       location.forecast.retryDelay == 0 && locationDue(location, at: attempt, visible: false, forced: true) &&
+       !location.shouldCheckLocation(mode: .manual, at: attempt, visible: true, forced: true))
+location.recordLocationFailure(at: attempt)
+expect("The first location failure after wake waits five minutes",
+       !locationDue(location, at: attempt.addingTimeInterval(299)) && locationDue(location, at: attempt.addingTimeInterval(300)))
+
 expect("Selecting a new forecast location resets its schedule",
        refresh.updateLocation(from: nil, to: place) && refresh.isDue(at: now) && refresh.retryDelay == 0)
 refresh.recordSuccess(at: now)
@@ -102,6 +193,29 @@ expect("Switching temperature units updates the label without scheduling another
        refresh.nextRefresh == after(2700) && !refresh.isDue(at: after(60), openingPanel: true) &&
        previous.unit.temperature(12, locale: english, separator: " ") == "12 °C" &&
        updated.unit.temperature(12, locale: english, separator: " ") == "54 °F")
+let sameArea = WeatherPlace(name: "", latitude: -12.0512, longitude: -77.0381)!
+expect("A new name and a fix at the same rounded coordinates preserve the forecast schedule",
+       !refresh.updateLocation(from: place, to: sameArea) && refresh.nextRefresh == after(2700))
+let adjacentCell = WeatherPlace(name: "", latitude: -12.06, longitude: -77.03)!
+expect("An adjacent rounded fix keeps the last place and its forecast schedule",
+       adjacentCell.stabilized(against: place) == place &&
+       !refresh.updateLocation(from: place, to: adjacentCell.stabilized(against: place)) && refresh.nextRefresh == after(2700))
+expect("Travel to different rounded coordinates makes the forecast due",
+       refresh.updateLocation(from: sameArea, to: devicePlace.stabilized(against: sameArea)) && refresh.isDue(at: now))
+
+let decodedPlace = try decoder.decode(WeatherPlace.self, from: Data("""
+    {"name": "Lima", "latitude": -12.0464, "longitude": -77.0428}
+    """.utf8))
+let invalidPlace = try? decoder.decode(WeatherPlace.self, from: Data("""
+    {"name": "", "latitude": 91, "longitude": -77.0428}
+    """.utf8))
+expect("Decoded coordinates are rounded and out-of-range coordinates are rejected", decodedPlace == place && invalidPlace == nil)
+
+let deviceQuery = URLComponents(url: WeatherAPI.forecastURL(for: devicePlace)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+expect("Device coordinates are rounded before reverse geocoding and in the forecast request",
+       devicePlace.latitude == -12.12 && devicePlace.longitude == -77.01 &&
+       deviceQuery.contains(URLQueryItem(name: "latitude", value: "-12.12")) &&
+       deviceQuery.contains(URLQueryItem(name: "longitude", value: "-77.01")))
 
 let query = URLComponents(url: WeatherAPI.forecastURL(for: place)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
 expect("Forecast requests two-decimal coordinates, one past day, six forecast days and a local timezone",

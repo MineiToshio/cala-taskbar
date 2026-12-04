@@ -3,6 +3,6 @@
 "NSCalendarsFullAccessUsageDescription" = "Cala shows your upcoming events in the clock panel and a Join button before video calls. Events stay on this Mac.";
 "NSCalendarsUsageDescription" = "Cala shows your upcoming events in the clock panel. Events stay on this Mac.";
 "NSBluetoothAlwaysUsageDescription" = "Cala lists and connects your paired Bluetooth devices from the tray.";
-"NSLocationWhenInUseUsageDescription" = "Cala uses Location to display Wi-Fi network names and, if you choose Use my location in Weather, to get an approximate forecast location.";
-"NSLocationUsageDescription" = "Cala uses Location to display Wi-Fi network names and, if you choose Use my location in Weather, to get an approximate forecast location.";
+"NSLocationWhenInUseUsageDescription" = "Cala uses Location to show Wi-Fi network names and, by default when Weather is enabled, to get an approximate location for the forecast.";
+"NSLocationUsageDescription" = "Cala uses Location to show Wi-Fi network names and, by default when Weather is enabled, to get an approximate location for the forecast.";
 "NSScreenCaptureUsageDescription" = "Cala draws thumbnails of your windows when you hover over an app. Your screen is never recorded or sent.";
