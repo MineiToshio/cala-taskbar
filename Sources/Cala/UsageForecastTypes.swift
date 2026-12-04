@@ -206,12 +206,20 @@ struct QuotaGap: Equatable, Sendable {
 /// Value snapshot indexed by series and absolute time. Queries return whole overlapping cells;
 /// callers can clip the boundary cells and map them using a calendar in the recorded time zone.
 struct QuotaHistorySnapshot: Sendable {
+    struct SegmentHighWater: Sendable {
+        let cycle: QuotaCycle
+        let through: Date
+        let used: Double
+    }
+
     private let rows: [QuotaSeries: [QuotaBucket]]
     private let gapsBySeries: [QuotaSeries: [QuotaGap]]
     private let samples: [QuotaSeries: [(QuotaCycle, QuotaBucketSample)]]
+    private let liveHighWater: [QuotaSeries: SegmentHighWater]
     let series: Set<QuotaSeries>
 
-    init(buckets: [QuotaBucket] = [], gaps: [QuotaGap] = []) {
+    init(buckets: [QuotaBucket] = [], gaps: [QuotaGap] = [], liveHighWater: [QuotaSeries: SegmentHighWater] = [:]) {
+        self.liveHighWater = liveHighWater
         rows = Dictionary(grouping: buckets, by: \.series).mapValues {
             $0.sorted { ($0.start, $0.cycle.segmentStart) < ($1.start, $1.cycle.segmentStart) }
         }
@@ -237,6 +245,12 @@ struct QuotaHistorySnapshot: Sendable {
         guard let values = samples[series] else { return nil }
         let end = Self.bound(in: values) { $0.1.date > date }
         return end > 0 ? values[end - 1] : nil
+    }
+
+    /// A cursor may include readings newer than the forecast origin.
+    func highWater(for series: QuotaSeries, in cycle: QuotaCycle, atOrBefore date: Date) -> Double? {
+        guard let maximum = liveHighWater[series], maximum.cycle == cycle, maximum.through <= date else { return nil }
+        return maximum.used
     }
 
     private static func bound<T>(in values: [T], where predicate: (T) -> Bool) -> Int {

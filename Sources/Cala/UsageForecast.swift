@@ -90,12 +90,16 @@ struct UsageForecast: UsageForecasting {
         // The current counter can arrive before history records the start of its new segment.
         if let activeSegment = segment {
             var highWater = 0.0
-            for row in currentRows where row.cycle == activeSegment && !row.flags.contains(.provisional) {
-                if let latest = row.latest, latest.date <= current.date, latest.attribution == current.attribution {
-                    highWater = max(highWater, latest.used)
-                }
-                for sample in row.earlierCompanionSamples where sample.date <= current.date && sample.attribution == current.attribution {
-                    highWater = max(highWater, sample.used)
+            if let exactHighWater = snapshot.highWater(for: current.series, in: activeSegment, atOrBefore: current.date) {
+                highWater = exactHighWater
+            } else {
+                for row in currentRows where row.cycle == activeSegment && !row.flags.contains(.provisional) {
+                    if let latest = row.latest, latest.date <= current.date, latest.attribution == current.attribution {
+                        highWater = max(highWater, latest.used)
+                    }
+                    for sample in row.earlierCompanionSamples where sample.date <= current.date && sample.attribution == current.attribution {
+                        highWater = max(highWater, sample.used)
+                    }
                 }
             }
             if !current.continuesCounter(from: highWater) {

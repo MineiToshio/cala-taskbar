@@ -465,11 +465,15 @@ final class UsageQuotaHistory {
             prune(now: clock())
             let cutoff = clock().addingTimeInterval(-Self.retention)
             var overlay = [Int: QuotaShard]()
+            var liveHighWater: [QuotaSeries: QuotaHistorySnapshot.SegmentHighWater] = [:]
             for track in tracks.values {
                 var cursor = track.cursor
                 for reading in track.tail {
                     let change = cursor.ingest(reading, across: track.boundaries)
                     apply(change, imported: false, to: &overlay, over: shards, earliest: cutoff)
+                }
+                if let cycle = cursor.cycle, let previous = cursor.previous, previous.attribution == .live {
+                    liveHighWater[track.series] = .init(cycle: cycle, through: previous.date, used: cursor.highWater)
                 }
             }
             var buckets: [QuotaBucket] = []
@@ -499,7 +503,7 @@ final class UsageQuotaHistory {
                 buckets.removeAll { $0.start <= removeBefore }
                 gaps.removeAll { $0.start <= removeBefore }
             }
-            return QuotaHistorySnapshot(buckets: buckets, gaps: gaps)
+            return QuotaHistorySnapshot(buckets: buckets, gaps: gaps, liveHighWater: liveHighWater)
         }
     }
 

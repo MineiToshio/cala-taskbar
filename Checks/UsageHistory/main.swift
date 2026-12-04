@@ -268,6 +268,41 @@ do {
 }
 
 do {
+    let short = QuotaSeries(provider: .codex, profile: profile, plan: "plus", meter: session, timeZoneID: utc)
+    let end = date(300)
+    let history = store("same-bucket-drop")
+    func reading(_ minutes: Double, _ used: Double) -> QuotaObservation {
+        var quota = observation(date(minutes), used, short, reset: end)
+        quota.bindingWeekly = .absent
+        return quota
+    }
+    func forecast(_ snapshot: QuotaHistorySnapshot, _ quota: QuotaObservation) -> ForecastResult {
+        UsageForecast().forecast(snapshot: snapshot, current: quota, calendar: Calendar(identifier: .gregorian), now: quota.date)
+    }
+
+    let peak = reading(125, 95)
+    let rounded = reading(126, 94)
+    let drop = reading(127, 93)
+    let ramp = (0...12).map { reading(Double($0) * 10, Double($0) * 7) }
+    history.ingest(ramp + [peak, rounded], now: rounded.date)
+    let before = history.snapshot()
+    let bucket = before.buckets(for: short, in: peak.date..<drop.date)
+    check(bucket.count == 1 && bucket.first?.latest?.used == 94 && bucket.first?.cycle.segmentStart == t,
+          "95% and 94% share a bucket and segment whose latest sample is 94%")
+    check(forecast(before, rounded).readiness == .quick, "a one-point drop keeps the existing quick estimate")
+    check(forecast(before, ramp.last!).readiness == .quick, "an as-of forecast ignores the cursor's later peak")
+    let pending = forecast(before, drop)
+    check(pending.display == .insufficient && pending.hold == .warmingUp && pending.timing == nil,
+          "93% starts a new segment before history incorporates it, even though the bucket only shows 94%")
+
+    history.ingest([drop], now: drop.date)
+    let after = history.snapshot()
+    check(after.latestQuota(for: short, atOrBefore: drop.date)?.cycle.segmentStart == drop.date,
+          "the history reducer opens a new segment at 93%")
+    check(forecast(after, drop) == pending, "the forecast stays insufficient after history incorporates 93%")
+}
+
+do {
     let history = store("split")
     history.ingest([observation(date(54), 10.002), observation(date(59), 10.006),
                     observation(date(61), 10.019), observation(date(68), 10.029)], now: now)
