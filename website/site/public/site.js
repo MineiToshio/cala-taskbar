@@ -2684,6 +2684,7 @@ const hero = displays.hero;
 const tourStart = document.querySelector('#tour-start');
 const tourButtons = document.querySelector('#tour-buttons');
 const tourContent = tourButtons.querySelector('.tour-coach-content');
+const tourClickShield = tourButtons.querySelector('.tour-click-shield');
 const pointer = document.querySelector('.tour-pointer');
 const tourHighlight = document.querySelector('.tour-highlight');
 const tourSteps = [
@@ -2731,6 +2732,9 @@ function placeTourCoach() {
 
   const clamp = (value,min,max) => Math.min(Math.max(value,min),max);
   const anchorX = mark.left+mark.width/2, anchorY = mark.top+mark.height/2;
+  // A keyboard result has no mouse target, and the compact tray replaces CPU with More.
+  if (tour.step === 1 || tour.step === 3 && !tour.systemFace()) pointer.hidden = true;
+  else if (!pointer.hidden) tour.paint(anchorX,anchorY);
   const aimTip = (x,y) => {
     const panel = tourButtons.getBoundingClientRect();
     const angle = Math.atan2(anchorY-panel.top-y,anchorX-panel.left-x);
@@ -3151,6 +3155,8 @@ class Tour {
 
 function stopTourAction(active) {
   active.abort.abort();
+  clearTimeout(active.shieldTimer);
+  tourClickShield.hidden=true;
   active.animation?.cancel();
   if(hero.drag?.guided)hero.drag=null;
   clearTimeout(hudTimer);
@@ -3198,8 +3204,11 @@ function playTourStep(active,index) {
     return;
   }
   if (pointer.hidden && index>0) {
-    const bar=hero.nativeBar.getBoundingClientRect();
-    active.paint(from.width ? from.left+from.width/2 : bar.left+bar.width/2,from.height ? from.top+from.height/2 : bar.top-24,'arrow');
+    // Keep the parked mouse position when resuming after the keyboard result.
+    if (active.x === undefined) {
+      const bar=hero.nativeBar.getBoundingClientRect();
+      active.paint(from.width ? from.left+from.width/2 : bar.left+bar.width/2,from.height ? from.top+from.height/2 : bar.top-24,'arrow');
+    }
     pointer.hidden=false;
   }
   const action=active.abort;
@@ -3212,12 +3221,13 @@ function playTourStep(active,index) {
     }
   });
 }
-function finishTour() {
+function finishTour({handoff=false}={}) {
   if(!tour)return;
   const active=tour;
   stopTourAction(active);
-  if(!active.ready)active.restore(active.before);
-  hero.closePanel();
+  // Pointerup may already have cleared drag by the time the takeover click arrives.
+  if(!active.ready && (!handoff || active.step===2))active.restore(active.before);
+  if(!handoff)hero.closePanel();
   if(active.results[2])hero.dragTaught=true;
   if(active.results[3])hero.clockDone=true;
   hero.root.removeAttribute('data-touring');
@@ -3227,8 +3237,10 @@ function finishTour() {
   tourButtons.hidden=true;
   tourAnnouncement.textContent='';
   setTourStartLabel(false);
-  tourStart.focus({preventScroll:true});
-  tourStart.scrollIntoView({block:'nearest',behavior:'instant'});
+  if(!handoff){
+    tourStart.focus({preventScroll:true});
+    tourStart.scrollIntoView({block:'nearest',behavior:'instant'});
+  }
 }
 // Arrival hint: once, after a short rest, the pointer glides toward Finder (about 1.5 s) and fades.
 // It never clicks, never loops and is skipped with reduced motion; the tour still starts only on request.
@@ -3277,10 +3289,22 @@ function startTour() {
   tourButtons.hidden=false;
   playTourStep(active,0);
 }
-function nextTourStep() {
+function nextTourStep(event) {
   if(!tour?.ready)return;
-  if(tour.step===tourSteps.length-1)finishTour();
-  else playTourStep(tour,tour.step+1);
+  if(tour.step===tourSteps.length-1){finishTour();return;}
+  const active=tour;
+  clearTimeout(active.shieldTimer);
+  active.lastActivation=event?.detail ? {x:event.clientX,y:event.clientY} : null;
+  tourClickShield.hidden=!active.lastActivation;
+  if(active.lastActivation){
+    tourClickShield.style.left=event.clientX+'px';
+    tourClickShield.style.top=event.clientY+'px';
+    active.shieldTimer=setTimeout(()=>{
+      active.lastActivation=null;
+      tourClickShield.hidden=true;
+    },650);
+  }
+  playTourStep(active,active.step+1);
 }
 function previousTourStep() {
   if(!tour?.ready || tour.step===0)return;
@@ -3297,11 +3321,7 @@ function previousTourStep() {
 }
 
 tourStart.addEventListener('click',()=>tour ? finishTour() : startTour());
-tourPrimary.addEventListener('click',event=>{
-  if(!tour?.ready)return;
-  tour.lastActivation=event.detail ? {x:event.clientX,y:event.clientY} : null;
-  nextTourStep();
-});
+tourPrimary.addEventListener('click',nextTourStep);
 tourControl('back').addEventListener('click',previousTourStep);
 tourControl('close').addEventListener('click',finishTour);
 document.addEventListener('click',event=>{
@@ -3314,16 +3334,25 @@ document.addEventListener('click',event=>{
 hero.root.addEventListener('click',event=>{
   if(!tour)return;
   const clickedWindow=event.target.closest('.desktop-windows .sample-window');
-  finishTour();
+  finishTour({handoff:true});
   if(clickedWindow && !event.target.closest('[data-window-action]')){
     hero.bring(hero.windows.find(model=>model.id===clickedWindow.dataset.window));
   }
 },true);
 document.addEventListener('keydown',event=>{
-  if(tour && event.key==='Escape'){
+  if(tour && event.key==='Escape' && !document.querySelector('dialog:modal')){
     event.preventDefault();
     event.stopPropagation();
     finishTour();
+  }
+},true);
+
+// The replica must receive both Tab and the eventual Option release, even if the shortcut hides the focused panel.
+hero.root.addEventListener('keydown',event=>{
+  if(tour && event.altKey && event.key==='Tab'){
+    finishTour({handoff:true});
+    hero.closeSwitcher();
+    hero.root.focus({preventScroll:true});
   }
 },true);
 

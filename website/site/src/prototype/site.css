@@ -969,8 +969,16 @@
     left:var(--tour-x,0px);
     top:var(--tour-y,0px);
   }
-  /* Keep the coach's hit area while its controls and copy are out of view. */
-  .tour-coach[data-playing] { opacity:0; }
+  .tour-coach[data-playing] { opacity:0; pointer-events:none; }
+  .tour-click-shield { display:none; }
+  .tour-coach[data-playing] .tour-click-shield:not([hidden]) {
+    position:fixed;
+    display:block;
+    width:10px;
+    height:10px;
+    translate:-50% -50%;
+    pointer-events:auto;
+  }
   .tour-coach::before, .tour-coach::after {
     content:"";
     position:absolute;

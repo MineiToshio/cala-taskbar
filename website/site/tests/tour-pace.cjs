@@ -94,7 +94,8 @@ run(async () => {
           };
           log.samples.push({
             time: performance.now(), switcher: !scene.switcher.hidden, zones: !scene.zoneOverlay.hidden,
-            pointer: !cursor.hidden, finished: log.intervals.length===4,
+            pointer: !cursor.hidden, pointerExpected: !(tour?.step===1 && tour.ready),
+            finished: log.intervals.length===4,
             snapped: Boolean(scene.windows.find(w=>w.id==='files').snapFrame),
             notes: notesVisible(),
             under: [scene.switcher,scene.zoneOverlay,scene.zonePicker,scene.flyout,scene.previewPanel].some(underCopy),
@@ -165,6 +166,7 @@ run(async () => {
         });
         assert.ok(geometry.visible && geometry.clear && geometry.ring && geometry.aim && geometry.atAction, label+' step '+step+' '+JSON.stringify(geometry));
         assert.ok(width < 1024 ? !geometry.side && geometry.below : geometry.side && geometry.inside, label+' step '+step+' '+JSON.stringify(geometry));
+        if (step===2) assert.ok(await pointer.isHidden(), label+' keyboard result has no Finder hand');
         const hold = width===1440 && step===1 || height===812 && step===4 ? 5000 : step===1 || step===3 ? 1000 : 0;
         if (hold) {
           const settled = await current();
@@ -183,7 +185,7 @@ run(async () => {
           intervals, tabs, notesAtRest,
           switcher: switcher.at(-1)?.time-switcher[0]?.time,
           zoneDwell: first(sample=>sample.snapped)-first(sample=>sample.zones),
-          pointerGaps: samples.filter(sample=>!sample.finished && !sample.pointer).length,
+          pointerMismatches: samples.filter(sample=>!sample.finished && sample.pointer!==sample.pointerExpected).length,
           overlaps: samples.filter(sample=>sample.under).length,
           notesChanges: samples.filter(sample=>sample.notes!==notesAtRest).length,
           widgets: [...new Set(samples.map(sample=>sample.flyout).filter(Boolean))].join('>'),
@@ -194,7 +196,7 @@ run(async () => {
       assert.ok(metrics.switcher>=1500,label+' switcher '+metrics.switcher);
       assert.ok(metrics.tabs>=2,label+' Tab presses '+metrics.tabs);
       assert.ok(metrics.zoneDwell>=1000,label+' Zones before snap '+metrics.zoneDwell);
-      assert.equal(metrics.pointerGaps,0,label+' pointer visibility');
+      assert.equal(metrics.pointerMismatches,0,label+' pointer visibility during actions and reading');
       assert.equal(metrics.overlaps,0,label+' tour layers under hero copy');
       assert.equal(metrics.notesAtRest,width>=1024,label+' Notes at rest');
       assert.equal(metrics.notesChanges,0,label+' Notes visibility changed');

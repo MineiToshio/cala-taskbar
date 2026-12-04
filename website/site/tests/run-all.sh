@@ -74,7 +74,7 @@ run "production ($engine)" node tests/production.cjs "$base" "$engine"
 
 bilingual=' windows edges tour v11-callouts v11-tour-widgets v12-autohide v12-widgets '
 dual_routes=' matrix tour-pace v11-hero-frames v12-mobile v12-content v12-privacy-permissions '
-for suite in matrix windows edges scroll tour tour-pace \
+for suite in matrix windows edges scroll tour tour-handoff tour-pace \
   v11-hero-frames v11-preview v11-tour-widgets v11-callouts v11-keys v11-features \
   v12-autohide v12-mobile v12-content v12-sizes v12-keys v12-pacing \
   v12-widgets v12-setup v12-privacy-permissions v12-zones-demo; do
