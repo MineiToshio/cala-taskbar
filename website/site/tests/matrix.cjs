@@ -8,7 +8,7 @@ const [url,engine,shots]=process.argv.slice(2);
   const page=await browser.newPage({locale:"en-US",reducedMotion:'reduce'});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text())});
   await page.clock.install({time:new Date('2026-11-30T16:00:00Z')});
-  for(const [width,height] of [[1440,900],[390,844],[375,667]])for(const colorScheme of ['light','dark'])for(const locale of ['en','es']){
+  for(const [width,height] of [[1440,900],[412,915],[390,844],[375,667]])for(const colorScheme of ['light','dark'])for(const locale of ['en','es']){
     await page.setViewportSize({width,height});await page.emulateMedia({colorScheme});
     await gotoHome(page,new URL('/'+locale+'/?matrix=1',url).href);
     await page.locator('#language').selectOption(locale);
@@ -20,6 +20,12 @@ const [url,engine,shots]=process.argv.slice(2);
         const panel=displays.widgets.flyout.getBoundingClientRect();
         if(!displays.widgets.flyout.hidden && (panel.left < -1 || panel.right>innerWidth+1))throw new Error(id+' overflow '+panel.right);
       }
+      selectWidget('weather');
+      const weather=displays.widgets.flyout;
+      if(weather.scrollWidth>weather.clientWidth+1)throw new Error('Weather panel has horizontal overflow');
+      weather.scrollTop=weather.scrollHeight;
+      if(weather.lastElementChild.getBoundingClientRect().bottom>weather.getBoundingClientRect().bottom+1)
+        throw new Error('Weather settings are clipped at the bottom of the panel');
       return {overflow:document.documentElement.scrollWidth-innerWidth,rows:ids.length,locale:document.documentElement.lang};
     });
     assert.deepEqual(metrics,{overflow:0,rows:19,locale});

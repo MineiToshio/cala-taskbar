@@ -47,7 +47,7 @@ const widgets = [
   ['projects','code',380], ['mail','envelope',380], ['tasks','checklist',380], ['battery','battery',316],
   ['keyboard','keyboard',316], ['bluetooth','bluetooth',316], ['brightness','sun',316],
   ['user','person',316], ['downloads','download-circle',316], ['trash','trash',316],
-  ['weather','weather-cloud',304], ['calendar','calendar',380], ['join','video',380]
+  ['weather','weather-cloud',336], ['calendar','calendar',380], ['join','video',380]
 ];
 const widgetById = Object.fromEntries(widgets.map(widget => [widget[0],widget]));
 const widgetName = id => caption('widget.' + id + '.name');
@@ -268,33 +268,95 @@ function calendarPanel(scene) {
     (offset ? row('refresh',a('backToday'),'','month','reset') : '') + foot('gear','notificationSettings');
 }
 
-const weatherCurrent = ['Cloudy', 'weather-cloud', 21];
-const weatherForecast = [
-  ['Cloudy', 'weather-cloud', 17, 21],
-  ['Cloudy', 'weather-cloud', 18, 23],
-  ['Clear', 'sun', 18, 24],
-  ['Clear', 'sun', 19, 25],
-  ['Cloudy', 'weather-cloud', 19, 23],
-  ['Rain', 'weather-rain', 18, 22],
-  ['Cloudy', 'weather-cloud', 18, 23]
+const weatherCurrent = {condition:'Cloudy', temperature:27, feelsLike:30, uv:8, humidity:75, wind:13, clouds:80};
+const weatherHourly = [
+  [11, 'Cloudy', 5, 27],
+  [12, 'PartlyCloudy', 3, 28],
+  [13, 'Clear', 0, 28],
+  [14, 'PartlyCloudy', 2, 28],
+  [15, 'Cloudy', 5, 27],
+  [16, 'Cloudy', 5, 26]
 ];
-function weatherTemperature(celsius, unit) {
-  return Math.round(unit === 'weatherF' ? celsius * 9 / 5 + 32 : celsius) + app(unit);
-}
+const weatherForecast = [
+  ['Cloudy', 5, 25, 28],
+  ['PartlyCloudy', 3, 24, 29],
+  ['Clear', 0, 24, 30],
+  ['PartlyCloudy', 5, 25, 29],
+  ['Cloudy', 12, 24, 28],
+  ['Cloudy', 19, 23, 27],
+  ['Rain', 58, 23, 26]
+];
+const weatherGlyphs = {Clear:'sun', PartlyCloudy:'weather-partly-cloudy', Cloudy:'weather-overcast', Rain:'weather-rain'};
+const weatherIcon = condition => icon(weatherGlyphs[condition], 'icon weather-icon');
+const weatherTemperature = (celsius, unit, compact = false) =>
+  Math.round(unit === 'weatherF' ? celsius * 9 / 5 + 32 : celsius) + (compact ? '°' : app(unit));
+const weatherPercent = value => esc(new Intl.NumberFormat(replicaLocale(),{style:'percent'}).format(value / 100));
+const weatherPrecipitation = value =>
+  `<span class="weather-precip">${icon('weather-umbrella')}${weatherPercent(value)}</span>`;
+
 function weatherPanel(scene) {
   const unit = scene.sample.weatherUnit;
-  const weekday = new Intl.DateTimeFormat(replicaLocale(), {weekday:'long',timeZone:'America/Lima'});
+  const temp = (value, compact = true) => weatherTemperature(value,unit,compact);
+  const [, , low, high] = weatherForecast[0];
+  const current = weatherCurrent;
+  const fahrenheit = unit === 'weatherF';
+  const weekLow = Math.min(...weatherForecast.map(([, , min]) => min));
+  const weekHigh = Math.max(...weatherForecast.map(([, , , max]) => max));
+  const rangePercent = value => (value - weekLow) / (weekHigh - weekLow) * 100;
+  const hour = new Intl.DateTimeFormat(replicaLocale(),{hour:'numeric',hour12:true,timeZone:'UTC'});
+  const weekday = new Intl.DateTimeFormat(replicaLocale(),{weekday:'long',timeZone:'America/Lima'});
+  const now = Date.now();
   const units = `<div role="group" aria-label="${a('weatherUnit')}">${segments('weatherUnit',['weatherC','weatherF'],unit)}</div>`;
-  return head('weatherCity',units) + divider +
-    `<table class="weather-forecast" aria-label="${a('weatherSample')}">
-      <thead><tr><td></td><th scope="col">${a('weatherMin')}</th><th scope="col">${a('weatherMax')}</th></tr></thead>
-      <tbody>${weatherForecast.map(([condition,glyph,min,max],i) => {
-        const day = i < 2 ? a(i === 0 ? 'weatherYesterday' : 'weatherToday') : esc(weekday.format(Date.now() + (i - 1) * 86_400_000));
-        return `<tr><th scope="row">${icon(glyph)}${day}<span class="sr-only">, ${a('weather' + condition)}</span></th>
-          <td>${weatherTemperature(min,unit)}</td><td>${weatherTemperature(max,unit)}</td></tr>`;
-      }).join('')}</tbody>
-    </table>` + divider + foot('location','weatherSettings') +
-    `<small class="subtle">${a('weatherCredits')}</small>`;
+  const title = (key, glyph) => `<h4 class="native-line weather-section-title">${icon(glyph)}${a(key)}</h4>`;
+  const tile = (key, glyph, value, detail = '') =>
+    `<div class="native-card"><dt class="native-line subtle">${icon(glyph)}${a(key)}</dt><dd>${value}${detail}</dd></div>`;
+  return head('weatherCity',units) +
+    `<div class="weather-current tabular">
+      <div>
+        <strong class="weather-temperature">${temp(current.temperature,false)}</strong>
+        <b class="weather-condition">${a('weather' + current.condition)}</b>
+        <div role="group" aria-label="${a('weatherMax')} ${temp(high,false)}, ${a('weatherMin')} ${temp(low,false)}">
+          <span aria-hidden="true">↑ ${temp(high)} / ↓ ${temp(low)}</span>
+        </div>
+        <div class="subtle">${label('weatherFeelsLike',{temperature:temp(current.feelsLike)})}</div>
+      </div>
+      ${weatherIcon(current.condition)}
+    </div>
+    <section class="native-card weather-section">
+      ${title('weatherHourly','clock')}
+      <ul class="weather-hours tabular" role="list">${weatherHourly.map(([time,condition,precip,tempC]) => `
+        <li>
+          <time datetime="${String(time).padStart(2,'0')}:00">${esc(hour.format(time * 3_600_000))}</time>
+          ${weatherIcon(condition)}<span class="sr-only">${a('weather' + condition)}</span>
+          <span class="sr-only">${a('weatherPrecipitation')}</span>${weatherPrecipitation(precip)}
+          <strong>${temp(tempC)}</strong>
+        </li>`).join('')}</ul>
+    </section>
+    <section class="native-card weather-section">
+      ${title('weatherDaily','calendar')}
+      <table class="weather-forecast tabular" aria-label="${a('weatherDaily')}">
+        <colgroup><col><col class="weather-precip-col"><col class="weather-icon-col"><col class="weather-temp-col"><col class="weather-range-col"><col class="weather-temp-col"></colgroup>
+        <thead><tr><td></td><th scope="col"><span class="sr-only">${a('weatherPrecipitation')}</span></th><th scope="col"><span class="sr-only">${a('weatherCondition')}</span></th>
+          <th scope="col"><span class="sr-only">${a('weatherMin')}</span></th><td></td><th scope="col"><span class="sr-only">${a('weatherMax')}</span></th></tr></thead>
+        <tbody>${weatherForecast.map(([condition,precip,min,max],i) => `
+          <tr><th scope="row">${i === 0 ? a('weatherToday') : esc(weekday.format(now + i * 86_400_000))}</th>
+            <td>${weatherPrecipitation(precip)}</td>
+            <td>${weatherIcon(condition)}<span class="sr-only">${a('weather' + condition)}</span></td>
+            <td class="subtle weather-low">${temp(min)}</td>
+            <td><div class="native-track weather-range" aria-hidden="true" style="--start:${rangePercent(min)}%;--share:${rangePercent(max) - rangePercent(min)}%"><i></i></div></td>
+            <td class="weather-high">${temp(max)}</td></tr>`).join('')}</tbody>
+      </table>
+    </section>
+    <dl class="weather-tiles tabular">
+      ${tile('weatherUV','sun',current.uv + ' · ' + a('weatherUVVeryHigh'),
+        `<span class="weather-uv-scale" aria-hidden="true" style="--marker:${current.uv / 11 * 100}%"></span>`)}
+      ${tile('weatherHumidity','weather-humidity',weatherPercent(current.humidity))}
+      ${tile('weatherWind','weather-wind',label('weatherWindValue',{
+        speed:Math.round(current.wind * (fahrenheit ? 0.621371 : 1)),
+        unit:app(fahrenheit ? 'weatherMPH' : 'weatherKMH'), direction:app('weatherSouth')
+      }))}
+      ${tile('weatherCloudCover','weather-cloud',weatherPercent(current.clouds))}
+    </dl>` + foot('gear','weatherSettings');
 }
 
 function serverPanel(scene) {
@@ -922,7 +984,8 @@ class Display {
     if (id === 'system') return reading('cpu','21%');
     if (id === 'disk') return reading('disk','29%');
     if (id === 'battery') return reading('battery','72%');
-    if (id === 'weather') return reading(weatherCurrent[1],weatherTemperature(weatherCurrent[2],this.sample.weatherUnit));
+    if (id === 'weather') return `<span class="face-stack"><span class="weather-face-icon">${weatherIcon(weatherCurrent.condition)}</span>
+      <span class="face-reading">${weatherTemperature(weatherCurrent.temperature,this.sample.weatherUnit)}</span></span>`;
     if (id === 'docker') return '<span class="docker-face' + (this.sample.docker && !this.sample.dockerRemoved.has('redis') && !this.sample.dockerChanges.redis ? ' docker-running' : '') + '">' + reading('whale',this.sample.docker ? String(visibleContainers(this.sample).filter(([name,,on]) => this.sample.dockerChanges[name] ?? on).length) : '') + '</span>';
     if (id === 'servers') return reading('rack',this.sample.stopped.length < 3 ? String(3-this.sample.stopped.length) : '');
     if (id === 'mail') return reading('envelope',String(sampleMessages.filter((_,i)=>unreadMail(this.sample,i)).length || ''));
@@ -937,7 +1000,7 @@ class Display {
     return `<button type="button" class="tray-face" data-face="${id}" tabindex="${tab}" aria-label="${name}">${this.faceBody(id)}</button>`;
   }
   faceLabel(id) {
-    if (id === 'weather') return [widgetName(id),a('weather' + weatherCurrent[0]),weatherTemperature(weatherCurrent[2],this.sample.weatherUnit)].join(', ');
+    if (id === 'weather') return [widgetName(id),a('weather' + weatherCurrent.condition),weatherTemperature(weatherCurrent.temperature,this.sample.weatherUnit)].join(', ');
     return id === 'more' ? a('more') : widgetName(id);
   }
   renderBar() {

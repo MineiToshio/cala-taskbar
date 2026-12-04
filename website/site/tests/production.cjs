@@ -480,6 +480,9 @@ run(async () => {
     }
     assert.ok(files['robots.txt'].includes('Sitemap: ' + origin + '/sitemap.xml'));
     assert.ok(files['llms.txt'].includes(download));
+    const weatherSummary=files['llms.txt'].split('\n').find(line=>line.includes('Weather tray widget'));
+    assert.match(weatherSummary,/six-hour forecast, a seven-day forecast/);
+    assert.doesNotMatch(weatherSummary,/yesterday|five days/i);
     await assertPhoneControls(page);
     await assertSetupBar(page);
     await assertRootLanguage(page);

@@ -81,22 +81,51 @@ run(async()=>{const b=await launch(engine);try{
   assert.notEqual(await p.evaluate(()=>displays.widgets.flyout.querySelector('.system-list-head ~ *')?.textContent||displays.widgets.flyout.textContent),before);
   // Esc still closes the sheet after using the panel inside it.
   await p.keyboard.press('Escape');await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open,null,{timeout:2000});
-  // Weather shows a seven-day sample and updates the panel and faces on a keyboard unit change.
+  // Weather shows the hourly and daily forecasts, and a keyboard unit change updates every reading.
   await p.setViewportSize({width:375,height:812});
   await p.emulateMedia({reducedMotion:'reduce'});
   await p.locator('.widget-filter [data-filter=day]').click();
   const weather=p.locator('#widget-grid [data-widget=weather]');
-  assert.equal(await weather.locator('.face-reading').textContent(),'21°C');
+  assert.equal(await weather.locator('.face-reading').textContent(),'27°C');
   await weather.press('Enter');
-  const forecast=p.getByRole('table',{name:copy['native.weatherSample']});
+  const panel=p.locator('#widget-display [data-panel=weather]');
+  const forecast=p.getByRole('table',{name:copy['native.weatherDaily']});
+  const days=forecast.locator('tbody tr');
+  const hours=panel.locator('.weather-hours li');
+  const tiles=panel.locator('.weather-tiles');
   await forecast.waitFor();
   assert.equal(await p.locator('#sheet-title').textContent(),copy['v9.widget.weather.name']);
-  assert.equal(await forecast.locator('tbody tr').count(),7);
-  assert.ok((await forecast.locator('tbody th').nth(0).textContent()).includes(copy['native.weatherYesterday']));
-  assert.ok((await forecast.locator('tbody th').nth(1).textContent()).includes(copy['native.weatherToday']));
-  assert.deepEqual(await forecast.locator('tbody tr').nth(1).locator('td').allTextContents(),['18°C','23°C']);
-  assert.equal(await forecast.locator('tbody th svg use').count(),7);
-  assert.equal(await p.locator('#widget-display .flyout small').textContent(),copy['native.weatherCredits']);
+  assert.equal(await panel.getByRole('heading',{name:copy['native.weatherHourly']}).count(),1);
+  assert.equal(await hours.count(),6);
+  assert.equal(await hours.locator('time').count(),6);
+  assert.equal(await hours.locator('.weather-icon').count(),6);
+  assert.equal(await hours.locator('.weather-precip').count(),6);
+  assert.equal(await days.count(),7);
+  assert.equal(await days.first().getByRole('rowheader').textContent(),copy['native.weatherToday']);
+  assert.equal(await days.locator('.weather-icon').count(),7);
+  assert.equal(await days.locator('.weather-precip').count(),7);
+  assert.equal(await days.locator('.weather-range').count(),7);
+  assert.deepEqual(await tiles.locator('dt').allTextContents(),
+    ['UV','Humidity','Wind','CloudCover'].map(key=>copy['native.weather'+key]));
+  assert.equal(await tiles.locator('.weather-uv-scale').count(),1);
+  assert.doesNotMatch(await panel.innerText(),/yesterday|ayer|open-meteo/i);
+  const readings=async()=>({
+    current:await panel.locator('.weather-temperature').textContent(),
+    range:await panel.locator('.weather-current [role=group]').getAttribute('aria-label'),
+    feelsLike:await panel.locator('.weather-current .subtle').textContent(),
+    hours:await hours.locator('strong').allTextContents(),
+    lows:await days.locator('.weather-low').allTextContents(),
+    highs:await days.locator('.weather-high').allTextContents(),
+    wind:await tiles.locator('dd').nth(2).textContent()
+  });
+  const expectedReadings=(unit,current,feels,low,high,hourly,lows,highs,wind)=>({
+    current:current+unit,
+    range:`${copy['native.weatherMax']} ${high}${unit}, ${copy['native.weatherMin']} ${low}${unit}`,
+    feelsLike:copy['native.weatherFeelsLike'].replace('{temperature}',feels+'°'),
+    hours:hourly.map(n=>n+'°'),lows:lows.map(n=>n+'°'),highs:highs.map(n=>n+'°'),wind
+  });
+  const metric=expectedReadings('°C',27,30,25,28,[27,28,28,28,27,26],[25,24,24,25,24,23,23],[28,29,30,29,28,27,26],'13 km/h · S');
+  assert.deepEqual(await readings(),metric);
   const face=p.locator('#widget-display .native-bar [data-face=weather]');
   assert.ok((await face.getAttribute('aria-label')).includes(copy['native.weatherCloudy']));
   assert.equal(await face.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest('.sheet-body').getBoundingClientRect().bottom),true,'mobile Weather bar above the sheet footer');
@@ -116,13 +145,16 @@ run(async()=>{const b=await launch(engine);try{
   assert.deepEqual(await unitBorder(fahrenheit),[borderWidth,borderColor,textColor]);
   assert.equal((await unitBorder(celsius))[1],'rgba(0, 0, 0, 0)');
   assert.equal(await fahrenheit.evaluate(el=>document.activeElement===el),true);
-  assert.equal(await face.locator('.face-reading').textContent(),'70°F');
-  assert.match(await face.getAttribute('aria-label'),/70°F/);
-  assert.deepEqual(await forecast.locator('tbody tr').nth(1).locator('td').allTextContents(),['64°F','73°F']);
+  assert.equal(await face.locator('.face-reading').textContent(),'81°F');
+  assert.equal(await weather.locator('.face-reading').textContent(),'81°F');
+  assert.match(await face.getAttribute('aria-label'),/81°F/);
+  assert.deepEqual(await readings(),expectedReadings('°F',81,86,77,82,[81,82,82,82,81,79],
+    [77,75,75,77,75,73,73],[82,84,86,84,82,81,79],'8 mph · S'));
   await face.press('Enter');assert.equal(await forecast.isVisible(),false);
   await face.press('Enter');assert.equal(await forecast.isVisible(),true);
   await celsius.press('Enter');
-  assert.equal(await face.locator('.face-reading').textContent(),'21°C');
+  assert.equal(await face.locator('.face-reading').textContent(),'27°C');
+  assert.deepEqual(await readings(),metric);
   await p.keyboard.press('Escape');await p.waitForFunction(()=>document.activeElement?.dataset.widget==='weather');
   await p.setViewportSize({width:1440,height:900});
   await p.emulateMedia({reducedMotion:'no-preference'});
