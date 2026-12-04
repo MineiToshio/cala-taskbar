@@ -36,8 +36,10 @@ fi
 [[ "$format" == text || "$format" == ndjson || "$format" == summary ]] || usage
 
 cd "${0:A:h}/.."
+# Release checks run in a copy without .git; they pass the real repository in CALA_BACKTEST_REPO.
+repo=${CALA_BACKTEST_REPO:-.}
 baselineCommit=2e2f359
-baselineHash=$(git rev-parse --verify "${baselineCommit}^{commit}")
+baselineHash=$(git -C "$repo" rev-parse --verify "${baselineCommit}^{commit}")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 historyFlags=(Usage UsageResets UsageWindow UsageJSON UsagePaceHistory UsageForecastTypes UsageCodexBackfill Zstd
@@ -110,7 +112,7 @@ fi
 
 "$work/current" prepare "$work" "$planHistory" "$cache" "$sessions" "$cutoff"
 mkdir "$work/pinned"
-git archive "$baselineHash" Sources/Cala | tar -xf - -C "$work/pinned"
+git -C "$repo" archive "$baselineHash" Sources/Cala | tar -xf - -C "$work/pinned"
 compile "$work/pinned/Sources/Cala" baseline "$optimization" -D BACKTEST_LEGACY
 if [[ "$self_check" == yes ]]; then
     for evaluator in baseline current; do

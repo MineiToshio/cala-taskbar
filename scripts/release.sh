@@ -69,6 +69,8 @@ for entry in sys.stdin.buffer.read().split(b"\0"):
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(source, destination, follow_symlinks=False)
 ' "$work"
+  # The copy has no .git; checks that need history (usage backtest) read it from here.
+  export CALA_BACKTEST_REPO=$PWD
   (cd "$work" && run_checks)
   exit 0
 fi
