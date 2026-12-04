@@ -12,7 +12,7 @@ struct WeatherSettingsPane: View {
     private enum SearchStatus { case idle, searching, empty, failed }
 
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var usingLocation: Bool { service.locating || store.config.weatherDevicePlace != nil }
+    private var locationMode: WeatherLocationMode { store.config.weatherLocationMode }
 
     private var setupHint: String? {
         let modules = snapshot?.modules ?? store.config.modules
@@ -27,27 +27,10 @@ struct WeatherSettingsPane: View {
             return tx("Turn on the Tray in Settings to use Weather.", "Activa la Bandeja en Ajustes para usar Clima.")
         }
         if store.config.place(trayWeather) == .hidden {
-            return tx("Move Weather to the bar or More in Tray settings to search for a city.",
-                      "Mueve Clima a la barra o a Más en los ajustes de Bandeja para buscar una ciudad.")
+            return tx("Move Weather to the bar or More in Tray settings to enable it.",
+                      "Mueve Clima a la barra o a Más en los ajustes de Bandeja para activarlo.")
         }
         return nil
-    }
-
-    private func locationMessage(_ issue: WeatherService.LocationIssue) -> String {
-        switch issue {
-        case .denied:
-            tx("Location access is off. You can still choose a city.", "El acceso a la ubicación está desactivado. Puedes elegir una ciudad.")
-        case .unavailable:
-            tx("Couldn’t find your location. You can still choose a city.", "No se pudo obtener tu ubicación. Puedes elegir una ciudad.")
-        case .timedOut:
-            if let name = service.place?.name {
-                tx("Getting your location took too long. Using \(name) instead.",
-                   "La búsqueda de tu ubicación tardó demasiado. Se usará \(name).")
-            } else {
-                tx("Getting your location took too long. Choose a city for the forecast.",
-                   "La búsqueda de tu ubicación tardó demasiado. Elige una ciudad para ver el pronóstico.")
-            }
-        }
     }
 
     var body: some View {
@@ -60,15 +43,17 @@ struct WeatherSettingsPane: View {
                 .labelsHidden().pickerStyle(.segmented).frame(width: 110)
             }
             RowDivider()
-            SettingRow(title: tx("Use my location", "Usar mi ubicación"),
-                       caption: tx("Cala uses your approximate location once when you turn this on.",
-                                   "Cala usa tu ubicación aproximada una sola vez al activar esta opción.")) {
-                Toggle(tx("Use my location", "Usar mi ubicación"),
-                       isOn: Binding(get: { usingLocation }, set: service.setUseMyLocation))
-                    .labelsHidden().toggleStyle(.switch).disabled(!service.enabled)
+            SettingRow(title: tx("Location", "Ubicación")) {
+                Picker(tx("Location", "Ubicación"), selection: Binding(get: { locationMode }, set: service.setLocationMode)) {
+                    Text(tx("Automatic (this Mac)", "Automática (este Mac)")).tag(WeatherLocationMode.automatic)
+                    Text(tx("Choose a city", "Elegir una ciudad")).tag(WeatherLocationMode.manual)
+                }
+                .labelsHidden().pickerStyle(.segmented)
             }
-            RowDivider()
-            citySearch.padding(16)
+            if setupHint != nil || service.place != nil || service.locating || service.locationIssue != nil || locationMode == .manual {
+                RowDivider()
+                locationDetails.padding(16)
+            }
         }
         .task(id: searchID) {
             guard let searchID else { return }
@@ -77,21 +62,31 @@ struct WeatherSettingsPane: View {
         .onChange(of: service.enabled) { _, enabled in
             if !enabled { clearSearch() }
         }
+        .onChange(of: locationMode) { _, _ in clearSearch() }
+    }
+
+    private var locationDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let setupHint {
+                Text(setupHint).foregroundStyle(.secondary)
+            } else if let name = service.place?.displayName {
+                Text(tx("Forecast for \(name)", "Pronóstico para \(name)")).fontWeight(.medium)
+            }
+            if let issue = service.locationIssue {
+                Text(issue.message(fallback: service.place)).foregroundStyle(.secondary)
+                Button(tx("Open Location Services…", "Abrir Localización…")) {
+                    PermissionCenter.shared.openSettings(.location)
+                }
+            } else if service.locating {
+                Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…")).foregroundStyle(.secondary)
+            }
+            if locationMode == .manual { citySearch.disabled(!service.enabled) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var citySearch: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let name = service.place?.name, !name.isEmpty {
-                Text(tx("Forecast for \(name)", "Pronóstico para \(name)")).fontWeight(.medium)
-            }
-            if service.locating {
-                Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…")).foregroundStyle(.secondary)
-            } else if let issue = service.locationIssue {
-                Text(locationMessage(issue)).foregroundStyle(.secondary)
-            }
-            if let setupHint {
-                Text(setupHint).foregroundStyle(.secondary)
-            }
             HStack {
                 TextField(tx("City name", "Nombre de la ciudad"), text: $query,
                           prompt: Text(tx("City name", "Nombre de la ciudad")))
@@ -101,7 +96,6 @@ struct WeatherSettingsPane: View {
                 Button(tx("Search", "Buscar"), action: beginSearch)
                     .disabled(searchTerm.count < 2 || searchStatus == .searching)
             }
-            .disabled(!service.enabled)
             switch searchStatus {
             case .idle: EmptyView()
             case .searching: Text(tx("Searching…", "Buscando…"))
@@ -132,7 +126,7 @@ struct WeatherSettingsPane: View {
     }
 
     private func beginSearch() {
-        guard service.enabled, searchTerm.count >= 2, searchStatus != .searching else { return }
+        guard service.enabled, locationMode == .manual, searchTerm.count >= 2, searchStatus != .searching else { return }
         results = []
         searchStatus = .searching
         searchID = UUID()

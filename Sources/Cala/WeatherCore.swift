@@ -1,5 +1,13 @@
 import Foundation
 
+enum WeatherLocationMode: String, Codable {
+    case automatic, manual
+
+    func forecastPlace(manual: WeatherPlace?, device: WeatherPlace?, deviceAvailable: Bool) -> WeatherPlace? {
+        self == .automatic && deviceAvailable ? device ?? manual : manual
+    }
+}
+
 enum WeatherUnit: String, Codable {
     case celsius, fahrenheit
 
@@ -41,7 +49,7 @@ struct WeatherRefreshPolicy {
     }
 
     mutating func updateLocation(from previous: WeatherPlace?, to selected: WeatherPlace?) -> Bool {
-        guard previous != selected else { return false }
+        guard previous != selected, previous?.hasSameCoordinates(as: selected) != true else { return false }
         reset()
         return true
     }
@@ -91,6 +99,10 @@ struct WeatherPlace: Codable, Equatable {
         self.name = name
         self.latitude = (latitude * 100).rounded() / 100
         self.longitude = (longitude * 100).rounded() / 100
+    }
+
+    func hasSameCoordinates(as other: WeatherPlace?) -> Bool {
+        latitude == other?.latitude && longitude == other?.longitude
     }
 }
 

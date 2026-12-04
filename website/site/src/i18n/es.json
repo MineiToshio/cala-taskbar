@@ -54,7 +54,7 @@
   "licenseLink": "Leer la licencia",
   "licenseQ": "¿Dónde puedo leer la licencia?",
   "location": "Ubicación",
-  "locationPurpose": "Muestra los nombres de las redes Wi-Fi y permite a Clima usar tu ubicación aproximada si activas esa opción.",
+  "locationPurpose": "Muestra los nombres de las redes Wi-Fi y, al activar Clima, usa tu ubicación aproximada para el pronóstico de forma predeterminada.",
   "locationWithout": "No se ven los nombres de red.",
   "lower.accountCard": "Sin cuenta de Cala",
   "lower.applications": "Aplicaciones",

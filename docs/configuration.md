@@ -30,8 +30,9 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 | `diskEnabled` | bool | `true` | Legacy visibility fallback for Disk when no explicit placement is saved |
 | `diskFolders` | array of paths | `[]` | Extra folders measured in the storage panel (`~` allowed) |
 | `weatherUnit` | string | `"celsius"` | Set `"fahrenheit"` to display °F |
+| `weatherLocationMode` | string | `"automatic"` | Uses the Mac’s approximate location while Weather is enabled. `"manual"` uses a chosen city. An older config with only a saved city starts in manual mode |
 | `weatherCity` | object | unset | Manually selected city with its name and coordinates rounded to two decimals |
-| `weatherDevicePlace` | object | unset | Optional one-time approximate location with rounded coordinates and a city name when available. Takes priority while Location permission is granted and is cleared when you turn off **Use my location** |
+| `weatherDevicePlace` | object | unset | Last approximate location, rounded to two decimals, with a city name when available. Cala clears it when you choose manual mode or when Location access is denied |
 | `barOpacity` | number | `1` | Bar background opacity (1 = solid, 0.2 = very transparent) |
 | `hideNativeDock` | bool | `false` | Keep the macOS Dock hidden while the bar runs |
 | `switcherEnabled` | bool | `true` | The Switcher module (Option+Tab). Off: no event tap at all, and Cmd+M interception goes with it |

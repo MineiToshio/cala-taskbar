@@ -54,7 +54,7 @@
   "licenseLink": "Read the license",
   "licenseQ": "Where can I read the license?",
   "location": "Location",
-  "locationPurpose": "Shows Wi-Fi network names and lets Weather use your approximate location if you opt in.",
+  "locationPurpose": "Shows Wi-Fi network names and, when Weather is enabled, uses your approximate location for the forecast by default.",
   "locationWithout": "Network names stay hidden.",
   "lower.accountCard": "No Cala account",
   "lower.applications": "Applications",

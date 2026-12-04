@@ -1,5 +1,8 @@
 import Foundation
 
+// Config decoding is exercised without initializing the app's ConfigStore.
+func log(_ message: String) { print(message) }
+
 func expect(_ name: String, _ success: Bool) {
     guard success else { fatalError("FAIL \(name)") }
     print("PASS \(name)")
@@ -92,6 +95,36 @@ refresh.recordFailure(at: recovered.addingTimeInterval(2700))
 expect("A failure after a success starts the backoff at two minutes again", refresh.retryDelay == 120)
 
 let place = WeatherPlace(name: "Lima", latitude: -12.0464, longitude: -77.0428)!
+let devicePlace = WeatherPlace(name: "", latitude: -12.1234, longitude: -77.0098)!
+let decoder = JSONDecoder()
+func decodeConfig(_ json: String) throws -> Config { try decoder.decode(Config.self, from: Data(json.utf8)) }
+let emptyConfig = try decodeConfig("{}")
+expect("New and empty settings default to this Mac’s location",
+       Config().weatherLocationMode == .automatic && emptyConfig.weatherLocationMode == .automatic)
+let savedCity = "\"weatherCity\": {\"name\": \"Lima\", \"latitude\": -12.05, \"longitude\": -77.04}"
+let legacyManual = try decodeConfig("{\(savedCity)}")
+expect("An existing manual city stays selected on upgrade",
+       legacyManual.weatherLocationMode == .manual && legacyManual.weatherCity == place)
+let legacyAutomatic = try decodeConfig("""
+    {\(savedCity), "weatherDevicePlace": {"name": "", "latitude": -12.12, "longitude": -77.01}}
+    """)
+expect("Previous device-location opt-in stays automatic and retains the manual fallback",
+       legacyAutomatic.weatherLocationMode == .automatic && legacyAutomatic.weatherCity == place &&
+       legacyAutomatic.weatherDevicePlace == devicePlace)
+let explicitAutomatic = try decodeConfig("{\(savedCity), \"weatherLocationMode\": \"automatic\"}")
+let reloadedAutomatic = try decoder.decode(Config.self, from: JSONEncoder().encode(explicitAutomatic))
+expect("Explicit automatic mode survives a reload with a saved city and no device fix",
+       reloadedAutomatic.weatherLocationMode == .automatic && reloadedAutomatic.weatherCity == place)
+
+let mode = WeatherLocationMode.automatic
+expect("Automatic forecasts use the device place when available",
+       mode.forecastPlace(manual: place, device: devicePlace, deviceAvailable: true) == devicePlace)
+expect("Denied or unavailable location uses the manual city and never the cached device coordinates",
+       mode.forecastPlace(manual: place, device: devicePlace, deviceAvailable: false) == place &&
+       mode.forecastPlace(manual: nil, device: devicePlace, deviceAvailable: false) == nil)
+expect("Manual forecasts use the chosen city even if the device place is available",
+       WeatherLocationMode.manual.forecastPlace(manual: place, device: devicePlace, deviceAvailable: true) == place)
+
 expect("Selecting a new forecast location resets its schedule",
        refresh.updateLocation(from: nil, to: place) && refresh.isDue(at: now) && refresh.retryDelay == 0)
 refresh.recordSuccess(at: now)
@@ -102,6 +135,17 @@ expect("Switching temperature units updates the label without scheduling another
        refresh.nextRefresh == after(2700) && !refresh.isDue(at: after(60), openingPanel: true) &&
        previous.unit.temperature(12, locale: english, separator: " ") == "12 °C" &&
        updated.unit.temperature(12, locale: english, separator: " ") == "54 °F")
+let sameArea = WeatherPlace(name: "", latitude: -12.0512, longitude: -77.0381)!
+expect("A new name and a fix at the same rounded coordinates preserve the forecast schedule",
+       !refresh.updateLocation(from: place, to: sameArea) && refresh.nextRefresh == after(2700))
+expect("Travel to different rounded coordinates makes the forecast due",
+       refresh.updateLocation(from: sameArea, to: devicePlace) && refresh.isDue(at: now))
+
+let deviceQuery = URLComponents(url: WeatherAPI.forecastURL(for: devicePlace)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+expect("Device coordinates are rounded before reverse geocoding and in the forecast request",
+       devicePlace.latitude == -12.12 && devicePlace.longitude == -77.01 &&
+       deviceQuery.contains(URLQueryItem(name: "latitude", value: "-12.12")) &&
+       deviceQuery.contains(URLQueryItem(name: "longitude", value: "-77.01")))
 
 let query = URLComponents(url: WeatherAPI.forecastURL(for: place)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
 expect("Forecast requests two-decimal coordinates, one past day, six forecast days and a local timezone",

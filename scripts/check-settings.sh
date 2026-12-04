@@ -18,7 +18,7 @@ settings = {
         hideMenuBar restoreMenuBarOnQuit menuBarHiddenIcons
     """,
     "Settings/TraySettings.swift": "trayLayout trayOrder moreColumns monitorBarMetric diskFolders restartAdvice",
-    "Settings/WeatherSettings.swift": "weatherUnit weatherDevicePlace",
+    "Settings/WeatherSettings.swift": "weatherUnit weatherLocationMode",
     "Settings/ProjectsSettings.swift": "projectsNotify preferredCodeEditor",
     "Settings/UsageSettings.swift": """
         usageEnabled usageClaudeEnabled usageCodexEnabled usageClaudeConfigDir usageCodexHome
@@ -37,6 +37,7 @@ other_ui = {
 }
 internal = {
     "ModuleRegistry.swift": "modulesChosen",
+    "WeatherService.swift": "weatherDevicePlace",
     "TrayLayout.swift": "diskEnabled monitorEnabled",
     "DockControl.swift": "dockBackupSaved dockOverridePending dockBackupAutohide dockBackupDelay dockBackupNoBouncingSaved dockBackupNoBouncing",
     "MenuBarControl.swift": "menuBarBackupSaved menuBarBackupOption menuBarBackupHide menuBarBackupFullscreen menuBarIconBackupV2",
@@ -64,8 +65,8 @@ hidden = keys_in(internal)
 all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
-if (len(direct), len(external), len(hidden), len(all_keys)) != (50, 6, 14, 70):
-    fail("expected 70 keys: 50 in Settings, 6 elsewhere in the UI, and 14 internal")
+if (len(direct), len(external), len(hidden), len(all_keys)) != (50, 6, 15, 71):
+    fail("expected 71 keys: 50 in Settings, 6 elsewhere in the UI, and 15 internal")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 
@@ -82,7 +83,7 @@ for file in settings:
         if re.search(rf"\bconfig\.{key}\b", source):
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
-print("PASS settings audit: 70/70 keys (50 Settings, 6 other UI, 14 internal)")
+print("PASS settings audit: 71/71 keys (50 Settings, 6 other UI, 15 internal)")
 details = (root / "Settings/SettingsDetails.swift").read_text()
 integrations = re.search(r"static let integrations: \[Self\] = \[([^]]+)\]", details)
 expected_integrations = {"mail", "tasks", "calendar", "usage", "github", "vercel", "sentry"}
