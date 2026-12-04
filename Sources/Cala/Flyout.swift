@@ -15,9 +15,7 @@ final class FlyoutModel: ObservableObject {
     @Published var dockerConfirmation: DockerConfirmation?
     /// The pane was opened from the "^" overflow panel, so it shows a back button.
     @Published var fromMore = false
-    /// Tallest height this pane has had since it was opened. The panel keeps it, so switching to a shorter page does
-    /// not pull the panel out from under the pointer (that made the bar auto-hide and the panel vanish).
-    @Published var minHeight: CGFloat = 0
+    var retainsHeight: Bool { kind != trayMail && kind != trayMore }
     /// The More icon under the pointer. The bar's tick sets it, as it does for the bar's own icons: SwiftUI hover
     /// lags in a panel of an app that is not active.
     @Published var moreHover: String?
@@ -96,11 +94,17 @@ struct LinkRow: View {
 struct FlyoutView: View {
     @ObservedObject var fm: FlyoutModel
     @ObservedObject var model: TaskbarModel
+    let fitAfterInteraction: () -> Void
+    let projectsDidMeasure: (Int) -> Void
     let onTrayFrames: ([String: CGRect]) -> Void
     private let inset: CGFloat = 18
 
     var body: some View {
         let readingMail = fm.kind == trayMail && fm.mailMessage != nil
+        let moreHeight: CGFloat = fm.fromMore ? 22 : 0
+        let interiorHeight = max(0, fm.roomAboveBar - 2 * inset - moreHeight)
+        let paneBudget = max(0, min(interiorHeight, fm.availableHeight - moreHeight))
+        let token = fm.token
         VStack(alignment: .leading, spacing: 8) {
             if fm.fromMore && fm.kind != trayMore && !readingMail {
                 Button { fm.fromMore = false; fm.kind = trayMore; fm.token += 1 } label: {
@@ -115,23 +119,27 @@ struct FlyoutView: View {
             case trayBatt: BatteryPane(model: model)
             case trayBright: BrightPane()
             case trayDisk: DiskPane(model: model)
-            case trayWeather: WeatherPane(maxHeight: max(0, fm.roomAboveBar - 2 * inset - (fm.fromMore ? 22 : 0)))
+            case trayWeather: WeatherPane(maxHeight: interiorHeight)
             case trayDocker:
-                DockerPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0), confirmation: $fm.dockerConfirmation)
+                DockerPane(availableHeight: paneBudget, confirmation: $fm.dockerConfirmation)
             case trayMail:
-                MailPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0),
+                MailPane(availableHeight: fm.availableHeight - moreHeight,
                          readerHeight: fm.mailReaderSize.height - 36, reading: $fm.mailMessage)
-            case trayServers: ServersPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0))
-            case trayProjects: ProjectsPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0))
-            case trayTasks: TasksPane(availableHeight: fm.availableHeight - (fm.fromMore ? 22 : 0))
-            case traySystem: SystemPane(maxHeight: Int(min(CGFloat(SystemPanelLayout.maxHeight), fm.availableHeight)))
+            case trayServers: ServersPane(availableHeight: paneBudget)
+            case trayProjects:
+                ProjectsPane(availableHeight: paneBudget, fitAfterInteraction: fitAfterInteraction,
+                             didMeasure: { projectsDidMeasure(token) })
+            case trayTasks: TasksPane(availableHeight: paneBudget)
+            // The System layout already reserves its own outer padding and the More row.
+            case traySystem: SystemPane(maxHeight: Int(min(CGFloat(SystemPanelLayout.maxHeight), fm.availableHeight, fm.roomAboveBar)))
             case trayMore: MailOverflowPane(fm: fm, model: model)
             case trayDownloads: DownloadsPane()
             case trayTrash: TrashPane()
             case trayUser: UserPane()
             case trayKB: KeyboardPane(model: model)
-            case trayClock: CalendarPane(maxAgendaHeight: min(400, max(60, fm.availableHeight - 506)))
-            case trayUsage, UsageProvider.claude.trayID, UsageProvider.codex.trayID: UsagePane(model: model, maxHeight: max(300, fm.availableHeight - 40))
+            case trayClock: CalendarPane(maxAgendaHeight: min(400, max(60, min(fm.availableHeight, fm.roomAboveBar) - 506)))
+            case trayUsage, UsageProvider.claude.trayID, UsageProvider.codex.trayID:
+                UsagePane(model: model, maxHeight: min(interiorHeight, max(300, fm.availableHeight - 40)))
             default: EmptyView()
             }
             }
@@ -141,25 +149,18 @@ struct FlyoutView: View {
         .buttonStyle(.automaticPointer)
         .padding(inset)
         .frame(width: readingMail ? fm.mailReaderSize.width : paneWidth)
-        .frame(minHeight: minimumHeight, alignment: .top)
-        .flyoutControls()
-        .themedPopup()
         .fixedSize()
-        .coordinateSpace(name: "flyout")
-        .onPreferenceChange(FramesKey.self, perform: onTrayFrames)
-        // The panel follows its content's size. Measuring it on every tick instead kept the main thread busy and made
-        // hover and drags in the panels stutter.
+        // Measure the fixed content before filling the window. Even a change hidden by retained space
+        // must report its natural size, and window animation must not trigger more fits.
         .onGeometryChange(for: CGSize.self, of: { $0.size }) { _ in
             NotificationCenter.default.post(name: .flyoutRefit, object: nil)
         }
-    }
-
-    private var minimumHeight: CGFloat {
-        switch fm.kind {
-        case trayMail, trayMore: 0
-        case trayWeather: min(fm.minHeight, fm.roomAboveBar)
-        default: fm.minHeight
-        }
+        .frame(minHeight: fm.retainsHeight ? 0 : nil,
+               maxHeight: fm.retainsHeight ? .infinity : nil, alignment: .top)
+        .flyoutControls()
+        .themedPopup()
+        .coordinateSpace(name: "flyout")
+        .onPreferenceChange(FramesKey.self, perform: onTrayFrames)
     }
 
     /// nil lets the panel fit its content (More is as wide as one row of icons).
@@ -332,6 +333,7 @@ final class FlyoutPanel: NSPanel {
     var goBack: (() -> Bool)?
     var dismiss: (() -> Void)?
     var trayContextMenu: ((NSEvent) -> Bool)?
+    var interacted: (() -> Void)?
     let widgetMenuAnchors = NSHashTable<WidgetContextMenuView>.weakObjects()
 
     override var canBecomeKey: Bool { true }
@@ -340,6 +342,7 @@ final class FlyoutPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown || event.type == .rightMouseDown || (event.type == .keyDown && event.keyCode == 53),
            MenuTracking.ownsInput(at: event.timestamp) { return }
+        if event.type == .leftMouseUp || event.type == .keyDown { interacted?() }
         if event.isSecondaryPress {
             if trayContextMenu?(event) == true { return }
             if widgetMenuAnchors.allObjects.contains(where: { $0.showMenu(for: event) }) { return }
@@ -375,6 +378,13 @@ final class FlyoutController {
     private var isRunning = true
     private var refitQueued = false
     private var refitDeferred = false
+    private var retainedHeight: CGFloat = 0
+    private var fittedKind: String?
+    private var firstFitCompletedFor: Int?
+    private var projectsMeasuredFor: Int?
+    private var shrinkUntil: TimeInterval = 0
+    private var resizeTimer: Timer?
+    private var resizeTarget: NSRect?
 
     init(model: TaskbarModel, onTrayContextMenu: @escaping (FlyoutController, String, NSEvent) -> Void) {
         self.model = model
@@ -391,6 +401,7 @@ final class FlyoutController {
             return true
         }
         flyoutPanel.dismiss = { [weak self] in self?.hide() }
+        flyoutPanel.interacted = { [weak self] in self?.fitAfterInteraction() }
         flyoutPanel.trayContextMenu = { [weak self] event in
             guard let self, let id = self.trayItem(at: event.locationInWindow) else { return false }
             onTrayContextMenu(self, id, event)
@@ -399,21 +410,52 @@ final class FlyoutController {
         panel.level = .statusBar; panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        host = NSHostingView(rootView: FlyoutView(fm: fm, model: model, onTrayFrames: { [weak self] in self?.trayFrames = $0 }))
+        host = NSHostingView(rootView: FlyoutView(fm: fm, model: model,
+            fitAfterInteraction: { [weak self] in self?.fitAfterInteraction() },
+            projectsDidMeasure: { [weak self] token in
+                guard let self, token == self.fm.token else { return }
+                self.projectsMeasuredFor = token
+                self.queueRefit()
+            },
+            onTrayFrames: { [weak self] in self?.trayFrames = $0 }))
         panel.installPopupContent(host)
-        for name in [Notification.Name.flyoutRefit] {
-            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                // Several size changes in one pass measure the panel once.
-                guard let self, !self.refitQueued else { return }
-                self.refitQueued = true
-                DispatchQueue.main.async { self.refitQueued = false; self.refit() }
-            })
-        }
+        observers.append(NotificationCenter.default.addObserver(forName: .flyoutRefit, object: nil, queue: .main) { [weak self] _ in
+            self?.queueRefit()
+        })
         observers.append(NotificationCenter.default.addObserver(forName: .flyoutHide, object: nil, queue: .main) { [weak self] _ in self?.hide() })
+        observers.append(NotificationCenter.default.addObserver(forName: MenuTracking.didBegin, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.resizeTimer != nil else { return }
+            self.cancelHeightAnimation()
+            self.refitDeferred = true
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: MenuTracking.didEnd, object: nil, queue: .main) { [weak self] _ in
+            // A native menu can send its action after closing.
+            if self?.refitDeferred == true { self?.queueRefit() }
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: MenuTracking.willRunAction, object: panel, queue: .main) { [weak self] _ in
+            self?.fitAfterInteraction()
+        })
         kindObserver = fm.$kind.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
-            self?.fm.minHeight = 0
-            DispatchQueue.main.async { if self?.panel.isVisible == true { self?.refit() } }
+            self?.queueRefit()
         }
+    }
+
+    private func queueRefit() {
+        // Several size changes in one pass measure the panel once.
+        guard !refitQueued else { return }
+        refitQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refitQueued = false
+            self.refit()
+        }
+    }
+
+    private func fitAfterInteraction() {
+        guard isVisible, fm.retainsHeight else { return }
+        // Some widgets report row or scroll heights on a later SwiftUI layout pass.
+        shrinkUntil = ProcessInfo.processInfo.systemUptime + 0.6
+        queueRefit()
     }
 
     func stop() {
@@ -539,22 +581,7 @@ final class FlyoutController {
 
     func show(kind: String, barTop: CGFloat, centerX: CGFloat, screen: NSScreen) {
         guard isRunning, SessionActivity.shared.isOnConsole else { return }
-        self.barTop = barTop; self.centerX = centerX; self.screenFrame = screen.frame
-        fm.availableHeight = max(300, screen.visibleFrame.height - 90)
-        let roomAboveBar = screen.visibleFrame.maxY - barTop - 14
-        fm.roomAboveBar = max(0, roomAboveBar)
-        fm.mailReaderSize = CGSize(width: min(672, screen.visibleFrame.width - 16),
-                                   height: floor(min(screen.visibleFrame.height * 0.8, roomAboveBar)))
-        fittedMailReader = false
-        pointerAfterMailReader = nil
-        fm.mailMessage = nil
-        fm.dockerConfirmation = nil
-        if kind == trayDisk { DiskService.shared.refresh(extra: ConfigStore.shared.config.diskFolders) }
-        fm.fromMore = false
-        fm.minHeight = 0
-        fm.kind = kind; fm.token += 1
-        fm.moreMenuItem = nil
-        fit()
+        preparePresentation(kind: kind, barTop: barTop, centerX: centerX, screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
         shownAt = ProcessInfo.processInfo.systemUptime
         panel.makeKeyAndOrderFront(nil)
         panel.refreshPopupShadow()
@@ -566,6 +593,26 @@ final class FlyoutController {
                 else { self.removeMonitors() }
             }
         }
+    }
+
+    private func preparePresentation(kind: String, barTop: CGFloat, centerX: CGFloat, screenFrame: NSRect, visibleFrame: NSRect) {
+        self.barTop = barTop; self.centerX = centerX; self.screenFrame = screenFrame
+        fm.availableHeight = max(300, visibleFrame.height - 90)
+        let roomAboveBar = visibleFrame.maxY - barTop - 14
+        fm.roomAboveBar = max(0, roomAboveBar)
+        fm.mailReaderSize = CGSize(width: min(672, visibleFrame.width - 16),
+                                   height: floor(min(visibleFrame.height * 0.8, roomAboveBar)))
+        fittedMailReader = false
+        pointerAfterMailReader = nil
+        fm.mailMessage = nil
+        fm.dockerConfirmation = nil
+        if kind == trayDisk { DiskService.shared.refresh(extra: ConfigStore.shared.config.diskFolders) }
+        fm.fromMore = false
+        fittedKind = nil
+        shrinkUntil = 0
+        fm.kind = kind; fm.token += 1
+        fm.moreMenuItem = nil
+        fit(animated: false)
     }
 
     func refit() {
@@ -581,15 +628,37 @@ final class FlyoutController {
         if refitDeferred && fm.moreMenuItem == nil { refit() }
     }
 
-    private func fit() {
+    private func fit(animated: Bool = true) {
         guard isRunning, let host else { return }
         refitDeferred = false
         host.layoutSubtreeIfNeeded()
         let s = host.fittingSize
-        if fm.kind != trayMail && fm.kind != trayMore && s.height > fm.minHeight { fm.minHeight = s.height }
+        let sameKind = fittedKind == fm.kind
+        fittedKind = fm.kind
+        // Projects first lays out an estimated scroll height, then reports its measured rows.
+        let opening = firstFitCompletedFor != fm.token
+        if isVisible && (fm.kind != trayProjects || projectsMeasuredFor == fm.token) {
+            firstFitCompletedFor = fm.token
+        }
+        var height = s.height
+        if fm.retainsHeight {
+            if sameKind, !opening, ProcessInfo.processInfo.systemUptime >= shrinkUntil {
+                height = max(height, retainedHeight)
+            }
+            height = min(height, fm.roomAboveBar)
+            retainedHeight = height
+        }
         var x = centerX - s.width / 2
         x = max(screenFrame.minX + 8, min(x, screenFrame.maxX - s.width - 8))
-        let r = NSRect(x: x, y: barTop + 6, width: s.width, height: s.height)
+        let r = NSRect(x: x, y: barTop + 6, width: s.width, height: height)
+        let canAnimate = animated && sameKind && !opening && fm.retainsHeight && isVisible
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && r.origin == panel.frame.origin && r.width == panel.frame.width
+        if canAnimate {
+            if r != resizeTarget { animateHeight(to: r) }
+            return
+        }
+        cancelHeightAnimation()
         if r != panel.frame {
             let readingMail = fm.kind == trayMail && fm.mailMessage != nil
             if fittedMailReader && fm.kind == trayMail && !readingMail {
@@ -603,7 +672,37 @@ final class FlyoutController {
         }
     }
 
+    private func animateHeight(to target: NSRect) {
+        cancelHeightAnimation()
+        let start = panel.frame
+        guard target != start else { return }
+        let began = ProcessInfo.processInfo.systemUptime
+        resizeTarget = target
+        // Drive the frame from its current height so a new fit can interrupt without queuing a window resize.
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let progress = min(1, (ProcessInfo.processInfo.systemUptime - began) / 0.16)
+            let eased = 1 - pow(1 - progress, 3)
+            var frame = target
+            frame.size.height = start.height + (target.height - start.height) * eased
+            self.panel.setFrame(frame, display: true)
+            self.panel.invalidateShadow()
+            if progress == 1 { self.cancelHeightAnimation() }
+        }
+        resizeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func cancelHeightAnimation() {
+        resizeTimer?.invalidate()
+        resizeTimer = nil
+        resizeTarget = nil
+    }
+
     func hide() {
+        cancelHeightAnimation()
+        fittedKind = nil
+        shrinkUntil = 0
         fittedMailReader = false
         pointerAfterMailReader = nil
         fm.kind = ""
