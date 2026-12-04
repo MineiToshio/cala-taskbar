@@ -72,11 +72,13 @@ run "verify-tokens ($engine)" env CALA_ENGINE="$engine" node tests/verify-tokens
 run verify-mutations env CALA_ENGINE=chromium python3 tests/verify-mutations.py "$base/en/"
 run "production ($engine)" node tests/production.cjs "$base" "$engine"
 
+# The touch suite visits both locale routes in one mobile browser context.
+run "v12-mobile (/en/, /es/, $engine)" node tests/v12-mobile.cjs "$base/en/" "$engine"
 bilingual=' windows edges tour v11-callouts v11-tour-widgets v12-autohide v12-widgets '
-dual_routes=' matrix tour-pace v11-hero-frames v12-mobile v12-content v12-privacy-permissions '
+dual_routes=' matrix tour-pace v11-hero-frames v12-content v12-privacy-permissions '
 for suite in matrix windows edges scroll tour tour-handoff tour-pace \
   v11-hero-frames v11-preview v11-tour-widgets v11-callouts v11-keys v11-features \
-  v12-autohide v12-mobile v12-content v12-sizes v12-keys v12-pacing \
+  v12-autohide v12-content v12-sizes v12-keys v12-pacing \
   v12-widgets v12-setup v12-privacy-permissions v12-zones-demo; do
   label='/en/'
   if [[ "$dual_routes" == *" $suite "* ]]; then label='/en/, /es/'; fi

@@ -34,11 +34,143 @@ run(async () => {
       assert.ok(await ready.isVisible());
       assert.equal(await page.locator('#tour-announcement').textContent(), message);
     };
+    const dismissOverlay = async selector => {
+      const overlay = page.locator(selector);
+      assert.ok(await overlay.isVisible());
+      const count = await page.locator('#tour-count').textContent();
+      await page.keyboard.press('Escape');
+      assert.ok(await overlay.isHidden(), selector+' closes on Escape');
+      assert.ok(await ready.isVisible(), 'tour stays open');
+      assert.equal(await page.locator('#tour-count').textContent(), count);
+    };
+    const checkDragOrigin = async () => {
+      assert.ok(await pointer.isHidden());
+      const delta = await ready.evaluate(button => {
+        const title = displays.hero.windowNodes.get('terminal').querySelector('.sample-title');
+        button.click();
+        const anchor = title.getBoundingClientRect();
+        const p = document.querySelector('.hero-stage > .tour-pointer').getBoundingClientRect();
+        return Math.hypot(p.x+2-anchor.left-anchor.width/2, p.y+1-anchor.top-anchor.height/2);
+      });
+      assert.ok(delta <= 1, 'drag starts at current Terminal anchor, error '+delta+' px');
+    };
     const cases = {
+      'pending Finder preview on handoff': async () => {
+        await page.setViewportSize(desktop);
+        await page.emulateMedia({reducedMotion:'no-preference'});
+        await gotoHome(page, url);
+        // Make the pending timer observable across the physical click.
+        await page.evaluate(() => { displays.hero.previewDelay=400; });
+        await page.locator('#tour-start').click();
+        await page.waitForFunction(() => displays.hero.previewOpen && displays.hero.previewPanel.hidden);
+        await hero.locator('.desktop-windows [data-window=notes] [data-window-action=minimize]').click();
+        assert.ok(await coach.isHidden());
+        assert.ok(await page.evaluate(() => displays.hero.windows.find(w => w.id==='notes').minimized));
+        await page.waitForTimeout(500);
+        assert.ok(await hero.locator('.preview-panel').isHidden(), 'pending Finder preview was cancelled');
+      },
+      'background click during guided switcher': async () => {
+        await openStep(1,'no-preference');
+        await ready.click();
+        await hero.locator('.switcher').waitFor();
+        await hero.locator('.desktop-windows [data-window=notes] .sample-title').click({position:{x:80,y:10}});
+        assert.ok(await coach.isHidden());
+        assert.equal(await page.evaluate(() => displays.hero.front),'notes');
+        assert.ok(await hero.locator('.switcher').isHidden(), 'guided switcher closes on handoff');
+      },
+      'click a guided switcher option': async () => {
+        await openStep(1,'no-preference');
+        await ready.click();
+        await hero.locator('.switcher .switch-card[data-value=terminal]').click();
+        assert.ok(await coach.isHidden());
+        assert.ok(await hero.locator('.switcher').isHidden());
+        assert.equal(await page.evaluate(() => displays.hero.front),'terminal');
+      },
+      'Escape in theme picker': async () => {
+        await openStep(1);
+        await page.locator('#setup-theme').click();
+        await page.locator('#setup-theme-popover input:checked').focus();
+        await dismissOverlay('#setup-theme-popover');
+        assert.equal(await page.evaluate(() => document.activeElement.id),'setup-theme');
+      },
+      'Escape in mobile menu': async () => {
+        await openStep(1);
+        await page.setViewportSize({width:375,height:812});
+        await page.locator('#menu-button').click();
+        await dismissOverlay('#menu-sheet');
+      },
+      'Escape in setup callout': async () => {
+        await openStep(1);
+        await page.locator('[data-setup-more=hideDock]').click();
+        await dismissOverlay('#setup .cala-callout[data-kind=message]');
+      },
+      'Escape in tray slot menu': async () => {
+        await openStep(1);
+        await page.locator('#tray-sheet-open').click();
+        await page.locator('#tray-settings .settings-handle').first().press('Shift+F10');
+        await dismissOverlay('#tray-settings .settings-menu');
+        assert.ok(await page.locator('#tray-sheet').isVisible());
+      },
+      'Escape without :modal selector support': async () => {
+        await openStep(1);
+        await page.evaluate(() => {
+          for (const [prototype,method] of [[Document.prototype,'querySelector'],[Document.prototype,'querySelectorAll'],[Element.prototype,'matches']]) {
+            const native = prototype[method];
+            prototype[method] = function(selector,...args) {
+              if (selector.includes(':modal')) throw new DOMException('Unsupported :modal','SyntaxError');
+              return native.call(this,selector,...args);
+            };
+          }
+        });
+        await page.locator('#widget-grid [data-widget=calendar]').click();
+        // The sheet restores focus in its native close event, after open becomes false.
+        await page.locator('#widget-sheet').evaluate(el => {
+          window.sheetClosed = new Promise(resolve => el.addEventListener('close', () => resolve(), {once:true}));
+        });
+        await dismissOverlay('#widget-sheet');
+        await page.evaluate(() => window.sheetClosed);
+        assert.ok(await page.locator('#widget-grid [data-widget=calendar]').evaluate(el => el === document.activeElement));
+        await page.keyboard.press('Escape');
+        assert.ok(await coach.isHidden(), 'Escape still exits the tour');
+        assert.equal(await page.evaluate(() => document.activeElement.id),'tour-start');
+      },
+      'drag origin after Back': async () => {
+        await openStep(3,'no-preference');
+        await page.locator('#tour-back').click();
+        await checkDragOrigin();
+      },
+      'drag origin after resize while reading': async () => {
+        await openStep(2,'no-preference');
+        await page.setViewportSize({width:1100,height:900});
+        await checkDragOrigin();
+      },
+      'drag origin after scrolling while reading': async () => {
+        await openStep(2,'no-preference');
+        await page.evaluate(() => scrollBy({top:100,behavior:'instant'}));
+        assert.ok(await page.evaluate(() => scrollY>=100));
+        await checkDragOrigin();
+      },
       '5 · keyboard result': async () => {
         await openStep(2, 'no-preference');
         assert.equal(await page.evaluate(() => displays.hero.front), 'terminal');
         assert.ok(await pointer.isHidden(), 'no Finder hand while reading the Terminal result');
+      },
+      'CPU pointer follows its ring from 1440 to 1100': async () => {
+        await openStep(4, 'no-preference');
+        assert.ok(await pointer.isVisible(), 'CPU has a pointer on desktop');
+        const cpu = hero.locator('.bar-trailing > [data-face=system]');
+        const initial = await cpu.boundingBox();
+        await page.setViewportSize({width:1100, height:900});
+        await page.waitForFunction(oldX => {
+          const cpu = document.querySelector('[data-scene=hero] .bar-trailing > [data-face=system]').getBoundingClientRect();
+          const ring = document.querySelector('.tour-highlight').getBoundingClientRect();
+          return Math.abs(cpu.x-oldX)>20 && Math.abs(cpu.x-ring.x)<1 && Math.abs(cpu.y-ring.y)<1;
+        },initial.x);
+        const moved = await cpu.boundingBox(), p = await pointer.boundingBox();
+        assert.ok(p && Math.hypot(p.x+2-moved.x-moved.width/2,p.y+1-moved.y-moved.height/2)<=1,
+          'at 1100 px the visible pointer follows CPU and its ring');
+        assert.ok(await panel.isVisible());
+        assert.ok(await ready.isVisible());
       },
       '5 · resize while reading System': async () => {
         await openStep(4, 'no-preference');
