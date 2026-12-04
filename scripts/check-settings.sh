@@ -106,6 +106,15 @@ if dict(re.findall(r"case (\w+): \.(\w+)", tray_routes)) != expected_tray_routes
     fail("expected all eight configurable Tray items to open their detail pages")
 if not re.search(r"case \.user: LoginFocusSetting\(\)", details):
     fail("the User detail page must contain the login-focus setting")
+login_focus = details.split("private struct LoginFocusSetting", 1)[1].split("private var row:", 1)[0]
+if not re.search(r'Card \{\n([ \t]+)if showsHelperControls \{\s*row\b.*?^\1\} else \{\s*'
+                 r'Text\(tx\("[^"\n]+",\s*"[^"\n]+"\)\)',
+                 login_focus, re.MULTILINE | re.DOTALL):
+    fail("the User detail page must show an explanation when helper controls are unnecessary")
+if not re.search(r"if detail != \.user && !ModulePlan\.effective\(modules\)\.tray \{\s*"
+                 r"TrayDependencyCard\(store: store\)\s*InactiveSettingsNote\(\)", details):
+    fail("the User detail page must omit the Tray dependency and inactive messages")
+print("PASS settings audit: User has content with and without helper controls and is independent of Tray")
 tray_rows = tray.split("private func itemList", 1)[1].split("private func detailForItem", 1)[0]
 if re.search(r"\b(LoginFocusSetting|userRowHeight)\b", tray) or re.search(r"\btrayUser\b", tray_rows):
     fail("User must use the same Tray row layout as the other items")

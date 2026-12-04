@@ -166,7 +166,7 @@ struct SettingsDetailPage: View {
                     Text(subtitle).font(.system(size: 13)).foregroundStyle(.secondary)
                 }
             }
-            if !ModulePlan.effective(modules).tray {
+            if detail != .user && !ModulePlan.effective(modules).tray {
                 TrayDependencyCard(store: store)
                 InactiveSettingsNote()
             }
@@ -220,26 +220,30 @@ private struct LoginFocusSetting: View {
         }
     }
 
-    private var showsCard: Bool {
+    private var showsHelperControls: Bool {
         let macOS27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
         return ProcessInfo.processInfo.isOperatingSystemAtLeast(macOS27) || sawDirectSwitchFailure ||
             (status.map { $0 != .absent } ?? LoginFocusHelper.hasInstalledFiles)
     }
 
     var body: some View {
-        Group {
-            if showsCard {
-                Card {
-                    row
-                    Text(tx("On macOS 27, enable this so the login window selects the account you chose.",
-                            "En macOS 27, actívalo para que la ventana de inicio de sesión marque la cuenta que elegiste."))
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
-                    Text(tx("Once per Mac, for every account.", "Una vez por Mac, para todas las cuentas."))
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 12)
-                }
+        Card {
+            if showsHelperControls {
+                row
+                Text(tx("On macOS 27, enable this so the login window selects the account you chose.",
+                        "En macOS 27, actívalo para que la ventana de inicio de sesión marque la cuenta que elegiste."))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                Text(tx("Once per Mac, for every account.", "Una vez por Mac, para todas las cuentas."))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+            } else {
+                Text(tx("On this version of macOS, Cala can switch directly to the account you choose without a helper.",
+                        "En esta versión de macOS, Cala puede cambiar directamente a la cuenta que elijas sin ayudante."))
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
             }
         }
         .onAppear { refresh() }
