@@ -634,10 +634,10 @@ class Callout {
       delete this.node.dataset.shown;
     }
     this.node.hidden = false;
-    this.place(anchor,current.row,current.side?.(),current.below);
+    this.place(anchor,current.row,current.side?.(),current.below,current.top?.());
     if (!this.node.dataset.shown) requestAnimationFrame(() => { if (!this.node.hidden) this.node.dataset.shown = ''; });
   }
-  place(anchor,row,side,preferBelow = false) {
+  place(anchor,row,side,preferBelow = false,topInset) {
     const field = this.field(), host = this.host.getBoundingClientRect(), a = anchor.getBoundingClientRect();
     const w = this.node.offsetWidth, h = this.node.offsetHeight, {gap,inset} = calloutTiming;
     this.node.toggleAttribute('data-side',Boolean(side));
@@ -661,7 +661,7 @@ class Callout {
     // the stage instead, so the tail still lands on it. Vertically the callout always stays inside the screen.
     const across = anchor.closest?.('.native-bar') ? host : field;
     left = Math.max(across.left + inset,Math.min(across.right - inset - w,left));
-    top = Math.max(field.top + inset,Math.min(field.bottom - inset - h,top));
+    top = topInset === undefined ? Math.max(field.top + inset,Math.min(field.bottom - inset - h,top)) : field.top + topInset;
     this.node.toggleAttribute('data-below',below);
     this.node.style.left = left - host.left + 'px';
     this.node.style.top = top - host.top + 'px';
@@ -1070,10 +1070,11 @@ class Display {
         return window.frame;
       }
       // Phones: Zones shows one wide Documents window and a strip of Notes above it (v12 fix round #12).
-      if (this.name === 'zones' && this.small && !window.frame) {
+      if (this.name === 'zones' && (this.small || phoneLayout.matches) && !window.frame) {
         const W = this.root.clientWidth, H = this.root.clientHeight - 48, width = W - 16;
-        if (window.id === 'notes') return {left:8,top:10,width,height:Math.round(H*.5)};
-        const top = Math.round(H*.28);
+        const notesTop = phoneLayout.matches ? 88 : 10;
+        if (window.id === 'notes') return {left:8,top:notesTop,width,height:Math.round(H*.5)};
+        const top = Math.max(notesTop + 44,Math.round(H*.28));
         return {left:8,top,width,height:Math.max(120,Math.min(Math.round(width*.62),H-top-10))};
       }
       const compact = this.small && phoneLayout.matches && compactFeaturePlaces[this.name]?.[window.id];
@@ -1344,7 +1345,8 @@ class Display {
     // Preview.swift:244–245 on the depicted display, thumbnail × s; the 28 px header stays 1:1.
     const n = Math.max(1,list.length), scale = this.depictScale();
     let width = Math.min(this.previewWidth ?? uiSizes.previewWidth,Math.max(1,(uiSizes.displayW - 16) / n - 16)) * scale;
-    if (this.small) width = Math.min(width,(this.root.clientWidth - 16) / n - 16);
+    const scrollable = this.name === 'themes' && phoneLayout.matches;
+    if (this.small && !scrollable) width = Math.min(width,(this.root.clientWidth - 16) / n - 16);
     panel.style.setProperty('--thumb-width',width + 'px');
     panel.innerHTML = list.length ? list.map(window => `<div class="peek-card" data-peek="${window.id}" role="group" tabindex="0" aria-label="${this.windowTitle(window)}">
       <div class="peek-title">${appImage(window.app)}<span class="grow ellipsis">${this.windowTitle(window)}</span>
@@ -1354,7 +1356,7 @@ class Display {
     panel.hidden = false;
     if (this.name === 'taskbar' && id === 'browser') this.outcome();
     this.updateHint();
-    this.positionPanel(panel,anchor,list.length ? (width+16)*list.length : panel.offsetWidth);
+    this.positionPanel(panel,anchor,list.length && !scrollable ? (width+16)*list.length : panel.offsetWidth);
   }
   windowTitle(window,raw = false) {
     const keys = {studio:'v12.content.safari1.title',library:'v12.content.safari2.title',console:'v12.content.terminal.title',previewDoc:'v12.content.preview.title'};
@@ -1891,6 +1893,8 @@ class Display {
     }
   }
   out(event) {
+    // A finger leaving the Setup preview can be the start of a native scroll.
+    if (event.pointerType === 'touch' && this.name === 'themes' && phoneLayout.matches) return;
     const leave = selector => {
       const node = event.target.closest(selector);
       return node && !node.contains(event.relatedTarget) ? node : null;
@@ -2520,7 +2524,13 @@ const themePopover = document.querySelector('#setup-theme-popover'), themeButton
 themeButton.addEventListener('click',() => { themePopover.hidden = !themePopover.hidden; themeButton.setAttribute('aria-expanded',String(!themePopover.hidden)); });
 // Like an NSPopover: Esc or a click outside closes it.
 const closeThemePopover = (focus = false) => { if (themePopover.hidden) return; themePopover.hidden = true; themeButton.setAttribute('aria-expanded','false'); if (focus) themeButton.focus({preventScroll:true}); };
-document.addEventListener('pointerdown',event => { if (!themePopover.contains(event.target) && !themeButton.contains(event.target)) closeThemePopover(); });
+const closeThemePopoverOutside = event => {
+  // Closing the inline picker can move a phone's target while the finger is still down.
+  if (phoneLayout.matches !== (event.type === 'click')) return;
+  if (!themePopover.contains(event.target) && !themeButton.contains(event.target)) closeThemePopover();
+};
+document.addEventListener('pointerdown',closeThemePopoverOutside);
+document.addEventListener('click',closeThemePopoverOutside);
 document.addEventListener('keydown',event => { if (event.key === 'Escape' && !themePopover.hidden) { event.preventDefault(); closeThemePopover(themePopover.contains(document.activeElement)); } });
 const resetDialog = document.querySelector('#setup-reset-dialog');
 document.querySelector('#setup-reset').addEventListener('click',() => resetDialog.showModal());
@@ -3207,7 +3217,8 @@ const chapterDone=new Set();
 const chapterPrompts={
   taskbar:()=>({title:coarse.matches?t('v12.holdSafari'):t('v11.trySafari'),anchor:()=>displays.taskbar.nativeBar.querySelector('.bar-app[data-app=browser]')}),
   switcher:()=>({title:t('v11.promptOptionTab'),anchor:()=>document.querySelector('.feature-switcher .switch-keys'),glyph:icon('grid')}),
-  zones:()=>({title:coarse.matches?t('v11.promptZonesTouch'):t('v11.promptZones'),anchor:()=>displays.zones.windowNodes.get('files')?.querySelector('.sample-title'),glyph:icon('layers')})
+  zones:()=>({title:coarse.matches?t('v11.promptZonesTouch'):t('v11.promptZones'),anchor:()=>displays.zones.windowNodes.get('files')?.querySelector('.sample-title'),
+    glyph:icon('layers'),top:()=>phoneLayout.matches ? 12 : undefined})
 };
 const keycapFigure=document.querySelector('.feature-switcher figure');
 const switcherCallout=new Callout(keycapFigure);
@@ -3228,7 +3239,7 @@ coarse.addEventListener('change',refreshFeatureLabels);
 function prepareChapter(name) {
   const scene=displays[name];
   // Desktop: Notes rests snapped to the left half. Phones keep it as a strip above a wide Documents (v12 fix round #12).
-  if (name==='zones' && !scene.small) {
+  if (name==='zones' && !scene.small && !phoneLayout.matches) {
     const notes=scene.windows.find(w=>w.id==='notes');
     notes.snapFrame=[0,0,.5,1];
     const frame=scene.zoneFrame(notes.snapFrame);

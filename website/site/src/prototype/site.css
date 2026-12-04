@@ -1387,6 +1387,7 @@
     .widget-grid .tile-face .face-reading { font-size:13px; }
     .widget-grid .tile-name { font-size:14px; overflow-wrap:anywhere; }
     .widget-grid .tile-summary { font-size:13px; }
+    .widget-grid :is(.tile-join,.face-language) { font-size:12px; }
     .widget-filter { display:flex; gap:4px; margin-bottom:18px; }
     .widget-filter button { min-height:44px; padding-inline:10px; }
   }
@@ -1529,23 +1530,30 @@
 
     .features-wrap .v9-chapter .chapter-copy { gap:16px; }
     .features-wrap .chapter-demo { min-height:44px; }
-    .features-wrap .display[data-scene=taskbar] { height:clamp(350px,95vw,440px); }
-    .features-wrap .display[data-scene=zones] { height:clamp(390px,102vw,460px); }
+    .features-wrap .display[data-scene=taskbar] { height:clamp(440px,105vw,520px); }
+    .features-wrap .display[data-scene=switcher] { height:clamp(490px,105vw,540px); }
+    .features-wrap .display[data-scene=zones] { height:clamp(440px,108vw,500px); }
+    .features-wrap .desktop-windows .sample-title { font-size:12px; }
+    .features-wrap .cala-callout[data-compact] .callout-text strong { white-space:normal; }
+    .feature-zones .cala-callout[data-kind=prompt] .callout-tail { display:none; }
 
-    .setup-grid { --setup-preview-height:clamp(158px,28svh,236px); display:flex; flex-direction:column; align-items:stretch; gap:14px; reading-flow:flex-visual; }
-    .setup-stage { order:-1; position:sticky; top:0; z-index:21; padding-block:8px 10px; background:var(--bg); }
-    .setup-stage .display { height:var(--setup-preview-height); }
-    :is(.feature-taskbar,.setup-stage) .cala-callout[data-compact] .callout-text strong { white-space:normal; }
+    .setup-grid { grid-template-rows:auto minmax(0,1fr); align-items:stretch; gap:14px; height:clamp(350px,calc(100svh - 32px),720px); reading-flow:grid-rows; }
+    .setup-stage { grid-row:1; }
+    .setup-stage .display { height:clamp(205px,35svh,275px); }
+    .setup-stage .preview-panel { bottom:calc(var(--bar-height) + 4px); max-width:calc(100% - 16px); max-height:calc(100% - var(--bar-height) - 8px); overflow-x:auto; overscroll-behavior-x:contain; }
+    .setup-stage .preview-panel::after { content:none; }
+    .setup-stage .peek-card { flex:none; }
+    .setup-stage .cala-callout[data-compact] .callout-text strong { white-space:normal; }
     .setup-under { flex-wrap:wrap; gap:6px 12px; margin-top:8px; }
-    .setup-card { padding:14px; }
+    .setup-card { grid-row:2; min-width:0; min-height:0; padding:14px; overflow-y:auto; }
     .setup-row { padding:12px; gap:10px; }
     .setup-label strong { font-size:14px; }
     .setup-label small { font-size:13px; }
     .setup-slider { height:auto; }
     .setup-row input[type=range], .setup-row > .native-button { min-height:28px; }
     .setup-slider input[type=range] { background:transparent; }
-    .setup-card :is(input,button) { scroll-margin-top:calc(var(--setup-preview-height) + 120px); }
-    .setup-popover { position:static; padding:0; }
+    .setup-popover { position:static; min-width:0; padding:0; }
+    .setup-popover:not([hidden]) .theme-picker { width:min(100%,350px); }
   }
   @media (max-width:480px) {
     :is(.feature-taskbar,.setup-stage) .bar-trailing > :is([data-face=wifi],[data-face=volume],[data-face=battery]) { display:none; }
