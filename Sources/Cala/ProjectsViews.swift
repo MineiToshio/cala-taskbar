@@ -95,6 +95,8 @@ private extension ProjectCheck {
 
 struct ProjectsPane: View {
     let availableHeight: CGFloat
+    let fitAfterInteraction: () -> Void
+    let didMeasure: () -> Void
 
     private enum Tab: CaseIterable, Hashable {
         case activity, repositories
@@ -107,8 +109,7 @@ struct ProjectsPane: View {
     @State private var tab = Tab.activity
     @State private var expanded: String?
     @State private var dismissedReviews = false
-    @State private var contentHeight: CGFloat = 50
-    @State private var chromeHeight: CGFloat = 90
+    @State private var contentHeight: CGFloat?
     @State private var notice: String?
     @State private var undoID: String?
     @State private var localClones: [String: String] = [:]
@@ -129,13 +130,10 @@ struct ProjectsPane: View {
         TimelineView(.periodic(from: .now, by: 15)) { context in
             let now = max(context.date, Date())
             let snapshot = service.snapshot
-            VStack(alignment: .leading, spacing: 10) {
+            ProjectsPaneLayout(maxHeight: availableHeight, contentHeight: contentHeight ?? 50) {
                 VStack(alignment: .leading, spacing: 10) {
                     header(now: now)
                     selector
-                }
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
-                    chromeHeight = height
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -148,29 +146,33 @@ struct ProjectsPane: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
                 }
-                .frame(height: min(max(1, contentHeight), max(48, availableHeight - chromeHeight - (notice == nil ? 42 : 82))))
-                if let notice {
-                    HStack(spacing: 6) {
-                        Text(notice).font(.system(size: 11)).flyoutSecondary()
-                        Spacer(minLength: 0)
-                        if let undoID, snapshot.snoozed.contains(where: { $0.id == undoID }) {
-                            action(tx("Undo", "Deshacer"), "arrow.uturn.backward", primary: true) {
-                                restoreReview(undoID)
+                VStack(alignment: .leading, spacing: 10) {
+                    if let notice {
+                        HStack(spacing: 6) {
+                            Text(notice).font(.system(size: 11)).flyoutSecondary()
+                            Spacer(minLength: 0)
+                            if let undoID, snapshot.snoozed.contains(where: { $0.id == undoID }) {
+                                action(tx("Undo", "Deshacer"), "arrow.uturn.backward", primary: true) {
+                                    restoreReview(undoID)
+                                }
+                            }
+                            headerButton("xmark", title: tx("Dismiss", "Cerrar")) {
+                                self.notice = nil
+                                undoID = nil
                             }
                         }
-                        headerButton("xmark", title: tx("Dismiss", "Cerrar")) {
-                            self.notice = nil
-                            undoID = nil
-                        }
+                        .padding(6)
+                        .background(card, in: RoundedRectangle(cornerRadius: 8))
+                        .accessibilityElement(children: .contain)
                     }
-                    .padding(6)
-                    .background(card, in: RoundedRectangle(cornerRadius: 8))
-                    .accessibilityElement(children: .contain)
+                    footer(now: now)
                 }
-                footer(now: now)
             }
         }
         .onAppear { service.panelOpened() }
+        .onChange(of: contentHeight != nil) { _, measured in
+            if measured { didMeasure() }
+        }
         .task(id: tab) {
             guard tab == .repositories, !checkedClones else { return }
             let clones = await service.localClones()
@@ -205,10 +207,8 @@ struct ProjectsPane: View {
         HStack(spacing: 2) {
             ForEach(Tab.allCases, id: \.self) { choice in
                 let selected = tab == choice
-                Button {
-                    tab = choice
-                    expanded = nil
-                } label: {
+                let select = { selectTab(choice) }
+                Button(action: select) {
                     Text(choice.title)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(selected ? Color.primary : secondary)
@@ -225,6 +225,12 @@ struct ProjectsPane: View {
         .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(line, lineWidth: 1))
         .accessibilityElement(children: .contain)
+    }
+
+    private func selectTab(_ choice: Tab) {
+        fitAfterInteraction()
+        tab = choice
+        expanded = nil
     }
 
     private func headerButton(_ symbol: String, title: String, action: @escaping () -> Void) -> some View {
@@ -672,8 +678,7 @@ struct ProjectsPane: View {
                 Text(title).font(.system(size: 13, weight: .semibold))
                 if let subtitle { Text(subtitle).font(.system(size: 11)).foregroundStyle(secondary) }
                 textAction(tx("View Repos", "Ver Repos"), "arrow.right") {
-                    tab = .repositories
-                    expanded = nil
+                    selectTab(.repositories)
                 }
                 .padding(.leading, -6)
             }
@@ -838,6 +843,35 @@ struct ProjectsPane: View {
     private func open(_ url: URL) {
         NSWorkspace.shared.open(url)
         NotificationCenter.default.post(name: .flyoutHide, object: nil)
+    }
+}
+
+/// Reserve the header and footer (including any notice) before proposing a height to the scroll view.
+private struct ProjectsPaneLayout: Layout {
+    let maxHeight: CGFloat
+    let contentHeight: CGFloat
+    private let spacing: CGFloat = 10
+
+    private func sizes(width: CGFloat?, subviews: Subviews) -> [CGSize] {
+        let proposal = ProposedViewSize(width: width, height: nil)
+        let header = subviews[0].sizeThatFits(proposal)
+        let footer = subviews[2].sizeThatFits(proposal)
+        let room = max(0, maxHeight - header.height - footer.height - 2 * spacing)
+        let scrollHeight = min(max(1, contentHeight), room)
+        return [header, subviews[1].sizeThatFits(ProposedViewSize(width: width, height: scrollHeight)), footer]
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = sizes(width: proposal.width, subviews: subviews)
+        return CGSize(width: sizes.map(\.width).max() ?? 0, height: sizes.reduce(2 * spacing) { $0 + $1.height })
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for (subview, size) in zip(subviews, sizes(width: bounds.width, subviews: subviews)) {
+            subview.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading, proposal: ProposedViewSize(size))
+            y += size.height + spacing
+        }
     }
 }
 

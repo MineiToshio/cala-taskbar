@@ -36,7 +36,7 @@ extension NSMenu {
         // With no positioning item, AppKit anchors the top of the menu at this point.
         // Convert back through the window so flipped and unflipped views use the same screen-space geometry.
         let point = view.convert(window.convertPoint(fromScreen: NSPoint(x: x, y: top)), from: nil)
-        MenuTracking.withMenu(self, origin: origin, event: event, sourceWasKey: window.isKeyWindow) { probe in
+        MenuTracking.withMenu(self, origin: origin, event: event, sourceWindow: window) { probe in
             let previousDelegate = delegate
             delegate = probe
             defer { delegate = previousDelegate }

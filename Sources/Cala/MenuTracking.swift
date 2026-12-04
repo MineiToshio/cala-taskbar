@@ -510,7 +510,9 @@ enum MenuOrigin: String, CaseIterable {
 }
 
 enum MenuTracking {
+    static let didBegin = Notification.Name("local.cala.menuTrackingDidBegin")
     static let didEnd = Notification.Name("local.cala.menuTrackingDidEnd")
+    static let willRunAction = Notification.Name("local.cala.menuTrackingWillRunAction")
     private static let logger = Logger(subsystem: "local.cala", category: "MenuTracking")
     // The attention poll reads depth off-main. Sessions and native menu notifications are main-thread only.
     private static let depth = OSAllocatedUnfairLock(initialState: 0)
@@ -548,6 +550,7 @@ enum MenuTracking {
     }
 
     private static let registered = NSMapTable<NSMenu, Registration>.weakToStrongObjects()
+    private static let sourceWindows = NSMapTable<NSMenu, NSWindow>.weakToWeakObjects()
     private static var sessionObserver: UUID?
     private static var notificationObservers: [NSObjectProtocol] = []
     private static var stack: [Tracking] = []
@@ -564,6 +567,14 @@ enum MenuTracking {
             },
             center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { note in
                 if let menu = note.object as? NSMenu { endNative(menu) }
+            },
+            center.addObserver(forName: NSMenu.willSendActionNotification, object: nil, queue: nil) { note in
+                guard let menu = note.object as? NSMenu else { return }
+                // A submenu belongs to its root. AppKit can send the action after tracking ends.
+                var root = menu
+                while let parent = root.supermenu { root = parent }
+                guard let window = sourceWindows.object(forKey: root) else { return }
+                center.post(name: willRunAction, object: window)
             }
         ]
         sessionObserver = SessionActivity.shared.observe { active in
@@ -593,9 +604,11 @@ enum MenuTracking {
         // A registered Zones submenu gets its own probe. Other submenus belong to their root's loop.
         guard registration != nil || menu.supermenu == nil else { return }
         let event = registration?.event ?? NSApp?.currentEvent
+        let sourceWindow = event?.window ?? (registration == nil ? NSApp?.keyWindow : nil)
         let probe = begin(origin: (registration?.origin ?? .swiftui).rawValue, menu: menu, event: event,
                           eventTime: event?.timestamp ?? ProcessInfo.processInfo.systemUptime,
-                          wasActive: NSApp?.isActive ?? false, sourceWasKey: event?.window?.isKeyWindow ?? false, native: true)
+                          wasActive: NSApp?.isActive ?? false, sourceWasKey: sourceWindow?.isKeyWindow ?? false,
+                          sourceWindow: sourceWindow, native: true)
         probe.menuWillOpen(menu)
     }
 
@@ -618,11 +631,12 @@ enum MenuTracking {
         isTracking || lastInterval?.contains(timestamp) == true
     }
 
-    static func withMenu(_ menu: NSMenu, origin: MenuOrigin, event: NSEvent?, sourceWasKey: Bool,
+    static func withMenu(_ menu: NSMenu, origin: MenuOrigin, event: NSEvent?, sourceWindow: NSWindow,
                          _ popup: (MenuProbe) -> Void) {
         let session = begin(origin: origin.rawValue, menu: menu, event: event,
                             eventTime: event?.timestamp ?? ProcessInfo.processInfo.systemUptime,
-                            wasActive: NSApp.isActive, sourceWasKey: sourceWasKey, native: false)
+                            wasActive: NSApp.isActive, sourceWasKey: sourceWindow.isKeyWindow,
+                            sourceWindow: sourceWindow, native: false)
         defer { end(session) }
         popup(session)
     }
@@ -636,14 +650,20 @@ enum MenuTracking {
     }
 
     private static func begin(origin: String, menu: NSMenu?, event: NSEvent?, eventTime: TimeInterval,
-                              wasActive: Bool, sourceWasKey: Bool, native: Bool) -> MenuProbe {
+                              wasActive: Bool, sourceWasKey: Bool, sourceWindow: NSWindow? = nil,
+                              native: Bool) -> MenuProbe {
         let session = MenuProbe(eventTime: eventTime, event: event, menu: menu)
+        if let menu {
+            if let sourceWindow { sourceWindows.setObject(sourceWindow, forKey: menu) }
+            else { sourceWindows.removeObject(forKey: menu) }
+        }
         let tracking = Tracking(probe: session, origin: origin,
                                 start: ProcessInfo.processInfo.systemUptime, wasActive: wasActive,
                                 sourceWasKey: sourceWasKey, observers: session.observe(), native: native)
         currentProbe?.setCurrent(false)
         stack.append(tracking)
-        depth.withLock { $0 += 1 }
+        let outermost = depth.withLock { $0 += 1; return $0 == 1 }
+        if outermost { NotificationCenter.default.post(name: didBegin, object: nil) }
         return session
     }
 
