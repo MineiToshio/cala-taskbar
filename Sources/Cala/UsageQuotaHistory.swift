@@ -89,6 +89,11 @@ private struct QuotaCursor: Codable {
     var regressed = false
     var carry = 0.0
 
+    var liveSegmentHighWater: QuotaHistorySnapshot.SegmentHighWater? {
+        guard let cycle, let previous, previous.attribution == .live else { return nil }
+        return .init(cycle: cycle, through: previous.date, used: highWater)
+    }
+
     mutating func ingest(_ observation: QuotaObservation, across boundaries: [QuotaBoundary]) -> QuotaHistoryChange {
         let prior = previous
         var result = QuotaHistoryChange()
@@ -465,16 +470,18 @@ final class UsageQuotaHistory {
             prune(now: clock())
             let cutoff = clock().addingTimeInterval(-Self.retention)
             var overlay = [Int: QuotaShard]()
-            var liveHighWater: [QuotaSeries: QuotaHistorySnapshot.SegmentHighWater] = [:]
+            var liveHighWater: [QuotaSeries: [QuotaHistorySnapshot.SegmentHighWater]] = [:]
             for track in tracks.values {
                 var cursor = track.cursor
+                // Keep the exact segment maximum at each step, even when readings share a bucket.
+                var checkpoints: [QuotaHistorySnapshot.SegmentHighWater] = []
+                if let maximum = cursor.liveSegmentHighWater { checkpoints.append(maximum) }
                 for reading in track.tail {
                     let change = cursor.ingest(reading, across: track.boundaries)
                     apply(change, imported: false, to: &overlay, over: shards, earliest: cutoff)
+                    if let maximum = cursor.liveSegmentHighWater { checkpoints.append(maximum) }
                 }
-                if let cycle = cursor.cycle, let previous = cursor.previous, previous.attribution == .live {
-                    liveHighWater[track.series] = .init(cycle: cycle, through: previous.date, used: cursor.highWater)
-                }
+                liveHighWater[track.series] = checkpoints
             }
             var buckets: [QuotaBucket] = []
             var gaps: [QuotaGap] = []

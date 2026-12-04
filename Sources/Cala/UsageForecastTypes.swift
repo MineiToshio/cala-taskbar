@@ -215,10 +215,10 @@ struct QuotaHistorySnapshot: Sendable {
     private let rows: [QuotaSeries: [QuotaBucket]]
     private let gapsBySeries: [QuotaSeries: [QuotaGap]]
     private let samples: [QuotaSeries: [(QuotaCycle, QuotaBucketSample)]]
-    private let liveHighWater: [QuotaSeries: SegmentHighWater]
+    private let liveHighWater: [QuotaSeries: [SegmentHighWater]]
     let series: Set<QuotaSeries>
 
-    init(buckets: [QuotaBucket] = [], gaps: [QuotaGap] = [], liveHighWater: [QuotaSeries: SegmentHighWater] = [:]) {
+    init(buckets: [QuotaBucket] = [], gaps: [QuotaGap] = [], liveHighWater: [QuotaSeries: [SegmentHighWater]] = [:]) {
         self.liveHighWater = liveHighWater
         rows = Dictionary(grouping: buckets, by: \.series).mapValues {
             $0.sorted { ($0.start, $0.cycle.segmentStart) < ($1.start, $1.cycle.segmentStart) }
@@ -247,9 +247,10 @@ struct QuotaHistorySnapshot: Sendable {
         return end > 0 ? values[end - 1] : nil
     }
 
-    /// A cursor may include readings newer than the forecast origin.
+    /// Use the confirmed cursor or the last state in the reorder buffer through this reading.
     func highWater(for series: QuotaSeries, in cycle: QuotaCycle, atOrBefore date: Date) -> Double? {
-        guard let maximum = liveHighWater[series], maximum.cycle == cycle, maximum.through <= date else { return nil }
+        guard let maximum = liveHighWater[series]?.last(where: { $0.through <= date }),
+              maximum.cycle == cycle else { return nil }
         return maximum.used
     }
 
