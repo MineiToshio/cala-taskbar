@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Effective 4 December 2026.
+Effective 3 December 2026.
 
 PandaTrack is the data controller for the Cala app and website. Contact us at [hello@pandatrack.app](mailto:hello@pandatrack.app).
 

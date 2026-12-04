@@ -1,6 +1,6 @@
 # Política de privacidad
 
-Vigente desde el 4 de diciembre de 2026.
+Vigente desde el 3 de diciembre de 2026.
 
 PandaTrack es el responsable del tratamiento de datos de la app y el sitio web de Cala. Puedes escribirnos a [hello@pandatrack.app](mailto:hello@pandatrack.app).
 
