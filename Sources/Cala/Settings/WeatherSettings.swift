@@ -48,9 +48,10 @@ struct WeatherSettingsPane: View {
                     Text(tx("Automatic (this Mac)", "Automática (este Mac)")).tag(WeatherLocationMode.automatic)
                     Text(tx("Choose a city", "Elegir una ciudad")).tag(WeatherLocationMode.manual)
                 }
-                .labelsHidden().pickerStyle(.segmented)
+                .labelsHidden().pickerStyle(.segmented).frame(width: 300)
             }
-            if setupHint != nil || service.place != nil || service.locating || service.locationIssue != nil || locationMode == .manual {
+            if setupHint != nil || service.place != nil || service.locating || service.waitingForLocationPermission ||
+                service.locationIssue != nil || locationMode == .manual {
                 RowDivider()
                 locationDetails.padding(16)
             }
@@ -73,10 +74,12 @@ struct WeatherSettingsPane: View {
                 Text(tx("Forecast for \(name)", "Pronóstico para \(name)")).fontWeight(.medium)
             }
             if let issue = service.locationIssue {
-                Text(issue.message(fallback: service.place)).foregroundStyle(.secondary)
+                Text(issue.message(fallback: service.place, inSettings: true)).foregroundStyle(.secondary)
                 Button(tx("Open Location Services…", "Abrir Localización…")) {
                     PermissionCenter.shared.openSettings(.location)
                 }
+            } else if service.waitingForLocationPermission {
+                Text(tx("Waiting for Location permission…", "Esperando el permiso de ubicación…")).foregroundStyle(.secondary)
             } else if service.locating {
                 Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…")).foregroundStyle(.secondary)
             }

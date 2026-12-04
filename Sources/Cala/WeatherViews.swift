@@ -18,7 +18,7 @@ extension WeatherPlace {
 }
 
 extension WeatherService.LocationIssue {
-    func message(fallback: WeatherPlace?) -> String {
+    func message(fallback: WeatherPlace?, inSettings: Bool = false) -> String {
         let reason = switch self {
         case .denied: tx("Location access is off.", "El acceso a la ubicación está desactivado.")
         case .unavailable: tx("Couldn’t find your location.", "No se pudo obtener tu ubicación.")
@@ -27,7 +27,10 @@ extension WeatherService.LocationIssue {
         if let name = fallback?.displayName {
             return reason + " " + tx("Using \(name) for the forecast.", "Se usa \(name) para el pronóstico.")
         }
-        return reason + " " + tx("Choose a city in Weather settings.", "Elige una ciudad en los ajustes de Clima.")
+        let hint = inSettings
+            ? tx("Switch to Choose a city to pick one.", "Cambia a Elegir una ciudad para seleccionar una.")
+            : tx("Choose a city in Weather settings.", "Elige una ciudad en los ajustes de Clima.")
+        return reason + " " + hint
     }
 }
 
@@ -100,6 +103,9 @@ struct WeatherPane: View {
                 Row(icon: "location", title: tx("Open Location Services…", "Abrir Localización…")) {
                     PermissionCenter.shared.openSettings(.location)
                 }
+            } else if service.waitingForLocationPermission {
+                Text(tx("Waiting for Location permission…", "Esperando el permiso de ubicación…"))
+                    .font(.caption).flyoutSecondary()
             } else if service.locating && service.place == nil {
                 Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…"))
                     .font(.caption).flyoutSecondary()
@@ -113,8 +119,10 @@ struct WeatherPane: View {
                     Link(tx("Weather data: Open-Meteo", "Datos: Open-Meteo"), destination: URL(string: "https://open-meteo.com/")!)
                     Text("·")
                     Link("CC BY 4.0", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
-                    Text("·")
-                    Link(tx("Places: GeoNames", "Ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
+                    if store.config.weatherLocationMode == .manual {
+                        Text("·")
+                        Link(tx("Places: GeoNames", "Ciudades: GeoNames"), destination: URL(string: "https://www.geonames.org/")!)
+                    }
                 }
                 .font(.caption2).flyoutSecondary()
             }
