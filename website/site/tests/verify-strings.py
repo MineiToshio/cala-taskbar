@@ -70,8 +70,9 @@ weather_copy = set(weather_faq) | {
     'v9.widget.weather.name', 'v9.widget.weather.benefit', 'v9.widget.weather.needs',
 } | {
     'native.weather' + suffix for suffix in (
-        'City', 'C', 'F', 'Unit', 'Sample', 'Min', 'Max', 'Yesterday', 'Today',
-        'Cloudy', 'Clear', 'Rain', 'Settings', 'Credits',
+        'City', 'C', 'F', 'CLabel', 'FLabel', 'Unit', 'Min', 'Max', 'Today', 'Cloudy', 'Clear', 'PartlyCloudy',
+        'Rain', 'Condition', 'FeelsLike', 'Hourly', 'Daily', 'Precipitation', 'UV',
+        'UVVeryHigh', 'Humidity', 'Wind', 'CloudCover', 'South', 'SouthLabel', 'WindValue', 'KMH', 'MPH', 'Settings',
     )
 }
 changed = {

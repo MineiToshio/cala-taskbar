@@ -35,9 +35,9 @@ const row = (symbol, title, sub = '', action = '', value = '', end = '', disable
 const toggle = (title, checked, id) => `<button type="button" class="native-toggle" role="switch" aria-label="${a(title)}" aria-checked="${checked}" data-action="toggle" data-value="${id}"></button>`;
 const slider = (key, value, first, last, max = 100, step = 1) =>
   `<div class="native-slider">${icon(first)}<input type="range" aria-label="${a(key)}" data-range="${key}" min="0" max="${max}" step="${step}" value="${value}" style="--fill:${value / max * 100}%">${icon(last)}</div>`;
-const segments = (group, choices, active, blue = false) =>
+const segments = (group, choices, active, blue = false, names = {}) =>
   `<div class="native-segments" ${blue ? 'data-blue' : ''}>${choices.map(value =>
-    `<button type="button" data-action="segment" data-value="${group}:${value}" aria-pressed="${active === value}">${a(value)}</button>`).join('')}</div>`;
+    `<button type="button" data-action="segment" data-value="${group}:${value}" aria-pressed="${active === value}"${names[value] ? ` aria-label="${a(names[value])}"` : ''}>${a(value)}</button>`).join('')}</div>`;
 const check = icon('check', 'icon native-check');
 const divider = '<hr>';
 
@@ -47,7 +47,7 @@ const widgets = [
   ['projects','code',380], ['mail','envelope',380], ['tasks','checklist',380], ['battery','battery',316],
   ['keyboard','keyboard',316], ['bluetooth','bluetooth',316], ['brightness','sun',316],
   ['user','person',316], ['downloads','download-circle',316], ['trash','trash',316],
-  ['weather','weather-cloud',304], ['calendar','calendar',380], ['join','video',380]
+  ['weather','weather-cloud',336], ['calendar','calendar',380], ['join','video',380]
 ];
 const widgetById = Object.fromEntries(widgets.map(widget => [widget[0],widget]));
 const widgetName = id => caption('widget.' + id + '.name');
@@ -268,33 +268,125 @@ function calendarPanel(scene) {
     (offset ? row('refresh',a('backToday'),'','month','reset') : '') + foot('gear','notificationSettings');
 }
 
-const weatherCurrent = ['Cloudy', 'weather-cloud', 21];
-const weatherForecast = [
-  ['Cloudy', 'weather-cloud', 17, 21],
-  ['Cloudy', 'weather-cloud', 18, 23],
-  ['Clear', 'sun', 18, 24],
-  ['Clear', 'sun', 19, 25],
-  ['Cloudy', 'weather-cloud', 19, 23],
-  ['Rain', 'weather-rain', 18, 22],
-  ['Cloudy', 'weather-cloud', 18, 23]
+const weatherCurrent = {condition:'Cloudy', temperature:27, feelsLike:30, uv:8, humidity:75, wind:13, clouds:80};
+const weatherHourMs = 3_600_000;
+const weatherDayMs = 24 * weatherHourMs;
+const weatherHourlyConditions = [
+  ['Cloudy', 27],
+  ['PartlyCloudy', 28],
+  ['Clear', 28],
+  ['PartlyCloudy', 28],
+  ['Cloudy', 27],
+  ['Cloudy', 26]
 ];
-function weatherTemperature(celsius, unit) {
-  return Math.round(unit === 'weatherF' ? celsius * 9 / 5 + 32 : celsius) + app(unit);
+// Each array gives the hourly precipitation chance in six four-hour blocks of the Lima day.
+const weatherForecast = [
+  ['Cloudy', [5,5,3,5,2,5], 25, 28],
+  ['PartlyCloudy', [3,2,1,0,1,2], 24, 29],
+  ['Clear', [0,0,0,0,0,0], 24, 30],
+  ['PartlyCloudy', [4,5,2,0,2,3], 25, 29],
+  ['Cloudy', [8,7,5,6,10,12], 24, 28],
+  ['Cloudy', [12,14,13,16,19,17], 23, 27],
+  ['Rain', [48,52,48,50,55,58], 23, 26]
+];
+const weatherGlyphs = {Clear:'sun', PartlyCloudy:'weather-partly-cloudy', Cloudy:'weather-overcast', Rain:'weather-rain'};
+const weatherNightGlyphs = {Clear:'weather-moon', PartlyCloudy:'weather-partly-cloudy-night'};
+const weatherIcon = (condition, {announce = false, night = false} = {}) => {
+  const glyph = (night && weatherNightGlyphs[condition]) || weatherGlyphs[condition];
+  if (!announce) return icon(glyph,'icon weather-icon');
+  return `<svg class="icon weather-icon" role="img" aria-label="${a('weather' + condition)}"><use href="#i-${glyph}"/></svg>`;
+};
+const weatherTemperature = (celsius, unit, compact = false) =>
+  Math.round(unit === 'weatherF' ? celsius * 9 / 5 + 32 : celsius) + (compact ? '°' : app(unit));
+const weatherPercent = value => esc(new Intl.NumberFormat(replicaLocale(),{style:'percent'}).format(value / 100));
+const weatherPrecipitation = value =>
+  `<span class="weather-precip">${icon('weather-umbrella')}${weatherPercent(value)}</span>`;
+
+function weatherForecastRows(unit) {
+  const temp = value => weatherTemperature(value,unit,true);
+  const weekLow = Math.min(...weatherForecast.map(([, , min]) => min));
+  const weekHigh = Math.max(...weatherForecast.map(([, , , max]) => max));
+  const rangePercent = value => (value - weekLow) / (weekHigh - weekLow) * 100;
+  const timeZone = 'America/Lima';
+  const locale = replicaLocale();
+  const hourLabel = new Intl.DateTimeFormat(locale,{hour:'numeric',timeZone});
+  const localHour = new Intl.DateTimeFormat('en',{hour:'numeric',hourCycle:'h23',timeZone});
+  const weekday = new Intl.DateTimeFormat(locale,{weekday:'long',timeZone});
+  const now = Date.now();
+  // Lima uses a fixed whole-hour UTC offset.
+  const currentHour = Math.floor(now / weatherHourMs) * weatherHourMs;
+  const today = currentHour - Number(localHour.format(currentHour)) * weatherHourMs;
+  const hourly = weatherHourlyConditions.map(([condition,tempC],i) => {
+    const time = new Date(currentHour + (i + 1) * weatherHourMs);
+    const hour = Number(localHour.format(time));
+    const day = Math.floor((time - today) / weatherDayMs);
+    const precip = weatherForecast[day][1][Math.floor(hour / 4)];
+    return `<li>
+      <time datetime="${time.toISOString()}">${esc(hourLabel.format(time))}</time>
+      ${weatherIcon(condition,{announce:true,night:hour < 6 || hour >= 18})}
+      <span class="sr-only">${a('weatherPrecipitation')}</span>${weatherPrecipitation(precip)}
+      <strong>${temp(tempC)}</strong>
+    </li>`;
+  }).join('');
+  const daily = weatherForecast.map(([condition,precipitation,min,max],i) => `
+    <tr><th scope="row">${i === 0 ? a('weatherToday') : esc(weekday.format(today + i * weatherDayMs))}</th>
+      <td>${weatherPrecipitation(Math.max(...precipitation))}</td>
+      <td>${weatherIcon(condition,{announce:true})}</td>
+      <td class="subtle weather-low">${temp(min)}</td>
+      <td><div class="native-track weather-range" aria-hidden="true" style="--start:${rangePercent(min)}%;--share:${rangePercent(max) - rangePercent(min)}%"><i></i></div></td>
+      <td class="weather-high">${temp(max)}</td></tr>`).join('');
+  return {hourly,daily};
 }
+
 function weatherPanel(scene) {
   const unit = scene.sample.weatherUnit;
-  const weekday = new Intl.DateTimeFormat(replicaLocale(), {weekday:'long',timeZone:'America/Lima'});
-  const units = `<div role="group" aria-label="${a('weatherUnit')}">${segments('weatherUnit',['weatherC','weatherF'],unit)}</div>`;
-  return head('weatherCity',units) + divider +
-    `<table class="weather-forecast" aria-label="${a('weatherSample')}">
-      <thead><tr><td></td><th scope="col">${a('weatherMin')}</th><th scope="col">${a('weatherMax')}</th></tr></thead>
-      <tbody>${weatherForecast.map(([condition,glyph,min,max],i) => {
-        const day = i < 2 ? a(i === 0 ? 'weatherYesterday' : 'weatherToday') : esc(weekday.format(Date.now() + (i - 1) * 86_400_000));
-        return `<tr><th scope="row">${icon(glyph)}${day}<span class="sr-only">, ${a('weather' + condition)}</span></th>
-          <td>${weatherTemperature(min,unit)}</td><td>${weatherTemperature(max,unit)}</td></tr>`;
-      }).join('')}</tbody>
-    </table>` + divider + foot('location','weatherSettings') +
-    `<small class="subtle">${a('weatherCredits')}</small>`;
+  const temp = (value, compact = true) => weatherTemperature(value,unit,compact);
+  const [, , low, high] = weatherForecast[0];
+  const current = weatherCurrent;
+  const fahrenheit = unit === 'weatherF';
+  const {hourly,daily} = weatherForecastRows(unit);
+  const units = `<div role="group" aria-label="${a('weatherUnit')}">${segments('weatherUnit',['weatherC','weatherF'],unit,false,{
+    weatherC:'weatherCLabel', weatherF:'weatherFLabel'
+  })}</div>`;
+  const title = (key, glyph) => `<h4 class="native-line weather-section-title">${icon(glyph)}${a(key)}</h4>`;
+  const tile = (key, glyph, value, detail = '') =>
+    `<div class="native-card"><dt class="native-line subtle">${icon(glyph)}${a(key)}</dt><dd>${value}${detail}</dd></div>`;
+  return head('weatherCity',units) +
+    `<div class="weather-current tabular">
+      <div>
+        <strong class="weather-temperature">${temp(current.temperature,false)}</strong>
+        <b class="weather-condition">${a('weather' + current.condition)}</b>
+        <div role="group" aria-label="${a('weatherMax')} ${temp(high,false)}, ${a('weatherMin')} ${temp(low,false)}">
+          <span aria-hidden="true">↑ ${temp(high)} / ↓ ${temp(low)}</span>
+        </div>
+        <div class="subtle">${label('weatherFeelsLike',{temperature:temp(current.feelsLike)})}</div>
+      </div>
+      ${weatherIcon(current.condition)}
+    </div>
+    <section class="native-card weather-section">
+      ${title('weatherHourly','clock')}
+      <ul class="weather-hours tabular" role="list">${hourly}</ul>
+    </section>
+    <section class="native-card weather-section">
+      ${title('weatherDaily','calendar')}
+      <table class="weather-forecast tabular" aria-label="${a('weatherDaily')}">
+        <colgroup><col><col class="weather-precip-col"><col class="weather-icon-col"><col class="weather-temp-col"><col class="weather-range-col"><col class="weather-temp-col"></colgroup>
+        <thead><tr><td></td><th scope="col"><span class="sr-only">${a('weatherPrecipitation')}</span></th><th scope="col"><span class="sr-only">${a('weatherCondition')}</span></th>
+          <th scope="col"><span class="sr-only">${a('weatherMin')}</span></th><td></td><th scope="col"><span class="sr-only">${a('weatherMax')}</span></th></tr></thead>
+        <tbody>${daily}</tbody>
+      </table>
+    </section>
+    <dl class="weather-tiles tabular">
+      ${tile('weatherUV','sun',current.uv + ' · ' + a('weatherUVVeryHigh'),
+        `<span class="weather-uv-scale" aria-hidden="true" style="--marker:${current.uv / 11 * 100}%"></span>`)}
+      ${tile('weatherHumidity','weather-humidity',weatherPercent(current.humidity))}
+      ${tile('weatherWind','weather-wind',fill(a('weatherWindValue'),{
+        speed:Math.round(current.wind * (fahrenheit ? 0.621371 : 1)),
+        unit:a(fahrenheit ? 'weatherMPH' : 'weatherKMH'),
+        direction:`<span aria-hidden="true">${a('weatherSouth')}</span><span class="sr-only">${a('weatherSouthLabel')}</span>`
+      }))}
+      ${tile('weatherCloudCover','weather-cloud',weatherPercent(current.clouds))}
+    </dl>` + foot('gear','weatherSettings');
 }
 
 function serverPanel(scene) {
@@ -922,7 +1014,8 @@ class Display {
     if (id === 'system') return reading('cpu','21%');
     if (id === 'disk') return reading('disk','29%');
     if (id === 'battery') return reading('battery','72%');
-    if (id === 'weather') return reading(weatherCurrent[1],weatherTemperature(weatherCurrent[2],this.sample.weatherUnit));
+    if (id === 'weather') return `<span class="face-stack"><span class="weather-face-icon">${weatherIcon(weatherCurrent.condition)}</span>
+      <span class="face-reading">${weatherTemperature(weatherCurrent.temperature,this.sample.weatherUnit)}</span></span>`;
     if (id === 'docker') return '<span class="docker-face' + (this.sample.docker && !this.sample.dockerRemoved.has('redis') && !this.sample.dockerChanges.redis ? ' docker-running' : '') + '">' + reading('whale',this.sample.docker ? String(visibleContainers(this.sample).filter(([name,,on]) => this.sample.dockerChanges[name] ?? on).length) : '') + '</span>';
     if (id === 'servers') return reading('rack',this.sample.stopped.length < 3 ? String(3-this.sample.stopped.length) : '');
     if (id === 'mail') return reading('envelope',String(sampleMessages.filter((_,i)=>unreadMail(this.sample,i)).length || ''));
@@ -937,7 +1030,7 @@ class Display {
     return `<button type="button" class="tray-face" data-face="${id}" tabindex="${tab}" aria-label="${name}">${this.faceBody(id)}</button>`;
   }
   faceLabel(id) {
-    if (id === 'weather') return [widgetName(id),a('weather' + weatherCurrent[0]),weatherTemperature(weatherCurrent[2],this.sample.weatherUnit)].join(', ');
+    if (id === 'weather') return [widgetName(id),a('weather' + weatherCurrent.condition),weatherTemperature(weatherCurrent.temperature,this.sample.weatherUnit)].join(', ');
     return id === 'more' ? a('more') : widgetName(id);
   }
   renderBar() {
@@ -1485,8 +1578,22 @@ class Display {
     }
     panel.scrollTop = oldScroll;
     this.positionPanel(panel,this.nativeBar.querySelector(`[data-face="${this.anchor}"]`),width,fit);
+    this.scheduleWeatherRefresh();
     this.updateClock();
     this.updateHint();
+  }
+  scheduleWeatherRefresh() {
+    clearTimeout(this.weatherRefreshTimer);
+    if (this.panelId !== 'weather') return;
+    this.weatherRefreshTimer = setTimeout(() => {
+      const panel = this.flyout;
+      const scroll = panel.scrollTop;
+      const {hourly,daily} = weatherForecastRows(this.sample.weatherUnit);
+      panel.querySelector('.weather-hours').innerHTML = hourly;
+      panel.querySelector('.weather-forecast tbody').innerHTML = daily;
+      panel.scrollTop = scroll;
+      this.scheduleWeatherRefresh();
+    },weatherHourMs - Date.now() % weatherHourMs);
   }
   moreWidth() { return (this.placement()?.columns ?? 6)*42+36; }
   morePanel() {
@@ -1496,6 +1603,7 @@ class Display {
   }
   closePanel() {
     const was = Boolean(this.panelId);
+    clearTimeout(this.weatherRefreshTimer);
     this.panelId = '';
     this.flyout.hidden = true;
     this.fromMore = false;
