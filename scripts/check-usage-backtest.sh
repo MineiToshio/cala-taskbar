@@ -10,8 +10,8 @@ for sample in '1794917700 20' '1794924000 52' '1794934740 95'; do
     parts=(${=sample})
     printf '{"timestamp":%d,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"plus","primary":{"used_percent":%d,"window_minutes":300,"resets_at":1794934800}}}}\n' "$parts[1]" "$parts[2]"
 done > "$day/rollout-fixture.jsonl"
-report=$(scripts/backtest-usage.sh "$fixture" 2026-11-18T00:00:00Z)
-[[ "$report" == *'3 quota rows before deduplication'* && "$report" == *'Scored origins: 1 '* ]] || {
+report=$(scripts/backtest-usage.sh --self-check "$fixture")
+[[ "$report" == *'3 quota rows before deduplication'* && "$report" == *'PASS as-of exposure'* && "$report" == *'compat | 1/1'* ]] || {
     print -u2 -- "$report"
     exit 1
 }
