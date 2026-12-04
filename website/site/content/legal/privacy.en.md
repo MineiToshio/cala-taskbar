@@ -1,12 +1,12 @@
 # Privacy Policy
 
-Effective 1 December 2026.
+Effective 3 December 2026.
 
 PandaTrack is the data controller for the Cala app and website. Contact us at [hello@pandatrack.app](mailto:hello@pandatrack.app).
 
 ## What stays on your Mac
 
-The Cala app has no usage analytics. It stores your settings on your Mac and processes window information, window previews, system readings and disk readings locally. Cala uses macOS Location permission to show nearby Wi-Fi network names. It does not read your geographic location. You can use Cala to join a Wi-Fi network or connect a paired Bluetooth device.
+The Cala app has no usage analytics. It stores your settings on your Mac and processes window information, window previews, system readings and disk readings locally. Cala uses macOS Location permission to show nearby Wi-Fi network names. If you turn on **Use my location** in Weather, Cala also requests your approximate location once for the forecast. You can use Cala to join a Wi-Fi network or connect a paired Bluetooth device.
 
 ## Problem and crash reports
 
@@ -38,6 +38,7 @@ Cala uses Google Tasks data to manage your tasks. We do not sell Google user dat
 - **Mail.** If you connect Gmail, iCloud Mail or Yahoo Mail, Cala signs in over an encrypted IMAP connection with your app password. It syncs recent mail and sends actions such as archiving to your provider. It saves the password in your Mac’s Keychain and caches messages locally. By default, opening a message can load external images and let the sender know you opened it. You can turn this off in Mail settings. Setup and webmail links open the provider’s website. Gmail links can include your account email.
 - **Projects.** While Projects is active, Cala can use your GitHub CLI sign-in to read repositories, pull requests and checks. It uses tokens saved in your Mac’s Keychain to read Vercel teams and deployments and Sentry organizations, projects and issues. To find a preview, it can send a GitHub commit ID to Vercel. Sentry queries may use your organization’s regional server. Opening a provider’s settings can also trigger a check. Links to checks and previews open in your browser.
 - **Claude and Codex usage.** When usage checks are active, Cala reads local quota data, including Codex session records, and saves quota history on your Mac. It can query Anthropic with your Claude Code access token or ask your installed Codex tool for usage. If the tool is missing or reset details are incomplete, Cala can contact chatgpt.com with your access token and account ID. Outside scheduled checks, Cala can ask Claude Code to send a short prompt to renew an expired session, which can use some quota. If you confirm a Codex reset, Cala uses the installed tool. Claude resets open on claude.ai.
+- **Weather.** Only while Weather is enabled, Cala sends the city name you search for and the app language to Open-Meteo, or sends coordinates rounded to two decimals to fetch a forecast. Open-Meteo receives your IP address with these requests. Its [terms and privacy notice](https://open-meteo.com/en/terms#privacy) say it may log IP addresses and coordinates and deletes the free API’s server logs after 90 days. If you turn on **Use my location**, Cala requests an approximate location once and uses Apple’s geocoding service to identify the city from the rounded coordinates. Cala saves the selected forecast location on your Mac.
 - **Docker and local servers.** Cala talks to the container engine through a local socket. If you choose **Sign in to Docker Hub**, it opens the Docker login command in Terminal. Opening a server or a published container port opens its address in your browser.
 
 ## Website analytics and downloads

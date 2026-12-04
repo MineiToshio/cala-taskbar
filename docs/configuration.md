@@ -22,13 +22,16 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 | `hideMenuBar` | bool | `false` | Auto-hide the macOS menu bar everywhere while Cala runs |
 | `restoreMenuBarOnQuit` | bool | `true` | Give the menu bar back when Cala quits |
 | `menuBarBackupSaved`, `menuBarBackupOption`, `menuBarBackupHide`, `menuBarBackupFullscreen` | internal | `false`, unset, unset, unset | Saved menu bar auto-hide preferences and whether the backup was taken |
-| `trayLayout` | object | `{}` | Tray item id → `"bar"`, `"more"` (behind ^) or `"hidden"`. Also set from an item’s right-click menu in the bar or More. Missing ids use their default |
+| `trayLayout` | object | `{}` | Tray item id → `"bar"`, `"more"` (behind ^) or `"hidden"`. Also set from an item’s right-click menu in the bar or More. Missing ids use their default. Weather (`__t_weather`) starts hidden |
 | `trayOrder` | array of ids | `[]` | Saved left-to-right order of known tray items. Also set by dragging tray icons in the bar. An omitted item is inserted after its default predecessor when present, and appended otherwise |
 | `monitorEnabled` | bool | `true` | Legacy visibility fallback for CPU and memory when no explicit placement is saved |
 | `monitorBarMetric` | string | `"cpu"` | What the CPU and memory tray item shows while all is well: `"cpu"` or `"memory"` (a problem always wins) |
 | `mailLoadsRemoteImages` | bool | `true` | Load remote images in emails (the sender can tell the message was opened) |
 | `diskEnabled` | bool | `true` | Legacy visibility fallback for Disk when no explicit placement is saved |
 | `diskFolders` | array of paths | `[]` | Extra folders measured in the storage panel (`~` allowed) |
+| `weatherUnit` | string | `"celsius"` | Set `"fahrenheit"` to display °F |
+| `weatherCity` | object | unset | Manually selected city with its name and coordinates rounded to two decimals |
+| `weatherDevicePlace` | object | unset | Optional one-time approximate location with rounded coordinates and a city name when available. Takes priority while Location permission is granted and is cleared when you turn off **Use my location** |
 | `barOpacity` | number | `1` | Bar background opacity (1 = solid, 0.2 = very transparent) |
 | `hideNativeDock` | bool | `false` | Keep the macOS Dock hidden while the bar runs |
 | `switcherEnabled` | bool | `true` | The Switcher module (Option+Tab). Off: no event tap at all, and Cmd+M interception goes with it |

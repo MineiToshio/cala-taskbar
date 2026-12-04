@@ -108,6 +108,7 @@ final class TrayModule: CalaModule {
         case .power: bar.controller?.model.startPowerWatch()
         case .system: SystemMonitor.shared.start()
         case .disk: break // The folder scan runs when the Disk panel opens.
+        case .weather: MainActor.assumeIsolated { WeatherService.shared.start() }
         case .docker: MainActor.assumeIsolated { DockerService.shared.start() }
         case .servers: MainActor.assumeIsolated { ServersService.shared.start() }
         case .projects: MainActor.assumeIsolated { ProjectsService.shared.start(store: store) }
@@ -142,6 +143,7 @@ final class TrayModule: CalaModule {
         case .power: bar.controller?.model.stopPowerWatch()
         case .system: SystemMonitor.shared.stop()
         case .disk: DiskService.shared.stop()
+        case .weather: MainActor.assumeIsolated { WeatherService.shared.stop() }
         case .docker: MainActor.assumeIsolated { DockerService.shared.stop() }
         case .servers: MainActor.assumeIsolated { ServersService.shared.stop() }
         case .projects: MainActor.assumeIsolated { ProjectsService.shared.stop() }
@@ -177,6 +179,12 @@ final class TrayModule: CalaModule {
         if now.timeIntervalSince(lastTray) > 3 {
             lastTray = now
             controller.model.refreshTray()
+            if services.contains(.weather) {
+                let kind = flyout?.isVisible == true ? flyout?.kind : nil
+                let barVisible = controller.bars.contains { !$0.hidden }
+                let visible = kind == trayWeather || (store.config.place(trayWeather) == .more ? kind == trayMore : barVisible)
+                MainActor.assumeIsolated { WeatherService.shared.refreshIfDue(visible: visible) }
+            }
         }
         if services.contains(.system), now.timeIntervalSince(lastMonitor) > 3 {
             lastMonitor = now

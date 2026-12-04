@@ -103,6 +103,9 @@ struct Config: Codable, Equatable {
     var monitorBarMetric = "cpu"
     /// Extra folders measured in the storage panel (e.g. where your projects or git worktrees live).
     var diskFolders: [String] = []
+    var weatherUnit: WeatherUnit = .celsius
+    var weatherCity: WeatherPlace?
+    var weatherDevicePlace: WeatherPlace?
     var calendarEnabled = true
     /// Show a "Join" button in the bar for meetings with a video link that are about to start.
     var calendarJoinEnabled = true
@@ -112,7 +115,7 @@ struct Config: Codable, Equatable {
     var recoveredFromInvalidFields = false
 
     enum CodingKeys: String, CodingKey {
-        case language
+        case language, weatherUnit, weatherCity, weatherDevicePlace
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
         case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
@@ -207,6 +210,9 @@ extension Config {
         moreColumns = field(Int.self, .moreColumns) ?? moreColumns
         if !(3...10).contains(moreColumns) { moreColumns = 6; invalid = true }
         diskFolders = field([String].self, .diskFolders) ?? diskFolders
+        weatherUnit = field(WeatherUnit.self, .weatherUnit) ?? weatherUnit
+        weatherCity = field(WeatherPlace.self, .weatherCity)
+        weatherDevicePlace = field(WeatherPlace.self, .weatherDevicePlace)
         calendarEnabled = field(Bool.self, .calendarEnabled) ?? calendarEnabled
         calendarJoinEnabled = field(Bool.self, .calendarJoinEnabled) ?? calendarJoinEnabled
         calendarDays = field(Int.self, .calendarDays) ?? calendarDays

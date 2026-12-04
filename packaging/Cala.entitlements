@@ -6,6 +6,6 @@
     <key>com.apple.security.automation.apple-events</key><true/>
     <!-- Upcoming events in the clock panel. -->
     <key>com.apple.security.personal-information.calendars</key><true/>
-    <!-- macOS only reveals Wi-Fi network names to apps with Location. -->
+    <!-- Wi-Fi network names and the optional one-time location for Weather. -->
     <key>com.apple.security.personal-information.location</key><true/>
 </dict></plist>

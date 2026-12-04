@@ -2,14 +2,14 @@ import AppKit
 import SwiftUI
 
 enum SettingsDetail: String, Identifiable {
-    case cpuMemory, disk, projects, mail, tasks, calendar, usage, github, vercel, sentry
+    case cpuMemory, disk, weather, projects, mail, tasks, calendar, usage, github, vercel, sentry
 
     static let integrations: [Self] = [.mail, .tasks, .calendar, .usage, .github, .vercel, .sentry]
     var id: String { rawValue }
 
     var home: SettingsPane {
         switch self {
-        case .cpuMemory, .disk, .projects: .tray
+        case .cpuMemory, .disk, .weather, .projects: .tray
         case .mail, .tasks, .calendar, .usage, .github, .vercel, .sentry: .integrations
         }
     }
@@ -18,6 +18,7 @@ enum SettingsDetail: String, Identifiable {
         switch self {
         case .cpuMemory: tx("CPU and memory", "CPU y memoria")
         case .disk: tx("Disk", "Disco")
+        case .weather: TrayItems.weather.title
         case .projects: tx("Projects", "Proyectos")
         case .mail: tx("Mail", "Correo")
         case .tasks: tx("Tasks", "Tareas")
@@ -33,6 +34,7 @@ enum SettingsDetail: String, Identifiable {
         switch self {
         case .cpuMemory: "cpu"
         case .disk: "internaldrive"
+        case .weather: TrayItems.weather.symbol
         case .projects: "chevron.left.forwardslash.chevron.right"
         case .mail: "envelope.fill"
         case .tasks: "checklist"
@@ -61,7 +63,7 @@ enum SettingsDetail: String, Identifiable {
         case .github: tx("GitHub CLI session", "Sesión de GitHub CLI")
         case .vercel: tx("Deployments", "Despliegues")
         case .sentry: tx("Production issues", "Incidencias de producción")
-        case .cpuMemory, .disk, .projects: ""
+        case .cpuMemory, .disk, .weather, .projects: ""
         }
     }
 
@@ -77,7 +79,7 @@ enum SettingsDetail: String, Identifiable {
             tx("Upcoming events from the calendars in the taskbar clock.", "Próximos eventos de los calendarios del reloj de la barra de tareas.")
         case .usage:
             tx("Claude and Codex plan usage in one tray control.", "El uso de tus planes de Claude y Codex en un solo control de la bandeja.")
-        case .cpuMemory, .disk, .projects, .github, .vercel, .sentry: nil
+        case .cpuMemory, .disk, .weather, .projects, .github, .vercel, .sentry: nil
         }
     }
 }
@@ -177,6 +179,7 @@ struct SettingsDetailPage: View {
         switch detail {
         case .cpuMemory: CPUSettingsPane(store: store)
         case .disk: Card { DiskFolderSettings(store: store).padding(16) }
+        case .weather: WeatherSettingsPane(store: store)
         case .projects: ProjectsSettingsPane(store: store, openIntegrations: { open(.integrations) })
         case .mail: MailSettingsPane(service: snapshot?.mail ?? MailService.shared)
         case .tasks: TasksSettingsPane(service: TasksService.shared)

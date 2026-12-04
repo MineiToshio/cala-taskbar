@@ -333,6 +333,7 @@ struct TrayView: View {
     @ObservedObject private var tasks = TasksService.shared
     @ObservedObject private var servers = ServersService.shared
     @ObservedObject private var projects = ProjectsService.shared
+    @ObservedObject private var weather = WeatherService.shared
     @Environment(\.colorScheme) private var scheme
 
     static func systemSymbol(_ metric: SystemMetric) -> String {
@@ -393,7 +394,7 @@ struct TrayView: View {
                 .help(SystemRules.trayTooltip(monitor.snapshot(), pending: pending))
         default:
             if available(id) {
-                let title = trayItemTitle(id)
+                let title = trayItemTitle(id, currentWeather: weather.forecast?.current, weatherUnit: store.config.weatherUnit)
                 cell(nil, id: id, text: nil, custom: AnyView(TrayItemFace(id: id, model: model)), accessibilityTitle: title)
                     .help(title ?? "")
             }
@@ -466,6 +467,8 @@ struct TrayItemFace: View {
                 }
                 .foregroundStyle(diskTint(d))
             }
+        case trayWeather:
+            WeatherTrayFace()
         case trayDocker:
             DockerTrayMark(state: docker.glyph, showCount: true)
         case trayServers:
@@ -490,8 +493,9 @@ struct TrayItemFace: View {
 }
 
 /// The live name of a tray item for its tooltip and VoiceOver, with its count where it has one.
-@MainActor func trayItemTitle(_ id: String) -> String? {
+@MainActor func trayItemTitle(_ id: String, currentWeather: WeatherForecast.Current?, weatherUnit: WeatherUnit) -> String? {
     switch id {
+    case trayWeather: return weatherTrayTitle(currentWeather, unit: weatherUnit)
     case trayDocker:
         let docker = DockerService.shared
         return dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)
