@@ -63,7 +63,7 @@ report_edits = {'lower.reportRedaction', 'lower.reportsOff', 'privacyCrashText',
 report_faq = {'reportsQ', 'reportsA'}
 tour_copy = {'tour.count', 'tour.finish', 'tour.finderTitle', 'tour.switchTitle', 'tour.zonesTitle', 'tour.widgetsTitle'}
 tour_controls = {'v10.back', 'demo.next', 'demo.pause', 'v10.endTour', 'v10.yourTurn', 'v10.startAgain', 'v10.allFeatures'}
-# Edits after approval: the stable Cala.dmg download and app changes through 1.5.17 (HANDOFF.md).
+# Edits after approval: the stable Cala.dmg download and app changes through 1.5.18 (HANDOFF.md).
 app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose'}
 weather_faq = ('weatherQ', 'weatherA', 'weatherDemoLink')
 weather_copy = set(weather_faq) | {

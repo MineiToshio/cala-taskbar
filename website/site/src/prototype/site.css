@@ -576,7 +576,8 @@
   .weather-forecast :is(td:not(:first-child),th[scope=col]) { width:48px; text-align:right; }
   .weather-forecast th[scope=col] { color:var(--secondary); font-size:11px; }
   .weather-forecast .icon { margin-inline-end:7px; }
-  .replica .flyout[data-panel=weather] .native-segments button { min-height:30px; min-width:42px; }
+  .replica .flyout[data-panel=weather] .native-segments button { min-height:30px; min-width:42px; border:2px solid transparent; }
+  .replica .flyout[data-panel=weather] .native-segments button[aria-pressed=true] { border-color:currentColor; }
   .native-dot { width:7px; height:7px; border-radius:50%; display:inline-block; background:var(--dot,var(--status-ok)); flex:none; }
   .native-track { height:var(--track,5px); border-radius:5px; background:color-mix(in srgb,var(--ink) 8%,transparent); overflow:hidden; }
   .native-track i { display:block; height:100%; width:var(--share); background:var(--fill,var(--theme-accent)); border-radius:inherit; }

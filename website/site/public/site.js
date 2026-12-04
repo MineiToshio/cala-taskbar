@@ -2640,7 +2640,7 @@ setTransparency(0);
 
 document.addEventListener('click',event => {
   const path = event.composedPath();
-  if (path.some(node => node instanceof Element && node.matches('[data-guide-control],.scene-controls,.chapter-demo,.switch-keys,.widget-grid,.widget-filter,.cala-sheet,.setup-grid,.themes-grid,#tray-settings'))) return;
+  if (path.some(node => node instanceof Element && node.matches('[data-guide-control],.scene-controls,.chapter-demo,.switch-keys,.widget-grid,.widget-filter,.cala-sheet,.setup-grid,.themes-grid,#tray-settings,#weather-demo-link'))) return;
   for (const scene of Object.values(displays)) {
     if (path.includes(scene.root)) continue;
     if (scene.root.hasAttribute('data-touring')) continue;
@@ -3760,11 +3760,11 @@ function updateWidget(id){
   widgetSheet.querySelector('.sheet-group').textContent=groupOf(id)[1]();
 }
 function updateFullSize(){}
-function selectWidget(id,stabilize=false,reseed=true){
+function selectWidget(id,opener=null,reseed=true){
   if(id==='join')id='calendar';
   if(!widgetOrder.includes(id))return;
   if(!widgetSheet.open){
-    sheetOpener=document.activeElement?.closest?.('[data-widget]')?document.activeElement:widgetGrid.querySelector(`[data-widget="${id}"]`);
+    sheetOpener=opener||widgetGrid.querySelector(`[data-widget="${id}"]`);
     widgetSheet.showModal();
     if(!reduce.matches)widgetSheet.animate([{opacity:0,translate:'0 12px'},{opacity:1,translate:'0 0'}],{duration:180,easing:'ease-out'});
   }
@@ -3788,7 +3788,14 @@ function stepWidget(delta){
 }
 widgetGrid.addEventListener('click',event=>{
   const tile=event.target.closest('[data-widget]');
-  if(tile){sheetOpener=tile;selectWidget(tile.dataset.widget);}
+  if(tile)selectWidget(tile.dataset.widget,tile);
+});
+document.querySelector('#weather-demo-link').addEventListener('click',event=>{
+  if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+  event.preventDefault();
+  widgetGroup=groupOf('weather')[0];
+  applyFilter(false);
+  selectWidget('weather',event.currentTarget);
 });
 document.querySelector('#sheet-prev').addEventListener('click',()=>stepWidget(-1));
 document.querySelector('#sheet-next').addEventListener('click',()=>stepWidget(1));
