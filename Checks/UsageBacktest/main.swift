@@ -68,6 +68,7 @@ private func prepare(work: String, historyPath: String, cachePath: String, sessi
     for input in plan.inputs {
         try output.write(contentsOf: encoder.encode(input) + Data([10]))
     }
+    try encoder.encode(plan.open).write(to: directory.appendingPathComponent("open.json"))
     try encoder.encode(plan.coverage).write(to: directory.appendingPathComponent("coverage.json"))
     try notes.joined(separator: "\n").write(to: directory.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
 }
@@ -119,7 +120,7 @@ do {
     switch args.first {
     case "prepare": try prepare(work: args[1], historyPath: args[2], cachePath: args[3], sessionsPath: args[4], cutoff: args[5])
     case "evaluate": try evaluate(role: args[1], hash: args[2], plan: args[3], historyPath: args[4])
-    case "report": try report(work: args[1], baselineHash: args[2], newStatus: args[3])
+    case "report": try report(work: args[1], baselineHash: args[2], newStatus: args[3], format: args[4], summaryPath: args[5])
     case "check": try runFixtures(baselineFixture: args[1], version: args[2])
     default: throw BacktestError.invalid("Unknown backtest command.")
     }

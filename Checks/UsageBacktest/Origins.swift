@@ -97,7 +97,7 @@ func label(_ cycle: CycleEvidence, next: CycleEvidence?, series: ReplaySeries, a
         }
     guard explicit || inferred else { return .excluded("unconfirmed terminal reset anchor") }
     return .resolved(CycleLabel(kind: .approximateNoHit, finalUsed: terminal.used,
-                                tight: gap <= 60, terminalResetInferred: inferred))
+                                tight: gap <= 60, terminalResetInferred: inferred, terminalAt: terminal.observedAt))
 }
 
 struct Coverage: Codable {
@@ -106,6 +106,15 @@ struct Coverage: Codable {
     let duration: Int
     let checkpoint: String
     let reason: String
+    let fresh: Bool
+    let knownOutcome: Bool
+}
+
+struct OpenCheckpoint: Codable {
+    let name: String
+    let phase: String
+    let asOf: Date
+    let originID: Int?
 }
 
 struct ReplayPlan {
@@ -114,13 +123,17 @@ struct ReplayPlan {
     var seriesCount = 0
     var originCount = 0
     var cycleCount = 0
+    var open: [OpenCheckpoint] = []
+    private var calaEvidence: [QuotaSeries: Evidence] = [:]
 
     mutating func append(_ series: ReplaySeries, asOf: Date) {
         let unique = retained(series.observations, at: asOf)
         guard let first = unique.first else { return }
         seriesCount += 1
         let evidenceID = seriesCount
-        inputs.append(.evidence(Evidence(id: evidenceID, observations: series.observations, cuts: series.cuts)))
+        let evidence = Evidence(id: evidenceID, observations: series.observations, cuts: series.cuts)
+        inputs.append(.evidence(evidence))
+        if series.source == .cala { calaEvidence[first.series] = evidence }
         let cycles = cycles(unique)
         let calendar = replayCalendar(first.timeZoneID)
         for (index, cycle) in cycles.enumerated() {
@@ -141,44 +154,81 @@ struct ReplayPlan {
                     body("compat", now)
                 }
             }
+            let candidates = series.observations.filter {
+                QuotaObservation.sameCycle($0.reset, cycle.reset) && $0.observedAt >= cycle.scheduledStart
+            }
+            let cycleLabel: CycleLabel
+            let outcomeReason: String
+            switch outcome {
+            case .resolved(let label):
+                cycleLabel = label
+                outcomeReason = "scored"
+            case .excluded(let exclusion):
+                cycleLabel = CycleLabel(kind: resetKind(at: asOf, reset: cycle.reset))
+                outcomeReason = exclusion
+            }
             targets { checkpoint, now in
+                let current = now <= asOf ? freshReading(candidates, at: now, duration: cycle.duration) : nil
                 let reason: String
-                switch outcome {
-                case .excluded(let exclusion):
-                    reason = exclusion
-                case .resolved(let label):
-                    // Pick on the as-of view of this cycle, never from the full-cutoff deduplication.
-                    let candidates = series.observations.filter {
-                        QuotaObservation.sameCycle($0.reset, cycle.reset) && $0.observedAt >= cycle.scheduledStart
-                    }
-                    let current = retained(candidates, at: now).last
-                    if let current, now < current.reset, now.timeIntervalSince(current.observedAt) <= freshness(cycle.duration) {
-                        if current.used >= 100 || label.hitHi.map({ $0 <= now }) == true {
-                            reason = "already exhausted"
-                        } else {
-                            reason = "scored"
-                            originCount += 1
-                            inputs.append(.origin(Origin(id: originCount, evidenceID: evidenceID, sourceKind: series.source,
-                                                         cycleID: cycleID, cycleReset: cycle.reset, checkpoint: checkpoint,
-                                                         now: now, current: current, label: label)))
-                        }
-                    } else {
-                        reason = "no fresh retained reading"
-                    }
-                }
+                if let current, current.used < 100, cycleLabel.hitHi.map({ $0 <= now }) != true {
+                    reason = outcomeReason
+                    originCount += 1
+                    inputs.append(.origin(Origin(id: originCount, evidenceID: evidenceID, sourceKind: series.source,
+                                                 cycleID: cycleID, cycleReset: cycle.reset, checkpoint: checkpoint,
+                                                 now: now, current: current, label: cycleLabel)))
+                } else if current != nil { reason = "already exhausted" }
+                else { reason = now > asOf ? "checkpoint after as-of" : "no fresh retained reading" }
                 coverage.append(Coverage(source: series.source, provider: first.provider, duration: cycle.duration,
-                                         checkpoint: checkpoint, reason: reason))
+                                         checkpoint: checkpoint, reason: reason, fresh: current != nil,
+                                         knownOutcome: cycleLabel.kind.scored))
             }
         }
     }
 
     mutating func appendFrozen(_ cases: [FrozenCase], asOf: Date) {
         for entry in cases {
+            let activeWeekly = entry.current.durationSeconds == weekly && entry.current.scope == .shared
+                && !entry.name.hasSuffix("/persistedAPI") && entry.current.reset > asOf
+            if activeWeekly { appendOpenHistory(entry, asOf: asOf) }
             originCount += 1
             inputs.append(.origin(Origin(id: originCount, evidenceID: 0, sourceKind: .cala, cycleID: 0,
                                          cycleReset: entry.current.reset, checkpoint: "frozen", now: asOf,
                                          current: entry.current, label: CycleLabel(kind: .frozen),
                                          frozenSeriesID: entry.seriesID, frozenName: entry.name, window: entry.window)))
+            if activeWeekly {
+                open.append(OpenCheckpoint(name: entry.name, phase: "corte actual", asOf: asOf, originID: originCount))
+            }
         }
     }
+
+    private mutating func appendOpenHistory(_ entry: FrozenCase, asOf: Date) {
+        let meter = entry.current
+        let start = meter.reset.addingTimeInterval(-Double(meter.durationSeconds))
+        let elapsed = max(0, asOf.timeIntervalSince(start))
+        let evidence = calaEvidence[meter.series]
+        let candidates = evidence?.observations.filter {
+            $0.observedAt >= start && QuotaObservation.sameCycle($0.reset, meter.reset)
+        } ?? []
+        for percent in checkpoints {
+            let now = start.addingTimeInterval(elapsed * Double(percent) / 100)
+            let phase = "\(percent)% transcurrido"
+            var id: Int?
+            if let evidence, let current = freshReading(candidates, at: now, duration: meter.durationSeconds) {
+                originCount += 1
+                id = originCount
+                inputs.append(.origin(Origin(id: originCount, evidenceID: evidence.id, sourceKind: .cala, cycleID: 0,
+                                             cycleReset: meter.reset, checkpoint: phase, now: now,
+                                             current: current, label: CycleLabel(kind: .open), frozenName: entry.name)))
+            }
+            open.append(OpenCheckpoint(name: entry.name, phase: phase, asOf: now, originID: id))
+        }
+    }
+}
+
+private func resetKind(at asOf: Date, reset: Date) -> LabelKind { reset > asOf ? .open : .unresolved }
+
+private func freshReading(_ candidates: [ReplayObservation], at now: Date, duration: Int) -> ReplayObservation? {
+    guard let current = retained(candidates, at: now).last, now < current.reset,
+          now.timeIntervalSince(current.observedAt) <= freshness(duration) else { return nil }
+    return current
 }

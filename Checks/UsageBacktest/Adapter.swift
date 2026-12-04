@@ -69,7 +69,8 @@ struct LegacyAdapter: ForecastAdapter {
                             quickWarning: result.quickWarning, legacyHighUse: highUse, presentation: kind,
                             text: line?.text, detail: line?.detail, tone: line.map { String(describing: $0.tone) },
                             visualWarning: highUse || risk || eta, predictiveEligible: rendered.predictiveEligible,
-                            visibleETA: eta)
+                            visibleETA: eta, riskCandidate: highUse || risk || eta || result.quickWarning,
+                            hold: result.hold == .none ? nil : String(describing: result.hold))
     }
 }
 #endif
@@ -83,26 +84,40 @@ struct NewAdapter: ForecastAdapter {
         let rendered = UsagePace().backtestLine(result, current: current, window: window, now: origin.now,
                                                rolloutUnidentified: origin.current.rolloutIdentified == false)
         let timing = result.timing
-        #if BACKTEST_NEW_LINE
-        let predictive = rendered.predictiveEligible
-        #else
-        // Until the UI is available, apply the spec's point-only policy to the motor contract.
-        let resetBand = current.series.meter.durationSeconds == short ? 900.0 : 3_600.0
-        let timeUntilHit = timing?.nominal?.date.timeIntervalSince(origin.now)
-        let predictive = rendered.predictiveEligible && result.confidence == .learned && result.display == .point
-            && 100 - current.used > 20 && timeUntilHit.map { 0 < $0 && $0 <= 3_600 } == true
-            && timing?.marginRangeSeconds.map { $0.lowerBound > resetBand } == true
-        #endif
+        let line = rendered.line
+        let text = line?.text ?? ""
+        let noLine = text.isEmpty || text == "Aún no hay datos suficientes" || text == "Calculando…"
+        let undatedWarning = text == "Podrías agotar la cuota antes del reinicio"
+            || text.hasPrefix("Podría agotarse antes del reinicio ·")
+        var presentation = String(describing: result.display)
+        if noLine || result.hold != .none { presentation = "insufficient" }
+        else if line?.figure != nil { presentation = "remaining" }
+        else if undatedWarning { presentation = "riskWithoutTime" }
+
+        let visibleETA = presentation == "point" || (presentation == "nearReset"
+            && (timing?.nominal != nil || timing?.nominalHitsAtReset == true))
+        let visibleRange = presentation == "range"
+        let candidate = if result.usedPathCount > 0 {
+            UsageForecast.materialReplayRisk(probability: result.exhaustProbability ?? 0, hitWeeks: result.hitWeeks)
+        } else {
+            timing?.nominal != nil || timing?.nominalHitsAtReset == true
+        }
         return Presentation(modelVersion: version, inventory: inventory, expectedUsed: result.expectedUsed,
                             confidence: String(describing: result.confidence), pathCount: result.pathCount,
                             probability: result.exhaustProbability, nominalETA: timing?.nominal?.date,
                             conservativeETA: timing?.conservative?.date, etaRangeStart: timing?.range?.lowerBound,
                             etaRangeEnd: timing?.range?.upperBound, nominalMarginSeconds: timing?.nominal?.secondsBeforeReset,
-                            quickWarning: result.quickWarning, presentation: String(describing: result.display),
-                            text: rendered.line?.text, detail: rendered.line?.detail,
-                            tone: rendered.line.map { String(describing: $0.tone) },
-                            visualWarning: result.display == .range || result.display == .point,
-                            predictiveEligible: predictive, visibleETA: result.display == .point, visibleRange: result.display == .range)
+                            quickWarning: result.quickWarning, presentation: presentation,
+                            text: line?.text, detail: line?.detail, tone: line.map { String(describing: $0.tone) },
+                            visualWarning: presentation == "range" || presentation == "point" || presentation == "riskWithoutTime",
+                            predictiveEligible: rendered.predictiveEligible, visibleETA: visibleETA, visibleRange: visibleRange,
+                            riskCandidate: candidate || visibleETA || visibleRange || presentation == "riskWithoutTime",
+                            engineDisplay: String(describing: result.display), timeHold: result.timeHold.map { String(describing: $0) },
+                            hold: result.hold == .none ? nil : String(describing: result.hold),
+                            capEvidence: result.capEvidence.map { String(describing: $0) },
+                            nominalHitsAtReset: timing?.nominalHitsAtReset, forecastReset: timing?.reset,
+                            earliestScenarioCrossing: timing?.earliestScenarioCrossing,
+                            availablePathCount: result.availablePathCount, usedPathCount: result.usedPathCount)
     }
 }
 #endif

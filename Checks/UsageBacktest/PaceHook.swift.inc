@@ -18,21 +18,13 @@ extension UsagePace {
         #if BACKTEST_LEGACY
         let predicts = predictiveETA(state, window, now: now) != nil || quickWarning(state, window, now: now)
         return (line(state, window, now: now), hasContext && predicts)
-        #elseif BACKTEST_NEW_LINE
-        #if BACKTEST_NEW_CAP
+        #else
         let cap = meter.durationSeconds == short ? current.bindingWeekly : current.companion
         let rendered = Self.forecastLine(result, window: window, meter: meter, now: now,
                                          calendar: BacktestClock.calendar, locale: BacktestClock.locale,
                                          language: "es", uses24HourClock: true,
                                          capConfirmed: QuotaCapBand(cap, at: now).nearLimit)
-        #else
-        let rendered = Self.forecastLine(result, window: window, meter: meter, now: now,
-                                         calendar: BacktestClock.calendar, locale: BacktestClock.locale,
-                                         language: "es", uses24HourClock: true)
-        #endif
         return (rendered, hasContext && predictiveETA(state, window, now: now) != nil)
-        #else
-        return (nil, hasContext)
         #endif
     }
 }

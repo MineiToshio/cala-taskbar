@@ -96,7 +96,10 @@ struct Evidence: Codable {
     let cuts: [ContinuityCut]
 }
 
-enum LabelKind: String, Codable { case hit, approximateNoHit, frozen }
+enum LabelKind: String, Codable {
+    case hit, approximateNoHit, unresolved, open, frozen
+    var scored: Bool { self == .hit || self == .approximateNoHit }
+}
 
 struct CycleLabel: Codable {
     let kind: LabelKind
@@ -105,6 +108,7 @@ struct CycleLabel: Codable {
     var hitHi: Date? = nil
     var tight = false
     var terminalResetInferred: Bool? = nil
+    var terminalAt: Date? = nil
 }
 
 struct Origin: Codable {
@@ -159,6 +163,16 @@ struct Presentation: Codable {
     var predictiveEligible = false
     var visibleETA = false
     var visibleRange = false
+    var riskCandidate: Bool? = nil
+    var engineDisplay: String? = nil
+    var timeHold: String? = nil
+    var hold: String? = nil
+    var capEvidence: String? = nil
+    var nominalHitsAtReset: Bool? = nil
+    var forecastReset: Date? = nil
+    var earliestScenarioCrossing: Date? = nil
+    var availablePathCount: Int? = nil
+    var usedPathCount: Int? = nil
 }
 
 struct ResultRow: Codable {
@@ -184,6 +198,7 @@ struct ResultRow: Codable {
     let hitHi: Date?
     let tightTerminal: Bool
     let terminalResetInferred: Bool?
+    let terminalAt: Date?
     let frozenName: String?
     let result: Presentation
 
@@ -210,6 +225,7 @@ struct ResultRow: Codable {
         hitHi = origin.label.hitHi
         tightTerminal = origin.label.tight
         terminalResetInferred = origin.label.terminalResetInferred
+        terminalAt = origin.label.terminalAt
         frozenName = origin.frozenName
         self.result = result
     }

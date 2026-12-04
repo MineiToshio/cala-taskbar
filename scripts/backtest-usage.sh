@@ -3,11 +3,11 @@ set -euo pipefail
 
 usage() {
     print -u2 'Usage: scripts/backtest-usage.sh <sessions-root> [as-of-ISO8601]'
-    print -u2 '       scripts/backtest-usage.sh [--codex-sessions <root>] [--cala-history <copy> [--cala-cache <copy>]] [--as-of <ISO8601>] [--format text|ndjson]'
+    print -u2 '       scripts/backtest-usage.sh [--codex-sessions <root>] [--cala-history <copy> [--cala-cache <copy>]] [--as-of <ISO8601>] [--format text|ndjson|summary]'
     exit 2
 }
 
-sessions='' calaHistory='' cache='' cutoff='' format=text self_check=no
+sessions='' calaHistory='' cache='' cutoff='' format=text self_check=no summary=''
 if [[ ${1:-} == --self-check && $# -eq 2 ]]; then
     self_check=yes
     sessions=${2:a}
@@ -24,6 +24,7 @@ else
             --cala-cache) cache=${2:a} ;;
             --as-of) cutoff="$2" ;;
             --format) format="$2" ;;
+            --summary-output) summary=${2:a} ;;
             *) usage ;;
         esac
         shift 2
@@ -31,7 +32,7 @@ else
 fi
 [[ -n "$sessions" || -n "$calaHistory" ]] || usage
 [[ -z "$cache" || -n "$calaHistory" ]] || usage
-[[ "$format" == text || "$format" == ndjson ]] || usage
+[[ "$format" == text || "$format" == ndjson || "$format" == summary ]] || usage
 
 cd "${0:A:h}/.."
 baselineCommit=2e2f359
@@ -66,30 +67,26 @@ compile() {
         )
     fi
     sed "${pace_edits[@]}" "$source_dir/UsagePace.swift" > "$prepared/UsagePace.swift"
+    if [[ "$target" == current && "$newStatus" == *'adaptación temporal'* ]]; then
+        # The merged first-round UI predates this enum case. Use its existing undated-risk copy and fitting.
+        sed -i '' '/^            case \.nearReset:$/i\
+            case .riskWithoutTime:\
+                return fitted([tx("May run out before reset · timing uncertain", "Podría agotarse antes del reinicio · hora incierta"), summary],\
+                              tone: .normal, detail: detail, accessible: summary + ". " + estimate)
+' "$prepared/UsagePace.swift"
+    fi
     cat Checks/UsageBacktest/PaceHook.swift.inc >> "$prepared/UsagePace.swift"
     swiftc -whole-module-optimization -module-cache-path "${CALA_MODULE_CACHE:-$work/modules}" "$@" -o "$work/$target" \
         "${sources[@]}" "$prepared"/{UsageQuotaHistory,UsagePace}.swift Checks/UsageBacktest/*.swift
 }
 
-newStatus='modelo nuevo no disponible'
-currentFlags=()
-if rg -q 'struct ForecastTiming' Sources/Cala/UsageForecastTypes.swift; then
-    currentFlags+=(-D BACKTEST_NEW)
-    newStatus='v2'
-    if rg -q 'static func forecastLine\(' Sources/Cala/UsagePace.swift; then
-        currentFlags+=(-D BACKTEST_NEW_LINE)
-        if rg -q 'capConfirmed: Bool = false' Sources/Cala/UsagePace.swift; then
-            currentFlags+=(-D BACKTEST_NEW_CAP)
-        fi
-    else
-        newStatus='v2 · línea de producción pendiente'
-    fi
-elif [[ "$self_check" == yes ]]; then
-    currentFlags+=(-D BACKTEST_LEGACY)
+newStatus='v2 · formateador de producción'
+if ! grep -Eq 'case .*riskWithoutTime' Sources/Cala/UsagePace.swift; then
+    newStatus='v2 · formateador de producción y adaptación temporal de riesgo sin hora'
 fi
 optimization=-O
 if [[ "$self_check" == yes ]]; then optimization=-Onone; fi
-compile Sources/Cala current "$optimization" "${currentFlags[@]}"
+compile Sources/Cala current "$optimization" -D BACKTEST_NEW
 
 if [[ -n "$calaHistory" ]]; then
     cp -RL "$calaHistory" "$work/cala-current"
@@ -109,17 +106,14 @@ if [[ -n "$calaHistory" ]]; then
 fi
 
 "$work/current" prepare "$work" "$planHistory" "$cache" "$sessions" "$cutoff"
-if [[ "$self_check" == yes ]]; then
-    "$work/current" check Checks/UsageBacktest/baseline-v1.ndjson "$baselineHash"
-    "$work/current" evaluate baseline "$baselineHash" "$work/plan.ndjson" "$currentHistory" > "$work/old.ndjson"
-    "$work/current" evaluate new "$baselineHash" "$work/plan.ndjson" "$currentHistory" > "$work/new.ndjson"
-    "$work/current" report "$work" "$baselineHash" "$newStatus"
-    exit
-fi
-
 mkdir "$work/pinned"
 git archive "$baselineHash" Sources/Cala | tar -xf - -C "$work/pinned"
-compile "$work/pinned/Sources/Cala" baseline -O -D BACKTEST_LEGACY
+compile "$work/pinned/Sources/Cala" baseline "$optimization" -D BACKTEST_LEGACY
+if [[ "$self_check" == yes ]]; then
+    for evaluator in baseline current; do
+        "$work/$evaluator" check Checks/UsageBacktest/baseline-v1.ndjson "$baselineHash"
+    done
+fi
 "$work/baseline" evaluate baseline "$baselineHash" "$work/plan.ndjson" "$baselineHistory" > "$work/old.ndjson"
 "$work/current" evaluate new "$baselineHash" "$work/plan.ndjson" "$currentHistory" > "$work/new.ndjson"
 
@@ -127,5 +121,5 @@ if [[ "$format" == ndjson ]]; then
     print -u2 -- "Nuevo: $newStatus"
     cat "$work/old.ndjson" "$work/new.ndjson"
 else
-    "$work/current" report "$work" "$baselineHash" "$newStatus"
+    "$work/current" report "$work" "$baselineHash" "$newStatus" "$format" "$summary"
 fi

@@ -15,4 +15,8 @@ report=$(scripts/backtest-usage.sh --self-check "$fixture")
     print -u2 -- "$report"
     exit 1
 }
-print 'PASS backtest reads three rows and scores the fixture cycle'
+[[ "$report" == *'Nuevo: v2'* && "$report" == *'Cobertura por fase'* && "$report" == *'sin muestra'* ]] || {
+    print -u2 -- "$report"
+    exit 1
+}
+print 'PASS backtest scores the fixture cycle and checks the pinned and v2 renderers'

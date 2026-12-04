@@ -86,8 +86,26 @@ func runFixtures(baselineFixture: String, version: String) throws {
     // Frozen ABI row exercises the reporting path even after the old UI leaves the checkout.
     let fixture = try ResultRow.decode(Data(contentsOf: URL(fileURLWithPath: baselineFixture)))
     try require(fixture.schemaVersion == 1 && fixture.result.visualWarning && fixture.result.legacyHighUse == true
-                && fixture.labelKind == .approximateNoHit && target(fixture) == fixture.reset...fixture.reset,
-                "NDJSON v1 false warning and reset reference")
+                && fixture.labelKind == .approximateNoHit && target(fixture) == nil,
+                "NDJSON v1 approximate no-hit does not supply an observed exhaustion time")
+    let origin = Origin(id: 1, evidenceID: 1, sourceKind: .cala, cycleID: 1, cycleReset: reset,
+                        checkpoint: "25%", now: cut, current: small.last!,
+                        label: CycleLabel(kind: .approximateNoHit, finalUsed: 97, terminalAt: reset.addingTimeInterval(-1_200)))
+    let row = ResultRow(origin, fixture.result)
+    let projection = reset.addingTimeInterval(-300)
+    let earlier = reset.addingTimeInterval(-1_800)
+    try require(nearOutcome(row) == .terminal && target(row) == nil
+                && terminalRelation(row, predicted: projection...projection) == "indeterminado tras terminal"
+                && terminalRelation(row, predicted: earlier...earlier) == "descartado por terminal",
+                "I10 terminal at −20 min cannot disprove a forecast at −5 min")
+    let bandCases: [(Double, Double, NearOutcome)] = [(3_590, 300, .within), (4_000, 300, .straddles), (8_000, 4_000, .outside)]
+    for (lowMargin, highMargin, expected) in bandCases {
+        let hit = Origin(id: origin.id, evidenceID: origin.evidenceID, sourceKind: origin.sourceKind, cycleID: origin.cycleID,
+                         cycleReset: reset, checkpoint: origin.checkpoint, now: origin.now, current: origin.current,
+                     label: CycleLabel(kind: .hit, finalUsed: 100, hitLo: reset.addingTimeInterval(-lowMargin),
+                                       hitHi: reset.addingTimeInterval(-highMargin)))
+        try require(nearOutcome(ResultRow(hit, fixture.result)) == expected, "I10 near-reset bracket class")
+    }
     let roundTrip = try ResultRow.decode(fixture.encoded())
     try require(roundTrip.result.text == "Uso alto · podría agotarse antes del reinicio" && !roundTrip.result.visibleETA,
                 "NDJSON v1 retains production text and ETA abstention")
@@ -109,12 +127,54 @@ func runFixtures(baselineFixture: String, version: String) throws {
         let peak = runModel(model, rows: intense, at: intense.last!.observedAt, current: intense.last!)
         try require(peak.quickWarning == true && peak.text == "Podrías agotar la cuota antes del reinicio"
                     && peak.visualWarning && !peak.predictiveEligible && !peak.visibleETA, "quick warning vs threshold")
+        let legacyMargins: [Double] = [900, 48 * 3_600]
+        for margin in legacyMargins {
+            let date = reset.addingTimeInterval(-margin)
+            let learned = ForecastResult(expectedUsed: 100, exhaustProbability: 0.9, eta: date, etaRange: date...date,
+                                         readiness: .likely, hitWeeks: 4, effectiveWeeks: 4)
+            let visible = model.present(learned, inventory: inventory, current: current.quota, origin: origin, window: window)
+            try require(visible.presentation == "legacyETA" && visible.text?.hasPrefix("Probablemente se agote ") == true
+                        && visible.visualWarning && visible.nominalETA == date, "old learned card on either side of the near-reset band")
+        }
     }
     if let model = availableAdapter("new", baselineHash: version) {
         let littleUse = runModel(model, rows: small, at: cut, current: small.last!)
-        try require(littleUse.presentation == "remaining" && littleUse.confidence == "initial", "new quick balance")
+        try require(littleUse.presentation == "remaining" && littleUse.confidence == "initial"
+                    && littleUse.text?.contains("restante al reinicio · estimación rápida") == true
+                    && !littleUse.predictiveEligible, "new quick balance and text")
         let peak = runModel(model, rows: intense, at: intense.last!.observedAt, current: intense.last!)
-        try require(!peak.visualWarning && !peak.predictiveEligible && !peak.visibleETA, "brief peak cannot publish a date")
+        try require(peak.presentation == "insufficient" && peak.text == "Aún no hay datos suficientes"
+                    && !peak.visualWarning && !peak.predictiveEligible && !peak.visibleETA, "brief peak cannot publish a date")
+        #if BACKTEST_NEW
+        let window = UsageWindow(id: "meter", title: "", used: origin.current.used, resetsAt: reset, durationMinutes: 10_080)
+        let datedCases: [(Double, Double, ForecastDisplay)] = [(900, 0.25, .nearReset), (48 * 3_600, 5, .range), (48 * 3_600, 2, .point)]
+        for (margin, width, expected) in datedCases {
+            let date = reset.addingTimeInterval(-margin)
+            let end = date.addingTimeInterval(width * 1_800)
+            let start = date.addingTimeInterval(-width * 1_800)
+            let timing = ForecastTiming(reset: reset, nominal: .init(date: date, secondsBeforeReset: margin),
+                                        conservative: nil, range: start...end, rangeSource: .historicalPaths,
+                                        earliestScenarioCrossing: start)
+            let decision = UsageForecast.presentation(timing: timing, short: false, risk: .material,
+                                                      rangeEligible: true, pointEligible: true)
+            let result = ForecastResult(expectedUsed: 100, exhaustProbability: 0.9, eta: date, etaRange: start...end,
+                                        readiness: .likely, hitWeeks: 4, effectiveWeeks: 4,
+                                        confidence: .learned, display: decision.display, timing: timing, usedPathCount: 24)
+            let card = model.present(result, inventory: inventory, current: origin.current.quota, origin: origin, window: window)
+            let text = card.text ?? ""
+            try require(decision.display == expected && card.presentation == String(describing: expected) && text.contains("antes"),
+                        "new dated text for near-reset vs days-early exhaustion")
+            try require(card.visibleRange == (expected == .range) && card.visibleETA == (expected != .range)
+                        && card.visualWarning == (expected != .nearReset), "new dated coverage and risk")
+            var undated = result
+            undated.display = .riskWithoutTime
+            undated.timeHold = .wideRange
+            let warning = model.present(undated, inventory: inventory, current: origin.current.quota, origin: origin, window: window)
+            try require(warning.presentation == "riskWithoutTime" && warning.text?.contains("agot") == true
+                        && !warning.visibleETA && warning.visualWarning && warning.timeHold == "wideRange",
+                        "B3 undated risk retains the warning and discloses the guard")
+        }
+        #endif
     }
-    print("PASS as-of exposure, checkpoints, approximate labels, early/late hits, brackets and the v1 NDJSON contract")
+    print("PASS as-of exposure, checkpoints, approximate labels, early/late hits, brackets, UI and the v1 NDJSON contract")
 }
