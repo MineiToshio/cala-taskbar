@@ -61,6 +61,8 @@ final class MusicService: ObservableObject {
     private var nextPoll: TimeInterval = 0
     private var nextWebPoll: TimeInterval = 0
     private var webRefreshing = false
+    /// Uptime until which a Spotify that Cala launched is hidden again whenever it shows its window.
+    private var hideSpotifyUntil: TimeInterval = 0
 
     func start(store: ConfigStore) {
         guard cancellation == nil else { return }
@@ -102,6 +104,7 @@ final class MusicService: ObservableObject {
         discovering.removeAll()
         nextPoll = 0
         nextWebPoll = 0
+        hideSpotifyUntil = 0
         selection.select(nil)
         publish()
     }
@@ -246,7 +249,7 @@ final class MusicService: ObservableObject {
                                                running: running != nil)
         guard policy != .ignore, let id = beginAction(source: .spotify) else { return }
         if let running, policy == .useRunningApp {
-            sendSpotifyPlay(running.processIdentifier, id: id, cancel: cancellation)
+            sendSpotifyPlay(running.processIdentifier, launched: false, id: id, cancel: cancellation)
             return
         }
         guard let url = workspace.urlForApplication(withBundleIdentifier: MusicApp.spotify.rawValue) else {
@@ -257,24 +260,43 @@ final class MusicService: ObservableObject {
         configuration.activates = false
         configuration.hides = true
         configuration.addsToRecentItems = false
+        hideSpotifyUntil = ProcessInfo.processInfo.systemUptime + MusicSpotifyStartup.timeout(launched: true)
         Task { [weak self] in
             guard let self, self.actionID == id, !cancellation.isCancelled else { return }
             do {
                 let app = try await self.workspace.openApplication(at: url, configuration: configuration)
                 guard self.actionID == id, !cancellation.isCancelled else { return }
+                self.keepHidden(app)
                 self.syncApps()
-                self.sendSpotifyPlay(app.processIdentifier, id: id, cancel: cancellation)
+                self.sendSpotifyPlay(app.processIdentifier, launched: true, id: id, cancel: cancellation)
             } catch {
+                self.hideSpotifyUntil = 0
                 self.finish(id, app: .spotify, failure: .unavailable)
             }
         }
     }
 
-    private func sendSpotifyPlay(_ pid: pid_t, id: UUID, cancel: ModuleCancellation) {
+    /// Spotify ignores the hidden launch option and shows its window once it has loaded, so hide it again
+    /// until it plays. Hiding also hands focus back to the app the user was in.
+    private func keepHidden(_ app: NSRunningApplication) {
+        Task { [weak self] in
+            while let self, !app.isTerminated, ProcessInfo.processInfo.systemUptime < self.hideSpotifyUntil {
+                if !app.isHidden { app.hide() }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+    }
+
+    private func sendSpotifyPlay(_ pid: pid_t, launched: Bool, id: UUID, cancel: ModuleCancellation) {
         queue.async { [weak self] in
-            let result = Result { try MusicAutomation.startSpotify(pid: pid, cancel: cancel) }
+            let result = Result { try MusicAutomation.startSpotify(pid: pid, launched: launched, cancel: cancel) }
             DispatchQueue.main.async { [weak self] in
-                self?.finish(id, app: .spotify, failure: Self.failure(of: result))
+                guard let self else { return }
+                if launched {
+                    let grace = ProcessInfo.processInfo.systemUptime + MusicSpotifyStartup.hideGrace
+                    self.hideSpotifyUntil = min(self.hideSpotifyUntil, grace)
+                }
+                self.finish(id, app: .spotify, failure: Self.failure(of: result))
             }
         }
     }
@@ -303,6 +325,7 @@ final class MusicService: ObservableObject {
             }
             return
         }
+        if action == .reveal, endpoint.application?.app == .spotify { hideSpotifyUntil = 0 }
         guard let target = endpoint.application, isRunning(endpoint), let id = beginAction(source: target.app.source) else { return }
         queue.async { [weak self] in
             let result = Result { try MusicAutomation.perform(action, on: endpoint, cancel: cancellation) }

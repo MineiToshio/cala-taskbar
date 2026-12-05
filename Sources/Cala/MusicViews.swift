@@ -189,6 +189,9 @@ struct MusicPane: View {
                       "Activa Ver > Desarrollador > Permitir JavaScript desde Apple Events en \(app).")
         case .unavailable:
             return tx("Reopen the player to control it from Cala.", "Vuelve a abrir el reproductor para controlarlo desde Cala.")
+        case .notResponding:
+            return tx("\(app) isn’t responding. Wait for it to finish opening, or restart it.",
+                      "\(app) no responde. Espera a que termine de abrirse o reinícialo.")
         case .noControl:
             return tx("Use the playback controls in \(app) and try again.", "Usa los controles de reproducción en \(app) y vuelve a intentarlo.")
         case .spotifyMissing:

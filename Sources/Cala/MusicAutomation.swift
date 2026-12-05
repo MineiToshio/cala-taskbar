@@ -4,7 +4,7 @@ enum MusicAction: Sendable {
     case previous, play, toggle, next, reveal
 
     fileprivate var spotifyCommand: String? {
-        // previous track, playpause and next track in Spotify.sdef.
+        // previous track, play, playpause and next track in Spotify.sdef.
         switch self {
         case .previous: "Prev"
         case .play: "Play"
@@ -15,6 +15,10 @@ enum MusicAction: Sendable {
     }
 }
 
+/// Sends the scripting dictionary commands as Apple Events from Cala's own process, addressed by PID.
+/// A bundle-addressed event can relaunch an app that quits after the running check; one sent to its old PID fails.
+/// Events used to go through `osascript` and AppleScriptObjC, but macOS never delivers the replies to
+/// NSAppleEventDescriptor events sent from there: every query timed out with -1712 although the target received it.
 enum MusicAutomation {
     typealias Players = (players: [MusicPlayer], issues: [MusicIssue], successfulApps: Set<MusicApp>)
 
@@ -25,118 +29,106 @@ enum MusicAutomation {
         for app in MusicApp.allCases {
             guard let pid = apps[app], !cancel.isCancelled else { continue }
             do {
+                let target = try MusicEventTarget(app: app, pid: pid, cancel: cancel)
                 switch app {
                 case .spotify:
-                    let payload: MusicOutput.SpotifyPayload = try run(spotifyQuery, app: app, pid: pid, cancel: cancel)
-                    players.append(MusicPlayer(endpoint: .spotify(pid: pid), reading: payload.reading))
+                    players.append(MusicPlayer(endpoint: .spotify(pid: pid), reading: try spotifyReading(target)))
                     successfulApps.insert(app)
                 case .chrome, .brave:
-                    let rows: [[String]] = try run(browserQuery, app: app, pid: pid, cancel: cancel)
+                    let rows = try browserTabs(target)
                     successfulApps.insert(app)
-                    for row in rows where row.count == 3 {
-                        guard let reading = MusicOutput.youtube(row[2]) else {
+                    for row in rows {
+                        guard let reading = MusicOutput.youtube(row.payload) else {
                             if !issues.contains(where: { $0.app == app }) {
                                 issues.append(MusicIssue(app: app, failure: .readFailed))
                             }
                             continue
                         }
-                        let endpoint = MusicEndpoint.browser(app: app, pid: pid, window: row[0], tab: row[1])
+                        let endpoint = MusicEndpoint.browser(app: app, pid: pid, window: row.window, tab: row.tab)
                         players.append(MusicPlayer(endpoint: endpoint, reading: reading))
                     }
                 }
-            } catch MusicFailure.unavailable {
-                // The app closed between discovery and the query.
+                MusicEventLog.recover(app)
             } catch {
-                issues.append(MusicIssue(app: app, failure: error as? MusicFailure ?? .readFailed))
+                let failure = MusicEventError.failure(error, app: app)
+                MusicEventLog.failed(app, "scan", error: error)
+                // An app that closed between discovery and the query is not an issue.
+                if failure != .unavailable { issues.append(MusicIssue(app: app, failure: failure)) }
             }
         }
         return (players, issues, successfulApps)
     }
 
     static func perform(_ action: MusicAction, on endpoint: MusicEndpoint, cancel: ModuleCancellation) throws {
-        guard let target = endpoint.application, let body = actionBody(action, on: endpoint) else { return }
-        let result: [String] = try run(body, app: target.app, pid: target.pid, cancel: cancel)
-        if result.first == MusicControlReply.confirmPlayback.rawValue,
-           case let .browser(_, _, window, tab) = endpoint {
-            let probe = browserCommand(browserPlaybackConfirmation, target: browserTarget(window: window, tab: tab))
-            for delay in MusicControlReply.confirmationDelays {
-                Thread.sleep(forTimeInterval: delay)
-                let confirmation: [String] = try run(probe, app: target.app, pid: target.pid, cancel: cancel)
-                if confirmation.first == MusicControlReply.ok.rawValue { return }
-                if confirmation.first == MusicControlReply.unavailable.rawValue { throw MusicFailure.unavailable }
-            }
-            throw MusicFailure.noControl
-        }
-        if let failure = MusicControlReply.failure(for: result.first) { throw failure }
-    }
-
-    static func actionBody(_ action: MusicAction, on endpoint: MusicEndpoint) -> String? {
-        switch endpoint {
-        case .embedded: return nil
-        case .spotify:
-            guard let command = action.spotifyCommand else { return nil }
-            return """
-                my sendEvent(targetAddress, \(code("spfy")), \(code(command)), missing value, 0, missing value)
-                return my musicJSON({"ok"})
-                """
-        case let .browser(_, _, window, tab):
-            let target = browserTarget(window: window, tab: tab)
-            if action != .reveal { return browserCommand(browserControl(action), target: target) }
-            return target + "\n" + """
-                set tabIDs to my getProperty(targetAddress, \(code("ID  ")), my allElements(\(code("CrTb")), targetWindow))
-                repeat with tabNumber from 1 to tabIDs's numberOfItems()
-                    set candidateID to (tabIDs's descriptorAtIndex:tabNumber)'s stringValue()
-                    if candidateID is not missing value and (candidateID as text) is \(literal(tab)) then
-                        my setProperty(targetAddress, \(code("acTI")), targetWindow, current application's NSAppleEventDescriptor's descriptorWithInt32:tabNumber)
-                        set minimizedValue to my getProperty(targetAddress, \(code("pmnd")), targetWindow)
-                        if minimizedValue's booleanValue() as boolean then
-                            my setProperty(targetAddress, \(code("pmnd")), targetWindow, current application's NSAppleEventDescriptor's descriptorWithBoolean:false)
-                        end if
-                        my setProperty(targetAddress, \(code("pidx")), targetWindow, current application's NSAppleEventDescriptor's descriptorWithInt32:1)
-                        return my musicJSON({"ok"})
-                    end if
-                end repeat
-                return my musicJSON({"unavailable"})
-                """
-        }
-    }
-
-    private static func browserTarget(window: String, tab: String) -> String {
-        """
-        set targetWindow to my elementByID(\(code("cwin")), \(literal(window)), rootObject)
-        set targetTab to my elementByID(\(code("CrTb")), \(literal(tab)), targetWindow)
-        if not my isMusicURL(my getProperty(targetAddress, \(code("URL ")), targetTab)) then return my musicJSON({"unavailable"})
-        """
-    }
-
-    private static func browserCommand(_ script: String, target: String) -> String {
-        target + "\n" + """
-            set outcome to my executeJavaScript(targetAddress, targetTab, \(literal(script)))
-            if outcome is missing value then return my musicJSON({"noControl"})
-            return my musicJSON({outcome as text})
-            """
-    }
-
-    static func startSpotify(pid: pid_t, cancel: ModuleCancellation) throws {
-        let readiness = """
-            my getProperty(targetAddress, \(code("pPlS")), rootObject)
-            return my musicJSON({"ready"})
-            """
-        var lastFailure = MusicFailure.unavailable
-        for delay in MusicSpotifyStartup.delays {
-            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-            guard !cancel.isCancelled, running(.spotify, pid: pid) != nil else { throw MusicFailure.unavailable }
-            do {
-                let _: [String] = try run(readiness, app: .spotify, pid: pid, cancel: cancel)
-                try perform(.play, on: .spotify(pid: pid), cancel: cancel)
+        guard let application = endpoint.application else { return }
+        do {
+            let target = try MusicEventTarget(app: application.app, pid: application.pid, cancel: cancel)
+            switch endpoint {
+            case .embedded:
                 return
-            } catch MusicFailure.automationDenied {
-                throw MusicFailure.automationDenied
-            } catch {
-                lastFailure = error as? MusicFailure ?? .readFailed
+            case .spotify:
+                // Reveal only activates the app, which MusicService does after this returns.
+                guard let command = action.spotifyCommand else { return }
+                try target.send("spfy", command)
+            case let .browser(_, _, window, tab):
+                guard let (windowObject, tabObject) = try browserTab(target, window: window, tab: tab) else {
+                    throw MusicFailure.unavailable
+                }
+                if action == .reveal {
+                    try reveal(target, window: windowObject, tab: tab)
+                    return
+                }
+                let reply = try target.javaScript(browserControl(action), in: tabObject)
+                if reply == MusicControlReply.confirmPlayback.rawValue {
+                    for delay in MusicControlReply.confirmationDelays {
+                        Thread.sleep(forTimeInterval: delay)
+                        let confirmation = try target.javaScript(browserPlaybackConfirmation, in: tabObject)
+                        if confirmation == MusicControlReply.ok.rawValue { return }
+                        if confirmation == MusicControlReply.unavailable.rawValue { throw MusicFailure.unavailable }
+                    }
+                    throw MusicFailure.noControl
+                }
+                if let failure = MusicControlReply.failure(for: reply) { throw failure }
             }
+        } catch {
+            MusicEventLog.failed(application.app, "\(action)", error: error)
+            throw MusicEventError.failure(error, app: application.app)
         }
-        throw lastFailure
+    }
+
+    /// Waits for a Spotify that may still be starting, then sends Play until the player reports playback.
+    static func startSpotify(pid: pid_t, launched: Bool, cancel: ModuleCancellation) throws {
+        let start = Date()
+        while true {
+            guard !cancel.isCancelled, running(.spotify, pid: pid) != nil else { throw MusicFailure.unavailable }
+            let reading: Result<MusicPlayback, MusicFailure>
+            var target: MusicEventTarget?
+            do {
+                let candidate = try MusicEventTarget(app: .spotify, pid: pid, cancel: cancel)
+                target = candidate
+                reading = .success(try spotifyPlayback(candidate, timeout: 1))
+            } catch {
+                MusicEventLog.failed(.spotify, "startup", error: error)
+                reading = .failure(MusicEventError.failure(error, app: .spotify))
+            }
+            switch MusicSpotifyStartup.next(after: reading, elapsed: Date().timeIntervalSince(start), launched: launched) {
+            case .done:
+                return
+            case let .fail(failure):
+                throw failure
+            case .sendPlay:
+                do {
+                    try target?.send("spfy", "Play", timeout: 1)
+                } catch {
+                    MusicEventLog.failed(.spotify, "startup play", error: error)
+                    let failure = MusicEventError.failure(error, app: .spotify)
+                    if failure == .automationDenied { throw failure }
+                }
+            case .wait:
+                break
+            }
+            Thread.sleep(forTimeInterval: MusicSpotifyStartup.retryInterval)
+        }
     }
 
     static func running(_ app: MusicApp, pid: pid_t) -> NSRunningApplication? {
@@ -145,195 +137,91 @@ enum MusicAutomation {
         return running
     }
 
-    private static func run<T: Decodable>(_ body: String, app: MusicApp, pid: pid_t, cancel: ModuleCancellation) throws -> T {
-        guard !cancel.isCancelled, running(app, pid: pid) != nil else { throw MusicFailure.unavailable }
-        let target = NSAppleEventDescriptor(processIdentifier: pid)
-        if let descriptor = target.aeDesc {
-            let permission = AEDeterminePermissionToAutomateTarget(descriptor, AEEventClass(typeWildCard),
-                                                                   AEEventID(typeWildCard), true)
-            guard permission == noErr else { throw MusicFailure.scriptError(Int(permission), app: app) }
+    // MARK: Spotify
+
+    private static func spotifyPlayback(_ target: MusicEventTarget, timeout: TimeInterval = 2) throws -> MusicPlayback {
+        let state = try target.get("pPlS", of: .null(), timeout: timeout)
+        return MusicOutput.spotifyPlayback(state?.enumCodeValue ?? 0)
+    }
+
+    private static func spotifyReading(_ target: MusicEventTarget) throws -> MusicReading {
+        let playback = try spotifyPlayback(target)
+        let track = MusicEventTarget.property("pTrk", of: .null())
+        let title: String
+        do {
+            title = MusicEventTarget.text(try target.get("pnam", of: track))
+        } catch let error as MusicEventError where error.isMissingObject {
+            return MusicReading(playback: playback, track: nil)
         }
-        guard !cancel.isCancelled, running(app, pid: pid) != nil else { throw MusicFailure.unavailable }
-        let process = UsageProcess.run("/usr/bin/osascript", ["-e", script(body, app: app, pid: pid)],
-                                       timeout: 4, cancel: cancel)
-        if cancel.isCancelled { throw MusicFailure.unavailable }
-        guard process.status == 0, !process.timedOut else { throw MusicFailure.readFailed }
-        if let output = String(data: process.data, encoding: .utf8), output.hasPrefix("error:") {
-            let number = Int(output.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines))
-            throw MusicFailure.scriptError(number, app: app)
+        if title.isEmpty { return MusicReading(playback: playback, track: nil) }
+        let artist = MusicEventTarget.text(try target.get("pArt", of: track))
+        let artwork = MusicEventTarget.text(try target.get("aUrl", of: track))
+        let duration = try target.get("pDur", of: track)?.doubleValue
+        let position = try target.get("pPos", of: .null())?.doubleValue
+        return MusicOutput.spotify(playback, title: title, artist: artist, artwork: artwork,
+                                   durationMS: duration, position: position)
+    }
+
+    // MARK: Browsers
+
+    private static func browserTabs(_ target: MusicEventTarget) throws -> [(window: String, tab: String, payload: String)] {
+        var found: [(window: String, tab: String, payload: String)] = []
+        guard let windowIDs = try target.get("ID  ", of: MusicEventTarget.every("cwin", in: .null())) else { return found }
+        for windowIDs in MusicEventTarget.items(windowIDs) {
+            do {
+                let windowID = MusicEventTarget.text(windowIDs)
+                let window = MusicEventTarget.element("cwin", id: windowID, in: .null())
+                let allTabs = MusicEventTarget.every("CrTb", in: window)
+                guard let urls = try target.get("URL ", of: allTabs) else { continue }
+                var tabIDs: [NSAppleEventDescriptor]?
+                for (index, url) in MusicEventTarget.items(urls).enumerated() where isMusicURL(MusicEventTarget.text(url)) {
+                    do {
+                        if tabIDs == nil { tabIDs = try target.get("ID  ", of: allTabs).map(MusicEventTarget.items) }
+                        guard let ids = tabIDs, index < ids.count else { continue }
+                        let tabID = MusicEventTarget.text(ids[index])
+                        guard !tabID.isEmpty else { continue }
+                        let tab = MusicEventTarget.element("CrTb", id: tabID, in: window)
+                        guard isMusicURL(MusicEventTarget.text(try target.get("URL ", of: tab))) else { continue }
+                        if let payload = try target.javaScript(browserReading, in: tab), !payload.isEmpty {
+                            found.append((windowID, tabID, payload))
+                        }
+                    } catch let error as MusicEventError where error.isMissingObject {
+                        // The tab closed or moved during the scan.
+                    }
+                }
+            } catch let error as MusicEventError where error.isMissingObject {
+                // The window closed during the scan.
+            }
         }
-        guard let value = try? JSONDecoder().decode(T.self, from: process.data) else { throw MusicFailure.readFailed }
-        return value
+        return found
     }
 
-    /// Send the scripting dictionary commands from AppleScript using a process address. A bundle-addressed tell
-    /// can relaunch an app that quits after the running check. An event sent to its old PID fails instead.
-    static func script(_ body: String, app: MusicApp, pid: pid_t) -> String {
-        """
-        use framework "Foundation"
-        use framework "AppKit"
-
-        on musicJSON(rows)
-            set jsonData to current application's NSJSONSerialization's dataWithJSONObject:rows options:0 |error|:(missing value)
-            set jsonText to current application's NSString's alloc()'s initWithData:jsonData encoding:(current application's NSUTF8StringEncoding)
-            return jsonText as text
-        end musicJSON
-
-        \(eventHandlers)
-        \(app == .spotify ? "" : browserHandlers)
-
-        try
-            set targetApp to current application's NSRunningApplication's runningApplicationWithProcessIdentifier:\(pid)
-            if targetApp is missing value then return "error:-600"
-            if (targetApp's isTerminated() as boolean) then return "error:-600"
-            if (targetApp's bundleIdentifier() as text) is not "\(app.rawValue)" then return "error:-600"
-            set targetAddress to current application's NSAppleEventDescriptor's descriptorWithProcessIdentifier:\(pid)
-            set rootObject to current application's NSAppleEventDescriptor's nullDescriptor()
-            \(body)
-        on error number scriptNumber
-            return "error:" & scriptNumber
-        end try
-        """
+    private static func browserTab(_ target: MusicEventTarget, window: String,
+                                   tab: String) throws -> (NSAppleEventDescriptor, NSAppleEventDescriptor)? {
+        let windowObject = MusicEventTarget.element("cwin", id: window, in: .null())
+        let tabObject = MusicEventTarget.element("CrTb", id: tab, in: windowObject)
+        do {
+            guard isMusicURL(MusicEventTarget.text(try target.get("URL ", of: tabObject))) else { return nil }
+        } catch let error as MusicEventError where error.isMissingObject {
+            return nil
+        }
+        return (windowObject, tabObject)
     }
 
-    private static let eventHandlers = """
-        on sendEvent(address, eventClass, eventKind, directObject, argumentKey, argumentValue)
-            set messageEvent to current application's NSAppleEventDescriptor's appleEventWithEventClass:eventClass eventID:eventKind targetDescriptor:address returnID:-1 transactionID:0
-            if directObject is not missing value then messageEvent's setParamDescriptor:directObject forKeyword:\(code("----"))
-            if argumentValue is not missing value then messageEvent's setParamDescriptor:argumentValue forKeyword:argumentKey
-            set {eventReply, sendError} to messageEvent's sendEventWithOptions:\(kAEWaitReply | kAENeverInteract) |timeout|:2 |error|:(reference)
-            if sendError is not missing value then error number (sendError's code() as integer)
-            if eventReply is missing value then error number -1708
-            set replyError to eventReply's paramDescriptorForKeyword:\(code("errn"))
-            if replyError is not missing value then
-                set replyNumber to replyError's int32Value() as integer
-                if replyNumber is not 0 then error number replyNumber
-            end if
-            return eventReply's paramDescriptorForKeyword:\(code("----"))
-        end sendEvent
-
-        on objectSpecifier(desiredClass, keyForm, selectorValue, containerValue)
-            set descriptors to current application's NSAppleEventDescriptor
-            set specifierRecord to descriptors's recordDescriptor()
-            specifierRecord's setDescriptor:(descriptors's descriptorWithTypeCode:desiredClass) forKeyword:\(code("want"))
-            specifierRecord's setDescriptor:(descriptors's descriptorWithEnumCode:keyForm) forKeyword:\(code("form"))
-            specifierRecord's setDescriptor:selectorValue forKeyword:\(code("seld"))
-            specifierRecord's setDescriptor:containerValue forKeyword:\(code("from"))
-            return specifierRecord's coerceToDescriptorType:\(code("obj "))
-        end objectSpecifier
-
-        on propertyOf(propertyCode, containerValue)
-            set propertyKey to current application's NSAppleEventDescriptor's descriptorWithTypeCode:propertyCode
-            return my objectSpecifier(\(code("prop")), \(code("prop")), propertyKey, containerValue)
-        end propertyOf
-
-        on getProperty(address, propertyCode, containerValue)
-            return my sendEvent(address, \(code("core")), \(code("getd")), my propertyOf(propertyCode, containerValue), 0, missing value)
-        end getProperty
-
-        on textOf(valueDescriptor)
-            if valueDescriptor is missing value then return ""
-            set valueText to valueDescriptor's stringValue()
-            if valueText is missing value then return ""
-            return valueText as text
-        end textOf
-        """
-
-    private static let browserHandlers = """
-        on setProperty(address, propertyCode, containerValue, newValue)
-            my sendEvent(address, \(code("core")), \(code("setd")), my propertyOf(propertyCode, containerValue), \(code("data")), newValue)
-        end setProperty
-
-        on elementByID(desiredClass, identifier, containerValue)
-            set identifierDescriptor to current application's NSAppleEventDescriptor's descriptorWithString:identifier
-            return my objectSpecifier(desiredClass, \(code("ID  ")), identifierDescriptor, containerValue)
-        end elementByID
-
-        on allElements(desiredClass, containerValue)
-            set descriptors to current application's NSAppleEventDescriptor
-            set allCode to descriptors's descriptorWithTypeCode:\(code("all "))
-            set ordinal to descriptors's descriptorWithDescriptorType:\(code("abso")) |data|:(allCode's |data|())
-            return my objectSpecifier(desiredClass, \(code("indx")), ordinal, containerValue)
-        end allElements
-
-        on executeJavaScript(address, tabObject, sourceText)
-            set scriptDescriptor to current application's NSAppleEventDescriptor's descriptorWithString:sourceText
-            set javascriptResult to my sendEvent(address, \(code("CrSu")), \(code("ExJa")), tabObject, \(code("JvSc")), scriptDescriptor)
-            if javascriptResult is missing value then return missing value
-            return javascriptResult's stringValue()
-        end executeJavaScript
-
-        on isMusicURL(urlDescriptor)
-            set tabURL to my textOf(urlDescriptor)
-            return tabURL is "https://music.youtube.com" or tabURL starts with "https://music.youtube.com/"
-        end isMusicURL
-        """
-
-    static let spotifyQuery = """
-        set musicState to "stopped"
-        set spotifyState to my getProperty(targetAddress, \(code("pPlS")), rootObject)
-        set stateCode to spotifyState's enumCodeValue() as integer
-        if stateCode is \(code("kPSP")) then set musicState to "playing"
-        if stateCode is \(code("kPSp")) then set musicState to "paused"
-        set trackObject to my propertyOf(\(code("pTrk")), rootObject)
-        try
-            set trackTitle to my textOf(my getProperty(targetAddress, \(code("pnam")), trackObject))
-        on error number -1728
-            return my musicJSON({musicState})
-        end try
-        if trackTitle is "" then return my musicJSON({musicState})
-        set trackArtist to my textOf(my getProperty(targetAddress, \(code("pArt")), trackObject))
-        set coverURL to my textOf(my getProperty(targetAddress, \(code("aUrl")), trackObject))
-        set durationMS to (my getProperty(targetAddress, \(code("pDur")), trackObject))'s doubleValue() as real
-        set positionSeconds to (my getProperty(targetAddress, \(code("pPos")), rootObject))'s doubleValue() as real
-        return my musicJSON({musicState, trackTitle, trackArtist, coverURL, durationMS, positionSeconds})
-        """
-
-    static let browserQuery = """
-        set foundTabs to {}
-        set windowIDs to my getProperty(targetAddress, \(code("ID  ")), my allElements(\(code("cwin")), rootObject))
-        if windowIDs is missing value then return my musicJSON(foundTabs)
-        repeat with windowNumber from 1 to windowIDs's numberOfItems()
-            try
-                set windowID to my textOf(windowIDs's descriptorAtIndex:windowNumber)
-                set musicWindow to my elementByID(\(code("cwin")), windowID, rootObject)
-                set allTabs to my allElements(\(code("CrTb")), musicWindow)
-                set tabURLs to my getProperty(targetAddress, \(code("URL ")), allTabs)
-                if tabURLs is not missing value then
-                    set tabIDs to missing value
-                    repeat with tabNumber from 1 to tabURLs's numberOfItems()
-                        if my isMusicURL(tabURLs's descriptorAtIndex:tabNumber) then
-                            try
-                                if tabIDs is missing value then set tabIDs to my getProperty(targetAddress, \(code("ID  ")), allTabs)
-                                set tabID to my textOf(tabIDs's descriptorAtIndex:tabNumber)
-                                if tabID is not "" then
-                                    set musicTab to my elementByID(\(code("CrTb")), tabID, musicWindow)
-                                    if my isMusicURL(my getProperty(targetAddress, \(code("URL ")), musicTab)) then
-                                        set payload to my executeJavaScript(targetAddress, musicTab, \(literal(browserReading)))
-                                        if payload is not missing value and (payload as text) is not "" then
-                                            set end of foundTabs to {windowID, tabID, payload as text}
-                                        end if
-                                    end if
-                                end if
-                            on error number tabError
-                                if tabError is not -1728 and tabError is not -1719 then error number tabError
-                            end try
-                        end if
-                    end repeat
-                end if
-            on error number windowError
-                if windowError is not -1728 and windowError is not -1719 then error number windowError
-            end try
-        end repeat
-        return my musicJSON(foundTabs)
-        """
-
-    private static func code(_ fourCC: String) -> UInt32 {
-        fourCC.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
+    private static func reveal(_ target: MusicEventTarget, window: NSAppleEventDescriptor, tab: String) throws {
+        let ids = try target.get("ID  ", of: MusicEventTarget.every("CrTb", in: window)).map(MusicEventTarget.items) ?? []
+        guard let index = ids.firstIndex(where: { MusicEventTarget.text($0) == tab }) else {
+            throw MusicFailure.unavailable
+        }
+        try target.set("acTI", of: window, to: NSAppleEventDescriptor(int32: Int32(index + 1)))
+        if try target.get("pmnd", of: window)?.booleanValue == true {
+            try target.set("pmnd", of: window, to: NSAppleEventDescriptor(boolean: false))
+        }
+        try target.set("pidx", of: window, to: NSAppleEventDescriptor(int32: 1))
     }
 
-    private static func literal(_ value: String) -> String {
-        "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    static func isMusicURL(_ url: String) -> Bool {
+        url == "https://music.youtube.com" || url.hasPrefix("https://music.youtube.com/")
     }
 
     static let browserReading = #"""
@@ -433,4 +321,135 @@ enum MusicAutomation {
             return video && !video.paused && !video.ended && video.readyState >= 3 ? 'ok' : 'noControl';
         })()
         """
+}
+
+/// An Apple Event error number, as the target or the Apple Event Manager reported it.
+struct MusicEventError: Error, Equatable {
+    let code: Int
+
+    /// errAENoSuchObject and errAEIllegalIndex: the window or tab went away.
+    var isMissingObject: Bool { code == -1728 || code == -1719 }
+
+    static func failure(_ error: Error, app: MusicApp) -> MusicFailure {
+        if let failure = error as? MusicFailure { return failure }
+        if let error = error as? MusicEventError { return MusicFailure.scriptError(error.code, app: app) }
+        return .readFailed
+    }
+}
+
+/// One target process. Every event waits for its reply and never shows UI in the target.
+struct MusicEventTarget {
+    let app: MusicApp
+    let pid: pid_t
+    let cancel: ModuleCancellation
+    private let address: NSAppleEventDescriptor
+
+    init(app: MusicApp, pid: pid_t, cancel: ModuleCancellation) throws {
+        guard !cancel.isCancelled, MusicAutomation.running(app, pid: pid) != nil else { throw MusicFailure.unavailable }
+        self.app = app
+        self.pid = pid
+        self.cancel = cancel
+        address = NSAppleEventDescriptor(processIdentifier: pid)
+        if let descriptor = address.aeDesc {
+            // Asks once when the user has not decided yet, then answers from the Automation settings.
+            let permission = AEDeterminePermissionToAutomateTarget(descriptor, AEEventClass(typeWildCard),
+                                                                   AEEventID(typeWildCard), true)
+            guard permission == noErr else { throw MusicEventError(code: Int(permission)) }
+        }
+    }
+
+    @discardableResult
+    func send(_ eventClass: String, _ eventID: String, direct: NSAppleEventDescriptor? = nil,
+              parameter: (key: String, value: NSAppleEventDescriptor)? = nil,
+              timeout: TimeInterval = 2) throws -> NSAppleEventDescriptor? {
+        guard !cancel.isCancelled, MusicAutomation.running(app, pid: pid) != nil else { throw MusicFailure.unavailable }
+        let event = NSAppleEventDescriptor.appleEvent(withEventClass: Self.code(eventClass), eventID: Self.code(eventID),
+                                                      targetDescriptor: address,
+                                                      returnID: AEReturnID(kAutoGenerateReturnID),
+                                                      transactionID: AETransactionID(kAnyTransactionID))
+        if let direct { event.setParam(direct, forKeyword: keyDirectObject) }
+        if let parameter { event.setParam(parameter.value, forKeyword: Self.code(parameter.key)) }
+        let reply: NSAppleEventDescriptor
+        do {
+            reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: timeout)
+        } catch {
+            throw MusicEventError(code: (error as NSError).code)
+        }
+        if let number = reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value, number != 0 {
+            throw MusicEventError(code: Int(number))
+        }
+        return reply.paramDescriptor(forKeyword: keyDirectObject)
+    }
+
+    func get(_ property: String, of container: NSAppleEventDescriptor,
+             timeout: TimeInterval = 2) throws -> NSAppleEventDescriptor? {
+        try send("core", "getd", direct: Self.property(property, of: container), timeout: timeout)
+    }
+
+    func set(_ property: String, of container: NSAppleEventDescriptor, to value: NSAppleEventDescriptor) throws {
+        try send("core", "setd", direct: Self.property(property, of: container), parameter: ("data", value))
+    }
+
+    /// Chromium's `execute javascript`. The reply is the script's synchronous result as text.
+    func javaScript(_ source: String, in tab: NSAppleEventDescriptor) throws -> String? {
+        try send("CrSu", "ExJa", direct: tab, parameter: ("JvSc", NSAppleEventDescriptor(string: source)))?.stringValue
+    }
+
+    static func property(_ code: String, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        specifier("prop", form: "prop", selector: NSAppleEventDescriptor(typeCode: Self.code(code)), in: container)
+    }
+
+    static func element(_ elementClass: String, id: String, in container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        specifier(elementClass, form: "ID  ", selector: NSAppleEventDescriptor(string: id), in: container)
+    }
+
+    static func every(_ elementClass: String, in container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let all = NSAppleEventDescriptor(descriptorType: code("abso"), data: NSAppleEventDescriptor(typeCode: code("all ")).data)
+        return specifier(elementClass, form: "indx", selector: all ?? .null(), in: container)
+    }
+
+    static func items(_ list: NSAppleEventDescriptor) -> [NSAppleEventDescriptor] {
+        guard list.numberOfItems > 0 else { return [] }
+        return (1...list.numberOfItems).compactMap { list.atIndex($0) }
+    }
+
+    static func text(_ value: NSAppleEventDescriptor?) -> String { value?.stringValue ?? "" }
+
+    private static func specifier(_ wanted: String, form: String, selector: NSAppleEventDescriptor,
+                                  in container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: code(wanted)), forKeyword: code("want"))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: code(form)), forKeyword: code("form"))
+        record.setDescriptor(selector, forKeyword: code("seld"))
+        record.setDescriptor(container, forKeyword: code("from"))
+        return record.coerce(toDescriptorType: code("obj ")) ?? record
+    }
+
+    static func code(_ fourCC: String) -> UInt32 {
+        fourCC.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+}
+
+/// Writes each app's Apple Event failure to debug.log once, until a scan of that app succeeds again.
+enum MusicEventLog {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var reported: [MusicApp: Int] = [:]
+
+    static func failed(_ app: MusicApp, _ operation: String, error: Error) {
+        let code = (error as? MusicEventError)?.code
+        let failure = MusicEventError.failure(error, app: app)
+        if operation == "scan" {
+            let key = code ?? -1
+            let isNew = lock.withLock {
+                defer { reported[app] = key }
+                return reported[app] != key
+            }
+            guard isNew else { return }
+        }
+        log("music: \(app.title) \(operation) failed: \(failure)\(code.map { " (Apple Event error \($0))" } ?? "")")
+    }
+
+    static func recover(_ app: MusicApp) {
+        lock.withLock { _ = reported.removeValue(forKey: app) }
+    }
 }

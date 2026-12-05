@@ -138,7 +138,31 @@ private enum MusicCases {
                 && MusicSpotifyStartup.decide(playRequested: true, enabled: false, running: false) == .ignore
                 && MusicSpotifyStartup.decide(playRequested: true, enabled: true, running: true) == .useRunningApp
                 && MusicSpotifyStartup.decide(playRequested: true, enabled: true, running: false) == .launchHidden
-                && MusicSpotifyStartup.delays.count == 4
+        }),
+        ("A launched Spotify gets time to answer, Play repeats until it plays, and denial stops at once", {
+            typealias Startup = MusicSpotifyStartup
+            let launchLimit = Startup.timeout(launched: true)
+            return launchLimit > 10 && Startup.timeout(launched: false) < launchLimit
+                && Startup.next(after: .success(.playing), elapsed: 0, launched: true) == .done
+                && Startup.next(after: .success(.paused), elapsed: 1, launched: true) == .sendPlay
+                && Startup.next(after: .success(.stopped), elapsed: 1, launched: false) == .sendPlay
+                // A cold Spotify times out or is not registered yet; keep waiting instead of failing.
+                && Startup.next(after: .failure(.notResponding), elapsed: 3, launched: true) == .wait
+                && Startup.next(after: .failure(.unavailable), elapsed: 0.5, launched: true) == .wait
+                && Startup.next(after: .failure(.unavailable), elapsed: 0.5, launched: false) == .fail(.unavailable)
+                && Startup.next(after: .failure(.automationDenied), elapsed: 0, launched: true) == .fail(.automationDenied)
+                && Startup.next(after: .failure(.notResponding), elapsed: launchLimit, launched: true)
+                    == .fail(.notResponding)
+                && Startup.next(after: .success(.paused), elapsed: launchLimit, launched: true) == .fail(.noControl)
+        }),
+        ("Spotify's player state codes and direct Apple Event values build the same reading as its JSON form", {
+            let reading = MusicOutput.spotify(MusicOutput.spotifyPlayback(0x6B50_5350), title: " Song ", artist: "Artist",
+                                              artwork: "https://i.scdn.co/cover", durationMS: 200_000, position: 42.5)
+            return MusicOutput.spotifyPlayback(0x6B50_5370) == .paused
+                && MusicOutput.spotifyPlayback(0x6B50_5353) == .stopped
+                && MusicOutput.spotifyPlayback(0) == .stopped
+                && reading == spotifyReading(#"["playing","Song","Artist","https://i.scdn.co/cover",200000,42.5]"#)
+                && reading.track?.title == "Song" && reading.track?.duration == 200
         }),
         ("Automation denial, disabled browser JavaScript and closed apps map to distinct outcomes", {
             MusicFailure.scriptError(-1743, app: .spotify) == .automationDenied
@@ -149,6 +173,13 @@ private enum MusicCases {
                 && MusicFailure.scriptError(-600, app: .chrome) == .unavailable
                 && MusicFailure.scriptError(-609, app: .spotify) == .unavailable
                 && MusicFailure.scriptError(nil, app: .spotify) == .readFailed
+        }),
+        ("A missing reply, pending consent and unknown errors map to specific outcomes", {
+            MusicFailure.scriptError(-1712, app: .spotify) == .notResponding
+                && MusicFailure.scriptError(-1712, app: .chrome) == .notResponding
+                && MusicFailure.scriptError(-1744, app: .chrome) == .automationDenied
+                && MusicFailure.scriptError(-1708, app: .spotify) == .readFailed
+                && MusicFailure.scriptError(-1728, app: .chrome) == .readFailed
         }),
         ("A hidden widget polls Spotify without rediscovering browsers that had no music tabs", {
             let running: [MusicApp: Int32] = [.spotify: 10, .chrome: 20, .brave: 30]
@@ -227,6 +258,33 @@ final class MusicTests: XCTestCase {
         for (name, check) in MusicCases.all {
             XCTAssertTrue(check(), name)
         }
+    }
+
+    func testAppleEventErrorsKeepTheirSpecificFailure() {
+        XCTAssertEqual(MusicEventError.failure(MusicEventError(code: -1743), app: .spotify), .automationDenied)
+        XCTAssertEqual(MusicEventError.failure(MusicEventError(code: -1712), app: .chrome), .notResponding)
+        XCTAssertEqual(MusicEventError.failure(MusicEventError(code: 12), app: .brave), .javascriptDisabled)
+        XCTAssertEqual(MusicEventError.failure(MusicFailure.unavailable, app: .spotify), .unavailable)
+        XCTAssertEqual(MusicEventError.failure(CocoaError(.fileNoSuchFile), app: .spotify), .readFailed)
+        XCTAssertTrue(MusicEventError(code: -1728).isMissingObject)
+        XCTAssertTrue(MusicEventError(code: -1719).isMissingObject)
+        XCTAssertFalse(MusicEventError(code: -1712).isMissingObject)
+    }
+
+    func testAppleEventSpecifiersUseTheScriptingDictionaryCodes() {
+        let tab = MusicEventTarget.element("CrTb", id: "42", in: MusicEventTarget.every("cwin", in: .null()))
+        let property = MusicEventTarget.property("URL ", of: tab)
+        XCTAssertEqual(property.descriptorType, MusicEventTarget.code("obj "))
+        let record = property.coerce(toDescriptorType: MusicEventTarget.code("reco"))
+        XCTAssertEqual(record?.forKeyword(MusicEventTarget.code("want"))?.typeCodeValue, MusicEventTarget.code("prop"))
+        XCTAssertEqual(record?.forKeyword(MusicEventTarget.code("seld"))?.typeCodeValue, MusicEventTarget.code("URL "))
+        let container = record?.forKeyword(MusicEventTarget.code("from"))?.coerce(toDescriptorType: MusicEventTarget.code("reco"))
+        XCTAssertEqual(container?.forKeyword(MusicEventTarget.code("want"))?.typeCodeValue, MusicEventTarget.code("CrTb"))
+        XCTAssertEqual(container?.forKeyword(MusicEventTarget.code("seld"))?.stringValue, "42")
+        XCTAssertTrue(MusicAutomation.isMusicURL("https://music.youtube.com/watch?v=1"))
+        XCTAssertTrue(MusicAutomation.isMusicURL("https://music.youtube.com"))
+        XCTAssertFalse(MusicAutomation.isMusicURL("https://music.youtube.com.example.org/"))
+        XCTAssertFalse(MusicAutomation.isMusicURL("https://www.youtube.com/"))
     }
 
     func testFocusPlaylistWaitsForExplicitlyEmptyQueueDespitePlayerBar() throws {

@@ -78,16 +78,21 @@ enum MusicFailure: Error, Equatable, Sendable {
     case automationDenied
     case javascriptDisabled
     case unavailable
+    case notResponding
     case noControl
     case readFailed
     case spotifyMissing
     case playerLoadFailed
 
+    /// Maps an Apple Event error number. -1743 is a denied Automation permission and -1744 one that still needs
+    /// the user's consent. -1712 is a reply that never arrived. Chromium answers 12 when Allow JavaScript from
+    /// Apple Events is off.
     static func scriptError(_ number: Int?, app: MusicApp) -> Self {
         switch number {
-        case -1743: .automationDenied
+        case -1743, -1744: .automationDenied
         case 12 where app.source == .youtubeMusic: .javascriptDisabled
         case -600, -609: .unavailable
+        case -1712: .notResponding
         default: .readFailed
         }
     }
@@ -133,11 +138,26 @@ enum MusicOutput {
             let title = try fields.decodeIfPresent(String.self)
             let artist = try fields.decodeIfPresent(String.self)
             let artwork = try fields.decodeIfPresent(String.self)
-            // Spotify reports the track length in milliseconds and the playback position in seconds.
-            let duration = try fields.decodeIfPresent(Double.self).map { $0 / 1000 }
+            let duration = try fields.decodeIfPresent(Double.self)
             let position = try fields.decodeIfPresent(Double.self)
-            reading = MusicOutput.reading(playback, title: title, artist: artist, artwork: MusicOutput.artworkURL(artwork),
-                                          duration: duration, position: position)
+            reading = MusicOutput.spotify(playback, title: title, artist: artist, artwork: artwork,
+                                          durationMS: duration, position: position)
+        }
+    }
+
+    static func spotify(_ playback: MusicPlayback, title: String?, artist: String?, artwork: String?,
+                        durationMS: Double?, position: Double?) -> MusicReading {
+        // Spotify reports the track length in milliseconds and the playback position in seconds.
+        reading(playback, title: title, artist: artist, artwork: artworkURL(artwork),
+                duration: durationMS.map { $0 / 1000 }, position: position)
+    }
+
+    /// Spotify's player state enumeration: kPSP is playing and kPSp is paused. Anything else is stopped.
+    static func spotifyPlayback(_ code: UInt32) -> MusicPlayback {
+        switch code {
+        case 0x6B50_5350: .playing
+        case 0x6B50_5370: .paused
+        default: .stopped
         }
     }
 
@@ -259,8 +279,28 @@ enum MusicSpotifyStartup: Equatable {
         return running ? .useRunningApp : .launchHidden
     }
 
-    /// Each attempt probes the running process before sending the idempotent Play event.
-    static let delays: [TimeInterval] = [0, 0.25, 0.5, 1]
+    /// A cold Spotify takes several seconds to answer Apple Events and to load its player.
+    static func timeout(launched: Bool) -> TimeInterval { launched ? 20 : 3 }
+    /// Pause between probes. Each probe reads the player state and resends the idempotent Play while it is not playing.
+    static let retryInterval: TimeInterval = 0.5
+    /// Spotify can show its window after it starts answering. Keep hiding it this long after playback starts.
+    static let hideGrace: TimeInterval = 3
+
+    enum Probe: Equatable { case done, sendPlay, wait, fail(MusicFailure) }
+
+    /// What to do after reading the player state (or failing to) at `elapsed` seconds into the startup.
+    static func next(after reading: Result<MusicPlayback, MusicFailure>, elapsed: TimeInterval, launched: Bool) -> Probe {
+        switch reading {
+        case .success(.playing): return .done
+        case .failure(.automationDenied): return .fail(.automationDenied)
+        case .failure(.unavailable) where !launched: return .fail(.unavailable)
+        case _ where elapsed >= timeout(launched: launched):
+            if case let .failure(failure) = reading { return .fail(failure) }
+            return .fail(.noControl)
+        case .success: return .sendPlay
+        case .failure: return .wait
+        }
+    }
 }
 
 /// Tracks playback transitions so ties between playing sources and browser tabs are stable.
