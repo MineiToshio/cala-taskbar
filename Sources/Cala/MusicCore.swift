@@ -342,6 +342,14 @@ struct MusicActionGate {
         if source != .youtubeMusicCala { reset() }
     }
 
+    mutating func cancelEmbedded() {
+        if source == .youtubeMusicCala { reset() }
+    }
+
+    func canStartEmbedded(_ id: UUID, enabled: Bool) -> Bool {
+        enabled && self.id == id && source == .youtubeMusicCala
+    }
+
     mutating func reset() {
         id = nil
         source = nil

@@ -118,6 +118,8 @@ final class MusicService: ObservableObject {
             if actionIssue?.app != nil { actionIssue = nil }
         }
         if previous.embedded == true && settings.embedded != true {
+            action.cancelEmbedded()
+            acting = actionID != nil
             webPlayer.release()
             if actionIssue?.app == nil { actionIssue = nil }
         }
@@ -285,7 +287,13 @@ final class MusicService: ObservableObject {
             guard let id = beginAction(source: .youtubeMusicCala) else { return }
             let playlist = settings.playlist
             Task { [weak self] in
-                guard let self, self.actionID == id else { return }
+                guard let self else { return }
+                // The store can change before its update arrives on the main queue.
+                let enabled = self.settings.embedded == true && self.store?.config.musicEmbeddedEnabled == true
+                guard self.action.canStartEmbedded(id, enabled: enabled) else {
+                    self.finish(id, app: nil, failure: nil)
+                    return
+                }
                 do {
                     try await self.webPlayer.control(action, playlist: playlist)
                     self.finish(id, app: nil, failure: nil)

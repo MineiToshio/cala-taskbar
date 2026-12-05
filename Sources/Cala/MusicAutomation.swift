@@ -349,6 +349,18 @@ enum MusicAutomation {
                 state = video?.currentSrc ? (video.paused ? 'paused' : 'playing') : 'stopped';
             }
             const title = metadata?.title || player?.querySelector('.title')?.textContent;
+            let hasQueue = video?.currentSrc || video?.src || video?.srcObject || title?.trim() ? true : null;
+            if (hasQueue === null) {
+                try {
+                    const queue = document.querySelector('ytmusic-player-queue')?.getState?.()?.queue;
+                    // The player bar can appear before an existing queue has loaded.
+                    if (Array.isArray(queue?.items)) {
+                        hasQueue = queue.items.length > 0 || (queue.automixItems?.length ?? 0) > 0;
+                    }
+                } catch {
+                    // An unreadable queue stays unknown.
+                }
+            }
             const signIn = document.querySelector(
                 'ytmusic-nav-bar .sign-in-link, ytmusic-nav-bar a[href*="ServiceLogin"], ' +
                 'ytmusic-nav-bar a[href*="/signin"], ytmusic-nav-bar [aria-label="Sign in"], ' +
@@ -364,7 +376,7 @@ enum MusicAutomation {
             return JSON.stringify({
                 state,
                 session: accountState,
-                hasQueue: video?.currentSrc || title?.trim() ? true : player ? false : null,
+                hasQueue,
                 title,
                 artist: metadata?.artist || player?.querySelector('.byline')?.textContent,
                 artwork: metadata?.artwork?.map(image => image.src).reverse(),

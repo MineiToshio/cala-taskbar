@@ -229,6 +229,69 @@ final class MusicTests: XCTestCase {
         }
     }
 
+    func testFocusPlaylistWaitsForExplicitlyEmptyQueueDespitePlayerBar() throws {
+        let context = try XCTUnwrap(JSContext())
+        context.evaluateScript("""
+            const location = { origin: 'https://music.youtube.com' };
+            const navigator = {};
+            const window = {};
+            const player = { querySelector() { return null; } };
+            const video = { src: '', currentSrc: '', paused: true };
+            let queue;
+            const document = { querySelector(selector) {
+                if (selector === 'video') return video;
+                if (selector === 'ytmusic-player-bar') return player;
+                if (selector === 'ytmusic-player-queue') return queue;
+                return null;
+            } };
+            """)
+        let playlist = try XCTUnwrap(MusicWebPolicy.focusPlaylist("https://music.youtube.com/playlist?list=focus"))
+        func plan() throws -> MusicWebPolicy.PlayPlan {
+            let json = try XCTUnwrap(context.evaluateScript(MusicAutomation.browserReading)?.toString())
+            let reading = try XCTUnwrap(MusicOutput.youtubeState(json))
+            return MusicWebPolicy.playPlan(reading: reading, playlist: playlist)
+        }
+
+        XCTAssertEqual(try plan(), .waitForQueue)
+        context.evaluateScript("video.src = 'blob:pending-track';")
+        XCTAssertEqual(try plan(), .control)
+        context.evaluateScript("queue = { getState() { return { queue: { items: [] } }; } };")
+        XCTAssertEqual(try plan(), .control)
+        context.evaluateScript("video.currentSrc = video.src; video.src = '';")
+        XCTAssertEqual(try plan(), .control)
+        context.evaluateScript("video.currentSrc = ''; queue.getState = () => ({queue: {items: [{}]}});")
+        XCTAssertEqual(try plan(), .control)
+        context.evaluateScript("queue.getState = () => ({queue: {items: [], automixItems: [{}]}});")
+        XCTAssertEqual(try plan(), .control)
+        context.evaluateScript("queue.getState = () => ({queue: {items: []}});")
+        XCTAssertEqual(try plan(), .loadPlaylist(playlist))
+        context.evaluateScript("queue.getState = () => ({});")
+        XCTAssertEqual(try plan(), .waitForQueue)
+        context.evaluateScript("queue.getState = () => { throw new Error('not ready'); };")
+        XCTAssertEqual(try plan(), .waitForQueue)
+        XCTAssertNil(context.exception)
+    }
+
+    func testDisablingEmbeddedPlayerInvalidatesQueuedControl() throws {
+        var gate = MusicActionGate()
+        let queued = try XCTUnwrap(gate.begin(source: .youtubeMusicCala))
+        XCTAssertTrue(gate.canStartEmbedded(queued, enabled: true))
+        XCTAssertFalse(gate.canStartEmbedded(queued, enabled: false))
+
+        gate.cancelEmbedded()
+        XCTAssertNil(gate.id)
+        let replacement = try XCTUnwrap(gate.begin(source: .youtubeMusicCala))
+        XCTAssertFalse(gate.canStartEmbedded(queued, enabled: true))
+        XCTAssertFalse(gate.finish(queued))
+        XCTAssertTrue(gate.canStartEmbedded(replacement, enabled: true))
+        XCTAssertTrue(gate.finish(replacement))
+
+        let spotify = try XCTUnwrap(gate.begin(source: .spotify))
+        gate.cancelEmbedded()
+        XCTAssertEqual(gate.id, spotify)
+        XCTAssertFalse(gate.canStartEmbedded(spotify, enabled: true))
+    }
+
     func testVideoFallbackRequiresPlaybackAfterPlayRequest() throws {
         let context = try XCTUnwrap(JSContext())
         context.evaluateScript("""
