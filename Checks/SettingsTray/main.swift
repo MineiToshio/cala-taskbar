@@ -11,7 +11,7 @@ func expect(_ name: String, _ actual: [String], _ expected: [String]) {
 // ConfigStore references the app logger. These checks only decode Config and never open the store.
 func log(_ message: String) { print(message) }
 
-let preWeatherConfig = """
+let preMusicConfig = """
     {
       "trayOrder": ["__t_user", "__t_disk", "__t_wifi", "__t_kb", "__t_bt", "__t_bright", "__t_vol",
                     "__t_usage_combined", "__t_system", "__t_docker", "__t_servers", "__t_projects",
@@ -19,14 +19,16 @@ let preWeatherConfig = """
       "trayLayout": {"__t_user": "bar", "__t_disk": "more", "__t_wifi": "hidden"}
     }
     """
-let upgraded = try JSONDecoder().decode(Config.self, from: Data(preWeatherConfig.utf8))
+let upgraded = try JSONDecoder().decode(Config.self, from: Data(preMusicConfig.utf8))
 let upgradedHidden = upgraded.orderedTrayIDs.filter { upgraded.place($0) == .hidden }
-expect("Weather appears once in Hidden alongside items hidden before the upgrade", upgradedHidden, [trayWeather, trayWifi])
-expect("Adding Weather preserves the previous tray order", upgraded.orderedTrayIDs.filter { $0 != trayWeather }, upgraded.trayOrder)
+expect("New widgets appear once in Hidden alongside items hidden before the upgrade",
+       upgradedHidden, [trayWeather, trayWifi, trayMusic])
+expect("Adding widgets preserves the previous tray order",
+       upgraded.orderedTrayIDs.filter { $0 != trayWeather && $0 != trayMusic }, upgraded.trayOrder)
 guard upgraded.barTrayIDs.first == trayUser, upgraded.moreTrayIDs.first == trayDisk else {
-    fatalError("FAIL adding Weather must preserve the saved bar and More placements")
+    fatalError("FAIL adding widgets must preserve the saved bar and More placements")
 }
-print("PASS Adding Weather preserves the saved bar and More placements")
+print("PASS Adding widgets preserves the saved bar and More placements")
 
 expect("Moving Wi-Fi preserves the relative positions of unknown saved IDs",
        mergingTrayOrder(["future-first", "wifi", "future-middle", "volume", "future-last"], with: ["volume", "wifi"]),
@@ -159,7 +161,7 @@ func expectServices(_ name: String, _ actual: Set<TrayService>, _ expected: Set<
     print("PASS \(name)")
 }
 
-let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayWeather, trayDocker, trayServers, trayProjects, trayMail,
+let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayWeather, trayMusic, trayDocker, trayServers, trayProjects, trayMail,
                  trayTasks, trayBatt, trayUser, trayDownloads, trayTrash]
 func shown(hiding hidden: Set<String>, more: Set<String> = []) -> Set<String> {
     TrayServicePlan.visibleItems(placeable) { hidden.contains($0) ? .hidden : (more.contains($0) ? .more : .bar) }
@@ -168,8 +170,8 @@ let everything = Set(TrayService.allCases)
 
 expectServices("Every service runs when every item is shown and the welcome is done",
                TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: true), everything)
-expectServices("Usage, mail, tasks and Projects wait for the welcome",
-               TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: false), everything.subtracting([.usage, .mail, .tasks, .projects]))
+expectServices("Usage, mail, tasks, Projects and Music wait for the welcome",
+               TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: false), everything.subtracting([.usage, .mail, .tasks, .projects, .music]))
 expectServices("Hiding Tasks stops only tasks",
                TrayServicePlan.wanted(visible: shown(hiding: [trayTasks]), welcomeDone: true), everything.subtracting([.tasks]))
 expectServices("Hiding Mail stops only mail",
@@ -192,7 +194,7 @@ expectServices("Hiding every placeable item keeps only the clock's calendar",
                TrayServicePlan.wanted(visible: shown(hiding: Set(placeable)), welcomeDone: true), [.calendar])
 expectServices("Hiding Wi-Fi, Battery, CPU and Disk stops their services",
                TrayServicePlan.wanted(visible: shown(hiding: [trayWifi, trayBatt, traySystem, trayDisk]), welcomeDone: true),
-               [.weather, .docker, .servers, .projects, .usage, .mail, .tasks, .calendar])
+               [.weather, .music, .docker, .servers, .projects, .usage, .mail, .tasks, .calendar])
 expectServices("Weather in the bar runs its own service",
                TrayServicePlan.wanted(visible: [trayWeather], welcomeDone: true), [.weather])
 let onlyWeather = Set(placeable).subtracting([trayWeather])

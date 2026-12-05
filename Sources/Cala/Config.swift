@@ -107,6 +107,8 @@ struct Config: Codable, Equatable {
     var weatherLocationMode: WeatherLocationMode = .automatic
     var weatherCity: WeatherPlace?
     var weatherDevicePlace: WeatherPlace?
+    var musicSpotifyEnabled = true
+    var musicYouTubeEnabled = true
     var calendarEnabled = true
     /// Show a "Join" button in the bar for meetings with a video link that are about to start.
     var calendarJoinEnabled = true
@@ -117,6 +119,7 @@ struct Config: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case language, weatherUnit, weatherLocationMode, weatherCity, weatherDevicePlace
+        case musicSpotifyEnabled, musicYouTubeEnabled
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
         case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
@@ -217,6 +220,8 @@ extension Config {
         // A device place in an older config means the user enabled “Use my location”.
         weatherLocationMode = field(WeatherLocationMode.self, .weatherLocationMode)
             ?? (weatherCity != nil && weatherDevicePlace == nil ? .manual : .automatic)
+        musicSpotifyEnabled = field(Bool.self, .musicSpotifyEnabled) ?? musicSpotifyEnabled
+        musicYouTubeEnabled = field(Bool.self, .musicYouTubeEnabled) ?? musicYouTubeEnabled
         calendarEnabled = field(Bool.self, .calendarEnabled) ?? calendarEnabled
         calendarJoinEnabled = field(Bool.self, .calendarJoinEnabled) ?? calendarJoinEnabled
         calendarDays = field(Int.self, .calendarDays) ?? calendarDays

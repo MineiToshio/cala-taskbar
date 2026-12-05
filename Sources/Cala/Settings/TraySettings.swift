@@ -187,6 +187,7 @@ struct TrayPane: View {
         case traySystem: .cpuMemory
         case trayDisk: .disk
         case trayWeather: .weather
+        case trayMusic: .music
         case trayProjects: .projects
         case trayMail: .mail
         case trayTasks: .tasks

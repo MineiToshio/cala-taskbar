@@ -7,6 +7,7 @@ let package = Package(
     targets: [
         .executableTarget(name: "Cala", path: "Sources/Cala",
                           linkerSettings: [.linkedFramework("OpenDirectory")]),
-        .executableTarget(name: "cala-update", path: "Sources/CalaUpdateHelper")
+        .executableTarget(name: "cala-update", path: "Sources/CalaUpdateHelper"),
+        .testTarget(name: "CalaTests", dependencies: ["Cala"])
     ]
 )

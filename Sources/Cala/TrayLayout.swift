@@ -26,6 +26,9 @@ enum TrayItems {
     static let weather = TrayItemInfo(id: trayWeather, englishTitle: "Weather", spanishTitle: "Clima",
                                       symbol: WeatherCondition.unknown.symbol(), defaultPlace: .hidden)
 
+    static let music = TrayItemInfo(id: trayMusic, englishTitle: "Music", spanishTitle: "Música",
+                                    symbol: "music.note", defaultPlace: .hidden)
+
     static let user = TrayItemInfo(id: trayUser, englishTitle: "User", spanishTitle: "Usuario",
                                    symbol: "person.crop.circle", defaultPlace: .more)
 
@@ -36,6 +39,7 @@ enum TrayItems {
         TrayItemInfo(id: trayBT, englishTitle: "Bluetooth", symbol: "dot.radiowaves.right", defaultPlace: .more),
         TrayItemInfo(id: trayBright, englishTitle: "Brightness", spanishTitle: "Brillo", symbol: "sun.max.fill", defaultPlace: .more),
         TrayItemInfo(id: trayVol, englishTitle: "Volume", spanishTitle: "Volumen", symbol: "speaker.wave.2.fill", defaultPlace: .bar),
+        music,
         usage,
         TrayItemInfo(id: traySystem, englishTitle: "CPU and memory", spanishTitle: "CPU y memoria", symbol: "cpu", defaultPlace: .bar),
         TrayItemInfo(id: trayDisk, englishTitle: "Disk", spanishTitle: "Disco", symbol: "internaldrive", defaultPlace: .bar),

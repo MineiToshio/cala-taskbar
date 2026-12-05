@@ -255,9 +255,10 @@ The check executables live outside the SwiftPM app target. `scripts/release.sh` 
 | `scripts/check-docker.sh` | Foundation-only Docker discovery, API models, HTTP and event framing, crash rules and shell quoting. Use `--transport` for a local test socket and `--live` for read-only ping and container-list requests through the app client. |
 | `scripts/check-tasks.sh` | Foundation-only Google Tasks due days, labels, ordering, JSON, OAuth URL and bodies, loopback parser, requests and HTTP outcomes (`Checks/Tasks`) |
 | `scripts/check-report-redaction.sh` | Structured diagnostics, scrubber performance and final manual and crash envelopes through a fake transport (`Checks/ReportRedaction`) |
-| `scripts/check-settings.sh` | 70 serialized keys (50 Settings, 6 elsewhere in the UI, 14 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
+| `scripts/check-settings.sh` | 73 serialized keys (52 Settings, 6 elsewhere in the UI, 15 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
 | `scripts/check-statusline.sh` | Claude settings ownership, backups and concurrent edit handling (`Checks/ClaudeStatusLine`) |
 | `scripts/check-update.sh` | Build comparisons, relaunch blockers and login-item migration (`Checks/Update`) |
+| `scripts/check-music.sh` | Foundation-only playback parsing, source selection, polling and AppleScript error mapping (`Tests/CalaTests`) |
 | `scripts/check-weather.sh` | Foundation-only forecast and geocoding decoding, nullable readings, weather symbols, local units and refresh scheduling (`Checks/Weather`) |
 | `scripts/check-zones.sh` | Foundation/CoreGraphics geometry, templates, editor operations, drag and layout-strip state, ID repair and backup recovery (`Checks/Zones`) |
 

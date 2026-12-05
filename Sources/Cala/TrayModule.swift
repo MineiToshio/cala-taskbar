@@ -109,6 +109,7 @@ final class TrayModule: CalaModule {
         case .system: SystemMonitor.shared.start()
         case .disk: break // The folder scan runs when the Disk panel opens.
         case .weather: MainActor.assumeIsolated { WeatherService.shared.start() }
+        case .music: MainActor.assumeIsolated { MusicService.shared.start(store: store) }
         case .docker: MainActor.assumeIsolated { DockerService.shared.start() }
         case .servers: MainActor.assumeIsolated { ServersService.shared.start() }
         case .projects: MainActor.assumeIsolated { ProjectsService.shared.start(store: store) }
@@ -144,6 +145,7 @@ final class TrayModule: CalaModule {
         case .system: SystemMonitor.shared.stop()
         case .disk: DiskService.shared.stop()
         case .weather: MainActor.assumeIsolated { WeatherService.shared.stop() }
+        case .music: MainActor.assumeIsolated { MusicService.shared.stop() }
         case .docker: MainActor.assumeIsolated { DockerService.shared.stop() }
         case .servers: MainActor.assumeIsolated { ServersService.shared.stop() }
         case .projects: MainActor.assumeIsolated { ProjectsService.shared.stop() }
@@ -175,6 +177,12 @@ final class TrayModule: CalaModule {
         if services.contains(.usage) {
             UsageService.shared.visibility(visible: controller.bars.contains(where: { !$0.hidden }),
                                            alwaysVisible: !store.config.autoHide)
+        }
+        if services.contains(.music) {
+            let kind = flyout?.isVisible == true ? flyout?.kind : nil
+            let visible = kind == trayMusic || (store.config.place(trayMusic) == .more
+                ? kind == trayMore : controller.bars.contains { !$0.hidden })
+            MainActor.assumeIsolated { MusicService.shared.tick(visible: visible) }
         }
         if now.timeIntervalSince(lastTray) > 3 {
             lastTray = now

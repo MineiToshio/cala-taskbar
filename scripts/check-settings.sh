@@ -19,6 +19,7 @@ settings = {
     """,
     "Settings/TraySettings.swift": "trayLayout trayOrder moreColumns monitorBarMetric diskFolders restartAdvice",
     "Settings/WeatherSettings.swift": "weatherUnit weatherLocationMode",
+    "Settings/MusicSettings.swift": "musicSpotifyEnabled musicYouTubeEnabled",
     "Settings/ProjectsSettings.swift": "projectsNotify preferredCodeEditor",
     "Settings/UsageSettings.swift": """
         usageEnabled usageClaudeEnabled usageCodexEnabled usageClaudeConfigDir usageCodexHome
@@ -65,8 +66,8 @@ hidden = keys_in(internal)
 all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
-if (len(direct), len(external), len(hidden), len(all_keys)) != (50, 6, 15, 71):
-    fail("expected 71 keys: 50 in Settings, 6 elsewhere in the UI, and 15 internal")
+if (len(direct), len(external), len(hidden), len(all_keys)) != (52, 6, 15, 73):
+    fail("expected 73 keys: 52 in Settings, 6 elsewhere in the UI, and 15 internal")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 
@@ -83,7 +84,7 @@ for file in settings:
         if re.search(rf"\bconfig\.{key}\b", source):
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
-print("PASS settings audit: 71/71 keys (50 Settings, 6 other UI, 15 internal)")
+print("PASS settings audit: 73/73 keys (52 Settings, 6 other UI, 15 internal)")
 details = (root / "Settings/SettingsDetails.swift").read_text()
 integrations = re.search(r"static let integrations: \[Self\] = \[([^]]+)\]", details)
 expected_integrations = {"mail", "tasks", "calendar", "usage", "github", "vercel", "sentry"}
@@ -93,18 +94,19 @@ if len(entries) != len(expected_integrations) or set(entries) != expected_integr
 home = details.split("var home: SettingsPane", 1)[1].split("var title:", 1)[0]
 routes = {pane: set(re.findall(r"\.(\w+)", cases))
           for cases, pane in re.findall(r"case ([^:]+): \.(\w+)", home)}
-expected_tray_home = {"cpuMemory", "disk", "weather", "projects", "user"}
+expected_tray_home = {"cpuMemory", "disk", "weather", "music", "projects", "user"}
 if routes != {"integrations": expected_integrations, "tray": expected_tray_home}:
     fail("detail pages must return to their respective home panes")
 
 tray = (root / "Settings/TraySettings.swift").read_text()
 tray_routes = tray.split("private func detailForItem", 1)[1].split("private func itemCaption", 1)[0]
 expected_tray_routes = {
-    "traySystem": "cpuMemory", "trayDisk": "disk", "trayWeather": "weather", "trayProjects": "projects",
+    "traySystem": "cpuMemory", "trayDisk": "disk", "trayWeather": "weather", "trayMusic": "music",
+    "trayProjects": "projects",
     "trayMail": "mail", "trayTasks": "tasks", "trayUsage": "usage", "trayUser": "user",
 }
 if dict(re.findall(r"case (\w+): \.(\w+)", tray_routes)) != expected_tray_routes:
-    fail("expected all eight configurable Tray items to open their detail pages")
+    fail("expected all nine configurable Tray items to open their detail pages")
 if not re.search(r"case \.user: LoginFocusSetting\(\)", details):
     fail("the User detail page must contain the login-focus setting")
 login_focus = details.split("private struct LoginFocusSetting", 1)[1].split("private var row:", 1)[0]
@@ -119,11 +121,12 @@ print("PASS settings audit: User has content with and without helper controls an
 tray_rows = tray.split("private func itemList", 1)[1].split("private func detailForItem", 1)[0]
 if re.search(r"\b(LoginFocusSetting|userRowHeight)\b", tray) or re.search(r"\btrayUser\b", tray_rows):
     fail("User must use the same Tray row layout as the other items")
-print("PASS settings audit: 7 integration detail routes and 8 Tray detail routes, including User")
+print("PASS settings audit: 7 integration detail routes and 9 Tray detail routes, including User")
 layout = (root / "TrayLayout.swift").read_text()
-if not re.search(r"TrayItemInfo\(id: trayWeather,.*?defaultPlace: \.hidden\)", layout, re.S):
-    fail("Weather must default to Hidden")
-print("PASS settings audit: Weather defaults to Hidden")
+for item in ("Weather", "Music"):
+    if not re.search(rf'TrayItemInfo\(id: tray{item},[^\n]*\n[^\n]*defaultPlace: \.hidden\)', layout):
+        fail(f"{item} must default to Hidden")
+print("PASS settings audit: Weather and Music default to Hidden")
 
 PY
 

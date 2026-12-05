@@ -469,6 +469,8 @@ struct TrayItemFace: View {
             }
         case trayWeather:
             WeatherTrayFace()
+        case trayMusic:
+            MusicTrayFace()
         case trayDocker:
             DockerTrayMark(state: docker.glyph, showCount: true)
         case trayServers:
@@ -496,6 +498,7 @@ struct TrayItemFace: View {
 @MainActor func trayItemTitle(_ id: String, currentWeather: WeatherForecast.Current?, weatherUnit: WeatherUnit) -> String? {
     switch id {
     case trayWeather: return weatherTrayTitle(currentWeather, unit: weatherUnit)
+    case trayMusic: return TrayItems.music.title
     case trayDocker:
         let docker = DockerService.shared
         return dockerTrayTitle(docker.state, count: docker.runningCount, crashes: docker.crashed.count)

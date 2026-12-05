@@ -138,6 +138,7 @@ struct FlyoutView: View {
             case trayBright: BrightPane()
             case trayDisk: DiskPane(model: model)
             case trayWeather: WeatherPane(maxHeight: interiorHeight)
+            case trayMusic: MusicPane()
             case trayDocker:
                 DockerPane(availableHeight: paneBudget, confirmation: $fm.dockerConfirmation)
             case trayMail:
