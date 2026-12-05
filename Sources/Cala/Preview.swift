@@ -31,7 +31,7 @@ struct PreviewView: View {
                 .padding(.horizontal, 12).padding(.vertical, 10)
             } else {
                 HStack(alignment: .top, spacing: 0) {
-                    ForEach(pm.windows.prefix(6)) { w in
+                    ForEach(pm.windows) { w in
                         WindowCard(w: w, width: pm.cardWidth, image: pm.images[w.id], icon: pm.icon, run: run, onPeek: { pm.onPeek?($0 ? w : nil, nil) }, onCommit: { pm.onCommit?() }, onAction: onAction)
                     }
                 }
@@ -105,6 +105,7 @@ final class PreviewController {
     private(set) var shownID: String?
     private var isRunning = true
     private var captureTask: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
     private var captureGeneration = UUID()
 
     init(run: ModuleCancellation) {
@@ -212,7 +213,7 @@ final class PreviewController {
         guard let panel, panel.isVisible, panel.frame.contains(m) else { return }
         let col = pm.cardWidth + 16
         let i = Int((m.x - panel.frame.minX) / col)
-        let wins = Array(pm.windows.prefix(6))
+        let wins = pm.windows
         guard i >= 0, i < wins.count else { return }
         WindowService.close(wins[i], run: run)
         hide()
@@ -231,31 +232,68 @@ final class PreviewController {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         captureTask?.cancel()
+        recoveryTask?.cancel()
+        recoveryTask = nil
         captureGeneration = UUID()
         let generation = captureGeneration
         shownID = item.id
         pm.name = item.name
         pm.icon = item.icon
-        let wins = item.pid.map { WindowService.windows(for: $0) } ?? []
-        pm.windows = wins
-        let count = max(1, min(wins.count, 6))
-        pm.cardWidth = min(CGFloat(ConfigStore.shared.config.previewWidth),
-                           max(1, (screen.visibleFrame.width - 16) / CGFloat(count) - 16))
-        var imgs: [CGWindowID: NSImage] = [:]
-        for w in wins { if let i = ThumbCache.shared.cached(w.id) { imgs[w.id] = i } }
-        pm.images = imgs
+        let query = item.pid.map { WindowService.PreviewQuery(pid: $0) }
+        setCards(query?.windows(run: run) ?? [], on: screen)
         place(panel, barTop: barTop, mouseX: mouseX, screen: screen)
         panel.orderFrontRegardless()
         panel.refreshPopupShadow()
+        startCapture(generation: generation)
+        if let query, !query.transparentIDs.isEmpty {
+            recoverTransparentWindows(query, generation: generation, panel: panel,
+                                      barTop: barTop, mouseX: mouseX, screen: screen)
+        }
+    }
 
-        // Live view: resolve the windows once, then keep re-capturing the visible ones while the preview is open.
+    @discardableResult
+    private func setCards(_ wins: [WinRef], on screen: NSScreen, onlyIfChanged: Bool = false) -> Bool {
+        let cards = Array(wins.prefix(6))
+        let ids = cards.map(\.id)
+        guard !onlyIfChanged || ids != pm.windows.map(\.id) else { return false }
+        pm.windows = cards
+        let count = max(1, cards.count)
+        pm.cardWidth = min(CGFloat(ConfigStore.shared.config.previewWidth),
+                           max(1, (screen.visibleFrame.width - 16) / CGFloat(count) - 16))
+        pm.images = ThumbCache.shared.cached(ids: ids)
+        return true
+    }
+
+    private func recoverTransparentWindows(_ query: WindowService.PreviewQuery, generation: UUID,
+                                           panel: NSPanel, barTop: CGFloat, mouseX: CGFloat, screen: NSScreen) {
+        let deadline = ContinuousClock.now + .seconds(1)
+        recoveryTask = Task { @MainActor [weak self] in
+            while !query.transparentIDs.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, !Task.isCancelled, !self.run.isCancelled, self.captureGeneration == generation,
+                      panel.isVisible, ContinuousClock.now <= deadline else { return }
+                let oldCount = self.pm.windows.count
+                guard let windows = query.windowsAfterRecovery(),
+                      self.setCards(windows, on: screen, onlyIfChanged: true) else { continue }
+                if self.pm.windows.count != oldCount {
+                    self.place(panel, barTop: barTop, mouseX: mouseX, screen: screen)
+                    panel.refreshPopupShadow()
+                }
+                self.startCapture(generation: generation)
+            }
+        }
+    }
+
+    private func startCapture(generation: UUID) {
+        captureTask?.cancel()
+        // Resolve the current cards once, then update only their images.
         // Minimized windows cannot be drawn by macOS, so they keep their last thumbnail.
-        let visibleIDs = wins.filter { !$0.minimized }.map(\.id)
+        let visibleIDs = pm.windows.filter { !$0.minimized }.map(\.id)
         captureTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let live = await ThumbCache.shared.scWindows(ids: visibleIDs)
             let canCapture: @MainActor (CGWindowID) -> Bool = { [weak self] id in
-                guard let self, self.captureGeneration == generation, self.shownID == item.id,
+                guard let self, self.captureGeneration == generation,
                       let w = self.pm.windows.first(where: { $0.id == id }), !w.minimized else { return false }
                 if let ax = w.ax { return (WindowService.attr(ax, kAXMinimizedAttribute) as? Bool) == false }
                 return self.onScreen(id)
@@ -285,6 +323,8 @@ final class PreviewController {
     func hide() {
         captureTask?.cancel()
         captureTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
         captureGeneration = UUID()
         hidePeek()
         shownID = nil

@@ -85,18 +85,117 @@ func axAttr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
 }
 
 enum WindowService {
-    static func cgWindows(for pid: pid_t) -> [WinRef] {
-        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return list.compactMap { d in
-            guard (d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-                  (d[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  let num = (d[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let b = d[kCGWindowBounds as String] as? [String: CGFloat],
-                  (b["Width"] ?? 0) >= 100, (b["Height"] ?? 0) >= 60 else { return nil }
+    fileprivate enum PreviewExclusion: String {
+        case transparent = "alpha-zero"
+        case degenerate = "degenerate-surface"
+        case auxiliary = "auxiliary-subrole"
+        case noSpace = "no-space"
+        case calaPanel = "cala-panel"
+        case layer = "nonzero-layer"
+        case small = "below-cg-minimum-size"
+        case untitled = "untitled-cg-window"
+    }
+
+    /// One flyout opening shares the same diagnostic history across enumerations.
+    final class PreviewQuery {
+        private let pid: pid_t
+        private let bundleID: String
+        private var logged: [CGWindowID: Set<PreviewExclusion>] = [:]
+        private var orderedWindows: [WinRef] = []
+        private(set) var transparentIDs = Set<CGWindowID>()
+
+        init(pid: pid_t) {
+            self.pid = pid
+            bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "?"
+        }
+
+        func windows(run: ModuleCancellation) -> [WinRef] {
+            orderedWindows.removeAll()
+            transparentIDs.removeAll()
+            return WindowService.windows(for: pid, run: run, preview: self)
+        }
+
+        func windowsAfterRecovery() -> [WinRef]? {
+            guard !transparentIDs.isEmpty else { return nil }
+            // Core Graphics reads raw window IDs from the CFArray slots.
+            var rawIDs = transparentIDs.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+            let ids = rawIDs.withUnsafeMutableBufferPointer { CFArrayCreate(nil, $0.baseAddress, $0.count, nil) }
+            guard let entries = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]] else { return nil }
+            let opaqueIDs = entries.compactMap { info -> CGWindowID? in
+                guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                      let id = windowID(info), transparentIDs.contains(id),
+                      let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0,
+                      emptyPreviewSurfaceReason(info) == nil else { return nil }
+                return id
+            }
+            guard !opaqueIDs.isEmpty else { return nil }
+            transparentIDs.subtract(opaqueIDs)
+            return orderedWindows.filter { !transparentIDs.contains($0.id) }
+        }
+
+        fileprivate func includes(_ window: WinRef, info: [String: Any]?) -> Bool {
+            let reason = window.minimized ? nil : info.flatMap(emptyPreviewSurfaceReason)
+            if let reason {
+                exclude(window.id, reason: reason, info: info, ax: window.ax, minimized: window.minimized)
+                guard reason == .transparent else { return false }
+                transparentIDs.insert(window.id)
+            }
+            // Reserve the original enumeration position for a temporarily transparent window.
+            orderedWindows.append(window)
+            return reason == nil
+        }
+
+        fileprivate func exclude(_ id: CGWindowID, reason: PreviewExclusion, info: [String: Any]?,
+                                 ax: AXUIElement? = nil, minimized: Bool? = nil) {
+            guard logged[id, default: []].insert(reason).inserted else { return }
+            let role = ax.flatMap { attr($0, kAXRoleAttribute) as? String } ?? "?"
+            let subrole = ax.flatMap { attr($0, kAXSubroleAttribute) as? String } ?? "?"
+            let title = ax.flatMap { attr($0, kAXTitleAttribute) as? String } ?? info?[kCGWindowName as String] as? String ?? ""
+            let titled = title.isEmpty ? "no" : "yes"
+            let bounds = (info?[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
+            let windowFrame = bounds.map { String(describing: $0) } ?? "?"
+            let alpha = (info?[kCGWindowAlpha as String] as? NSNumber)?.stringValue ?? "?"
+            let layer = (info?[kCGWindowLayer as String] as? NSNumber)?.stringValue ?? "?"
+            let windowMinimized = minimized ?? ax.flatMap { attr($0, kAXMinimizedAttribute) as? Bool }
+            log("preview excluded bundle=\(bundleID) windowID=\(id) role=\(role.debugDescription) subrole=\(subrole.debugDescription)"
+                + " titled=\(titled) frame=\(windowFrame) alpha=\(alpha) minimized=\(windowMinimized.map { String($0) } ?? "?")"
+                + " layer=\(layer) reason=\(reason.rawValue)")
+        }
+    }
+
+    private static func windowServerList(for pid: pid_t) -> [[String: Any]] {
+        let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid }
+    }
+
+    private static func windowID(_ info: [String: Any]) -> CGWindowID? {
+        (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+    }
+
+    private static func cgWindows(for pid: pid_t, entries: [[String: Any]], preview: PreviewQuery?,
+                                  excluding excluded: Set<CGWindowID> = []) -> [WinRef] {
+        entries.compactMap { d in
+            guard let id = windowID(d), !excluded.contains(id) else { return nil }
             let title = d[kCGWindowName as String] as? String ?? ""
-            if title.isEmpty { return nil } // untitled off-screen entries are ghosts of closed windows
             let onscreen = (d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
-            return WinRef(id: num, title: title, minimized: !onscreen, ax: nil, pid: pid)
+            let bounds = d[kCGWindowBounds as String] as? [String: CGFloat] ?? [:]
+            let reason: PreviewExclusion?
+            if (d[kCGWindowLayer as String] as? NSNumber)?.intValue != 0 {
+                reason = .layer
+            } else if bounds["Width", default: 0] < 100 || bounds["Height", default: 0] < 60 {
+                reason = .small
+            } else if title.isEmpty {
+                reason = .untitled
+            } else {
+                reason = nil
+            }
+            if let reason {
+                preview?.exclude(id, reason: reason, info: d, minimized: onscreen ? false : nil)
+                return nil
+            }
+            // Without AX, an off-screen entry may be minimized or on another Space.
+            let window = WinRef(id: id, title: title, minimized: !onscreen, ax: nil, pid: pid)
+            return preview?.includes(window, info: d) == false ? nil : window
         }
     }
 
@@ -129,33 +228,65 @@ enum WindowService {
         return v
     }
 
-    static func windows(for pid: pid_t, run: ModuleCancellation? = nil) -> [WinRef] {
+    static func windows(for pid: pid_t, run: ModuleCancellation? = nil, preview: PreviewQuery? = nil) -> [WinRef] {
         guard run?.isCancelled != true else { return [] }
+        let entries = preview.map { _ in windowServerList(for: pid) }
         let app = AXUIElementCreateApplication(pid)
-        guard let arr = attr(app, kAXWindowsAttribute) as? [AXUIElement] else { return cgWindows(for: pid) }
+        guard let arr = attr(app, kAXWindowsAttribute) as? [AXUIElement] else {
+            return cgWindows(for: pid, entries: entries ?? windowServerList(for: pid), preview: preview)
+        }
+        var infoByID: [CGWindowID: [String: Any]] = [:]
+        for info in entries ?? [] {
+            if let id = windowID(info) { infoByID[id] = info }
+        }
         let hidden = NSRunningApplication(processIdentifier: pid)?.isHidden == true
         // For Cala itself only its real windows count (not the bar's own panels).
         let own = pid == ProcessInfo.processInfo.processIdentifier ? Set(TaskbarModel.ownWindows().map { CGWindowID($0.windowNumber) }) : nil
         var ax: [WinRef] = []
+        var excluded = Set<CGWindowID>()
         for w in arr {
             guard run?.isCancelled != true else { return [] }
             var id: CGWindowID = 0
             guard _AXUIElementGetWindow(w, &id) == .success, id != 0 else { continue }
-            if let own, !own.contains(id) { continue }
+            if let own, !own.contains(id) {
+                preview?.exclude(id, reason: .calaPanel, info: infoByID[id], ax: w)
+                continue
+            }
             let sub = attr(w, kAXSubroleAttribute) as? String
-            if sub == "AXUnknown" || sub == "AXSystemDialog" { continue }
+            if sub == "AXUnknown" || sub == "AXSystemDialog" {
+                if let preview {
+                    excluded.insert(id)
+                    preview.exclude(id, reason: .auxiliary, info: infoByID[id], ax: w)
+                }
+                continue
+            }
             let min = attr(w, kAXMinimizedAttribute) as? Bool
             // Mask 7 includes all Spaces, so windows on another Space still count.
             if min == false, !hidden,
                CFArrayGetCount(CGSCopySpacesForWindows(windowServerConnectionID(), 7, [NSNumber(value: id)] as CFArray)) == 0 {
+                preview?.exclude(id, reason: .noSpace, info: infoByID[id], ax: w, minimized: min)
                 continue
             }
             let title = attr(w, kAXTitleAttribute) as? String ?? ""
             ax.append(WinRef(id: id, title: title, minimized: min ?? false, ax: w, pid: pid))
         }
-        if !ax.isEmpty { return ax }
-        // AX sees nothing: windows of a hidden app are still real, otherwise they are ghosts of closed windows.
-        return hidden ? cgWindows(for: pid) : []
+        guard !ax.isEmpty else {
+            // AX can omit hidden windows or return entries without a WindowServer ID.
+            return hidden ? cgWindows(for: pid, entries: entries ?? windowServerList(for: pid),
+                                      preview: preview, excluding: excluded) : []
+        }
+        guard let preview else { return ax }
+        // A minimized window may lack a drawable surface. An off-display window can be recovered by raising it.
+        return ax.filter { preview.includes($0, info: infoByID[$0.id]) }
+    }
+
+    private static func emptyPreviewSurfaceReason(_ info: [String: Any]) -> PreviewExclusion? {
+        if (info[kCGWindowAlpha as String] as? Double) == 0 { return .transparent }
+        if let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
+           bounds["Width", default: .infinity] <= 2 || bounds["Height", default: .infinity] <= 2 {
+            return .degenerate
+        }
+        return nil
     }
 
     static func press(_ el: AXUIElement, pid: pid_t, run: ModuleCancellation) {
@@ -394,6 +525,17 @@ final class ThumbCache {
             guard let image = state.images[id] else { return nil }
             state.touch(id)
             return image
+        }
+    }
+
+    /// The caller already resolved these window IDs. Read and touch them without another WindowServer scan.
+    func cached(ids: [CGWindowID]) -> [CGWindowID: NSImage] {
+        onMain { state in
+            ids.reduce(into: [:]) { images, id in
+                guard let image = state.images[id] else { return }
+                state.touch(id)
+                images[id] = image
+            }
         }
     }
 
