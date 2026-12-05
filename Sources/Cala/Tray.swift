@@ -4,6 +4,7 @@ import CoreAudio
 import CoreWLAN
 import CoreLocation
 import OpenDirectory
+import SystemConfiguration
 
 
 enum SystemTray {
@@ -217,8 +218,34 @@ enum Keyboard {
     static func select(_ s: Src) { TISSelectInputSource(s.ref) }
 }
 
+enum LoggedInSessions {
+    static func userIDs() -> Set<uid_t> {
+        guard let store = SCDynamicStoreCreate(nil, "Cala profile sessions" as CFString, nil, nil),
+              let value = SCDynamicStoreCopyValue(store, SCDynamicStoreKeyCreateConsoleUser(nil)) else { return [] }
+        return userIDs(in: value)
+    }
+
+    static func userIDs(in value: Any) -> Set<uid_t> {
+        guard let consoleUser = value as? [String: Any],
+              let sessions = consoleUser["SessionInfo"] as? [Any] else { return [] }
+
+        var userIDs: Set<uid_t> = []
+        for entry in sessions {
+            guard let session = entry as? [String: Any] else { continue }
+            guard let loginDone = session[kCGSessionLoginDoneKey] as? NSNumber,
+                  CFGetTypeID(loginDone) == CFBooleanGetTypeID() else { continue }
+            guard loginDone.boolValue else { continue }
+            guard let number = session[kCGSessionUserIDKey] as? NSNumber,
+                  CFGetTypeID(number) == CFNumberGetTypeID(),
+                  let uid = number as? uid_t else { continue }
+            userIDs.insert(uid)
+        }
+        return userIDs
+    }
+}
+
 enum Users {
-    struct U { let name: String; let full: String; let photo: NSImage? }
+    struct U { let name: String; let uid: uid_t; let full: String; let photo: NSImage? }
 
     private static func run(_ args: [String]) -> String {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/dscl"); p.arguments = args
@@ -262,11 +289,11 @@ enum Users {
     static func list() -> [U] {
         let loaded: [U] = run([".", "list", "/Users", "UniqueID"]).components(separatedBy: "\n").compactMap { line in
             let f = line.split(separator: " ", omittingEmptySubsequences: true)
-            guard f.count == 2, let uid = Int(f[1]), uid >= 500 else { return nil }
+            guard f.count == 2, let uid = uid_t(f[1]), uid >= 500 else { return nil }
             let name = String(f[0])
             let real = (try? record(name, [kODAttributeTypeFullName])?.values(forAttribute: kODAttributeTypeFullName))??.first as? String
             let full = real?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return U(name: name, full: full.isEmpty ? name : full, photo: cachedPhoto(name))
+            return U(name: name, uid: uid, full: full.isEmpty ? name : full, photo: cachedPhoto(name))
         }
         if !loaded.isEmpty { cacheLock.lock(); cachedList = loaded; cacheLock.unlock() }
         return loaded

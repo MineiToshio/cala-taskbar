@@ -31,17 +31,29 @@ struct Row: View {
     var image: NSImage? = nil
     var shape: AnyView? = nil
     var level: Double? = nil
+    var status: String? = nil
     var action: () -> Void
     @State private var hover = false
     var body: some View {
-        Button(action: action) {
+        let row = Button(action: action) {
             HStack(spacing: 10) {
                 if let image { Image(nsImage: image).resizable().scaledToFill().frame(width: 28, height: 28).clipShape(Circle()) }
                 else if let shape { shape.frame(width: 18, height: 18).flyoutSecondary() }
                 else if let level { Image(systemName: "wifi", variableValue: level).frame(width: 18).flyoutSecondary() }
                 else if let icon { Image(systemName: icon).frame(width: 18).flyoutSecondary() }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(title).font(.system(size: 13, weight: checked ? .semibold : .regular)).lineLimit(1)
+                    let titleText = Text(title).font(.system(size: 13, weight: checked ? .semibold : .regular)).lineLimit(1)
+                    if status != nil {
+                        HStack(spacing: 5) {
+                            titleText
+                            Circle()
+                                .fill(Color(nsColor: .systemGreen))
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                        }
+                    } else {
+                        titleText
+                    }
                     if let subtitle { Text(subtitle).font(.system(size: 11)).flyoutSecondary() }
                 }
                 Spacer(minLength: 8)
@@ -54,6 +66,12 @@ struct Row: View {
         }
         .buttonStyle(.plainPointer)
         .onHover { hover = $0 }
+
+        if let status {
+            row.help(status).accessibilityValue(Text(status))
+        } else {
+            row
+        }
     }
 }
 
@@ -268,12 +286,15 @@ struct BrightPane: View {
 
 struct UserPane: View {
     @State private var users: [Users.U] = Users.cached ?? []
+    @State private var signedIn: Set<uid_t> = []
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Header(title: tx("Profiles", "Perfiles"))
             Divider().padding(.vertical, 2)
             ForEach(users, id: \.name) { u in
-                Row(icon: "person.crop.circle", title: u.full, checked: u.name == NSUserName(), image: u.photo) {
+                let isCurrent = u.name == NSUserName()
+                let status = !isCurrent && signedIn.contains(u.uid) ? tx("Signed in", "Sesión iniciada") : nil
+                Row(icon: "person.crop.circle", title: u.full, checked: isCurrent, image: u.photo, status: status) {
                     if u.name != NSUserName() { Users.switchTo(u.name) }
                 }
             }
@@ -282,9 +303,13 @@ struct UserPane: View {
         }
         .onAppear {
             DispatchQueue.global(qos: .utility).async {
+                let ids = LoggedInSessions.userIDs()
+                DispatchQueue.main.async { signedIn = ids }
+            }
+            DispatchQueue.global(qos: .utility).async {
                 let loaded = Users.list()
                 DispatchQueue.main.async {
-                    let changed = loaded.map { "\($0.name)|\($0.full)|\($0.photo != nil)" } != users.map { "\($0.name)|\($0.full)|\($0.photo != nil)" }
+                    let changed = loaded.map { "\($0.name)|\($0.uid)|\($0.full)|\($0.photo != nil)" } != users.map { "\($0.name)|\($0.uid)|\($0.full)|\($0.photo != nil)" }
                     guard !loaded.isEmpty, changed else { return }
                     users = loaded
                     NotificationCenter.default.post(name: .flyoutRefit, object: nil)
