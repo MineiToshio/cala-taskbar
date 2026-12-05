@@ -53,9 +53,10 @@ final class MusicService: ObservableObject {
     private var externalPlayers: [MusicPlayer] = []
     private var issues: [MusicIssue] = []
     private var actionIssue: MusicIssue?
-    private var actionID: UUID?
+    private var action = MusicActionGate()
+    private var actionID: UUID? { action.id }
     private var scanning = false
-    private var discovering = false
+    private var discovering = Set<MusicApp>()
     private var wasVisible = false
     private var nextPoll: TimeInterval = 0
     private var nextWebPoll: TimeInterval = 0
@@ -95,10 +96,10 @@ final class MusicService: ObservableObject {
         externalPlayers = []
         issues = []
         actionIssue = nil
-        actionID = nil
+        action.reset()
         acting = false
         wasVisible = false
-        discovering = false
+        discovering.removeAll()
         nextPoll = 0
         nextWebPoll = 0
         selection.select(nil)
@@ -109,14 +110,17 @@ final class MusicService: ObservableObject {
         guard let cancellation, self.settings != settings else { return }
         let previous = self.settings
         self.settings = settings
-        if previous.external != settings.external || previous.embedded != settings.embedded {
+        if previous.external != settings.external {
             cancellation.cancel()
             self.cancellation = ModuleCancellation()
-            actionID = nil
-            acting = false
-            actionIssue = nil
+            action.cancelExternal()
+            acting = actionID != nil
+            if actionIssue?.app != nil { actionIssue = nil }
         }
-        if previous.embedded == true && settings.embedded != true { webPlayer.release() }
+        if previous.embedded == true && settings.embedded != true {
+            webPlayer.release()
+            if actionIssue?.app == nil { actionIssue = nil }
+        }
         if previous.embedded != settings.embedded || previous.keepReady != settings.keepReady {
             prepareEmbeddedIfReady()
         }
@@ -148,7 +152,10 @@ final class MusicService: ObservableObject {
             apps[kind] = app.processIdentifier
         }
         if apps != previous {
-            discovering = apps.contains { $0.key != .spotify && previous[$0.key] != $0.value }
+            discovering.formIntersection(apps.keys)
+            for (app, pid) in apps where app != .spotify && previous[app] != pid {
+                discovering.insert(app)
+            }
             nextPoll = 0
             externalPlayers.removeAll { !isRunning($0.endpoint) }
             issues.removeAll { issue in
@@ -177,24 +184,26 @@ final class MusicService: ObservableObject {
                 self.webRefreshing = false
             }
         }
-        guard let cancellation, !scanning, !acting, now >= nextPoll,
-              MusicPolling.shouldPoll(apps: Set(apps.keys), visible: visible,
-                                     hasBrowserTab: externalPlayers.contains { $0.source == .youtubeMusic },
-                                     discovering: discovering) else { return }
-        discovering = false
+        guard let cancellation, !scanning, !acting, now >= nextPoll else { return }
+        let knownTabs = Set(externalPlayers.compactMap { $0.endpoint.application?.app })
+        let targets = MusicPolling.targets(running: apps, visible: visible, knownTabs: knownTabs, discovering: discovering)
+        guard !targets.isEmpty else { return }
         nextPoll = now + MusicPolling.interval
         scanning = true
-        let targets = apps
         queue.async { [weak self] in
             let result = MusicAutomation.scan(targets, cancel: cancellation)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.scanning = false
                 guard self.cancellation === cancellation else { return }
-                self.externalPlayers = result.players.filter { self.isRunning($0.endpoint) }
-                self.issues = result.issues.filter { issue in
-                    guard let app = issue.app else { return false }
-                    return self.apps[app] == targets[app]
+                let sampled = Set(targets.keys.filter { self.apps[$0] == targets[$0] })
+                self.discovering.subtract(sampled)
+                self.externalPlayers.removeAll { $0.endpoint.application.map { sampled.contains($0.app) } ?? false }
+                self.externalPlayers.append(contentsOf: result.players.filter { self.isRunning($0.endpoint) })
+                self.issues.removeAll { $0.app.map(sampled.contains) ?? false }
+                self.issues.append(contentsOf: result.issues.filter { $0.app.map(sampled.contains) ?? false })
+                if self.actionIssue?.resolved(by: result.successfulApps.intersection(sampled)) == true {
+                    self.actionIssue = nil
                 }
                 self.publish()
             }
@@ -233,7 +242,7 @@ final class MusicService: ObservableObject {
             .first { !$0.isTerminated }
         let policy = MusicSpotifyStartup.decide(playRequested: true, enabled: settings.external.contains(.spotify),
                                                running: running != nil)
-        guard policy != .ignore, let id = beginAction() else { return }
+        guard policy != .ignore, let id = beginAction(source: .spotify) else { return }
         if let running, policy == .useRunningApp {
             sendSpotifyPlay(running.processIdentifier, id: id, cancel: cancellation)
             return
@@ -273,7 +282,7 @@ final class MusicService: ObservableObject {
         if endpoint == .embedded {
             guard settings.embedded == true else { return }
             if action == .reveal { showEmbedded(); return }
-            guard let id = beginAction() else { return }
+            guard let id = beginAction(source: .youtubeMusicCala) else { return }
             let playlist = settings.playlist
             Task { [weak self] in
                 guard let self, self.actionID == id else { return }
@@ -286,7 +295,7 @@ final class MusicService: ObservableObject {
             }
             return
         }
-        guard let target = endpoint.application, isRunning(endpoint), let id = beginAction() else { return }
+        guard let target = endpoint.application, isRunning(endpoint), let id = beginAction(source: target.app.source) else { return }
         queue.async { [weak self] in
             let result = Result { try MusicAutomation.perform(action, on: endpoint, cancel: cancellation) }
             DispatchQueue.main.async { [weak self] in
@@ -299,10 +308,8 @@ final class MusicService: ObservableObject {
         }
     }
 
-    private func beginAction() -> UUID? {
-        guard actionID == nil else { return nil }
-        let id = UUID()
-        actionID = id
+    private func beginAction(source: MusicSource) -> UUID? {
+        guard let id = action.begin(source: source) else { return nil }
         acting = true
         actionIssue = nil
         publish()
@@ -315,10 +322,11 @@ final class MusicService: ObservableObject {
     }
 
     private func finish(_ id: UUID, app: MusicApp?, failure: MusicFailure?) {
-        guard actionID == id else { return }
-        actionID = nil
+        guard action.finish(id) else { return }
         acting = false
-        actionIssue = failure.map { MusicIssue(app: app, failure: $0) }
+        if app != nil || settings.embedded == true {
+            actionIssue = failure.map { MusicIssue(app: app, failure: $0) }
+        }
         nextPoll = 0
         nextWebPoll = 0
         publish()
@@ -334,10 +342,11 @@ final class MusicService: ObservableObject {
         let session = observedSession == .unknown && settings.signedIn ? .signedIn : observedSession
         if settings.embedded == true {
             enabled.insert(.youtubeMusicCala)
-            if session == .signedIn { available.insert(.youtubeMusicCala) }
-            if let embeddedState, session == .signedIn || embeddedState.reading.playback == .playing {
-                players.append(MusicPlayer(endpoint: .embedded, reading: embeddedState.reading))
+            if MusicWebPolicy.isSelectable(session: session, reading: embeddedState, failure: webPlayer.failure) {
                 available.insert(.youtubeMusicCala)
+                if let embeddedState {
+                    players.append(MusicPlayer(endpoint: .embedded, reading: embeddedState.reading))
+                }
             }
         }
 

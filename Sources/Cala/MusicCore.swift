@@ -93,6 +93,28 @@ enum MusicFailure: Error, Equatable, Sendable {
     }
 }
 
+struct MusicIssue: Equatable, Identifiable, Sendable {
+    let app: MusicApp?
+    let failure: MusicFailure
+    var id: String { app?.rawValue ?? MusicSource.youtubeMusicCala.rawValue }
+
+    func resolved(by successfulApps: Set<MusicApp>) -> Bool {
+        guard failure == .automationDenied, let app else { return false }
+        return successfulApps.contains(app)
+    }
+}
+
+enum MusicControlReply: String {
+    case ok, confirmPlayback, unavailable
+
+    static let confirmationDelays: [TimeInterval] = [0.25, 0.5, 1]
+
+    static func failure(for reply: String?) -> MusicFailure? {
+        if reply == Self.ok.rawValue { return nil }
+        return reply == Self.unavailable.rawValue ? .unavailable : .noControl
+    }
+}
+
 enum MusicOutput {
     // The structured AppleScript list keeps quotes, newlines and Unicode in metadata intact.
     struct SpotifyPayload: Decodable {
@@ -138,7 +160,7 @@ enum MusicOutput {
         let reading = reading(payload.state, title: payload.title, artist: payload.artist, artwork: artwork,
                               duration: payload.duration, position: payload.position)
         return MusicWebReading(session: payload.session ?? .unknown, reading: reading,
-                               hasQueue: payload.hasQueue ?? (reading.track != nil))
+                               hasQueue: payload.hasQueue ?? (reading.track == nil ? nil : true))
     }
 
     private static func artworkURL(_ raw: String?) -> URL? {
@@ -171,10 +193,25 @@ enum MusicWebSession: String, Decodable, Sendable {
 struct MusicWebReading: Equatable, Sendable {
     var session: MusicWebSession
     var reading: MusicReading
-    var hasQueue: Bool
+    var hasQueue: Bool?
 }
 
 enum MusicWebPolicy {
+    enum PlayPlan: Equatable {
+        case waitForQueue, control, showPlayer, loadPlaylist(URL)
+    }
+
+    static func playPlan(reading: MusicWebReading?, playlist: URL?) -> PlayPlan {
+        if reading?.hasQueue == true { return .control }
+        if reading?.session == .signedOut { return .showPlayer }
+        guard reading?.hasQueue == false else { return .waitForQueue }
+        return playlist.map(PlayPlan.loadPlaylist) ?? .showPlayer
+    }
+
+    static func isSelectable(session: MusicWebSession, reading: MusicWebReading?, failure: MusicFailure?) -> Bool {
+        failure != .playerLoadFailed && (session == .signedIn || reading?.reading.playback == .playing)
+    }
+
     static func prepareAtStartup(enabled: Bool, keepReady: Bool, signedIn: Bool) -> Bool {
         enabled && keepReady && signedIn
     }
@@ -274,7 +311,39 @@ struct MusicSelection {
 enum MusicPolling {
     static let interval: TimeInterval = 2.5
 
-    static func shouldPoll(apps: Set<MusicApp>, visible: Bool, hasBrowserTab: Bool, discovering: Bool) -> Bool {
-        !apps.isEmpty && (visible || apps.contains(.spotify) || hasBrowserTab || discovering)
+    static func targets(running: [MusicApp: Int32], visible: Bool, knownTabs: Set<MusicApp>,
+                        discovering: Set<MusicApp>) -> [MusicApp: Int32] {
+        running.filter { app, _ in
+            app == .spotify || visible || knownTabs.contains(app) || discovering.contains(app)
+        }
+    }
+}
+
+/// One control at a time. Reconfiguring Apple Events must not unlock an in-flight WebKit control.
+struct MusicActionGate {
+    private(set) var id: UUID?
+    private var source: MusicSource?
+
+    mutating func begin(source: MusicSource) -> UUID? {
+        guard id == nil else { return nil }
+        let id = UUID()
+        self.id = id
+        self.source = source
+        return id
+    }
+
+    mutating func finish(_ id: UUID) -> Bool {
+        guard self.id == id else { return false }
+        reset()
+        return true
+    }
+
+    mutating func cancelExternal() {
+        if source != .youtubeMusicCala { reset() }
+    }
+
+    mutating func reset() {
+        id = nil
+        source = nil
     }
 }

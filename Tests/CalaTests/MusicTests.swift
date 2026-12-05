@@ -1,6 +1,7 @@
 import Foundation
 
 #if !CALA_MUSIC_CHECK
+import JavaScriptCore
 import XCTest
 @testable import Cala
 #endif
@@ -149,13 +150,63 @@ private enum MusicCases {
                 && MusicFailure.scriptError(-609, app: .spotify) == .unavailable
                 && MusicFailure.scriptError(nil, app: .spotify) == .readFailed
         }),
-        ("Polling requires a running app and background discovery ends when no music tab is found", {
-            !MusicPolling.shouldPoll(apps: [], visible: true, hasBrowserTab: false, discovering: true)
-                && !MusicPolling.shouldPoll(apps: [.chrome], visible: false, hasBrowserTab: false, discovering: false)
-                && MusicPolling.shouldPoll(apps: [.chrome], visible: true, hasBrowserTab: false, discovering: false)
-                && MusicPolling.shouldPoll(apps: [.chrome], visible: false, hasBrowserTab: false, discovering: true)
-                && MusicPolling.shouldPoll(apps: [.brave], visible: false, hasBrowserTab: true, discovering: false)
-                && MusicPolling.shouldPoll(apps: [.spotify], visible: false, hasBrowserTab: false, discovering: false)
+        ("A hidden widget polls Spotify without rediscovering browsers that had no music tabs", {
+            let running: [MusicApp: Int32] = [.spotify: 10, .chrome: 20, .brave: 30]
+            return MusicPolling.targets(running: running, visible: false, knownTabs: [], discovering: []) == [.spotify: 10]
+                && MusicPolling.targets(running: running, visible: false, knownTabs: [.brave],
+                                        discovering: []) == [.spotify: 10, .brave: 30]
+                && MusicPolling.targets(running: running, visible: false, knownTabs: [],
+                                        discovering: [.chrome]) == [.spotify: 10, .chrome: 20]
+                && MusicPolling.targets(running: running, visible: true, knownTabs: [], discovering: []) == running
+                && MusicPolling.targets(running: [:], visible: true, knownTabs: [.chrome], discovering: [.brave]).isEmpty
+        }),
+        ("An embedded load failure excludes the saved session and falls back to the paused browser tab", {
+            var available: Set<MusicSource> = [.spotify, .youtubeMusic]
+            if MusicWebPolicy.isSelectable(session: .signedIn, reading: nil, failure: .playerLoadFailed) {
+                available.insert(.youtubeMusicCala)
+            }
+            let players = [player(spotify, .paused), player(chrome, .paused)]
+            let idle = MusicSelection.idleSource(available: available, preferred: .youtubeMusicCala, embeddedEnabled: true)
+            var selection = MusicSelection()
+            selection.update(players, available: available)
+            return idle == .youtubeMusic
+                && selection.active(in: players, idle: idle, preferred: .youtubeMusicCala)?.endpoint == chrome
+                && MusicWebPolicy.isSelectable(session: .signedIn, reading: nil, failure: nil)
+        }),
+        ("A focus playlist needs a confirmed empty queue, including after a document change", {
+            let unknown = MusicOutput.youtubeState(#"{"state":"stopped","session":"signedIn","hasQueue":null}"#)
+            let empty = MusicOutput.youtubeState(#"{"state":"stopped","session":"signedIn","hasQueue":false}"#)
+            let queued = MusicOutput.youtubeState(#"{"state":"paused","session":"signedIn","hasQueue":true}"#)
+            let signedOut = MusicOutput.youtubeState(#"{"state":"stopped","session":"signedOut"}"#)
+            let playlist = URL(string: "https://music.youtube.com/playlist?list=focus")!
+            return MusicWebPolicy.playPlan(reading: nil, playlist: playlist) == .waitForQueue
+                && MusicWebPolicy.playPlan(reading: unknown, playlist: playlist) == .waitForQueue
+                && MusicWebPolicy.playPlan(reading: empty, playlist: playlist) == .loadPlaylist(playlist)
+                && MusicWebPolicy.playPlan(reading: queued, playlist: playlist) == .control
+                && MusicWebPolicy.playPlan(reading: signedOut, playlist: playlist) == .showPlayer
+        }),
+        ("External settings changes leave the embedded action locked until it finishes", {
+            var gate = MusicActionGate()
+            guard let embeddedID = gate.begin(source: .youtubeMusicCala) else { return false }
+            gate.cancelExternal()
+            guard gate.id == embeddedID, gate.begin(source: .spotify) == nil, gate.finish(embeddedID),
+                  let spotifyID = gate.begin(source: .spotify) else { return false }
+            gate.cancelExternal()
+            guard let browserID = gate.begin(source: .youtubeMusic) else { return false }
+            return !gate.finish(spotifyID) && gate.id == browserID && gate.finish(browserID)
+        }),
+        ("An unconfirmed Play reply remains a control error", {
+            MusicControlReply.failure(for: "confirmPlayback") == .noControl
+                && MusicControlReply.failure(for: "noControl") == .noControl
+                && MusicControlReply.failure(for: "unavailable") == .unavailable
+                && MusicControlReply.failure(for: "ok") == nil
+        }),
+        ("Only a successful read of the same app clears a stale Automation denial", {
+            let chromeDenial = MusicIssue(app: .chrome, failure: .automationDenied)
+            return chromeDenial.resolved(by: [.chrome, .spotify])
+                && !chromeDenial.resolved(by: [.brave, .spotify])
+                && !chromeDenial.resolved(by: [])
+                && !MusicIssue(app: .chrome, failure: .noControl).resolved(by: [.chrome])
         })
     ]
 }
@@ -176,6 +227,34 @@ final class MusicTests: XCTestCase {
         for (name, check) in MusicCases.all {
             XCTAssertTrue(check(), name)
         }
+    }
+
+    func testVideoFallbackRequiresPlaybackAfterPlayRequest() throws {
+        let context = try XCTUnwrap(JSContext())
+        context.evaluateScript("""
+            const location = { origin: 'https://music.youtube.com' };
+            const navigator = { mediaSession: { playbackState: 'playing' } };
+            const video = {
+                paused: true, ended: false, readyState: 4,
+                play() { return Promise.reject(new Error('Playback denied')); },
+                pause() { this.paused = true; }
+            };
+            const document = { querySelector: selector => selector === 'video' ? video : null };
+            """)
+        let play = MusicAutomation.browserControl(.play)
+        let probe = MusicAutomation.browserPlaybackConfirmation
+        XCTAssertEqual(context.evaluateScript(play).toString(), "confirmPlayback")
+        XCTAssertEqual(context.evaluateScript(probe).toString(), "noControl")
+
+        context.evaluateScript("video.play = function () { this.paused = false; return Promise.resolve(); }; video.readyState = 2;")
+        XCTAssertEqual(context.evaluateScript(play).toString(), "confirmPlayback")
+        XCTAssertEqual(context.evaluateScript(probe).toString(), "noControl")
+        context.evaluateScript("video.readyState = 3;")
+        XCTAssertEqual(context.evaluateScript(probe).toString(), "ok")
+
+        XCTAssertEqual(context.evaluateScript(MusicAutomation.browserControl(.toggle)).toString(), "ok")
+        XCTAssertEqual(context.evaluateScript(probe).toString(), "noControl")
+        XCTAssertNil(context.exception)
     }
 
     func testMusicSettingsMigrateAndRoundTrip() throws {

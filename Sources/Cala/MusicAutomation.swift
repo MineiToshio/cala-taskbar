@@ -1,11 +1,5 @@
 import AppKit
 
-struct MusicIssue: Equatable, Identifiable, Sendable {
-    let app: MusicApp?
-    let failure: MusicFailure
-    var id: String { app?.rawValue ?? MusicSource.youtubeMusicCala.rawValue }
-}
-
 enum MusicAction: Sendable {
     case previous, play, toggle, next, reveal
 
@@ -22,11 +16,12 @@ enum MusicAction: Sendable {
 }
 
 enum MusicAutomation {
-    typealias Players = (players: [MusicPlayer], issues: [MusicIssue])
+    typealias Players = (players: [MusicPlayer], issues: [MusicIssue], successfulApps: Set<MusicApp>)
 
     static func scan(_ apps: [MusicApp: pid_t], cancel: ModuleCancellation) -> Players {
         var players: [MusicPlayer] = []
         var issues: [MusicIssue] = []
+        var successfulApps = Set<MusicApp>()
         for app in MusicApp.allCases {
             guard let pid = apps[app], !cancel.isCancelled else { continue }
             do {
@@ -34,8 +29,10 @@ enum MusicAutomation {
                 case .spotify:
                     let payload: MusicOutput.SpotifyPayload = try run(spotifyQuery, app: app, pid: pid, cancel: cancel)
                     players.append(MusicPlayer(endpoint: .spotify(pid: pid), reading: payload.reading))
+                    successfulApps.insert(app)
                 case .chrome, .brave:
                     let rows: [[String]] = try run(browserQuery, app: app, pid: pid, cancel: cancel)
+                    successfulApps.insert(app)
                     for row in rows where row.count == 3 {
                         guard let reading = MusicOutput.youtube(row[2]) else {
                             if !issues.contains(where: { $0.app == app }) {
@@ -53,17 +50,24 @@ enum MusicAutomation {
                 issues.append(MusicIssue(app: app, failure: error as? MusicFailure ?? .readFailed))
             }
         }
-        return (players, issues)
+        return (players, issues, successfulApps)
     }
 
     static func perform(_ action: MusicAction, on endpoint: MusicEndpoint, cancel: ModuleCancellation) throws {
         guard let target = endpoint.application, let body = actionBody(action, on: endpoint) else { return }
         let result: [String] = try run(body, app: target.app, pid: target.pid, cancel: cancel)
-        switch result.first {
-        case "ok": break
-        case "unavailable": throw MusicFailure.unavailable
-        default: throw MusicFailure.noControl
+        if result.first == MusicControlReply.confirmPlayback.rawValue,
+           case let .browser(_, _, window, tab) = endpoint {
+            let probe = browserCommand(browserPlaybackConfirmation, target: browserTarget(window: window, tab: tab))
+            for delay in MusicControlReply.confirmationDelays {
+                Thread.sleep(forTimeInterval: delay)
+                let confirmation: [String] = try run(probe, app: target.app, pid: target.pid, cancel: cancel)
+                if confirmation.first == MusicControlReply.ok.rawValue { return }
+                if confirmation.first == MusicControlReply.unavailable.rawValue { throw MusicFailure.unavailable }
+            }
+            throw MusicFailure.noControl
         }
+        if let failure = MusicControlReply.failure(for: result.first) { throw failure }
     }
 
     static func actionBody(_ action: MusicAction, on endpoint: MusicEndpoint) -> String? {
@@ -76,18 +80,8 @@ enum MusicAutomation {
                 return my musicJSON({"ok"})
                 """
         case let .browser(_, _, window, tab):
-            let target = """
-                set targetWindow to my elementByID(\(code("cwin")), \(literal(window)), rootObject)
-                set targetTab to my elementByID(\(code("CrTb")), \(literal(tab)), targetWindow)
-                if not my isMusicURL(my getProperty(targetAddress, \(code("URL ")), targetTab)) then return my musicJSON({"unavailable"})
-                """
-            if action != .reveal {
-                return target + "\n" + """
-                    set outcome to my executeJavaScript(targetAddress, targetTab, \(literal(browserControl(action))))
-                    if outcome is missing value then return my musicJSON({"noControl"})
-                    return my musicJSON({outcome as text})
-                    """
-            }
+            let target = browserTarget(window: window, tab: tab)
+            if action != .reveal { return browserCommand(browserControl(action), target: target) }
             return target + "\n" + """
                 set tabIDs to my getProperty(targetAddress, \(code("ID  ")), my allElements(\(code("CrTb")), targetWindow))
                 repeat with tabNumber from 1 to tabIDs's numberOfItems()
@@ -105,6 +99,22 @@ enum MusicAutomation {
                 return my musicJSON({"unavailable"})
                 """
         }
+    }
+
+    private static func browserTarget(window: String, tab: String) -> String {
+        """
+        set targetWindow to my elementByID(\(code("cwin")), \(literal(window)), rootObject)
+        set targetTab to my elementByID(\(code("CrTb")), \(literal(tab)), targetWindow)
+        if not my isMusicURL(my getProperty(targetAddress, \(code("URL ")), targetTab)) then return my musicJSON({"unavailable"})
+        """
+    }
+
+    private static func browserCommand(_ script: String, target: String) -> String {
+        target + "\n" + """
+            set outcome to my executeJavaScript(targetAddress, targetTab, \(literal(script)))
+            if outcome is missing value then return my musicJSON({"noControl"})
+            return my musicJSON({outcome as text})
+            """
     }
 
     static func startSpotify(pid: pid_t, cancel: ModuleCancellation) throws {
@@ -354,7 +364,7 @@ enum MusicAutomation {
             return JSON.stringify({
                 state,
                 session: accountState,
-                hasQueue: Boolean(video?.currentSrc || title?.trim()),
+                hasQueue: video?.currentSrc || title?.trim() ? true : player ? false : null,
                 title,
                 artist: metadata?.artist || player?.querySelector('.byline')?.textContent,
                 artwork: metadata?.artwork?.map(image => image.src).reverse(),
@@ -376,7 +386,8 @@ enum MusicAutomation {
             (() => {
                 if (location.origin !== 'https://music.youtube.com') return 'unavailable';
                 const player = document.querySelector('ytmusic-player-bar');
-                \(action == .play ? "if (navigator.mediaSession?.playbackState === 'playing' || (document.querySelector('video')?.paused === false)) return 'ok';" : "")
+                const video = document.querySelector('video');
+                \(action == .play ? "if (video ? !video.paused && !video.ended : navigator.mediaSession?.playbackState === 'playing') return 'ok';" : "")
                 for (const candidate of player?.querySelectorAll("\(selectors)") ?? []) {
                     const button = candidate.querySelector('button') ?? candidate;
                     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
@@ -392,11 +403,22 @@ enum MusicAutomation {
     }
 
     private static let videoToggle = """
-        const video = document.querySelector('video');
         if (video) {
-            if (video.paused) video.play().catch(() => {});
-            else video.pause();
-            return 'ok';
+            if (video.paused || video.ended) {
+                video.play().catch(() => {});
+                return 'confirmPlayback';
+            }
+            video.pause();
+            return video.paused ? 'ok' : 'noControl';
         }
+        """
+
+    // Chromium's scripting reply is synchronous. Check the video separately after Play has settled.
+    static let browserPlaybackConfirmation = """
+        (() => {
+            if (location.origin !== 'https://music.youtube.com') return 'unavailable';
+            const video = document.querySelector('video');
+            return video && !video.paused && !video.ended && video.readyState >= 3 ? 'ok' : 'noControl';
+        })()
         """
 }

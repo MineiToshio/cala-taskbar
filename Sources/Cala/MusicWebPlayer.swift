@@ -66,37 +66,52 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         return false
     }
 
-    func refresh() async {
-        guard let view = webView, !view.isLoading, !navigationFailed else { return }
+    @discardableResult
+    func refresh() async -> MusicWebReading? {
+        guard let view = webView, !view.isLoading, !navigationFailed else { return nil }
         guard view.url?.host == MusicWebPolicy.home.host else {
             if view.url?.host == "accounts.google.com" {
-                update(MusicWebReading(session: .signedOut, reading: MusicReading(playback: .stopped, track: nil),
-                                       hasQueue: false))
+                let reading = MusicWebReading(session: .signedOut,
+                                              reading: MusicReading(playback: .stopped, track: nil), hasQueue: nil)
+                update(reading, clearsLoadFailure: true)
+                return reading
             }
-            return
+            return nil
         }
         let revision = self.revision
         let result = try? await view.evaluateJavaScript(MusicAutomation.browserReading)
         guard self.webView === view, self.revision == revision, !view.isLoading,
-              let json = result as? String, let reading = MusicOutput.youtubeState(json) else { return }
+              let json = result as? String, let reading = MusicOutput.youtubeState(json) else { return nil }
         // The account header may be absent temporarily during client-side navigation.
         var readingWithSession = reading
         if reading.session == .unknown, let state { readingWithSession.session = state.session }
-        update(readingWithSession)
+        update(readingWithSession, clearsLoadFailure: true)
+        return readingWithSession
     }
 
     func control(_ action: MusicAction, playlist: URL?) async throws {
         if action == .reveal { show(); return }
         if action == .play || action == .toggle {
-            let view = webView
-            await refresh()
-            // Turning the source off while reading the queue must not reopen the player.
-            if let view, webView !== view { throw MusicFailure.unavailable }
-            if state?.hasQueue != true {
-                guard state?.session != .signedOut, let playlist else { show(); return }
-                try await playPlaylist(playlist)
+            prepare()
+            guard let view = webView else { throw MusicFailure.unavailable }
+            // A loading page and an unreadable queue are both unknown until a fresh read succeeds.
+            for attempt in 0..<24 {
+                if attempt > 0 { try await Task.sleep(for: .milliseconds(350)) }
+                guard webView === view else { throw MusicFailure.unavailable }
+                let revision = self.revision
+                let reading = await refresh()
+                guard webView === view else { throw MusicFailure.unavailable }
+                if navigationFailed { throw MusicFailure.playerLoadFailed }
+                guard self.revision == revision, !view.isLoading else { continue }
+                switch MusicWebPolicy.playPlan(reading: reading, playlist: playlist) {
+                case .waitForQueue: continue
+                case .control: try await executeControl(MusicAutomation.browserControl(action), in: view)
+                case .showPlayer: show()
+                case let .loadPlaylist(url): try await playPlaylist(url)
+                }
                 return
             }
+            throw MusicFailure.noControl
         }
         guard let view = webView else { throw MusicFailure.unavailable }
         try await executeControl(MusicAutomation.browserControl(action), in: view)
@@ -125,14 +140,29 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
 
     private func executeControl(_ script: String, in view: WKWebView) async throws {
         let revision = self.revision
-        let outcome = try await view.evaluateJavaScript(script) as? String
-        guard webView === view, self.revision == revision else { throw MusicFailure.unavailable }
-        guard outcome == "ok" else { throw outcome == "unavailable" ? MusicFailure.unavailable : MusicFailure.noControl }
+        var outcome = try await controlReply(script, in: view, revision: revision)
+        if outcome == MusicControlReply.confirmPlayback.rawValue {
+            for delay in MusicControlReply.confirmationDelays {
+                try await Task.sleep(for: .seconds(delay))
+                outcome = try await controlReply(MusicAutomation.browserPlaybackConfirmation, in: view, revision: revision)
+                if outcome == MusicControlReply.ok.rawValue || outcome == MusicControlReply.unavailable.rawValue { break }
+            }
+        }
+        if let failure = MusicControlReply.failure(for: outcome) { throw failure }
         await refresh()
     }
 
-    private func update(_ reading: MusicWebReading?) {
-        guard reading != state else { return }
+    private func controlReply(_ script: String, in view: WKWebView, revision: Int) async throws -> String? {
+        guard webView === view, self.revision == revision, !view.isLoading else { throw MusicFailure.unavailable }
+        let outcome = try await view.evaluateJavaScript(script) as? String
+        guard webView === view, self.revision == revision else { throw MusicFailure.unavailable }
+        return outcome
+    }
+
+    private func update(_ reading: MusicWebReading?, clearsLoadFailure: Bool = false) {
+        let recovered = clearsLoadFailure && failure != nil
+        if recovered { failure = nil }
+        guard reading != state || recovered else { return }
         state = reading
         onChange?()
     }
@@ -156,11 +186,10 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         self.navigation = navigation
         revision += 1
         navigationFailed = false
-        failure = nil
         if let state {
             // Retain the last confirmed session while the new document loads.
             update(MusicWebReading(session: state.session, reading: MusicReading(playback: .stopped, track: nil),
-                                   hasQueue: false))
+                                   hasQueue: nil))
         }
         onChange?()
     }

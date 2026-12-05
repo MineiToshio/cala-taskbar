@@ -114,7 +114,7 @@ struct MusicPane: View {
 
     private func emptyCard(_ snapshot: MusicService.Snapshot) -> some View {
         let preferred = snapshot.overrideSource ?? snapshot.idleSource
-        let canPlayYouTube = snapshot.enabled.contains(.youtubeMusicCala) && snapshot.embeddedSession == .signedIn
+        let canPlayYouTube = snapshot.available.contains(.youtubeMusicCala)
         let canPlaySpotify = snapshot.enabled.contains(.spotify)
         return VStack(spacing: 8) {
             Text(snapshot.enabled.isEmpty && !snapshot.canShowEmbedded
