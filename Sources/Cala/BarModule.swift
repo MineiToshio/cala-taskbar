@@ -630,13 +630,14 @@ final class BarController {
             }
             if !badgesInFlight {
                 badgesInFlight = true
+                model.beginBadgePoll()
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     let b = DockBadges.read()
                     DispatchQueue.main.async {
                         guard let self, self.isRunning else { return }
                         self.badgesInFlight = false
                         guard !MenuTracking.isTracking else { return }
-                        if self.model.badges != b { self.model.badges = b }
+                        self.model.updateBadges(b)
                     }
                 }
             }

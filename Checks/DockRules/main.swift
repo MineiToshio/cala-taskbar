@@ -94,5 +94,100 @@ check(AttentionCue.update(&cue, wanting: [9], frontmost: 9, now: 61) == [], "fro
 let diff = AttentionCue.changes(from: [1, 2], to: [2, 3])
 check(diff.started == [3] && diff.stopped == [1], "start/stop changes")
 
+// Start with two instances of the same app and a poll still in flight when they exit.
+typealias BadgeApp = DockBadgeState.App
+typealias BadgeTile = DockBadgeState.Tile
+let whatsappID = "com.example.WhatsApp"
+let whatsappPath = "/Applications/WhatsApp.app"
+func whatsapp(_ pid: pid_t?) -> BadgeApp {
+    .init(id: whatsappID, pid: pid, name: "WhatsApp", path: whatsappPath)
+}
+let whatsappTile = BadgeTile(name: "WhatsApp", path: whatsappPath, label: "1")
+var badges = DockBadgeState()
+let initialApps = [whatsapp(10), whatsapp(11)]
+badges.beginPoll(apps: initialApps)
+badges.finishPoll(tiles: [whatsappTile], apps: initialApps)
+check(badges.labels == [whatsappID: "1"], "two instances share a badge by bundle identity")
+badges.beginPoll(apps: initialApps)
+badges.appTerminated(id: whatsappID, pid: 11, apps: initialApps)
+check(badges.labels == [whatsappID: "1"], "closing the representative instance preserves the badge immediately")
+badges.finishPoll(tiles: [whatsappTile], apps: [whatsapp(10)])
+check(badges.labels == [whatsappID: "1"], "a late poll still applies while another instance lives")
+
+badges.beginPoll(apps: [whatsapp(10)])
+badges.appTerminated(id: whatsappID, pid: 10, apps: [whatsapp(10)])
+check(badges.labels.isEmpty, "the last termination clears the badge before a poll returns")
+badges.finishPoll(tiles: [whatsappTile], apps: [whatsapp(nil)])
+check(badges.labels.isEmpty, "a late poll cannot restore the badge while the app stays closed")
+badges.beginPoll(apps: [whatsapp(nil)])
+badges.finishPoll(tiles: [whatsappTile], apps: [whatsapp(nil)])
+check(badges.labels.isEmpty, "later polls ignore lingering Dock labels for closed apps")
+
+badges.beginPoll(apps: [whatsapp(12)])
+badges.appTerminated(id: whatsappID, pid: 12, apps: [])
+badges.finishPoll(tiles: [whatsappTile], apps: [whatsapp(13)])
+check(badges.labels.isEmpty, "a rapid relaunch still discards the previous lifetime's pending poll")
+badges.beginPoll(apps: [whatsapp(13)])
+badges.finishPoll(tiles: [whatsappTile], apps: [whatsapp(13)])
+check(badges.labels == [whatsappID: "1"], "a fresh poll shows the reopened app's reported badge")
+
+for terminationArrivesFirst in [true, false] {
+    var quickRelaunch = DockBadgeState()
+    quickRelaunch.beginPoll(apps: [whatsapp(12)])
+    quickRelaunch.finishPoll(tiles: [whatsappTile], apps: [whatsapp(12)])
+    quickRelaunch.beginPoll(apps: [whatsapp(12)])
+    if terminationArrivesFirst {
+        quickRelaunch.appTerminated(id: whatsappID, pid: 12, apps: [whatsapp(13)])
+        check(quickRelaunch.labels.isEmpty, "termination clears PID 12's cached badge even when PID 13 is already visible")
+    }
+    quickRelaunch.finishPoll(tiles: [whatsappTile], apps: [whatsapp(13)])
+    check(quickRelaunch.labels.isEmpty, "PID 13 cannot inherit PID 12's pending reading, regardless of notification order")
+}
+
+var overlappingLaunch = DockBadgeState()
+overlappingLaunch.beginPoll(apps: [whatsapp(12)])
+overlappingLaunch.finishPoll(tiles: [whatsappTile], apps: [whatsapp(12)])
+overlappingLaunch.appLaunched(id: whatsappID, apps: [whatsapp(12), whatsapp(13)])
+overlappingLaunch.appTerminated(id: whatsappID, pid: 12, apps: [whatsapp(13)])
+check(overlappingLaunch.labels == [whatsappID: "1"], "an observed overlapping app instance keeps the existing badge")
+
+let workspaceProcesses = [(app: whatsapp(13), isRegular: true), (app: whatsapp(14), isRegular: false)]
+let eligible = workspaceProcesses.filter { BadgeApp.isEligible(isRegular: $0.isRegular, isTerminated: false) }.map(\.app)
+var auxiliaryBadge = DockBadgeState()
+auxiliaryBadge.beginPoll(apps: eligible)
+auxiliaryBadge.finishPoll(tiles: [whatsappTile], apps: eligible)
+auxiliaryBadge.appTerminated(id: whatsappID, pid: 13, apps: eligible)
+check(auxiliaryBadge.labels.isEmpty, "a non-regular same-bundle process cannot keep the badge after the regular app quits")
+
+let otherApp = BadgeApp(id: "com.example.Other", pid: 20, name: "WhatsApp", path: "/Applications/Other.app")
+let otherTile = BadgeTile(name: "WhatsApp", path: otherApp.path, label: "•")
+let unnamedPathTile = BadgeTile(name: nil, path: otherApp.path, label: "•")
+let nameOnlyTile = BadgeTile(name: "WhatsApp", path: nil, label: "•")
+func badgeLabels(_ tiles: [BadgeTile], apps: [BadgeApp]) -> [String: String] {
+    var state = DockBadgeState()
+    state.beginPoll(apps: apps)
+    state.finishPoll(tiles: tiles, apps: apps)
+    return state.labels
+}
+check(badgeLabels([whatsappTile], apps: [otherApp]).isEmpty,
+      "a conflicting Dock path forbids name fallback even when only one app is running")
+check(badgeLabels([whatsappTile, otherTile], apps: [whatsapp(nil), otherApp]) == [otherApp.id: "•"],
+      "same-name Dock tiles match the running app's path")
+check(badgeLabels([unnamedPathTile], apps: [otherApp]) == [otherApp.id: "•"],
+      "an exact path also works without a Dock title")
+check(badgeLabels([nameOnlyTile], apps: [otherApp]) == [otherApp.id: "•"],
+      "an unambiguous pathless tile can match by name")
+check(badgeLabels([nameOnlyTile], apps: [whatsapp(nil), otherApp]).isEmpty,
+      "a same-name closed pinned app makes a pathless tile ambiguous")
+check(badgeLabels([nameOnlyTile, BadgeTile(name: "WhatsApp", path: whatsappPath, label: nil)], apps: [otherApp]).isEmpty,
+      "an unbadged same-name Dock tile also makes name fallback ambiguous")
+let folder = BadgeTile(subrole: "AXFolderDockItem", name: "WhatsApp", path: "/tmp/WhatsApp", label: nil)
+check(badgeLabels([nameOnlyTile, folder], apps: [otherApp]) == [otherApp.id: "•"],
+      "a same-name folder does not make the application title ambiguous")
+let secondTile = BadgeTile(name: "WhatsApp", path: whatsappPath, label: "2")
+let emptyTile = BadgeTile(name: "WhatsApp", path: whatsappPath, label: "")
+check(badgeLabels([whatsappTile, secondTile, emptyTile], apps: [whatsapp(12)]) == [whatsappID: "2"],
+      "duplicate paths use the last nonempty label in Dock order")
+
 if failures > 0 { print("\(failures) dock rules check(s) failed"); exit(1) }
 print("dock rules checks passed")

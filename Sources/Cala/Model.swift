@@ -20,7 +20,7 @@ final class TaskbarModel: ObservableObject {
     @Published var startHover = false
     @Published var deskHover = false
     @Published var updateHover = false
-    @Published var badges: [String: String] = [:]
+    private var dockBadges = DockBadgeState()
     @Published var usage: [UsageState] = []
     @Published var trayHover: String?
     @Published private(set) var trayVisible = false
@@ -66,11 +66,28 @@ final class TaskbarModel: ObservableObject {
         self.store = store
         self.run = run
         let nc = NSWorkspace.shared.notificationCenter
-        [NSWorkspace.didLaunchApplicationNotification,
-         NSWorkspace.didTerminateApplicationNotification,
-         NSWorkspace.didActivateApplicationNotification].forEach { name in
-            nc.publisher(for: name).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.rebuild() }.store(in: &bag)
-        }
+        nc.publisher(for: NSWorkspace.didActivateApplicationNotification).receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.rebuild()
+        }.store(in: &bag)
+        nc.publisher(for: NSWorkspace.didLaunchApplicationNotification).receive(on: DispatchQueue.main).sink { [weak self] note in
+            guard let self else { return }
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                var badges = self.dockBadges
+                badges.appLaunched(id: self.key(app), apps: self.runningBadgeApps())
+                self.setDockBadges(badges)
+            }
+            self.rebuild()
+        }.store(in: &bag)
+        nc.publisher(for: NSWorkspace.didTerminateApplicationNotification).receive(on: DispatchQueue.main).sink { [weak self] note in
+            guard let self else { return }
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                let apps = self.runningBadgeApps()
+                var badges = self.dockBadges
+                badges.appTerminated(id: self.key(app), pid: app.processIdentifier, apps: apps)
+                self.setDockBadges(badges)
+            }
+            self.rebuild()
+        }.store(in: &bag)
         store.$config.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.rebuild() }.store(in: &bag)
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
             NotificationCenter.default.publisher(for: name).receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -152,6 +169,14 @@ final class TaskbarModel: ObservableObject {
         a.bundleIdentifier ?? a.bundleURL?.path ?? "pid\(a.processIdentifier)"
     }
 
+    private func runningBarApplications() -> [NSRunningApplication] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSWorkspace.shared.runningApplications.filter {
+            $0.processIdentifier != me &&
+                DockBadgeState.App.isEligible(isRegular: $0.activationPolicy == .regular, isTerminated: $0.isTerminated)
+        }
+    }
+
     /// Cala's own windows (Settings, Report a problem, Free up space). The bar's panels and flyouts are NSPanels and
     /// are not counted: only real, titled windows.
     static func ownWindows() -> [NSWindow] {
@@ -173,8 +198,7 @@ final class TaskbarModel: ObservableObject {
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         if frontPID != pid { frontPID = pid }
         let me = ProcessInfo.processInfo.processIdentifier
-        let running = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular && $0.processIdentifier != me }
+        let running = runningBarApplications()
         var byKey: [String: NSRunningApplication] = [:]
         for a in running { byKey[key(a)] = a }
 
@@ -269,10 +293,40 @@ final class TaskbarModel: ObservableObject {
         }
     }
 
+    private func runningBadgeApps() -> [DockBadgeState.App] {
+        var running = runningBarApplications().map {
+            DockBadgeState.App(id: key($0), pid: $0.processIdentifier, name: $0.localizedName,
+                               path: $0.bundleURL?.standardizedFileURL.path)
+        }
+        // The bar also shows Cala itself while one of its windows is open.
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let own = items.first(where: { $0.pid == me }) {
+            running.append(.init(id: own.id, pid: me, name: own.name, path: own.url?.standardizedFileURL.path))
+        }
+        return running
+    }
+
+    func beginBadgePoll() {
+        dockBadges.beginPoll(apps: runningBadgeApps())
+    }
+
+    func updateBadges(_ tiles: [DockBadgeState.Tile]) {
+        let pinned = items.filter { $0.pid == nil }.map {
+            DockBadgeState.App(id: $0.id, pid: nil, name: $0.name, path: $0.url?.standardizedFileURL.path)
+        }
+        var badges = dockBadges
+        badges.finishPoll(tiles: tiles, apps: runningBadgeApps() + pinned)
+        setDockBadges(badges)
+    }
+
+    private func setDockBadges(_ badges: DockBadgeState) {
+        if dockBadges.labels != badges.labels { objectWillChange.send() }
+        dockBadges = badges
+    }
+
     func badge(for item: AppItem) -> String? {
-        if let b = badges[item.name] { return b }
-        if let p = item.url?.path, let b = badges["path:" + p] { return b }
-        return nil
+        guard item.pid != nil else { return nil }
+        return dockBadges.label(for: item.id)
     }
 
     /// Returns true when the click opens something (launch or reopen) rather than raising/minimizing a window.

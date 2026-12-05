@@ -1,5 +1,94 @@
 import Foundation
 
+struct DockBadgeState {
+    struct App {
+        let id: String
+        let pid: pid_t?
+        let name: String?
+        let path: String?
+
+        static func isEligible(isRegular: Bool, isTerminated: Bool) -> Bool {
+            isRegular && !isTerminated
+        }
+    }
+
+    struct Tile {
+        let subrole: String?
+        let name: String?
+        let path: String?
+        let label: String?
+
+        init(subrole: String? = "AXApplicationDockItem", name: String?, path: String?, label: String?) {
+            self.subrole = subrole
+            self.name = name
+            self.path = path
+            self.label = label.flatMap { $0.isEmpty ? nil : $0 }
+        }
+    }
+
+    private struct Badge {
+        let label: String
+        let pids: Set<pid_t>
+    }
+
+    var labels: [String: String] { badges.mapValues(\.label) }
+    private var badges: [String: Badge] = [:]
+    private var sampledPIDs: [String: Set<pid_t>] = [:]
+
+    func label(for id: String) -> String? { badges[id]?.label }
+
+    mutating func beginPoll(apps: [App]) {
+        sampledPIDs = Dictionary(grouping: apps.filter { $0.pid != nil }, by: \.id)
+            .mapValues { Set($0.compactMap(\.pid)) }
+    }
+
+    mutating func appLaunched(id: String, apps: [App]) {
+        reconcileBadge(id: id, livePIDs: Set(apps.filter { $0.id == id }.compactMap(\.pid)))
+    }
+
+    mutating func appTerminated(id: String, pid: pid_t, apps: [App]) {
+        let remaining = Set(apps.filter { $0.id == id }.compactMap(\.pid)).subtracting([pid])
+        reconcileBadge(id: id, livePIDs: remaining)
+        sampledPIDs[id]?.remove(pid)
+    }
+
+    private mutating func reconcileBadge(id: String, livePIDs: Set<pid_t>) {
+        guard let badge = badges[id] else { return }
+        badges[id] = badge.pids.isDisjoint(with: livePIDs) ? nil : Badge(label: badge.label, pids: livePIDs)
+    }
+
+    mutating func finishPoll(tiles: [Tile], apps: [App]) {
+        let appTiles = tiles.filter { $0.subrole == "AXApplicationDockItem" }
+        let tilesByName = Dictionary(grouping: appTiles, by: \.name)
+        let idsByName = Dictionary(grouping: apps, by: \.name).mapValues { Set($0.map(\.id)) }
+        let appsByID = Dictionary(grouping: apps.filter { $0.pid != nil }, by: \.id)
+        badges = badges.filter { appsByID[$0.key] != nil }
+
+        for (id, instances) in appsByID {
+            let livePIDs = Set(instances.compactMap(\.pid))
+            reconcileBadge(id: id, livePIDs: livePIDs)
+            // This reading belongs to the instances present when the AX poll started.
+            guard let sampled = sampledPIDs[id], !sampled.isDisjoint(with: livePIDs) else { continue }
+
+            let paths = Set(instances.compactMap(\.path))
+            let pathMatches = appTiles.filter { $0.path.map(paths.contains) == true }
+            let label: String?
+            if pathMatches.isEmpty {
+                let nameMatches = Set(instances.compactMap(\.name)).compactMap { name -> Tile? in
+                    guard idsByName[name]?.count == 1, let matches = tilesByName[name], matches.count == 1,
+                          let tile = matches.first, tile.path == nil else { return nil }
+                    return tile
+                }
+                label = nameMatches.count == 1 ? nameMatches.first?.label : nil
+            } else {
+                label = pathMatches.last(where: { $0.label != nil })?.label
+            }
+            badges[id] = label.map { Badge(label: $0, pids: livePIDs) }
+        }
+        sampledPIDs.removeAll()
+    }
+}
+
 /// Pure decisions for the Dock's `no-bouncing` override (DockControl) and the bar's attention cue (AppAttention).
 /// The hidden Dock opens itself, whatever its auto-hide delay, when an app asks for attention. `no-bouncing` stops that.
 enum DockNoBouncing {
