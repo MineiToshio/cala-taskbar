@@ -1,10 +1,16 @@
 import Foundation
 
 enum MusicSource: String, CaseIterable, Identifiable, Sendable {
-    case spotify, youtubeMusic
+    case spotify, youtubeMusic, youtubeMusicCala
 
     var id: Self { self }
-    var title: String { self == .spotify ? "Spotify" : "YouTube Music" }
+    var title: String {
+        switch self {
+        case .spotify: "Spotify"
+        case .youtubeMusic: "YouTube Music (Chrome / Brave)"
+        case .youtubeMusicCala: "YouTube Music (Cala)"
+        }
+    }
 }
 
 enum MusicApp: String, CaseIterable, Sendable {
@@ -26,18 +32,17 @@ enum MusicEndpoint: Hashable, Sendable {
     case spotify(pid: Int32)
     case browser(app: MusicApp, pid: Int32, window: String, tab: String)
 
-    var app: MusicApp {
+    case embedded
+
+    var application: (app: MusicApp, pid: Int32)? {
         switch self {
-        case .spotify: .spotify
-        case let .browser(app, _, _, _): app
+        case let .spotify(pid): (.spotify, pid)
+        case let .browser(app, pid, _, _): (app, pid)
+        case .embedded: nil
         }
     }
 
-    var pid: Int32 {
-        switch self {
-        case let .spotify(pid), let .browser(_, pid, _, _): pid
-        }
-    }
+    var source: MusicSource { application?.app.source ?? .youtubeMusicCala }
 }
 
 enum MusicPlayback: String, Decodable, Sendable {
@@ -66,7 +71,7 @@ struct MusicPlayer: Equatable, Sendable {
     let endpoint: MusicEndpoint
     let reading: MusicReading
 
-    var source: MusicSource { endpoint.app.source }
+    var source: MusicSource { endpoint.source }
 }
 
 enum MusicFailure: Error, Equatable, Sendable {
@@ -75,6 +80,8 @@ enum MusicFailure: Error, Equatable, Sendable {
     case unavailable
     case noControl
     case readFailed
+    case spotifyMissing
+    case playerLoadFailed
 
     static func scriptError(_ number: Int?, app: MusicApp) -> Self {
         switch number {
@@ -113,7 +120,9 @@ enum MusicOutput {
     }
 
     private struct BrowserPayload: Decodable {
-        let state: String
+        let state: MusicPlayback
+        let session: MusicWebSession?
+        let hasQueue: Bool?
         let title: String?
         let artist: String?
         let artwork: [String]?
@@ -121,12 +130,15 @@ enum MusicOutput {
         let position: TimeInterval?
     }
 
-    static func youtube(_ json: String) -> MusicReading? {
-        guard let payload = try? JSONDecoder().decode(BrowserPayload.self, from: Data(json.utf8)),
-              let playback = MusicPlayback(rawValue: payload.state) else { return nil }
+    static func youtube(_ json: String) -> MusicReading? { youtubeState(json)?.reading }
+
+    static func youtubeState(_ json: String) -> MusicWebReading? {
+        guard let payload = try? JSONDecoder().decode(BrowserPayload.self, from: Data(json.utf8)) else { return nil }
         let artwork = payload.artwork?.lazy.compactMap { artworkURL($0) }.first
-        return reading(playback, title: payload.title, artist: payload.artist, artwork: artwork,
-                       duration: payload.duration, position: payload.position)
+        let reading = reading(payload.state, title: payload.title, artist: payload.artist, artwork: artwork,
+                              duration: payload.duration, position: payload.position)
+        return MusicWebReading(session: payload.session ?? .unknown, reading: reading,
+                               hasQueue: payload.hasQueue ?? (reading.track != nil))
     }
 
     private static func artworkURL(_ raw: String?) -> URL? {
@@ -152,7 +164,69 @@ enum MusicOutput {
     }
 }
 
-/// Play transitions update recency. A paused source stays selectable while its app or tab remains available.
+enum MusicWebSession: String, Decodable, Sendable {
+    case unknown, signedOut, signedIn
+}
+
+struct MusicWebReading: Equatable, Sendable {
+    var session: MusicWebSession
+    var reading: MusicReading
+    var hasQueue: Bool
+}
+
+enum MusicWebPolicy {
+    static func prepareAtStartup(enabled: Bool, keepReady: Bool, signedIn: Bool) -> Bool {
+        enabled && keepReady && signedIn
+    }
+
+    static let home = URL(string: "https://music.youtube.com/")!
+
+    static func allowsNavigation(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.user == nil, url.password == nil,
+              url.port == nil, let host = url.host else { return false }
+        switch host {
+        case "music.youtube.com", "accounts.google.com", "consent.google.com", "consent.youtube.com":
+            return true
+        case "accounts.youtube.com":
+            return url.path == "/accounts/SetSID"
+        case "www.youtube.com", "youtube.com":
+            return ["/signin", "/redirect", "/oops"].contains(url.path)
+        default:
+            return false
+        }
+    }
+
+    static func focusPlaylist(_ input: String) -> URL? {
+        guard let input = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              input.scheme == "https", input.user == nil, input.password == nil, input.port == nil,
+              let host = input.host?.lowercased(), ["music.youtube.com", "youtube.com", "www.youtube.com"].contains(host),
+              ["/playlist", "/watch"].contains(input.path),
+              let list = input.queryItems?.first(where: { $0.name == "list" })?.value,
+              !list.isEmpty,
+              list.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
+                  || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else { return nil }
+        var playlist = URLComponents()
+        playlist.scheme = "https"
+        playlist.host = home.host
+        playlist.path = "/playlist"
+        playlist.queryItems = [URLQueryItem(name: "list", value: list)]
+        return playlist.url
+    }
+}
+
+enum MusicSpotifyStartup: Equatable {
+    case ignore, useRunningApp, launchHidden
+
+    static func decide(playRequested: Bool, enabled: Bool, running: Bool) -> Self {
+        guard playRequested, enabled else { return .ignore }
+        return running ? .useRunningApp : .launchHidden
+    }
+
+    /// Each attempt probes the running process before sending the idempotent Play event.
+    static let delays: [TimeInterval] = [0, 0.25, 0.5, 1]
+}
+
+/// Tracks playback transitions so ties between playing sources and browser tabs are stable.
 struct MusicSelection {
     private(set) var overrideSource: MusicSource?
     private var playing = Set<MusicEndpoint>()
@@ -161,11 +235,10 @@ struct MusicSelection {
 
     mutating func select(_ source: MusicSource?) { overrideSource = source }
 
-    mutating func update(_ players: [MusicPlayer]) {
-        let available = Set(players.map(\.endpoint))
+    mutating func update(_ players: [MusicPlayer], available: Set<MusicSource>) {
+        let endpoints = Set(players.map(\.endpoint))
         let nowPlaying = players.filter { $0.reading.playback == .playing }
-        recentEndpoints.removeAll { !available.contains($0) }
-        // One poll cannot order simultaneous transitions. Use the stable input order for that tie.
+        recentEndpoints.removeAll { !endpoints.contains($0) }
         for player in nowPlaying.reversed() where !playing.contains(player.endpoint) {
             recentEndpoints.removeAll { $0 == player.endpoint }
             recentEndpoints.insert(player.endpoint, at: 0)
@@ -173,21 +246,28 @@ struct MusicSelection {
             recentSources.insert(player.source, at: 0)
         }
         playing = Set(nowPlaying.map(\.endpoint))
-        if let overrideSource, !players.contains(where: { $0.source == overrideSource }) {
-            self.overrideSource = nil
-        }
+        if let overrideSource, !available.contains(overrideSource) { self.overrideSource = nil }
     }
 
-    func active(in players: [MusicPlayer]) -> MusicPlayer? {
-        let choices = overrideSource.map { source in players.filter { $0.source == source } } ?? players
-        let playing = choices.filter { $0.reading.playback == .playing }
-        let candidates = playing.isEmpty ? choices : playing
-        let source = recentSources.first { source in candidates.contains { $0.source == source } }
-            ?? candidates.first(where: { $0.reading.track != nil })?.source
-            ?? candidates.first?.source
-        let matching = candidates.filter { $0.source == source }
-        return recentEndpoints.lazy.compactMap { endpoint in matching.first { $0.endpoint == endpoint } }.first
-            ?? matching.first(where: { $0.reading.track != nil }) ?? matching.first
+    static func idleSource(available: Set<MusicSource>, preferred: MusicSource?, embeddedEnabled: Bool) -> MusicSource? {
+        if let preferred, available.contains(preferred) { return preferred }
+        if available.contains(.youtubeMusicCala) { return .youtubeMusicCala }
+        if embeddedEnabled && available.contains(.youtubeMusic) { return .youtubeMusic }
+        if available.contains(.spotify) { return .spotify }
+        return available.contains(.youtubeMusic) ? .youtubeMusic : nil
+    }
+
+    func active(in players: [MusicPlayer], idle: MusicSource?, preferred: MusicSource?) -> MusicPlayer? {
+        let nowPlaying = players.filter { $0.reading.playback == .playing }
+        let source = overrideSource
+            ?? preferred.flatMap { preference in nowPlaying.contains { $0.source == preference } ? preference : nil }
+            ?? recentSources.first { source in nowPlaying.contains { $0.source == source } }
+            ?? nowPlaying.first?.source ?? idle
+        let matching = players.filter { $0.source == source }
+        let playingMatches = matching.filter { $0.reading.playback == .playing }
+        let choices = playingMatches.isEmpty ? matching : playingMatches
+        return recentEndpoints.lazy.compactMap { endpoint in choices.first { $0.endpoint == endpoint } }.first
+            ?? choices.first(where: { $0.reading.track != nil }) ?? choices.first
     }
 }
 

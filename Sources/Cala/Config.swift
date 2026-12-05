@@ -109,6 +109,12 @@ struct Config: Codable, Equatable {
     var weatherDevicePlace: WeatherPlace?
     var musicSpotifyEnabled = true
     var musicYouTubeEnabled = true
+    // nil lets existing users activate the embedded source directly from the widget.
+    var musicEmbeddedEnabled: Bool?
+    var musicEmbeddedKeepReady = true
+    var musicEmbeddedSignedIn = false
+    var musicFocusPlaylist = ""
+    var musicPreferredSource = ""
     var calendarEnabled = true
     /// Show a "Join" button in the bar for meetings with a video link that are about to start.
     var calendarJoinEnabled = true
@@ -119,7 +125,8 @@ struct Config: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case language, weatherUnit, weatherLocationMode, weatherCity, weatherDevicePlace
-        case musicSpotifyEnabled, musicYouTubeEnabled
+        case musicSpotifyEnabled, musicYouTubeEnabled, musicEmbeddedEnabled, musicEmbeddedKeepReady
+        case musicEmbeddedSignedIn, musicFocusPlaylist, musicPreferredSource
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
         case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
@@ -222,6 +229,11 @@ extension Config {
             ?? (weatherCity != nil && weatherDevicePlace == nil ? .manual : .automatic)
         musicSpotifyEnabled = field(Bool.self, .musicSpotifyEnabled) ?? musicSpotifyEnabled
         musicYouTubeEnabled = field(Bool.self, .musicYouTubeEnabled) ?? musicYouTubeEnabled
+        musicEmbeddedEnabled = field(Bool.self, .musicEmbeddedEnabled)
+        musicEmbeddedKeepReady = field(Bool.self, .musicEmbeddedKeepReady) ?? musicEmbeddedKeepReady
+        musicEmbeddedSignedIn = field(Bool.self, .musicEmbeddedSignedIn) ?? musicEmbeddedSignedIn
+        musicFocusPlaylist = field(String.self, .musicFocusPlaylist) ?? musicFocusPlaylist
+        musicPreferredSource = field(String.self, .musicPreferredSource) ?? musicPreferredSource
         calendarEnabled = field(Bool.self, .calendarEnabled) ?? calendarEnabled
         calendarJoinEnabled = field(Bool.self, .calendarJoinEnabled) ?? calendarJoinEnabled
         calendarDays = field(Int.self, .calendarDays) ?? calendarDays

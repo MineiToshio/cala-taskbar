@@ -1,18 +1,19 @@
 import AppKit
 
 struct MusicIssue: Equatable, Identifiable, Sendable {
-    let app: MusicApp
+    let app: MusicApp?
     let failure: MusicFailure
-    var id: MusicApp { app }
+    var id: String { app?.rawValue ?? MusicSource.youtubeMusicCala.rawValue }
 }
 
 enum MusicAction: Sendable {
-    case previous, toggle, next, reveal
+    case previous, play, toggle, next, reveal
 
     fileprivate var spotifyCommand: String? {
         // previous track, playpause and next track in Spotify.sdef.
         switch self {
         case .previous: "Prev"
+        case .play: "Play"
         case .toggle: "PlPs"
         case .next: "Next"
         case .reveal: nil
@@ -56,8 +57,8 @@ enum MusicAutomation {
     }
 
     static func perform(_ action: MusicAction, on endpoint: MusicEndpoint, cancel: ModuleCancellation) throws {
-        guard let body = actionBody(action, on: endpoint) else { return }
-        let result: [String] = try run(body, app: endpoint.app, pid: endpoint.pid, cancel: cancel)
+        guard let target = endpoint.application, let body = actionBody(action, on: endpoint) else { return }
+        let result: [String] = try run(body, app: target.app, pid: target.pid, cancel: cancel)
         switch result.first {
         case "ok": break
         case "unavailable": throw MusicFailure.unavailable
@@ -67,6 +68,7 @@ enum MusicAutomation {
 
     static func actionBody(_ action: MusicAction, on endpoint: MusicEndpoint) -> String? {
         switch endpoint {
+        case .embedded: return nil
         case .spotify:
             guard let command = action.spotifyCommand else { return nil }
             return """
@@ -103,6 +105,28 @@ enum MusicAutomation {
                 return my musicJSON({"unavailable"})
                 """
         }
+    }
+
+    static func startSpotify(pid: pid_t, cancel: ModuleCancellation) throws {
+        let readiness = """
+            my getProperty(targetAddress, \(code("pPlS")), rootObject)
+            return my musicJSON({"ready"})
+            """
+        var lastFailure = MusicFailure.unavailable
+        for delay in MusicSpotifyStartup.delays {
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            guard !cancel.isCancelled, running(.spotify, pid: pid) != nil else { throw MusicFailure.unavailable }
+            do {
+                let _: [String] = try run(readiness, app: .spotify, pid: pid, cancel: cancel)
+                try perform(.play, on: .spotify(pid: pid), cancel: cancel)
+                return
+            } catch MusicFailure.automationDenied {
+                throw MusicFailure.automationDenied
+            } catch {
+                lastFailure = error as? MusicFailure ?? .readFailed
+            }
+        }
+        throw lastFailure
     }
 
     static func running(_ app: MusicApp, pid: pid_t) -> NSRunningApplication? {
@@ -314,9 +338,24 @@ enum MusicAutomation {
             else if (state !== 'playing' && state !== 'paused') {
                 state = video?.currentSrc ? (video.paused ? 'paused' : 'playing') : 'stopped';
             }
+            const title = metadata?.title || player?.querySelector('.title')?.textContent;
+            const signIn = document.querySelector(
+                'ytmusic-nav-bar .sign-in-link, ytmusic-nav-bar a[href*="ServiceLogin"], ' +
+                'ytmusic-nav-bar a[href*="/signin"], ytmusic-nav-bar [aria-label="Sign in"], ' +
+                'ytmusic-nav-bar [aria-label="Iniciar sesión"]'
+            );
+            const account = document.querySelector(
+                'ytmusic-nav-bar #avatar-btn, ytmusic-nav-bar ytmusic-settings-button img, ' +
+                'ytmusic-nav-bar ytmusic-account-button'
+            );
+            const loggedIn = window.ytcfg?.get?.('LOGGED_IN');
+            const accountState = signIn || loggedIn === false ? 'signedOut'
+                : account || loggedIn === true ? 'signedIn' : 'unknown';
             return JSON.stringify({
                 state,
-                title: metadata?.title || player?.querySelector('.title')?.textContent,
+                session: accountState,
+                hasQueue: Boolean(video?.currentSrc || title?.trim()),
+                title,
                 artist: metadata?.artist || player?.querySelector('.byline')?.textContent,
                 artwork: metadata?.artwork?.map(image => image.src).reverse(),
                 duration: video?.duration,
@@ -328,7 +367,7 @@ enum MusicAutomation {
     static func browserControl(_ action: MusicAction) -> String {
         let selectors: String
         switch action {
-        case .toggle: selectors = "#play-pause-button, .play-pause-button, button[data-title-no-tooltip='Play'], button[data-title-no-tooltip='Pause']"
+        case .play, .toggle: selectors = "#play-pause-button, .play-pause-button, button[data-title-no-tooltip='Play'], button[data-title-no-tooltip='Pause']"
         case .next: selectors = ".next-button, #next-button, button[data-title-no-tooltip='Next']"
         case .previous: selectors = ".previous-button, #previous-button, button[data-title-no-tooltip='Previous']"
         case .reveal: return ""
@@ -337,6 +376,7 @@ enum MusicAutomation {
             (() => {
                 if (location.origin !== 'https://music.youtube.com') return 'unavailable';
                 const player = document.querySelector('ytmusic-player-bar');
+                \(action == .play ? "if (navigator.mediaSession?.playbackState === 'playing' || (document.querySelector('video')?.paused === false)) return 'ok';" : "")
                 for (const candidate of player?.querySelectorAll("\(selectors)") ?? []) {
                     const button = candidate.querySelector('button') ?? candidate;
                     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
@@ -345,7 +385,7 @@ enum MusicAutomation {
                         return 'ok';
                     }
                 }
-                \(action == .toggle ? videoToggle : "")
+                \(action == .toggle || action == .play ? videoToggle : "")
                 return 'noControl';
             })()
             """

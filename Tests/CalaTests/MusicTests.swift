@@ -9,6 +9,7 @@ private enum MusicCases {
     static let spotify = MusicEndpoint.spotify(pid: 10)
     static let chrome = MusicEndpoint.browser(app: .chrome, pid: 20, window: "1", tab: "2")
     static let brave = MusicEndpoint.browser(app: .brave, pid: 30, window: "3", tab: "4")
+    static let embedded = MusicEndpoint.embedded
 
     static func player(_ endpoint: MusicEndpoint, _ playback: MusicPlayback) -> MusicPlayer {
         let track = MusicTrack(title: "Track", artist: nil, artwork: nil, duration: nil, position: nil)
@@ -46,51 +47,97 @@ private enum MusicCases {
                 && MusicOutput.youtube(#"{"state":"loading"}"#) == nil
                 && MusicOutput.youtube("bad JSON") == nil
         }),
-        ("The currently playing source takes priority over prior playback", {
+        ("A playing source takes precedence over the configured idle preference", {
             var selection = MusicSelection()
-            selection.update([player(spotify, .playing)])
-            let players = [player(spotify, .paused), player(chrome, .playing)]
-            selection.update(players)
-            return selection.active(in: players)?.endpoint == chrome
+            let players = [player(embedded, .paused), player(spotify, .playing)]
+            selection.update(players, available: [.youtubeMusicCala, .spotify])
+            return selection.active(in: players, idle: .youtubeMusicCala, preferred: .youtubeMusicCala)?.endpoint == spotify
         }),
-        ("Both playing or both paused select the most recent play transition", {
+        ("Among playing sources the preference wins, with the most recent playback as the automatic tie break", {
             var selection = MusicSelection()
-            selection.update([player(spotify, .playing), player(chrome, .paused)])
-            let bothPlaying = [player(spotify, .playing), player(chrome, .playing)]
-            selection.update(bothPlaying)
-            guard selection.active(in: bothPlaying)?.endpoint == chrome else { return false }
-            let bothPaused = [player(spotify, .paused), player(chrome, .paused)]
-            selection.update(bothPaused)
-            return selection.active(in: bothPaused)?.endpoint == chrome
+            let available: Set<MusicSource> = [.spotify, .youtubeMusic]
+            selection.update([player(spotify, .playing), player(chrome, .paused)], available: available)
+            let players = [player(spotify, .playing), player(chrome, .playing)]
+            selection.update(players, available: available)
+            return selection.active(in: players, idle: .spotify, preferred: nil)?.endpoint == chrome
+                && selection.active(in: players, idle: .spotify, preferred: .spotify)?.endpoint == spotify
         }),
-        ("A manual switch survives polling, with an automatic fallback if the source closes", {
+        ("A manual switch survives polling and is cleared if the source becomes unavailable", {
             var selection = MusicSelection()
             let players = [player(spotify, .playing), player(chrome, .paused)]
-            selection.update(players)
+            selection.update(players, available: [.spotify, .youtubeMusic])
             selection.select(.youtubeMusic)
-            selection.update(players)
-            guard selection.active(in: players)?.endpoint == chrome else { return false }
-            selection.select(nil)
-            guard selection.active(in: players)?.endpoint == spotify else { return false }
-            selection.select(.youtubeMusic)
+            selection.update(players, available: [.spotify, .youtubeMusic])
+            guard selection.active(in: players, idle: .spotify, preferred: nil)?.endpoint == chrome else { return false }
             let remaining = [player(spotify, .paused)]
-            selection.update(remaining)
-            return selection.overrideSource == nil && selection.active(in: remaining)?.endpoint == spotify
+            selection.update(remaining, available: [.spotify])
+            return selection.overrideSource == nil
+                && selection.active(in: remaining, idle: .spotify, preferred: nil)?.endpoint == spotify
         }),
         ("YouTube Music controls follow the most recently playing browser tab", {
             var selection = MusicSelection()
-            selection.update([player(chrome, .playing), player(brave, .paused)])
+            selection.update([player(chrome, .playing), player(brave, .paused)], available: [.youtubeMusic])
             let players = [player(chrome, .playing), player(brave, .playing)]
-            selection.update(players)
-            return selection.active(in: players)?.endpoint == brave
+            selection.update(players, available: [.youtubeMusic])
+            return selection.active(in: players, idle: .youtubeMusic, preferred: nil)?.endpoint == brave
         }),
-        ("The last-playing source is remembered across app closure during the session", {
+        ("Cala YouTube Music is the default idle source when signed in, then Spotify without a tab fallback", {
+            MusicSelection.idleSource(available: [.youtubeMusicCala, .spotify, .youtubeMusic],
+                                      preferred: nil, embeddedEnabled: true) == .youtubeMusicCala
+                && MusicSelection.idleSource(available: [.spotify], preferred: nil, embeddedEnabled: true) == .spotify
+                && MusicSelection.idleSource(available: [.spotify, .youtubeMusic], preferred: nil,
+                                             embeddedEnabled: false) == .spotify
+        }),
+        ("An available browser tab backs up unsigned Cala YouTube Music and settings can prefer Spotify", {
+            MusicSelection.idleSource(available: [.spotify, .youtubeMusic], preferred: .youtubeMusicCala,
+                                      embeddedEnabled: true) == .youtubeMusic
+                && MusicSelection.idleSource(available: [.spotify, .youtubeMusicCala], preferred: .spotify,
+                                             embeddedEnabled: true) == .spotify
+                && MusicSelection.idleSource(available: [], preferred: .spotify, embeddedEnabled: false) == nil
+        }),
+        ("A cold Spotify source remains the idle target even with a paused browser tab", {
+            let players = [player(chrome, .paused)]
             var selection = MusicSelection()
-            selection.update([player(chrome, .playing)])
-            selection.update([])
-            let reopened = [player(spotify, .paused), player(brave, .paused)]
-            selection.update(reopened)
-            return selection.active(in: reopened)?.endpoint == brave
+            selection.update(players, available: [.spotify, .youtubeMusic])
+            return selection.active(in: players, idle: .spotify, preferred: nil) == nil
+        }),
+        ("YouTube reports signed out, signed in and unknown separately from queue and playback", {
+            let out = MusicOutput.youtubeState(#"{"state":"stopped","session":"signedOut","hasQueue":false}"#)
+            let signedIn = MusicOutput.youtubeState(#"{"state":"paused","session":"signedIn","hasQueue":true}"#)
+            let unknown = MusicOutput.youtubeState(#"{"state":"stopped","session":"unknown","hasQueue":false}"#)
+            return out?.session == .signedOut && out?.hasQueue == false
+                && signedIn?.session == .signedIn && signedIn?.hasQueue == true && signedIn?.reading.playback == .paused
+                && unknown?.session == .unknown
+                && MusicOutput.youtubeState(#"{"state":"paused","title":"Legacy tab"}"#)?.hasQueue == true
+        }),
+        ("The embedded player only preloads after sign-in while enabled and kept ready", {
+            MusicWebPolicy.prepareAtStartup(enabled: true, keepReady: true, signedIn: true)
+                && !MusicWebPolicy.prepareAtStartup(enabled: true, keepReady: true, signedIn: false)
+                && !MusicWebPolicy.prepareAtStartup(enabled: true, keepReady: false, signedIn: true)
+                && !MusicWebPolicy.prepareAtStartup(enabled: false, keepReady: true, signedIn: true)
+        }),
+        ("Focus links resolve to a YouTube Music playlist and reject other origins or malformed IDs", {
+            MusicWebPolicy.focusPlaylist(" https://www.youtube.com/watch?v=video&list=PL_good-123 ")?.absoluteString
+                == "https://music.youtube.com/playlist?list=PL_good-123"
+                && MusicWebPolicy.focusPlaylist("https://music.youtube.com/playlist?list=RDAMVM2") != nil
+                && MusicWebPolicy.focusPlaylist("https://music.youtube.com.example.org/playlist?list=123") == nil
+                && MusicWebPolicy.focusPlaylist("https://music.youtube.com/playlist?list=123%2F456") == nil
+                && MusicWebPolicy.focusPlaylist("https://music.youtube.com/watch?v=video") == nil
+        }),
+        ("The player allows the YouTube login handoff and blocks unrelated top-level sites", {
+            MusicWebPolicy.allowsNavigation(URL(string: "https://accounts.google.com/ServiceLogin"))
+                && MusicWebPolicy.allowsNavigation(URL(string: "https://accounts.youtube.com/accounts/SetSID"))
+                && MusicWebPolicy.allowsNavigation(URL(string: "https://www.youtube.com/signin"))
+                && !MusicWebPolicy.allowsNavigation(URL(string: "https://accounts.youtube.com/elsewhere"))
+                && !MusicWebPolicy.allowsNavigation(URL(string: "https://accounts.google.com.example.org/"))
+                && !MusicWebPolicy.allowsNavigation(URL(string: "http://music.youtube.com/"))
+        }),
+        ("Spotify launches hidden only in response to Play with the source enabled and no running app", {
+            MusicSpotifyStartup.decide(playRequested: false, enabled: true, running: false) == .ignore
+                && MusicSpotifyStartup.decide(playRequested: true, enabled: false, running: false) == .ignore
+                && MusicSpotifyStartup.decide(playRequested: true, enabled: true, running: true) == .useRunningApp
+                && MusicSpotifyStartup.decide(playRequested: true, enabled: true, running: false) == .launchHidden
+                && MusicSpotifyStartup.delays.count == 4
         }),
         ("Automation denial, disabled browser JavaScript and closed apps map to distinct outcomes", {
             MusicFailure.scriptError(-1743, app: .spotify) == .automationDenied
@@ -136,6 +183,16 @@ final class MusicTests: XCTestCase {
         XCTAssertEqual(config.place(trayMusic), .hidden)
         XCTAssertTrue(config.musicSpotifyEnabled)
         XCTAssertTrue(config.musicYouTubeEnabled)
+        XCTAssertNil(config.musicEmbeddedEnabled)
+        XCTAssertTrue(config.musicEmbeddedKeepReady)
+        XCTAssertFalse(config.musicEmbeddedSignedIn)
+        XCTAssertTrue(config.musicFocusPlaylist.isEmpty)
+        XCTAssertTrue(config.musicPreferredSource.isEmpty)
+        config.musicEmbeddedEnabled = true
+        config.musicEmbeddedSignedIn = true
+        config.musicEmbeddedKeepReady = false
+        config.musicFocusPlaylist = "https://music.youtube.com/playlist?list=PL123"
+        config.musicPreferredSource = MusicSource.youtubeMusicCala.rawValue
         config.trayLayout[trayMusic] = TrayPlace.more.rawValue
         config.musicYouTubeEnabled = false
         XCTAssertEqual(try JSONDecoder().decode(Config.self, from: JSONEncoder().encode(config)), config)

@@ -255,7 +255,7 @@ The check executables live outside the SwiftPM app target. `scripts/release.sh` 
 | `scripts/check-docker.sh` | Foundation-only Docker discovery, API models, HTTP and event framing, crash rules and shell quoting. Use `--transport` for a local test socket and `--live` for read-only ping and container-list requests through the app client. |
 | `scripts/check-tasks.sh` | Foundation-only Google Tasks due days, labels, ordering, JSON, OAuth URL and bodies, loopback parser, requests and HTTP outcomes (`Checks/Tasks`) |
 | `scripts/check-report-redaction.sh` | Structured diagnostics, scrubber performance and final manual and crash envelopes through a fake transport (`Checks/ReportRedaction`) |
-| `scripts/check-settings.sh` | 73 serialized keys (52 Settings, 6 elsewhere in the UI, 15 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
+| `scripts/check-settings.sh` | 78 serialized keys (56 Settings, 6 elsewhere in the UI, 16 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`Checks/SettingsTray`) |
 | `scripts/check-statusline.sh` | Claude settings ownership, backups and concurrent edit handling (`Checks/ClaudeStatusLine`) |
 | `scripts/check-update.sh` | Build comparisons, relaunch blockers and login-item migration (`Checks/Update`) |
 | `scripts/check-music.sh` | Foundation-only playback parsing, source selection, polling and AppleScript error mapping (`Tests/CalaTests`) |
