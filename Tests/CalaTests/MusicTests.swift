@@ -142,18 +142,72 @@ private enum MusicCases {
         ("A launched Spotify gets time to answer, Play repeats until it plays, and denial stops at once", {
             typealias Startup = MusicSpotifyStartup
             let launchLimit = Startup.timeout(launched: true)
+            func run(_ launched: Bool, after seconds: TimeInterval) -> Startup.Run {
+                var run = Startup.Run(launched: launched)
+                run.advance(by: seconds)
+                return run
+            }
             return launchLimit > 10 && Startup.timeout(launched: false) < launchLimit
-                && Startup.next(after: .success(.playing), elapsed: 0, launched: true) == .done
-                && Startup.next(after: .success(.paused), elapsed: 1, launched: true) == .sendPlay
-                && Startup.next(after: .success(.stopped), elapsed: 1, launched: false) == .sendPlay
+                && run(true, after: 0).next(after: .success(.playing)) == .done
+                && run(true, after: 1).next(after: .success(.paused)) == .sendPlay
+                && run(false, after: 1).next(after: .success(.stopped)) == .sendPlay
                 // A cold Spotify times out or is not registered yet; keep waiting instead of failing.
-                && Startup.next(after: .failure(.notResponding), elapsed: 3, launched: true) == .wait
-                && Startup.next(after: .failure(.unavailable), elapsed: 0.5, launched: true) == .wait
-                && Startup.next(after: .failure(.unavailable), elapsed: 0.5, launched: false) == .fail(.unavailable)
-                && Startup.next(after: .failure(.automationDenied), elapsed: 0, launched: true) == .fail(.automationDenied)
-                && Startup.next(after: .failure(.notResponding), elapsed: launchLimit, launched: true)
-                    == .fail(.notResponding)
-                && Startup.next(after: .success(.paused), elapsed: launchLimit, launched: true) == .fail(.noControl)
+                && run(true, after: 3).next(after: .failure(.notResponding)) == .wait
+                && run(true, after: 0.5).next(after: .failure(.unavailable)) == .wait
+                && run(false, after: 0.5).next(after: .failure(.unavailable)) == .fail(.unavailable)
+                && run(true, after: 0).next(after: .failure(.automationDenied)) == .fail(.automationDenied)
+                && run(true, after: launchLimit).next(after: .failure(.notResponding)) == .fail(.notResponding)
+                && run(true, after: launchLimit).next(after: .success(.paused)) == .fail(.noControl)
+        }),
+        ("Waiting for the Automation consent prompt does not spend the startup time", {
+            var run = MusicSpotifyStartup.Run(launched: false)
+            run.advance(by: 30, consent: 29.5)
+            var late = MusicSpotifyStartup.Run(launched: false)
+            late.advance(by: 30, consent: 0)
+            return run.elapsed == 0.5 && run.next(after: .success(.paused)) == .sendPlay
+                && late.next(after: .success(.paused)) == .fail(.noControl)
+        }),
+        ("A Play that timed out is reported instead of a generic failure, and a later successful Play clears it", {
+            var run = MusicSpotifyStartup.Run(launched: false)
+            run.play(failed: .notResponding)
+            run.advance(by: MusicSpotifyStartup.timeout(launched: false))
+            var recovered = run
+            recovered.play(failed: nil)
+            return run.next(after: .success(.paused)) == .fail(.notResponding)
+                && recovered.next(after: .success(.paused)) == .fail(.noControl)
+        }),
+        ("Cala hides only the window Spotify shows while loading and respects the user bringing it forward", {
+            typealias Concealment = MusicSpotifyConcealment
+            var hidden = Concealment(start: 0)
+            let firstHide = hidden.step(hidden: true, active: false, cancelled: false, now: 0.1) == .wait
+                && hidden.step(hidden: false, active: false, cancelled: false, now: 2) == .hide
+                // The same load shows the window again without activating Spotify: hide it once more.
+                && hidden.step(hidden: false, active: false, cancelled: false, now: 2.5) == .hide
+                // The user brings Spotify forward from the Dock: leave it.
+                && hidden.step(hidden: false, active: true, cancelled: false, now: 2.8) == .stop
+                && hidden.step(hidden: false, active: false, cancelled: false, now: 2.9) == .stop
+            var grace = Concealment(start: 0)
+            let graceEnds = grace.step(hidden: false, active: true, cancelled: false, now: 1) == .hide
+                && grace.step(hidden: true, active: false, cancelled: false, now: 1 + Concealment.grace) == .stop
+            var cancelled = Concealment(start: 0)
+            let cancelStops = cancelled.step(hidden: false, active: false, cancelled: true, now: 1) == .stop
+                && cancelled.step(hidden: false, active: false, cancelled: false, now: 1.2) == .stop
+            var ended = Concealment(start: 0)
+            ended.startupEnded(at: 5)
+            let endStops = ended.step(hidden: false, active: false, cancelled: false, now: 5 + Concealment.lateWindow - 0.1) == .hide
+                && ended.step(hidden: true, active: false, cancelled: false, now: 5 + Concealment.lateWindow) == .stop
+            var never = Concealment(start: 0)
+            let deadlineStops = never.step(hidden: true, active: false, cancelled: false,
+                                           now: MusicSpotifyStartup.timeout(launched: true)) == .stop
+            return firstHide && graceEnds && cancelStops && endStops && deadlineStops
+        }),
+        ("An Apple Event budget caps each event at the time left and refuses once it is spent", {
+            let now = Date()
+            let budget = MusicEventBudget(deadline: now.addingTimeInterval(4))
+            return MusicEventBudget(deadline: nil).timeout(2, now: now) == 2
+                && budget.timeout(2, now: now) == 2
+                && budget.timeout(2, now: now.addingTimeInterval(3)).map { abs($0 - 1) < 0.001 } == true
+                && budget.timeout(2, now: now.addingTimeInterval(4)) == nil
         }),
         ("Spotify's player state codes and direct Apple Event values build the same reading as its JSON form", {
             let reading = MusicOutput.spotify(MusicOutput.spotifyPlayback(0x6B50_5350), title: " Song ", artist: "Artist",
@@ -269,6 +323,19 @@ final class MusicTests: XCTestCase {
         XCTAssertTrue(MusicEventError(code: -1728).isMissingObject)
         XCTAssertTrue(MusicEventError(code: -1719).isMissingObject)
         XCTAssertFalse(MusicEventError(code: -1712).isMissingObject)
+    }
+
+    func testShowingSpotifyNeedsNoAppleEvents() throws {
+        let spotify = MusicEndpoint.spotify(pid: 10)
+        let chrome = MusicEndpoint.browser(app: .chrome, pid: 20, window: "1", tab: "2")
+        XCTAssertFalse(MusicAction.reveal.needsAppleEvents(on: spotify))
+        XCTAssertTrue(MusicAction.play.needsAppleEvents(on: spotify))
+        XCTAssertTrue(MusicAction.reveal.needsAppleEvents(on: chrome))
+        // The PID check still applies: a process that is not Spotify is unavailable, and no permission is asked.
+        XCTAssertThrowsError(try MusicAutomation.perform(.reveal, on: .spotify(pid: getpid()),
+                                                         cancel: ModuleCancellation())) { error in
+            XCTAssertEqual(error as? MusicFailure, .unavailable)
+        }
     }
 
     func testAppleEventSpecifiersUseTheScriptingDictionaryCodes() {

@@ -13,6 +13,15 @@ enum MusicAction: Sendable {
         case .reveal: nil
         }
     }
+
+    /// Showing Spotify is a plain activation. Every other action sends Apple Events to the player.
+    func needsAppleEvents(on endpoint: MusicEndpoint) -> Bool {
+        switch endpoint {
+        case .embedded: false
+        case .spotify: self != .reveal
+        case .browser: true
+        }
+    }
 }
 
 /// Sends the scripting dictionary commands as Apple Events from Cala's own process, addressed by PID.
@@ -22,6 +31,9 @@ enum MusicAction: Sendable {
 enum MusicAutomation {
     typealias Players = (players: [MusicPlayer], issues: [MusicIssue], successfulApps: Set<MusicApp>)
 
+    /// The longest one app's scan may take, counted after any Automation consent prompt.
+    static let scanBudget: TimeInterval = 4
+
     static func scan(_ apps: [MusicApp: pid_t], cancel: ModuleCancellation) -> Players {
         var players: [MusicPlayer] = []
         var issues: [MusicIssue] = []
@@ -29,7 +41,9 @@ enum MusicAutomation {
         for app in MusicApp.allCases {
             guard let pid = apps[app], !cancel.isCancelled else { continue }
             do {
-                let target = try MusicEventTarget(app: app, pid: pid, cancel: cancel)
+                // The scan shares the serial queue with controls, so each app gets one bounded budget.
+                let budget = MusicEventBudget(deadline: Date().addingTimeInterval(scanBudget))
+                let target = try MusicEventTarget(app: app, pid: pid, cancel: cancel, budget: budget)
                 switch app {
                 case .spotify:
                     players.append(MusicPlayer(endpoint: .spotify(pid: pid), reading: try spotifyReading(target)))
@@ -61,13 +75,19 @@ enum MusicAutomation {
 
     static func perform(_ action: MusicAction, on endpoint: MusicEndpoint, cancel: ModuleCancellation) throws {
         guard let application = endpoint.application else { return }
+        guard action.needsAppleEvents(on: endpoint) else {
+            // Showing Spotify only activates it, which MusicService does after this returns. No Automation needed.
+            guard !cancel.isCancelled, running(application.app, pid: application.pid) != nil else {
+                throw MusicFailure.unavailable
+            }
+            return
+        }
         do {
             let target = try MusicEventTarget(app: application.app, pid: application.pid, cancel: cancel)
             switch endpoint {
             case .embedded:
                 return
             case .spotify:
-                // Reveal only activates the app, which MusicService does after this returns.
                 guard let command = action.spotifyCommand else { return }
                 try target.send("spfy", command)
             case let .browser(_, _, window, tab):
@@ -98,36 +118,47 @@ enum MusicAutomation {
 
     /// Waits for a Spotify that may still be starting, then sends Play until the player reports playback.
     static func startSpotify(pid: pid_t, launched: Bool, cancel: ModuleCancellation) throws {
-        let start = Date()
+        var run = MusicSpotifyStartup.Run(launched: launched)
         while true {
             guard !cancel.isCancelled, running(.spotify, pid: pid) != nil else { throw MusicFailure.unavailable }
+            let started = Date()
+            var consent: TimeInterval = 0
             let reading: Result<MusicPlayback, MusicFailure>
             var target: MusicEventTarget?
             do {
+                // The consent prompt blocks here until the user answers; that wait is not Spotify's startup.
                 let candidate = try MusicEventTarget(app: .spotify, pid: pid, cancel: cancel)
+                consent = Date().timeIntervalSince(started)
                 target = candidate
                 reading = .success(try spotifyPlayback(candidate, timeout: 1))
             } catch {
+                if target == nil { consent = Date().timeIntervalSince(started) }
                 MusicEventLog.failed(.spotify, "startup", error: error)
                 reading = .failure(MusicEventError.failure(error, app: .spotify))
             }
-            switch MusicSpotifyStartup.next(after: reading, elapsed: Date().timeIntervalSince(start), launched: launched) {
+            run.advance(by: Date().timeIntervalSince(started), consent: consent)
+            switch run.next(after: reading) {
             case .done:
                 return
             case let .fail(failure):
                 throw failure
             case .sendPlay:
+                let sent = Date()
                 do {
                     try target?.send("spfy", "Play", timeout: 1)
+                    run.play(failed: nil)
                 } catch {
                     MusicEventLog.failed(.spotify, "startup play", error: error)
                     let failure = MusicEventError.failure(error, app: .spotify)
                     if failure == .automationDenied { throw failure }
+                    run.play(failed: failure)
                 }
+                run.advance(by: Date().timeIntervalSince(sent))
             case .wait:
                 break
             }
             Thread.sleep(forTimeInterval: MusicSpotifyStartup.retryInterval)
+            run.advance(by: MusicSpotifyStartup.retryInterval)
         }
     }
 
@@ -343,19 +374,23 @@ struct MusicEventTarget {
     let pid: pid_t
     let cancel: ModuleCancellation
     private let address: NSAppleEventDescriptor
+    private let budget: MusicEventBudget
 
-    init(app: MusicApp, pid: pid_t, cancel: ModuleCancellation) throws {
+    /// A budget's clock starts after the permission check, so a consent prompt does not spend it.
+    init(app: MusicApp, pid: pid_t, cancel: ModuleCancellation, budget: MusicEventBudget? = nil) throws {
         guard !cancel.isCancelled, MusicAutomation.running(app, pid: pid) != nil else { throw MusicFailure.unavailable }
         self.app = app
         self.pid = pid
         self.cancel = cancel
         address = NSAppleEventDescriptor(processIdentifier: pid)
+        let checked = Date()
         if let descriptor = address.aeDesc {
             // Asks once when the user has not decided yet, then answers from the Automation settings.
             let permission = AEDeterminePermissionToAutomateTarget(descriptor, AEEventClass(typeWildCard),
                                                                    AEEventID(typeWildCard), true)
             guard permission == noErr else { throw MusicEventError(code: Int(permission)) }
         }
+        self.budget = MusicEventBudget(deadline: budget?.deadline?.addingTimeInterval(Date().timeIntervalSince(checked)))
     }
 
     @discardableResult
@@ -363,6 +398,7 @@ struct MusicEventTarget {
               parameter: (key: String, value: NSAppleEventDescriptor)? = nil,
               timeout: TimeInterval = 2) throws -> NSAppleEventDescriptor? {
         guard !cancel.isCancelled, MusicAutomation.running(app, pid: pid) != nil else { throw MusicFailure.unavailable }
+        guard let timeout = budget.timeout(timeout) else { throw MusicEventError(code: -1712) }
         let event = NSAppleEventDescriptor.appleEvent(withEventClass: Self.code(eventClass), eventID: Self.code(eventID),
                                                       targetDescriptor: address,
                                                       returnID: AEReturnID(kAutoGenerateReturnID),

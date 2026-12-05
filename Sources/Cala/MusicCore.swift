@@ -283,23 +283,82 @@ enum MusicSpotifyStartup: Equatable {
     static func timeout(launched: Bool) -> TimeInterval { launched ? 20 : 3 }
     /// Pause between probes. Each probe reads the player state and resends the idempotent Play while it is not playing.
     static let retryInterval: TimeInterval = 0.5
-    /// Spotify can show its window after it starts answering. Keep hiding it this long after playback starts.
-    static let hideGrace: TimeInterval = 3
 
     enum Probe: Equatable { case done, sendPlay, wait, fail(MusicFailure) }
 
-    /// What to do after reading the player state (or failing to) at `elapsed` seconds into the startup.
-    static func next(after reading: Result<MusicPlayback, MusicFailure>, elapsed: TimeInterval, launched: Bool) -> Probe {
-        switch reading {
-        case .success(.playing): return .done
-        case .failure(.automationDenied): return .fail(.automationDenied)
-        case .failure(.unavailable) where !launched: return .fail(.unavailable)
-        case _ where elapsed >= timeout(launched: launched):
-            if case let .failure(failure) = reading { return .fail(failure) }
-            return .fail(.noControl)
-        case .success: return .sendPlay
-        case .failure: return .wait
+    /// One startup. Its clock counts only the time spent waiting for Spotify, never the time the user takes to
+    /// answer the Automation consent prompt, and it keeps the last failed Play to report it if playback never starts.
+    struct Run: Equatable {
+        let launched: Bool
+        private(set) var elapsed: TimeInterval = 0
+        private(set) var playFailure: MusicFailure?
+
+        init(launched: Bool) { self.launched = launched }
+
+        mutating func advance(by seconds: TimeInterval, consent: TimeInterval = 0) {
+            elapsed += max(0, seconds - max(0, consent))
         }
+
+        mutating func play(failed failure: MusicFailure?) { playFailure = failure }
+
+        /// What to do after reading the player state, or failing to.
+        func next(after reading: Result<MusicPlayback, MusicFailure>) -> Probe {
+            switch reading {
+            case .success(.playing): return .done
+            case .failure(.automationDenied): return .fail(.automationDenied)
+            case .failure(.unavailable) where !launched: return .fail(.unavailable)
+            case _ where elapsed >= timeout(launched: launched):
+                if case let .failure(failure) = reading { return .fail(failure) }
+                return .fail(playFailure ?? .noControl)
+            case .success: return .sendPlay
+            case .failure: return .wait
+            }
+        }
+    }
+}
+
+/// Hides the window a Spotify launched by Cala shows while it loads, and nothing after that.
+/// Spotify ignores the hidden launch option. Once hidden, it is hidden again only if it reappears without becoming
+/// the active app, within a short grace. An active Spotify after the first hide is the user's choice.
+struct MusicSpotifyConcealment {
+    enum Step: Equatable { case hide, wait, stop }
+
+    static let grace: TimeInterval = 1.5
+    /// Spotify can show its window shortly after it starts playing.
+    static let lateWindow: TimeInterval = 3
+    static let interval: TimeInterval = 0.15
+
+    private(set) var deadline: TimeInterval
+    private(set) var hiddenAt: TimeInterval?
+    private(set) var stopped = false
+
+    init(start: TimeInterval) { deadline = start + MusicSpotifyStartup.timeout(launched: true) }
+
+    /// The startup ended: allow only a short wait for a window that loads late.
+    mutating func startupEnded(at now: TimeInterval) { deadline = min(deadline, now + Self.lateWindow) }
+
+
+    mutating func step(hidden: Bool, active: Bool, cancelled: Bool, now: TimeInterval) -> Step {
+        if stopped || cancelled || now >= deadline { stopped = true; return .stop }
+        guard let hiddenAt else {
+            if hidden { return .wait }
+            self.hiddenAt = now
+            return .hide
+        }
+        if now >= hiddenAt + Self.grace || (!hidden && active) { stopped = true; return .stop }
+        return hidden ? .wait : .hide
+    }
+}
+
+/// A time budget shared by the Apple Events of one operation, such as a scan of one app.
+struct MusicEventBudget {
+    let deadline: Date?
+
+    /// The timeout for the next event, or nil once the budget is spent.
+    func timeout(_ requested: TimeInterval, now: Date = Date()) -> TimeInterval? {
+        guard let deadline else { return requested }
+        let remaining = deadline.timeIntervalSince(now)
+        return remaining > 0.05 ? min(requested, remaining) : nil
     }
 }
 
