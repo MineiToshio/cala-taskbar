@@ -5,7 +5,6 @@ import Foundation
 /// and `no-bouncing` on, because an app asking for attention opens the Dock whatever the delay (the bar shows that cue).
 enum DockControl {
     private static let app = "com.apple.dock" as CFString
-    private static let hiddenDelay = 1000.0
     private static let noBouncingKey = "no-bouncing"
 
     private static func value(_ key: String) -> Any? {
@@ -15,24 +14,32 @@ enum DockControl {
         CFPreferencesSetValue(key as CFString, v as CFPropertyList?, app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
     }
 
-    /// True when the Dock is currently set to never show itself.
-    static var isHidden: Bool {
-        (value("autohide") as? Bool) == true && ((value("autohide-delay") as? Double) ?? 0) >= 100
+    private static var visibility: DockVisibility {
+        .init(autohide: value("autohide") as? Bool, delay: value("autohide-delay") as? Double)
     }
 
-    private static var hasCalaValues: Bool {
-        (value("autohide") as? Bool) == true && (value("autohide-delay") as? Double) == hiddenDelay
+    private static func visibilityBackup(_ config: Config) -> DockVisibility? {
+        guard config.dockBackupSaved else { return nil }
+        return .init(autohide: config.dockBackupAutohide, delay: config.dockBackupDelay)
+    }
+
+    private static func write(_ desired: DockVisibility, replacing current: DockVisibility) {
+        if desired.autohide != current.autohide { set("autohide", desired.autohide) }
+        if desired.delay != current.delay { set("autohide-delay", desired.delay) }
     }
 
     private static func synchronize() -> Bool {
         CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
     }
 
-    private static func restartDock() {
+    private static func restartDock(reason: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
         p.arguments = ["Dock"]
-        if (try? p.run()) != nil { p.waitUntilExit() }
+        if (try? p.run()) != nil {
+            p.waitUntilExit()
+            log("dock: restart (\(reason)), exit=\(p.terminationStatus)")
+        }
     }
 
     private static func noBouncingBackup(_ config: Config) -> DockNoBouncing.Backup {
@@ -60,18 +67,20 @@ enum DockControl {
     /// Starting to suppress needs no restart (the Dock reads the key on every request), but a tile already bouncing keeps
     /// going (and the hidden Dock stays open) until the Dock restarts: restart only when some app wants attention now.
     private static func finishNoBouncing() {
-        if synchronize(), AppAttention.anyAppWantsAttention() { restartDock() }
+        if synchronize(), AppAttention.anyAppWantsAttention() { restartDock(reason: "suppress active bouncing") }
     }
 
     /// Hides the Dock, recording the backup before writing the override.
-    static func hide(_ store: ConfigStore) {
-        if isHidden {
-            if !store.config.dockBackupSaved { rememberAdoption(store) } else { ensureNoBouncing(store) }
+    private static func hide(_ store: ConfigStore, current: DockVisibility) {
+        if current.isHidden {
+            if !store.config.dockBackupSaved { rememberAdoption(store, current: current) }
+            else { ensureNoBouncing(store, current: current) }
             return
         }
         var config = store.config
-        config.dockBackupAutohide = value("autohide") as? Bool
-        config.dockBackupDelay = value("autohide-delay") as? Double
+        let backup = current.backupForHide(saved: visibilityBackup(config), overridePending: config.dockOverridePending)
+        config.dockBackupAutohide = backup.autohide
+        config.dockBackupDelay = backup.delay
         config.dockBackupSaved = true
         config.dockOverridePending = true
         let bounce = noBouncingStep(config, unrecorded: false)
@@ -80,13 +89,12 @@ enum DockControl {
         // The backup must be on disk before the Dock is touched, or the user's values could be lost.
         guard store.save() else { log("dock: config not saved, Dock left as it is"); return }
         write(bounce.write)
-        set("autohide", true)
-        set("autohide-delay", hiddenDelay)
-        if synchronize() { restartDock() }
+        write(.hidden, replacing: current)
+        if synchronize() { restartDock(reason: "hide") }
     }
 
-    private static func rememberAdoption(_ store: ConfigStore) {
-        let unrecorded = hasCalaValues && !store.config.dockBackupSaved
+    private static func rememberAdoption(_ store: ConfigStore, current: DockVisibility) {
+        let unrecorded = current == .hidden && !store.config.dockBackupSaved
         var config = store.config
         config.hideNativeDock = true
         config.dockBackupAutohide = true
@@ -103,9 +111,9 @@ enum DockControl {
     }
 
     /// A Dock hidden by an earlier version (its backup has no `no-bouncing`) gets the override too, keeping the user's value.
-    private static func ensureNoBouncing(_ store: ConfigStore) {
+    private static func ensureNoBouncing(_ store: ConfigStore, current: DockVisibility) {
         var config = store.config
-        let bounce = noBouncingStep(config, unrecorded: hasCalaValues && !config.dockBackupSaved)
+        let bounce = noBouncingStep(config, unrecorded: current == .hidden && !config.dockBackupSaved)
         guard bounce.backup != noBouncingBackup(config) || bounce.write != .keep else { return }
         record(bounce.backup, in: &config)
         store.config = config
@@ -117,21 +125,19 @@ enum DockControl {
 
     private static func restore(_ store: ConfigStore, includeAdopted: Bool) {
         var config = store.config
-        let current = value(noBouncingKey) as? Bool
+        let current = visibility
+        let noBouncing = value(noBouncingKey)
         guard let plan = DockRestore.plan(.init(
-            hideBackupSaved: config.dockBackupSaved, overridePending: config.dockOverridePending, includeAdopted: includeAdopted,
-            isHidden: isHidden, hasCalaValues: hasCalaValues, noBouncing: current, noBouncingRecord: noBouncingBackup(config)
+            current: current, backup: visibilityBackup(config), overridePending: config.dockOverridePending,
+            includeAdopted: includeAdopted, noBouncing: noBouncing as? Bool, noBouncingRecord: noBouncingBackup(config)
         )) else { return }
-        let before: [String: Any?] = ["autohide": value("autohide"), "autohide-delay": value("autohide-delay"), noBouncingKey: value(noBouncingKey)]
         write(plan.noBouncing)
-        if plan.restoreHide {
-            set("autohide", config.dockBackupAutohide)
-            set("autohide-delay", config.dockBackupDelay)
-        }
+        if let desired = plan.visibility { write(desired, replacing: current) }
         let synced = plan.needsSync ? synchronize() : true
         guard DockRestore.clearsRecords(plan, synced: synced) else {
             // Not saved: put Cala's values back in memory too, so the next try still sees them and restores.
-            for (key, v) in before { set(key, v) }
+            if let desired = plan.visibility { write(current, replacing: desired) }
+            if plan.noBouncing != .keep { set(noBouncingKey, noBouncing) }
             log("dock: restore not saved, backup kept")
             return
         }
@@ -142,28 +148,33 @@ enum DockControl {
         }
         store.config = config
         // Bouncing only comes back after a Dock restart, even when only `no-bouncing` changed.
-        if plan.restartDock { restartDock() }
+        if plan.restartDock { restartDock(reason: "restore") }
     }
 
     /// Re-apply the user's choice or adopt a Dock already hidden by hand while the bar runs.
     static func applyOnLaunch(_ store: ConfigStore) {
-        if store.config.hideNativeDock && !isHidden { hide(store) }
-        let trusted = !store.configLoadFailed && !store.config.recoveredFromInvalidFields
-        if !store.config.hideNativeDock && isHidden && trusted {
-            if store.config.dockBackupSaved, store.config.dockOverridePending != false, hasCalaValues {
+        _ = takeRelaunchMarker()
+        let current = visibility
+        if store.config.hideNativeDock && !current.isHidden {
+            hide(store, current: current)
+            return
+        }
+        guard current.isHidden, !store.configLoadFailed, !store.config.recoveredFromInvalidFields else { return }
+        if !store.config.hideNativeDock {
+            if store.config.dockBackupSaved, store.config.dockOverridePending != false, current == .hidden {
                 store.config.hideNativeDock = true
             } else {
-                rememberAdoption(store)
+                rememberAdoption(store, current: current)
+                return
             }
         }
-        // Covers a Dock hidden before Cala wrote `no-bouncing` (upgrade) and any case above that kept the Dock hidden.
-        if store.config.hideNativeDock && isHidden && trusted { ensureNoBouncing(store) }
+        ensureNoBouncing(store, current: current)
     }
 
     static func setHidden(_ on: Bool, _ store: ConfigStore) {
         store.config.hideNativeDock = on
         guard ModuleRegistry.shared.isRunning(.bar) else { return }
-        if on { hide(store) } else { restore(store, includeAdopted: true) }
+        if on { hide(store, current: visibility) } else { restore(store, includeAdopted: true) }
     }
 
     static func onBarStop(_ store: ConfigStore) {
@@ -172,10 +183,25 @@ enum DockControl {
 
     /// Restore only a pending Cala override when launching with the bar disabled.
     static func restoreAfterCrashIfNeeded(_ store: ConfigStore) {
+        _ = takeRelaunchMarker()
         restore(store, includeAdopted: false)
     }
 
     static func onQuit(_ store: ConfigStore) {
-        if store.config.restoreDockOnQuit { restore(store, includeAdopted: true) }
+        let markerAge = takeRelaunchMarker()
+        guard store.config.restoreDockOnQuit else { return }
+        if DockRelaunch.keepsHidden(relaunching: Relaunch.isRelaunching, markerAge: markerAge) {
+            log("dock: relaunch, Dock kept hidden")
+            return
+        }
+        restore(store, includeAdopted: true)
+    }
+
+    /// Seconds since the installer's relaunch marker was written (nil: none). Reading it removes it.
+    private static func takeRelaunchMarker() -> Double? {
+        let url = AppPaths.supportDirectory.appendingPathComponent(DockRelaunch.markerName)
+        guard let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return nil }
+        try? FileManager.default.removeItem(at: url)
+        return Date().timeIntervalSince(date)
     }
 }

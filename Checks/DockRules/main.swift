@@ -54,31 +54,56 @@ step = DockNoBouncing.apply(current: true, backup: B(saved: true, value: true), 
 check(step.backup == B(saved: true, value: true), "an existing record is never replaced")
 
 // Restore plans.
-func input(_ hide: Bool = true, pending: Bool? = true, adopted: Bool = true, hidden: Bool = true, cala: Bool = true,
+let nativeAutohide = DockVisibility(autohide: true, delay: nil)
+func input(_ backup: DockVisibility? = nativeAutohide, pending: Bool? = true, adopted: Bool = true, current: DockVisibility = .hidden,
            bounce: Bool? = true, record: B = B(saved: true, value: nil)) -> DockRestore.Input {
-    .init(hideBackupSaved: hide, overridePending: pending, includeAdopted: adopted, isHidden: hidden, hasCalaValues: cala,
+    .init(current: current, backup: backup, overridePending: pending, includeAdopted: adopted,
           noBouncing: bounce, noBouncingRecord: record)
 }
-check(DockRestore.plan(input(false, record: B())) == nil, "nothing recorded, nothing to do")
+check(DockRestore.plan(input(nil, record: B())) == nil, "nothing recorded, nothing to do")
 var plan = DockRestore.plan(input())!
-check(plan.restoreHide && plan.noBouncing == .remove && plan.needsSync && plan.restartDock, "full restore")
+check(plan.visibility == nativeAutohide && plan.noBouncing == .remove && plan.needsSync && plan.restartDock,
+      "normal quit restores autohide and removes Cala's delay when the original key was absent")
 // Only no-bouncing changes (crash restore of a user-hidden Dock): still restarts so bouncing comes back.
 plan = DockRestore.plan(input(pending: false, adopted: false))!
-check(!plan.restoreHide && plan.noBouncing == .remove && plan.restartDock, "no-bouncing-only restore restarts the Dock")
-plan = DockRestore.plan(input(false, record: B(saved: true, value: false)))!
-check(!plan.restoreHide && plan.noBouncing == .set(false) && plan.restartDock, "restoring false restarts the Dock")
+check(plan.visibility == nil && plan.noBouncing == .remove && plan.restartDock, "no-bouncing-only restore restarts the Dock")
+plan = DockRestore.plan(input(nil, record: B(saved: true, value: false)))!
+check(plan.visibility == nil && plan.noBouncing == .set(false) && plan.restartDock, "restoring false restarts the Dock")
 // Restoring the user's own true changes nothing: no restart needed.
-plan = DockRestore.plan(input(false, record: B(saved: true, value: true)))!
+plan = DockRestore.plan(input(nil, record: B(saved: true, value: true)))!
 check(plan.noBouncing == .keep && !plan.needsSync && !plan.restartDock, "user's true: no write, no restart")
+for ownership in [true, false, nil] as [Bool?] {
+    plan = DockRestore.plan(input(.hidden, pending: ownership, record: B(saved: true, value: true)))!
+    check(plan.visibility == nil && !plan.needsSync && !plan.restartDock, "matching backup: no write or restart (ownership \(String(describing: ownership)))")
+    check(DockRestore.clearsRecords(plan, synced: false), "matching backup clears without sync")
+}
 // The user unhid the Dock themselves: their Dock settings stay, Cala's no-bouncing goes.
-plan = DockRestore.plan(input(cala: false))!
-check(!plan.restoreHide && plan.noBouncing == .remove && plan.restartDock, "user unhid: only no-bouncing restored")
+plan = DockRestore.plan(input(current: nativeAutohide))!
+check(plan.visibility == nil && plan.noBouncing == .remove && plan.restartDock, "user unhid: only no-bouncing restored")
 // A failed synchronize keeps every backup for the next try; nothing written needs no sync.
 plan = DockRestore.plan(input())!
 check(!DockRestore.clearsRecords(plan, synced: false), "failed sync keeps backups")
 check(DockRestore.clearsRecords(plan, synced: true), "synced restore clears backups")
-plan = DockRestore.plan(input(cala: false, bounce: false))!
+plan = DockRestore.plan(input(current: nativeAutohide, bounce: false))!
 check(!plan.needsSync && DockRestore.clearsRecords(plan, synced: false), "nothing to write clears without sync")
+
+let original = DockVisibility(autohide: false, delay: 0.4)
+let recovered = nativeAutohide.backupForHide(saved: original, overridePending: true)
+check(recovered == original && DockRestore.plan(input(recovered, adopted: false))?.visibility == original,
+      "reapplying a missing delay preserves the original settings for crash recovery with the bar off")
+check(nativeAutohide.backupForHide(saved: original, overridePending: false) == nativeAutohide,
+      "a past adoption does not replace the current preferences when Cala takes over")
+let edited = DockVisibility(autohide: true, delay: 0.8)
+check(edited.backupForHide(saved: original, overridePending: true) == edited,
+      "an explicit delay is the new backup when hiding again")
+
+// A quit for a relaunch keeps the Dock hidden, so the Dock is not restarted twice (each restart shows it).
+check(DockRelaunch.keepsHidden(relaunching: true, markerAge: nil), "in-app relaunch keeps the Dock hidden")
+check(DockRelaunch.keepsHidden(relaunching: false, markerAge: 1), "installer marker keeps the Dock hidden")
+check(!DockRelaunch.keepsHidden(relaunching: false, markerAge: nil), "a plain quit gives the Dock back")
+check(!DockRelaunch.keepsHidden(relaunching: false, markerAge: DockRelaunch.markerMaxAge + 1),
+      "a marker left by a failed install does not keep the Dock hidden")
+check(!DockRelaunch.keepsHidden(relaunching: false, markerAge: -60), "a marker dated in the future is ignored")
 
 // Attention cue: shown while wanted, held a minimum so a ~1 s request is noticed, dropped on activation.
 var cue = AttentionCue.State()

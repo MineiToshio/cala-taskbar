@@ -164,11 +164,23 @@ enum AppLocation {
 
 enum Relaunch {
     private static var pending: (app: URL, inBackground: Bool)?
+    /// The update helper is watching and opens Cala again (new or rolled back) once this copy has quit.
+    private static var helperReopens = false
+
+    /// True while quitting for a relaunch, so the Dock and the like are not given back just to be taken again.
+    static var isRelaunching: Bool { pending != nil || helperReopens }
 
     static func open(_ app: URL = AppLocation.bundleURL, inBackground: Bool = false) {
         guard pending == nil else { return }
         pending = (app, inBackground)
         defer { pending = nil }
+        NSApp.terminate(nil)
+    }
+
+    /// Quit so the update helper can swap the bundle and reopen Cala.
+    static func quitForUpdate() {
+        helperReopens = true
+        defer { helperReopens = false }
         NSApp.terminate(nil)
     }
 

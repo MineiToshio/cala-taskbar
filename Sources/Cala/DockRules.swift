@@ -125,22 +125,52 @@ enum DockNoBouncing {
     }
 }
 
+struct DockVisibility: Equatable {
+    var autohide: Bool?
+    var delay: Double?
+
+    static let hidden = DockVisibility(autohide: true, delay: 1000)
+
+    var isHidden: Bool { autohide == true && (delay ?? 0) >= 100 }
+
+    /// A relaunch can find Cala's delay missing. Keep the original settings in that case.
+    func backupForHide(saved: DockVisibility?, overridePending: Bool?) -> DockVisibility {
+        if overridePending != false, autohide == true, delay == nil, let saved { return saved }
+        return self
+    }
+}
+
+/// A quit that is really a relaunch (installer, update, "Reopen Cala") keeps the Dock hidden: the next copy hides it again
+/// at once, and giving it back in between restarts the Dock twice, which shows it for a moment each time.
+enum DockRelaunch {
+    /// File the installer writes just before it quits Cala (install.sh).
+    static let markerName = "relaunch-pending"
+    /// A marker older than this was left by an install that did not quit Cala; a later quit gives the Dock back.
+    static let markerMaxAge: Double = 30
+
+    /// `markerAge`: seconds since the installer wrote its marker, nil when there is none.
+    static func keepsHidden(relaunching: Bool, markerAge: Double?) -> Bool {
+        if relaunching { return true }
+        guard let markerAge else { return false }
+        return markerAge >= -5 && markerAge <= markerMaxAge
+    }
+}
+
 /// Giving the Dock back: what to write, and what to keep when the write cannot be saved.
 enum DockRestore {
     struct Input {
-        var hideBackupSaved: Bool
+        var current: DockVisibility
+        var backup: DockVisibility?
         /// Whether Cala wrote the hidden values (nil: legacy backup from before ownership was recorded).
         var overridePending: Bool?
         var includeAdopted: Bool
-        var isHidden: Bool
-        var hasCalaValues: Bool
         var noBouncing: Bool?
         var noBouncingRecord: DockNoBouncing.Backup
     }
 
     struct Plan: Equatable {
-        /// Write the backed-up autohide / delay.
-        var restoreHide: Bool
+        /// The backed-up preferences, if Cala still owns the override and a value differs.
+        var visibility: DockVisibility?
         var noBouncing: DockNoBouncing.Write
         /// The `no-bouncing` record once the restore is saved.
         var noBouncingRecord: DockNoBouncing.Backup
@@ -151,15 +181,16 @@ enum DockRestore {
 
     /// nil: nothing recorded, nothing to do.
     static func plan(_ i: Input) -> Plan? {
-        guard i.hideBackupSaved || i.noBouncingRecord.saved else { return nil }
+        guard i.backup != nil || i.noBouncingRecord.saved else { return nil }
         // Legacy backups have no ownership flag. Match the values Cala wrote before using one.
-        let restoreHide = i.hideBackupSaved && (i.overridePending == false ? i.includeAdopted && i.isHidden : i.hasCalaValues)
+        let canRestore = i.overridePending == false ? i.includeAdopted && i.current.isHidden : i.current == .hidden
+        let visibility = canRestore && i.backup != i.current ? i.backup : nil
         // `no-bouncing` goes back whenever Cala's value is still there, even if the Dock stays hidden by the user:
         // with the bar gone, nothing else would show attention requests.
         let bounce = DockNoBouncing.restore(current: i.noBouncing, backup: i.noBouncingRecord)
-        let wrote = restoreHide || bounce.write != .keep
-        return Plan(restoreHide: restoreHide, noBouncing: bounce.write, noBouncingRecord: bounce.backup,
-                    needsSync: wrote, restartDock: restoreHide || DockNoBouncing.needsRestart(bounce.write))
+        let wrote = visibility != nil || bounce.write != .keep
+        return Plan(visibility: visibility, noBouncing: bounce.write, noBouncingRecord: bounce.backup,
+                    needsSync: wrote, restartDock: visibility != nil || DockNoBouncing.needsRestart(bounce.write))
     }
 
     /// Forget the backups only once the restore is on disk; a failed synchronize keeps them for the next try.
