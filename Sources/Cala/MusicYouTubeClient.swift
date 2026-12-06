@@ -55,11 +55,12 @@ final class MusicYouTubeClient: YTMClient {
     func library(cursor: YTMCursor?) async throws -> YTMPage<YTMPlaylist> {
         let collection = YTMCollection.library
         let context = try await contextFor(.browse)
+        let scope = context.scope
         let page = try await request(.browse, ["browseId": "FEmusic_liked_playlists"],
                                      context: context, cursor: cursor, collection: collection, account: true) { root in
             let rows = try YTMParser.library(root)
-            return page(rows.indexedItems.compactMap { YTMParser.playlist($0) }, rows: rows,
-                        cursor: cursor, collection: collection, context: context)
+            return Self.page(rows.indexedItems.compactMap { YTMParser.playlist($0) }, rows: rows,
+                        cursor: cursor, collection: collection, scope: scope)
         }
         cache(playlists: page.items)
         return page
@@ -68,12 +69,13 @@ final class MusicYouTubeClient: YTMClient {
     func mixes(cursor: YTMCursor?) async throws -> YTMPage<YTMPlaylist> {
         let collection = YTMCollection.mixes
         let context = try await contextFor(.browse)
+        let scope = context.scope
         let page = try await request(.browse, ["browseId": "FEmusic_home"], context: context,
                                      cursor: cursor, collection: collection, account: true) { root in
             let rows = try YTMParser.mixes(root)
             let mixes = rows.indexedItems.compactMap { YTMParser.playlist($0, mix: true) }
                 .filter { $0.id.hasPrefix("RD") && $0.endpoint != nil }
-            return page(mixes, rows: rows, cursor: cursor, collection: collection, context: context)
+            return Self.page(mixes, rows: rows, cursor: cursor, collection: collection, scope: scope)
         }
         cache(playlists: page.items)
         return page
@@ -82,6 +84,7 @@ final class MusicYouTubeClient: YTMClient {
     func tracks(playlistID: String, cursor: YTMCursor?) async throws -> YTMPage<YTMPlaylistItem> {
         let id = YTMParser.playlistID(playlistID)
         let context = try await contextFor(.browse)
+        let scope = context.scope
         let target = YTMCollection.playlist(id)
         let account = id == "LM" || (!id.hasPrefix("RD") && context.session == .signedIn)
         let usesPreview = id.hasPrefix("RD")
@@ -100,7 +103,7 @@ final class MusicYouTubeClient: YTMClient {
             let offset = cursor?.offset ?? 0
             let tracks = rows.indexedItems.enumerated().compactMap { index, row -> YTMPlaylistItem? in
                 if usesPreview,
-                   let parsed = YTMQueue(Self.previewQueue([row]), scope: context.scope)?.items.first {
+                   let parsed = YTMQueue(Self.previewQueue([row]), scope: scope)?.items.first {
                     let watch = Self.previewRenderer(row)["navigationEndpoint"]
                     var track = parsed.track
                     track.endpoint = YTMParser.watch(watch)?.data
@@ -108,7 +111,7 @@ final class MusicYouTubeClient: YTMClient {
                 }
                 return YTMParser.playlistItem(row, index: offset + index)
             }
-            return page(tracks, rows: rows, cursor: cursor, collection: target, context: context)
+            return Self.page(tracks, rows: rows, cursor: cursor, collection: target, scope: scope)
         }
         for item in result.items { tracksByPlaylist[id, default: [:]][item.sourceIndex] = item }
         return result
@@ -116,6 +119,7 @@ final class MusicYouTubeClient: YTMClient {
 
     func search(_ query: String, kind: YTMSearchKind?, cursor: YTMCursor?) async throws -> YTMSearchResults {
         let context = try await contextFor(.search)
+        let scope = context.scope
         let collection = YTMCollection.search(query, kind)
         var body = ["query": query]
         body["params"] = kind?.params
@@ -125,20 +129,20 @@ final class MusicYouTubeClient: YTMClient {
                                       continuation: kind == nil ? nil : shelves.compactMap(\.continuation).first)
             var result = YTMSearchResults()
             if kind == nil || kind == .songs {
-                result.songs = page(rows.items.compactMap { YTMParser.track($0) }, rows: rows,
-                                    cursor: cursor, collection: collection, context: context)
+                result.songs = Self.page(rows.items.compactMap { YTMParser.track($0) }, rows: rows,
+                                    cursor: cursor, collection: collection, scope: scope)
             }
             if kind == nil || kind == .albums {
-                result.albums = page(rows.items.compactMap(YTMParser.album), rows: rows,
-                                     cursor: cursor, collection: collection, context: context)
+                result.albums = Self.page(rows.items.compactMap(YTMParser.album), rows: rows,
+                                     cursor: cursor, collection: collection, scope: scope)
             }
             if kind == nil || kind == .artists {
-                result.artists = page(rows.items.compactMap(YTMParser.artist), rows: rows,
-                                      cursor: cursor, collection: collection, context: context)
+                result.artists = Self.page(rows.items.compactMap(YTMParser.artist), rows: rows,
+                                      cursor: cursor, collection: collection, scope: scope)
             }
             if kind == nil || kind == .playlists {
-                result.playlists = page(rows.items.compactMap { YTMParser.playlist($0) }, rows: rows,
-                                        cursor: cursor, collection: collection, context: context)
+                result.playlists = Self.page(rows.items.compactMap { YTMParser.playlist($0) }, rows: rows,
+                                        cursor: cursor, collection: collection, scope: scope)
             }
             return result
         }
@@ -153,10 +157,10 @@ final class MusicYouTubeClient: YTMClient {
         return result
     }
 
-    private func page<T>(_ items: [T], rows: YTMParser.Rows, cursor: YTMCursor?,
-                         collection: YTMCollection, context: Context) -> YTMPage<T> {
+    nonisolated private static func page<T: Sendable>(_ items: [T], rows: YTMParser.Rows, cursor: YTMCursor?,
+                                                      collection: YTMCollection, scope: String) -> YTMPage<T> {
         YTMPage(items: items, next: .advance(rows.continuation, after: cursor, for: collection,
-                                            scope: context.scope, count: rows.indexedItems.count))
+                                            scope: scope, count: rows.indexedItems.count))
     }
 
     private func cache(playlists: [YTMPlaylist]) {
@@ -228,9 +232,9 @@ final class MusicYouTubeClient: YTMClient {
         String(context.scope.split(separator: ":", maxSplits: 1)[1])
     }
 
-    private func request<T>(_ endpoint: Endpoint, _ payload: [String: Any], context: Context,
-                            cursor: YTMCursor? = nil, collection: YTMCollection? = nil, account: Bool = false,
-                            writing: Bool = false, parse: (YTMJSON) throws -> T) async throws -> T {
+    private func request<T: Sendable>(_ endpoint: Endpoint, _ payload: [String: Any], context: Context,
+                                      cursor: YTMCursor? = nil, collection: YTMCollection? = nil, account: Bool = false,
+                                      writing: Bool = false, parse: @escaping @Sendable (YTMJSON) throws -> T) async throws -> T {
         var body = payload
         var continuation = ""
         if let cursor {
@@ -262,9 +266,12 @@ final class MusicYouTubeClient: YTMClient {
                     replyType = type
                     throw Self.requestError(type: type, status: status)
                 }
-                let root = try YTMJSON(json: json)
-                try Self.checkBody(root)
-                return try parse(root)
+                let parsed = await YTMParseWorker.parse(json) { root in
+                    try Self.checkBody(root)
+                    return try parse(root)
+                }
+                try await validateResponseContext(context)
+                return try parsed.get()
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -277,6 +284,14 @@ final class MusicYouTubeClient: YTMClient {
             }
         }
         throw YTMError.unavailable
+    }
+
+    private func validateResponseContext(_ context: Context) async throws {
+        try requireCurrent(context)
+        let matches = try await player.javascript(MusicYouTubeScript.contextMatches,
+            arguments: ["expectedScope": javascriptScope(context)], in: context.view)
+        try requireCurrent(context)
+        guard matches as? Bool == true else { throw YTMError.invalidCursor }
     }
 
     private func requestReply(_ args: [String: Any], context: Context) async throws -> YTMJSON {
@@ -312,7 +327,7 @@ final class MusicYouTubeClient: YTMClient {
         return "SAPISIDHASH \(time)_\(hex)"
     }
 
-    private static func requestError(type: String?, status: Int?) -> YTMError {
+    nonisolated private static func requestError(type: String?, status: Int?) -> YTMError {
         if type == "session" || status == 401 { return .sessionExpired }
         if status == 403 || type == "authMissing" { return .forbidden }
         if status == 429 { return .rateLimited }
@@ -322,7 +337,7 @@ final class MusicYouTubeClient: YTMClient {
         return .transport(status)
     }
 
-    private static func checkBody(_ root: YTMJSON) throws {
+    nonisolated private static func checkBody(_ root: YTMJSON) throws {
         let error = root["error"]
         let alerts = root["alerts"].elements
         let actions = root["actions"].elements
@@ -415,7 +430,8 @@ final class MusicYouTubeClient: YTMClient {
                                   isMuted: root["muted"].bool, position: root["position"].double,
                                   duration: duration, volume: root["volume"].double.map { min(1, max(0, $0)) },
                                   repeatMode: root["repeatMode"].string.flatMap(YTMRepeat.init(rawValue:)),
-                                  queue: queue?.items, canShuffle: root["canShuffle"].bool == true, scope: context.scope)
+                                  queue: queue?.items, queueSelectedIndex: queue?.selectedIndex,
+                                  canShuffle: root["canShuffle"].bool == true, scope: context.scope)
         return Reading(context: context, snapshot: snapshot, queue: queue, videoID: id,
                        playlistID: root["playlistID"].string, sourceIndex: root["sourceIndex"].int,
                        setVideoID: root["setVideoID"].string, idle: root["idle"].bool == true)
@@ -503,7 +519,7 @@ final class MusicYouTubeClient: YTMClient {
     }
 
     private func start(videoID: String?, playlistID: String?, sourceIndex: Int?, endpoint: Data?,
-                       setVideoID: String? = nil, in context: Context) async throws {
+                       setVideoID: String? = nil, onlyIfIdle: Bool = false, in context: Context) async throws {
         let watch = decode(endpoint)
         var navigation = watch?.dictionary
         let watchIndex = watch?["watchEndpoint"]["index"].int
@@ -525,7 +541,7 @@ final class MusicYouTubeClient: YTMClient {
 
         if let navigation, !requiresIndexedURL {
             do {
-                try await control("navigate", ["endpoint": navigation], in: context)
+                try await control("navigate", ["endpoint": navigation, "onlyIfIdle": onlyIfIdle], in: context)
                 let reading = try await waitFor(context, until: arrived)
                 try await ensurePlaying(reading)
                 return
@@ -533,11 +549,13 @@ final class MusicYouTubeClient: YTMClient {
             catch {
                 try requireCurrent(context)
                 // An original mix or radio endpoint can carry parameters an ordinary URL cannot express.
-                if playlistID?.hasPrefix("RD") == true && navigation["watchPlaylistEndpoint"] != nil { throw error }
+                if onlyIfIdle || (playlistID?.hasPrefix("RD") == true && navigation["watchPlaylistEndpoint"] != nil) {
+                    throw error
+                }
             }
         }
 
-        guard let videoID else { throw YTMError.unavailable }
+        guard !onlyIfIdle, let videoID else { throw YTMError.unavailable }
         var parts = URLComponents()
         parts.scheme = "https"
         parts.host = "music.youtube.com"
@@ -601,25 +619,51 @@ final class MusicYouTubeClient: YTMClient {
         }
     }
 
+    func promote(queueItemID: String) async throws {
+        try await withMutation {
+            let before = try await reading()
+            guard let queue = before.queue, let selected = queue.selectedIndex else { throw YTMError.staleQueue }
+            guard let move = try queue.promotion(of: queueItemID) else { return }
+            try await control("promote", ["signature": queue.signature, "selected": selected, "index": move.fromIndex],
+                              in: before.context)
+            _ = try await waitFor(before.context) {
+                $0.queue?.selectedIndex == selected && $0.queue?.entryKeys == move.expectedKeys
+            }
+        }
+    }
+
     func playNext(videoID: String) async throws {
         try await withMutation {
             let before = try await reading()
-            if before.idle || (before.queue?.isEmpty == true && before.videoID == nil) {
-                try await start(videoID: videoID, playlistID: nil, sourceIndex: nil, endpoint: nil, in: before.context)
-                return
+            let ready: Reading
+            if before.queue?.nextPlacement(idle: before.idle) != nil { ready = before }
+            else {
+                ready = try await waitFor(before.context) { $0.queue?.nextPlacement(idle: $0.idle) != nil }
             }
-            let ready = try await waitFor(before.context) { $0.queue?.selectedIndex != nil }
-            guard let queue = ready.queue, let selected = queue.selectedIndex else { throw YTMError.staleQueue }
-            let items = try await request(.getQueue, ["videoIds": [videoID]], context: ready.context) { root in
-                let items = root["queueDatas"].elements.map { $0["content"] }
-                let queue = YTMQueue(Self.previewQueue(items), scope: ready.context.scope)
-                guard queue?.items.first?.videoIDs.contains(videoID) == true else { throw YTMError.changedSchema }
-                return items.compactMap(\.dictionary)
+            guard let queue = ready.queue, let placement = queue.nextPlacement(idle: ready.idle) else {
+                throw YTMError.staleQueue
             }
-            try await control("insert", ["signature": queue.signature, "selected": selected, "items": items], in: ready.context)
-            _ = try await waitFor(ready.context) {
-                $0.queue?.signature != queue.signature && $0.queue?.selectedIndex == selected
-                    && $0.queue?.items.first(where: { $0.index == selected + 1 })?.videoIDs.contains(videoID) == true
+            switch placement {
+            case .start:
+                try await start(videoID: videoID, playlistID: nil, sourceIndex: nil, endpoint: nil,
+                                onlyIfIdle: true, in: ready.context)
+            case .insert(let selected):
+                let scope = ready.context.scope
+                let itemsJSON = try await request(.getQueue, ["videoIds": [videoID]], context: ready.context) { root in
+                    let items = root["queueDatas"].elements.map { $0["content"] }
+                    let preview = Self.previewQueue(items)
+                    let queue = YTMQueue(preview, scope: scope)
+                    guard queue?.items.first?.videoIDs.contains(videoID) == true,
+                          let data = try? JSONSerialization.data(withJSONObject: preview["items"].raw ?? []),
+                          let json = String(data: data, encoding: .utf8) else { throw YTMError.changedSchema }
+                    return json
+                }
+                try await control("insert", ["signature": queue.signature, "selected": selected, "itemsJSON": itemsJSON],
+                                  in: ready.context)
+                _ = try await waitFor(ready.context) {
+                    $0.queue?.signature != queue.signature && $0.queue?.selectedIndex == selected
+                        && $0.queue?.items.first(where: { $0.index == selected + 1 })?.videoIDs.contains(videoID) == true
+                }
             }
         }
     }
@@ -720,7 +764,7 @@ final class MusicYouTubeClient: YTMClient {
         return body
     }
 
-    private static func previewRows(_ root: YTMJSON) throws -> YTMParser.Rows {
+    nonisolated private static func previewRows(_ root: YTMJSON) throws -> YTMParser.Rows {
         let continuation = root["continuationContents"]["playlistPanelContinuation"]
         let tabbed = root["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]
         let tabs = tabbed["watchNextTabbedResultsRenderer"]["tabs"]
@@ -733,16 +777,16 @@ final class MusicYouTubeClient: YTMClient {
         return YTMParser.Rows(items: items, continuation: token.map { YTMContinuation(token: $0, inBody: false) })
     }
 
-    private static func previewQueue(_ items: [YTMJSON]) -> YTMJSON {
+    nonisolated private static func previewQueue(_ items: [YTMJSON]) -> YTMJSON {
         YTMJSON(["signature": "preview", "items": items.compactMap(\.dictionary)])
     }
 
-    private static func previewRenderer(_ item: YTMJSON) -> YTMJSON {
+    nonisolated private static func previewRenderer(_ item: YTMJSON) -> YTMJSON {
         let wrapped = item["playlistPanelVideoWrapperRenderer"]["primaryRenderer"]["playlistPanelVideoRenderer"]
         return wrapped.dictionary != nil ? wrapped : item["playlistPanelVideoRenderer"]
     }
 
-    private static func previewRating(_ items: [YTMJSON], videoID: String) -> YTMRating? {
+    nonisolated private static func previewRating(_ items: [YTMJSON], videoID: String) -> YTMRating? {
         let row = items.map(previewRenderer).first { $0["videoId"].string == videoID }
         if let explicit = row?["likeStatus"].string.flatMap(YTMRating.init(rawValue:)), explicit != .neutral { return explicit }
         let like = row?["menu"]["menuRenderer"]["items"].elements.lazy.compactMap {

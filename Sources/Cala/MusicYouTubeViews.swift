@@ -29,6 +29,11 @@ struct MusicYouTubePane: View {
         let revision: Int
     }
 
+    private struct MixLoadKey: Equatable {
+        let scope: String?
+        let revision: Int
+    }
+
     let client: MusicYouTubeClient
     let availableHeight: CGFloat
     let goBack: () -> Void
@@ -43,7 +48,7 @@ struct MusicYouTubePane: View {
     @State private var playlists: [YTMPlaylist] = []
     @State private var tracks: [YTMPlaylistItem] = []
     @State private var songs: [YTMTrack] = []
-    @State private var mixes: [YTMPlaylist] = []
+    @State private var mixes = YTMMixPages()
     @State private var cursor: YTMCursor?
     @State private var requestedCursor: YTMCursor?
     @State private var revision = 0
@@ -73,9 +78,14 @@ struct MusicYouTubePane: View {
         LoadKey(scope: snapshot.scope, collection: collection, cursor: requestedCursor?.opaque, revision: revision)
     }
 
+    private var mixKey: MixLoadKey {
+        MixLoadKey(scope: collection == .library ? snapshot.scope : nil, revision: mixes.revision)
+    }
+
     private var signedOut: Bool {
         if snapshot.session == .signedOut { return true }
         if case .sessionExpired? = loadError { return true }
+        if case .sessionExpired? = mixes.error { return true }
         if case .sessionExpired? = controlError { return true }
         return false
     }
@@ -103,6 +113,7 @@ struct MusicYouTubePane: View {
         }
         .task { await observe() }
         .task(id: key) { await load(key) }
+        .task(id: mixKey) { await loadMixes(mixKey) }
         .onChange(of: query) { _, _ in if segment == .search { resetContent() } }
         .onDisappear {
             action?.cancel()
@@ -264,13 +275,14 @@ struct MusicYouTubePane: View {
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             if segment == .queue, let queue = snapshot.queue {
-                let selected = queue.first(where: \.isCurrent)?.index ?? -1
-                let count = queue.filter { ($0.index ?? -1) > selected }.count
+                let rows = YTMQueue.currentAndUpcoming(queue, from: snapshot.queueSelectedIndex)
+                let count = rows.count - (rows.first?.isCurrent == true ? 1 : 0)
                 countText(tx("\(count) up next", "\(count) en espera"))
             } else if let count = detail?.trackCount ?? (detail != nil && loaded && cursor == nil ? tracks.count : nil) {
                 countText(songCount(count))
             } else if segment == .library, detail == nil, loaded, cursor == nil {
-                countText(tx("\(playlists.count) playlists", "\(playlists.count) listas"))
+                let labels = YTMPlaylist.countLabels(playlists.count)
+                countText(tx(labels.english, labels.spanish))
             } else if segment == .search, loaded, cursor == nil {
                 countText(songCount(songs.count))
             }
@@ -300,7 +312,16 @@ struct MusicYouTubePane: View {
 
     @ViewBuilder private var collectionContent: some View {
         let hasRows = detail != nil ? !tracks.isEmpty : (segment == .search ? !songs.isEmpty : !playlists.isEmpty)
-        if hasRows || !mixes.isEmpty {
+        if collection == .library {
+            list {
+                ForEach(playlists) { playlistRow($0) }
+                if playlists.isEmpty && loaded && cursor == nil && loadError == nil {
+                    empty(tx("No playlists found.", "No se encontraron listas."))
+                }
+                loadFooter
+                mixSection
+            }
+        } else if hasRows {
             list {
                 if segment == .search {
                     ForEach(Array(songs.enumerated()), id: \.offset) { _, track in
@@ -312,13 +333,6 @@ struct MusicYouTubePane: View {
                             run { try await client.play(.playlist(id: detail.id, sourceIndex: item.sourceIndex)) }
                         })
                     }
-                } else {
-                    ForEach(playlists) { playlistRow($0) }
-                    if !mixes.isEmpty {
-                        Text(tx("Mixes for you", "Mixes para ti"))
-                            .font(.system(size: 11, weight: .semibold)).flyoutSecondary().padding(.top, 7)
-                        ForEach(mixes) { playlistRow($0) }
-                    }
                 }
                 loadFooter
             }
@@ -328,9 +342,26 @@ struct MusicYouTubePane: View {
             loadFooter
         } else {
             empty(detail != nil ? tx("This playlist is empty.", "Esta lista está vacía.")
-                  : segment == .search ? tx("No songs found.", "No se encontraron canciones.")
-                  : tx("No playlists found.", "No se encontraron listas."))
+                  : tx("No songs found.", "No se encontraron canciones."))
             loadFooter
+        }
+    }
+
+    @ViewBuilder private var mixSection: some View {
+        let mainIDs = Set(playlists.map(\.id))
+        let visible = mixes.items.filter { !mainIDs.contains($0.id) }
+        if !visible.isEmpty || mixes.next != nil || mixes.error != nil || mixes.loading {
+            Text(tx("Mixes for you", "Mixes para ti"))
+                .font(.system(size: 11, weight: .semibold)).flyoutSecondary().padding(.top, 7)
+            ForEach(visible) { playlistRow($0) }
+            if let error = mixes.error {
+                Text(message(error)).font(.system(size: 11.5)).flyoutSecondary()
+                actionLink(tx("Retry mixes", "Reintentar mixes")) { mixes.retry() }.padding(.vertical, 5)
+            } else if mixes.loading {
+                loadingLine
+            } else if mixes.next != nil {
+                actionLink(tx("Load more mixes", "Cargar más mixes")) { mixes.loadMore() }.padding(.vertical, 8)
+            }
         }
     }
 
@@ -349,15 +380,18 @@ struct MusicYouTubePane: View {
     }
 
     @ViewBuilder private var queueContent: some View {
-        if let queue = snapshot.queue, !queue.isEmpty {
+        let queue = snapshot.queue ?? []
+        let upcoming = YTMQueue.currentAndUpcoming(queue, from: snapshot.queueSelectedIndex)
+        let suggestions = queue.filter { $0.index == nil }
+        if !upcoming.isEmpty || !suggestions.isEmpty {
             list {
-                let nextIndex = queue.first(where: \.isCurrent)?.index.map { $0 + 1 }
-                ForEach(queue.filter { $0.index != nil }) { item in
-                    songRow(item.track, current: item.isCurrent, next: item.index == nextIndex, play: {
+                let nextIndex = snapshot.queueSelectedIndex.map { $0 + 1 }
+                ForEach(upcoming) { item in
+                    songRow(item.track, current: item.isCurrent, next: item.index == nextIndex,
+                            queueItemID: item.id, play: {
                         run { try await client.jump(to: item.id) }
                     })
                 }
-                let suggestions = queue.filter { $0.index == nil }
                 if !suggestions.isEmpty {
                     Text(tx("Suggested by YouTube Music", "Sugerencias de YouTube Music"))
                         .font(.system(size: 11, weight: .semibold)).flyoutSecondary().padding(.top, 7)
@@ -405,7 +439,7 @@ struct MusicYouTubePane: View {
     }
 
     private func songRow(_ track: YTMTrack, current: Bool = false, next: Bool = false,
-                         play: (() -> Void)? = nil) -> some View {
+                         queueItemID: String? = nil, play: (() -> Void)? = nil) -> some View {
         HStack(spacing: 7) {
             artwork(track.artwork, icon: current ? "waveform" : "music.note", size: 32)
             trackText(track.title, subtitle: track.isPlayable ? track.artists.map(\.name).joined(separator: ", ")
@@ -422,7 +456,12 @@ struct MusicYouTubePane: View {
                 }
                 if let id = track.videoID, track.isPlayable {
                     icon("text.badge.plus", tx("Play next: \(track.title)", "Reproducir a continuación: \(track.title)"),
-                         size: 12) { run { try await client.playNext(videoID: id) } }
+                         size: 12) {
+                        run {
+                            if let queueItemID { try await client.promote(queueItemID: queueItemID) }
+                            else { try await client.playNext(videoID: id) }
+                        }
+                    }
                         .disabled(action != nil)
                 }
             }
@@ -526,7 +565,7 @@ struct MusicYouTubePane: View {
         tracks = []
         songs = []
         playlists = []
-        mixes = []
+        mixes.reset()
         cursor = nil
         requestedCursor = nil
         loadError = nil
@@ -574,13 +613,6 @@ struct MusicYouTubePane: View {
                 var seen = Set(playlists.map(\.id))
                 playlists += lists.filter { seen.insert($0.id).inserted }
                 cursor = result.next
-                loaded = true
-                loading = false
-                if next == nil {
-                    let personalized = try? await client.mixes(cursor: nil)
-                    try check(target)
-                    mixes = personalized?.items.filter { seen.insert($0.id).inserted } ?? []
-                }
             case .playlist(let id):
                 let result = try await client.tracks(playlistID: id, cursor: next)
                 try check(target)
@@ -606,6 +638,23 @@ struct MusicYouTubePane: View {
             loadError = error as? YTMError ?? .unavailable
         }
         loading = false
+    }
+
+    private func loadMixes(_ target: MixLoadKey) async {
+        guard target.scope != nil, !signedOut else { return }
+        let cursor = mixes.requested
+        mixes.begin()
+        do {
+            let page = try await client.mixes(cursor: cursor)
+            try Task.checkCancellation()
+            guard target == mixKey else { return }
+            mixes.receive(page)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard target == mixKey, !Task.isCancelled else { return }
+            mixes.fail(error as? YTMError ?? .unavailable)
+        }
     }
 
     private func check(_ target: LoadKey) throws {

@@ -32,7 +32,20 @@ enum MusicYouTubeScript {
         return JSON.stringify({scope: scope(), session: session()});
         """#
 
-    static let request = document + "\n" + #"""
+    static let contextMatches = document + "\n" + #"""
+        return scope() === expectedScope;
+        """#
+
+    static let continuationParameters = #"""
+        const setContinuation = (url, token) => {
+            let value = token;
+            try { value = decodeURIComponent(token); } catch { /* Keep a literal percent sign. */ }
+            url.searchParams.set('ctoken', value);
+            url.searchParams.set('continuation', value);
+        };
+        """#
+
+    static let request = document + "\n" + continuationParameters + "\n" + #"""
         if (scope() !== expectedScope) return {status: 0, type: 'stale'};
         if (session() === 'signedOut' && requiresAccount) return {status: 0, type: 'session'};
         const allowed = ['browse', 'search', 'next', 'like/like', 'like/dislike', 'like/removelike', 'music/get_queue'];
@@ -43,10 +56,7 @@ enum MusicYouTubeScript {
         url.searchParams.set('alt', 'json');
         const key = cfg('INNERTUBE_API_KEY');
         if (key) url.searchParams.set('key', key);
-        if (continuation) {
-            url.searchParams.set('ctoken', continuation);
-            url.searchParams.set('continuation', continuation);
-        }
+        if (continuation) setContinuation(url, continuation);
         const headers = {'Content-Type': 'application/json', 'X-Origin': location.origin,
             'X-Goog-AuthUser': String(cfg('SESSION_INDEX') ?? 0)};
         const copy = (name, value) => { if (value != null && value !== '') headers[name] = String(value); };
@@ -122,6 +132,11 @@ enum MusicYouTubeScript {
         const variants = item => item?.playlistPanelVideoWrapperRenderer?.counterpart?.map(x =>
             x?.counterpartRenderer?.playlistPanelVideoRenderer?.videoId).filter(Boolean) ?? [];
         const videoID = () => p?.getVideoData?.()?.video_id || new URL(location.href).searchParams.get('v') || null;
+        const trackTitle = () => bar?.querySelector('.title')?.textContent?.trim()
+            || p?.getVideoData?.()?.title || navigator.mediaSession?.metadata?.title;
+        const isIdle = (q, id, title) => !!bar && Array.isArray(q?.items) && q.items.length === 0
+            && (q.automixItems == null || (Array.isArray(q.automixItems) && q.automixItems.length === 0))
+            && !id && !title && !v?.currentSrc && !v?.src && !v?.srcObject && !v?.querySelector?.('source[src]');
         const playing = () => {
             const state = p?.getPlayerState?.();
             if (state === 1 || state === 3) return true;
@@ -138,12 +153,23 @@ enum MusicYouTubeScript {
             return null;
         };
         const key = item => {
+            if (!item) return '';
             const r = renderer(item);
-            return [item?.queueItemId ?? r?.queueItemId ?? null, r?.playlistSetVideoId ?? null, r?.videoId ?? null];
+            const nativeID = item.queueItemId ?? r?.queueItemId;
+            // Some rows lack an assigned ID. Track the store object to distinguish duplicate videos.
+            if (nativeID == null && typeof item === 'object') {
+                bridge.queueRows ??= new WeakMap();
+                if (!bridge.queueRows.has(item)) {
+                    bridge.queueRowSequence = (bridge.queueRowSequence ?? 0) + 1;
+                    bridge.queueRows.set(item, bridge.queueRowSequence);
+                }
+            }
+            return JSON.stringify([nativeID ?? null, r?.playlistSetVideoId ?? null, r?.videoId ?? null,
+                nativeID == null ? bridge.queueRows?.get(item) ?? null : null]);
         };
         const signature = state => {
             if (!Array.isArray(state?.items)) return null;
-            const fingerprint = JSON.stringify([state.playlistId, state.nextQueueItemId, state.items.map(key)]);
+            const fingerprint = JSON.stringify([state.playlistId, state.nextQueueItemId, Array.from(state.items, key)]);
             if (bridge.queueFingerprint !== fingerprint || bridge.queueScope !== scope()) {
                 bridge.queueFingerprint = fingerprint;
                 bridge.queueScope = scope();
@@ -176,7 +202,7 @@ enum MusicYouTubeScript {
                 variants: variants(item), unplayable: !!row.unplayableText || row.unplayable === true || row.isPlayable === false
             };
         };
-        const title = bar?.querySelector('.title')?.textContent?.trim() || data?.title || metadata?.title;
+        const title = trackTitle();
         const artist = metadata?.artist || data?.author || bar?.querySelector('.byline')?.textContent?.trim();
         const position = p?.getCurrentTime?.() ?? v?.currentTime;
         const duration = p?.getDuration?.() || v?.duration;
@@ -192,12 +218,12 @@ enum MusicYouTubeScript {
             selectedTrack: slim(selected), playing: playing(), position, duration, volume,
             muted: p?.isMuted?.() ?? v?.muted, repeatMode: repeat(q),
             canShuffle: Array.isArray(q?.items) && q.items.length > 1 && !!bar?.querySelector('.shuffle, #shuffle'),
-            idle: !!bar && !id && !v?.currentSrc && !title && (!q || q.items?.length === 0),
+            idle: isIdle(q, id, title),
             sourceIndex: renderer(selected)?.navigationEndpoint?.watchEndpoint?.index,
             setVideoID: renderer(selected)?.playlistSetVideoId,
             playlistID: new URL(location.href).searchParams.get('list') ?? q?.playlistId ?? renderer(selected)?.navigationEndpoint?.watchEndpoint?.playlistId,
             queue: Array.isArray(q?.items) ? {signature: signature(q), selected: q.selectedItemIndex,
-                items: q.items.map(slim), automix: Array.isArray(q.automixItems) ? q.automixItems.map(slim) : []} : null});
+                items: q.items.map(slim), entryKeys: Array.from(q.items, key), automix: Array.isArray(q.automixItems) ? q.automixItems.map(slim) : []} : null});
         """#
 
     static let control = player + "\n" + #"""
@@ -224,20 +250,25 @@ enum MusicYouTubeScript {
         } else if (command === 'repeat' || command === 'shuffle') {
             if (!click(command === 'repeat' ? '.repeat, #repeat' : '.shuffle, #shuffle')) return 'unsupported';
         } else if (command === 'navigate') {
+            if (args.onlyIfIdle && !isIdle(readQueue(), videoID(), trackTitle())) return 'stale';
             const app = document.querySelector('ytmusic-app');
             if (!app) return 'unsupported';
             app.dispatchEvent(new CustomEvent('yt-navigate', {bubbles: true, composed: true, detail: {endpoint: args.endpoint}}));
-        } else if (command === 'jump' || command === 'insert') {
+        } else if (command === 'jump' || command === 'insert' || command === 'promote') {
             const q = readQueue();
             if (typeof queue?.dispatch !== 'function' || !q) return 'unsupported';
             if (signature(q) !== args.signature || q.selectedItemIndex !== args.selected) return 'stale';
             if (command === 'jump') {
                 if (!q.items[args.index]) return 'stale';
                 queue.dispatch({type: 'SET_INDEX', payload: args.index});
+            } else if (command === 'promote') {
+                const toIndex = q.selectedItemIndex + 1;
+                if (!Number.isInteger(args.index) || args.index <= toIndex || !q.items[args.index]) return 'stale';
+                queue.dispatch({type: 'MOVE_ITEM', payload: {fromIndex: args.index, toIndex}});
             } else {
                 if (!Number.isInteger(q.nextQueueItemId) || !q.items[q.selectedItemIndex]) return 'unsupported';
                 queue.dispatch({type: 'ADD_ITEMS', payload: {nextQueueItemId: q.nextQueueItemId,
-                    index: q.selectedItemIndex + 1, items: args.items, shouldAssignIds: true}});
+                    index: q.selectedItemIndex + 1, items: JSON.parse(args.itemsJSON), shouldAssignIds: true}});
             }
         } else return 'unsupported';
         return 'ok';

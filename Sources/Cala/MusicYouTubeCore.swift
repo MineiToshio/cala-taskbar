@@ -69,6 +69,52 @@ struct YTMPlaylist: Identifiable, Sendable {
     let author: String?, trackCount: Int?, isOwned: Bool?
     var endpoint: Data? = nil
 }
+extension YTMPlaylist {
+    static func countLabels(_ count: Int) -> (english: String, spanish: String) {
+        count == 1 ? ("1 playlist", "1 lista") : ("\(count) playlists", "\(count) listas")
+    }
+}
+
+struct YTMMixPages {
+    private(set) var items: [YTMPlaylist] = []
+    private(set) var next: YTMCursor?
+    private(set) var requested: YTMCursor?
+    private(set) var loading = false
+    private(set) var error: YTMError?
+    private(set) var revision = 0
+
+    mutating func reset() {
+        let nextRevision = revision + 1
+        self = Self()
+        revision = nextRevision
+    }
+
+    mutating func begin() {
+        loading = true
+        error = nil
+    }
+
+    mutating func receive(_ page: YTMPage<YTMPlaylist>) {
+        var seen = Set(items.map(\.id))
+        items += page.items.filter { seen.insert($0.id).inserted }
+        next = page.next
+        loading = false
+    }
+
+    mutating func fail(_ error: YTMError) {
+        self.error = error
+        loading = false
+    }
+
+    mutating func loadMore() {
+        guard let next else { return }
+        requested = next
+        revision += 1
+    }
+
+    mutating func retry() { revision += 1 }
+}
+
 struct YTMPlaylistItem: Sendable {
     let track: YTMTrack, sourceIndex: Int, setVideoID: String?
 }
@@ -95,6 +141,7 @@ struct YTMSnapshot: Sendable {
     var volume: Double?
     var repeatMode: YTMRepeat?
     var queue: [YTMQueueItem]?
+    var queueSelectedIndex: Int?
     var canShuffle = false
     var scope: String?
 }
@@ -115,6 +162,7 @@ enum YTMPlayable: Sendable {
     func skipBackward() async throws
     func jump(to queueItemID: String) async throws
     func playNext(videoID: String) async throws
+    func promote(queueItemID: String) async throws
     func rateCurrent(_ rating: YTMRating) async throws
     func setVolume(_ fraction: Double) async throws
     func seek(to seconds: TimeInterval) async throws
@@ -164,6 +212,29 @@ struct YTMJSON {
         guard let string, let url = URL(string: string.hasPrefix("//") ? "https:" + string : string),
               url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else { return nil }
         return url
+    }
+}
+
+enum YTMParseWorker {
+    static func parse<T: Sendable>(_ json: String,
+                                  models: @escaping @Sendable (YTMJSON) throws -> T) async -> Result<T, Error> {
+        if Task.isCancelled { return .failure(CancellationError()) }
+        let worker = Task.detached(priority: .userInitiated) {
+            Result {
+                try Task.checkCancellation()
+                let root = try YTMJSON(json: json)
+                try Task.checkCancellation()
+                let result = try models(root)
+                try Task.checkCancellation()
+                return result
+            }
+        }
+        let result = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        return Task.isCancelled ? .failure(CancellationError()) : result
     }
 }
 
@@ -258,12 +329,13 @@ enum YTMParser {
                            isOwned: card["isOwned"].bool, endpoint: action?.data)
     }
 
-    static func track(_ item: YTMJSON, allowUnavailable: Bool = false) -> YTMTrack? {
+    static func track(_ item: YTMJSON, fromPlaylist: Bool = false) -> YTMTrack? {
         let row = item["musicResponsiveListItemRenderer"]
         let card = item["musicCardShelfRenderer"]
-        let title = row["flexColumns"][0]["musicResponsiveListItemFlexColumnRenderer"]["text"]
-        let details = row["flexColumns"][1]["musicResponsiveListItemFlexColumnRenderer"]["text"]
-        let album = row["flexColumns"][2]["musicResponsiveListItemFlexColumnRenderer"]["text"]
+        let columns = row["flexColumns"].elements.map { $0["musicResponsiveListItemFlexColumnRenderer"]["text"] }
+        let title = columns.first ?? YTMJSON(nil)
+        let details = columns.count > 1 ? Array(columns.dropFirst()) : [card["subtitle"]]
+        let runs = details.flatMap { $0["runs"].array ?? [$0] }
         let play = row["overlay"]["musicItemThumbnailOverlayRenderer"]["content"]["musicPlayButtonRenderer"]
         let edit = row["menu"]["menuRenderer"]["items"].elements.lazy
             .flatMap { $0["menuServiceItemRenderer"]["serviceEndpoint"]["playlistEditEndpoint"]["actions"].elements }
@@ -275,21 +347,31 @@ enum YTMParser {
             ?? edit?["removedVideoId"].string
         let displayPolicy = row["musicItemRendererDisplayPolicy"].string ?? ""
         let playable = id != nil && !displayPolicy.contains("GREY_OUT") && row["isPlayable"].bool != false
-        guard let name = title.text ?? card["title"].text, playable || allowUnavailable else { return nil }
-        let runs = details.dictionary != nil ? details : card["subtitle"]
-        let albumRun = runs["runs"].elements.first { $0["navigationEndpoint"]["browseEndpoint"].stringID?.hasPrefix("MPRE") == true }
+        guard let name = title.text ?? card["title"].text, playable || fromPlaylist else { return nil }
+        let albumRun = runs.first {
+            let browse = $0["navigationEndpoint"]["browseEndpoint"]
+            return browse.stringID?.hasPrefix("MPRE") == true
+                || browse["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]["pageType"].string == "MUSIC_PAGE_TYPE_ALBUM"
+        }
+        // Playlist shelves can put the unlinked album title in its own column.
+        let playlistAlbum = fromPlaylist && columns.count > 2 ? columns[2].text : nil
+        let album = albumRun?.text ?? playlistAlbum.flatMap { duration($0) == nil ? $0 : nil }
+        let linked = linkedArtists(in: runs)
+        let trackArtists = linked.isEmpty ? details.first.map { artists($0) } ?? [] : linked
         let like = row["menu"]["menuRenderer"]["topLevelButtons"].elements
             .compactMap { $0["likeButtonRenderer"]["likeStatus"].string }.first
-        let fixed = row["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"].text
-        return YTMTrack(videoID: id, title: name, artists: artists(runs), album: album.text ?? albumRun?.text,
-                        duration: duration(fixed) ?? runs["runs"].elements.compactMap { duration($0.text) }.last,
+        let fixed = row["fixedColumns"].elements
+            .compactMap { duration($0["musicResponsiveListItemFixedColumnRenderer"]["text"].text) }.first
+        return YTMTrack(videoID: id, title: name, artists: trackArtists, album: album,
+                        duration: fixed ?? runs.lazy.filter { $0["navigationEndpoint"].dictionary == nil }
+                            .compactMap { duration($0.text) }.first,
                         artwork: row["thumbnail"]["musicThumbnailRenderer"]["thumbnail"].artwork
                             ?? card["thumbnail"]["musicThumbnailRenderer"]["thumbnail"].artwork,
                         rating: like.flatMap(YTMRating.init(rawValue:)), isPlayable: playable, endpoint: endpoint?.data)
     }
 
     static func playlistItem(_ item: YTMJSON, index: Int) -> YTMPlaylistItem? {
-        guard let track = track(item, allowUnavailable: true) else { return nil }
+        guard let track = track(item, fromPlaylist: true) else { return nil }
         let row = item["musicResponsiveListItemRenderer"]
         let setID = row["playlistItemData"]["playlistSetVideoId"].string ?? row["playlistItemData"]["setVideoId"].string
             ?? row["menu"]["menuRenderer"]["items"].elements.lazy
@@ -343,13 +425,17 @@ enum YTMParser {
         return total.isFinite ? total : nil
     }
 
-    private static func artists(_ text: YTMJSON) -> [YTMArtist] {
-        let runs = text["runs"].elements
-        let linked = runs.compactMap { run -> YTMArtist? in
+    private static func linkedArtists(in runs: [YTMJSON]) -> [YTMArtist] {
+        runs.compactMap { run in
             guard let id = run["navigationEndpoint"]["browseEndpoint"].stringID, let name = run.text,
                   id.hasPrefix("UC") || id.hasPrefix("MPLA") else { return nil }
             return YTMArtist(name: name, browseID: id, artwork: nil)
         }
+    }
+
+    private static func artists(_ text: YTMJSON) -> [YTMArtist] {
+        let runs = text["runs"].elements
+        let linked = linkedArtists(in: runs)
         if !linked.isEmpty { return linked }
         let first = runs.first
         guard let name = first?.text ?? text["simpleText"].text, duration(name) == nil,
@@ -442,23 +528,57 @@ private extension YTMJSON {
 }
 
 struct YTMQueue {
+    enum NextPlacement: Equatable {
+        case start, insert(after: Int)
+    }
+
+    struct Promotion {
+        let fromIndex: Int
+        let expectedKeys: [String]
+    }
+
     let signature: String
     let selectedIndex: Int?
     let items: [YTMQueueItem]
-    let isEmpty: Bool
+    let entryKeys: [String]
+    private let isEmpty: Bool
 
     init?(_ root: YTMJSON, scope: String) {
         guard let entries = root["items"].array, let signature = root["signature"].string else { return nil }
         self.signature = signature
         selectedIndex = root["selected"].int.flatMap { entries.indices.contains($0) ? $0 : nil }
-        isEmpty = entries.isEmpty
+        let keys = root["entryKeys"].elements.compactMap { $0.raw as? String }
+        entryKeys = keys.count == entries.count ? keys : []
+        let automix = root["automix"].elements
+        isEmpty = entries.isEmpty && automix.isEmpty
         let selected = selectedIndex
         let group = "\(scope):\(signature)"
         items = entries.enumerated().compactMap { index, entry in
             Self.item(entry, id: "\(group):item:\(index)", index: index, current: index == selected)
-        } + root["automix"].elements.enumerated().compactMap { index, entry in
+        } + automix.enumerated().compactMap { index, entry in
             Self.item(entry, id: "\(group):automix:\(index)", index: nil, current: false)
         }
+    }
+
+    func nextPlacement(idle: Bool) -> NextPlacement? {
+        if let selectedIndex, items.contains(where: \.isCurrent) { return .insert(after: selectedIndex) }
+        return idle && isEmpty ? .start : nil
+    }
+
+    func promotion(of id: String) throws -> Promotion? {
+        let item = try resolve(id)
+        guard let source = item.index, let selectedIndex, source > selectedIndex else { throw YTMError.staleQueue }
+        let destination = selectedIndex + 1
+        if source == destination { return nil }
+        guard entryKeys.indices.contains(source) else { throw YTMError.staleQueue }
+        var expectedKeys = entryKeys
+        let key = expectedKeys.remove(at: source)
+        expectedKeys.insert(key, at: destination)
+        return Promotion(fromIndex: source, expectedKeys: expectedKeys)
+    }
+
+    static func currentAndUpcoming(_ items: [YTMQueueItem], from selectedIndex: Int?) -> [YTMQueueItem] {
+        items.filter { $0.index.map { $0 >= (selectedIndex ?? 0) } ?? false }
     }
 
     func resolve(_ id: String) throws -> YTMQueueItem {
