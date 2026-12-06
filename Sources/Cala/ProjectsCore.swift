@@ -303,7 +303,7 @@ enum ProjectsConnection: Equatable, Sendable {
     func shouldProbeFromSettings(trayActive: Bool) -> Bool {
         switch self {
         case .checking: !trayActive
-        case .failed(.network), .failed(.timeout): true
+        case .failed(.network), .failed(.offline), .failed(.timeout): true
         default: false
         }
     }
@@ -317,13 +317,15 @@ enum ProjectsConnection: Equatable, Sendable {
 }
 
 enum ProjectsProblem: Error, Equatable, Sendable {
-    enum SentryPermission: String, Sendable {
+    enum SentryPermission: String, CaseIterable, Sendable {
         case organization = "org:read"
         case events = "event:read"
     }
 
     case invalidToken, accessDenied, notFound, keychain, timeout, network, response
-    case sentryPermission(SentryPermission), sentryNoOrganizations
+    case expiredToken, vercelProjectToken, sentryOrganizationToken, noStoredToken, tokenCheckInProgress
+    case offline, rateLimited(Date?), server
+    case sentryPermission([SentryPermission]), sentryNoOrganizations
 
     static func httpStatus(_ code: Int) -> Self? {
         switch code {
@@ -337,7 +339,7 @@ enum ProjectsProblem: Error, Equatable, Sendable {
 
     var isTokenRejection: Bool {
         switch self {
-        case .invalidToken, .accessDenied, .sentryPermission: true
+        case .invalidToken, .expiredToken, .accessDenied, .vercelProjectToken, .sentryOrganizationToken, .sentryPermission: true
         default: false
         }
     }
@@ -347,8 +349,14 @@ enum ProjectsProblem: Error, Equatable, Sendable {
         if let problem = error as? ProjectsProblem { self = problem }
         else if error is DecodingError { self = .response }
         else if let error = error as? URLError, error.code == .timedOut { self = .timeout }
+        else if let error = error as? URLError, error.code == .notConnectedToInternet { self = .offline }
         else { self = .network }
     }
+}
+
+enum ProjectsTokenIdentity: Equatable, Sendable {
+    case vercel(username: String, teams: [String])
+    case sentry(user: String, organizations: [String])
 }
 
 enum ProjectsGitHubStatus: Equatable, Sendable {
@@ -961,6 +969,7 @@ enum ProjectsCore {
         struct Team: Decodable, Sendable {
             let id: String
             let slug: String?
+            let name: String?
         }
         struct Pagination: Decodable, Sendable { let next: Int64? }
         let teams: [Team]
@@ -969,6 +978,66 @@ enum ProjectsCore {
 
     static func vercelTeams(_ data: Data) throws -> VercelTeams {
         try JSONDecoder().decode(VercelTeams.self, from: data)
+    }
+
+    private struct VercelUser: Decodable {
+        struct User: Decodable { let username: String }
+        let user: User
+    }
+
+    private struct VercelTokenError: Decodable {
+        struct Detail: Decodable {
+            struct Limit: Decodable {
+                let reset: Double?
+                let resetMs: Double?
+            }
+            let code: String?
+            let message: String?
+            let invalidToken: Bool?
+            let limit: Limit?
+        }
+        let error: Detail
+    }
+
+    static func vercelUsername(_ data: Data) throws -> String {
+        let username = try JSONDecoder().decode(VercelUser.self, from: data).user.username
+        guard !username.isEmpty else { throw ProjectsProblem.response }
+        return username
+    }
+
+    static func vercelTokenProblem(_ response: HTTPURLResponse, data: Data, now: Date) -> ProjectsProblem? {
+        let detail = (try? JSONDecoder().decode(VercelTokenError.self, from: data))?.error
+        switch response.statusCode {
+        case 401, 403:
+            let message = detail?.message?.lowercased() ?? ""
+            if detail?.code == "project_scoped_token" || message.contains("project-scoped token") {
+                return .vercelProjectToken
+            }
+            if message.contains("expired") { return .expiredToken }
+            if detail?.invalidToken == true { return .invalidToken }
+            return ProjectsProblem.httpStatus(response.statusCode)
+        case 429:
+            let reset = detail?.limit?.resetMs.map { $0 / 1000 } ?? detail?.limit?.reset
+            return .rateLimited(retryDate(response, resetHeader: "X-RateLimit-Reset", reset: reset, now: now))
+        case 500...599: return .server
+        default: return ProjectsProblem.httpStatus(response.statusCode)
+        }
+    }
+
+    private static func retryDate(_ response: HTTPURLResponse, resetHeader: String, reset: Double? = nil, now: Date) -> Date? {
+        if let retry = response.value(forHTTPHeaderField: "Retry-After") {
+            if let seconds = Double(retry), seconds.isFinite, seconds >= 0 {
+                return now.addingTimeInterval(seconds)
+            }
+            let format = DateFormatter()
+            format.locale = Locale(identifier: "en_US_POSIX")
+            format.timeZone = TimeZone(secondsFromGMT: 0)
+            format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+            if let date = format.date(from: retry), date >= now { return date }
+        }
+        let reset = response.value(forHTTPHeaderField: resetHeader).flatMap(Double.init) ?? reset
+        guard let reset, reset.isFinite, reset >= now.timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: reset)
     }
 
     struct VercelProjects: Decodable {
@@ -1182,22 +1251,51 @@ enum ProjectsCore {
         return ProjectsVercelScopeRead(outcome: outcome, completeProjects: complete)
     }
 
-    static func validateSentry(read: (String, String, [URLQueryItem]) async throws -> Data) async throws {
-        let data: Data
-        do {
-            data = try await read(ProjectsSentryOrganization.host, ProjectsSentryOrganization.path, [])
-        } catch ProjectsProblem.accessDenied {
-            throw ProjectsProblem.sentryPermission(.organization)
+    private struct SentryCredentials: Decodable {
+        struct Auth: Decodable { let scopes: [String] }
+        struct User: Decodable {
+            let name: String?
+            let username: String?
         }
-        guard let first = try sentryPage(data, as: ProjectsSentryOrganization.self).first else {
-            throw ProjectsProblem.sentryNoOrganizations
+        let auth: Auth?
+        let user: User?
+    }
+
+    private struct SentryTokenError: Decodable { let detail: String }
+
+    static func sentryTokenTypeProblem(_ token: String) -> ProjectsProblem? {
+        token.hasPrefix("sntrys_") ? .sentryOrganizationToken : nil
+    }
+
+    static func sentryTokenProblem(_ response: HTTPURLResponse, data: Data, now: Date,
+                                   permissions: [ProjectsProblem.SentryPermission] = ProjectsProblem.SentryPermission.allCases)
+        -> ProjectsProblem? {
+        switch response.statusCode {
+        case 401:
+            let detail = (try? JSONDecoder().decode(SentryTokenError.self, from: data))?.detail.lowercased()
+            return detail?.contains("expired") == true ? .expiredToken : .invalidToken
+        case 403: return .sentryPermission(permissions)
+        case 429: return .rateLimited(retryDate(response, resetHeader: "X-Sentry-Rate-Limit-Reset", now: now))
+        case 500...599: return .server
+        default: return ProjectsProblem.httpStatus(response.statusCode)
         }
-        do {
-            let issues = try await read(first.regionHost, first.issuesPath, [URLQueryItem(name: "limit", value: "1")])
-            _ = try sentryPage(issues, as: SentryIssue.self)
-        } catch let problem as ProjectsProblem where problem.isTokenRejection {
-            throw ProjectsProblem.sentryPermission(.events)
+    }
+
+    static func sentryUsername(_ data: Data) throws -> String {
+        let credentials = try JSONDecoder().decode(SentryCredentials.self, from: data)
+        guard let auth = credentials.auth, let user = credentials.user else { throw ProjectsProblem.invalidToken }
+        let missing = ProjectsProblem.SentryPermission.allCases.filter { !auth.scopes.contains($0.rawValue) }
+        guard missing.isEmpty else { throw ProjectsProblem.sentryPermission(missing) }
+        guard let name = [user.name, user.username].compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
+            throw ProjectsProblem.response
         }
+        return name
+    }
+
+    static func sentryOrganizationSlugs(_ data: Data) throws -> [String] {
+        let organizations = try sentryPage(data, as: ProjectsSentryOrganization.self).map(\.slug)
+        guard !organizations.isEmpty else { throw ProjectsProblem.sentryNoOrganizations }
+        return organizations
     }
 
     struct SentryProject: Decodable, Sendable {

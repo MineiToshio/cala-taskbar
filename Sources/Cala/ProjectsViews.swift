@@ -9,16 +9,35 @@ extension ProjectsProblem {
 
     var text: String {
         switch self {
-        case .invalidToken: tx("invalid token", "token inválido")
+        case .invalidToken: tx("invalid or expired token", "token inválido o caducado")
+        case .expiredToken: tx("the token has expired", "el token ha caducado")
+        case .vercelProjectToken:
+            tx("This token is limited to a project. Create a Vercel token with Full Account scope.",
+               "Este token está limitado a un proyecto. Crea un token de Vercel con alcance Full Account.")
+        case .sentryOrganizationToken:
+            tx("Sentry requires a personal token. Organization tokens don’t work in Cala.",
+               "Sentry requiere un personal token. Los organization tokens no funcionan en Cala.")
+        case .noStoredToken: tx("there’s no saved token", "no hay un token guardado")
+        case .tokenCheckInProgress: tx("a connection check is already running", "ya se está probando la conexión")
         case .accessDenied: tx("access denied", "acceso denegado")
         case .notFound: tx("not found", "no se encontró")
         case .keychain: tx("couldn’t access Keychain", "no se pudo acceder al Llavero")
         case .timeout: tx("request timed out", "se agotó el tiempo de espera")
         case .network: tx("couldn’t connect", "no se pudo conectar")
+        case .offline: tx("there’s no internet connection", "no hay conexión a internet")
+        case .rateLimited(let date):
+            if let date {
+                tx("Too many requests. Try again after \(date.formatted()).",
+                   "Demasiadas solicitudes. Vuelve a intentarlo después de \(date.formatted()).")
+            } else {
+                tx("Too many requests. Try again in a few minutes.",
+                   "Demasiadas solicitudes. Vuelve a intentarlo en unos minutos.")
+            }
+        case .server: tx("the server returned an error", "el servidor devolvió un error")
         case .response: tx("couldn’t load data", "no se pudieron cargar los datos")
-        case .sentryPermission(let permission):
-            tx("Sentry refused the read. Check that the token has \(permission.rawValue).",
-               "Sentry rechazó la lectura. Comprueba que el token tenga el permiso \(permission.rawValue).")
+        case .sentryPermission(let permissions):
+            tx("Check the Sentry token permissions (\(permissions.map(\.rawValue).joined(separator: ", "))).",
+               "Comprueba los permisos del token de Sentry (\(permissions.map(\.rawValue).joined(separator: ", "))).")
         case .sentryNoOrganizations:
             tx("Sentry returned no organizations. Use a token from an account with access to an organization.",
                "Sentry no devolvió ninguna organización. Usa un token de una cuenta con acceso a una organización.")

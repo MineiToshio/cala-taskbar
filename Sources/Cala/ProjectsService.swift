@@ -264,8 +264,8 @@ final class ProjectsService: ObservableObject {
         settingsChecks[provider] ?? connection(provider)
     }
 
-    func checkTokenSettings(_ provider: ProjectsProvider, force: Bool = false) {
-        guard force || settingsConnection(provider).shouldProbeFromSettings(trayActive: store != nil) else { return }
+    func checkTokenSettings(_ provider: ProjectsProvider) {
+        guard settingsConnection(provider).shouldProbeFromSettings(trayActive: store != nil) else { return }
         guard !changingTokens.contains(provider), checkingTokens.insert(provider).inserted else { return }
         Task {
             let status = await ProjectsFetch.storedConnection(provider)
@@ -274,19 +274,41 @@ final class ProjectsService: ObservableObject {
         }
     }
 
-    func save(_ token: String?, for provider: ProjectsProvider) async throws {
-        let token = token?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let token, token.isEmpty || token.contains(where: { $0.isWhitespace || $0.isNewline }) {
-            throw ProjectsProblem.invalidToken
+    func hasStoredToken(_ provider: ProjectsProvider) async -> Bool {
+        await Task.detached { (try? ProjectsKeychain.token(provider)) != nil }.value
+    }
+
+    func testToken(_ draft: String?, for provider: ProjectsProvider) async throws -> ProjectsTokenIdentity? {
+        guard !changingTokens.contains(provider), checkingTokens.insert(provider).inserted else { return nil }
+        defer { checkingTokens.remove(provider) }
+        if let draft { return try await ProjectsFetch.validate(draft, for: provider) }
+        do {
+            let stored = try await Task.detached { try ProjectsKeychain.token(provider) }.value
+            guard let stored else { throw ProjectsProblem.noStoredToken }
+            let identity = try await ProjectsFetch.validate(stored, for: provider)
+            settingsChecks[provider] = .connected
+            return identity
+        } catch {
+            let problem = ProjectsProblem(error)
+            settingsChecks[provider] = problem == .noStoredToken ? .disconnected : .failed(problem)
+            throw problem
         }
+    }
+
+    func save(_ token: String?, for provider: ProjectsProvider) async throws -> ProjectsTokenIdentity? {
+        let token = token?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !checkingTokens.contains(provider), changingTokens.insert(provider).inserted else {
-            throw ProjectsProblem.keychain
+            throw ProjectsProblem.tokenCheckInProgress
         }
         defer {
             changingTokens.remove(provider)
             refresh()
         }
-        if let token { try await ProjectsFetch.validate(token, for: provider) }
+        let identity: ProjectsTokenIdentity? = if let token {
+            try await ProjectsFetch.validate(token, for: provider)
+        } else {
+            nil
+        }
         cancelRefresh()
         try await Task.detached(priority: .userInitiated) { try ProjectsKeychain.save(token, for: provider) }.value
         switch provider {
@@ -301,6 +323,7 @@ final class ProjectsService: ObservableObject {
         settingsChecks.removeValue(forKey: provider)
         connections[provider] = token == nil ? .disconnected : .connected
         invalidateSnapshot()
+        return identity
     }
 
     private func cancelRefresh() {
@@ -545,24 +568,37 @@ private enum ProjectsFetch {
         do {
             try Task.checkCancellation()
             guard let token = try ProjectsKeychain.token(provider) else { return .disconnected }
-            try await validate(token, for: provider)
+            _ = try await validate(token, for: provider)
             return .connected
         } catch {
             return .failed(ProjectsProblem(error))
         }
     }
 
-    static func validate(_ token: String, for provider: ProjectsProvider) async throws {
+    static func validate(_ token: String, for provider: ProjectsProvider) async throws -> ProjectsTokenIdentity {
+        guard !token.isEmpty, !token.contains(where: \.isWhitespace) else { throw ProjectsProblem.invalidToken }
         do {
             switch provider {
             case .vercel:
-                _ = try await request(host: vercelHost, path: vercelTeamsPath,
-                                      query: [URLQueryItem(name: "limit", value: "1")], token: token)
+                let (user, userResponse) = try await rawRequest(host: vercelHost, path: "/v2/user", query: [], token: token)
+                if let problem = ProjectsCore.vercelTokenProblem(userResponse, data: user, now: Date()) { throw problem }
+                let username = try ProjectsCore.vercelUsername(user)
+                let (teams, teamsResponse) = try await rawRequest(host: vercelHost, path: vercelTeamsPath,
+                    query: [URLQueryItem(name: "limit", value: "10")], token: token)
+                if let problem = ProjectsCore.vercelTokenProblem(teamsResponse, data: teams, now: Date()) { throw problem }
+                return .vercel(username: username,
+                               teams: try ProjectsCore.vercelTeams(teams).teams.compactMap { $0.name ?? $0.slug })
             case .sentry:
-                try await ProjectsCore.validateSentry { host, path, query in
-                    let (data, _) = try await request(host: host, path: path, query: query, token: token)
-                    return data
+                if let problem = ProjectsCore.sentryTokenTypeProblem(token) { throw problem }
+                let host = ProjectsSentryOrganization.host
+                let (credentials, credentialsResponse) = try await rawRequest(host: host, path: "/api/0/", query: [], token: token)
+                if let problem = ProjectsCore.sentryTokenProblem(credentialsResponse, data: credentials, now: Date()) { throw problem }
+                let username = try ProjectsCore.sentryUsername(credentials)
+                let (orgs, orgsResponse) = try await rawRequest(host: host, path: ProjectsSentryOrganization.path, query: [], token: token)
+                if let problem = ProjectsCore.sentryTokenProblem(orgsResponse, data: orgs, now: Date(), permissions: [.organization]) {
+                    throw problem
                 }
+                return .sentry(user: username, organizations: try ProjectsCore.sentryOrganizationSlugs(orgs))
             }
         } catch {
             throw ProjectsProblem(error)
@@ -618,6 +654,13 @@ private enum ProjectsFetch {
 
     private static func request(host: String, path: String, query: [URLQueryItem], token: String)
         async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await rawRequest(host: host, path: path, query: query, token: token)
+        if let problem = ProjectsProblem.httpStatus(response.statusCode) { throw problem }
+        return (data, response)
+    }
+
+    private static func rawRequest(host: String, path: String, query: [URLQueryItem], token: String)
+        async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         var components = URLComponents()
         components.scheme = "https"
@@ -631,7 +674,6 @@ private enum ProjectsFetch {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ProjectsProblem.response }
-        if let problem = ProjectsProblem.httpStatus(http.statusCode) { throw problem }
         return (data, http)
     }
 
