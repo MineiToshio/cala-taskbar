@@ -304,6 +304,14 @@ enum MusicCheck {
             guard check() else { fatalError("FAIL \(name)") }
             print("PASS \(name)")
         }
+        for (name, check) in MusicYouTubeCases.all {
+            do {
+                guard try check() else { fatalError("FAIL \(name)") }
+                print("PASS \(name)")
+            } catch {
+                fatalError("FAIL \(name): \(error)")
+            }
+        }
     }
 }
 #else

@@ -3,11 +3,12 @@ import WebKit
 
 @MainActor
 final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
-    private var webView: WKWebView?
+    private(set) var webView: WKWebView?
     private var window: NSWindow?
     private var navigation: WKNavigation?
-    private var navigationFailed = false
-    private var revision = 0
+    private(set) var navigationFailed = false
+    private(set) var revision = 0
+    private(set) lazy var youtube = MusicYouTubeClient(player: self)
     private(set) var state: MusicWebReading?
     private(set) var failure: MusicFailure?
     var onChange: (() -> Void)?
@@ -37,11 +38,15 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         navigation = view.load(URLRequest(url: MusicWebPolicy.home))
     }
 
-    func show() {
+    func recover() {
         prepare()
         if navigationFailed {
             navigation = webView?.load(URLRequest(url: MusicWebPolicy.home))
         }
+    }
+
+    func show() {
+        recover()
         window?.deminiaturize(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -55,6 +60,7 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         window?.contentView = nil
         window = nil
         view?.stopLoading()
+        youtube.invalidate()
         state = nil
         failure = nil
         navigationFailed = false
@@ -79,7 +85,7 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
             return nil
         }
         let revision = self.revision
-        let result = try? await view.evaluateJavaScript(MusicAutomation.browserReading)
+        let result = try? await javascript("return " + MusicAutomation.browserReading, in: view)
         guard self.webView === view, self.revision == revision, !view.isLoading,
               let json = result as? String, let reading = MusicOutput.youtubeState(json) else { return nil }
         // The account header may be absent temporarily during client-side navigation.
@@ -132,7 +138,7 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
             }
             guard !view.isLoading, let url = view.url, MusicWebPolicy.focusPlaylist(url.absoluteString) == playlist else { continue }
             let revision = self.revision
-            let outcome = try? await view.evaluateJavaScript(Self.playPlaylistButton)
+            let outcome = try? await javascript("return " + Self.playPlaylistButton, in: view)
             if webView === view, self.revision == revision, outcome as? String == "ok" { return }
         }
         throw MusicFailure.noControl
@@ -154,9 +160,33 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
 
     private func controlReply(_ script: String, in view: WKWebView, revision: Int) async throws -> String? {
         guard webView === view, self.revision == revision, !view.isLoading else { throw MusicFailure.unavailable }
-        let outcome = try await view.evaluateJavaScript(script) as? String
+        let outcome = try await javascript("return " + script, in: view) as? String
         guard webView === view, self.revision == revision else { throw MusicFailure.unavailable }
         return outcome
+    }
+
+    func javascript(_ body: String, arguments: [String: Any] = [:], in view: WKWebView,
+                    abortable: Bool = false) async throws -> Any? {
+        let revision = self.revision
+        guard isMusicDocument(view) else { throw YTMError.unavailable }
+        let requestID = UUID().uuidString
+        var parameters = arguments
+        parameters["requestID"] = requestID
+        let result = try await MusicWebReply<Any>().run(timeout: abortable ? .seconds(10) : .seconds(3), abort: {
+            guard abortable, self.revision == revision, self.isMusicDocument(view) else { return }
+            view.callAsyncJavaScript(MusicYouTubeScript.abort, arguments: ["requestID": requestID],
+                                     in: nil, in: .page, completionHandler: nil)
+        }) { completion in
+            view.callAsyncJavaScript(body, arguments: parameters, in: nil, in: .page, completionHandler: completion)
+        }
+        try Task.checkCancellation()
+        guard self.revision == revision, isMusicDocument(view) else { throw YTMError.unavailable }
+        return result
+    }
+
+    private func isMusicDocument(_ view: WKWebView) -> Bool {
+        guard webView === view, !view.isLoading, !navigationFailed, let url = view.url else { return false }
+        return url.scheme == "https" && url.host == MusicWebPolicy.home.host && (url.port == nil || url.port == 443)
     }
 
     private func update(_ reading: MusicWebReading?, clearsLoadFailure: Bool = false) {
@@ -239,4 +269,43 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
             return 'ok';
         })()
         """
+}
+
+/// WebKit's completion can arrive after cancellation, a deadline, or document replacement.
+@MainActor
+final class MusicWebReply<Value> {
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var deadline: Task<Void, Never>?
+
+    func run(timeout: Duration, abort: @escaping @MainActor () -> Void = {},
+             start: (@escaping @MainActor @Sendable (Result<Value, Error>) -> Void) -> Void) async throws -> Value {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                deadline = Task {
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    if finish(.failure(YTMError.timedOut)) { abort() }
+                }
+                start { [weak self] result in self?.finish(result) }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if self.finish(.failure(CancellationError())) { abort() }
+            }
+        }
+    }
+
+    @discardableResult
+    private func finish(_ result: Result<Value, Error>) -> Bool {
+        guard let continuation else { return false }
+        self.continuation = nil
+        deadline?.cancel()
+        deadline = nil
+        continuation.resume(with: result)
+        return true
+    }
 }

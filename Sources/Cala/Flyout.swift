@@ -11,6 +11,7 @@ final class FlyoutModel: ObservableObject {
     @Published var availableHeight: CGFloat = 700
     @Published var roomAboveBar: CGFloat = 700
     @Published var mailReaderSize = CGSize(width: 672, height: 620)
+    @Published var musicPlayerOpen = false
     @Published var mailMessage: MailMessage?
     @Published var dockerConfirmation: DockerConfirmation?
     /// The pane was opened from the "^" overflow panel, so it shows a back button.
@@ -125,7 +126,12 @@ struct FlyoutView: View {
         let token = fm.token
         VStack(alignment: .leading, spacing: 8) {
             if fm.fromMore && fm.kind != trayMore && !readingMail {
-                Button { fm.fromMore = false; fm.kind = trayMore; fm.token += 1 } label: {
+                Button {
+                    fm.musicPlayerOpen = false
+                    fm.fromMore = false
+                    fm.kind = trayMore
+                    fm.token += 1
+                } label: {
                     Label(tx("More", "Más"), systemImage: "chevron.left").font(.system(size: 11.5, weight: .medium))
                 }.buttonStyle(.plainPointer).flyoutSecondary()
             }
@@ -138,7 +144,7 @@ struct FlyoutView: View {
             case trayBright: BrightPane()
             case trayDisk: DiskPane(model: model)
             case trayWeather: WeatherPane(maxHeight: interiorHeight)
-            case trayMusic: MusicPane()
+            case trayMusic: MusicPane(fullPlayer: $fm.musicPlayerOpen, availableHeight: paneBudget)
             case trayDocker:
                 DockerPane(availableHeight: paneBudget, confirmation: $fm.dockerConfirmation)
             case trayMail:
@@ -185,6 +191,7 @@ struct FlyoutView: View {
     /// nil lets the panel fit its content (More is as wide as one row of icons).
     private var paneWidth: CGFloat? {
         if fm.kind == trayMore { return nil }
+        if fm.kind == trayMusic && fm.musicPlayerOpen { return 392 }
         if fm.kind == traySystem { return CGFloat(SystemPanelLayout.width) }
         return fm.kind.hasPrefix("__t_usage_") || [trayClock, trayDisk, trayDocker, trayServers, trayProjects, trayMail, trayTasks].contains(fm.kind) ? 380 : 316
     }
@@ -630,6 +637,7 @@ final class FlyoutController {
                                    height: floor(min(visibleFrame.height * 0.8, roomAboveBar)))
         fittedMailReader = false
         pointerAfterMailReader = nil
+        fm.musicPlayerOpen = false
         fm.mailMessage = nil
         fm.dockerConfirmation = nil
         if kind == trayDisk { DiskService.shared.refresh(extra: ConfigStore.shared.config.diskFolders) }
@@ -732,6 +740,7 @@ final class FlyoutController {
         fittedMailReader = false
         pointerAfterMailReader = nil
         fm.kind = ""
+        fm.musicPlayerOpen = false
         fm.mailMessage = nil
         fm.dockerConfirmation = nil
         trayFrames = [:]

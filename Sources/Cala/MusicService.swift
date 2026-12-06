@@ -43,6 +43,12 @@ final class MusicService: ObservableObject {
     private let queue = DispatchQueue(label: "local.cala.music", qos: .utility)
     private let workspace = NSWorkspace.shared
     private let webPlayer = MusicWebPlayer()
+    var youtubePlayer: MusicYouTubeClient { webPlayer.youtube }
+
+    func prepareEmbeddedPlayer() {
+        guard settings.embedded == true else { return }
+        webPlayer.prepare()
+    }
     private weak var store: ConfigStore?
     private var settings = Settings(Config())
     private var cancellation: ModuleCancellation?
@@ -330,7 +336,9 @@ final class MusicService: ObservableObject {
                     return
                 }
                 do {
-                    try await self.webPlayer.control(action, playlist: playlist)
+                    try await self.webPlayer.youtube.withMutation {
+                        try await self.webPlayer.control(action, playlist: playlist)
+                    }
                     self.finish(id, app: nil, failure: nil)
                 } catch {
                     self.finish(id, app: nil, failure: error as? MusicFailure ?? .readFailed)

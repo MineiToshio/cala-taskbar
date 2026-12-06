@@ -12,18 +12,36 @@ struct MusicTrayFace: View {
     }
 }
 
+@MainActor
 struct MusicPane: View {
     @ObservedObject private var service = MusicService.shared
 
+    @Binding var fullPlayer: Bool
+    let availableHeight: CGFloat
+
     var body: some View {
+        Group {
+            if fullPlayer && service.snapshot.enabled.contains(.youtubeMusicCala) {
+                MusicYouTubePane(client: service.youtubePlayer, availableHeight: availableHeight,
+                                 goBack: { fullPlayer = false }, signIn: service.showEmbedded)
+            } else {
+                widget
+            }
+        }
+        .onChange(of: service.snapshot.enabled) { _, enabled in
+            if !enabled.contains(.youtubeMusicCala) { fullPlayer = false }
+        }
+    }
+
+    private var widget: some View {
         let snapshot = service.snapshot
-        VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(TrayItems.music.title).font(.system(size: 14, weight: .semibold))
                 Spacer()
                 if snapshot.available.count > 1 {
                     Picker(tx("Music source", "Fuente de música"), selection: Binding(
-                        get: { service.snapshot.overrideSource }, set: service.select
+                        get: { service.snapshot.overrideSource }, set: { service.select($0) }
                     )) {
                         Text(tx("Automatic", "Automática")).tag(nil as MusicSource?)
                         ForEach(snapshot.available) { source in Text(source.title).tag(Optional(source)) }
@@ -35,6 +53,15 @@ struct MusicPane: View {
                 playerCard(player)
             } else {
                 emptyCard(snapshot)
+            }
+            let source = snapshot.active?.source ?? snapshot.overrideSource ?? snapshot.idleSource
+            if (source == .youtubeMusicCala || snapshot.active == nil) && snapshot.enabled.contains(.youtubeMusicCala) {
+                Button(action: openEmbeddedPlayer) {
+                    Label(tx("Open player", "Abrir reproductor"), systemImage: "music.note.list")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plainPointer).padding(10).flyoutSection()
             }
             if snapshot.canShowEmbedded {
                 embeddedEntry(snapshot.embeddedSession)
@@ -48,6 +75,11 @@ struct MusicPane: View {
         }
     }
 
+    private func openEmbeddedPlayer() {
+        service.prepareEmbeddedPlayer()
+        fullPlayer = true
+    }
+
     private func playerCard(_ player: MusicPlayer) -> some View {
         let track = player.reading.track
         let playback = player.reading.playback
@@ -56,7 +88,10 @@ struct MusicPane: View {
                 artwork(track?.artwork)
                 VStack(alignment: .leading, spacing: 3) {
                     if let track {
-                        Button { service.perform(.reveal, on: player.endpoint) } label: {
+                        Button {
+                            if player.source == .youtubeMusicCala { openEmbeddedPlayer() }
+                            else { service.perform(.reveal, on: player.endpoint) }
+                        } label: {
                             Text(track.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }
@@ -147,7 +182,7 @@ struct MusicPane: View {
                     .font(.system(size: 11.5)).flyoutSecondary()
             }
             Button(action: service.showEmbedded) {
-                Label(session == .signedIn ? tx("Show player", "Mostrar reproductor")
+                Label(session == .signedIn ? tx("Show YouTube Music window", "Mostrar ventana de YouTube Music")
                       : tx("Sign in to YouTube Music", "Iniciar sesión en YouTube Music"),
                       systemImage: "macwindow")
             }
