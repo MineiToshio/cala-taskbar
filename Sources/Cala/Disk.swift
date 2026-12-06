@@ -131,10 +131,17 @@ final class DiskService: ObservableObject {
         scanning = false
     }
 
+    /// Cleanup changed the filesystem, so a scan started before deletion cannot supply the breakdown.
+    func invalidateMeasurements() {
+        stop()
+        lastScan = .distantPast
+        folders = []
+    }
+
     /// Call on the main thread. Publishes the folder list at once (so the panel has its final height) and
     /// fills in the sizes as each folder finishes.
     func refresh(extra: [String], force: Bool = false) {
-        // Only while the Disk item is shown: the Cleanup window's forced rescan does nothing when it is hidden.
+        // Only while the Disk item is shown.
         guard ModuleRegistry.shared.tray.isServiceRunning(.disk) else { return }
         let fresh = Date().timeIntervalSince(lastScan) < 600 && extra == lastExtra && !folders.isEmpty
         if fresh && !force { return }

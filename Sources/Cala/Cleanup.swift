@@ -40,6 +40,13 @@ enum Git {
 
 // MARK: - Models
 
+struct WorktreeEntry: Equatable {
+    var path: String
+    var head = ""
+    var branch: String?
+    var locked = false
+}
+
 struct WorktreeGroup: Identifiable, Equatable {
     var id: String { path }
     let path: String
@@ -50,7 +57,7 @@ struct WorktreeGroup: Identifiable, Equatable {
     var branch: String?
     var locked = false
     /// Linked worktrees physically inside this one, deepest first. They are removed before it.
-    var children: [String] = []
+    var children: [WorktreeEntry] = []
     var bytes: Int64?
     var lastCommit: Date?
     var dirty: Bool?
@@ -161,14 +168,12 @@ enum Cleanup {
         }
     }
 
-    private struct Entry { var path: String; var head = ""; var branch: String?; var locked = false }
-
-    private static func parse(_ porcelain: String) -> [Entry] {
-        var entries: [Entry] = []
+    private static func parse(_ porcelain: String) -> [WorktreeEntry] {
+        var entries: [WorktreeEntry] = []
         for block in porcelain.components(separatedBy: "\n\n") {
-            var e: Entry?
+            var e: WorktreeEntry?
             for line in block.split(separator: "\n") {
-                if line.hasPrefix("worktree ") { e = Entry(path: String(line.dropFirst(9))) }
+                if line.hasPrefix("worktree ") { e = WorktreeEntry(path: String(line.dropFirst(9))) }
                 else if line.hasPrefix("HEAD ") { e?.head = String(line.dropFirst(5)) }
                 else if line.hasPrefix("branch ") { e?.branch = String(line.dropFirst(7)).replacingOccurrences(of: "refs/heads/", with: "") }
                 else if line.hasPrefix("locked") { e?.locked = true }
@@ -182,21 +187,28 @@ enum Cleanup {
     static func discover(extra: [String]) -> [WorktreeGroup] {
         var seenMain = Set<String>(), groups: [WorktreeGroup] = []
         for project in projectPaths(extra: extra) {
-            let r = Git.run(["-C", project, "worktree", "list", "--porcelain"], timeout: 30)
-            guard r.status == 0 else { continue }
-            let entries = parse(r.out)
+            guard let entries = worktreeEntries(in: project) else { continue }
             guard let main = entries.first, seenMain.insert(main.path).inserted else { continue }
-            let linked = entries.dropFirst().filter { FileManager.default.fileExists(atPath: $0.path) }
-            let paths = linked.map(\.path)
-            for e in linked where !paths.contains(where: { e.path.hasPrefix($0 + "/") }) {
-                let inner = paths.filter { $0.hasPrefix(e.path + "/") }.sorted { $0.count > $1.count }
-                var g = WorktreeGroup(path: e.path, repoRoot: main.path, repoName: (main.path as NSString).lastPathComponent,
-                                      head: e.head, mainHead: main.head, branch: e.branch)
-                g.locked = e.locked; g.children = inner
-                groups.append(g)
-            }
+            groups += worktreeGroups(main: main, linked: entries.dropFirst())
         }
         return groups
+    }
+
+    private static func worktreeEntries(in project: String) -> [WorktreeEntry]? {
+        let r = Git.run(["-C", project, "worktree", "list", "--porcelain"], timeout: 30)
+        return r.status == 0 ? parse(r.out) : nil
+    }
+
+    private static func worktreeGroups(main: WorktreeEntry, linked: ArraySlice<WorktreeEntry>) -> [WorktreeGroup] {
+        let existing = linked.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let paths = existing.map(\.path)
+        return existing.filter { e in !paths.contains(where: { e.path.hasPrefix($0 + "/") }) }.map { e in
+            var g = WorktreeGroup(path: e.path, repoRoot: main.path, repoName: (main.path as NSString).lastPathComponent,
+                                  head: e.head, mainHead: main.head, branch: e.branch)
+            g.locked = e.locked
+            g.children = existing.filter { $0.path.hasPrefix(e.path + "/") }.sorted { $0.path.count > $1.path.count }
+            return g
+        }
     }
 
     /// Tracked or untracked changes in `path`, ignoring anything that lives inside `nested` worktrees.
@@ -230,25 +242,83 @@ enum Cleanup {
     }
 
     static func details(_ group: WorktreeGroup, busyDirs: [String]?) -> WorktreeGroup {
+        measured(safetyChecked(group, busyDirs: busyDirs))
+    }
+
+    private static func measured(_ group: WorktreeGroup) -> WorktreeGroup {
         var g = group
-        g.busy = busyDirs?.contains { $0 == g.path || $0.hasPrefix(g.path + "/") } ?? true
         g.bytes = DiskService.size(of: g.path).bytes
-        g.dirty = isDirty(g.path, nested: g.children)
-        g.childrenDirty = g.children.contains { child in isDirty(child, nested: g.children.filter { $0.hasPrefix(child + "/") }) }
         let t = Git.run(["-C", g.path, "log", "-1", "--format=%ct"], timeout: 30)
         if let secs = TimeInterval(t.out.trimmingCharacters(in: .whitespacesAndNewlines)) { g.lastCommit = Date(timeIntervalSince1970: secs) }
         g.integrated = !g.head.isEmpty && Git.run(["-C", g.repoRoot, "merge-base", "--is-ancestor", g.head, g.mainHead], timeout: 30).status == 0
-        if g.branch == nil, !g.head.isEmpty {
-            let b = Git.run(["-C", g.repoRoot, "branch", "--contains", g.head], timeout: 30)
-            g.orphanCommits = b.status == 0 && b.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
         return g
+    }
+
+    private static func safetyChecked(_ group: WorktreeGroup, busyDirs: [String]?) -> WorktreeGroup {
+        var g = group
+        let children = g.children.map(\.path)
+        g.busy = busyDirs?.contains { $0 == g.path || $0.hasPrefix(g.path + "/") } ?? true
+        g.locked = g.locked || g.children.contains(where: \.locked)
+        g.dirty = isDirty(g.path, nested: children)
+        g.childrenDirty = children.contains { child in isDirty(child, nested: children.filter { $0.hasPrefix(child + "/") }) }
+        func hasOrphanCommits(head: String, branch: String?) -> Bool {
+            guard branch == nil else { return false }
+            guard !head.isEmpty else { return true }
+            let b = Git.run(["-C", group.repoRoot, "branch", "--contains", head], timeout: 30)
+            return b.status != 0 || b.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        g.orphanCommits = hasOrphanCommits(head: g.head, branch: g.branch)
+            || g.children.contains { hasOrphanCommits(head: $0.head, branch: $0.branch) }
+        return g
+    }
+
+    private static func isMissing(_ path: String) -> Bool {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: path)
+            return false
+        } catch let error as NSError {
+            return error.domain == NSCocoaErrorDomain
+                && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)
+        }
+    }
+
+    static func remove(_ cached: WorktreeGroup, busyDirs: [String]?) -> (remaining: WorktreeGroup?, problem: String?) {
+        func currentGroup() -> WorktreeGroup? {
+            guard let entries = worktreeEntries(in: cached.repoRoot),
+                  let main = entries.first, main.path == cached.repoRoot else { return nil }
+            return worktreeGroups(main: main, linked: entries.dropFirst()).first { $0.id == cached.id }
+        }
+
+        let changed = tx("Worktree list changed or could not be checked; rescan to update it.",
+                         "La lista de worktrees cambió o no se pudo comprobar. Vuelve a analizar para actualizarla.")
+        if isMissing(cached.path) { return (nil, nil) }
+        guard let current = currentGroup() else {
+            return isMissing(cached.path) ? (nil, nil) : (cached, cached.name + ": " + changed)
+        }
+        guard cached.head == current.head, cached.branch == current.branch, current.children.allSatisfy({ child in
+            cached.children.contains { $0.path == child.path && $0.head == child.head && $0.branch == child.branch }
+        }) else {
+            return (details(current, busyDirs: busyDirs), cached.name + ": " + changed)
+        }
+        let checked = safetyChecked(current, busyDirs: busyDirs)
+        guard checked.safe else {
+            return (measured(checked), cached.name + ": " + (checked.reason ?? changed))
+        }
+        if let problem = removeChecked(checked) {
+            // Some children may already have been removed before git reported the failure.
+            if let remaining = currentGroup() { return (details(remaining, busyDirs: busyDirs), problem) }
+            if isMissing(cached.path) { return (nil, problem) }
+            var remaining = checked
+            remaining.children.removeAll { isMissing($0.path) }
+            return (details(remaining, busyDirs: busyDirs), problem)
+        }
+        return (nil, nil)
     }
 
     /// `git worktree remove` without --force: git itself refuses a worktree with changes, so a mistake in our own
     /// checks still cannot delete unsaved work. Inner worktrees go first. Branches are left untouched.
-    static func remove(_ g: WorktreeGroup) -> String? {
-        for path in g.children + [g.path] {
+    private static func removeChecked(_ g: WorktreeGroup) -> String? {
+        for path in g.children.map(\.path) + [g.path] {
             let r = Git.run(["-C", g.repoRoot, "worktree", "remove", path], timeout: 600)
             if r.status != 0 {
                 let line = r.err.split(separator: "\n").first.map(String.init) ?? tx("git worktree remove failed", "falló git worktree remove")
@@ -299,8 +369,8 @@ enum Cleanup {
         bundleIDs.contains { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
     }
 
-    static func size(_ item: CacheItem) -> Int64 {
-        item.paths.reduce(0) { $0 + DiskService.size(of: $1, excluding: item.excluding).bytes }
+    static func size(_ item: CacheItem, cancel: ModuleCancellation) -> Int64 {
+        item.paths.reduce(0) { $0 + DiskService.size(of: $1, excluding: item.excluding, cancel: cancel).bytes }
     }
 
     /// A directory that is not itself a symlink: a cache folder redirected elsewhere (another disk, a project) is never offered.
@@ -339,11 +409,31 @@ enum Cleanup {
 
 // MARK: - View model
 
+struct CleanupScanScope: OptionSet {
+    let rawValue: Int
+    static let worktrees = Self(rawValue: 1 << 0)
+    static let caches = Self(rawValue: 1 << 1)
+    static let trash = Self(rawValue: 1 << 2)
+
+    static func onOpen(hasScannedWorktrees: Bool, force: Bool) -> Self {
+        hasScannedWorktrees && !force ? [.caches, .trash] : [.worktrees, .caches, .trash]
+    }
+
+    // Worktree removal already returns updated rows, including worktrees that git could only partially remove.
+    static func afterRemoval(caches: Bool, trash: Bool) -> Self {
+        var scope: Self = []
+        if caches { scope.insert(.caches) }
+        if trash { scope.insert(.trash) }
+        return scope
+    }
+}
+
 final class CleanupModel: ObservableObject {
     static let shared = CleanupModel()
     @Published var groups: [WorktreeGroup] = []
     @Published var caches: [CacheItem] = []
-    @Published var scanning = false
+    @Published private(set) var scanningWorktrees = false
+    @Published private var scanningCaches = false
     @Published var working = false
     @Published var selected = Set<String>()
     @Published var message = ""
@@ -353,8 +443,12 @@ final class CleanupModel: ObservableObject {
     @Published var trashChecking = false
     /// Bundle IDs of running apps that block a cache (a browser must be closed before its cache is emptied).
     @Published var running = Set<String>()
-    private var generation = 0
+    private var hasScannedWorktrees = false
+    private var cacheScan: ModuleCancellation?
     static let trashID = "__trash"
+
+    var scanning: Bool { scanningWorktrees || scanningCaches }
+    var canRescan: Bool { !working && !scanningWorktrees && !trashChecking }
 
     init() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -373,12 +467,13 @@ final class CleanupModel: ObservableObject {
 
     /// Counts the Trash on its own when Cala may already control Finder; otherwise waits for the button, so the
     /// macOS permission prompt never appears just from opening the window.
-    private func autoCheckTrash(_ gen: Int) {
+    private func autoCheckTrash() {
+        guard !trashChecking else { return }
+        trashCount = nil; trashDenied = false
         trashChecking = true
         TrashService.permission { status in
-            guard gen == self.generation else { return }
             switch status {
-            case .granted: self.checkTrash()
+            case .granted: self.countTrash()
             case .denied: self.trashDenied = true; self.trashChecking = false
             case .notAsked: self.trashChecking = false
             }
@@ -386,50 +481,82 @@ final class CleanupModel: ObservableObject {
     }
 
     func checkTrash() {
+        guard !trashChecking, !working else { return }
         trashChecking = true
+        countTrash()
+    }
+
+    private func countTrash() {
         TrashService.count { n, denied in
             self.trashCount = n; self.trashDenied = denied; self.trashChecking = false
         }
     }
-    var trashSelected: Bool { selected.contains(Self.trashID) && (trashCount ?? 0) > 0 }
+    var trashSelected: Bool { !trashChecking && selected.contains(Self.trashID) && (trashCount ?? 0) > 0 }
 
-    func scan() {
-        guard !working else { return }
-        generation += 1
-        let gen = generation
-        scanning = true; message = ""; selected = []; trashCount = nil; trashDenied = false
-        caches = Cleanup.caches(); groups = []
-        refreshRunning()
-        autoCheckTrash(gen)
+    func scan(force: Bool = false) {
+        guard !working, !force || canRescan else { return }
+        message = ""; selected = []
+        var scope = CleanupScanScope.onOpen(hasScannedWorktrees: hasScannedWorktrees, force: force)
+        if scanningCaches && !force { scope.remove(.caches) }
+        scan(scope)
+    }
+
+    private func scan(_ scope: CleanupScanScope) {
+        if scope.contains(.worktrees) { scanWorktrees() }
+        if scope.contains(.caches) { scanCaches() }
+        if scope.contains(.trash) { autoCheckTrash() }
+    }
+
+    private func scanWorktrees() {
+        guard !scanningWorktrees else { return }
+        scanningWorktrees = true
+        groups = []
         let extra = ConfigStore.shared.config.diskFolders
-        let cacheList = caches
         DispatchQueue.global(qos: .utility).async {
             let found = Cleanup.discover(extra: extra)
+            DispatchQueue.main.async { self.groups = found }
             let busy = Cleanup.busyDirectories()
-            DispatchQueue.main.async { if gen == self.generation { self.groups = found } }
             let done = DispatchGroup(), limit = DispatchSemaphore(value: 4)
             for g in found {
                 limit.wait(); done.enter()
                 DispatchQueue.global(qos: .utility).async {
                     let d = Cleanup.details(g, busyDirs: busy)
                     DispatchQueue.main.async {
-                        if gen == self.generation, let i = self.groups.firstIndex(where: { $0.id == d.id }) { self.groups[i] = d }
-                    }
-                    limit.signal(); done.leave()
-                }
-            }
-            for c in cacheList {
-                limit.wait(); done.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    let n = Cleanup.size(c)
-                    DispatchQueue.main.async {
-                        if gen == self.generation, let i = self.caches.firstIndex(where: { $0.id == c.id }) { self.caches[i].bytes = n }
+                        if let i = self.groups.firstIndex(where: { $0.id == d.id }) { self.groups[i] = d }
                     }
                     limit.signal(); done.leave()
                 }
             }
             done.wait()
-            DispatchQueue.main.async { if gen == self.generation { self.scanning = false } }
+            DispatchQueue.main.async {
+                self.hasScannedWorktrees = true
+                self.scanningWorktrees = false
+            }
+        }
+    }
+
+    private func scanCaches() {
+        cacheScan?.cancel()
+        let scan = ModuleCancellation()
+        cacheScan = scan
+        scanningCaches = true
+        let items = Cleanup.caches()
+        caches = items
+        refreshRunning()
+        DispatchQueue.global(qos: .utility).async {
+            for item in items {
+                guard !scan.isCancelled else { return }
+                let bytes = Cleanup.size(item, cancel: scan)
+                DispatchQueue.main.async {
+                    guard self.cacheScan === scan, let i = self.caches.firstIndex(where: { $0.id == item.id }) else { return }
+                    self.caches[i].bytes = bytes
+                }
+            }
+            DispatchQueue.main.async {
+                guard self.cacheScan === scan else { return }
+                self.cacheScan = nil
+                self.scanningCaches = false
+            }
         }
     }
 
@@ -479,10 +606,21 @@ final class CleanupModel: ObservableObject {
         destructive.hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         working = true; message = ""
+        if !cs.isEmpty {
+            cacheScan?.cancel()
+            cacheScan = nil
+            scanningCaches = false
+        }
         let before = DiskInfo.read()?.available ?? 0
         DispatchQueue.global(qos: .utility).async {
             var problems: [String] = []
-            for g in gs { if let p = Cleanup.remove(g) { problems.append(p) } }
+            var removed = Set<String>(), remaining: [WorktreeGroup] = []
+            let busy = gs.isEmpty ? nil : Cleanup.busyDirectories()
+            for g in gs {
+                let result = Cleanup.remove(g, busyDirs: busy)
+                if let problem = result.problem { problems.append(problem) }
+                if let group = result.remaining { remaining.append(group) } else { removed.insert(g.id) }
+            }
             for c in cs { if let p = Cleanup.empty(c) { problems.append(c.name + ": " + p) } }
             if trash {
                 let sem = DispatchSemaphore(value: 0)
@@ -493,14 +631,19 @@ final class CleanupModel: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.working = false
+                self.selected = []
+                if !removed.isEmpty { self.groups.removeAll { removed.contains($0.id) } }
+                for group in remaining {
+                    if let i = self.groups.firstIndex(where: { $0.id == group.id }) { self.groups[i] = group }
+                }
                 let freed = max(0, (DiskInfo.read()?.available ?? 0) - before)
                 self.message = calendarText("Freed about \(diskBytes(freed)).", "Liberados unos \(diskBytes(freed)).")
                     + (problems.isEmpty ? "" : "\n" + problems.prefix(5).joined(separator: "\n"))
-                log("cleanup: removed \(gs.count) worktrees, emptied \(cs.count) caches, \(problems.count) problems")
-                DiskService.shared.refresh(extra: ConfigStore.shared.config.diskFolders, force: true)
-                let note = self.message
-                self.scan()
-                self.message = note
+                log("cleanup: removed \(removed.count) worktrees, tried \(cs.count) caches, \(problems.count) problems")
+                self.scan(.afterRemoval(caches: !cs.isEmpty, trash: trash))
+                let disk = DiskService.shared
+                disk.invalidateMeasurements()
+                disk.refresh(extra: ConfigStore.shared.config.diskFolders)
             }
         }
     }
@@ -562,7 +705,7 @@ struct CleanupView: View {
                     SectionTitle(text: calendarText("Agent worktrees", "Worktrees de agentes"))
                     Card {
                         if model.groups.isEmpty {
-                            Text(model.scanning ? calendarText("Looking for worktrees…", "Buscando worktrees…") : calendarText("No worktrees found.", "No se encontraron worktrees."))
+                            Text(model.scanningWorktrees ? calendarText("Looking for worktrees…", "Buscando worktrees…") : calendarText("No worktrees found.", "No se encontraron worktrees."))
                                 .font(.system(size: 12)).foregroundStyle(.secondary).padding(16).frame(maxWidth: .infinity, alignment: .leading)
                         }
                         ForEach(Array(model.groups.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }.enumerated()), id: \.element.id) { i, g in
@@ -594,6 +737,9 @@ struct CleanupView: View {
                 Text(model.message.isEmpty ? (model.working ? calendarText("Working…", "Trabajando…") : "") : model.message)
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(3)
                 Spacer()
+                Button(tx("Rescan", "Volver a analizar")) { model.scan(force: true) }
+                    .buttonStyle(.borderedPointer)
+                    .disabled(!model.canRescan)
                 Button(model.selectionMeasured && model.selectedBytes > 0
                        ? tx("Review and delete selected (\(diskBytes(model.selectedBytes)))…", "Revisar y eliminar lo seleccionado (\(diskBytes(model.selectedBytes)))…")
                        : tx("Review and delete selected…", "Revisar y eliminar lo seleccionado…")) { model.removeSelected() }
