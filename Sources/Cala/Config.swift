@@ -107,7 +107,6 @@ struct Config: Codable, Equatable {
     var weatherLocationMode: WeatherLocationMode = .automatic
     var weatherCity: WeatherPlace?
     var weatherDevicePlace: WeatherPlace?
-    var musicSpotifyEnabled = true
     var musicYouTubeEnabled = true
     // nil lets existing users activate the embedded source directly from the widget.
     var musicEmbeddedEnabled: Bool?
@@ -123,9 +122,12 @@ struct Config: Codable, Equatable {
     var mailLoadsRemoteImages = true
     var recoveredFromInvalidFields = false
 
+    /// The raw values of `MusicSource` (a test keeps them equal) and "", which means automatic.
+    static let musicSourceIDs: Set<String> = ["", "youtubeMusicCala", "youtubeMusic"]
+
     enum CodingKeys: String, CodingKey {
         case language, weatherUnit, weatherLocationMode, weatherCity, weatherDevicePlace
-        case musicSpotifyEnabled, musicYouTubeEnabled, musicEmbeddedEnabled, musicEmbeddedKeepReady
+        case musicYouTubeEnabled, musicEmbeddedEnabled, musicEmbeddedKeepReady
         case musicEmbeddedSignedIn, musicFocusPlaylist, musicPreferredSource
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
@@ -227,13 +229,15 @@ extension Config {
         // A device place in an older config means the user enabled “Use my location”.
         weatherLocationMode = field(WeatherLocationMode.self, .weatherLocationMode)
             ?? (weatherCity != nil && weatherDevicePlace == nil ? .manual : .automatic)
-        musicSpotifyEnabled = field(Bool.self, .musicSpotifyEnabled) ?? musicSpotifyEnabled
         musicYouTubeEnabled = field(Bool.self, .musicYouTubeEnabled) ?? musicYouTubeEnabled
         musicEmbeddedEnabled = field(Bool.self, .musicEmbeddedEnabled)
         musicEmbeddedKeepReady = field(Bool.self, .musicEmbeddedKeepReady) ?? musicEmbeddedKeepReady
         musicEmbeddedSignedIn = field(Bool.self, .musicEmbeddedSignedIn) ?? musicEmbeddedSignedIn
         musicFocusPlaylist = field(String.self, .musicFocusPlaylist) ?? musicFocusPlaylist
         musicPreferredSource = field(String.self, .musicPreferredSource) ?? musicPreferredSource
+        // Spotify was retired from the widget. A saved preference for it (or for any source that no longer exists)
+        // means automatic, which lands on YouTube Music (Cala). Its old enabled flag is no longer read or written.
+        if !Self.musicSourceIDs.contains(musicPreferredSource) { musicPreferredSource = "" }
         calendarEnabled = field(Bool.self, .calendarEnabled) ?? calendarEnabled
         calendarJoinEnabled = field(Bool.self, .calendarJoinEnabled) ?? calendarJoinEnabled
         calendarDays = field(Int.self, .calendarDays) ?? calendarDays

@@ -1,27 +1,26 @@
+import CoreGraphics
 import Foundation
 
 enum MusicSource: String, CaseIterable, Identifiable, Sendable {
-    case spotify, youtubeMusic, youtubeMusicCala
+    case youtubeMusicCala, youtubeMusic
 
     var id: Self { self }
     var title: String {
         switch self {
-        case .spotify: "Spotify"
         case .youtubeMusic: "YouTube Music (Chrome / Brave)"
         case .youtubeMusicCala: "YouTube Music (Cala)"
         }
     }
 }
 
+/// The browsers whose YouTube Music tabs back up the player inside Cala.
 enum MusicApp: String, CaseIterable, Sendable {
-    case spotify = "com.spotify.client"
     case chrome = "com.google.Chrome"
     case brave = "com.brave.Browser"
 
-    var source: MusicSource { self == .spotify ? .spotify : .youtubeMusic }
+    var source: MusicSource { .youtubeMusic }
     var title: String {
         switch self {
-        case .spotify: "Spotify"
         case .chrome: "Chrome"
         case .brave: "Brave"
         }
@@ -29,14 +28,12 @@ enum MusicApp: String, CaseIterable, Sendable {
 }
 
 enum MusicEndpoint: Hashable, Sendable {
-    case spotify(pid: Int32)
     case browser(app: MusicApp, pid: Int32, window: String, tab: String)
 
     case embedded
 
     var application: (app: MusicApp, pid: Int32)? {
         switch self {
-        case let .spotify(pid): (.spotify, pid)
         case let .browser(app, pid, _, _): (app, pid)
         case .embedded: nil
         }
@@ -81,7 +78,6 @@ enum MusicFailure: Error, Equatable, Sendable {
     case notResponding
     case noControl
     case readFailed
-    case spotifyMissing
     case playerLoadFailed
 
     /// Maps an Apple Event error number. -1743 is a denied Automation permission and -1744 one that still needs
@@ -90,7 +86,7 @@ enum MusicFailure: Error, Equatable, Sendable {
     static func scriptError(_ number: Int?, app: MusicApp) -> Self {
         switch number {
         case -1743, -1744: .automationDenied
-        case 12 where app.source == .youtubeMusic: .javascriptDisabled
+        case 12: .javascriptDisabled
         case -600, -609: .unavailable
         case -1712: .notResponding
         default: .readFailed
@@ -121,46 +117,6 @@ enum MusicControlReply: String {
 }
 
 enum MusicOutput {
-    // The structured AppleScript list keeps quotes, newlines and Unicode in metadata intact.
-    struct SpotifyPayload: Decodable {
-        let reading: MusicReading
-
-        init(from decoder: Decoder) throws {
-            var fields = try decoder.unkeyedContainer()
-            let playback = try fields.decode(MusicPlayback.self)
-            if fields.isAtEnd {
-                reading = MusicReading(playback: playback, track: nil)
-                return
-            }
-            guard fields.count == 6 else {
-                throw DecodingError.dataCorruptedError(in: fields, debugDescription: "Unexpected Spotify fields")
-            }
-            let title = try fields.decodeIfPresent(String.self)
-            let artist = try fields.decodeIfPresent(String.self)
-            let artwork = try fields.decodeIfPresent(String.self)
-            let duration = try fields.decodeIfPresent(Double.self)
-            let position = try fields.decodeIfPresent(Double.self)
-            reading = MusicOutput.spotify(playback, title: title, artist: artist, artwork: artwork,
-                                          durationMS: duration, position: position)
-        }
-    }
-
-    static func spotify(_ playback: MusicPlayback, title: String?, artist: String?, artwork: String?,
-                        durationMS: Double?, position: Double?) -> MusicReading {
-        // Spotify reports the track length in milliseconds and the playback position in seconds.
-        reading(playback, title: title, artist: artist, artwork: artworkURL(artwork),
-                duration: durationMS.map { $0 / 1000 }, position: position)
-    }
-
-    /// Spotify's player state enumeration: kPSP is playing and kPSp is paused. Anything else is stopped.
-    static func spotifyPlayback(_ code: UInt32) -> MusicPlayback {
-        switch code {
-        case 0x6B50_5350: .playing
-        case 0x6B50_5370: .paused
-        default: .stopped
-        }
-    }
-
     private struct BrowserPayload: Decodable {
         let state: MusicPlayback
         let session: MusicWebSession?
@@ -271,82 +227,35 @@ enum MusicWebPolicy {
     }
 }
 
-enum MusicSpotifyStartup: Equatable {
-    case ignore, useRunningApp, launchHidden
+/// The one sign-in surface of YouTube Music in Cala: a panel that hosts the persistent web view.
+enum MusicLoginPolicy {
+    enum Presentation: Equatable { case loginPanel, fullPlayer }
 
-    static func decide(playRequested: Bool, enabled: Bool, running: Bool) -> Self {
-        guard playRequested, enabled else { return .ignore }
-        return running ? .useRunningApp : .launchHidden
+    /// Asking to show the web player opens the sign-in panel until the session is confirmed, and the full player after.
+    static func presentation(session: MusicWebSession) -> Presentation {
+        session == .signedIn ? .fullPlayer : .loginPanel
     }
 
-    /// A cold Spotify takes several seconds to answer Apple Events and to load its player.
-    static func timeout(launched: Bool) -> TimeInterval { launched ? 20 : 3 }
-    /// Pause between probes. Each probe reads the player state and resends the idempotent Play while it is not playing.
-    static let retryInterval: TimeInterval = 0.5
-
-    enum Probe: Equatable { case done, sendPlay, wait, fail(MusicFailure) }
-
-    /// One startup. Its clock counts only the time spent waiting for Spotify, never the time the user takes to
-    /// answer the Automation consent prompt, and it keeps the last failed Play to report it if playback never starts.
-    struct Run: Equatable {
-        let launched: Bool
-        private(set) var elapsed: TimeInterval = 0
-        private(set) var playFailure: MusicFailure?
-
-        init(launched: Bool) { self.launched = launched }
-
-        mutating func advance(by seconds: TimeInterval, consent: TimeInterval = 0) {
-            elapsed += max(0, seconds - max(0, consent))
-        }
-
-        mutating func play(failed failure: MusicFailure?) { playFailure = failure }
-
-        /// What to do after reading the player state, or failing to.
-        func next(after reading: Result<MusicPlayback, MusicFailure>) -> Probe {
-            switch reading {
-            case .success(.playing): return .done
-            case .failure(.automationDenied): return .fail(.automationDenied)
-            case .failure(.unavailable) where !launched: return .fail(.unavailable)
-            case _ where elapsed >= timeout(launched: launched):
-                if case let .failure(failure) = reading { return .fail(failure) }
-                return .fail(playFailure ?? .noControl)
-            case .success: return .sendPlay
-            case .failure: return .wait
-            }
-        }
+    /// The panel closes by itself once the open web view reports a signed-in session.
+    static func completes(session: MusicWebSession, panelVisible: Bool) -> Bool {
+        panelVisible && session == .signedIn
     }
-}
 
-/// Hides the window a Spotify launched by Cala shows while it loads, and nothing after that.
-/// Spotify ignores the hidden launch option. Once hidden, it is hidden again only if it reappears without becoming
-/// the active app, within a short grace. An active Spotify after the first hide is the user's choice.
-struct MusicSpotifyConcealment {
-    enum Step: Equatable { case hide, wait, stop }
+    static let size = CGSize(width: 420, height: 620)
+    static let margin: CGFloat = 8
+    static let minimumHeight: CGFloat = 360
 
-    static let grace: TimeInterval = 1.5
-    /// Spotify can show its window shortly after it starts playing.
-    static let lateWindow: TimeInterval = 3
-    static let interval: TimeInterval = 0.15
-
-    private(set) var deadline: TimeInterval
-    private(set) var hiddenAt: TimeInterval?
-    private(set) var stopped = false
-
-    init(start: TimeInterval) { deadline = start + MusicSpotifyStartup.timeout(launched: true) }
-
-    /// The startup ended: allow only a short wait for a window that loads late.
-    mutating func startupEnded(at now: TimeInterval) { deadline = min(deadline, now + Self.lateWindow) }
-
-
-    mutating func step(hidden: Bool, active: Bool, cancelled: Bool, now: TimeInterval) -> Step {
-        if stopped || cancelled || now >= deadline { stopped = true; return .stop }
-        guard let hiddenAt else {
-            if hidden { return .wait }
-            self.hiddenAt = now
-            return .hide
+    /// Bottom-aligned with the widget that opened it and centered on it, like the tray panels, and always on screen.
+    /// Without a widget it sits in the middle of the screen.
+    static func frame(anchor: CGRect?, visible: CGRect) -> CGRect {
+        let width = min(size.width, max(0, visible.width - 2 * margin))
+        let height = min(size.height, max(min(minimumHeight, visible.height), visible.height - 2 * margin))
+        guard let anchor else {
+            return CGRect(x: visible.midX - width / 2, y: visible.midY - height / 2, width: width, height: height)
         }
-        if now >= hiddenAt + Self.grace || (!hidden && active) { stopped = true; return .stop }
-        return hidden ? .wait : .hide
+        let x = max(visible.minX + margin, min(anchor.midX - width / 2, visible.maxX - width - margin))
+        let y = max(visible.minY + margin, min(anchor.minY, visible.maxY - height - margin))
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 }
 
@@ -389,7 +298,6 @@ struct MusicSelection {
         if let preferred, available.contains(preferred) { return preferred }
         if available.contains(.youtubeMusicCala) { return .youtubeMusicCala }
         if embeddedEnabled && available.contains(.youtubeMusic) { return .youtubeMusic }
-        if available.contains(.spotify) { return .spotify }
         return available.contains(.youtubeMusic) ? .youtubeMusic : nil
     }
 
@@ -413,7 +321,7 @@ enum MusicPolling {
     static func targets(running: [MusicApp: Int32], visible: Bool, knownTabs: Set<MusicApp>,
                         discovering: Set<MusicApp>) -> [MusicApp: Int32] {
         running.filter { app, _ in
-            app == .spotify || visible || knownTabs.contains(app) || discovering.contains(app)
+            visible || knownTabs.contains(app) || discovering.contains(app)
         }
     }
 }

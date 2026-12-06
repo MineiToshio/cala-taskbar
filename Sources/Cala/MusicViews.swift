@@ -23,7 +23,7 @@ struct MusicPane: View {
         Group {
             if fullPlayer && service.snapshot.enabled.contains(.youtubeMusicCala) {
                 MusicYouTubePane(client: service.youtubePlayer, availableHeight: availableHeight,
-                                 goBack: { fullPlayer = false }, signIn: service.showEmbedded)
+                                 goBack: { fullPlayer = false }, signIn: { service.showEmbedded(forceSignIn: true) })
             } else {
                 widget
             }
@@ -63,8 +63,8 @@ struct MusicPane: View {
                 }
                 .buttonStyle(.plainPointer).padding(10).flyoutSection()
             }
-            if snapshot.canShowEmbedded {
-                embeddedEntry(snapshot.embeddedSession)
+            if snapshot.canShowEmbedded && snapshot.embeddedSession != .signedIn && snapshot.active != nil {
+                signInEntry(snapshot.embeddedSession)
             }
             ForEach(snapshot.issues) { issue in
                 issueCard(issue)
@@ -148,22 +148,17 @@ struct MusicPane: View {
     }
 
     private func emptyCard(_ snapshot: MusicService.Snapshot) -> some View {
-        let preferred = snapshot.overrideSource ?? snapshot.idleSource
-        let canPlayYouTube = snapshot.available.contains(.youtubeMusicCala)
-        let canPlaySpotify = snapshot.enabled.contains(.spotify)
+        let canPlay = snapshot.available.contains(.youtubeMusicCala)
+        let needsSignIn = snapshot.canShowEmbedded && snapshot.embeddedSession != .signedIn
         return VStack(spacing: 8) {
             Text(snapshot.enabled.isEmpty && !snapshot.canShowEmbedded
                  ? tx("Enable a source in Music settings.", "Activa una fuente en los ajustes de Música.")
                  : tx("No music playing", "Sin música en reproducción"))
                 .font(.system(size: 12, weight: .medium))
-            if preferred == .youtubeMusicCala && canPlayYouTube {
+            if canPlay {
                 playButton(tx("Play in YouTube Music", "Reproducir en YouTube Music"), action: service.playEmbedded)
-            }
-            if canPlaySpotify {
-                playButton(tx("Play in Spotify", "Reproducir en Spotify"), action: service.playSpotify)
-            }
-            if preferred != .youtubeMusicCala && canPlayYouTube {
-                playButton(tx("Play in YouTube Music", "Reproducir en YouTube Music"), action: service.playEmbedded)
+            } else if needsSignIn {
+                signInButton
             }
         }
         .frame(maxWidth: .infinity).padding(12).flyoutSection()
@@ -175,18 +170,20 @@ struct MusicPane: View {
             .disabled(service.acting)
     }
 
-    private func embeddedEntry(_ session: MusicWebSession) -> some View {
+    private var signInButton: some View {
+        Button { service.showEmbedded() } label: {
+            Label(tx("Sign in to YouTube Music", "Iniciar sesión en YouTube Music"), systemImage: "person.crop.circle")
+        }
+        .buttonStyle(.plainPointer).font(.system(size: 11.5, weight: .medium))
+    }
+
+    private func signInEntry(_ session: MusicWebSession) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if session == .signedOut {
                 Text(tx("You’re signed out of YouTube Music in Cala.", "No has iniciado sesión en YouTube Music dentro de Cala."))
                     .font(.system(size: 11.5)).flyoutSecondary()
             }
-            Button(action: service.showEmbedded) {
-                Label(session == .signedIn ? tx("Show YouTube Music window", "Mostrar ventana de YouTube Music")
-                      : tx("Sign in to YouTube Music", "Iniciar sesión en YouTube Music"),
-                      systemImage: "macwindow")
-            }
-            .buttonStyle(.plainPointer).font(.system(size: 11.5, weight: .medium))
+            signInButton
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(10).flyoutSection()
     }
@@ -229,8 +226,6 @@ struct MusicPane: View {
                       "\(app) no responde. Espera a que termine de abrirse o reinícialo.")
         case .noControl:
             return tx("Use the playback controls in \(app) and try again.", "Usa los controles de reproducción en \(app) y vuelve a intentarlo.")
-        case .spotifyMissing:
-            return tx("Install Spotify to play music from Cala.", "Instala Spotify para reproducir música desde Cala.")
         case .playerLoadFailed:
             return tx("Show the player to reload YouTube Music.", "Muestra el reproductor para volver a cargar YouTube Music.")
         case .readFailed:

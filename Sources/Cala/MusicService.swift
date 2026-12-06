@@ -1,6 +1,11 @@
 import AppKit
 import Combine
 
+extension Notification.Name {
+    /// The sign-in panel confirmed the session, or the player was asked for while signed in: open the full player.
+    static let musicOpenPlayer = Notification.Name("local.cala.musicOpenPlayer")
+}
+
 @MainActor
 final class MusicService: ObservableObject {
     static let shared = MusicService()
@@ -26,7 +31,6 @@ final class MusicService: ObservableObject {
 
         init(_ config: Config) {
             var outside = Set<MusicSource>()
-            if config.musicSpotifyEnabled { outside.insert(.spotify) }
             if config.musicYouTubeEnabled { outside.insert(.youtubeMusic) }
             external = outside
             embedded = config.musicEmbeddedEnabled
@@ -67,9 +71,6 @@ final class MusicService: ObservableObject {
     private var nextPoll: TimeInterval = 0
     private var nextWebPoll: TimeInterval = 0
     private var webRefreshing = false
-    /// Hides the window of a Spotify that Cala launched while it loads.
-    private var concealment: MusicSpotifyConcealment?
-    private var concealmentID: UUID?
 
     func start(store: ConfigStore) {
         guard cancellation == nil else { return }
@@ -77,6 +78,7 @@ final class MusicService: ObservableObject {
         settings = Settings(store.config)
         cancellation = ModuleCancellation()
         webPlayer.onChange = { [weak self] in self?.embeddedChanged() }
+        webPlayer.onOpenPlayer = { NotificationCenter.default.post(name: .musicOpenPlayer, object: nil) }
         prepareEmbeddedIfReady()
         syncApps()
         configObserver = store.$config.map(Settings.init).removeDuplicates().dropFirst()
@@ -100,6 +102,7 @@ final class MusicService: ObservableObject {
         workspaceObservers.forEach { workspace.notificationCenter.removeObserver($0) }
         workspaceObservers = []
         webPlayer.onChange = nil
+        webPlayer.onOpenPlayer = nil
         webPlayer.release()
         apps = [:]
         externalPlayers = []
@@ -111,8 +114,6 @@ final class MusicService: ObservableObject {
         discovering.removeAll()
         nextPoll = 0
         nextWebPoll = 0
-        concealment = nil
-        concealmentID = nil
         selection.select(nil)
         publish()
     }
@@ -166,7 +167,7 @@ final class MusicService: ObservableObject {
         }
         if apps != previous {
             discovering.formIntersection(apps.keys)
-            for (app, pid) in apps where app != .spotify && previous[app] != pid {
+            for (app, pid) in apps where previous[app] != pid {
                 discovering.insert(app)
             }
             nextPoll = 0
@@ -229,14 +230,14 @@ final class MusicService: ObservableObject {
         publish()
     }
 
-    func showEmbedded() {
+    func showEmbedded(forceSignIn: Bool = false) {
         guard let store, store.config.musicEmbeddedEnabled != false else { return }
         if store.config.musicEmbeddedEnabled == nil {
             store.config.musicEmbeddedEnabled = true
             apply(Settings(store.config))
         }
         actionIssue = nil
-        webPlayer.show()
+        webPlayer.show(forceSignIn: forceSignIn)
         publish()
     }
 
@@ -246,77 +247,6 @@ final class MusicService: ObservableObject {
             perform(.play, on: .embedded)
         } else {
             showEmbedded()
-        }
-    }
-
-    func playSpotify() {
-        guard let cancellation else { return }
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: MusicApp.spotify.rawValue)
-            .first { !$0.isTerminated }
-        let policy = MusicSpotifyStartup.decide(playRequested: true, enabled: settings.external.contains(.spotify),
-                                               running: running != nil)
-        guard policy != .ignore, let id = beginAction(source: .spotify) else { return }
-        if let running, policy == .useRunningApp {
-            sendSpotifyPlay(running.processIdentifier, launched: false, id: id, cancel: cancellation)
-            return
-        }
-        guard let url = workspace.urlForApplication(withBundleIdentifier: MusicApp.spotify.rawValue) else {
-            finish(id, app: .spotify, failure: .spotifyMissing)
-            return
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.hides = true
-        configuration.addsToRecentItems = false
-        concealment = nil
-        concealmentID = nil
-        Task { [weak self] in
-            guard let self, self.actionID == id, !cancellation.isCancelled else { return }
-            do {
-                let app = try await self.workspace.openApplication(at: url, configuration: configuration)
-                guard self.actionID == id, !cancellation.isCancelled else { return }
-                self.keepHidden(app, cancel: cancellation)
-                self.syncApps()
-                self.sendSpotifyPlay(app.processIdentifier, launched: true, id: id, cancel: cancellation)
-            } catch {
-                self.finish(id, app: .spotify, failure: .unavailable)
-            }
-        }
-    }
-
-    /// Spotify ignores the hidden launch option and shows its window once it has loaded. Hide that first window;
-    /// hiding also hands focus back to the app the user was in. Stops when this startup is cancelled, when the
-    /// user brings Spotify forward, or shortly after the startup ends.
-    private func keepHidden(_ app: NSRunningApplication, cancel: ModuleCancellation) {
-        let id = UUID()
-        concealment = MusicSpotifyConcealment(start: ProcessInfo.processInfo.systemUptime)
-        concealmentID = id
-        Task { [weak self] in
-            while let self, self.concealmentID == id {
-                let cancelled = cancel.isCancelled || app.isTerminated || !self.settings.external.contains(.spotify)
-                guard var concealment = self.concealment else { return }
-                let step = concealment.step(hidden: app.isHidden, active: app.isActive, cancelled: cancelled,
-                                            now: ProcessInfo.processInfo.systemUptime)
-                if step == .stop {
-                    self.concealment = nil
-                    self.concealmentID = nil
-                    return
-                }
-                self.concealment = concealment
-                if step == .hide { app.hide() }
-                try? await Task.sleep(nanoseconds: UInt64(MusicSpotifyConcealment.interval * 1_000_000_000))
-            }
-        }
-    }
-
-    private func sendSpotifyPlay(_ pid: pid_t, launched: Bool, id: UUID, cancel: ModuleCancellation) {
-        queue.async { [weak self] in
-            let result = Result { try MusicAutomation.startSpotify(pid: pid, launched: launched, cancel: cancel) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if launched { self.concealment?.startupEnded(at: ProcessInfo.processInfo.systemUptime) }
-                self.finish(id, app: .spotify, failure: Self.failure(of: result))
-            }
         }
     }
 
@@ -346,7 +276,6 @@ final class MusicService: ObservableObject {
             }
             return
         }
-        if action == .reveal, endpoint.application?.app == .spotify { concealment = nil; concealmentID = nil }
         guard let target = endpoint.application, isRunning(endpoint), let id = beginAction(source: target.app.source) else { return }
         queue.async { [weak self] in
             let result = Result { try MusicAutomation.perform(action, on: endpoint, cancel: cancellation) }
@@ -388,7 +317,6 @@ final class MusicService: ObservableObject {
         var players = externalPlayers
         var enabled = settings.external
         var available = Set(players.map(\.source))
-        if enabled.contains(.spotify) { available.insert(.spotify) }
         let embeddedState = webPlayer.state
         let observedSession = embeddedState?.session ?? .unknown
         let session = observedSession == .unknown && settings.signedIn ? .signedIn : observedSession

@@ -2,26 +2,6 @@ import AppKit
 
 enum MusicAction: Sendable {
     case previous, play, toggle, next, reveal
-
-    fileprivate var spotifyCommand: String? {
-        // previous track, play, playpause and next track in Spotify.sdef.
-        switch self {
-        case .previous: "Prev"
-        case .play: "Play"
-        case .toggle: "PlPs"
-        case .next: "Next"
-        case .reveal: nil
-        }
-    }
-
-    /// Showing Spotify is a plain activation. Every other action sends Apple Events to the player.
-    func needsAppleEvents(on endpoint: MusicEndpoint) -> Bool {
-        switch endpoint {
-        case .embedded: false
-        case .spotify: self != .reveal
-        case .browser: true
-        }
-    }
 }
 
 /// Sends the scripting dictionary commands as Apple Events from Cala's own process, addressed by PID.
@@ -44,23 +24,17 @@ enum MusicAutomation {
                 // The scan shares the serial queue with controls, so each app gets one bounded budget.
                 let budget = MusicEventBudget(deadline: Date().addingTimeInterval(scanBudget))
                 let target = try MusicEventTarget(app: app, pid: pid, cancel: cancel, budget: budget)
-                switch app {
-                case .spotify:
-                    players.append(MusicPlayer(endpoint: .spotify(pid: pid), reading: try spotifyReading(target)))
-                    successfulApps.insert(app)
-                case .chrome, .brave:
-                    let rows = try browserTabs(target)
-                    successfulApps.insert(app)
-                    for row in rows {
-                        guard let reading = MusicOutput.youtube(row.payload) else {
-                            if !issues.contains(where: { $0.app == app }) {
-                                issues.append(MusicIssue(app: app, failure: .readFailed))
-                            }
-                            continue
+                let rows = try browserTabs(target)
+                successfulApps.insert(app)
+                for row in rows {
+                    guard let reading = MusicOutput.youtube(row.payload) else {
+                        if !issues.contains(where: { $0.app == app }) {
+                            issues.append(MusicIssue(app: app, failure: .readFailed))
                         }
-                        let endpoint = MusicEndpoint.browser(app: app, pid: pid, window: row.window, tab: row.tab)
-                        players.append(MusicPlayer(endpoint: endpoint, reading: reading))
+                        continue
                     }
+                    let endpoint = MusicEndpoint.browser(app: app, pid: pid, window: row.window, tab: row.tab)
+                    players.append(MusicPlayer(endpoint: endpoint, reading: reading))
                 }
                 MusicEventLog.recover(app)
             } catch {
@@ -75,21 +49,11 @@ enum MusicAutomation {
 
     static func perform(_ action: MusicAction, on endpoint: MusicEndpoint, cancel: ModuleCancellation) throws {
         guard let application = endpoint.application else { return }
-        guard action.needsAppleEvents(on: endpoint) else {
-            // Showing Spotify only activates it, which MusicService does after this returns. No Automation needed.
-            guard !cancel.isCancelled, running(application.app, pid: application.pid) != nil else {
-                throw MusicFailure.unavailable
-            }
-            return
-        }
         do {
             let target = try MusicEventTarget(app: application.app, pid: application.pid, cancel: cancel)
             switch endpoint {
             case .embedded:
                 return
-            case .spotify:
-                guard let command = action.spotifyCommand else { return }
-                try target.send("spfy", command)
             case let .browser(_, _, window, tab):
                 guard let (windowObject, tabObject) = try browserTab(target, window: window, tab: tab) else {
                     throw MusicFailure.unavailable
@@ -116,81 +80,10 @@ enum MusicAutomation {
         }
     }
 
-    /// Waits for a Spotify that may still be starting, then sends Play until the player reports playback.
-    static func startSpotify(pid: pid_t, launched: Bool, cancel: ModuleCancellation) throws {
-        var run = MusicSpotifyStartup.Run(launched: launched)
-        while true {
-            guard !cancel.isCancelled, running(.spotify, pid: pid) != nil else { throw MusicFailure.unavailable }
-            let started = Date()
-            var consent: TimeInterval = 0
-            let reading: Result<MusicPlayback, MusicFailure>
-            var target: MusicEventTarget?
-            do {
-                // The consent prompt blocks here until the user answers; that wait is not Spotify's startup.
-                let candidate = try MusicEventTarget(app: .spotify, pid: pid, cancel: cancel)
-                consent = Date().timeIntervalSince(started)
-                target = candidate
-                reading = .success(try spotifyPlayback(candidate, timeout: 1))
-            } catch {
-                if target == nil { consent = Date().timeIntervalSince(started) }
-                MusicEventLog.failed(.spotify, "startup", error: error)
-                reading = .failure(MusicEventError.failure(error, app: .spotify))
-            }
-            run.advance(by: Date().timeIntervalSince(started), consent: consent)
-            switch run.next(after: reading) {
-            case .done:
-                return
-            case let .fail(failure):
-                throw failure
-            case .sendPlay:
-                let sent = Date()
-                do {
-                    try target?.send("spfy", "Play", timeout: 1)
-                    run.play(failed: nil)
-                } catch {
-                    MusicEventLog.failed(.spotify, "startup play", error: error)
-                    let failure = MusicEventError.failure(error, app: .spotify)
-                    if failure == .automationDenied { throw failure }
-                    run.play(failed: failure)
-                }
-                run.advance(by: Date().timeIntervalSince(sent))
-            case .wait:
-                break
-            }
-            Thread.sleep(forTimeInterval: MusicSpotifyStartup.retryInterval)
-            run.advance(by: MusicSpotifyStartup.retryInterval)
-        }
-    }
-
     static func running(_ app: MusicApp, pid: pid_t) -> NSRunningApplication? {
         guard let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
               running.bundleIdentifier == app.rawValue else { return nil }
         return running
-    }
-
-    // MARK: Spotify
-
-    private static func spotifyPlayback(_ target: MusicEventTarget, timeout: TimeInterval = 2) throws -> MusicPlayback {
-        let state = try target.get("pPlS", of: .null(), timeout: timeout)
-        return MusicOutput.spotifyPlayback(state?.enumCodeValue ?? 0)
-    }
-
-    private static func spotifyReading(_ target: MusicEventTarget) throws -> MusicReading {
-        let playback = try spotifyPlayback(target)
-        let track = MusicEventTarget.property("pTrk", of: .null())
-        let title: String
-        do {
-            title = MusicEventTarget.text(try target.get("pnam", of: track))
-        } catch let error as MusicEventError where error.isMissingObject {
-            return MusicReading(playback: playback, track: nil)
-        }
-        if title.isEmpty { return MusicReading(playback: playback, track: nil) }
-        let artist = MusicEventTarget.text(try target.get("pArt", of: track))
-        let artwork = MusicEventTarget.text(try target.get("aUrl", of: track))
-        let duration = try target.get("pDur", of: track)?.doubleValue
-        let position = try target.get("pPos", of: .null())?.doubleValue
-        return MusicOutput.spotify(playback, title: title, artist: artist, artwork: artwork,
-                                   durationMS: duration, position: position)
     }
 
     // MARK: Browsers

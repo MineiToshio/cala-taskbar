@@ -242,7 +242,9 @@ struct MusicYouTubePane: View {
                         connectionMisses = 0
                         client.recover()
                     }
-                    actionLink(tx("Show YouTube Music window", "Mostrar ventana de YouTube Music"), action: signIn)
+                    if snapshot.session != .signedIn {
+                        actionLink(tx("Open sign-in", "Abrir inicio de sesión"), action: signIn)
+                    }
                 }
             } else {
                 loadingLine

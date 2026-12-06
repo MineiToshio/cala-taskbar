@@ -1,10 +1,12 @@
 import AppKit
 import WebKit
 
+/// Owns the one persistent YouTube Music web view. Its only visible surface is the sign-in panel; once the session
+/// is confirmed the panel goes away, the web view stays alive in it and the full player takes over.
 @MainActor
-final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+final class MusicWebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var webView: WKWebView?
-    private var window: NSWindow?
+    private var login: MusicLoginPanel?
     private var navigation: WKNavigation?
     private(set) var navigationFailed = false
     private(set) var revision = 0
@@ -12,6 +14,8 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
     private(set) var state: MusicWebReading?
     private(set) var failure: MusicFailure?
     var onChange: (() -> Void)?
+    /// Asked to show the player while a session exists, or right after a sign-in succeeds.
+    var onOpenPlayer: (() -> Void)?
     var isPrepared: Bool { webView != nil }
 
     func prepare() {
@@ -24,17 +28,8 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         view.navigationDelegate = self
         view.uiDelegate = self
 
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 500),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.title = MusicSource.youtubeMusicCala.title
-        window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 460, height: 360)
-        window.contentView = view
-        window.delegate = self
-        window.center()
         self.webView = view
-        self.window = window
+        login = MusicLoginPanel(webView: view)
         navigation = view.load(URLRequest(url: MusicWebPolicy.home))
     }
 
@@ -45,31 +40,38 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         }
     }
 
-    func show() {
+    var isLoginVisible: Bool { login?.isVisible == true }
+
+    /// Shows the sign-in panel until the session is confirmed, then the full player instead. `forceSignIn` is for a
+    /// session the site rejected while the page still looks signed in: the page reloads and its answer decides.
+    func show(anchor: CGRect? = nil, forceSignIn: Bool = false) {
         recover()
-        window?.deminiaturize(nil)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if forceSignIn, state?.session == .signedIn, let view = webView {
+            update(MusicWebReading(session: .unknown, reading: MusicReading(playback: .stopped, track: nil), hasQueue: nil))
+            navigation = view.load(URLRequest(url: MusicWebPolicy.home))
+        }
+        switch MusicLoginPolicy.presentation(session: state?.session ?? .unknown) {
+        case .fullPlayer: onOpenPlayer?()
+        case .loginPanel: login?.present(anchor: anchor ?? MusicLoginPanel.widgetFrame())
+        }
     }
+
+    /// Closing the panel never stops the web view or its audio.
+    func hideLogin() { login?.orderOut(nil) }
 
     func release() {
         let view = webView
         webView = nil
         navigation = nil
-        window?.orderOut(nil)
-        window?.contentView = nil
-        window = nil
+        login?.orderOut(nil)
+        login?.detachWebView()
+        login = nil
         view?.stopLoading()
         youtube.invalidate()
         state = nil
         failure = nil
         navigationFailed = false
         revision += 1
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
-        return false
     }
 
     @discardableResult
@@ -190,6 +192,13 @@ final class MusicWebPlayer: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
     }
 
     private func update(_ reading: MusicWebReading?, clearsLoadFailure: Bool = false) {
+        let loginCompleted = MusicLoginPolicy.completes(session: reading?.session ?? .unknown, panelVisible: isLoginVisible)
+        defer {
+            if loginCompleted {
+                hideLogin()
+                onOpenPlayer?()
+            }
+        }
         let recovered = clearsLoadFailure && failure != nil
         if recovered { failure = nil }
         guard reading != state || recovered else { return }

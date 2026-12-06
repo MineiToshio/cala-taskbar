@@ -5,10 +5,6 @@ struct MusicSettingsPane: View {
 
     var body: some View {
         Card {
-            SettingRow(title: MusicSource.spotify.title) {
-                Toggle(MusicSource.spotify.title, isOn: $store.config.musicSpotifyEnabled).labelsHidden()
-            }
-            RowDivider()
             SettingRow(title: MusicSource.youtubeMusicCala.title) {
                 Toggle(MusicSource.youtubeMusicCala.title, isOn: Binding(
                     get: { store.config.musicEmbeddedEnabled == true },

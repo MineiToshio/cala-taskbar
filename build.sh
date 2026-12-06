@@ -193,7 +193,7 @@ $keys_plist
 $google_plist
 $update_test_plist
 <key>NSScreenCaptureUsageDescription</key><string>Cala draws thumbnails of your windows when you hover over an app. Your screen is never recorded or sent.</string>
-<key>NSAppleEventsUsageDescription</key><string>Cala asks Finder to count and empty the Trash, and to restart your Mac, only when you ask it to. When Music is enabled, Cala reads and controls playback in Spotify and in Chrome or Brave for YouTube Music.</string>
+<key>NSAppleEventsUsageDescription</key><string>Cala asks Finder to count and empty the Trash, and to restart your Mac, only when you ask it to. When Music is enabled, Cala reads and controls playback in YouTube Music tabs in Chrome or Brave.</string>
 <key>NSCalendarsFullAccessUsageDescription</key><string>Cala shows your upcoming events in the clock panel and a Join button before video calls. Events stay on this Mac.</string>
 <key>NSCalendarsUsageDescription</key><string>Cala shows your upcoming events in the clock panel. Events stay on this Mac.</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Cala lists and connects your paired Bluetooth devices from the tray.</string>

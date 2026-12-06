@@ -542,6 +542,8 @@ final class FlyoutController {
             return PopupSurface.contains(point, in: panel.frame) ? .inPanel : .elsewhere
         }
         guard let window else { return .elsewhere }
+        // The YouTube Music sign-in panel hangs from this panel: using it keeps the widget open behind it.
+        if window is MusicLoginPanel { return .inPanel }
         // A popover opened from the panel (the task date picker) counts as part of the panel.
         if window.parent === panel || String(describing: type(of: window)).contains("Popover") { return .inPanel }
         // Bars and hover thumbnails handle their own presses, including a second click on the opener.

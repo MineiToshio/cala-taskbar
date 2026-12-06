@@ -11,6 +11,7 @@ final class TrayModule: CalaModule {
     private var runID: UUID?
     private var wakeObserver: NSObjectProtocol?
     private var placeObserver: AnyCancellable?
+    private var musicPlayerObserver: NSObjectProtocol?
     /// The services running now; `reconcile` keeps it equal to `TrayServicePlan.wanted` for the shown items.
     private(set) var services = Set<TrayService>()
     private var lastTray = Date.distantPast
@@ -39,6 +40,9 @@ final class TrayModule: CalaModule {
                 self.reconcile(shown)
             }
         reconcile(Self.shownItems(store.config))
+        musicPlayerObserver = NotificationCenter.default.addObserver(forName: .musicOpenPlayer, object: nil, queue: .main) { [weak self] _ in
+            self?.openMusicPlayer()
+        }
     }
 
     func stop() {
@@ -47,6 +51,8 @@ final class TrayModule: CalaModule {
         runID = nil
         placeObserver?.cancel()
         placeObserver = nil
+        if let musicPlayerObserver { NotificationCenter.default.removeObserver(musicPlayerObserver) }
+        musicPlayerObserver = nil
         Users.cancelSwitch()
         flyout?.stop()
         flyout = nil
@@ -208,6 +214,18 @@ final class TrayModule: CalaModule {
     func openSystemPanel() {
         guard isRunning, services.contains(.system), let controller = bar.controller, let first = controller.bars.first else { return }
         click(traySystem, bar: first, controller: controller)
+    }
+
+    /// Opens the Music panel on its full player: after a sign-in succeeds, or when the player is asked for while signed in.
+    func openMusicPlayer() {
+        guard isRunning, services.contains(.music), let controller = bar.controller else { return }
+        if let flyout, flyout.isVisible, flyout.kind == trayMusic {
+            flyout.fm.musicPlayerOpen = true
+            return
+        }
+        guard let target = controller.flyoutBar ?? controller.bars.first else { return }
+        click(trayMusic, bar: target, controller: controller)
+        flyout?.fm.musicPlayerOpen = flyout?.isVisible == true && flyout?.kind == trayMusic
     }
 
     /// Whether a service runs now (callers outside the tray, e.g. the Cleanup window's disk rescan).
