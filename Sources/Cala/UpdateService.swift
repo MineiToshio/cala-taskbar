@@ -713,7 +713,7 @@ final class UpdateService: ObservableObject {
                     autoAllowed: self.autoAllowed(restart.manifest, site: site, presenting: presenting))
                 if case .deferred(let reason) = decision { self.state = .pendingRestart(reason.rawValue); return }
                 self.restartRetryAfter = Date().addingTimeInterval(5)
-                NSApp.terminate(nil)
+                Relaunch.quitForUpdate()
             }
         }
     }

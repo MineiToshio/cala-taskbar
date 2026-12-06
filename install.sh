@@ -283,6 +283,12 @@ PUBLISH
 publish
 
 # The new bundle is on disk. Wait for the running copy to quit before opening it.
+# The marker tells the quitting copy to keep the native Dock hidden: the new copy hides it again at once, and giving it
+# back in between restarts the Dock twice, which shows it for a moment each time.
+relaunch_marker="$HOME/Library/Application Support/Cala/relaunch-pending"
+if [[ -d ${relaunch_marker:h} && ! -L $relaunch_marker ]]; then
+  : > "$relaunch_marker" 2>/dev/null || true
+fi
 launchctl bootout "gui/$uid/local.mactaskbar" 2>/dev/null || true
 launchctl bootout "gui/$uid/local.cala" 2>/dev/null || true
 pkill -u "$uid" -x MacTaskbar || true
@@ -292,6 +298,7 @@ for _ in {1..50}; do
   sleep 0.1
 done
 if pgrep -u "$uid" -x Cala >/dev/null; then
+  rm -f "$relaunch_marker"
   print -u2 "The new bundle is installed at $DEST. The previous Cala did not quit within 5 s. Quit it from its menu before running the command below."
   print -u2 "La nueva versión está instalada en $DEST. La Cala anterior no se cerró en 5 s. Ciérrala desde su menú antes de ejecutar el comando de abajo."
   print -u2 "  open $DEST"
