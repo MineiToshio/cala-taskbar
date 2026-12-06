@@ -10,6 +10,13 @@ final class VercelTabStore: ObservableObject {
         var attemptedAt = Date.distantPast
     }
 
+    struct BillingRead {
+        var summary: VercelBilling.Summary?
+        var problem: VercelBilling.Problem?
+        var loading = false
+        var attemptedAt = Date.distantPast
+    }
+
     @Published private(set) var hasToken = false
     @Published private(set) var tokenRevision = 0
     @Published private(set) var directory: VercelCore.Directory?
@@ -18,11 +25,13 @@ final class VercelTabStore: ObservableObject {
     @Published private(set) var refreshing = false
     @Published private(set) var rateLimit: VercelCore.RateLimit?
     @Published private(set) var details: [String: DetailRead] = [:]
+    @Published private(set) var billing: [String: BillingRead] = [:]
 
     private let freshness: TimeInterval = 120
     private var lastAttempt = Date.distantPast
     private var directoryTask: Task<Void, Never>?
     private var detailTasks: [String: Task<Void, Never>] = [:]
+    private var billingTasks: [String: Task<Void, Never>] = [:]
 
     func setTokenPresence(_ stored: Bool) {
         if stored != hasToken { reset(hasToken: stored) }
@@ -34,6 +43,7 @@ final class VercelTabStore: ObservableObject {
         for task in detailTasks.values { task.cancel() }
         detailTasks.removeAll()
         details.removeAll()
+        retainBilling(for: [])
         directory = nil
         directoryProblem = nil
         rateLimit = nil
@@ -50,8 +60,11 @@ final class VercelTabStore: ObservableObject {
 
     func refresh(force: Bool = false, projectID: String? = nil) {
         let now = Date()
-        guard canRead(at: now), directoryTask == nil,
-              force || now.timeIntervalSince(lastAttempt) >= freshness else { return }
+        guard canRead(at: now), directoryTask == nil else { return }
+        guard force || now.timeIntervalSince(lastAttempt) >= freshness else {
+            refreshBilling(force: false)
+            return
+        }
         lastAttempt = now
         refreshing = true
         rateLimit = nil
@@ -64,6 +77,7 @@ final class VercelTabStore: ObservableObject {
                     for task in detailTasks.values { task.cancel() }
                     detailTasks.removeAll()
                     details.removeAll()
+                    retainBilling(for: [])
                 }
                 directory = value
                 directoryProblem = issue
@@ -86,14 +100,55 @@ final class VercelTabStore: ObservableObject {
                         for task in detailTasks.values { task.cancel() }
                         detailTasks.removeAll()
                         details.removeAll()
+                        retainBilling(for: [])
                     }
                 }
             }
             refreshing = false
             directoryTask = nil
+            refreshBilling(force: force)
             if let projectID, let group = directory?.groups.first(where: { $0.projects.contains { $0.id == projectID } }),
                let project = group.projects.first(where: { $0.id == projectID }) {
                 loadDetail(project, teamID: group.teamID, force: true)
+            }
+        }
+    }
+
+    private func retainBilling(for teamIDs: Set<String>) {
+        for id in Array(billingTasks.keys) where !teamIDs.contains(id) {
+            billingTasks.removeValue(forKey: id)?.cancel()
+        }
+        if billing.keys.contains(where: { !teamIDs.contains($0) }) {
+            billing = billing.filter { teamIDs.contains($0.key) }
+        }
+    }
+
+    private func refreshBilling(force: Bool) {
+        let teamIDs = Set(directory?.groups.compactMap(\.billingTeamID) ?? [])
+        retainBilling(for: teamIDs)
+        let now = Date()
+        guard canRead(at: now) else { return }
+        for id in teamIDs where billingTasks[id] == nil {
+            var read = billing[id] ?? BillingRead()
+            guard VercelBilling.canRefresh(lastAttempt: read.attemptedAt, retryAt: read.problem?.retryAt,
+                                           now: now, force: force) else { continue }
+            read.attemptedAt = now
+            read.loading = true
+            billing[id] = read
+            billingTasks[id] = Task {
+                do {
+                    let summary = try await ProjectsFetch.vercelBilling(teamID: id, now: now)
+                    guard !Task.isCancelled else { return }
+                    read.summary = summary
+                    read.problem = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    read.summary = nil
+                    read.problem = (error as? VercelBilling.Problem) ?? .request(ProjectsProblem(error))
+                }
+                read.loading = false
+                billing[id] = read
+                billingTasks.removeValue(forKey: id)
             }
         }
     }
@@ -134,6 +189,22 @@ final class VercelTabStore: ObservableObject {
 
 extension ProjectsFetch {
     private struct VercelUserResponse: Decodable { let user: VercelCore.Account }
+
+    static func vercelBilling(teamID: String, now: Date) async throws -> VercelBilling.Summary {
+        let (data, _) = try await request(host: "api.vercel.com", path: "/v1/billing/charges",
+                                          query: VercelBilling.query(teamID: teamID, now: now),
+                                          token: vercelTabToken(), accept: "application/x-ndjson") { body, http in
+            if http.statusCode == 403,
+               VercelCore.requestProblem(status: http.statusCode, retryAfter: nil, reset: nil, body: body)
+                as? ProjectsProblem == .invalidToken {
+                return VercelBilling.Problem.unauthorized
+            }
+            return VercelBilling.responseProblem(status: http.statusCode,
+                                                 retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+        }
+        try Task.checkCancellation()
+        return try VercelBilling.summarize(data, now: now)
+    }
 
     static func vercelDirectory(previous: VercelCore.Directory?) async throws
         -> (VercelCore.Directory, ProjectsProblem?) {

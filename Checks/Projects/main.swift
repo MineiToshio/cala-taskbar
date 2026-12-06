@@ -1074,3 +1074,100 @@ expect("Vercel 403 distinguishes an invalid token from denied access",
        VercelCore.requestProblem(status: 403, retryAfter: nil, reset: nil,
           body: Data(#"{"error":{"invalidToken":true}}"#.utf8)) as? ProjectsProblem == .invalidToken
        && VercelCore.requestProblem(status: 403, retryAfter: nil, reset: nil, body: Data()) as? ProjectsProblem == .accessDenied)
+
+let billingISO = ISO8601DateFormatter()
+let billingNow = billingISO.date(from: "2026-12-06T20:00:00Z")!
+let billingQuery = Dictionary(uniqueKeysWithValues: VercelBilling.query(teamID: "team_pro", now: billingNow).map { ($0.name, $0.value) })
+let summerBillingQuery = VercelBilling.query(teamID: "team_pro", now: billingISO.date(from: "2026-07-05T19:00:00Z")!)
+expect("Vercel Billing fetches 35 Pacific calendar days through now in UTC, across daylight-saving changes",
+       billingQuery["teamId"] == "team_pro" && billingQuery["from"] == "2026-11-01T07:00:00Z"
+       && billingQuery["to"] == "2026-12-06T20:00:00Z"
+       && summerBillingQuery.first(where: { $0.name == "from" })?.value == "2026-05-31T07:00:00Z")
+let proBillingGroup = VercelCore.Group(teamID: "team_pro", slug: "pro", name: nil, plan: "pro", projects: [])
+let hobbyBillingGroup = VercelCore.Group(teamID: "team_hobby", slug: "hobby", name: nil, plan: "hobby", projects: [])
+let enterpriseBillingGroup = VercelCore.Group(teamID: "team_ent", slug: nil, name: nil, plan: "enterprise", projects: [])
+let personalBillingGroup = VercelCore.Group(teamID: nil, slug: nil, name: nil, plan: "pro", projects: [])
+expect("Vercel Billing only reads identified Pro teams",
+       proBillingGroup.billingTeamID == "team_pro" && hobbyBillingGroup.billingTeamID == nil
+       && enterpriseBillingGroup.billingTeamID == nil && personalBillingGroup.billingTeamID == nil)
+
+func focusCharge(_ service: String, _ cost: Any, category: String = "Usage", quantity: Any? = nil,
+                 unit: String? = nil, start: String = "2026-11-20T08:00:00Z", end: String = "2026-12-20T08:00:00Z",
+                 through: String = "2026-12-04T08:00:00Z", currency: String? = "USD") throws -> Data {
+    var row: [String: Any] = [
+        "ServiceName": service, "ChargeCategory": category, "EffectiveCost": cost,
+        "BillingPeriodStart": start, "BillingPeriodEnd": end, "ChargePeriodEnd": through,
+        "BilledCost": 0, "ListCost": 123, "Tags": ["ProjectId": "fixture", "ProjectName": "Cala"]
+    ]
+    row["ConsumedQuantity"] = quantity
+    row["ConsumedUnit"] = unit
+    row["BillingCurrency"] = currency
+    return try JSONSerialization.data(withJSONObject: row)
+}
+
+let historicalFocusCharge = try focusCharge("Transfer", 998, start: "2026-10-20T07:00:00Z",
+                                             end: "2026-11-20T08:00:00Z", through: "2026-11-12T08:00:00Z")
+let currentFocusCharges = try [
+    focusCharge("Transfer", "17.25", quantity: 10, unit: "GB"),
+    historicalFocusCharge,
+    focusCharge("Transfer", 7.75, quantity: "20.5", unit: "GB"),
+    focusCharge("Functions", "2.50", quantity: "4.5", unit: "hours"),
+    focusCharge("Functions", 1, quantity: 850, unit: "requests"),
+    focusCharge("Edge", NSDecimalNumber(string: "0.9"), quantity: 1500, unit: "requests"),
+    focusCharge("Images", 0.5), focusCharge("Logs", 0.25), focusCharge("Cache", "0.1"),
+    focusCharge("Seats", 20, category: "Purchase"),
+    focusCharge("Tax", "5.00", category: "Tax", through: "2026-12-05T08:00:00.000Z"),
+    focusCharge("Correction", 3, category: "Adjustment"),
+    focusCharge("Credit", "-3.25", category: "Credit"),
+    focusCharge("Credit", -2, category: "Credit")
+]
+let focusJSONL = Data(currentFocusCharges.flatMap { $0 + Data("\r\n".utf8) } + Data("  \r\n".utf8))
+let focusSummary = try VercelBilling.summarize(focusJSONL, now: billingNow)
+expect("Vercel Billing identifies the newest shifted cycle and uses the latest charge period end",
+       focusSummary.cycleStart == billingISO.date(from: "2026-11-20T08:00:00Z")
+       && focusSummary.cycleEnd == billingISO.date(from: "2026-12-20T08:00:00Z")
+       && focusSummary.dataThrough == billingISO.date(from: "2026-12-05T08:00:00Z"))
+expect("Vercel Billing sums only effective usage cost and displays signed credits separately",
+       focusSummary.spent == Decimal(string: "30.25") && focusSummary.currency == "USD"
+       && focusSummary.appliedCredits == Decimal(string: "-5.25")
+       && focusSummary.remaining == 0 && focusSummary.overage == Decimal(string: "10.25")
+       && focusSummary.creditProgress == 1)
+expect("Vercel Billing ranks the top five services and combines quantities only with matching units",
+       focusSummary.services.map(\.name) == ["Transfer", "Functions", "Edge", "Images", "Logs"]
+       && focusSummary.services[0].cost == 25 && focusSummary.services[0].quantities.first?.amount == Decimal(string: "30.5")
+       && focusSummary.services[1].cost == Decimal(string: "3.5")
+       && focusSummary.services[1].quantities.map(\.unit) == ["hours", "requests"]
+       && focusSummary.services[1].quantities.map(\.amount) == [Decimal(string: "4.5")!, 850])
+
+let underCredit = try VercelBilling.summarize(focusCharge("Transfer", "2.5", currency: nil), now: billingNow)
+let foreignCurrency = try VercelBilling.summarize(focusCharge("Transfer", 2.5, currency: "EUR"), now: billingNow)
+expect("Vercel Billing defaults to USD and compares only matching currencies with the included credit",
+       underCredit.currency == "USD" && underCredit.appliedCredits == nil && underCredit.spent == Decimal(string: "2.5")
+       && underCredit.remaining == Decimal(string: "17.5") && underCredit.overage == 0 && underCredit.creditProgress == 0.125
+       && foreignCurrency.currency == "EUR" && foreignCurrency.spent == Decimal(string: "2.5")
+       && foreignCurrency.remaining == nil && foreignCurrency.overage == nil && foreignCurrency.creditProgress == nil)
+
+func focusProblem(_ body: Data) -> VercelBilling.Problem? {
+    do { _ = try VercelBilling.summarize(body, now: billingNow); return nil }
+    catch { return error as? VercelBilling.Problem }
+}
+let malformedFocusCharge = try focusCharge("Transfer", "5.5 invalid")
+let mixedFocusCharges = try focusCharge("Transfer", 3, currency: "EUR") + Data("\n".utf8) + focusCharge("Edge", 2)
+expect("Vercel Billing reports empty, stale, malformed and mixed-currency data without estimating amounts",
+       focusProblem(Data(" \r\n".utf8)) == .noData && focusProblem(historicalFocusCharge) == .noData
+       && focusProblem(malformedFocusCharge) == .malformed && focusProblem(mixedFocusCharges) == .mixedCurrencies)
+
+let focusRetry = billingNow.addingTimeInterval(45)
+expect("Vercel Billing maps permission and lookup errors and honors both forms of Retry-After on 503",
+       VercelBilling.responseProblem(status: 401, retryAfter: nil) == .unauthorized
+       && VercelBilling.responseProblem(status: 403, retryAfter: nil) == .forbidden
+       && VercelBilling.responseProblem(status: 404, retryAfter: nil) == .notFound
+       && VercelBilling.responseProblem(status: 503, retryAfter: nil) == .unavailable(retryAt: nil)
+       && VercelBilling.responseProblem(status: 503, retryAfter: "45", now: billingNow) == .unavailable(retryAt: focusRetry)
+       && VercelBilling.responseProblem(status: 503, retryAfter: "Sun, 06 Dec 2026 20:00:45 GMT",
+                                        now: billingNow) == .unavailable(retryAt: focusRetry))
+expect("Vercel Billing caches reads for 15 minutes and manual refresh honors server backoff",
+       !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: nil, now: billingNow.addingTimeInterval(899), force: false)
+       && VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: nil, now: billingNow.addingTimeInterval(900), force: false)
+       && VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: nil, now: billingNow, force: true)
+       && !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusRetry, now: billingNow, force: true))

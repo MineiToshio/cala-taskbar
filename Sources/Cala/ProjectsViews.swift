@@ -898,7 +898,7 @@ private extension ProjectsPane {
             vercelWarning(vercelProblem(issue))
         }
         if let directory = vercel.directory {
-            vercelAccount(directory)
+            vercelAccount(directory, now: now)
             if directory.groups.allSatisfy({ $0.projects.isEmpty }), vercel.directoryProblem == nil {
                 Text(tx("There are no projects in this account", "No hay proyectos en esta cuenta"))
                     .font(.system(size: 12)).flyoutSecondary().padding(8)
@@ -915,26 +915,141 @@ private extension ProjectsPane {
         }
     }
 
-    func vercelAccount(_ directory: VercelCore.Directory) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    func vercelAccount(_ directory: VercelCore.Directory, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text(tx("Account & usage", "Cuenta y uso")).font(.system(size: 11.5, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             if let username = directory.account.username {
                 Text("@\(username)").font(.system(size: 11)).foregroundStyle(muted)
             }
             ForEach(directory.groups) { group in
-                HStack(alignment: .top, spacing: 4) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(vercelGroupTitle(group)).font(.system(size: 11, weight: .medium))
-                        if let plan = group.plan { Text(vercelPlan(plan)).font(.system(size: 10.5)).foregroundStyle(muted) }
+                VStack(alignment: .leading, spacing: 6) {
+                    if group.id != directory.groups.first?.id { rule }
+                    HStack(alignment: .top, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(vercelGroupTitle(group)).font(.system(size: 11, weight: .medium))
+                            if let plan = group.plan { Text(vercelPlan(plan)).font(.system(size: 10.5)).foregroundStyle(muted) }
+                        }
+                        Spacer(minLength: 4)
+                        link(tx("View usage on Vercel", "Ver uso en Vercel"), group.usageURL)
                     }
-                    Spacer(minLength: 4)
-                    link(tx("View usage on Vercel", "Ver uso en Vercel"), group.usageURL)
+                    if let id = group.billingTeamID, let read = vercel.billing[id] {
+                        if let summary = read.summary, now < summary.cycleEnd {
+                            vercelBillingSummary(summary)
+                        } else if read.loading {
+                            Text(tx("Loading usage…", "Cargando uso…")).font(.system(size: 11)).foregroundStyle(muted)
+                        } else {
+                            Text(vercelBillingProblem(read.problem ?? .noData))
+                                .font(.system(size: 11)).foregroundStyle(secondary)
+                        }
+                    }
                 }
             }
         }
         .padding(8)
         .background(card, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    func vercelBillingSummary(_ summary: VercelBilling.Summary) -> some View {
+        let start = vercelBillingDate(summary.cycleStart)
+        let end = vercelBillingDate(summary.cycleEnd.addingTimeInterval(-1))
+        let through = vercelBillingDate(summary.dataThrough)
+        let total = vercelMoney(summary.spent, currency: summary.currency)
+        let credit = vercelMoney(VercelBilling.includedCredit, currency: VercelBilling.creditCurrency)
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(tx("Billing cycle · \(start) – \(end)", "Ciclo de facturación · \(start) – \(end)"))
+                .foregroundStyle(muted)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(tx("Usage cost before credits, calculated by Cala", "Coste de uso antes de créditos, calculado por Cala"))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Text(total).font(.system(size: 14, weight: .semibold)).monospacedDigit().fixedSize()
+            }
+            if let progress = summary.creditProgress, let remaining = summary.remaining, let overage = summary.overage {
+                ProgressView(value: progress)
+                    .tint(overage > 0 ? color(.attention) : accent)
+                    .accessibilityLabel(tx("Included credit used", "Crédito incluido utilizado"))
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(tx("Included credit · \(credit)", "Crédito incluido · \(credit)"))
+                    Spacer(minLength: 0)
+                    if overage > 0 {
+                        let amount = vercelMoney(overage, currency: summary.currency)
+                        Text(tx("Over by \(amount)", "Exceso de \(amount)")).foregroundStyle(color(.attention))
+                    } else {
+                        let amount = vercelMoney(remaining, currency: summary.currency)
+                        Text(tx("Remaining · \(amount)", "Restante · \(amount)"))
+                    }
+                }
+                .monospacedDigit()
+            } else {
+                Text(tx("Included credit · \(credit) USD", "Crédito incluido · \(credit) USD"))
+            }
+            if let credits = summary.appliedCredits {
+                let amount = vercelMoney(credits, currency: summary.currency)
+                Text(tx("Credits applied · \(amount)", "Créditos aplicados · \(amount)")).monospacedDigit()
+            }
+            if !summary.services.isEmpty {
+                Text(tx("Top services by cost", "Servicios con mayor coste")).fontWeight(.semibold)
+                    .accessibilityAddTraits(.isHeader).padding(.top, 3)
+                ForEach(summary.services) { service in
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(service.name)
+                            if !service.quantities.isEmpty {
+                                Text(service.quantities.map(vercelQuantity).joined(separator: " · "))
+                                    .font(.system(size: 10.5)).foregroundStyle(muted)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Text(vercelMoney(service.cost, currency: summary.currency)).monospacedDigit().fixedSize()
+                    }
+                }
+            }
+            Text(tx("Data through \(through)", "Datos hasta \(through)")).foregroundStyle(muted)
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(secondary)
+    }
+
+    func vercelBillingDate(_ date: Date) -> String {
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted,
+                                        locale: Locale(identifier: tx("en", "es")), timeZone: VercelBilling.timeZone))
+    }
+
+    func vercelMoney(_ amount: Decimal, currency: String) -> String {
+        amount.formatted(.currency(code: currency).locale(Locale(identifier: tx("en_US", "es_PE"))))
+    }
+
+    func vercelQuantity(_ quantity: VercelBilling.Quantity) -> String {
+        let unit: String
+        switch quantity.unit.lowercased().filter({ $0.isLetter }) {
+        case "gb", "gigabyte", "gigabytes": unit = tx("GB", "GB")
+        case "gbh", "gigabytehour", "gigabytehours": unit = tx("GB·h", "GB·h")
+        case "request", "requests": unit = quantity.amount == 1 ? tx("request", "solicitud") : tx("requests", "solicitudes")
+        case "hour", "hours", "hr", "hrs", "h": unit = tx("h", "h")
+        case "second", "seconds", "s": unit = tx("s", "s")
+        case "minute", "minutes", "min": unit = tx("min", "min")
+        case "invocation", "invocations":
+            unit = quantity.amount == 1 ? tx("invocation", "invocación") : tx("invocations", "invocaciones")
+        default: unit = quantity.unit
+        }
+        let amount = quantity.amount.formatted(.number.precision(.fractionLength(0...2))
+            .locale(Locale(identifier: tx("en", "es"))))
+        return "\(amount) \(unit)"
+    }
+
+    func vercelBillingProblem(_ problem: VercelBilling.Problem) -> String {
+        switch problem {
+        case .noData: tx("Vercel returned no usage data for this cycle.", "Vercel no devolvió datos de uso de este ciclo.")
+        case .malformed: tx("Cala couldn’t read the usage data.", "Cala no pudo leer los datos de uso.")
+        case .mixedCurrencies:
+            tx("Vercel returned usage charges in several currencies.", "Vercel devolvió cargos de uso en varias monedas.")
+        case .unauthorized: tx("Vercel rejected the token.", "Vercel rechazó el token.")
+        case .forbidden: tx("Your Vercel role can’t view this team’s usage.", "Tu rol en Vercel no permite consultar el uso de este equipo.")
+        case .notFound: tx("Vercel couldn’t find this team’s usage data.", "Vercel no encontró los datos de uso de este equipo.")
+        case .unavailable: tx("Vercel doesn’t have the data yet. Try again later.", "Vercel todavía no tiene los datos, prueba más tarde.")
+        case .request(let error): tx("Vercel usage · \(error.text)", "Uso de Vercel · \(error.text)")
+        }
     }
 
     func vercelGroupTitle(_ group: VercelCore.Group) -> String {

@@ -631,6 +631,7 @@ enum ProjectsFetch {
     }()
 
     static func request(host: String, path: String, query: [URLQueryItem], token: String,
+                        accept: String = "application/json",
                         statusProblem: (Data, HTTPURLResponse) -> (any Error)? = { _, response in
                             ProjectsProblem.httpStatus(response.statusCode)
                         })
@@ -645,7 +646,7 @@ enum ProjectsFetch {
 
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(accept, forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ProjectsProblem.response }
         if let problem = statusProblem(data, http) { throw problem }

@@ -58,6 +58,7 @@ enum VercelCore {
         var projects: [Project]
 
         var id: String { teamID ?? "personal" }
+        var billingTeamID: String? { plan?.lowercased() == "pro" ? teamID : nil }
         var usageURL: URL {
             guard let slug else {
                 return URL(string: "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fusage&title=Go+to+Usage")!
@@ -296,18 +297,9 @@ enum VercelCore {
     static func requestProblem(status: Int, retryAfter: String?, reset: String?, body: Data,
                                now: Date = Date()) -> (any Error)? {
         if status == 429 {
-            let delay = retryAfter.flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-                .flatMap { $0.isFinite && $0 > 0 ? now.addingTimeInterval($0) : nil }
-            let date = retryAfter.flatMap { value -> Date? in
-                let formatter = DateFormatter()
-                formatter.locale = Locale(identifier: "en_US_POSIX")
-                formatter.timeZone = TimeZone(secondsFromGMT: 0)
-                formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-                return formatter.date(from: value)
-            }
             let headerReset = reset.flatMap(Double.init).flatMap(timestamp)
             let bodyReset = (try? JSONDecoder().decode(APIError.self, from: body))?.error.limit?.retryAt
-            let candidates = [delay, date, headerReset, bodyReset].compactMap { $0 }.filter { $0 > now }
+            let candidates = [retryAfterDate(retryAfter, now: now), headerReset, bodyReset].compactMap { $0 }.filter { $0 > now }
             return RateLimit(retryAt: candidates.max() ?? now.addingTimeInterval(120))
         }
         if status == 403, let payload = (try? JSONDecoder().decode(APIError.self, from: body))?.error,
@@ -315,6 +307,19 @@ enum VercelCore {
             return ProjectsProblem.invalidToken
         }
         return ProjectsProblem.httpStatus(status)
+    }
+
+    static func retryAfterDate(_ value: String?, now: Date) -> Date? {
+        guard let value else { return nil }
+        let field = value.trimmingCharacters(in: .whitespaces)
+        if let seconds = Double(field) {
+            return seconds.isFinite && seconds >= 0 ? now.addingTimeInterval(seconds) : nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: field)
     }
 
     static func domainNames(_ names: [String]) -> [String] {

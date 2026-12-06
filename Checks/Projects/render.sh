@@ -160,12 +160,14 @@ if [[ "$mode" == after ]]; then
     cat >> "$work/VercelTabStore.swift" <<'SWIFT'
 
 extension VercelTabStore {
-    func publishFixture(_ value: VercelCore.Directory, project: VercelCore.Project, detail: VercelCore.Detail, now: Date) {
+    func publishFixture(_ value: VercelCore.Directory, project: VercelCore.Project, detail: VercelCore.Detail,
+                        teamID: String, usage: VercelBilling.Summary, now: Date) {
         reset(hasToken: true)
         directory = value
         updatedAt = now
         lastAttempt = now
         details[project.id] = DetailRead(data: detail, attemptedAt: now)
+        billing[teamID] = BillingRead(summary: usage, attemptedAt: now)
     }
 }
 SWIFT

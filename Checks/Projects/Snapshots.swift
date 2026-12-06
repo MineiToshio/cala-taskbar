@@ -200,26 +200,56 @@ enum ProjectsSnapshots {
             VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [projects[1]])
         ]
         let project = projects[0]
+        let usage = try vercelBillingFixture(now: now)
         ProjectsService.shared.vercelTab.publishFixture(.init(account: account, groups: groups), project: project,
-                                                       detail: .init(deployments: deployments), now: now)
+                                                       detail: .init(deployments: deployments), teamID: "team_cala",
+                                                       usage: usage, now: now)
         let flyout = FlyoutController(model: model) { _, _, _ in }
         defer { flyout.stop() }
         open(flyout, barTop: 74, room: 776, budget: 700)
         try waitForLayout("apertura Vercel", flyout, tab: .activity, repos: 11, resize: .opening)
         guard let selectVercel = tabActions[Tab.vercel.rawValue] else { throw SnapshotError("Missing Vercel selector") }
         selectVercel()
-        let list = try capture("14-vercel-proyectos", flyout, output, tab: .vercel, repos: 11)
+        let list = try capture("14-vercel-cuenta-y-uso", flyout, output, tab: .vercel, repos: 11)
+        guard let listHeight = appliedLayout?.rows.height else { throw SnapshotError("Missing Vercel list height") }
         guard let expand = rowActions[project.id] else { throw SnapshotError("Missing Vercel row action") }
         expireInteraction()
         expand()
-        // The tab and repository count stay the same when the measured detail expands.
+        // The document can grow while the panel stays at its height limit.
         let deadline = ProcessInfo.processInfo.systemUptime + 10
-        while flyout.projectsNaturalHeight <= list.contentHeight + 1 {
+        while (appliedLayout?.rows.height ?? 0) <= listHeight + 1 {
             if ProcessInfo.processInfo.systemUptime >= deadline { throw SnapshotError("Vercel detail did not expand") }
             RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
         }
+        try waitForLayout("detalle Vercel", flyout, tab: .vercel, repos: 11)
+        if let scroll = scrollViews(in: flyout.projectsHost).first(where: {
+            ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 1
+        }), let document = scroll.documentView {
+            let clip = scroll.contentView
+            clip.scroll(to: CGPoint(x: clip.bounds.minX, y: document.bounds.maxY - clip.bounds.height))
+            scroll.reflectScrolledClipView(clip)
+        }
         let detail = try capture("15-vercel-despliegues", flyout, output, tab: .vercel, repos: 11)
         precondition(detail.frame.origin == list.frame.origin, "Vercel detail must keep the flyout anchored")
+    }
+
+    private static func vercelBillingFixture(now: Date) throws -> VercelBilling.Summary {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = VercelBilling.timeZone
+        let cycle = calendar.dateInterval(of: .month, for: now)!
+        let iso = ISO8601DateFormatter()
+        let start = iso.string(from: cycle.start)
+        let end = iso.string(from: cycle.end)
+        let through = iso.string(from: calendar.startOfDay(for: now))
+        let jsonl = """
+        {"ServiceName":"Fast Data Transfer","ChargeCategory":"Usage","ConsumedQuantity":465.5,"ConsumedUnit":"GB","EffectiveCost":"11.63","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
+        {"ServiceName":"Edge Requests","ChargeCategory":"Usage","ConsumedQuantity":"25330000","ConsumedUnit":"requests","EffectiveCost":5.18,"BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
+        {"ServiceName":"Fluid Active CPU","ChargeCategory":"Usage","ConsumedQuantity":37.3,"ConsumedUnit":"hours","EffectiveCost":3.36,"BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
+        {"ServiceName":"Image Optimization","ChargeCategory":"Usage","ConsumedQuantity":12000,"ConsumedUnit":"requests","EffectiveCost":2.34,"BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
+        {"ServiceName":"Function Invocations","ChargeCategory":"Usage","ConsumedQuantity":"180000","ConsumedUnit":"invocations","EffectiveCost":"1.19","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
+        {"ServiceName":"Usage Credit","ChargeCategory":"Credit","EffectiveCost":"-4.50","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
+        """
+        return try VercelBilling.summarize(Data(jsonl.utf8), now: now)
     }
 
     private static func checkMenus(_ flyout: FlyoutController, initial: Sample, repos: Sample,
