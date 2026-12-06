@@ -355,7 +355,7 @@ enum ProjectsProblem: Error, Equatable, Sendable {
 }
 
 enum ProjectsTokenIdentity: Equatable, Sendable {
-    case vercel(username: String, teams: [String])
+    case vercel(username: String, teams: [String], teamsProblem: ProjectsProblem?)
     case sentry(user: String, organizations: [String])
 }
 
@@ -965,6 +965,26 @@ enum ProjectsCore {
                               moreReviews: moreReviews, moreOwn: moreOwn, checkDetailsIncomplete: checkDetailsIncomplete)
     }
 
+    static let vercelHost = "api.vercel.com"
+    static let vercelTeamsPath = "/v2/teams"
+
+    typealias TokenProbe = (String, String, [URLQueryItem]) async throws -> (Data, HTTPURLResponse)
+
+    static func checkVercelToken(now: () -> Date = Date.init, read: TokenProbe) async throws -> ProjectsTokenIdentity {
+        let (user, userResponse) = try await read(vercelHost, "/v2/user", [])
+        if let problem = vercelTokenProblem(userResponse, data: user, now: now()) { throw problem }
+        let username = try vercelUsername(user)
+        do {
+            let (data, response) = try await read(vercelHost, vercelTeamsPath, [URLQueryItem(name: "limit", value: "10")])
+            if let problem = vercelTokenProblem(response, data: data, now: now()) { throw problem }
+            let teams = try vercelTeams(data).teams.compactMap { $0.name ?? $0.slug }
+            return .vercel(username: username, teams: teams, teamsProblem: nil)
+        } catch {
+            try Task.checkCancellation()
+            return .vercel(username: username, teams: [], teamsProblem: ProjectsProblem(error))
+        }
+    }
+
     struct VercelTeams: Decodable, Sendable {
         struct Team: Decodable, Sendable {
             let id: String
@@ -1292,10 +1312,21 @@ enum ProjectsCore {
         return name
     }
 
-    static func sentryOrganizationSlugs(_ data: Data) throws -> [String] {
-        let organizations = try sentryPage(data, as: ProjectsSentryOrganization.self).map(\.slug)
-        guard !organizations.isEmpty else { throw ProjectsProblem.sentryNoOrganizations }
-        return organizations
+    static func checkSentryToken(now: () -> Date = Date.init, read: TokenProbe) async throws -> ProjectsTokenIdentity {
+        let host = ProjectsSentryOrganization.host
+        let (credentials, credentialsResponse) = try await read(host, "/api/0/", [])
+        if let problem = sentryTokenProblem(credentialsResponse, data: credentials, now: now()) { throw problem }
+        let username = try sentryUsername(credentials)
+        let (orgs, orgsResponse) = try await read(host, ProjectsSentryOrganization.path, [])
+        if let problem = sentryTokenProblem(orgsResponse, data: orgs, now: now(), permissions: [.organization]) {
+            throw problem
+        }
+        let organizations = try sentryPage(orgs, as: ProjectsSentryOrganization.self)
+        guard let first = organizations.first else { throw ProjectsProblem.sentryNoOrganizations }
+        let (issues, response) = try await read(first.regionHost, first.issuesPath, [URLQueryItem(name: "limit", value: "1")])
+        if let problem = sentryTokenProblem(response, data: issues, now: now(), permissions: [.events]) { throw problem }
+        _ = try sentryPage(issues, as: SentryIssue.self)
+        return .sentry(user: username, organizations: organizations.map(\.slug))
     }
 
     struct SentryProject: Decodable, Sendable {

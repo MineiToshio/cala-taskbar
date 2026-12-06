@@ -76,6 +76,22 @@ expect("Vercel 429 honors Retry-After or reset time, and 5xx identifies a server
                                           data: Data(), now: checkedAt) == .rateLimited(checkedAt.addingTimeInterval(120))
        && ProjectsCore.vercelTokenProblem(tokenResponse(500), data: Data(), now: checkedAt) == .server)
 
+var vercelTokenRequests: [String] = []
+let rateLimitedTeams = try await ProjectsCore.checkVercelToken(now: { checkedAt }) { host, path, query in
+    vercelTokenRequests.append(host + path)
+    switch path {
+    case "/v2/user":
+        expect("Vercel checks identity without a team filter", query.isEmpty)
+        return (vercelUser, tokenResponse(200))
+    case "/v2/teams":
+        return (Data(), tokenResponse(429, headers: ["Retry-After": "60"]))
+    default: throw ProjectsProblem.response
+    }
+}
+expect("Vercel confirms the user and reports a retry time when only the teams endpoint returns 429",
+       rateLimitedTeams == .vercel(username: "sam", teams: [], teamsProblem: .rateLimited(checkedAt.addingTimeInterval(60)))
+       && vercelTokenRequests == ["api.vercel.com/v2/user", "api.vercel.com/v2/teams"])
+
 let sentryInvalid = Data(#"{"detail":"Invalid token"}"#.utf8)
 let sentryExpired = Data(#"{"detail":"Token expired"}"#.utf8)
 expect("Sentry token check distinguishes 401 invalid, 401 expired, 403 and organization tokens",
@@ -108,11 +124,32 @@ expect("Sentry rejects 200 responses with null auth or user, and reports each mi
        && sentryCredentialsProblem(#"{"auth":{"scopes":[]},"user":{"name":"Sam"}}"#) == .sentryPermission([.organization, .events]))
 
 let sentryCredentials = Data(#"{"auth":{"scopes":["org:read","event:read"]},"user":{"name":"Sam","username":"sam"}}"#.utf8)
-let sentryUser = try ProjectsCore.sentryUsername(sentryCredentials)
-let sentryOrgs = try ProjectsCore.sentryOrganizationSlugs(Data(#"[{"slug":"first"},{"slug":"second"}]"#.utf8))
+let sentryOrgs = Data(#"[{"slug":"first","links":{"regionUrl":"https://de.sentry.io"}},{"slug":"second"}]"#.utf8)
+func sentryTokenProbe(issuesStatus: Int) async throws -> ProjectsTokenIdentity {
+    try await ProjectsCore.checkSentryToken(now: { checkedAt }) { host, path, query in
+        switch host + path {
+        case "sentry.io/api/0/": return (sentryCredentials, tokenResponse(200))
+        case "sentry.io/api/0/organizations/": return (sentryOrgs, tokenResponse(200))
+        case "de.sentry.io/api/0/organizations/first/issues/":
+            expect("Sentry probes one issue on the organization’s regional host",
+                   query == [URLQueryItem(name: "limit", value: "1")])
+            return (Data("[]".utf8), tokenResponse(issuesStatus))
+        default: throw ProjectsProblem.response
+        }
+    }
+}
+
+let sentryIdentity = try await sentryTokenProbe(issuesStatus: 200)
 expect("Successful Sentry responses identify the authenticated user and organization slugs",
-       ProjectsCore.sentryTokenProblem(tokenResponse(200), data: sentryCredentials, now: checkedAt) == nil
-       && sentryUser == "Sam" && sentryOrgs == ["first", "second"])
+       sentryIdentity == .sentry(user: "Sam", organizations: ["first", "second"]))
+var sentryRegionalProblem: ProjectsProblem?
+do {
+    _ = try await sentryTokenProbe(issuesStatus: 503)
+} catch {
+    sentryRegionalProblem = ProjectsProblem(error)
+}
+expect("Sentry regional issue 503 fails the connection after successful global reads",
+       sentryRegionalProblem == .server)
 expect("Token checks distinguish no internet from a request timeout",
        ProjectsProblem(URLError(.notConnectedToInternet)) == .offline && ProjectsProblem(URLError(.timedOut)) == .timeout)
 

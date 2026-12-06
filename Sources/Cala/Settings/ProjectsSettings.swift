@@ -143,11 +143,11 @@ struct ProjectsTokenSettings: View {
     @ObservedObject private var service = ProjectsService.shared
     @Environment(\.settingsSnapshot) private var snapshot
     @State private var token = ""
-    @State private var saving = false
+    @State private var submitting = false
     @State private var testing = false
-    @State private var hasStoredToken: Bool?
     @State private var guideExpanded = false
     @State private var result: Result<ProjectsTokenIdentity, ProjectsProblem>?
+    @State private var storageError: String?
     @State private var resultID = UUID()
 
     var body: some View {
@@ -166,7 +166,7 @@ struct ProjectsTokenSettings: View {
                         .disabled(!canSave)
                 }
                 HStack {
-                    if !draft.isEmpty || hasStoredToken == true || testing {
+                    if !draft.isEmpty || hasStoredToken || testing {
                         Button(action: test) {
                             HStack(spacing: 5) {
                                 if testing { ProgressView().controlSize(.small) }
@@ -176,7 +176,7 @@ struct ProjectsTokenSettings: View {
                         .settingsPointer()
                         .disabled(busy)
                     }
-                    if hasStoredToken == true {
+                    if hasStoredToken {
                         Button(tx("Remove", "Quitar")) { update(nil) }
                             .settingsPointer()
                             .disabled(busy)
@@ -184,6 +184,12 @@ struct ProjectsTokenSettings: View {
                     if saving { ProgressView().controlSize(.small) }
                 }
                 if let result { resultLine(result) }
+                if let storageError {
+                    Label(storageError, systemImage: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button {
                     guideExpanded.toggle()
                 } label: {
@@ -219,9 +225,8 @@ struct ProjectsTokenSettings: View {
         }
         .task {
             guard snapshot == nil else { return }
-            let stored = await service.hasStoredToken(provider)
+            await service.loadStoredTokenPresence(provider)
             guard !Task.isCancelled else { return }
-            if hasStoredToken == nil { hasStoredToken = stored }
             service.checkTokenSettings(provider)
         }
         .onDisappear { clearResult() }
@@ -269,6 +274,8 @@ struct ProjectsTokenSettings: View {
     }
 
     private var connection: ProjectsConnection { service.settingsConnection(provider) }
+    private var saving: Bool { submitting || service.changingTokens.contains(provider) }
+    private var hasStoredToken: Bool { service.storedTokens[provider] == true }
     private var busy: Bool { saving || testing || service.checkingTokens.contains(provider) }
     private var draft: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canSave: Bool { !busy && !draft.isEmpty }
@@ -283,11 +290,12 @@ struct ProjectsTokenSettings: View {
 
     private func clearResult() {
         result = nil
+        storageError = nil
         resultID = UUID()
     }
 
     private func test() {
-        guard !busy, !draft.isEmpty || hasStoredToken == true else { return }
+        guard !busy, !draft.isEmpty || hasStoredToken else { return }
         let value = draft.isEmpty ? nil : draft
         clearResult()
         let id = resultID
@@ -305,23 +313,38 @@ struct ProjectsTokenSettings: View {
 
     private func update(_ value: String?) {
         guard !busy else { return }
-        saving = true
+        submitting = true
         clearResult()
         let id = resultID
         Task {
-            defer { saving = false }
+            defer { submitting = false }
             do {
                 let identity = try await service.save(value, for: provider)
-                hasStoredToken = value != nil
                 token = ""
                 if resultID == id, let identity { result = .success(identity) }
             } catch {
                 guard resultID == id else { return }
                 let issue = ProjectsProblem(error)
+                if issue == .keychain {
+                    storageError = storageFailure(removing: value == nil)
+                    return
+                }
                 result = .failure(issue)
                 if issue.isTokenRejection { guideExpanded = true }
             }
         }
+    }
+
+    private func storageFailure(removing: Bool) -> String {
+        if removing {
+            return tx("Couldn’t remove the token from Keychain. Cala kept your saved token.",
+                      "No se pudo quitar el token del Llavero. Cala conserva el token guardado.")
+        }
+        if hasStoredToken {
+            return tx("Couldn’t save the new token in Keychain. Cala kept your previous token.",
+                      "No se pudo guardar el token nuevo en el Llavero. Cala conserva el token anterior.")
+        }
+        return tx("Couldn’t save the token in Keychain.", "No se pudo guardar el token en el Llavero.")
     }
 
     private func resultLine(_ result: Result<ProjectsTokenIdentity, ProjectsProblem>) -> some View {
@@ -331,10 +354,14 @@ struct ProjectsTokenSettings: View {
                 Label(tx("Connection works", "Conexión correcta"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                 switch identity {
-                case .vercel(let username, let teams):
+                case .vercel(let username, let teams, let teamsProblem):
                     Text(tx("User: \(username)", "Usuario: \(username)"))
                     if !teams.isEmpty {
                         Text(tx("Teams: \(teams.joined(separator: ", "))", "Equipos: \(teams.joined(separator: ", "))"))
+                    }
+                    if let teamsProblem {
+                        Text(tx("Teams unavailable", "Equipos no disponibles") + " · " + teamsProblem.text)
+                            .foregroundStyle(.secondary)
                     }
                 case .sentry(let user, let organizations):
                     Text(tx("User: \(user)", "Usuario: \(user)"))
