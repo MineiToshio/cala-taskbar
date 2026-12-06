@@ -1,0 +1,259 @@
+import Combine
+import Foundation
+
+@MainActor
+final class VercelTabStore: ObservableObject {
+    struct DetailRead {
+        var data: VercelCore.Detail?
+        var problem: ProjectsProblem?
+        var loading = false
+        var attemptedAt = Date.distantPast
+    }
+
+    @Published private(set) var hasToken = false
+    @Published private(set) var tokenRevision = 0
+    @Published private(set) var directory: VercelCore.Directory?
+    @Published private(set) var directoryProblem: ProjectsProblem?
+    @Published private(set) var updatedAt: Date?
+    @Published private(set) var refreshing = false
+    @Published private(set) var rateLimit: VercelCore.RateLimit?
+    @Published private(set) var details: [String: DetailRead] = [:]
+
+    private let freshness: TimeInterval = 120
+    private var lastAttempt = Date.distantPast
+    private var directoryTask: Task<Void, Never>?
+    private var detailTasks: [String: Task<Void, Never>] = [:]
+
+    func setTokenPresence(_ stored: Bool) {
+        if stored != hasToken { reset(hasToken: stored) }
+    }
+
+    func reset(hasToken: Bool) {
+        directoryTask?.cancel()
+        directoryTask = nil
+        for task in detailTasks.values { task.cancel() }
+        detailTasks.removeAll()
+        details.removeAll()
+        directory = nil
+        directoryProblem = nil
+        rateLimit = nil
+        updatedAt = nil
+        lastAttempt = .distantPast
+        refreshing = false
+        self.hasToken = hasToken
+        tokenRevision += 1
+    }
+
+    private func canRead(at date: Date) -> Bool {
+        hasToken && (rateLimit?.retryAt ?? .distantPast) <= date
+    }
+
+    func refresh(force: Bool = false, projectID: String? = nil) {
+        let now = Date()
+        guard canRead(at: now), directoryTask == nil,
+              force || now.timeIntervalSince(lastAttempt) >= freshness else { return }
+        lastAttempt = now
+        refreshing = true
+        rateLimit = nil
+        let previous = directory
+        directoryTask = Task {
+            do {
+                let (value, issue) = try await ProjectsFetch.vercelDirectory(previous: previous)
+                guard !Task.isCancelled else { return }
+                if let previous, previous.account.id != value.account.id {
+                    for task in detailTasks.values { task.cancel() }
+                    detailTasks.removeAll()
+                    details.removeAll()
+                }
+                directory = value
+                directoryProblem = issue
+                updatedAt = Date()
+                let visibleIDs = Set(value.groups.flatMap(\.projects).map(\.id))
+                details = details.filter { visibleIDs.contains($0.key) }
+                for id in Array(detailTasks.keys) where !visibleIDs.contains(id) {
+                    detailTasks.removeValue(forKey: id)?.cancel()
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if let limit = error as? VercelCore.RateLimit {
+                    record(limit)
+                } else {
+                    let problem = ProjectsProblem(error)
+                    directoryProblem = problem
+                    if problem.isTokenRejection {
+                        directory = nil
+                        updatedAt = nil
+                        for task in detailTasks.values { task.cancel() }
+                        detailTasks.removeAll()
+                        details.removeAll()
+                    }
+                }
+            }
+            refreshing = false
+            directoryTask = nil
+            if let projectID, let group = directory?.groups.first(where: { $0.projects.contains { $0.id == projectID } }),
+               let project = group.projects.first(where: { $0.id == projectID }) {
+                loadDetail(project, teamID: group.teamID, force: true)
+            }
+        }
+    }
+
+    func loadDetail(_ project: VercelCore.Project, teamID: String?, force: Bool = false) {
+        let now = Date()
+        var read = details[project.id] ?? DetailRead()
+        guard canRead(at: now), detailTasks[project.id] == nil,
+              force || now.timeIntervalSince(read.attemptedAt) >= freshness else { return }
+        read.attemptedAt = now
+        read.loading = true
+        details[project.id] = read
+        rateLimit = nil
+        detailTasks[project.id] = Task {
+            do {
+                let data = try await ProjectsFetch.vercelDetail(project, teamID: teamID)
+                guard !Task.isCancelled else { return }
+                read.data = data
+                read.problem = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                if let limit = error as? VercelCore.RateLimit {
+                    record(limit)
+                } else {
+                    read.problem = ProjectsProblem(error)
+                }
+            }
+            read.loading = false
+            details[project.id] = read
+            detailTasks.removeValue(forKey: project.id)
+        }
+    }
+
+    private func record(_ limit: VercelCore.RateLimit) {
+        if limit.retryAt > (rateLimit?.retryAt ?? .distantPast) { rateLimit = limit }
+    }
+}
+
+extension ProjectsFetch {
+    private struct VercelUserResponse: Decodable { let user: VercelCore.Account }
+
+    static func vercelDirectory(previous: VercelCore.Directory?) async throws
+        -> (VercelCore.Directory, ProjectsProblem?) {
+        let token = try vercelTabToken()
+        let decoder = JSONDecoder()
+        let accountData = try await vercelTabRequest("/v2/user", token: token)
+        let account: VercelCore.Account
+        if let wrapped = try? decoder.decode(VercelUserResponse.self, from: accountData) {
+            account = wrapped.user
+        } else {
+            account = try decoder.decode(VercelCore.Account.self, from: accountData)
+        }
+        let teams: [VercelCore.Team] = try await vercelPages("/v2/teams", cursorKey: "until", token: token)
+        var teamIDs = Set<String>()
+        var scopes: [VercelCore.Team] = teams.filter { teamIDs.insert($0.id).inserted }
+        if let id = account.defaultTeamId, teamIDs.insert(id).inserted {
+            scopes.append(.init(id: id, slug: nil, name: nil, billing: nil))
+        }
+        scopes.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        // An unscoped request resolves to defaultTeamId when Vercel returns one.
+        let targets: [VercelCore.Team?] = scopes.map(Optional.some) + (account.defaultTeamId == nil ? [nil] : [])
+        var groups: [VercelCore.Group] = []
+        var projectIDs = Set<String>()
+        var issue: ProjectsProblem?
+        for team in targets {
+            try Task.checkCancellation()
+            let old = previous?.account.id == account.id ? previous?.groups.first { $0.teamID == team?.id } : nil
+            var info = team
+            if let team {
+                do {
+                    let data = try await vercelTabRequest("/v2/teams/\(team.id)", token: token)
+                    info = try decoder.decode(VercelCore.Team.self, from: data)
+                } catch {
+                    issue = try vercelScopeProblem(error)
+                }
+            }
+
+            let items: [VercelCore.Project]
+            do {
+                items = try await vercelPages("/v10/projects", cursorKey: "from", teamID: team?.id, token: token,
+                                              allowNoDefault: team == nil)
+            } catch {
+                let problem = try vercelScopeProblem(error)
+                issue = problem
+                items = problem.invalidatesScope ? [] : old?.projects ?? []
+            }
+            let unique = items.filter { projectIDs.insert($0.id).inserted }
+            if team != nil || !unique.isEmpty || scopes.isEmpty {
+                groups.append(.init(teamID: team?.id, slug: info?.slug ?? team?.slug ?? old?.slug,
+                                    name: info?.name ?? team?.name ?? old?.name,
+                                    plan: info?.billing?.plan ?? team?.billing?.plan ?? old?.plan, projects: unique))
+            }
+        }
+        return (VercelCore.Directory(account: account, groups: groups), issue)
+    }
+
+    static func vercelDetail(_ project: VercelCore.Project, teamID: String?) async throws -> VercelCore.Detail {
+        let token = try vercelTabToken()
+        let scope = vercelTeamQuery(teamID)
+        let data = try await vercelTabRequest("/v7/deployments", query: scope + [
+            URLQueryItem(name: "projectId", value: project.id),
+            URLQueryItem(name: "limit", value: "10")
+        ], token: token)
+        let page = try JSONDecoder().decode(VercelCore.Page<VercelCore.Deployment>.self, from: data)
+        var detail = VercelCore.Detail(deployments: Array(page.items.prefix(10)))
+        if project.domains.isEmpty {
+            do {
+                let domains: [VercelCore.Domain] = try await vercelPages("/v9/projects/\(project.id)/domains",
+                    cursorKey: "until", teamID: teamID, query: [URLQueryItem(name: "production", value: "true")], token: token)
+                detail.domains = VercelCore.domainNames(domains.compactMap(\.productionName))
+            } catch {
+                detail.domainError = try vercelScopeProblem(error)
+            }
+        }
+        return detail
+    }
+
+    private static func vercelScopeProblem(_ error: Error) throws -> ProjectsProblem {
+        try Task.checkCancellation()
+        if error is VercelCore.RateLimit { throw error }
+        let problem = ProjectsProblem(error)
+        if problem == .invalidToken { throw problem }
+        return problem
+    }
+
+    private static func vercelTabToken() throws -> String {
+        guard let token = try ProjectsKeychain.token(.vercel) else { throw ProjectsProblem.keychain }
+        return token
+    }
+
+    private static func vercelTeamQuery(_ teamID: String?) -> [URLQueryItem] {
+        teamID.map { [URLQueryItem(name: "teamId", value: $0)] } ?? []
+    }
+
+    private static func vercelPages<Item: Decodable>(_ path: String, cursorKey: String, teamID: String? = nil,
+                                                      query: [URLQueryItem] = [], token: String,
+                                                      allowNoDefault: Bool = false) async throws -> [Item] {
+        let base = query + vercelTeamQuery(teamID) + [URLQueryItem(name: "limit", value: "100")]
+        var items: [Item] = []
+        var cursor: String?
+        var seen = Set<String>()
+        repeat {
+            let parameters = base + (cursor.map { [URLQueryItem(name: cursorKey, value: $0)] } ?? [])
+            let data = try await vercelTabRequest(path, query: parameters, token: token, allowNoDefault: allowNoDefault)
+            let page = try JSONDecoder().decode(VercelCore.Page<Item>.self, from: data)
+            items.append(contentsOf: page.items)
+            cursor = page.next
+            if let cursor, !seen.insert(cursor).inserted { throw ProjectsProblem.response }
+        } while cursor != nil
+        return items
+    }
+
+    private static func vercelTabRequest(_ path: String, query: [URLQueryItem] = [], token: String,
+                                         allowNoDefault: Bool = false) async throws -> Data {
+        let (data, response) = try await request(host: "api.vercel.com", path: path, query: query, token: token) { body, http in
+            if allowNoDefault && http.statusCode == 401 { return nil }
+            return VercelCore.requestProblem(status: http.statusCode,
+                                            retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
+                                            reset: http.value(forHTTPHeaderField: "X-RateLimit-Reset"), body: body)
+        }
+        return allowNoDefault && response.statusCode == 401 ? Data("[]".utf8) : data
+    }
+}

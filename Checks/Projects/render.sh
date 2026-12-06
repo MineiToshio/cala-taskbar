@@ -133,8 +133,10 @@ sed -e '/^struct ProjectsPane: View {/a\
                     }) { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.appliedLayout = $0 } }\
 ' Sources/Cala/ProjectsViews.swift > "$work/ProjectsViews.swift"
 if [[ "$mode" == after ]]; then
-    sed -i '' '/^ *\.accessibilityAddTraits(selected ? \.isSelected : \[\])$/a\
+    sed -i '' -e '/^ *\.accessibilityAddTraits(selected ? \.isSelected : \[\])$/a\
                 .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.tabActions[choice.title] = select } }\
+' -e '/^ *\.accessibilityValue(isOpen ? tx(/a\
+            .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.rowActions[id] = toggle } }\
 ' "$work/ProjectsViews.swift"
 fi
 
@@ -153,6 +155,22 @@ extension ProjectsService {
 SWIFT
 
 files=(${(f)"$(/usr/bin/find Sources/Cala -type f -name '*.swift' | /usr/bin/grep -Ev '^Sources/Cala/(main|AppPaths|Flyout|ProjectsService|ProjectsViews)\.swift$')"})
+if [[ "$mode" == after ]]; then
+    cp Sources/Cala/VercelTabStore.swift "$work/VercelTabStore.swift"
+    cat >> "$work/VercelTabStore.swift" <<'SWIFT'
+
+extension VercelTabStore {
+    func publishFixture(_ value: VercelCore.Directory, project: VercelCore.Project, detail: VercelCore.Detail, now: Date) {
+        reset(hasToken: true)
+        directory = value
+        updatedAt = now
+        lastAttempt = now
+        details[project.id] = DetailRead(data: detail, attemptedAt: now)
+    }
+}
+SWIFT
+    files=(${files:#Sources/Cala/VercelTabStore.swift} "$work/VercelTabStore.swift")
+fi
 sdk=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
 flags=()
 if [[ "$mode" == before ]]; then

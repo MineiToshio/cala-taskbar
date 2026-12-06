@@ -19,6 +19,7 @@ enum ProjectsSource: String, CaseIterable, Identifiable {
 @MainActor
 final class ProjectsService: ObservableObject {
     static let shared = ProjectsService()
+    let vercelTab = VercelTabStore()
 
     private struct Display {
         var status: ProjectsGitHubStatus = .checking
@@ -107,6 +108,7 @@ final class ProjectsService: ObservableObject {
     }
 
     func stop() {
+        vercelTab.reset(hasToken: false)
         display = Display()
         timer?.cancel()
         timer = nil
@@ -156,6 +158,9 @@ final class ProjectsService: ObservableObject {
                     switch event {
                     case .github(let path, let result):
                         applyGitHub(result, path: path)
+                    case .vercelToken(let stored):
+                        vercelTab.setTokenPresence(stored)
+                        continue
                     case .vercel(let result):
                         applyVercel(result)
                     case .sentry(let result):
@@ -291,6 +296,7 @@ final class ProjectsService: ObservableObject {
         try await Task.detached(priority: .userInitiated) { try ProjectsKeychain.save(token, for: provider) }.value
         switch provider {
         case .vercel:
+            vercelTab.reset(hasToken: token != nil)
             deployments.removeAll()
             pendingDeployAlerts.removeAll()
             deployAlerts = ProjectsDeployAlertHistory()
@@ -434,7 +440,7 @@ final class ProjectsService: ObservableObject {
     }
 }
 
-private enum ProjectsFetch {
+enum ProjectsFetch {
     struct Remote<Value: Sendable>: Sendable {
         let status: ProjectsConnection
         var data: ProjectsScopes<Value>? = nil
@@ -442,17 +448,22 @@ private enum ProjectsFetch {
 
     enum Event: Sendable {
         case github(String?, ProjectsGitHubRead)
+        case vercelToken(Bool)
         case vercel(Remote<ProjectDeployment>)
         case sentry(Remote<ProjectSentry>)
     }
 
-    static func refresh(cachedGH: String?, publish: @Sendable (Event) -> Void) async {
+    static func refresh(cachedGH: String?, publish: @escaping @Sendable (Event) -> Void) async {
         let path = findGH(cached: cachedGH)
         let read = Task { github(path) }
         await withTaskCancellationHandler {
             await withTaskGroup(of: Event.self) { group in
                 group.addTask { .github(path, await read.value) }
-                group.addTask { .vercel(await remote(.vercel) { try await vercel($0, github: read) }) }
+                group.addTask {
+                    .vercel(await remote(.vercel, tokenRead: { publish(.vercelToken($0)) }) {
+                        try await vercel($0, github: read)
+                    })
+                }
                 group.addTask { .sentry(await remote(.sentry, fetch: sentry)) }
                 for await event in group where !Task.isCancelled { publish(event) }
             }
@@ -570,10 +581,13 @@ private enum ProjectsFetch {
     }
 
     private static func remote<Value: Sendable>(_ provider: ProjectsProvider,
+                                                tokenRead: (Bool) -> Void = { _ in },
                                                 fetch: (String) async throws -> ProjectsScopes<Value>) async -> Remote<Value> {
         do {
             try Task.checkCancellation()
-            guard let token = try ProjectsKeychain.token(provider) else { return Remote(status: .disconnected) }
+            let token = try ProjectsKeychain.token(provider)
+            tokenRead(token != nil)
+            guard let token else { return Remote(status: .disconnected) }
             let value = try await fetch(token)
             let problems = value.failures
             return Remote(status: problems.isEmpty ? .connected : .partial(problems), data: value)
@@ -616,7 +630,10 @@ private enum ProjectsFetch {
         return URLSession(configuration: config, delegate: Redirects(), delegateQueue: nil)
     }()
 
-    private static func request(host: String, path: String, query: [URLQueryItem], token: String)
+    static func request(host: String, path: String, query: [URLQueryItem], token: String,
+                        statusProblem: (Data, HTTPURLResponse) -> (any Error)? = { _, response in
+                            ProjectsProblem.httpStatus(response.statusCode)
+                        })
         async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         var components = URLComponents()
@@ -631,7 +648,7 @@ private enum ProjectsFetch {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ProjectsProblem.response }
-        if let problem = ProjectsProblem.httpStatus(http.statusCode) { throw problem }
+        if let problem = statusProblem(data, http) { throw problem }
         return (data, http)
     }
 

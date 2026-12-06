@@ -992,3 +992,85 @@ expect("R2 an open review reloads job details on a new GitHub read even when the
        beforeJobRefresh.id == afterJobRefresh.id && beforeJobRefresh.head == afterJobRefresh.head
        && beforeJobRefresh.state == afterJobRefresh.state && beforeJobRefresh.cursor == afterJobRefresh.cursor
        && beforeJobRefresh != afterJobRefresh && changedJobs.first?.url?.lastPathComponent == "999")
+
+let vercelProjectList = """
+[
+  {"id":"prj_one","name":"cala","updatedAt":"1794917700000","framework":"nextjs",
+   "alias":[{"domain":"preview.example.com","environment":"preview"},
+            {"domain":"cala.example.com","environment":"production"},
+            {"domain":"www.cala.example.com","environment":"production"},
+            {"domain":"CALA.example.com","environment":"production"}],
+   "link":{"type":"github","org":"sam","repo":"cala","repoId":42,"productionBranch":"main"},
+   "targets":{"production":{"id":"dpl_live","readyState":"READY","createdAt":1794917600000,"alias":["old.example.com"]}},
+   "latestDeployments":[
+      {"id":"dpl_preview","target":null,"state":"READY","created":1794917900000},
+      {"id":"dpl_failed","target":"production","readyState":"ERROR","created":1794917700000}
+   ]},
+  {"id":2,"name":"docs","framework":null,"alias":[{"domain":"preview.example.com","environment":"preview"}],
+   "targets":{"production":{"state":"READY","alias":["docs.example.com"]}}},
+  {"id":"prj_empty","updatedAt":null,"latestDeployments":null,"link":null}
+]
+"""
+let vercelDecoder = JSONDecoder()
+let wrappedProjects = try vercelDecoder.decode(VercelCore.Page<VercelCore.Project>.self,
+    from: Data("{\"projects\":\(vercelProjectList),\"pagination\":{\"next\":42}}".utf8))
+let bareProjects = try vercelDecoder.decode(VercelCore.Page<VercelCore.Project>.self, from: Data(vercelProjectList.utf8))
+expect("Vercel tab reads both project shapes and normalizes numeric cursors, IDs and timestamps",
+       wrappedProjects.items.map(\.id) == ["prj_one", "2", "prj_empty"]
+       && wrappedProjects.items.map(\.name) == bareProjects.items.map(\.name)
+       && wrappedProjects.next == "42" && bareProjects.next == nil
+       && wrappedProjects.items[0].updatedAt == Date(timeIntervalSince1970: 1_794_917_700)
+       && wrappedProjects.items[2].updatedAt == nil)
+let firstVercelProject = wrappedProjects.items[0]
+expect("Vercel tab maps the latest production attempt, independently of preview and live domains",
+       firstVercelProject.latestProduction?.id == "dpl_failed"
+       && firstVercelProject.latestProduction?.state == .error
+       && firstVercelProject.framework == "nextjs" && firstVercelProject.productionBranch == "main"
+       && firstVercelProject.repoURL?.absoluteString == "https://github.com/sam/cala")
+let detailDomains = try vercelDecoder.decode(VercelCore.Page<VercelCore.Domain>.self, from: Data("""
+{"domains":[{"name":"live.example.com","gitBranch":null},{"name":"debug.example.com","gitBranch":"debug"},
+            {"name":"staging.example.com","customEnvironmentId":"env_staging"},{"name":"second.example.com"}]}
+""".utf8))
+expect("Vercel tab prefers production aliases, then target aliases, then production-only detail domains",
+       firstVercelProject.domains == ["cala.example.com", "www.cala.example.com"]
+       && wrappedProjects.items[1].domains == ["docs.example.com"] && wrappedProjects.items[2].domains.isEmpty
+       && detailDomains.items.compactMap(\.productionName) == ["live.example.com", "second.example.com"])
+
+let recentVercelDeployments = try vercelDecoder.decode(VercelCore.Page<VercelCore.Deployment>.self, from: Data("""
+{"deployments":[
+  {"uid":"production","readyState":"READY","state":"BUILDING","target":"production","created":"1794917700000",
+   "url":"cala-abc.vercel.app","meta":{"githubCommitRef":"main","githubCommitSha":"1234567890",
+       "githubCommitMessage":"Publish Cala","unrelatedCount":15},"gitSource":{"ref":"other","sha":"bad"}},
+  {"uid":50,"state":"INITIALIZING","target":null,"url":null,"createdAt":1794917710000,
+   "meta":{"githubCommitRef":null},"gitSource":{"ref":"feature/panel","sha":"0987654321"}},
+  {"state":"QUEUED","target":"staging","meta":null}
+]}
+""".utf8)).items
+expect("Vercel deployment metadata prefers GitHub fields and falls back to gitSource",
+       recentVercelDeployments[0].isProduction && recentVercelDeployments[0].branch == "main"
+       && recentVercelDeployments[0].shortSHA == "1234567" && recentVercelDeployments[0].message == "Publish Cala"
+       && recentVercelDeployments[0].url?.absoluteString == "https://cala-abc.vercel.app"
+       && recentVercelDeployments[0].state == .ready
+       && recentVercelDeployments[1].id == "50" && !recentVercelDeployments[1].isProduction
+       && recentVercelDeployments[1].state == .building && recentVercelDeployments[1].url == nil
+       && recentVercelDeployments[1].branch == "feature/panel" && recentVercelDeployments[1].shortSHA == "0987654"
+       && recentVercelDeployments[2].state == .queued && !recentVercelDeployments[2].isProduction)
+expect("Vercel production badges cover ready, building, error, canceled, queued and unknown states",
+       ["READY", "BUILDING", "ERROR", "CANCELED", "QUEUED", "BLOCKED", "INITIALIZING", "new"].map(VercelCore.State.init)
+       == [.ready, .building, .error, .canceled, .queued, .queued, .building, .unknown])
+
+let vercelRequestTime = Date(timeIntervalSince1970: 1_794_917_700)
+func vercelRetry(after: String? = nil, reset: String? = nil, body: String = "") -> Date? {
+    (VercelCore.requestProblem(status: 429, retryAfter: after, reset: reset, body: Data(body.utf8),
+                               now: vercelRequestTime) as? VercelCore.RateLimit)?.retryAt
+}
+expect("Vercel 429 honors Retry-After seconds and dates, reset headers and response limits",
+       vercelRetry(after: "45") == vercelRequestTime.addingTimeInterval(45)
+       && vercelRetry(after: "Tue, 17 Nov 2026 12:16:00 GMT") == Date(timeIntervalSince1970: 1_794_917_760)
+       && vercelRetry(after: "10", reset: "1794917730") == vercelRequestTime.addingTimeInterval(30)
+       && vercelRetry(body: #"{"error":{"limit":{"resetMs":1794917750000}}}"#) == vercelRequestTime.addingTimeInterval(50)
+       && vercelRetry(after: "NaN", reset: "0") == vercelRequestTime.addingTimeInterval(120))
+expect("Vercel 403 distinguishes an invalid token from denied access",
+       VercelCore.requestProblem(status: 403, retryAfter: nil, reset: nil,
+          body: Data(#"{"error":{"invalidToken":true}}"#.utf8)) as? ProjectsProblem == .invalidToken
+       && VercelCore.requestProblem(status: 403, retryAfter: nil, reset: nil, body: Data()) as? ProjectsProblem == .accessDenied)

@@ -17,6 +17,7 @@ enum ProjectsSnapshots {
     // Only used by main's baseline view, which includes the retained height in fittingSize.
     static var naturalHeight: CGFloat = 0
     static var tabActions: [String: () -> Void] = [:]
+    static var rowActions: [String: () -> Void] = [:]
 
     struct Source: Equatable {
         let model: ObjectIdentifier
@@ -39,7 +40,7 @@ enum ProjectsSnapshots {
     static var measuredRows: Rows?
     static var appliedLayout: Layout?
 
-    private enum Tab: String { case activity = "Actividad", repos = "Repos" }
+    private enum Tab: String { case activity = "Actividad", repos = "Repos", vercel = "Vercel" }
     private enum Resize { case opening, settle, hold }
 
     private struct Sample {
@@ -166,10 +167,61 @@ enum ProjectsSnapshots {
         precondition(more.frame.height <= 666 && moreFooter.maxY <= more.frame.height - 17,
                      "The footer must fit when the More row is visible")
         print("footerMaxYFromMore=\(moreFooter.maxY) availableHeight=666")
+        standard.hide()
+        try captureVercel(model: model, now: now, output: output)
         #endif
     }
 
     #if !PROJECTS_BEFORE
+    private static func captureVercel(model: TaskbarModel, now: Date, output: URL) throws {
+        let decoder = JSONDecoder()
+        let time = Int64(now.addingTimeInterval(-6 * 60).timeIntervalSince1970 * 1_000)
+        let projects = try decoder.decode(VercelCore.Page<VercelCore.Project>.self, from: Data("""
+        [
+          {"id":"prj_cala","name":"cala-web","framework":"nextjs","updatedAt":\(time),
+           "alias":[{"domain":"cala.example.com","environment":"production"}],
+           "link":{"type":"github","org":"fixture","repo":"cala","productionBranch":"main"},
+           "targets":{"production":{"id":"live","readyState":"READY","createdAt":\(time)}}},
+          {"id":"prj_docs","name":"documentacion","framework":"astro",
+           "latestDeployments":[{"id":"docs","target":"production","readyState":"BUILDING","createdAt":\(time)}]}
+        ]
+        """.utf8)).items
+        let deployments = try decoder.decode(VercelCore.Page<VercelCore.Deployment>.self, from: Data("""
+        {"deployments":[
+            {"uid":"live","readyState":"READY","target":"production","created":\(time),"url":"cala-live.vercel.app",
+             "gitSource":{"ref":"main","sha":"ab123cd45"},"meta":{"githubCommitMessage":"Actualizar el catálogo"}},
+            {"uid":"preview","readyState":"QUEUED","created":\(time),"url":"cala-preview.vercel.app",
+             "meta":{"githubCommitRef":"mejoras","githubCommitSha":"123456789"}}
+        ]}
+        """.utf8)).items
+        let account = VercelCore.Account(id: "fixture", username: "sergio", defaultTeamId: "team_cala")
+        let groups = [
+            VercelCore.Group(teamID: "team_cala", slug: "equipo-cala", name: "Equipo Cala", plan: "pro", projects: [projects[0]]),
+            VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [projects[1]])
+        ]
+        let project = projects[0]
+        ProjectsService.shared.vercelTab.publishFixture(.init(account: account, groups: groups), project: project,
+                                                       detail: .init(deployments: deployments), now: now)
+        let flyout = FlyoutController(model: model) { _, _, _ in }
+        defer { flyout.stop() }
+        open(flyout, barTop: 74, room: 776, budget: 700)
+        try waitForLayout("apertura Vercel", flyout, tab: .activity, repos: 11, resize: .opening)
+        guard let selectVercel = tabActions[Tab.vercel.rawValue] else { throw SnapshotError("Missing Vercel selector") }
+        selectVercel()
+        let list = try capture("14-vercel-proyectos", flyout, output, tab: .vercel, repos: 11)
+        guard let expand = rowActions[project.id] else { throw SnapshotError("Missing Vercel row action") }
+        expireInteraction()
+        expand()
+        // The tab and repository count stay the same when the measured detail expands.
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while flyout.projectsNaturalHeight <= list.contentHeight + 1 {
+            if ProcessInfo.processInfo.systemUptime >= deadline { throw SnapshotError("Vercel detail did not expand") }
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        let detail = try capture("15-vercel-despliegues", flyout, output, tab: .vercel, repos: 11)
+        precondition(detail.frame.origin == list.frame.origin, "Vercel detail must keep the flyout anchored")
+    }
+
     private static func checkMenus(_ flyout: FlyoutController, initial: Sample, repos: Sample,
                                    reduced: ProjectsSnapshot, now: Date, output: URL) throws {
         clickTab(.repos, in: flyout)
@@ -212,6 +264,7 @@ enum ProjectsSnapshots {
         appliedLayout = nil
         naturalHeight = 0
         tabActions.removeAll()
+        rowActions.removeAll()
     }
 
     private static func open(_ flyout: FlyoutController, barTop: CGFloat, room: CGFloat, budget: CGFloat) {
