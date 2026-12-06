@@ -1450,7 +1450,7 @@
   .widget-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(112px,1fr)); grid-auto-flow:dense; gap:8px; color:var(--text); font:inherit; }
   @media (min-width:1280px) {
     .widgets-section { padding-block:36px; }
-    .widget-grid { grid-template-columns:repeat(7,minmax(0,1fr)); }
+    .widget-grid { grid-template-columns:repeat(8,minmax(0,1fr)); }
   }
   .widget-tile { display:grid; justify-items:center; align-content:center; gap:8px; min-height:104px; padding:10px 8px; border:1px solid var(--line); border-radius:12px; background:var(--card); color:var(--text); text-align:center; cursor:pointer; transition:background-color .12s; }
   .widget-tile[hidden] { display:none; }

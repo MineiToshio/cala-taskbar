@@ -30,18 +30,18 @@ run(async()=>{const b=await launch(engine);try{
     console.log(engine,w,'sección Widgets',Math.round(r.h),'px ·',r.cols,'columnas');
   }
   await p.setViewportSize({width:1440,height:900});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
-  // Grid: 19 tiles, featured ones span 2 columns, every tile shows a face and a name.
+  // Grid: 20 tiles, featured ones span 2 columns, every tile shows a face and a name.
   const grid=await p.evaluate(()=>{const tiles=[...document.querySelectorAll('#widget-grid .widget-tile')];const one=tiles.find(t=>!t.hasAttribute('data-featured')).getBoundingClientRect().width;
     return {n:tiles.length,cols:getComputedStyle(document.querySelector('#widget-grid')).gridTemplateColumns.split(' ').length,
       featured:tiles.filter(t=>t.hasAttribute('data-featured')).map(t=>[t.dataset.widget,Math.round(t.getBoundingClientRect().width/one)]),
       complete:tiles.every(t=>t.querySelector('.tile-face').children.length&&t.querySelector('.tile-name').textContent.trim())};});
-  assert.equal(grid.n,19);assert.ok(grid.complete);
+  assert.equal(grid.n,20);assert.ok(grid.complete);
   assert.deepEqual(grid.featured.map(([id,span])=>[id,span>=2]),[['calendar',true],['projects',true]]);
-  // Filter: Development shows 4; All restores 19; arrows move the selection.
+  // Filter: Development shows 4; All restores 20; arrows move the selection.
   const visible=()=>p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].filter(t=>!t.hidden).length);
   await p.locator('.widget-filter [data-filter=dev]').click();assert.equal(await visible(),4);
   await p.keyboard.press('ArrowRight');assert.equal(await p.locator('.widget-filter [aria-selected=true]').getAttribute('data-filter'),'mac');
-  await p.keyboard.press('Home');assert.equal(await visible(),19);
+  await p.keyboard.press('Home');assert.equal(await visible(),20);
   // Every tile opens its sheet with the right panel; Esc closes and focus returns to the tile.
   const ids=await p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].map(t=>t.dataset.widget));
   for(const [i,id] of ids.entries()){
@@ -54,6 +54,16 @@ run(async()=>{const b=await launch(engine);try{
     assert.deepEqual([s.panel,s.visible,s.inside,s.wide],[id,true,true,false],id+' sheet panel');
     if(s.panel!==null&&s.panel!==''){assert.ok(s.panel===id||s.panel==='more',id+' panel '+s.panel);assert.ok(s.visible);}
     assert.equal(s.title,'sheet-title');
+    if(id==='music'){
+      assert.equal(await tile.locator('.tile-name').textContent(),copy['v9.widget.music.name']);
+      assert.equal(await p.locator('#sheet-title').textContent(),copy['v9.widget.music.name']);
+      assert.equal(await p.locator('.sheet-benefit').textContent(),copy['v9.widget.music.benefit']);
+      assert.ok((await p.locator('.sheet-needs').textContent()).includes(copy['v9.widget.music.needs']));
+      const signIn=p.locator('#widget-display [data-value=musicSignIn]');
+      assert.equal(await signIn.textContent(),copy['native.musicSignIn']);
+      await signIn.click();
+      assert.ok(await p.getByText(copy['v9.widget.music.needs'],{exact:true}).isVisible());
+    }
     await p.keyboard.press('Escape');
     await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
     assert.equal(await p.evaluate(()=>document.activeElement.dataset.widget),id,'focus back on '+id);
@@ -230,17 +240,17 @@ run(async()=>{const b=await launch(engine);try{
   assert.equal(await diskInBar(),true,'Disk back after reset');
   assert.equal(await p.locator('#tray-settings [data-slot-group=hidden] [data-slot-row=weather]').count(),1);
   await p.keyboard.press('Escape');
-  // Restoring a saved layout from before Weather preserves custom settings and adds it to Hidden.
+  // Restoring a saved layout from before Weather and Music preserves custom settings and adds both to Hidden.
   await p.evaluate(()=>{
     const saved=JSON.parse(localStorage.getItem('cala-website-tray'));
-    saved.hidden=saved.hidden.filter(id=>id!=='weather');
+    saved.hidden=saved.hidden.filter(id=>!['weather','music'].includes(id));
     saved.columns=8;
     localStorage.setItem('cala-website-tray',JSON.stringify(saved));
   });
   // #feature-tray lands on #widgets.
   await p.goto('about:blank');await gotoHome(p,url+'#feature-tray');await p.waitForTimeout(1500);
   assert.ok(await p.evaluate(()=>Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<80&&location.hash==='#widgets'),'alias');
-  assert.deepEqual(await p.evaluate(()=>[trayPlacement.columns,trayPlacement.hidden]),[8,['weather']]);
+  assert.deepEqual(await p.evaluate(()=>[trayPlacement.columns,trayPlacement.hidden]),[8,['weather','music']]);
   assert.deepEqual(errors,[]);
-  console.log(engine,'→ 19 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets');
+  console.log(engine,'→ 20 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets');
 }finally{await b.close();}});

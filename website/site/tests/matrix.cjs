@@ -25,7 +25,7 @@ const [url,engine,shots]=process.argv.slice(2);
       if(weather.scrollWidth>weather.clientWidth+1)throw new Error('Weather panel has horizontal overflow');
       return {overflow:document.documentElement.scrollWidth-innerWidth,rows:ids.length,locale:document.documentElement.lang};
     });
-    assert.deepEqual(metrics,{overflow:0,rows:19,locale});
+    assert.deepEqual(metrics,{overflow:0,rows:20,locale});
     const settings=page.locator('#widget-display [data-panel=weather] [data-value=weatherSettings]');
     await settings.scrollIntoViewIfNeeded();
     const settingsFit=await settings.evaluate(row=>{
@@ -56,7 +56,7 @@ const [url,engine,shots]=process.argv.slice(2);
       assert.ok(contrast>=3.3,`Weather forecast range contrast ${contrast.toFixed(2)}:1`);
     }
     assert.deepEqual(errors,[]);
-    console.log(engine+' '+width+'×'+height+' '+locale+' '+colorScheme+' → 19 widgets, 0 errores, 0 desbordamientos');
+    console.log(engine+' '+width+'×'+height+' '+locale+' '+colorScheme+' → 20 widgets, 0 errores, 0 desbordamientos');
   }
   for(const [width,height,before,first,next,tomorrow] of [
     [375,812,'2026-12-04T17:59:00Z','2026-12-04T18:00:00Z','2026-12-04T19:00:00Z','Saturday'],

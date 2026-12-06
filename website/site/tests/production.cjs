@@ -369,7 +369,7 @@ run(async () => {
       assert.equal(await page.locator('[data-i18n=heroTitle]').innerText(), copy.heroTitle);
       const initial = await page.evaluate(() => window.initialScene);
       assert.ok(initial.desktop > 0, 'sample desktop at DOMContentLoaded');
-      assert.equal(initial.tiles, 19, 'widgets at DOMContentLoaded');
+      assert.equal(initial.tiles, 20, 'widgets at DOMContentLoaded');
       assert.equal(initial.permission, copy.accessPurpose, 'localized permission at DOMContentLoaded');
       assert.equal(await page.locator('meta[name=color-scheme]').getAttribute('content'), 'dark light');
       await assertAlternates(page, paths.home);

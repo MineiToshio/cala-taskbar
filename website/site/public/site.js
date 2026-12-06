@@ -47,7 +47,7 @@ const widgets = [
   ['projects','code',380], ['mail','envelope',380], ['tasks','checklist',380], ['battery','battery',316],
   ['keyboard','keyboard',316], ['bluetooth','bluetooth',316], ['brightness','sun',316],
   ['user','person',316], ['downloads','download-circle',316], ['trash','trash',316],
-  ['weather','weather-cloud',336], ['calendar','calendar',380], ['join','video',380]
+  ['weather','weather-cloud',336], ['music','music',336], ['calendar','calendar',380], ['join','video',380]
 ];
 const widgetById = Object.fromEntries(widgets.map(widget => [widget[0],widget]));
 const widgetName = id => caption('widget.' + id + '.name');
@@ -73,6 +73,8 @@ function smallPanel(scene, id) {
           group('knownNetworks',networks.filter(([name,secure]) => !secure && name !== s.network)) +
           group('otherNetworks',networks.filter(([,secure]) => secure)) + divider : '') + foot('gear','wifiSettings');
     }
+    case 'music':
+      return head('musicService') + divider + foot('music','musicSignIn');
     case 'volume':
       return head('sound',toggle('sound',s.sound,'sound')) + slider('sound',s.volume,'speaker.fill','speaker.wave.3.fill') +
         divider + foot('gear','soundSettings');
@@ -2448,6 +2450,10 @@ class Display {
     };
     switch (action) {
       case 'external':
+        if (value === 'musicSignIn') {
+          this.explain({title:app(value),body:t('v9.widget.music.needs'),anchor:button,row:true});
+          return;
+        }
         if (value === 'join') { this.explain({title:t('v11.joinTitle'),body:t('v11.joinBody'),anchor:button,glyph:icon('video')}); return; }
         {
           const name = app(value).replace(/…$/,'');
@@ -3744,7 +3750,7 @@ async function startChapter(name,button) {
 }
 for(const button of document.querySelectorAll('[data-demo]'))button.addEventListener('click',()=>startChapter(button.dataset.demo,button).catch(console.error));
 const groups = [
-  ['day',()=>t('v10.groupDay'),['calendar','weather','mail','tasks']],
+  ['day',()=>t('v10.groupDay'),['calendar','weather','mail','tasks','music']],
   ['dev',()=>t('v10.groupDev'),['claude-codex','projects','servers','docker']],
   ['mac',()=>t('v10.groupMac'),['system','disk','battery','downloads','trash']],
   ['quick',()=>t('v10.groupQuick'),['wifi','bluetooth','volume','brightness','keyboard','user']]
@@ -3755,7 +3761,8 @@ const tags={
   docker:()=>t('v10.tagDocker'),battery:()=>t('v10.tagBattery'),brightness:()=>t('v10.tagBrightness')
 };
 const placementKeys=['bar','more','hidden'];
-const shippedOrder=()=>({bar:[...barDefaults],more:[...moreDefaults],hidden:['weather']});
+const optionalWidgets=['weather','music'];
+const shippedOrder=()=>({bar:[...barDefaults],more:[...moreDefaults],hidden:[...optionalWidgets]});
 const initialPlacement=()=>{
   try{
     const saved=JSON.parse(preference('cala-website-tray'));
@@ -3763,14 +3770,14 @@ const initialPlacement=()=>{
     const ids=placementKeys.flatMap(key=>saved[key]);
     if(new Set(ids).size===ids.length && ids.every(id=>widgetOrder.includes(id)&&id!=='calendar')
         && Number.isInteger(saved.columns) && saved.columns>=3 && saved.columns<=10 && typeof saved.trayOn==='boolean'){
-      if(ids.length===widgetOrder.length-1)return saved;
-      if(ids.length===widgetOrder.length-2 && !ids.includes('weather'))return {...saved,hidden:[...saved.hidden,'weather']};
+      const missing=widgetOrder.filter(id=>id!=='calendar'&&!ids.includes(id));
+      if(missing.every(id=>optionalWidgets.includes(id)))return {...saved,hidden:[...saved.hidden,...missing]};
     }
   }catch{}
   return {
     bar:['wifi','volume','claude-codex','system','servers','projects','battery'],
     more:['keyboard','bluetooth','brightness','disk','docker','tasks','user','downloads','trash'],
-    hidden:['mail','weather'],columns:6,trayOn:true
+    hidden:['mail',...optionalWidgets],columns:6,trayOn:true
   };
 };
 const trayPlacement=initialPlacement();

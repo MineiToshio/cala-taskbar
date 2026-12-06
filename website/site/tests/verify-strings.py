@@ -65,6 +65,10 @@ tour_copy = {'tour.count', 'tour.finish', 'tour.finderTitle', 'tour.switchTitle'
 tour_controls = {'v10.back', 'demo.next', 'demo.pause', 'v10.endTour', 'v10.yourTurn', 'v10.startAgain', 'v10.allFeatures'}
 # Edits after approval: the stable Cala.dmg download and app changes through 1.5.18 (HANDOFF.md).
 app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose'}
+music_copy = {
+    'v9.widget.music.name', 'v9.widget.music.benefit', 'v9.widget.music.needs',
+    'native.musicService', 'native.musicSignIn',
+}
 weather_faq = ('weatherQ', 'weatherA', 'weatherDemoLink')
 weather_copy = set(weather_faq) | {
     'v9.widget.weather.name', 'v9.widget.weather.benefit', 'v9.widget.weather.needs',
@@ -86,7 +90,7 @@ claim_prefixes = ('v10.', 'v11.', 'v12.')
 same = {'v11.demoTag', 'v11.keyTab', 'v12.content.files.dmg'}
 for key in en:
     assert isinstance(en[key], str) and isinstance(es[key], str), key
-    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy | weather_copy:
+    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy | weather_copy | music_copy:
         assert en[key].strip() and es[key].strip(), f'Empty production string: {key}'
     assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', es[key])), key
     if key == 'tour.count':
@@ -100,7 +104,7 @@ for key in en:
 approved_markup = RenderedCopy((design / 'index.html').read_text())
 for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
-    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy
+    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy | music_copy
     assert dictionary.keys() == expected_keys, f'{lang}: {sorted(dictionary.keys() ^ expected_keys)}'
     differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits | app_sync_edits]
     assert not differences, (lang, differences)
