@@ -223,9 +223,23 @@ final class TrayModule: CalaModule {
             flyout.fm.musicPlayerOpen = true
             return
         }
-        guard let target = controller.flyoutBar ?? controller.bars.first else { return }
-        click(trayMusic, bar: target, controller: controller)
-        flyout?.fm.musicPlayerOpen = flyout?.isVisible == true && flyout?.kind == trayMusic
+        guard let route = TrayServicePlan.panelRoute(for: store.config.place(trayMusic)),
+              let target = controller.flyoutBar ?? controller.bars.first else { return }
+        switch route {
+        case .bar:
+            click(trayMusic, bar: target, controller: controller)
+            flyout?.fm.musicPlayerOpen = flyout?.isVisible == true && flyout?.kind == trayMusic
+        case .more:
+            // Music has no icon in the bar: open More, then its Music sub-pane the way a tap on its cell does.
+            if flyout?.isVisible != true || flyout?.kind != trayMore {
+                click(trayMore, bar: target, controller: controller)
+            }
+            guard let flyout, flyout.isVisible, flyout.kind == trayMore else { return }
+            flyout.fm.fromMore = true
+            flyout.fm.kind = trayMusic
+            flyout.fm.token += 1
+            flyout.fm.musicPlayerOpen = true
+        }
     }
 
     /// Whether a service runs now (callers outside the tray, e.g. the Cleanup window's disk rescan).

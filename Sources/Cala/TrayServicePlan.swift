@@ -93,6 +93,18 @@ enum TrayServicePlan {
         !placeable.contains(id) || shown.contains(id)
     }
 
+    /// Where a panel of a placeable item opens from: the item's own icon in the bar, or inside the More panel.
+    /// A hidden item opens nothing.
+    enum PanelRoute: Equatable { case bar, more }
+
+    static func panelRoute(for place: TrayPlace) -> PanelRoute? {
+        switch place {
+        case .hidden: nil
+        case .more: .more
+        case .bar: .bar
+        }
+    }
+
     /// The free-space reading feeds the Disk item and the restart advisor of the CPU item.
     static func readsDiskInfo(_ visible: Set<String>) -> Bool {
         visible.contains(trayDisk) || visible.contains(traySystem)

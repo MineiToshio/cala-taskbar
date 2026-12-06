@@ -249,6 +249,16 @@ guard !TrayServicePlan.acceptsClick(trayMail, shown: mailHidden, placeable: plac
 }
 print("PASS A late click on a hidden item opens nothing; More, the clock and items in More still open")
 
+// Opening Music's player after sign-in: from its bar icon, or through More when it lives there (it has no icon).
+guard TrayServicePlan.panelRoute(for: .more) == .more,
+      TrayServicePlan.panelRoute(for: .hidden) == nil,
+      TrayServicePlan.panelRoute(for: .bar) == .bar,
+      TrayServicePlan.acceptsClick(trayMore, shown: shown(hiding: [], more: [trayMusic]), placeable: placeable),
+      TrayServicePlan.acceptsClick(trayMusic, shown: shown(hiding: [], more: [trayMusic]), placeable: placeable) else {
+    fatalError("FAIL Music opens from the bar, through More when placed there, and not at all when hidden")
+}
+print("PASS Music opens from the bar, through More when placed there, and not at all when hidden")
+
 // MARK: More panel grid and drag
 let moreSpan: (String) -> Int = { $0 == "u" ? 2 : 1 }
 let moreRows = trayMoreRows(["a", "b", "u", "c", "d"], columns: 3, span: moreSpan)

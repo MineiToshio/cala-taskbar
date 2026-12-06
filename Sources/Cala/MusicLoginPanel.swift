@@ -44,16 +44,19 @@ final class MusicLoginPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        let wasVisible = isVisible
         super.orderOut(sender)
-        setContentSize(Self.hiddenContentSize)
+        if wasVisible { setContentSize(Self.hiddenContentSize) }
     }
 
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.keyCode == 53, isVisible {
-            orderOut(nil)
-            return
-        }
-        super.sendEvent(event)
+    /// Esc closes the panel only when nothing inside handled it: the web page gets the key first, so Google's account
+    /// chooser, autocomplete and dialogs keep their own Esc. What the page leaves unhandled reaches the window here.
+    override func cancelOperation(_ sender: Any?) {
+        orderOut(nil)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { orderOut(nil) } else { super.keyDown(with: event) }
     }
 
     /// The web view goes away with the player, not with the panel.
