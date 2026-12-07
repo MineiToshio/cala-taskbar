@@ -934,12 +934,12 @@ private extension ProjectsPane {
                         link(tx("View usage on Vercel", "Ver uso en Vercel"), group.usageURL)
                     }
                     if let id = group.billingTeamID, let read = vercel.billing[id] {
-                        if let summary = read.summary, now < summary.cycleEnd {
-                            vercelBillingSummary(summary)
-                        } else if read.loading {
+                        let summary = read.summary?.current(at: now)
+                        if let summary { vercelBillingSummary(summary) }
+                        if summary == nil && read.loading {
                             Text(tx("Loading usage…", "Cargando uso…")).font(.system(size: 11)).foregroundStyle(muted)
-                        } else {
-                            Text(vercelBillingProblem(read.problem ?? .noData))
+                        } else if let problem = read.problem ?? (summary == nil ? .noData : nil) {
+                            Text(vercelBillingProblem(problem))
                                 .font(.system(size: 11)).foregroundStyle(secondary)
                         }
                     }
@@ -951,9 +951,10 @@ private extension ProjectsPane {
     }
 
     func vercelBillingSummary(_ summary: VercelBilling.Summary) -> some View {
-        let start = vercelBillingDate(summary.cycleStart)
-        let end = vercelBillingDate(summary.cycleEnd.addingTimeInterval(-1))
-        let through = vercelBillingDate(summary.dataThrough)
+        let language = tx("en", "es")
+        let start = VercelBilling.formatDay(summary.cycleStart, language: language)
+        let end = VercelBilling.formatDay(summary.cycleEnd.addingTimeInterval(-1), language: language)
+        let through = VercelBilling.formatDay(summary.lastUsageDay, language: language)
         let total = vercelMoney(summary.spent, currency: summary.currency)
         let credit = vercelMoney(VercelBilling.includedCredit, currency: VercelBilling.creditCurrency)
         return VStack(alignment: .leading, spacing: 5) {
@@ -966,9 +967,7 @@ private extension ProjectsPane {
                 Text(total).font(.system(size: 14, weight: .semibold)).monospacedDigit().fixedSize()
             }
             if let progress = summary.creditProgress, let remaining = summary.remaining, let overage = summary.overage {
-                ProgressView(value: progress)
-                    .tint(overage > 0 ? color(.attention) : accent)
-                    .accessibilityLabel(tx("Included credit used", "Crédito incluido utilizado"))
+                vercelCreditBar(progress, overBudget: overage > 0)
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(tx("Included credit · \(credit)", "Crédito incluido · \(credit)"))
                     Spacer(minLength: 0)
@@ -1011,9 +1010,18 @@ private extension ProjectsPane {
         .foregroundStyle(secondary)
     }
 
-    func vercelBillingDate(_ date: Date) -> String {
-        date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted,
-                                        locale: Locale(identifier: tx("en", "es")), timeZone: VercelBilling.timeZone))
+    func vercelCreditBar(_ progress: Double, overBudget: Bool) -> some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Capsule().fill(ink.opacity(0.13))
+                Capsule().fill(overBudget ? color(.attention) : accent)
+                    .frame(width: geometry.size.width * progress)
+            }
+        }
+        .frame(height: 7)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tx("Included credit used", "Crédito incluido utilizado"))
+        .accessibilityValue(progress.formatted(.percent.locale(Locale(identifier: tx("en", "es")))))
     }
 
     func vercelMoney(_ amount: Decimal, currency: String) -> String {
@@ -1048,6 +1056,7 @@ private extension ProjectsPane {
         case .forbidden: tx("Your Vercel role can’t view this team’s usage.", "Tu rol en Vercel no permite consultar el uso de este equipo.")
         case .notFound: tx("Vercel couldn’t find this team’s usage data.", "Vercel no encontró los datos de uso de este equipo.")
         case .unavailable: tx("Vercel doesn’t have the data yet. Try again later.", "Vercel todavía no tiene los datos, prueba más tarde.")
+        case .rateLimited: tx("Vercel limited usage requests. Try again later.", "Vercel limitó las consultas de uso. Intenta más tarde.")
         case .request(let error): tx("Vercel usage · \(error.text)", "Uso de Vercel · \(error.text)")
         }
     }

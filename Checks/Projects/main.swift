@@ -1127,6 +1127,12 @@ expect("Vercel Billing identifies the newest shifted cycle and uses the latest c
        focusSummary.cycleStart == billingISO.date(from: "2026-11-20T08:00:00Z")
        && focusSummary.cycleEnd == billingISO.date(from: "2026-12-20T08:00:00Z")
        && focusSummary.dataThrough == billingISO.date(from: "2026-12-05T08:00:00Z"))
+expect("Vercel Billing displays December 4 for a charge ending at Pacific midnight on December 5",
+       VercelBilling.formatDay(focusSummary.lastUsageDay, language: "es")
+       == VercelBilling.formatDay(billingISO.date(from: "2026-12-04T20:00:00Z")!, language: "es"))
+expect("Vercel Billing can retain a cached summary through a failed read only within its cycle",
+       focusSummary.current(at: focusSummary.cycleEnd.addingTimeInterval(-1))?.spent == focusSummary.spent
+       && focusSummary.current(at: focusSummary.cycleEnd) == nil)
 expect("Vercel Billing sums only effective usage cost and displays signed credits separately",
        focusSummary.spent == Decimal(string: "30.25") && focusSummary.currency == "USD"
        && focusSummary.appliedCredits == Decimal(string: "-5.25")
@@ -1166,8 +1172,20 @@ expect("Vercel Billing maps permission and lookup errors and honors both forms o
        && VercelBilling.responseProblem(status: 503, retryAfter: "45", now: billingNow) == .unavailable(retryAt: focusRetry)
        && VercelBilling.responseProblem(status: 503, retryAfter: "Sun, 06 Dec 2026 20:00:45 GMT",
                                         now: billingNow) == .unavailable(retryAt: focusRetry))
+let focusReset = billingNow.addingTimeInterval(60)
+let focusResetHeader = String(Int64(focusReset.timeIntervalSince1970))
+let focusLimit = VercelBilling.responseProblem(status: 429, retryAfter: "45", reset: focusResetHeader, now: billingNow)
+expect("Vercel Billing distinguishes 429 and waits for the latest valid rate-limit header",
+       focusLimit == .rateLimited(retryAt: focusReset) && focusLimit?.retryAt == focusReset
+       && VercelBilling.responseProblem(status: 429, retryAfter: nil, reset: focusResetHeader,
+                                        now: billingNow) == .rateLimited(retryAt: focusReset)
+       && VercelBilling.responseProblem(status: 429, retryAfter: "45", now: billingNow) == .rateLimited(retryAt: focusRetry)
+       && VercelBilling.responseProblem(status: 429, retryAfter: nil, now: billingNow)
+           == .rateLimited(retryAt: billingNow.addingTimeInterval(120)))
 expect("Vercel Billing caches reads for 15 minutes and manual refresh honors server backoff",
        !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: nil, now: billingNow.addingTimeInterval(899), force: false)
        && VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: nil, now: billingNow.addingTimeInterval(900), force: false)
        && VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: nil, now: billingNow, force: true)
-       && !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusRetry, now: billingNow, force: true))
+       && !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusRetry, now: billingNow, force: true)
+       && !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusLimit?.retryAt, now: focusRetry, force: true)
+       && VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusLimit?.retryAt, now: focusReset, force: true))

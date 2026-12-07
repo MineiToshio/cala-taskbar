@@ -15,6 +15,12 @@ enum VercelBilling {
         let appliedCredits: Decimal?
         let services: [Service]
 
+        var lastUsageDay: Date { dataThrough.addingTimeInterval(-1) }
+
+        func current(at date: Date) -> Self? {
+            cycleStart <= date && date < cycleEnd ? self : nil
+        }
+
         var remaining: Decimal? {
             currency == creditCurrency ? max(0, includedCredit - spent) : nil
         }
@@ -47,11 +53,15 @@ enum VercelBilling {
     enum Problem: Error, Equatable, Sendable {
         case noData, malformed, mixedCurrencies, unauthorized, forbidden, notFound
         case unavailable(retryAt: Date?)
+        case rateLimited(retryAt: Date)
         case request(ProjectsProblem)
 
         var retryAt: Date? {
-            if case .unavailable(let date) = self { return date }
-            return nil
+            switch self {
+            case .unavailable(let date): date
+            case .rateLimited(let date): date
+            default: nil
+            }
         }
     }
 
@@ -73,15 +83,21 @@ enum VercelBilling {
         ]
     }
 
-    static func responseProblem(status: Int, retryAfter: String?, now: Date = Date()) -> Problem? {
+    static func responseProblem(status: Int, retryAfter: String?, reset: String? = nil, now: Date = Date()) -> Problem? {
         switch status {
         case 200..<300: nil
         case 401: .unauthorized
         case 403: .forbidden
         case 404: .notFound
-        case 429, 503: .unavailable(retryAt: VercelCore.retryAfterDate(retryAfter, now: now))
+        case 429: .rateLimited(retryAt: VercelCore.rateLimit(retryAfter: retryAfter, reset: reset, now: now).retryAt)
+        case 503: .unavailable(retryAt: VercelCore.retryAfterDate(retryAfter, now: now))
         default: .request(.response)
         }
+    }
+
+    static func formatDay(_ date: Date, language: String) -> String {
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted,
+                                        locale: Locale(identifier: language), timeZone: timeZone))
     }
 
     static func summarize(_ data: Data, now: Date = Date()) throws -> Summary {

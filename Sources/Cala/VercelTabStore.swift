@@ -143,7 +143,7 @@ final class VercelTabStore: ObservableObject {
                     read.problem = nil
                 } catch {
                     guard !Task.isCancelled else { return }
-                    read.summary = nil
+                    read.summary = read.summary?.current(at: Date())
                     read.problem = (error as? VercelBilling.Problem) ?? .request(ProjectsProblem(error))
                 }
                 read.loading = false
@@ -193,14 +193,15 @@ extension ProjectsFetch {
     static func vercelBilling(teamID: String, now: Date) async throws -> VercelBilling.Summary {
         let (data, _) = try await request(host: "api.vercel.com", path: "/v1/billing/charges",
                                           query: VercelBilling.query(teamID: teamID, now: now),
-                                          token: vercelTabToken(), accept: "application/x-ndjson") { body, http in
+                                          token: vercelTabToken(), accept: "application/jsonl, application/json;q=0.9, */*;q=0.8") { body, http in
             if http.statusCode == 403,
                VercelCore.requestProblem(status: http.statusCode, retryAfter: nil, reset: nil, body: body)
                 as? ProjectsProblem == .invalidToken {
                 return VercelBilling.Problem.unauthorized
             }
             return VercelBilling.responseProblem(status: http.statusCode,
-                                                 retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+                                                 retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
+                                                 reset: http.value(forHTTPHeaderField: "X-RateLimit-Reset"))
         }
         try Task.checkCancellation()
         return try VercelBilling.summarize(data, now: now)

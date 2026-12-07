@@ -297,16 +297,20 @@ enum VercelCore {
     static func requestProblem(status: Int, retryAfter: String?, reset: String?, body: Data,
                                now: Date = Date()) -> (any Error)? {
         if status == 429 {
-            let headerReset = reset.flatMap(Double.init).flatMap(timestamp)
-            let bodyReset = (try? JSONDecoder().decode(APIError.self, from: body))?.error.limit?.retryAt
-            let candidates = [retryAfterDate(retryAfter, now: now), headerReset, bodyReset].compactMap { $0 }.filter { $0 > now }
-            return RateLimit(retryAt: candidates.max() ?? now.addingTimeInterval(120))
+            return rateLimit(retryAfter: retryAfter, reset: reset, body: body, now: now)
         }
         if status == 403, let payload = (try? JSONDecoder().decode(APIError.self, from: body))?.error,
            payload.invalidToken == true || payload.missingToken == true {
             return ProjectsProblem.invalidToken
         }
         return ProjectsProblem.httpStatus(status)
+    }
+
+    static func rateLimit(retryAfter: String?, reset: String?, body: Data = Data(), now: Date) -> RateLimit {
+        let headerReset = reset.flatMap(Double.init).flatMap(timestamp)
+        let bodyReset = (try? JSONDecoder().decode(APIError.self, from: body))?.error.limit?.retryAt
+        let candidates = [retryAfterDate(retryAfter, now: now), headerReset, bodyReset].compactMap { $0 }.filter { $0 > now }
+        return RateLimit(retryAt: candidates.max() ?? now.addingTimeInterval(120))
     }
 
     static func retryAfterDate(_ value: String?, now: Date) -> Date? {

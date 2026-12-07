@@ -249,7 +249,13 @@ enum ProjectsSnapshots {
         {"ServiceName":"Function Invocations","ChargeCategory":"Usage","ConsumedQuantity":"180000","ConsumedUnit":"invocations","EffectiveCost":"1.19","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
         {"ServiceName":"Usage Credit","ChargeCategory":"Credit","EffectiveCost":"-4.50","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
         """
-        return try VercelBilling.summarize(Data(jsonl.utf8), now: now)
+        let usage = try VercelBilling.summarize(Data(jsonl.utf8), now: now)
+        let lastCompletedDay = calendar.date(byAdding: .day, value: -1, to: now)!
+        let displayedDate = VercelBilling.formatDay(usage.lastUsageDay, language: "es")
+        precondition(displayedDate == VercelBilling.formatDay(lastCompletedDay, language: "es"),
+                     "The usage cutoff must show the last completed Pacific calendar day")
+        print("Vercel usage cutoff: \(displayedDate)")
+        return usage
     }
 
     private static func checkMenus(_ flyout: FlyoutController, initial: Sample, repos: Sample,
