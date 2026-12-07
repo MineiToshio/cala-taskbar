@@ -44,6 +44,8 @@ enum VercelBilling {
         let level: Level
         let remaining: Decimal
         let over: Decimal
+        /// Where the credit ends along a bar that holds the whole spend: 1 unless the spend went over the credit.
+        let creditPosition: Double
     }
 
     static let highUsage = 0.75
@@ -55,7 +57,8 @@ enum VercelBilling {
         let ratio = NSDecimalNumber(decimal: used / credit).doubleValue
         let over = max(0, used - credit)
         let level: Meter.Level = over > 0 ? .over : ratio >= highUsage ? .high : .normal
-        return Meter(fraction: min(1, ratio), level: level, remaining: max(0, credit - used), over: over)
+        return Meter(fraction: min(1, ratio), level: level, remaining: max(0, credit - used), over: over,
+                     creditPosition: ratio > 1 ? 1 / ratio : 1)
     }
 
     struct Service: Identifiable, Sendable {

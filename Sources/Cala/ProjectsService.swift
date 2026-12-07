@@ -34,6 +34,11 @@ final class ProjectsService: ObservableObject {
     }
     @Published private(set) var connections: [ProjectsProvider: ProjectsConnection] = [:]
     @Published private var settingsChecks: [ProjectsProvider: ProjectsConnection] = [:]
+    /// Bumped each time a provider's connection is published, even with the same value, so a Settings test taken
+    /// earlier can be told apart from the new state (see ProjectsTokenTestRecord).
+    @Published private(set) var connectionRevisions: [ProjectsProvider: Int] = [:]
+    /// The last Test connection result per provider, shared by the Settings card and the Integrations list.
+    @Published private(set) var tokenTests: [ProjectsProvider: ProjectsTokenTestRecord] = [:]
     @Published private(set) var checkingTokens = Set<ProjectsProvider>()
     @Published private(set) var changingTokens = Set<ProjectsProvider>()
     /// Decided without reading any secret (ProjectsTokenStore.presence) or from this process's one read of the token.
@@ -131,6 +136,8 @@ final class ProjectsService: ObservableObject {
         sentry.removeAll()
         connections.removeAll()
         settingsChecks.removeAll()
+        tokenTests.removeAll()
+        for provider in ProjectsProvider.allCases { bumpConnectionRevision(provider) }
         providerReads.removeAll()
         pinned = []
         snoozes = [:]
@@ -273,12 +280,34 @@ final class ProjectsService: ObservableObject {
         connections[provider] ?? settingsChecks[provider] ?? .checking
     }
 
+    func connectionRevision(_ provider: ProjectsProvider) -> Int { connectionRevisions[provider, default: 0] }
+
+    /// The connection Settings shows: a current Test connection result wins over the tray's value.
+    func settingsDisplayConnection(_ provider: ProjectsProvider) -> ProjectsConnection {
+        let connection = settingsConnection(provider)
+        return tokenTests[provider]?.connection(over: connection, revision: connectionRevision(provider)) ?? connection
+    }
+
+    func recordTokenTest(_ result: ProjectsTokenTest, for provider: ProjectsProvider) {
+        tokenTests[provider] = ProjectsTokenTestRecord(result: result, against: settingsConnection(provider),
+                                                       revision: connectionRevision(provider))
+    }
+
+    func clearTokenTest(_ provider: ProjectsProvider) {
+        tokenTests.removeValue(forKey: provider)
+    }
+
+    private func bumpConnectionRevision(_ provider: ProjectsProvider) {
+        connectionRevisions[provider, default: 0] += 1
+    }
+
     func checkTokenSettings(_ provider: ProjectsProvider) {
         guard settingsConnection(provider).shouldProbeFromSettings(trayActive: store != nil) else { return }
         guard !changingTokens.contains(provider), checkingTokens.insert(provider).inserted else { return }
         Task {
             let status = await ProjectsFetch.storedConnection(provider)
             settingsChecks[provider] = status
+            bumpConnectionRevision(provider)
             if let state = ProjectsTokenStore.shared.cachedState(provider) { publishTokenState(state, for: provider) }
             checkingTokens.remove(provider)
             if status == .connected, connections[provider]?.shouldProbeFromSettings(trayActive: true) == true {
@@ -350,7 +379,9 @@ final class ProjectsService: ObservableObject {
         }
         providerReads.removeValue(forKey: provider)
         settingsChecks.removeValue(forKey: provider)
+        tokenTests.removeValue(forKey: provider)
         connections[provider] = token == nil ? .disconnected : .connected
+        bumpConnectionRevision(provider)
         invalidateSnapshot()
         return identity
     }
@@ -423,6 +454,7 @@ final class ProjectsService: ObservableObject {
         // The panel refresh covers every configured scope. Settings also offers a smaller probe.
         settingsChecks.removeValue(forKey: provider)
         connections[provider] = status
+        bumpConnectionRevision(provider)
     }
 
     private func invalidateSnapshot() {

@@ -207,8 +207,8 @@ struct ProjectsPane: View {
                             DispatchQueue.main.async { proxy.scrollTo("vercel-top", anchor: .top) }
                         } else if let id = old?.projectID {
                             // Back returns to the row that was opened, once the list has laid out again.
+                            // The list's own onAppear scrolls once its rows exist; nothing here may use it up first.
                             pendingScroll = "vercel|\(id)"
-                            DispatchQueue.main.async { scrollToPendingRow(proxy) }
                         }
                     }
                 }
@@ -1033,8 +1033,11 @@ private extension ProjectsPane {
     @ViewBuilder func vercelRateLimit(now: Date) -> some View {
         if let limit = vercel.rateLimit {
             if limit.retryAt > now {
-                let retry = limit.retryAt.formatted(.dateTime.month().day().hour().minute().second()
-                    .locale(Locale(identifier: tx("en", "es"))))
+                // Minutes are enough; the day appears only when the limit lifts on another day.
+                let locale = Locale(identifier: tx("en", "es"))
+                let retry = Calendar.current.isDate(limit.retryAt, inSameDayAs: now)
+                    ? limit.retryAt.formatted(.dateTime.hour().minute().locale(locale))
+                    : limit.retryAt.formatted(.dateTime.month().day().hour().minute().locale(locale))
                 vercelWarning(tx("Vercel’s request limit was reached. Try again after \(retry).",
                                  "Se alcanzó el límite de solicitudes de Vercel. Intenta de nuevo a partir de \(retry)."),
                               settings: false)
@@ -1053,8 +1056,12 @@ private extension ProjectsPane {
             }
             if let directory = vercel.directory {
                 let single = directory.groups.count == 1
-                ForEach(directory.groups.filter { $0.billingTeamID != nil }) { group in
-                    vercelUsageStrip(group, single: single, now: now)
+                ForEach(directory.groups) { group in
+                    if group.billingTeamID != nil {
+                        vercelUsageStrip(group, single: single, now: now)
+                    } else {
+                        vercelUsageLinkRow(group, single: single)
+                    }
                 }
                 ForEach(directory.groups.filter { !$0.projects.isEmpty }) { group in
                     section(single ? tx("Projects", "Proyectos") : vercelGroupTitle(group), rows: group.projects,
@@ -1065,18 +1072,6 @@ private extension ProjectsPane {
                 if directory.groups.allSatisfy({ $0.projects.isEmpty }), vercel.directoryProblem == nil {
                     Text(tx("There are no projects in this account", "No hay proyectos en esta cuenta"))
                         .font(.system(size: 12)).flyoutSecondary().padding(8)
-                }
-                let unbilled = directory.groups.filter { $0.billingTeamID == nil }
-                if !unbilled.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(unbilled) { group in
-                            let title = vercelGroupTitle(group)
-                            textAction(single ? tx("See usage in Vercel", "Ver uso en Vercel")
-                                              : tx("See \(title) usage in Vercel", "Ver uso de \(title) en Vercel"),
-                                       "arrow.up.right") { open(group.usageURL) }
-                        }
-                    }
-                    .padding(.leading, 2)
                 }
             } else if vercel.refreshing {
                 Text(tx("Loading Vercel projects…", "Cargando proyectos de Vercel…"))
@@ -1105,7 +1100,7 @@ private extension ProjectsPane {
                                           : tx("\(spent) of \(credit)", "\(spent) de \(credit)"))
                             .font(.system(size: 11.5, weight: .semibold)).monospacedDigit().fixedSize()
                         Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(muted).accessibilityHidden(true)
+                            .foregroundStyle(muted).frame(width: 9).accessibilityHidden(true)
                     }
                     if let meter {
                         HStack(spacing: 8) {
@@ -1136,11 +1131,35 @@ private extension ProjectsPane {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 6)
-                vercelIconLink("arrow.up.right", title: tx("See usage in Vercel", "Ver uso en Vercel"), url: group.usageURL)
+                // A role that can't see usage in Vercel gets no link to it.
+                if !forbidden {
+                    vercelIconLink("arrow.up.right", title: tx("See usage in Vercel", "Ver uso en Vercel"), url: group.usageURL)
+                }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
             .background(card, in: RoundedRectangle(cornerRadius: 8))
         }
+    }
+
+    /// A team without usage data: a static row in the strip stack, with the same card and insets as a strip.
+    func vercelUsageLinkRow(_ group: VercelCore.Group, single: Bool) -> some View {
+        let title = single ? tx("Usage", "Uso")
+            : VercelCore.clip(vercelGroupTitle(group), maxCharacters: 28, at: [" ", "-", "_"])
+        return Button { open(group.usageURL) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
+                Spacer(minLength: 6)
+                Text(tx("See usage in Vercel", "Ver uso en Vercel")).font(.system(size: 11.5)).foregroundStyle(secondary)
+                Image(systemName: "arrow.up.right").font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(muted).frame(width: 9).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .modifier(ProjectsRowHover(tint: ink))
+            .background(card, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plainPointer)
+        .accessibilityLabel(tx("\(title): see usage in Vercel", "\(title): ver uso en Vercel"))
     }
 
     func vercelMeterBar(_ meter: VercelBilling.Meter, height: CGFloat) -> some View {
@@ -1149,6 +1168,11 @@ private extension ProjectsPane {
                 Capsule().fill(ink.opacity(0.13))
                 Capsule().fill(meter.level == .normal ? accent : color(.attention))
                     .frame(width: geometry.size.width * meter.fraction)
+                if meter.level == .over {
+                    // Where the included credit ended along the bar.
+                    Rectangle().fill(Color.white.opacity(0.9)).frame(width: 1.5)
+                        .offset(x: max(0, geometry.size.width * meter.creditPosition - 1))
+                }
             }
         }
         .frame(height: height)
@@ -1195,7 +1219,7 @@ private extension ProjectsPane {
                     if let primary {
                         // The longest form that fits, shortened by whole labels.
                         ViewThatFits(in: .horizontal) {
-                            ForEach([28, 20, 14], id: \.self) { limit in
+                            ForEach([38, 30, 24, 18], id: \.self) { limit in
                                 Text(VercelCore.compactDomain(primary, maxCharacters: limit)).lineLimit(1)
                             }
                         }
@@ -1245,7 +1269,8 @@ private extension ProjectsPane {
         HStack(spacing: 4) {
             switch status.kind {
             case .production:
-                if let state = status.state { vercelStateLabel(state, showWord: state != .ready) }
+                // The state word lives in the tooltip and the accessibility label; the name needs the room.
+                if let state = status.state { vercelStateLabel(state, showWord: false) }
             case .preview:
                 if let state = status.state { vercelStateLabel(state, showWord: false) }
                 Text(tx("Preview", "Vista previa")).font(.system(size: 10.5)).foregroundStyle(secondary)
@@ -1372,10 +1397,8 @@ private extension ProjectsPane {
                             vercelStateLabel(production.state)
                             if let date = production.createdAt {
                                 let age = age(date, now: now)
-                                // Only a ready deploy was actually deployed; a failed or running one is an attempt.
-                                Text("· " + (production.state == .ready
-                                             ? tx("Deployed to production \(age)", "Desplegado en producción \(age)")
-                                             : tx("Production · \(age)", "Producción · \(age)")))
+                                // One pattern for every state: "<state> · Production · <age>".
+                                Text("· " + tx("Production · \(age)", "Producción · \(age)"))
                                     .font(.system(size: 11)).foregroundStyle(muted)
                             }
                         }
@@ -1404,7 +1427,11 @@ private extension ProjectsPane {
 
     @ViewBuilder func vercelFacts(_ project: VercelCore.Project, now: Date) -> some View {
         let framework = VercelCore.frameworkName(project.framework)
-        if project.productionBranch != nil || framework != nil || project.updatedAt != nil {
+        // The header already says when production changed; repeating the same age adds nothing.
+        let updated = project.updatedAt.flatMap { date in
+            project.latestProduction?.createdAt.map({ age($0, now: now) }) == age(date, now: now) ? nil : date
+        }
+        if project.productionBranch != nil || framework != nil || updated != nil {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
                 if let branch = project.productionBranch {
                     GridRow {
@@ -1419,7 +1446,7 @@ private extension ProjectsPane {
                         Text(framework).font(.system(size: 11))
                     }
                 }
-                if let updated = project.updatedAt {
+                if let updated {
                     GridRow {
                         vercelFactLabel(tx("Updated", "Actualizado"))
                         Text(age(updated, now: now)).font(.system(size: 11))
@@ -1431,7 +1458,9 @@ private extension ProjectsPane {
     }
 
     func vercelFactLabel(_ text: String) -> some View {
+        // A fixed minimum keeps the value column in the same place from one project to the next.
         Text(text).font(.system(size: 11)).foregroundStyle(muted).fixedSize()
+            .frame(minWidth: 118, alignment: .leading)
     }
 
     @ViewBuilder func vercelOtherDomains(_ project: VercelCore.Project, others: [String], error: ProjectsProblem?) -> some View {
@@ -1516,7 +1545,7 @@ private extension ProjectsPane {
         }
         let line = parts.dropFirst().reduce(parts.first ?? Text("")) { $0 + $1 }
         let openTitle = tx("Open in Vercel", "Abrir en Vercel")
-        return VStack(alignment: .leading, spacing: 3) {
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .center, spacing: 5) {
                 vercelStateLabel(deployment.state)
                 if deployment.isProduction {
@@ -1527,7 +1556,7 @@ private extension ProjectsPane {
                     Text(age(date, now: now)).font(.system(size: 10.5)).monospacedDigit().foregroundStyle(muted).fixedSize()
                 }
                 if let url = deployment.openURL {
-                    vercelIconLink("arrow.up.right", title: openTitle, url: url)
+                    vercelIconLink("arrow.up.right", title: openTitle, url: url, height: 16)
                 }
             }
             if !parts.isEmpty {
@@ -1552,10 +1581,10 @@ private extension ProjectsPane {
     }
 
     /// A 22 pt icon button that opens a link and closes the panel.
-    func vercelIconLink(_ symbol: String, title label: String, url: URL) -> some View {
+    func vercelIconLink(_ symbol: String, title label: String, url: URL, height: CGFloat = 22) -> some View {
         Button { open(url) } label: {
             Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
-                .frame(width: 22, height: 22).contentShape(Rectangle())
+                .frame(width: 22, height: height).contentShape(Rectangle())
         }
         .buttonStyle(.plainPointer).foregroundStyle(secondary)
         .help(label).accessibilityLabel(label)

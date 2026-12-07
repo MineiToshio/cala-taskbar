@@ -147,7 +147,6 @@ struct ProjectsTokenSettings: View {
     @State private var editing = false
     @State private var activity = ProjectsTokenCard.Activity.idle
     @State private var guideExpanded = false
-    @State private var lastTest: ProjectsTokenTestRecord?
     @State private var identity: ProjectsTokenIdentity?
     @State private var notice: ProjectsTokenCard.Notice?
     @State private var confirmRemove = false
@@ -196,11 +195,19 @@ struct ProjectsTokenSettings: View {
             if state == .missing || state == .needsRepaste {
                 editing = false
                 identity = nil
-                lastTest = nil
+                service.clearTokenTest(provider)
             }
         }
         .onChange(of: panel.mode) { _, mode in
             if mode == .entry { editing = false }
+        }
+        .onChange(of: panel.status) { _, _ in
+            // A success notice must not outlive a state that says the token fails.
+            if panel.contradictsSuccess, notice == .works || notice == .savedWorks { notice = nil }
+        }
+        .onChange(of: draft) { _, value in
+            // A new token being typed makes the last result about another token.
+            if !value.isEmpty { clearResult() }
         }
         .onDisappear { clearResult() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
@@ -215,7 +222,8 @@ struct ProjectsTokenSettings: View {
     private var connection: ProjectsConnection { service.settingsConnection(provider) }
 
     private var panel: ProjectsTokenPanel {
-        .resolve(token: service.tokenStates[provider], connection: connection, lastTest: lastTest, editing: editing)
+        .resolve(token: service.tokenStates[provider], connection: connection, lastTest: service.tokenTests[provider],
+                 revision: service.connectionRevision(provider), editing: editing)
     }
 
     private var draftValue: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -268,12 +276,12 @@ struct ProjectsTokenSettings: View {
                     return
                 }
                 remember(found)
-                lastTest = ProjectsTokenTestRecord(result: .passed, against: connection)
+                service.recordTokenTest(.passed, for: provider)
                 if resultID == id { notice = .works }
             } catch {
                 let problem = ProjectsProblem(error)
-                lastTest = ProjectsTokenTestRecord(result: .failed(problem), against: connection)
-                if problem.isTokenRejection {
+                service.recordTokenTest(.failed(problem), for: provider)
+                if problem.rejectsSavedToken {
                     forgetIdentity()
                     guideExpanded = true
                 }
@@ -295,7 +303,7 @@ struct ProjectsTokenSettings: View {
                 draft = ""
                 editing = false
                 if let found { remember(found) }
-                lastTest = ProjectsTokenTestRecord(result: .passed, against: connection)
+                service.recordTokenTest(.passed, for: provider)
                 if resultID == id { notice = .savedWorks }
             } catch {
                 guard resultID == id else { return }
@@ -306,14 +314,18 @@ struct ProjectsTokenSettings: View {
                 case .tokenCheckInProgress: notice = .busy
                 default:
                     notice = .draftFailure(issue)
-                    if issue.isTokenRejection { guideExpanded = true }
+                    if issue.rejectsSavedToken { guideExpanded = true }
                 }
             }
         }
     }
 
     private func remove() {
-        guard activity == .idle, !serviceBusy else { return }
+        guard activity == .idle else { return }
+        guard !serviceBusy else {
+            notice = .busy
+            return
+        }
         clearResult()
         let id = resultID
         activity = .saving
@@ -322,7 +334,7 @@ struct ProjectsTokenSettings: View {
             do {
                 _ = try await service.save(nil, for: provider)
                 forgetIdentity()
-                lastTest = nil
+                service.clearTokenTest(provider)
                 draft = ""
                 editing = false
             } catch {
@@ -358,8 +370,8 @@ struct ProjectsTokenSettings: View {
                 remember(found)
             } catch {
                 let problem = ProjectsProblem(error)
-                if problem.isTokenRejection {
-                    lastTest = ProjectsTokenTestRecord(result: .failed(problem), against: connection)
+                if problem.rejectsSavedToken {
+                    service.recordTokenTest(.failed(problem), for: provider)
                     forgetIdentity()
                 }
             }

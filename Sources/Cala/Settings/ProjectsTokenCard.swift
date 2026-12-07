@@ -53,7 +53,8 @@ struct ProjectsTokenCard: View {
             case .entry: entry
             case .change: change
             }
-            if let notice { noticeView(notice) }
+            // In change mode the result sits under the field, inside the block.
+            if let notice, panel.mode != .change { noticeView(notice) }
             if panel.mode != .summary { guide }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -82,20 +83,26 @@ struct ProjectsTokenCard: View {
     }
 
     @ViewBuilder private var icon: some View {
-        if showsChecking {
-            ProgressView().controlSize(.small).accessibilityLabel(title)
-        } else {
-            switch panel.status {
-            case .connected: glyph("checkmark.circle.fill", .ok)
-            case .partial, .unverified, .keychain: glyph("exclamationmark.triangle.fill", .attention)
-            case .saved: glyph("key.fill", nil)
-            case .checking: ProgressView().controlSize(.small).accessibilityLabel(title)
-            case .rejected: glyph("xmark.circle.fill", .critical)
-            case .repaste: glyph("key.fill", .attention)
-            case .missing: EmptyView()
+        // One fixed width for every icon, so the titles line up from one state to the next.
+        Group {
+            if showsChecking {
+                ProgressView().controlSize(.small).accessibilityLabel(title)
+            } else {
+                switch panel.status {
+                case .connected: glyph("checkmark.circle.fill", .ok)
+                case .partial, .unverified, .keychain: glyph("exclamationmark.triangle.fill", .attention)
+                case .saved: glyph("key.fill", nil)
+                case .checking: ProgressView().controlSize(.small).accessibilityLabel(title)
+                case .rejected: glyph("xmark.circle.fill", .critical)
+                case .repaste: glyph("key.fill", .attention)
+                case .missing: EmptyView()
+                }
             }
         }
+        .frame(width: Self.iconWidth)
     }
+
+    private static let iconWidth: CGFloat = 16
 
     private func glyph(_ name: String, _ tone: StatusTone?) -> some View {
         Image(systemName: name)
@@ -238,6 +245,13 @@ struct ProjectsTokenCard: View {
                 .disabled(activity != .idle)
                 .onSubmit { if canSave { save() } }
                 .onExitCommand { if panel.mode == .change { cancelChange() } }
+            if panel.mode == .change {
+                // Cancel sits left of the default button, as on macOS.
+                Button(tx("Cancel", "Cancelar"), action: cancelChange)
+                    .keyboardShortcut(.cancelAction)
+                    .settingsPointer()
+                    .disabled(activity == .saving)
+            }
             Button(tx("Save and test", "Guardar y probar"), action: save)
                 .settingsPointer()
                 .disabled(!canSave)
@@ -248,6 +262,14 @@ struct ProjectsTokenCard: View {
     private var entry: some View {
         VStack(alignment: .leading, spacing: 12) {
             field(tx("\(provider.name) token", "Token de \(provider.name)"))
+            if checking {
+                // Save waits for the running check; say so instead of leaving the button grey.
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(tx("Checking connection…", "Comprobando la conexión…"))
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+            }
             switch panel.status {
             case .repaste, .rejected: removeButton
             default: EmptyView()
@@ -258,15 +280,12 @@ struct ProjectsTokenCard: View {
     private var change: some View {
         VStack(alignment: .leading, spacing: 12) {
             field(tx("New \(provider.name) token", "Nuevo token de \(provider.name)"))
+            if let notice { noticeView(notice) }
             Text(tx("Your current token stays saved until the new one passes the test.",
                     "Tu token actual sigue guardado hasta que el nuevo pase la prueba."))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Button(tx("Cancel", "Cancelar"), action: cancelChange)
-                .keyboardShortcut(.cancelAction)
-                .settingsPointer()
-                .disabled(activity == .saving)
         }
     }
 
@@ -302,16 +321,12 @@ struct ProjectsTokenCard: View {
             case .draftFailure(let problem):
                 Label(tx("Connection failed", "Conexión incorrecta"), systemImage: "exclamationmark.circle.fill")
                     .foregroundStyle(StatusColor.color(.critical))
-                if problem == .accessDenied {
-                    Text(tx("Vercel denied access. Check the token’s scope and team access.",
-                            "Vercel denegó el acceso. Revisa el alcance del token y su acceso al equipo."))
-                } else {
-                    Text(problem.text.prefix(1).uppercased() + problem.text.dropFirst())
-                }
-                if panel.mode == .change {
-                    Text(tx("Your current token is still saved.", "Tu token actual sigue guardado."))
-                        .foregroundStyle(.secondary)
-                }
+                // One grey line with the reason; the caption under the field says the saved token is untouched.
+                let reason = problem == .accessDenied
+                    ? tx("Vercel denied access. Check the token’s scope and team access.",
+                         "Vercel denegó el acceso. Revisa el alcance del token y su acceso al equipo.")
+                    : problem.text.prefix(1).uppercased() + problem.text.dropFirst()
+                Text(reason.hasSuffix(".") ? reason : reason + ".").foregroundStyle(.secondary)
             }
         }
         .font(.system(size: 12))
@@ -325,8 +340,10 @@ struct ProjectsTokenCard: View {
             Button {
                 guideExpanded.toggle()
             } label: {
-                Label(tx("How to create a token", "Cómo crear el token"),
-                      systemImage: guideExpanded ? "chevron.down" : "chevron.right")
+                HStack(spacing: 6) {
+                    Image(systemName: guideExpanded ? "chevron.down" : "chevron.right").frame(width: 12)
+                    Text(tx("How to create a token", "Cómo crear el token"))
+                }
             }
             .buttonStyle(.plain)
             .settingsPointer()

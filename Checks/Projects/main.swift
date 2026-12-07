@@ -1441,6 +1441,10 @@ let wp2Aliases = VercelCore.domainSummary([wp2Entry("cala-web-team.vercel.app"),
                                            wp2Entry("cala-web-git-main-team.vercel.app")], project: "cala-web")
 expect("Vercel domain: <project>.vercel.app wins among vercel.app aliases, and git aliases are dropped",
        wp2Aliases.primary == "cala-web.vercel.app" && wp2Aliases.others == ["cala-web-team.vercel.app"])
+let wp2GitCustom = VercelCore.domainSummary([wp2Entry("cala.example.com"), wp2Entry("www.my-git-tools.com"),
+                                             wp2Entry("cala-git-main-team.vercel.app")], project: "cala")
+expect("Vercel domain: only -git- aliases on vercel.app are dropped, a custom domain named -git- stays",
+       wp2GitCustom.primary == "cala.example.com" && wp2GitCustom.others == ["www.my-git-tools.com"])
 expect("Vercel domain: names are compared case-insensitively",
        wp2Primary([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")]) == "x.com"
        && VercelCore.domainSummary([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")], project: "x").others == ["www.x.com"])
@@ -1465,10 +1469,20 @@ expect("Vercel domain: redirect and verified decode on domains and aliases; miss
        && VercelCore.domainSummary(wp2AliasProject.domainEntries, project: "cala").primary == "www.x.com"
        && firstVercelProject.domainEntries.allSatisfy { $0.redirect == nil && $0.verified == nil })
 
-expect("Vercel compactDomain drops whole leading labels and keeps short names",
-       VercelCore.compactDomain("preview.docs.example.com", maxCharacters: 16) == "…example.com"
+expect("Vercel compactDomain keeps the first label and the registrable domain, eliding the middle labels",
+       VercelCore.compactDomain("preview.docs.example.com", maxCharacters: 16) == "preview…example.com"
        && VercelCore.compactDomain("cala.example.com", maxCharacters: 28) == "cala.example.com"
-       && VercelCore.compactDomain("a-very-long-name-for-a-domain.com", maxCharacters: 10) == "a-very-long-name-for-a-domain.com")
+       && VercelCore.compactDomain("a-very-long-name-for-a-domain.com", maxCharacters: 10) == "a-very-long-name-for-a-domain.com"
+       && VercelCore.compactDomain("cala.docs.example.com", maxCharacters: 18) == "cala…example.com"
+       && VercelCore.compactDomain("a.b.c.example.com", maxCharacters: 16) == "a…c.example.com"
+       && VercelCore.compactDomain("a.b.c.example.com", maxCharacters: 30) == "a.b.c.example.com")
+expect("Vercel compactDomain shortens a long first label at a hyphen and never cuts mid-word",
+       VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 31) == "portal-de-clientes…example.com"
+       && VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 30) == "portal-de…example.com"
+       && VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 22) == "portal-de…example.com"
+       && VercelCore.compactDomain("internacionalizacion.example.com", maxCharacters: 20) == "internacionalizacion…example.com"
+       && !VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 12).hasPrefix("…")
+       && VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 12).hasPrefix("portal"))
 expect("Vercel clip cuts at a separator with an ellipsis, never mid-word",
        VercelCore.clip("Update the onboarding copy for teams", maxCharacters: 20, at: [" "]) == "Update the…"
        && VercelCore.clip("feature/very-long-branch-name", maxCharacters: 16, at: ["/", "-", "_"]) == "feature/very…"
@@ -1527,6 +1541,9 @@ expect("Vercel meter: zero spend is normal with the whole credit left",
 expect("Vercel meter: $3.56 is 17.8% and normal",
        wp2Close(wp2Meter("3.56")?.fraction, 0.178) && wp2Meter("3.56")?.level == .normal
        && wp2Meter("3.56")?.remaining == Decimal(string: "16.44"))
+expect("Vercel meter: the credit position is 1 until the spend goes over, then credit / spend",
+       wp2Close(wp2Meter("3.56")?.creditPosition, 1) && wp2Close(wp2Meter("20")?.creditPosition, 1)
+       && wp2Close(wp2Meter("30.25")?.creditPosition, 20 / 30.25) && wp2Close(wp2Meter("40")?.creditPosition, 0.5))
 expect("Vercel meter: 75% is high", wp2Close(wp2Meter("15")?.fraction, 0.75) && wp2Meter("15")?.level == .high)
 expect("Vercel meter: the whole credit is high, not over",
        wp2Close(wp2Meter("20")?.fraction, 1) && wp2Meter("20")?.level == .high

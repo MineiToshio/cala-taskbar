@@ -351,6 +351,8 @@ enum ProjectsProblem: Error, Equatable, Sendable {
         default: false
         }
     }
+    /// What the Settings card treats as "the saved token is no good": a rejection, or a Sentry token without organizations.
+    var rejectsSavedToken: Bool { isTokenRejection || self == .sentryNoOrganizations }
     var invalidatesScope: Bool { isTokenRejection || self == .notFound || self == .unreadableToken }
 
     init(_ error: Error) {
@@ -1855,10 +1857,31 @@ enum ProjectsTokenTest: Equatable, Sendable {
     case failed(ProjectsProblem)
 }
 
-/// A test result together with the connection it was taken against: a newer connection value makes it stale.
+/// A test result together with the connection it was taken against. Any later publish of the connection (even
+/// with the same value) bumps `revision` and makes the record stale.
 struct ProjectsTokenTestRecord: Equatable, Sendable {
     let result: ProjectsTokenTest
     let against: ProjectsConnection
+    let revision: Int
+
+    init(result: ProjectsTokenTest, against: ProjectsConnection, revision: Int = 0) {
+        self.result = result
+        self.against = against
+        self.revision = revision
+    }
+
+    func isCurrent(for connection: ProjectsConnection, revision current: Int) -> Bool {
+        against == connection && revision == current
+    }
+
+    /// The connection a still-current record stands for; any other connection is returned unchanged.
+    func connection(over connection: ProjectsConnection, revision current: Int) -> ProjectsConnection {
+        guard isCurrent(for: connection, revision: current) else { return connection }
+        switch result {
+        case .passed: return .connected
+        case .failed(let problem): return .failed(problem)
+        }
+    }
 }
 
 /// What the Settings token card shows for one provider, decided from what Cala knows without reading the secret.
@@ -1890,9 +1913,18 @@ struct ProjectsTokenPanel: Equatable, Sendable {
         }
     }
 
+    /// A success notice must not stay next to a state that says the token fails.
+    var contradictsSuccess: Bool {
+        switch status {
+        case .rejected, .unverified, .keychain, .missing, .repaste: true
+        case .checking, .saved, .connected, .partial: false
+        }
+    }
+
     static func resolve(token: ProjectsTokenState?, connection: ProjectsConnection,
-                        lastTest: ProjectsTokenTestRecord?, editing: Bool) -> Self {
-        Self(status: status(token: token, connection: connection, lastTest: lastTest), editing: editing)
+                        lastTest: ProjectsTokenTestRecord?, revision: Int = 0, editing: Bool) -> Self {
+        Self(status: status(token: token, connection: connection, lastTest: lastTest, revision: revision),
+             editing: editing)
     }
 
     /// The status for a failed check, before any editing.
@@ -1907,13 +1939,13 @@ struct ProjectsTokenPanel: Equatable, Sendable {
     }
 
     private static func status(token: ProjectsTokenState?, connection: ProjectsConnection,
-                               lastTest: ProjectsTokenTestRecord?) -> Status {
+                               lastTest: ProjectsTokenTestRecord?, revision: Int) -> Status {
         switch token {
         case .needsRepaste: return .repaste
         case .missing: return .missing
         case .stored, nil: break
         }
-        if let lastTest, lastTest.against == connection {
+        if let lastTest, lastTest.isCurrent(for: connection, revision: revision) {
             switch lastTest.result {
             case .passed: return .connected
             case .failed(let problem): return failureStatus(problem, token: token)

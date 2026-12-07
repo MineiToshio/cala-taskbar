@@ -180,7 +180,7 @@ enum VercelCore {
                 return a.offset < b.offset
             }!.element
         }
-        let rest = all.map(\.name).filter { $0 != primary && !$0.contains("-git-") }
+        let rest = all.map(\.name).filter { $0 != primary && !(isVercelApp($0) && $0.contains("-git-")) }
         let others = rest.filter { !isVercelApp($0) } + (isVercelApp(primary) ? rest.filter(isVercelApp) : [])
         return (primary, others)
     }
@@ -188,13 +188,25 @@ enum VercelCore {
     private static func isVercelApp(_ name: String) -> Bool { name.hasSuffix(".vercel.app") }
     private static func labels(_ name: String) -> Int { name.split(separator: ".").count }
 
-    /// Shortens a domain by whole leading labels ("…example.com"), never below two labels.
+    /// Shortens a domain without losing what identifies it: the first label and the registrable domain (the last
+    /// two labels) always stay. Middle labels are elided first ("cala…example.com"); if that is still too long, the
+    /// first label is cut at a hyphen ("portal-de-clientes…example.com"), never in the middle of a word.
     static func compactDomain(_ name: String, maxCharacters: Int) -> String {
         guard name.count > maxCharacters else { return name }
-        var parts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count > 2 else { return name }
-        repeat { parts.removeFirst() } while parts.count > 2 && 1 + parts.joined(separator: ".").count > maxCharacters
-        return "…" + parts.joined(separator: ".")
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard labels.count > 2, let first = labels.first else { return name }
+        // Keep as many trailing labels as fit after the first one, eliding the labels between.
+        if labels.count > 3 {
+            for dropped in 1...(labels.count - 3) {
+                let candidate = first + "…" + labels[(1 + dropped)...].joined(separator: ".")
+                if candidate.count <= maxCharacters { return candidate }
+            }
+        }
+        let registrable = labels.suffix(2).joined(separator: ".")
+        let room = maxCharacters - registrable.count
+        let clipped = clip(first, maxCharacters: room, at: ["-"])
+        // clip() returns its text unchanged when there is no hyphen to cut at: keep the whole first label.
+        return clipped == first ? first + "…" + registrable : clipped + registrable
     }
 
     /// Cuts text at its last separator that fits, and adds "…". Text with no separator to cut at stays whole.

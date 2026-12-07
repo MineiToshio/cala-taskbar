@@ -171,12 +171,23 @@ if [[ "$mode" == after ]]; then
 extension VercelTabStore {
     /// Seeds every read so the tab never starts a fetch (and so never asks the Keychain for the token).
     func publishFixture(_ value: VercelCore.Directory, details: [String: DetailRead], billing: [String: BillingRead], now: Date) {
+        // Freshness is measured from the moment of publishing, not from the start of the run: a slow run would
+        // otherwise age the fixture past 120 s and let the tab start a real read (a Keychain access).
+        let stamp = Date()
         reset(hasToken: true)
         directory = value
         updatedAt = now
-        lastAttempt = now
-        self.details = details
-        self.billing = billing
+        lastAttempt = stamp
+        self.details = details.mapValues { read in
+            var read = read
+            read.attemptedAt = stamp
+            return read
+        }
+        self.billing = billing.mapValues { read in
+            var read = read
+            read.attemptedAt = stamp
+            return read
+        }
     }
 
     var fixtureIdle: Bool { directoryTask == nil && detailTasks.isEmpty && billingTasks.isEmpty }

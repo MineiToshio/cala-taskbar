@@ -51,6 +51,47 @@ expectPanel("token panel: a failed offline test is not verified",
 expectPanel("token panel: a test cannot override a missing token",
             resolve(.missing, .connected, test: ProjectsTokenTestRecord(result: .passed, against: .connected)), .entry, .missing)
 
+// A test taken against one publish of the connection goes stale when the same value is published again.
+let sameValue = ProjectsTokenTestRecord(result: .failed(.offline), against: .connected, revision: 3)
+expectPanel("token panel: a test is current while the connection revision is unchanged",
+            Panel.resolve(token: .stored, connection: .connected, lastTest: sameValue, revision: 3, editing: false),
+            .summary, .unverified(.offline))
+expectPanel("token panel: the same connection value published again makes a failed test stale",
+            Panel.resolve(token: .stored, connection: .connected, lastTest: sameValue, revision: 4, editing: false),
+            .summary, .connected)
+let passedOffline = ProjectsTokenTestRecord(result: .passed, against: .failed(.network), revision: 1)
+expectPanel("token panel: a passed test goes stale when the tray publishes the same failure again",
+            Panel.resolve(token: .stored, connection: .failed(.network), lastTest: passedOffline, revision: 2, editing: false),
+            .summary, .unverified(.network))
+expect("token panel: a current record stands for its result, a stale one leaves the connection alone",
+       sameValue.connection(over: .connected, revision: 3) == .failed(.offline)
+       && sameValue.connection(over: .connected, revision: 4) == .connected
+       && sameValue.connection(over: .partial([:]), revision: 3) == .partial([:])
+       && passedOffline.connection(over: .failed(.network), revision: 1) == .connected)
+
+// One helper decides what the card treats as a rejected saved token.
+expect("token panel: Sentry without organizations counts as a rejection", ProjectsProblem.sentryNoOrganizations.rejectsSavedToken)
+expect("token panel: offline and Keychain problems do not reject the token",
+       ![ProjectsProblem.offline, .network, .keychain, .keychainRestart].contains(where: \.rejectsSavedToken))
+func isRejected(_ status: Panel.Status) -> Bool {
+    if case .rejected = status { return true }
+    return false
+}
+for problem in [ProjectsProblem.invalidToken, .accessDenied, .vercelProjectToken, .sentryNoOrganizations, .offline, .network] {
+    expect("token panel: rejectsSavedToken matches the rejected status for \(problem)",
+           problem.rejectsSavedToken == isRejected(Panel.classify(problem, token: .stored).status))
+}
+
+// A success notice is dropped for statuses that say the token fails.
+expect("token panel: failing statuses contradict a success notice",
+       Panel.classify(.invalidToken, token: .stored).contradictsSuccess
+       && Panel.classify(.offline, token: .stored).contradictsSuccess
+       && Panel.classify(.keychain, token: .stored).contradictsSuccess
+       && resolve(.missing, .disconnected).contradictsSuccess)
+expect("token panel: healthy statuses keep a success notice",
+       !resolve(.stored, .connected).contradictsSuccess && !resolve(.stored, .partial([:])).contradictsSuccess
+       && !resolve(.stored, .checking).contradictsSuccess && !resolve(.stored, .disconnected).contradictsSuccess)
+
 expectPanel("token panel: unreadable token must be pasted again", Panel.classify(.unreadableToken, token: .stored), .entry, .repaste)
 expectPanel("token panel: no stored token is missing", Panel.classify(.noStoredToken, token: nil), .entry, .missing)
 expectPanel("token panel: a check already running is checking", Panel.classify(.tokenCheckInProgress, token: .stored), .summary, .checking)

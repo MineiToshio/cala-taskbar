@@ -192,7 +192,7 @@ enum ProjectsSnapshots {
            "alias":[{"domain":"api.cala.example.com","environment":"production"}],
            "latestDeployments":[{"id":"api","target":"production","readyState":"ERROR","createdAt":\(ms(25))}]},
           {"id":"prj_portal","name":"portal-de-clientes-y-proveedores-internacionales","framework":"remix",
-           "alias":[{"domain":"preview.clientes.internacional.example.com","environment":"production"}],
+           "alias":[{"domain":"portal-de-clientes-y-proveedores.example.com","environment":"production"}],
            "latestDeployments":[{"id":"portal","target":"production","readyState":"BUILDING","createdAt":\(ms(2))}]},
           {"id":"prj_lab","name":"experimentos","framework":"vite",
            "alias":[{"domain":"experimentos-laboratorio.vercel.app","environment":"production"},
@@ -280,8 +280,8 @@ enum ProjectsSnapshots {
         toggleDomains()
         try waitForChange("16b-vercel-proyecto-dominios", from: collapsed)
         try vercelCapture("16b-vercel-proyecto-dominios")
-        try scrollToBottom(flyout)
-        try write("16c-vercel-proyecto-despliegues", flyout: flyout, output: output)
+        // The deployments section on its own: a project whose deployment list came back empty.
+        try navigate(.project(id: "prj_lab"), "16c-vercel-proyecto-despliegues")
         try navigate(.project(id: "prj_api"), "17-vercel-proyecto-cargando")
         try navigate(.project(id: "prj_cala"), "17b-vercel-proyecto-otra-vez")
 
@@ -366,15 +366,6 @@ enum ProjectsSnapshots {
             if ProcessInfo.processInfo.systemUptime >= deadline { throw SnapshotError("\(step): the view did not change") }
             RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
         }
-    }
-
-    private static func scrollToBottom(_ flyout: FlyoutController) throws {
-        guard let scroll = scrollViews(in: flyout.projectsHost).first(where: {
-            ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 1
-        }), let document = scroll.documentView else { return }
-        let clip = scroll.contentView
-        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: document.bounds.maxY - clip.bounds.height))
-        scroll.reflectScrolledClipView(clip)
     }
 
     private static func sendEscape(in flyout: FlyoutController) {

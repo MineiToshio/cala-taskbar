@@ -140,7 +140,7 @@ struct IntegrationsPane: View {
         if snapshot == nil {
             if detail == .github { return projects.githubStatus.settingsText }
             if let provider = detail.projectsProvider {
-                return projects.settingsConnection(provider).settingsText(for: provider)
+                return projects.settingsDisplayConnection(provider).settingsText(for: provider)
             }
         }
         return detail.integrationDescription
