@@ -363,10 +363,15 @@ struct ProjectsTokenSettings: View {
                         Text(tx("Teams unavailable", "Equipos no disponibles") + " · " + teamsProblem.text)
                             .foregroundStyle(.secondary)
                     }
-                case .sentry(let user, let organizations):
+                case .sentry(let user, let organizations, let partial):
                     Text(tx("User: \(user)", "Usuario: \(user)"))
                     Text(tx("Organizations: \(organizations.joined(separator: ", "))",
                             "Organizaciones: \(organizations.joined(separator: ", "))"))
+                    if partial {
+                        Text(tx("Partial access. Some organizations couldn’t be checked.",
+                                "Acceso parcial. No se pudieron comprobar algunas organizaciones."))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             case .failure(let problem):
                 Label(tx("Connection failed", "Conexión incorrecta"), systemImage: "exclamationmark.circle.fill")

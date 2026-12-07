@@ -356,7 +356,7 @@ enum ProjectsProblem: Error, Equatable, Sendable {
 
 enum ProjectsTokenIdentity: Equatable, Sendable {
     case vercel(username: String, teams: [String], teamsProblem: ProjectsProblem?)
-    case sentry(user: String, organizations: [String])
+    case sentry(user: String, organizations: [String], partial: Bool)
 }
 
 enum ProjectsGitHubStatus: Equatable, Sendable {
@@ -981,7 +981,13 @@ enum ProjectsCore {
             return .vercel(username: username, teams: teams, teamsProblem: nil)
         } catch {
             try Task.checkCancellation()
-            return .vercel(username: username, teams: [], teamsProblem: ProjectsProblem(error))
+            let problem = ProjectsProblem(error)
+            switch problem {
+            case .rateLimited, .server, .network, .offline, .timeout:
+                return .vercel(username: username, teams: [], teamsProblem: problem)
+            default:
+                throw problem
+            }
         }
     }
 
@@ -1322,11 +1328,21 @@ enum ProjectsCore {
             throw problem
         }
         let organizations = try sentryPage(orgs, as: ProjectsSentryOrganization.self)
-        guard let first = organizations.first else { throw ProjectsProblem.sentryNoOrganizations }
-        let (issues, response) = try await read(first.regionHost, first.issuesPath, [URLQueryItem(name: "limit", value: "1")])
-        if let problem = sentryTokenProblem(response, data: issues, now: now(), permissions: [.events]) { throw problem }
-        _ = try sentryPage(issues, as: SentryIssue.self)
-        return .sentry(user: username, organizations: organizations.map(\.slug))
+        var firstProblem: ProjectsProblem?
+        for org in organizations {
+            do {
+                let (issues, response) = try await read(org.regionHost, org.issuesPath, [URLQueryItem(name: "limit", value: "1")])
+                if let problem = sentryTokenProblem(response, data: issues, now: now(), permissions: [.events]) {
+                    throw problem
+                }
+                _ = try sentryPage(issues, as: SentryIssue.self)
+                return .sentry(user: username, organizations: organizations.map(\.slug), partial: firstProblem != nil)
+            } catch {
+                try Task.checkCancellation()
+                if firstProblem == nil { firstProblem = ProjectsProblem(error) }
+            }
+        }
+        throw firstProblem ?? .sentryNoOrganizations
     }
 
     struct SentryProject: Decodable, Sendable {

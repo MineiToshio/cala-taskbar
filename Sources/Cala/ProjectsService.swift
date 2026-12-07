@@ -38,6 +38,7 @@ final class ProjectsService: ObservableObject {
     @Published private(set) var storedTokens: [ProjectsProvider: Bool] = [:]
     @Published private(set) var refreshing = false
     @Published private var providerReads: [ProjectsProvider: Date] = [:]
+    private var storedTokenReads: [ProjectsProvider: UUID] = [:]
     private var pinned = Set<String>()
     private var snoozes: [String: Date] = [:]
     private var presentation = ProjectsSnapshotCache()
@@ -272,14 +273,18 @@ final class ProjectsService: ObservableObject {
             let status = await ProjectsFetch.storedConnection(provider)
             settingsChecks[provider] = status
             checkingTokens.remove(provider)
+            if status == .connected, connections[provider]?.shouldProbeFromSettings(trayActive: true) == true {
+                refresh()
+            }
         }
     }
 
     func loadStoredTokenPresence(_ provider: ProjectsProvider) async {
-        guard storedTokens[provider] == nil else { return }
+        let readID = UUID()
+        storedTokenReads[provider] = readID
         let present = try? await Task.detached { try ProjectsKeychain.token(provider) != nil }.value
-        // A save or removal may have published newer information while the read was in flight.
-        if storedTokens[provider] == nil, let present { storedTokens[provider] = present }
+        guard !Task.isCancelled, storedTokenReads[provider] == readID, let present else { return }
+        storedTokens[provider] = present
     }
 
     func testToken(_ draft: String?, for provider: ProjectsProvider) async throws -> ProjectsTokenIdentity? {
@@ -308,6 +313,7 @@ final class ProjectsService: ObservableObject {
         }
         cancelRefresh()
         try await Task.detached(priority: .userInitiated) { try ProjectsKeychain.save(token, for: provider) }.value
+        storedTokenReads.removeValue(forKey: provider)
         storedTokens[provider] = token != nil
         switch provider {
         case .vercel:
