@@ -219,7 +219,7 @@ extension ProjectIconStore {
     /// Seeds links and images through the real normalization, without start(): no disk and no network.
     func publishFixture(links: [ProjectIconCore.Link], images: [String: NSImage], directory: URL) {
         Self.directoryOverride = directory
-        self.links = Dictionary(uniqueKeysWithValues: links.map { ($0.projectID, $0) })
+        setLinks(Dictionary(uniqueKeysWithValues: links.map { ($0.projectID, $0) }))
         entries.removeAll()
         icons.removeAll()
         for link in links {
@@ -229,7 +229,7 @@ extension ProjectIconStore {
                 icons[link.projectID] = Icon(image: image, traits: normalized.traits)
             } else {
                 // Rejected (blank): the row shows its initials, as after a real rejected fetch.
-                entries[link.projectID] = Entry(avatar: avatar, failures: 1, retryAt: .distantFuture)
+                entries[link.projectID] = Entry(avatar: avatar, rejected: true)
             }
         }
         revision += 1

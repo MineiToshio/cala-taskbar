@@ -6,10 +6,11 @@ import Foundation
 ///
 /// It reads no token and calls nothing but Vercel's public avatar route. The project list reads (Vercel tab and the
 /// background refresh) feed it links; views only read what is already in memory and never start a fetch.
+/// Every disk access runs in order on one serial queue, and nothing is written before the stored index was read.
 @MainActor
 final class ProjectIconStore: ObservableObject {
     static let shared = ProjectIconStore()
-    /// Tests and the snapshot harness point the store away from the real Caches folder.
+    /// The snapshot harness points the shared store away from the real Caches folder.
     static var directoryOverride: URL?
 
     struct Icon {
@@ -17,17 +18,27 @@ final class ProjectIconStore: ObservableObject {
         let traits: ProjectIconCore.Traits
     }
 
+    /// What one fetch produced. Internal so offline checks can stand in for the network.
+    enum Fetched: Sendable {
+        case ok(png: Data, traits: ProjectIconCore.Traits)
+        case outcome(ProjectIconCore.Outcome)
+    }
+
+    typealias Fetch = @Sendable (URL) async -> Fetched
+
     @Published private(set) var revision = 0
 
-    private struct Entry: Codable {
+    private struct Entry: Codable, Sendable {
         var avatar: String
         var file: String?
         var traits: ProjectIconCore.Traits?
         var failures = 0
         var retryAt: Date?
+        /// Not a usable logo (a placeholder, blank or undecodable): never fetched again for this avatar value.
+        var rejected = false
     }
 
-    private struct Index: Codable {
+    private struct Index: Codable, Sendable {
         var links: [String: ProjectIconCore.Link] = [:]
         var entries: [String: Entry] = [:]
     }
@@ -36,16 +47,24 @@ final class ProjectIconStore: ObservableObject {
     private nonisolated static let maxEntries = 400
     private nonisolated static let maxBytes = 256 * 1024
     private nonisolated static let maxConcurrent = 2
-    private nonisolated static let imageTypes: Set<String> = ["image/png", "image/svg+xml", "image/jpeg", "image/webp", "image/x-icon"]
+    private nonisolated static let imageTypes: Set<String> = [
+        "image/png", "image/svg+xml", "image/jpeg", "image/webp", "image/x-icon", "image/vnd.microsoft.icon", "image/gif"
+    ]
 
+    private let fixedDirectory: URL?
+    private let injectedFetch: Fetch?
     private var links: [String: ProjectIconCore.Link] = [:]
+    private var linkIndex = ProjectIconCore.LinkIndex()
     private var entries: [String: Entry] = [:]
     private var icons: [String: Icon] = [:]
     private var started = false
     private var preloaded = false
-    /// Links arrived or were cleared after start(): the stored links must not replace them.
+    /// Links arrived or were cleared before the stored index was read: they are merged over the stored links.
     private var linksTouched = false
-    /// Goes up whenever links are cleared, so a fetch that began before cannot apply.
+    /// Links were cleared before the stored index was read: the stored links never come back. Never reset, so a
+    /// clear made while stopped also wins over a later start().
+    private var clearedBeforePreload = false
+    /// Goes up whenever links are cleared or the store stops, so an older fetch cannot apply.
     private var generation = 0
     private var tasks: [String: Task<Void, Never>] = [:]
     /// After a transient error (offline, timeout): in memory only, so the next attempt waits instead of looping.
@@ -54,7 +73,19 @@ final class ProjectIconStore: ObservableObject {
     private var session: URLSession?
     private let disk = DispatchQueue(label: "cala.project-icons.disk", qos: .utility)
 
-    private init() {}
+    /// `directory` and `fetch` are for offline checks; the app uses `shared`.
+    init(directory: URL? = nil, fetch: Fetch? = nil) {
+        fixedDirectory = directory
+        injectedFetch = fetch
+    }
+
+    private var directory: URL? {
+        if let fixedDirectory { return fixedDirectory }
+        if let override = Self.directoryOverride { return override }
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        return caches.appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.cala", isDirectory: true)
+            .appendingPathComponent("ProjectIcons", isDirectory: true)
+    }
 
     // MARK: Reading (views)
 
@@ -63,8 +94,9 @@ final class ProjectIconStore: ObservableObject {
         return icons[projectID]
     }
 
+    /// A repo id ("org/repo") or, only when no project shares it, a project name.
     func mark(forKey key: String) -> Icon? {
-        ProjectIconCore.linkedProject(forKey: key, links: links).flatMap { mark(projectID: $0.projectID) }
+        linkIndex.project(forKey: key).flatMap { mark(projectID: $0.projectID) }
     }
 
     // MARK: Lifecycle
@@ -72,25 +104,25 @@ final class ProjectIconStore: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
-        linksTouched = false
-        session = Self.makeSession()
+        if injectedFetch == nil { session = Self.makeSession() }
         guard !preloaded else {
             scheduleFetches()
             return
         }
-        let folder = Self.directory
+        guard preloadTask == nil else { return }
+        let folder = directory
+        let disk = disk
         preloadTask = Task { [weak self] in
-            let stored = await Task.detached(priority: .utility) { Self.readStore(folder) }.value
+            let stored = await withCheckedContinuation { continuation in
+                disk.async { continuation.resume(returning: Self.readStore(folder)) }
+            }
             self?.finishPreload(stored)
         }
     }
 
     func stop() {
         started = false
-        // A fetch of the old session must not apply, nor clear a later fetch's slot.
         generation += 1
-        preloadTask?.cancel()
-        preloadTask = nil
         for task in tasks.values { task.cancel() }
         tasks.removeAll()
         session?.invalidateAndCancel()
@@ -99,61 +131,97 @@ final class ProjectIconStore: ObservableObject {
 
     // MARK: Inputs (list reads)
 
-    /// One list read's projects. `completeTeams` names the teams read in full ("" for links without a team).
-    func update(links update: [ProjectIconCore.Link], completeTeams: Set<String>) {
+    /// One list read's projects. `completeTeams` names the teams read in full ("" for links without a team);
+    /// `knownTeams`, when the read had the full teams list, is every team of the account.
+    func update(links update: [ProjectIconCore.Link], completeTeams: Set<String>, knownTeams: Set<String>? = nil) {
         guard started else { return }
         linksTouched = true
-        let merged = ProjectIconCore.merge(links, update: update, completeTeams: completeTeams)
+        let merged = ProjectIconCore.merge(links, update: update, completeTeams: completeTeams, knownTeams: knownTeams)
         guard merged != links else {
             scheduleFetches()
             return
         }
-        links = merged
+        setLinks(merged)
         reconcileEntries()
         revision += 1
         persist()
         scheduleFetches()
     }
 
-    /// Forgets which projects exist (a new token, or an account that is gone). Stored images stay on disk.
+    /// Forgets which projects exist (a new token, or no token). Stored images stay on disk. Runs whether or not
+    /// the store is started, and the stored index forgets them too.
     func clearLinks() {
         generation += 1
         linksTouched = true
+        if !preloaded { clearedBeforePreload = true }
         for task in tasks.values { task.cancel() }
         tasks.removeAll()
-        guard !links.isEmpty else { return }
-        links.removeAll()
-        revision += 1
-        if started { persist() }
+        let had = !links.isEmpty
+        setLinks([:])
+        if had { revision += 1 }
+        if preloaded {
+            if had { persist() }
+        } else {
+            // The index was not read yet: clear its links on disk, in order before any later read.
+            let folder = directory
+            disk.async { Self.clearStoredLinks(in: folder) }
+        }
+    }
+
+    private func setLinks(_ value: [String: ProjectIconCore.Link]) {
+        links = value
+        linkIndex = ProjectIconCore.LinkIndex(value)
     }
 
     /// Drops what no longer matches its link: a removed avatar loses its icon, a changed one is due again.
     private func reconcileEntries() {
         for (id, entry) in entries {
-            guard let link = links[id] else { continue }
-            if link.avatar != entry.avatar {
-                entries[id] = nil
-                icons[id] = nil
-            }
+            guard let link = links[id], link.avatar != entry.avatar else { continue }
+            entries[id] = nil
+            icons[id] = nil
+            pausedUntil[id] = nil
         }
     }
 
-    private func finishPreload(_ stored: (index: Index, images: [String: Data])?) {
+    private func finishPreload(_ stored: Index?) {
         preloadTask = nil
         preloaded = true
         if let stored {
-            if !linksTouched { links = stored.index.links }
-            for (id, entry) in stored.index.entries where entries[id] == nil {
+            // What arrived meanwhile wins field by field; a clear meanwhile drops the stored links.
+            let base = clearedBeforePreload ? [:] : stored.links
+            setLinks(ProjectIconCore.merge(base, update: Array(links.values), completeTeams: []))
+            for (id, entry) in stored.entries where entries[id] == nil {
                 entries[id] = entry
-                if let file = entry.file, let data = stored.images[file], let traits = entry.traits,
-                   let image = NSImage(data: data) {
-                    icons[id] = Icon(image: image, traits: traits)
-                }
             }
             reconcileEntries()
-            revision += 1
+            let folder = directory
+            let wanted = entries.compactMap { id, entry in entry.file.map { (id, $0) } }
+            // Images load off the main actor; the index alone is enough to start.
+            Task { [weak self] in
+                let disk = self?.disk
+                let images: [String: Data] = await withCheckedContinuation { continuation in
+                    guard let disk else { return continuation.resume(returning: [:]) }
+                    disk.async { continuation.resume(returning: Self.readImages(wanted, in: folder)) }
+                }
+                self?.finishImages(images, wanted: Set(wanted.map(\.0)))
+            }
         }
-        guard started else { return }
+        if linksTouched { persist() }
+        revision += 1
+        scheduleFetches()
+    }
+
+    private func finishImages(_ images: [String: Data], wanted: Set<String>) {
+        for id in wanted where icons[id] == nil {
+            if let data = images[id], let traits = entries[id]?.traits, let image = NSImage(data: data) {
+                icons[id] = Icon(image: image, traits: traits)
+            } else if entries[id]?.file != nil {
+                // Missing or unreadable on disk: fetched again.
+                entries[id]?.file = nil
+                entries[id]?.traits = nil
+            }
+        }
+        revision += 1
         scheduleFetches()
     }
 
@@ -163,13 +231,22 @@ final class ProjectIconStore: ObservableObject {
         guard let avatar = link.avatar, ProjectIconCore.avatarURL(link) != nil else { return false }
         guard (pausedUntil[link.projectID] ?? .distantPast) <= now else { return false }
         guard let entry = entries[link.projectID], entry.avatar == avatar else { return true }
-        // A stored image that could not be read back is fetched again.
-        if entry.file != nil { return icons[link.projectID] == nil }
+        if entry.rejected { return false }
+        // A stored image is fetched again only once it is known to be unreadable.
+        if entry.file != nil { return false }
         return (entry.retryAt ?? .distantPast) <= now
     }
 
     private func scheduleFetches() {
-        guard started, preloaded, let session else { return }
+        guard started, preloaded else { return }
+        let fetch: Fetch
+        if let injectedFetch {
+            fetch = injectedFetch
+        } else if let session {
+            fetch = { url in await Self.fetch(url, session: session) }
+        } else {
+            return
+        }
         let now = Date()
         for link in links.values.sorted(by: { $0.projectID < $1.projectID }) {
             guard tasks.count < Self.maxConcurrent else { return }
@@ -178,15 +255,10 @@ final class ProjectIconStore: ObservableObject {
             let id = link.projectID
             let generation = generation
             tasks[id] = Task { [weak self] in
-                let result = await Self.fetch(url, session: session)
+                let result = await fetch(url)
                 self?.finish(id, avatar: avatar, generation: generation, result: result)
             }
         }
-    }
-
-    private enum Fetched: Sendable {
-        case ok(png: Data, traits: ProjectIconCore.Traits)
-        case outcome(ProjectIconCore.Outcome)
     }
 
     private func finish(_ id: String, avatar: String, generation: Int, result: Fetched) {
@@ -195,21 +267,25 @@ final class ProjectIconStore: ObservableObject {
         defer { scheduleFetches() }
         guard started, ProjectIconCore.shouldApply(fetched: (id, avatar, generation), current: links,
                                                    generation: self.generation) else { return }
+        let previous = entries[id]?.avatar == avatar ? entries[id] : nil
         switch result {
         case .ok(let png, let traits):
             guard let image = NSImage(data: png) else { return }
             let file = Self.fileName(projectID: id, avatar: avatar)
             entries[id] = Entry(avatar: avatar, file: file, traits: traits)
             icons[id] = Icon(image: image, traits: traits)
-            let folder = Self.directory
+            let folder = directory
             disk.async { Self.write(png, named: file, in: folder) }
             revision += 1
         case .outcome(.transient), .outcome(.ok):
             pausedUntil[id] = Date().addingTimeInterval(300)
             return
-        case .outcome(.rejected), .outcome(.failed):
-            let failures = (entries[id]?.avatar == avatar ? entries[id]?.failures ?? 0 : 0) + 1
-            entries[id] = Entry(avatar: avatar, file: nil, traits: nil, failures: failures,
+        case .outcome(.rejected):
+            entries[id] = Entry(avatar: avatar, rejected: true)
+            icons[id] = nil
+        case .outcome(.failed):
+            let failures = (previous?.failures ?? 0) + 1
+            entries[id] = Entry(avatar: avatar, failures: failures,
                                 retryAt: Date().addingTimeInterval(ProjectIconCore.retryDelay(failures: failures)))
             icons[id] = nil
         }
@@ -218,31 +294,102 @@ final class ProjectIconStore: ObservableObject {
 
     private nonisolated static func fetch(_ url: URL, session: URLSession) async -> Fetched {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-        request.setValue("Cala/\(Telemetry.appVersion())", forHTTPHeaderField: "User-Agent")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        request.setValue("Cala/\(version)", forHTTPHeaderField: "User-Agent")
         request.setValue("image/*", forHTTPHeaderField: "Accept")
-        do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let type = http.mimeType?.lowercased(), imageTypes.contains(type),
-                  http.expectedContentLength <= Int64(maxBytes) else {
-                bytes.task.cancel()
-                return .outcome(.failed)
-            }
-            var data = Data()
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count > maxBytes {
-                    bytes.task.cancel()
-                    return .outcome(.failed)
-                }
-            }
+        let load = Load(limit: maxBytes, types: imageTypes)
+        let result = await load.run(request, session: session)
+        switch result {
+        case .failed: return .outcome(.failed)
+        case .transient: return .outcome(.transient)
+        case .body(let data):
             guard !ProjectIconCore.isVercelPlaceholder(data), let image = NSImage(data: data),
                   let normalized = normalize(image) else { return .outcome(.rejected) }
             return .ok(png: normalized.png, traits: normalized.traits)
-        } catch {
-            switch (error as? URLError)?.code {
-            case .notConnectedToInternet?, .networkConnectionLost?, .timedOut?, .cancelled?: return .outcome(.transient)
-            default: return .outcome(.failed)
+        }
+    }
+
+    /// One request read in chunks: it stops as soon as the status, type or size is wrong. Follows only same-host
+    /// https redirects and answers no credential challenge.
+    private final class Load: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        enum Result: Sendable { case body(Data), failed, transient }
+
+        private let limit: Int
+        private let types: Set<String>
+        private let lock = NSLock()
+        private var data = Data()
+        private var refused = false
+        private var continuation: CheckedContinuation<Result, Never>?
+
+        init(limit: Int, types: Set<String>) {
+            self.limit = limit
+            self.types = types
+        }
+
+        func run(_ request: URLRequest, session: URLSession) async -> Result {
+            let task = session.dataTask(with: request)
+            task.delegate = self
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    lock.withLock { self.continuation = continuation }
+                    task.resume()
+                }
+            } onCancel: {
+                task.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let type = http.mimeType?.lowercased(), types.contains(type),
+                  http.expectedContentLength <= Int64(limit) else {
+                lock.withLock { refused = true }
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let tooBig = lock.withLock { () -> Bool in
+                data.append(chunk)
+                if data.count > limit { refused = true }
+                return refused
+            }
+            if tooBig { dataTask.cancel() }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let (continuation, result) = lock.withLock { () -> (CheckedContinuation<Result, Never>?, Result) in
+                let pending = self.continuation
+                self.continuation = nil
+                if refused { return (pending, .failed) }
+                if let code = (error as? URLError)?.code {
+                    switch code {
+                    case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cancelled: return (pending, .transient)
+                    default: return (pending, .failed)
+                    }
+                }
+                return (pending, error == nil ? .body(data) : .failed)
+            }
+            continuation?.resume(returning: result)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            let host = task.originalRequest?.url?.host?.lowercased()
+            let allowed = request.url?.scheme?.lowercased() == "https" && host != nil
+                && request.url?.host?.lowercased() == host
+            completionHandler(allowed ? request : nil)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
+                completionHandler(.performDefaultHandling, nil)
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
             }
         }
     }
@@ -289,55 +436,28 @@ final class ProjectIconStore: ObservableObject {
         configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpMaximumConnectionsPerHost = maxConcurrent
-        return URLSession(configuration: configuration, delegate: SessionGuard(), delegateQueue: nil)
-    }
-
-    /// Follows only same-host https redirects, and answers no credential challenge.
-    private final class SessionGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            let host = task.originalRequest?.url?.host?.lowercased()
-            let allowed = request.url?.scheme?.lowercased() == "https" && host != nil
-                && request.url?.host?.lowercased() == host
-            completionHandler(allowed ? request : nil)
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
-                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
-                completionHandler(.performDefaultHandling, nil)
-            } else {
-                completionHandler(.cancelAuthenticationChallenge, nil)
-            }
-        }
+        return URLSession(configuration: configuration)
     }
 
     // MARK: Disk
 
-    private static var directory: URL? {
-        if let directoryOverride { return directoryOverride }
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        return caches.appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.cala", isDirectory: true)
-            .appendingPathComponent("ProjectIcons", isDirectory: true)
-    }
-
-    private static func fileName(projectID: String, avatar: String) -> String {
+    private nonisolated static func fileName(projectID: String, avatar: String) -> String {
         SHA256.hash(data: Data((projectID + "|" + avatar).utf8)).map { String(format: "%02x", $0) }.joined() + ".png"
     }
 
+    /// Writes the index. Only after the stored one was read, so an early write never drops cached images.
     private func persist() {
-        var kept = entries
-        if kept.count > Self.maxEntries {
+        guard preloaded else { return }
+        if entries.count > Self.maxEntries {
             // Projects that still exist go first, then the rest by id.
-            let order = kept.keys.sorted { (links[$0] == nil ? 1 : 0, $0) < (links[$1] == nil ? 1 : 0, $1) }
+            let order = entries.keys.sorted { (links[$0] == nil ? 1 : 0, $0) < (links[$1] == nil ? 1 : 0, $1) }
             for id in order.dropFirst(Self.maxEntries) {
-                kept[id] = nil
+                entries[id] = nil
                 icons[id] = nil
             }
-            entries = kept
         }
-        let index = Index(links: links, entries: kept)
-        let folder = Self.directory
+        let index = Index(links: links, entries: entries)
+        let folder = directory
         disk.async { Self.writeIndex(index, in: folder) }
     }
 
@@ -392,23 +512,52 @@ final class ProjectIconStore: ObservableObject {
     private nonisolated static func writeIndex(_ index: Index, in folder: URL?) {
         guard let folder = privateFolder(folder, create: true), let data = try? JSONEncoder().encode(index),
               writeAtomically(data, to: folder.appendingPathComponent("index.json")) else { return }
-        // Images the index no longer names go away.
+        // Images the index no longer names go away, and so do temporary files a crash left behind (every write
+        // runs on this queue, so none is in flight).
         let referenced = Set(index.entries.values.compactMap(\.file))
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        for name in names where name.hasSuffix(".png") && !referenced.contains(name) {
+        for name in names where (name.hasSuffix(".png") && !referenced.contains(name))
+            || (name.hasPrefix(".") && name.hasSuffix(".tmp")) {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }
 
-    private nonisolated static func readStore(_ folder: URL?) -> (index: Index, images: [String: Data])? {
+    private nonisolated static func readIndex(_ folder: URL?) -> Index? {
         guard let folder = privateFolder(folder, create: false),
-              let data = readFile(folder.appendingPathComponent("index.json"), limit: 4 * 1024 * 1024),
-              let index = try? JSONDecoder().decode(Index.self, from: data) else { return nil }
+              let data = readFile(folder.appendingPathComponent("index.json"), limit: 4 * 1024 * 1024) else { return nil }
+        return try? JSONDecoder().decode(Index.self, from: data)
+    }
+
+    private nonisolated static func readStore(_ folder: URL?) -> Index? { readIndex(folder) }
+
+    /// Clears the stored links and keeps the entries and images.
+    private nonisolated static func clearStoredLinks(in folder: URL?) {
+        guard var index = readIndex(folder), !index.links.isEmpty, let folder = privateFolder(folder, create: false),
+              let data = try? JSONEncoder().encode({ index.links = [:]; return index }()) else { return }
+        _ = writeAtomically(data, to: folder.appendingPathComponent("index.json"))
+    }
+
+    private nonisolated static func readImages(_ wanted: [(String, String)], in folder: URL?) -> [String: Data] {
+        guard let folder = privateFolder(folder, create: false) else { return [:] }
         var images: [String: Data] = [:]
-        for name in Set(index.entries.values.compactMap(\.file)).prefix(maxEntries)
-        where name.hasSuffix(".png") && !name.contains("/") {
-            images[name] = readFile(folder.appendingPathComponent(name), limit: maxBytes)
+        for (id, name) in wanted.prefix(maxEntries) where name.hasSuffix(".png") && !name.contains("/") {
+            images[id] = readFile(folder.appendingPathComponent(name), limit: maxBytes)
         }
-        return (index, images)
+        return images
+    }
+
+    // MARK: Offline checks
+
+    var isPreloaded: Bool { preloaded }
+    var isIdle: Bool { tasks.isEmpty && preloadTask == nil }
+    var linkIDs: Set<String> { Set(links.keys) }
+    func link(_ id: String) -> ProjectIconCore.Link? { links[id] }
+    func isRejected(_ id: String) -> Bool { entries[id]?.rejected == true }
+    func failures(_ id: String) -> Int { entries[id]?.failures ?? 0 }
+
+    /// Waits until every disk operation queued so far is done.
+    func drainDisk() async {
+        let disk = disk
+        await withCheckedContinuation { continuation in disk.async { continuation.resume() } }
     }
 }

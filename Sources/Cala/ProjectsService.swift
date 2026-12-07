@@ -430,7 +430,7 @@ final class ProjectsService: ObservableObject {
     private func applyVercel(_ result: ProjectsFetch.Remote<ProjectDeployment>) {
         if let data = result.data {
             ProjectIconStore.shared.update(links: data.iconLinks.values.flatMap { $0 },
-                                           completeTeams: Self.iconTeams(data))
+                                           completeTeams: Self.iconTeams(data), knownTeams: Self.iconKnownTeams(data))
             let now = Date()
             let reconciled = deploymentTimes.reconcile(data, now: now)
             deployments = reconciled.merging(previous: deployments)
@@ -457,6 +457,12 @@ final class ProjectsService: ObservableObject {
             }
         }
         return teams
+    }
+
+    /// Every team of the account, plus "" and the personal scope's own teams; nil without a full teams list.
+    private static func iconKnownTeams(_ data: ProjectsScopes<ProjectDeployment>) -> Set<String>? {
+        guard let teams = data.iconTeams else { return nil }
+        return teams.union([""]).union((data.iconLinks["personal"] ?? []).compactMap(\.teamID))
     }
 
     private func applySentry(_ result: ProjectsFetch.Remote<ProjectSentry>) {
@@ -792,6 +798,7 @@ enum ProjectsFetch {
                 }
             }
             var result = ProjectsScopes<ProjectDeployment>(outcomes: [:])
+            result.iconTeams = Set(targets.values.filter { $0 != personal.id })
             for await (scope, read) in group {
                 result.outcomes[scope] = read.outcome
                 result.completeProjects[scope.id] = read.completeProjects

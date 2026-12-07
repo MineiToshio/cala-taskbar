@@ -401,6 +401,8 @@ struct ProjectsScopes<Item: Sendable>: Sendable {
     var completeProjects: [String: Set<String>] = [:]
     /// Vercel only: each fully listed scope's projects, for the icon store.
     var iconLinks: [String: [ProjectIconCore.Link]] = [:]
+    /// Vercel only: every team id of the account, from a teams list read in full.
+    var iconTeams: Set<String>?
 
     var failures: [ProjectsScope: ProjectsProblem] {
         var result: [ProjectsScope: ProjectsProblem] = [:]
@@ -1100,6 +1102,8 @@ enum ProjectsCore {
             /// Lossy: a missing, null or non-string value is nil and never fails the project.
             let name: String?
             let avatar: String?
+            /// The response carried the `avatar` key (null included).
+            let avatarPresent: Bool
             let accountId: String?
 
             private enum CodingKeys: String, CodingKey { case id, link, targets, name, avatar, accountId }
@@ -1110,14 +1114,16 @@ enum ProjectsCore {
                 link = try container.decodeIfPresent(Link.self, forKey: .link)
                 publishedID = (try? container.decode([String: Target?].self, forKey: .targets))?["production"]??.id
                 name = try? container.decodeIfPresent(String.self, forKey: .name)
+                avatarPresent = container.contains(.avatar)
                 avatar = ProjectIconCore.avatarKey(try? container.decodeIfPresent(String.self, forKey: .avatar))
                 accountId = try? container.decodeIfPresent(String.self, forKey: .accountId)
             }
 
             /// This project as the icon store sees it; `team` is the scope's team id, nil for the personal scope.
+            /// /v9 is undocumented: a field it leaves out keeps the value the store already has.
             func iconLink(team: String?) -> ProjectIconCore.Link {
-                ProjectIconCore.Link(projectID: id, teamID: ProjectIconCore.teamID(scope: team, accountID: accountId),
-                                     name: name ?? id, repoID: link?.repository, avatar: avatar)
+                ProjectIconCore.link(projectID: id, teamID: ProjectIconCore.teamID(scope: team, accountID: accountId),
+                                     name: name, repoID: link?.repository, avatar: avatar, avatarPresent: avatarPresent)
             }
         }
         let projects: [Project]

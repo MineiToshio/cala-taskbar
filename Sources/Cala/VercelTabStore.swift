@@ -80,7 +80,8 @@ final class VercelTabStore: ObservableObject {
                     retainBilling(for: [])
                 }
                 directory = value
-                ProjectIconStore.shared.update(links: Self.iconLinks(value), completeTeams: Self.iconTeams(value))
+                ProjectIconStore.shared.update(links: Self.iconLinks(value), completeTeams: Self.iconTeams(value),
+                                               knownTeams: Self.iconKnownTeams(value))
                 directoryProblem = issue
                 updatedAt = Date()
                 let visibleIDs = Set(value.groups.flatMap(\.projects).map(\.id))
@@ -119,16 +120,19 @@ final class VercelTabStore: ObservableObject {
     /// Every project of the directory, as the icon store sees it.
     static func iconLinks(_ directory: VercelCore.Directory) -> [ProjectIconCore.Link] {
         directory.groups.flatMap { group in
-            group.projects.map { project in
-                ProjectIconCore.Link(projectID: project.id, teamID: group.teamID ?? directory.account.defaultTeamId,
-                                     name: project.name, repoID: project.repoID, avatar: project.avatar)
-            }
+            group.projects.map { $0.iconLink(teamID: group.teamID ?? directory.account.defaultTeamId) }
         }
     }
 
     /// The teams whose project list was read in full ("" stands for a group without a team).
     static func iconTeams(_ directory: VercelCore.Directory) -> Set<String> {
         Set(directory.groups.filter(\.complete).map { $0.teamID ?? directory.account.defaultTeamId ?? "" })
+    }
+
+    /// Every team of the account: the directory is only built from a full teams list.
+    static func iconKnownTeams(_ directory: VercelCore.Directory) -> Set<String> {
+        Set(directory.groups.map { $0.teamID ?? directory.account.defaultTeamId ?? "" })
+            .union([directory.account.defaultTeamId ?? ""])
     }
 
     /// A token that must be pasted again hides the tab right away (after this task has recorded its result).

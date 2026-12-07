@@ -122,13 +122,16 @@ private extension ProjectCheck {
     }
 }
 
-/// A project's tile: its Vercel logo when there is one, else its initials on a colour picked from its name.
+/// A project's tile: its Vercel logo when there is one, else its initials. One border for every tile; a logo that
+/// fills the tile fills it, any other sits at about 70 % on a plate.
 private struct ProjectMark: View {
     enum Source: Equatable {
-        /// A row key: a repo id ("org/repo") or a project name, matched to a linked Vercel project.
+        /// A row key: a repo id ("org/repo"), or a project name that only one Vercel project has.
         case key(String)
         /// A Vercel project id.
         case project(String)
+        /// Initials only.
+        case none
     }
 
     let source: Source
@@ -147,13 +150,14 @@ private struct ProjectMark: View {
     }
 
     private var ink: Color { dark ? .white : BarTheme.hex(0x182039) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 7) }
 
     var body: some View {
         let icon: ProjectIconStore.Icon? = switch source {
         case .key(let key): icons.mark(forKey: key)
         case .project(let id): icons.mark(projectID: id)
+        case .none: nil
         }
-        let shape = RoundedRectangle(cornerRadius: 7)
         Group {
             if let icon {
                 switch ProjectIconCore.plate(for: icon.traits, dark: dark) {
@@ -161,9 +165,10 @@ private struct ProjectMark: View {
                     Image(nsImage: icon.image).resizable().interpolation(.high)
                         .frame(width: 23, height: 23)
                         .clipShape(shape)
-                        .overlay(shape.strokeBorder(ink.opacity(0.10), lineWidth: 1))
                 case .neutral: glyph(icon, fill: card)
-                case .light: glyph(icon, fill: Color.white.opacity(0.92))
+                // A dark one-colour logo in dark mode: a soft light-grey plate, never pure white.
+                case .light: glyph(icon, fill: Color(white: 0.85))
+                // A near-white logo in light mode would vanish on the card.
                 case .dark: glyph(icon, fill: BarTheme.hex(0x182039))
                 }
             } else {
@@ -171,34 +176,44 @@ private struct ProjectMark: View {
             }
         }
         .frame(width: 23, height: 23)
+        .overlay(shape.strokeBorder(line, lineWidth: 0.5))
         .accessibilityHidden(true)
     }
 
     private func glyph(_ icon: ProjectIconStore.Icon, fill: Color) -> some View {
         let side = ProjectIconCore.glyphSide(for: icon.traits)
-        let shape = RoundedRectangle(cornerRadius: 7)
         return Image(nsImage: icon.image).resizable().interpolation(.high)
             .frame(width: side, height: side)
             .frame(width: 23, height: 23)
-            .background { shape.fill(fill).overlay(shape.strokeBorder(line, lineWidth: 1)) }
+            .background(fill, in: shape)
     }
 
+    /// The same calm tile for everyone: a muted fill and secondary-colour letters.
     private var monogram: some View {
-        let short = name.split(separator: "/").last.map(String.init) ?? name
-        let colors = ProjectIconCore.monogramPalette[ProjectIconCore.colorIndex(short)]
-        let tint = BarTheme.hex(dark ? colors.dark : colors.light)
         let letters = ProjectIconCore.initials(name)
-        let shape = RoundedRectangle(cornerRadius: 7)
         return Text(letters)
             .font(.system(size: letters.count == 1 ? 12 : 10.5, weight: .semibold, design: .rounded))
             .lineLimit(1).minimumScaleFactor(0.7)
-            .foregroundStyle(tint).frame(width: 23, height: 23)
-            .background {
-                shape.fill(card)
-                    .overlay(shape.fill(LinearGradient(colors: [tint.opacity(0.20), tint.opacity(0.08)],
-                                                       startPoint: .topLeading, endPoint: .bottomTrailing)))
-                    .overlay(shape.strokeBorder(tint.opacity(0.24), lineWidth: 1))
+            .foregroundStyle(FlyoutStyle.secondary(dark: dark)).frame(width: 23, height: 23)
+            .background { shape.fill(card).overlay(shape.fill(ink.opacity(dark ? 0.08 : 0.05))) }
+    }
+}
+
+/// A domain's text: the longest form that fits, underlined while the pointer is over it when it is a link.
+private struct DomainLinkText: View {
+    let forms: [String]
+    let color: Color
+    let link: Bool
+    @State private var hovering = false
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            ForEach(Array(forms.enumerated()), id: \.offset) { _, form in
+                Text(form).underline(link && hovering).lineLimit(1)
             }
+        }
+        .font(.system(size: 11)).foregroundStyle(color)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -508,13 +523,13 @@ struct ProjectsPane: View {
     private func row<Content: View>(id: String, repository: String, title: String, meta: [String],
                                     date: Date?, now: Date, badge: ProjectBadge, substate: String? = nil,
                                     subtitle: String? = nil,
-                                    important: Bool = false, @ViewBuilder detail: () -> Content) -> some View {
+                                    important: Bool = false, mark: ProjectMark.Source? = nil, @ViewBuilder detail: () -> Content) -> some View {
         let isOpen = expanded == id
         let toggle = { expanded = isOpen ? nil : id }
         return VStack(alignment: .leading, spacing: 0) {
             Button(action: toggle) {
                 HStack(spacing: 8) {
-                    projectMark(key: repository)
+                    ProjectMark(source: mark ?? .key(repository), name: repository, dark: dark, card: card, line: line)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(important ? 2 : 1)
                         if let subtitle {
@@ -554,10 +569,6 @@ struct ProjectsPane: View {
             }
         }
         .background(isOpen ? ink.opacity(0.065) : .clear, in: RoundedRectangle(cornerRadius: 7))
-    }
-
-    private func projectMark(key: String) -> some View {
-        ProjectMark(source: .key(key), name: key, dark: dark, card: card, line: line)
     }
 
     private func projectMark(_ project: VercelCore.Project) -> some View {
@@ -639,7 +650,8 @@ struct ProjectsPane: View {
                 row(id: item.id, repository: item.repository ?? deploy.name,
                     title: tx("Deploy attempt failed", "Falló el intento de deploy"),
                     meta: [item.repository.map(shortName) ?? deploy.name, "Vercel"], date: item.date, now: now,
-                    badge: ProjectBadge(tx("Production", "Producción"), "xmark", .critical), important: true) {
+                    badge: ProjectBadge(tx("Production", "Producción"), "xmark", .critical), important: true,
+                    mark: .project(deploy.apiProjectID ?? deploy.projectID)) {
                     Text(deploy.name + " · " + tx("Production", "Producción"))
                     if item.retrying { Text(tx("A newer attempt is building.", "Hay un intento nuevo en curso.")) }
                     if deploy.finishedAt == nil {
@@ -664,7 +676,9 @@ struct ProjectsPane: View {
             if let issue = item.issue, let group = item.sentry {
                 row(id: item.id, repository: item.repository ?? group.slug, title: issue.title ?? issue.shortId ?? group.slug,
                     meta: [item.repository.map(shortName) ?? group.slug, "Sentry"], date: item.date, now: now,
-                    badge: ProjectBadge(tx("New", "Nuevo"), "exclamationmark.triangle", .attention)) {
+                    badge: ProjectBadge(tx("New", "Nuevo"), "exclamationmark.triangle", .attention),
+                    // A Sentry slug is not a Vercel name: only a linked repo picks a logo.
+                    mark: item.repository.map { .key($0) } ?? ProjectMark.Source.none) {
                     let impact = [
                         issue.shortId, tx("Production", "Producción"), tx("High priority", "Prioridad alta"),
                         issue.count.map { tx("Events \($0)", "Eventos \($0)") },
@@ -1540,7 +1554,7 @@ private extension ProjectsPane {
             fitAfterInteraction()
             if open { openDomains.remove(project.id) } else { openDomains.insert(project.id) }
         }
-        let labels = Dictionary(zip(groups.map(\.environment), VercelCore.groupLabels(groups)),
+        let labels = Dictionary(zip(groups.map(\.environment), VercelCore.groupLabels(groups, branchPrefix: tx("branch ", "rama "))),
                                 uniquingKeysWith: { first, _ in first })
         let names = shown.rows.compactMap { $0.line?.name }
         let widths = [46, 38, 32, 26, 20]
@@ -1573,7 +1587,7 @@ private extension ProjectsPane {
                             } else if row.more > 0 {
                                 vercelMoreDomains(row.more, url: domainsURL)
                             } else {
-                                Text(tx("No domain", "Sin dominio")).font(.system(size: 11)).foregroundStyle(secondary)
+                                Text(tx("No domain", "Sin dominio")).font(.system(size: 11)).italic().foregroundStyle(muted)
                                     .frame(minHeight: 22)
                                     .accessibilityLabel(vercelEnvironmentSpoken(row.group, label: labels[row.group.environment] ?? nil)
                                                         + ", " + tx("No domain", "Sin dominio"))
@@ -1601,8 +1615,12 @@ private extension ProjectsPane {
     }
 
     /// One style for every environment: the same label as the facts below; the domains carry the emphasis.
+    /// Uses the whole label column and wraps to two lines before it truncates; the column stays as wide as the facts'.
     func vercelEnvironmentLabel(_ group: VercelCore.DomainGroup, label: String?) -> some View {
-        vercelFactLabel(vercelEnvironmentName(group, label: label)).lineLimit(1)
+        Text(vercelEnvironmentName(group, label: label)).font(.system(size: 11)).foregroundStyle(muted)
+            .lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+            .frame(width: 118, alignment: .leading)
+            .frame(minHeight: 22, alignment: .leading)
     }
 
     func vercelEnvironmentName(_ group: VercelCore.DomainGroup, label: String?) -> String {
@@ -1645,10 +1663,11 @@ private extension ProjectsPane {
                     Text(title)
                     Image(systemName: "arrow.up.right").font(.system(size: 8, weight: .semibold)).accessibilityHidden(true)
                 }
-                .font(.system(size: 10.5)).foregroundStyle(secondary)
+                .font(.system(size: 10.5)).foregroundStyle(accent)
                 .frame(minHeight: 22).contentShape(Rectangle())
             }
             .buttonStyle(.plainPointer)
+            .accessibilityAddTraits(.isLink)
             .help(tx("Open the project's domains in Vercel", "Abrir los dominios del proyecto en Vercel"))
         } else {
             Text(title).font(.system(size: 10.5)).foregroundStyle(secondary).frame(minHeight: 22)
@@ -1680,13 +1699,8 @@ private extension ProjectsPane {
             notice = tx("Copied.", "Copiado.")
             undoID = nil
         }
-        // The longest form that fits, shortened by whole words and labels.
-        let text = ViewThatFits(in: .horizontal) {
-            ForEach(Array(forms.enumerated()), id: \.offset) { _, form in
-                Text(form).lineLimit(1)
-            }
-        }
-        .font(.system(size: 11)).foregroundStyle(row.isPrimary ? Color.primary : secondary)
+        // The longest form that fits, shortened by whole words and labels. Underlined while the pointer is on it.
+        let text = DomainLinkText(forms: forms, color: row.isPrimary ? Color.primary : secondary, link: url != nil)
         VStack(alignment: .leading, spacing: -2) {
             HStack(spacing: 0) {
                 if let url {
@@ -1694,6 +1708,7 @@ private extension ProjectsPane {
                         .buttonStyle(.plainPointer)
                         .help(vercelDomainHelp(line))
                         .accessibilityLabel(spoken.joined(separator: ", "))
+                        .accessibilityAddTraits(.isLink)
                         .accessibilityHint(tx("Opens in the browser", "Se abre en el navegador"))
                         .accessibilityAction(named: tx("Copy URL", "Copiar URL"), copy)
                 } else {

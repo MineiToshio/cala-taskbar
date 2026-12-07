@@ -497,25 +497,18 @@ enum VercelCore {
         return zip(names, short).map { name, value in (owners[value]?.count ?? 0) > 1 ? name : value }
     }
 
-    /// The label of each group: the clipped slug or branch (full when two would look the same); nil for production
-    /// and other.
-    static func groupLabels(_ groups: [DomainGroup]) -> [String?] {
-        let slugs = groups.compactMap { group -> String? in
-            if case .custom = group.environment { return group.name }
+    /// The label of each group: its own custom environment slug or branch name, whole (the view wraps and truncates
+    /// it); nil for production and other. A branch named like a custom environment reads "<branchPrefix><name>",
+    /// so two groups never share a label.
+    static func groupLabels(_ groups: [DomainGroup], branchPrefix: String = "branch ") -> [String?] {
+        let slugs = Set(groups.compactMap { group -> String? in
+            if case .custom = group.environment { return group.name?.lowercased() }
             return nil
-        }
-        let branches = groups.compactMap { group -> String? in
-            if case .branch(let name) = group.environment { return name }
-            return nil
-        }
-        let slugLabels = Dictionary(zip(slugs, distinct(slugs) { clip($0, maxCharacters: 16, at: ["-", "_"]) }),
-                                    uniquingKeysWith: { first, _ in first })
-        let branchLabels = Dictionary(zip(branches, distinct(branches) { clip($0, maxCharacters: 14, at: ["/", "-", "_"]) }),
-                                      uniquingKeysWith: { first, _ in first })
+        })
         return groups.map { group in
             switch group.environment {
-            case .custom: return group.name.flatMap { slugLabels[$0] }
-            case .branch(let name): return branchLabels[name]
+            case .custom: return group.name
+            case .branch(let name): return slugs.contains(name.lowercased()) ? branchPrefix + name : name
             case .production, .other: return nil
             }
         }
@@ -709,6 +702,12 @@ enum VercelCore {
         }
 
         var domains: [String] { domainEntries.map(\.name) }
+
+        /// This project for the icon store. /v10 documents `avatar`, so a missing one means "no logo".
+        func iconLink(teamID: String?) -> ProjectIconCore.Link {
+            ProjectIconCore.link(projectID: id, teamID: teamID, name: name, repoID: repoID, avatar: avatar,
+                                 avatarPresent: true)
+        }
     }
 
     private struct Repository: Decodable {

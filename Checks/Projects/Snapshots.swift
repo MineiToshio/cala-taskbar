@@ -55,6 +55,13 @@ enum ProjectsSnapshots {
 
     static func run(output: URL) throws {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        #if !PROJECTS_BEFORE
+        // Before anything can touch the icon store: it must never see the real Caches folder.
+        guard let support = ProcessInfo.processInfo.environment["CALA_PROJECTS_CHECK_SUPPORT"] else {
+            throw SnapshotError("Missing CALA_PROJECTS_CHECK_SUPPORT")
+        }
+        ProjectIconStore.directoryOverride = URL(fileURLWithPath: support, isDirectory: true).appendingPathComponent("ProjectIcons")
+        #endif
         appLanguageOverride = "es"
         MenuTracking.install()
         let model = TaskbarModel(store: .shared, run: ModuleCancellation())

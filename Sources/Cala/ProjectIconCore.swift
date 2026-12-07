@@ -8,20 +8,42 @@ enum ProjectIconCore {
         let projectID: String
         /// team_…; nil means no fetch is possible.
         let teamID: String?
-        /// The Vercel project name.
+        /// The Vercel project name (the id when the read left it out).
         let name: String
         /// "org/repo", lowercased; GitHub links only.
         let repoID: String?
         /// The list's `avatar`, sanitized; nil means no logo.
         let avatar: String?
+        /// The read carried `name` / `avatar`. A read that left a field out never erases a stored value.
+        var hasName = true
+        var hasAvatar = true
 
-        init(projectID: String, teamID: String?, name: String, repoID: String?, avatar: String?) {
+        init(projectID: String, teamID: String?, name: String?, repoID: String?, avatar: String?,
+             hasName: Bool = true, hasAvatar: Bool = true) {
             self.projectID = projectID
             self.teamID = teamID
-            self.name = name
+            self.name = name ?? projectID
             self.repoID = repoID?.lowercased()
             self.avatar = avatar
+            self.hasName = hasName && name != nil
+            self.hasAvatar = hasAvatar
         }
+
+        /// This read's fields over a stored link: fields the read left out keep their stored value.
+        func merged(over stored: Link?) -> Link {
+            guard let stored else { return self }
+            return Link(projectID: projectID, teamID: teamID ?? stored.teamID,
+                        name: hasName ? name : (stored.hasName ? stored.name : nil),
+                        repoID: repoID ?? stored.repoID, avatar: hasAvatar ? avatar : stored.avatar,
+                        hasName: hasName || stored.hasName, hasAvatar: hasAvatar || stored.hasAvatar)
+        }
+    }
+
+    /// The one way both list reads turn a project into a link.
+    static func link(projectID: String, teamID: String?, name: String?, repoID: String?,
+                     avatar rawAvatar: String?, avatarPresent: Bool) -> Link {
+        Link(projectID: projectID, teamID: teamID, name: name, repoID: repoID, avatar: avatarKey(rawAvatar),
+             hasAvatar: avatarPresent)
     }
 
     // MARK: Avatar value and URL
@@ -74,29 +96,58 @@ enum ProjectIconCore {
 
     // MARK: Link map
 
-    /// Upserts by projectID. For each team in `completeTeams` (a nil team counts as ""), drops that team's links
-    /// missing from the update. A partial or failed read removes nothing.
-    static func merge(_ current: [String: Link], update: [Link], completeTeams: Set<String>) -> [String: Link] {
+    /// Upserts by projectID (fields a read left out keep their stored value). For each team in `completeTeams` (a
+    /// nil team counts as ""), drops that team's links missing from the update. When `knownTeams` is the full team
+    /// list, links of any other team go too. A partial or failed read removes nothing.
+    static func merge(_ current: [String: Link], update: [Link], completeTeams: Set<String>,
+                      knownTeams: Set<String>? = nil) -> [String: Link] {
         let updated = Set(update.map(\.projectID))
         var result = current.filter { id, link in
-            updated.contains(id) || !completeTeams.contains(link.teamID ?? "")
+            let team = link.teamID ?? ""
+            if let knownTeams, !knownTeams.contains(team), !updated.contains(id) { return false }
+            return updated.contains(id) || !completeTeams.contains(team)
         }
-        for link in update { result[link.projectID] = link }
+        for link in update { result[link.projectID] = link.merged(over: result[link.projectID]) }
         return result
     }
 
-    /// The Vercel project behind a row key: a repo id ("org/repo") or a project name. Stable across deploys.
-    static func linkedProject(forKey key: String, links: [String: Link]) -> Link? {
-        let key = key.lowercased()
-        let byID = { (a: Link, b: Link) in a.projectID < b.projectID }
-        if key.contains("/") {
-            let matches = links.values.filter { $0.repoID == key }.sorted(by: byID)
+    /// Links by repo and by name, built once whenever the links change.
+    struct LinkIndex: Sendable {
+        private var byRepo: [String: [Link]] = [:]
+        private var byName: [String: [Link]] = [:]
+
+        init(_ links: [String: Link] = [:]) {
+            for link in links.values.sorted(by: { $0.projectID < $1.projectID }) {
+                if let repo = link.repoID { byRepo[repo, default: []].append(link) }
+                byName[link.name.lowercased(), default: []].append(link)
+            }
+        }
+
+        /// The Vercel project behind a repo id ("org/repo"), stable across deploys: the same-name project, else the
+        /// smallest id with an avatar, else the smallest id.
+        func project(forRepo repo: String) -> Link? {
+            let key = repo.lowercased()
+            let matches = byRepo[key] ?? []
             let short = key.split(separator: "/").last.map(String.init) ?? key
             return matches.first { $0.name.lowercased() == short }
                 ?? matches.first { $0.avatar != nil }
                 ?? matches.first
         }
-        return links.values.filter { $0.name.lowercased() == key }.sorted(by: byID).first
+
+        /// A project by name, only when exactly one project has it.
+        func project(named name: String) -> Link? {
+            guard let matches = byName[name.lowercased()], matches.count == 1 else { return nil }
+            return matches[0]
+        }
+
+        /// A repo id goes by repo; a plain key by unique name.
+        func project(forKey key: String) -> Link? {
+            key.contains("/") ? project(forRepo: key) : project(named: key)
+        }
+    }
+
+    static func linkedProject(forKey key: String, links: [String: Link]) -> Link? {
+        LinkIndex(links).project(forKey: key)
     }
 
     /// A fetched image applies only to the same project, the same avatar and the same link generation.
@@ -166,14 +217,15 @@ enum ProjectIconCore {
         return .neutral
     }
 
-    /// Points for a glyph on a plate: small sources are not blown up as far.
-    static func glyphSide(for traits: Traits) -> Double { traits.sourcePixels >= 32 ? 17 : 16 }
+    /// Points for a logo on a plate: about 70 % of the 23 pt tile.
+    static func glyphSide(for traits: Traits) -> Double { 16 }
 
     // MARK: Monogram
 
     private static let separators = Set<Character>(["-", "_", ".", " "])
 
-    /// One or two letters for a name: the owner of "org/repo" is dropped; words split on - _ . space and camel case.
+    /// Two letters for a name; the owner of "org/repo" is dropped. Words split on - _ . space and camel case.
+    /// Two or more words: their first letters ("cala-web" → "CW"). One word: its first two letters ("cala" → "Ca").
     static func initials(_ name: String) -> String {
         let base = name.split(separator: "/").last.map(String.init) ?? ""
         var words: [String] = []
@@ -196,56 +248,19 @@ enum ProjectIconCore {
         let posix = Locale(identifier: "en_US_POSIX")
         let kept = words.filter { $0.first.map { $0.isLetter || $0.isNumber } == true }
         if kept.count >= 2 { return kept.prefix(2).map { String($0.first!) }.joined().uppercased(with: posix) }
-        if let word = kept.first { return String(word.first!).uppercased(with: posix) }
+        if let word = kept.first {
+            let first = String(word.first!).uppercased(with: posix)
+            let second = word.dropFirst().first.flatMap { $0.isLetter || $0.isNumber ? $0 : nil }
+            return first + (second.map { String($0).lowercased(with: posix) } ?? "")
+        }
         guard let first = base.first(where: { !separators.contains($0) }) else { return "#" }
         return String(first).uppercased(with: posix)
-    }
-
-    /// FNV-1a 64 over the lowercased UTF-8 key.
-    static func colorIndex(_ key: String, count: Int = 8) -> Int {
-        guard count > 0 else { return 0 }
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in key.lowercased().utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x0000_0100_0000_01b3
-        }
-        return Int(hash % UInt64(count))
-    }
-
-    /// Letter colours; the tile is the same colour at 0.20 → 0.08 over the card.
-    static let monogramPalette: [(light: UInt32, dark: UInt32)] = [
-        (0x4448A6, 0xB8BDFF), (0x005E7A, 0x79D6F2), (0x456329, 0xB5D88E), (0x8A3F14, 0xFFC281),
-        (0x9C2F4B, 0xFFA8BD), (0x7139A6, 0xDAB4FF), (0x006158, 0x6FE0CF), (0x4A5568, 0xC3CCDA)
-    ]
-
-    static func relativeLuminance(_ rgb: UInt32) -> Double {
-        func linear(_ shift: UInt32) -> Double {
-            let channel = Double((rgb >> shift) & 255) / 255
-            return channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
-        }
-        return 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
-    }
-
-    static func contrastRatio(_ a: UInt32, _ b: UInt32) -> Double {
-        let (x, y) = (relativeLuminance(a), relativeLuminance(b))
-        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
-    }
-
-    /// `base` moved `amount` of the way toward `tint`, per channel (sRGB).
-    static func blend(_ base: UInt32, toward tint: UInt32, amount: Double) -> UInt32 {
-        var result: UInt32 = 0
-        for shift: UInt32 in [16, 8, 0] {
-            let from = Double((base >> shift) & 255)
-            let to = Double((tint >> shift) & 255)
-            result |= UInt32((from + (to - from) * amount).rounded()) << shift
-        }
-        return result
     }
 
     // MARK: Retry
 
     enum Outcome: Equatable, Sendable { case ok, rejected, failed, transient }
 
-    /// After a rejected or failed fetch: one hour, then a day.
+    /// After a failed fetch: one hour, then a day. A rejected avatar waits for a new avatar value instead.
     static func retryDelay(failures: Int) -> TimeInterval { failures <= 1 ? 3_600 : 86_400 }
 }
