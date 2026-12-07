@@ -89,6 +89,7 @@ final class VercelTabStore: ObservableObject {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                noteTokenProblem(error)
                 if let limit = error as? VercelCore.RateLimit {
                     record(limit)
                 } else {
@@ -112,6 +113,12 @@ final class VercelTabStore: ObservableObject {
                 loadDetail(project, teamID: group.teamID, force: true)
             }
         }
+    }
+
+    /// A token that must be pasted again hides the tab right away (after this task has recorded its result).
+    private func noteTokenProblem(_ error: Error) {
+        guard (error as? ProjectsProblem) == .unreadableToken else { return }
+        Task { ProjectsService.shared.tokenNeedsRepaste(.vercel) }
     }
 
     private func retainBilling(for teamIDs: Set<String>) {
@@ -143,6 +150,7 @@ final class VercelTabStore: ObservableObject {
                     read.problem = nil
                 } catch {
                     guard !Task.isCancelled else { return }
+                    noteTokenProblem(error)
                     read.summary = read.summary?.current(at: Date())
                     read.problem = (error as? VercelBilling.Problem) ?? .request(ProjectsProblem(error))
                 }
@@ -170,6 +178,7 @@ final class VercelTabStore: ObservableObject {
                 read.problem = nil
             } catch {
                 guard !Task.isCancelled else { return }
+                noteTokenProblem(error)
                 if let limit = error as? VercelCore.RateLimit {
                     record(limit)
                 } else {

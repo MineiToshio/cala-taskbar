@@ -2547,8 +2547,9 @@ enum MailKeychain {
         return "helper-" + unique.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func password(for id: String) throws -> String? {
-        let (status, output) = try run("get", id)
+    /// `context` prefixes the debug log lines ("mail", "projects"); it never contains the id or a secret.
+    static func password(for id: String, context: String = "mail") throws -> String? {
+        let (status, output) = try run("get", id, context: context)
         if status == Exit.notFound.rawValue { return nil }
         // Deny / Cancel on the macOS prompt, or no way to show it: retrying would only ask again every few seconds.
         if status == Exit.denied.rawValue { throw MailFailure.keychainDenied }
@@ -2557,14 +2558,14 @@ enum MailKeychain {
         return password
     }
 
-    static func set(_ password: String?, for id: String) throws {
+    static func set(_ password: String?, for id: String, context: String = "mail") throws {
         guard let password else {
-            let (status, _) = try run("delete", id)
+            let (status, _) = try run("delete", id, context: context)
             try refusal(status)
             guard status == Exit.ok.rawValue || status == Exit.notFound.rawValue else { throw MailFailure.keychain }
             return
         }
-        let (status, _) = try run("set", id, secret: Data(password.utf8))
+        let (status, _) = try run("set", id, secret: Data(password.utf8), context: context)
         try refusal(status)
         guard status == Exit.ok.rawValue else { throw MailFailure.keychain }
     }
@@ -2578,7 +2579,7 @@ enum MailKeychain {
 
     /// Blocks the calling thread while macOS may show its prompt, as SecItem calls did. It does not spin the run loop
     /// (unlike `waitUntilExit`), so nothing else runs re-entrantly on the main thread meanwhile.
-    private static func run(_ command: String, _ id: String, secret: Data? = nil) throws -> (Int32, Data) {
+    private static func run(_ command: String, _ id: String, secret: Data? = nil, context: String) throws -> (Int32, Data) {
         guard !id.contains("\n"), !id.contains("\r") else { throw MailFailure.keychain }
         let process = Process(), input = Pipe(), output = Pipe(), errors = Pipe()
         process.executableURL = helperURL
@@ -2590,7 +2591,7 @@ enum MailKeychain {
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         do { try process.run() } catch {
-            log("mail: Keychain helper did not start: \(error.localizedDescription)")
+            log("\(context): Keychain helper did not start: \(error.localizedDescription)")
             throw MailFailure.keychain
         }
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -2609,7 +2610,7 @@ enum MailKeychain {
         let updateRestart = status == Exit.refused.rawValue && isRestartingForUpdate
         if !updateRestart && (status > Exit.denied.rawValue || process.terminationReason != .exit) {
             let text = String(decoding: message.prefix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            log("mail: Keychain helper \(command) failed (\(status)): \(text)")
+            log("\(context): Keychain helper \(command) failed (\(status)): \(text)")
         }
         return (process.terminationReason == .exit ? status : -1, result)
     }

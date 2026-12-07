@@ -73,7 +73,7 @@ extension ProjectsConnection {
             switch problem {
             case .sentryPermission, .sentryNoOrganizations: problem.text
             case .invalidToken, .accessDenied: ProjectsProblem.tokenRejectionText
-            case .unreadableToken: ProjectsProblem.repasteText
+            case .unreadableToken, .keychainRestart, .keychainUnverified: problem.text
             default: tx("Couldn’t check the connection (\(problem.text)).", "No se pudo comprobar la conexión (\(problem.text)).")
             }
         case .partial:
@@ -342,6 +342,10 @@ struct ProjectsTokenSettings: View {
                 let issue = ProjectsProblem(error)
                 if issue == .keychain {
                     storageError = storageFailure(removing: value == nil)
+                    return
+                }
+                if issue == .keychainRestart || issue == .keychainUnverified {
+                    storageError = issue.text
                     return
                 }
                 result = .failure(issue)

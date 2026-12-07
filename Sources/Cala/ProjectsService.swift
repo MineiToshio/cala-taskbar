@@ -295,6 +295,12 @@ final class ProjectsService: ObservableObject {
         publishTokenState(state, for: provider)
     }
 
+    /// A read elsewhere (the Vercel tab) found the token must be pasted again.
+    func tokenNeedsRepaste(_ provider: ProjectsProvider) {
+        storedTokenReads.removeValue(forKey: provider)
+        publishTokenState(.needsRepaste, for: provider)
+    }
+
     private func publishTokenState(_ state: ProjectsTokenState, for provider: ProjectsProvider, tokenChanged: Bool = false) {
         if tokenStates[provider] != state { tokenStates[provider] = state }
         if provider == .vercel {

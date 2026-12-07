@@ -329,6 +329,9 @@ enum ProjectsProblem: Error, Equatable, Sendable {
     case expiredToken, vercelProjectToken, sentryOrganizationToken, noStoredToken, tokenCheckInProgress
     /// A token saved by Cala 1.5.31 or earlier that macOS would only open after asking for the Mac password.
     case unreadableToken
+    /// The Keychain helper refused this Cala (exit 77, typically Cala.app replaced while running) or could not
+    /// verify it (78, Developer ID only), as in Mail.
+    case keychainRestart, keychainUnverified
     case offline, rateLimited(Date?), server
     case sentryPermission([SentryPermission]), sentryNoOrganizations
 

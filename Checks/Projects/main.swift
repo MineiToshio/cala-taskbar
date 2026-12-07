@@ -1286,33 +1286,75 @@ expect("Vercel Billing caches reads for 15 minutes and manual refresh honors ser
        && VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusLimit?.retryAt, now: focusReset, force: true))
 
 // Keychain token presence, cache and re-paste state (ProjectsTokenCore). No Keychain is touched here.
-func tokenProbe(_ current: ProjectsTokenProbe.Current, _ legacy: ProjectsTokenProbe.Legacy = .missing,
-                retired: Bool = false) -> ProjectsTokenProbe {
-    ProjectsTokenProbe(current: current, legacy: legacy, legacyRetired: retired)
+let tokenDay = Date(timeIntervalSince1970: 1_800_000_000)
+func tokenEntry(_ account: String, _ access: ProjectsTokenEntry.Access, _ minutes: Double = 0) -> ProjectsTokenEntry {
+    ProjectsTokenEntry(account: account, modified: tokenDay.addingTimeInterval(minutes * 60), access: access)
+}
+func tokenProbe(_ entries: [ProjectsTokenEntry]?, locked: Bool? = false, legacy: ProjectsTokenProbe.Legacy = .missing,
+                retired: Bool = false, ignored: Set<String> = []) -> ProjectsTokenProbe {
+    ProjectsTokenProbe(entries: entries, locked: locked, legacy: legacy, legacyRetired: retired, ignored: ignored)
 }
 expect("Projects tokens: the helper's entry is read only when it opens silently, otherwise re-paste or wait",
-       ProjectsTokenCore.plan(tokenProbe(.silent, .present)) == .readCurrent
-       && ProjectsTokenCore.plan(tokenProbe(.wouldAsk)) == .needsRepaste
-       && ProjectsTokenCore.plan(tokenProbe(.locked)) == .unavailable
-       && ProjectsTokenCore.plan(tokenProbe(.unknown)) == .unavailable)
+       ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .silent)], legacy: .present))
+           == .readCurrent("projects:vercel")
+       && ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .wouldAsk)])) == .needsRepaste
+       && ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .silent)], locked: true)) == .unavailable
+       && ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .silent)], locked: nil)) == .unavailable
+       && ProjectsTokenCore.plan(tokenProbe(nil)) == .unavailable)
+expect("Projects tokens: an entry that cannot be inspected means try later, never a cached re-paste",
+       ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .unknown)])) == .unavailable
+       && ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .unknown),
+                                             tokenEntry("projects:vercel:a", .wouldAsk)])) == .unavailable
+       && ProjectsTokenCore.state(.unavailable) == nil
+       && ProjectsTokenCore.entryAccess(aclTrusts: nil, partitionTrusts: true, asksForPassword: false) == .unknown
+       && ProjectsTokenCore.entryAccess(aclTrusts: true, partitionTrusts: nil, asksForPassword: false) == .unknown
+       && ProjectsTokenCore.entryAccess(aclTrusts: true, partitionTrusts: true, asksForPassword: nil) == .unknown)
+expect("Projects tokens: an entry is silent only with ACL and partition trusting the helper and no password prompt",
+       ProjectsTokenCore.entryAccess(aclTrusts: true, partitionTrusts: true, asksForPassword: false) == .silent
+       && ProjectsTokenCore.entryAccess(aclTrusts: false, partitionTrusts: true, asksForPassword: false) == .wouldAsk
+       && ProjectsTokenCore.entryAccess(aclTrusts: true, partitionTrusts: false, asksForPassword: false) == .wouldAsk
+       && ProjectsTokenCore.entryAccess(aclTrusts: true, partitionTrusts: true, asksForPassword: true) == .wouldAsk)
+expect("Projects tokens: the newest silent entry wins and set-aside entries no longer count",
+       ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .wouldAsk, 5),
+                                          tokenEntry("projects:vercel:k1", .silent, 1),
+                                          tokenEntry("projects:vercel:k2", .silent, 3)])) == .readCurrent("projects:vercel:k2")
+       && ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .wouldAsk)], ignored: ["projects:vercel"])) == .none
+       && ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:vercel", .wouldAsk),
+                                             tokenEntry("projects:vercel:k1", .silent)], ignored: ["projects:vercel"]))
+           == .readCurrent("projects:vercel:k1"))
 expect("Projects tokens: an entry from Cala 1.5.31 is tried silently once, and ignored once a token was saved or removed",
-       ProjectsTokenCore.plan(tokenProbe(.missing, .present)) == .tryLegacy
-       && ProjectsTokenCore.plan(tokenProbe(.missing, .present, retired: true)) == .none
-       && ProjectsTokenCore.plan(tokenProbe(.missing, .missing)) == .none
-       && ProjectsTokenCore.plan(tokenProbe(.missing, .unknown)) == .unavailable)
+       ProjectsTokenCore.plan(tokenProbe([], legacy: .present)) == .tryLegacy
+       && ProjectsTokenCore.plan(tokenProbe([], legacy: .present, retired: true)) == .none
+       && ProjectsTokenCore.plan(tokenProbe([], legacy: .missing)) == .none
+       && ProjectsTokenCore.plan(tokenProbe([], legacy: .unknown)) == .unavailable)
 expect("Projects tokens: presence comes from attributes alone except for the old entry's silent copy",
-       ProjectsTokenCore.state(.none) == .missing && ProjectsTokenCore.state(.readCurrent) == .stored
+       ProjectsTokenCore.state(.none) == .missing && ProjectsTokenCore.state(.readCurrent("projects:vercel")) == .stored
        && ProjectsTokenCore.state(.needsRepaste) == .needsRepaste
        && ProjectsTokenCore.state(.tryLegacy) == nil && ProjectsTokenCore.state(.unavailable) == nil)
-expect("Projects tokens: the helper's entry counts as silent only with ACL and partition trusting it and an unlocked keychain",
-       ProjectsTokenCore.current(exists: false, aclTrusts: nil, partitionTrusts: nil, locked: nil) == .missing
-       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: true, locked: false) == .silent
-       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: true, locked: true) == .locked
-       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: true, locked: nil) == .unknown
-       && ProjectsTokenCore.current(exists: true, aclTrusts: false, partitionTrusts: true, locked: false) == .wouldAsk
-       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: false, locked: false) == .wouldAsk
-       && ProjectsTokenCore.current(exists: true, aclTrusts: nil, partitionTrusts: true, locked: false) == .wouldAsk
-       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: nil, locked: false) == .wouldAsk)
+let firstSave = ProjectsTokenCore.write(provider: "vercel", entries: [], ignored: [], removing: false, suffix: "s1")
+let resave = ProjectsTokenCore.write(provider: "vercel", entries: [tokenEntry("projects:vercel", .silent, 1),
+                                                                   tokenEntry("projects:vercel:old", .silent, 0)],
+                                     ignored: [], removing: false, suffix: "s1")
+let repaste = ProjectsTokenCore.write(provider: "vercel", entries: [tokenEntry("projects:vercel", .wouldAsk),
+                                                                    tokenEntry("projects:vercel:s1", .wouldAsk)],
+                                      ignored: [], removing: false, suffix: "s1")
+let secondRepaste = ProjectsTokenCore.write(provider: "vercel", entries: [tokenEntry("projects:vercel", .wouldAsk),
+                                                                          tokenEntry("projects:vercel:s1", .silent)],
+                                            ignored: ["projects:vercel"], removing: false, suffix: "s2")
+expect("Projects tokens: a save updates the newest trusted entry in place and deletes older trusted ones",
+       firstSave == ProjectsTokenWrite(account: "projects:vercel", delete: [], ignore: [])
+       && resave == ProjectsTokenWrite(account: "projects:vercel", delete: ["projects:vercel:old"], ignore: []))
+expect("Projects tokens: re-pasting never writes into an entry that would ask: fresh account, the old one set aside",
+       repaste == ProjectsTokenWrite(account: "projects:vercel:s1-1", delete: [], ignore: ["projects:vercel", "projects:vercel:s1"])
+       && secondRepaste == ProjectsTokenWrite(account: "projects:vercel:s1", delete: [], ignore: []))
+let removal = ProjectsTokenCore.write(provider: "sentry", entries: [tokenEntry("projects:sentry", .silent),
+                                                                    tokenEntry("projects:sentry:x", .wouldAsk),
+                                                                    tokenEntry("projects:sentry:y", .unknown)],
+                                      ignored: [], removing: true, suffix: "s1")
+expect("Projects tokens: removing deletes trusted entries and sets aside the ones the helper cannot touch silently",
+       removal == ProjectsTokenWrite(account: nil, delete: ["projects:sentry"], ignore: ["projects:sentry:x", "projects:sentry:y"])
+       && ProjectsTokenCore.plan(tokenProbe([tokenEntry("projects:sentry:x", .wouldAsk), tokenEntry("projects:sentry:y", .unknown)],
+                                            retired: true, ignored: Set(removal.ignore))) == .none)
 expect("Projects tokens: partitions trust the helper by cdhash or Team ID, and no partition entry trusts everyone",
        ProjectsTokenCore.partitionTrusts(["apple-tool:", "cdhash:ABC123"], cdhashes: ["abc123"], team: nil)
        && ProjectsTokenCore.partitionTrusts(["teamid:ABCDE12345"], cdhashes: ["abc123"], team: "ABCDE12345")
@@ -1320,8 +1362,11 @@ expect("Projects tokens: partitions trust the helper by cdhash or Team ID, and n
        && !ProjectsTokenCore.partitionTrusts(["teamid:OTHER"], cdhashes: [], team: "ABCDE12345")
        && !ProjectsTokenCore.partitionTrusts(["teamid:"], cdhashes: [], team: "")
        && ProjectsTokenCore.partitionTrusts(nil, cdhashes: [], team: nil))
-expect("Projects tokens: helper accounts never collide with Mail (e-mail) or Tasks accounts",
+expect("Projects tokens: helper accounts never collide with Mail (e-mail) or Tasks accounts, nor across providers",
        ProjectsTokenCore.account("vercel") == "projects:vercel" && ProjectsTokenCore.account("sentry") == "projects:sentry"
+       && ProjectsTokenCore.belongs("projects:vercel", to: "vercel") && ProjectsTokenCore.belongs("projects:vercel:k1", to: "vercel")
+       && !ProjectsTokenCore.belongs("projects:vercelx", to: "vercel") && !ProjectsTokenCore.belongs("projects:sentry", to: "vercel")
+       && !ProjectsTokenCore.belongs("v2:me@example.com", to: "vercel")
        && !ProjectsTokenCore.account("vercel").contains("@") && !ProjectsTokenCore.account("vercel").hasPrefix("v2:")
        && !ProjectsTokenCore.account("vercel").hasPrefix("google-tasks:"))
 
@@ -1348,6 +1393,14 @@ expect("Projects tokens: re-paste maps to its own state and problem, which clear
        && ProjectsConnection.failed(.unreadableToken).clearsData
        && ProjectsConnection.failed(.invalidToken).needsTokenAction
        && !ProjectsConnection.failed(.keychain).needsTokenAction)
-expect("Projects tokens: a cached token is never printed",
+var dumped = ""
+dump(ProjectsTokenCache<String>.Entry.token("secret-value"), to: &dumped)
+expect("Projects tokens: a cached token is never printed, debug-printed, dumped or mirrored",
        "\(ProjectsTokenCache<String>.Entry.token("secret-value"))" == "token(redacted)"
-       && !String(describing: ProjectsTokenCache<String>.Entry.token("secret-value")).contains("secret"))
+       && !String(describing: ProjectsTokenCache<String>.Entry.token("secret-value")).contains("secret")
+       && !String(reflecting: ProjectsTokenCache<String>.Entry.token("secret-value")).contains("secret")
+       && !dumped.contains("secret")
+       && Mirror(reflecting: ProjectsTokenCache<String>.Entry.token("secret-value")).children.isEmpty)
+expect("Projects tokens: helper refusals are their own problems, not a generic Keychain failure or a re-paste",
+       ProjectsProblem.keychainRestart != .keychain && !ProjectsConnection.failed(.keychainRestart).needsTokenAction
+       && !ProjectsConnection.failed(.keychainUnverified).clearsData)

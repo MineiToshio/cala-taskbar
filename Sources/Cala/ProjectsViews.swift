@@ -28,6 +28,10 @@ extension ProjectsProblem {
         case .notFound: tx("not found", "no se encontró")
         case .keychain: tx("couldn’t access Keychain", "no se pudo acceder al Llavero")
         case .unreadableToken: Self.repasteText
+        case .keychainRestart: tx("Restart Cala to refresh its Keychain access.", "Reinicia Cala para actualizar el acceso al llavero.")
+        case .keychainUnverified:
+            tx("macOS couldn’t confirm that the Keychain request came from Cala. Restart your Mac; if it keeps happening, reinstall Cala.",
+               "macOS no pudo confirmar que la petición al Llavero venía de Cala. Reinicia tu Mac; si se repite, reinstala Cala.")
         case .timeout: tx("request timed out", "se agotó el tiempo de espera")
         case .network: tx("couldn’t connect", "no se pudo conectar")
         case .offline: tx("there’s no internet connection", "no hay conexión a internet")
