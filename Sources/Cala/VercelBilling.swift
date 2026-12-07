@@ -33,6 +33,29 @@ enum VercelBilling {
             guard currency == creditCurrency else { return nil }
             return NSDecimalNumber(decimal: min(1, max(0, spent / includedCredit))).doubleValue
         }
+
+        var meter: Meter? { VercelBilling.meter(spent: spent, currency: currency) }
+    }
+
+    /// How much of the included credit a cycle has used. `high` starts at `highUsage`; `over` once spending passes the credit.
+    struct Meter: Equatable, Sendable {
+        enum Level: Equatable, Sendable { case normal, high, over }
+        let fraction: Double
+        let level: Level
+        let remaining: Decimal
+        let over: Decimal
+    }
+
+    static let highUsage = 0.75
+
+    /// nil when the amount isn't in the credit's currency or there's no credit to measure against.
+    static func meter(spent: Decimal, currency: String, credit: Decimal = includedCredit) -> Meter? {
+        guard currency == creditCurrency, credit > 0 else { return nil }
+        let used = max(0, spent)
+        let ratio = NSDecimalNumber(decimal: used / credit).doubleValue
+        let over = max(0, used - credit)
+        let level: Meter.Level = over > 0 ? .over : ratio >= highUsage ? .high : .normal
+        return Meter(fraction: min(1, ratio), level: level, remaining: max(0, credit - used), over: over)
     }
 
     struct Service: Identifiable, Sendable {

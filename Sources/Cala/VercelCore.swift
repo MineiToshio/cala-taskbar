@@ -69,6 +69,10 @@ enum VercelCore {
         func projectURL(_ project: Project, username: String?) -> URL? {
             (slug ?? username).map { VercelCore.link(host: "vercel.com", path: [$0, project.name]) }
         }
+
+        func deploymentsURL(_ project: Project, username: String?) -> URL? {
+            projectURL(project, username: username)?.appendingPathComponent("deployments")
+        }
     }
 
     struct Directory: Sendable {
@@ -78,8 +82,151 @@ enum VercelCore {
 
     struct Detail: Sendable {
         let deployments: [Deployment]
-        var domains: [String] = []
+        var domains: [DomainEntry] = []
         var domainError: ProjectsProblem?
+    }
+
+    /// A production domain or alias. `redirect` and `verified` are nil when Vercel leaves them out.
+    struct DomainEntry: Equatable, Sendable {
+        let name: String
+        let redirect: String?
+        let verified: Bool?
+
+        init(name: String, redirect: String? = nil, verified: Bool? = nil) {
+            self.name = name
+            self.redirect = redirect
+            self.verified = verified
+        }
+    }
+
+    /// A screen inside the Vercel tab.
+    enum Route: Hashable, Sendable {
+        case usage(teamID: String)
+        case project(id: String)
+
+        var projectID: String? {
+            if case .project(let id) = self { return id }
+            return nil
+        }
+
+        /// nil when there's no directory, the project is gone, or the team doesn't report usage.
+        func resolved(in directory: Directory?) -> Route? {
+            guard let directory else { return nil }
+            switch self {
+            case .usage(let teamID):
+                return directory.groups.contains { $0.billingTeamID == teamID } ? self : nil
+            case .project(let id):
+                return directory.groups.contains { $0.projects.contains { $0.id == id } } ? self : nil
+            }
+        }
+    }
+
+    /// What a project row shows: the latest production deploy, else the latest preview, else nothing.
+    struct RowStatus: Equatable, Sendable {
+        enum Kind: Equatable, Sendable { case production, preview, none }
+        let kind: Kind
+        let state: State?
+        let date: Date?
+    }
+
+    static func rowStatus(_ project: Project) -> RowStatus {
+        if let deploy = project.latestProduction {
+            return RowStatus(kind: .production, state: deploy.state, date: deploy.createdAt)
+        }
+        if let deploy = project.latestDeployment {
+            return RowStatus(kind: .preview, state: deploy.state, date: deploy.createdAt)
+        }
+        return RowStatus(kind: .none, state: nil, date: nil)
+    }
+
+    static let recentDeploymentLimit = 5
+
+    /// The deployments the project screen lists, in API order (newest first).
+    static func recentDeployments(_ items: [Deployment]) -> [Deployment] {
+        Array(items.prefix(recentDeploymentLimit))
+    }
+
+    /// The domain a project serves from, and the rest worth listing.
+    static func domainSummary(_ entries: [DomainEntry], project: String) -> (primary: String?, others: [String]) {
+        var seen = Set<String>()
+        let all = entries.compactMap { entry -> DomainEntry? in
+            let name = entry.name.lowercased()
+            guard !name.isEmpty, seen.insert(name).inserted else { return nil }
+            return DomainEntry(name: name, redirect: entry.redirect.flatMap { $0.isEmpty ? nil : $0.lowercased() },
+                               verified: entry.verified)
+        }
+        guard !all.isEmpty else { return (nil, []) }
+        let serving = all.filter { $0.redirect == nil && $0.verified != false }
+        let candidates = serving.isEmpty ? all : serving
+        let targets = Set(all.compactMap(\.redirect))
+        let preferred = candidates.filter { targets.contains($0.name) }
+        let pool = (preferred.isEmpty ? candidates : preferred).map(\.name)
+        let custom = pool.filter { !isVercelApp($0) }
+        let primary: String
+        if !custom.isEmpty {
+            primary = custom.enumerated().min { a, b in
+                let (la, lb) = (labels(a.element), labels(b.element))
+                if la != lb { return la < lb }
+                if a.element.count != b.element.count { return a.element.count < b.element.count }
+                return a.offset < b.offset
+            }!.element
+        } else {
+            let own = project.lowercased() + ".vercel.app"
+            primary = pool.enumerated().min { a, b in
+                let rank = { (name: String) in name == own ? 0 : name.contains("-git-") ? 2 : 1 }
+                let (ra, rb) = (rank(a.element), rank(b.element))
+                if ra != rb { return ra < rb }
+                if a.element.count != b.element.count { return a.element.count < b.element.count }
+                return a.offset < b.offset
+            }!.element
+        }
+        let rest = all.map(\.name).filter { $0 != primary && !$0.contains("-git-") }
+        let others = rest.filter { !isVercelApp($0) } + (isVercelApp(primary) ? rest.filter(isVercelApp) : [])
+        return (primary, others)
+    }
+
+    private static func isVercelApp(_ name: String) -> Bool { name.hasSuffix(".vercel.app") }
+    private static func labels(_ name: String) -> Int { name.split(separator: ".").count }
+
+    /// Shortens a domain by whole leading labels ("…example.com"), never below two labels.
+    static func compactDomain(_ name: String, maxCharacters: Int) -> String {
+        guard name.count > maxCharacters else { return name }
+        var parts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count > 2 else { return name }
+        repeat { parts.removeFirst() } while parts.count > 2 && 1 + parts.joined(separator: ".").count > maxCharacters
+        return "…" + parts.joined(separator: ".")
+    }
+
+    /// Cuts text at its last separator that fits, and adds "…". Text with no separator to cut at stays whole.
+    static func clip(_ text: String, maxCharacters: Int, at separators: Set<Character>) -> String {
+        guard text.count > maxCharacters, maxCharacters > 1 else { return text }
+        let head = text.prefix(maxCharacters - 1)
+        guard let cut = head.lastIndex(where: { separators.contains($0) }), cut > head.startIndex else { return text }
+        let kept = text[..<cut].trimmingCharacters(in: .whitespaces)
+        return kept.isEmpty ? text : kept + "…"
+    }
+
+    static func frameworkName(_ slug: String?) -> String? {
+        guard let slug, !slug.isEmpty else { return nil }
+        switch slug.lowercased() {
+        case "nextjs": return "Next.js"
+        case "vite": return "Vite"
+        case "astro": return "Astro"
+        case "remix": return "Remix"
+        case "nuxtjs": return "Nuxt"
+        case "sveltekit", "sveltekit-1": return "SvelteKit"
+        case "gatsby": return "Gatsby"
+        case "create-react-app": return "Create React App"
+        case "angular": return "Angular"
+        case "vue": return "Vue.js"
+        case "hugo": return "Hugo"
+        case "eleventy": return "Eleventy"
+        case "docusaurus-2": return "Docusaurus"
+        case "nestjs": return "NestJS"
+        case "hono": return "Hono"
+        case "express": return "Express"
+        default: return slug
+        }
     }
 
     struct Project: Decodable, Identifiable, Sendable {
@@ -91,6 +238,7 @@ enum VercelCore {
             let domain: String?
             let environment: String?
             let target: String?
+            let redirect: String?
         }
 
         private struct Targets: Decodable {
@@ -101,8 +249,10 @@ enum VercelCore {
         let name: String
         let framework: String?
         let updatedAt: Date?
-        let domains: [String]
+        let domainEntries: [DomainEntry]
         let latestProduction: Deployment?
+        /// The newest deploy of any target.
+        let latestDeployment: Deployment?
         let repoURL: URL?
         let productionBranch: String?
 
@@ -126,16 +276,22 @@ enum VercelCore {
             } else {
                 latestProduction = newest ?? production
             }
+            latestDeployment = (deploys + [production].compactMap { $0 }).max {
+                ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast)
+            }
 
             let aliases = (try? fields.decode([Alias].self, forKey: .alias)) ?? []
-            let productionAliases = VercelCore.domainNames(aliases.filter {
+            let productionAliases = VercelCore.domainEntries(aliases.filter {
                 ($0.environment ?? $0.target)?.lowercased() == "production"
-            }.compactMap(\.domain))
-            domains = productionAliases.isEmpty ? VercelCore.domainNames(production?.aliases ?? []) : productionAliases
+            }.compactMap { alias in alias.domain.map { DomainEntry(name: $0, redirect: alias.redirect) } })
+            domainEntries = productionAliases.isEmpty
+                ? VercelCore.domainEntries((production?.aliases ?? []).map { DomainEntry(name: $0) }) : productionAliases
             let link = try? fields.decode(Repository.self, forKey: .link)
             repoURL = link?.url
             productionBranch = link?.productionBranch ?? production?.branch
         }
+
+        var domains: [String] { domainEntries.map(\.name) }
     }
 
     private struct Repository: Decodable {
@@ -194,7 +350,7 @@ enum VercelCore {
 
     struct Deployment: Decodable, Sendable {
         private enum Key: String, CodingKey {
-            case uid, id, readyState, state, target, created, createdAt, url, meta, gitSource, alias
+            case uid, id, readyState, state, target, created, createdAt, url, meta, gitSource, alias, inspectorUrl
         }
 
         private struct GitSource: Decodable {
@@ -241,6 +397,10 @@ enum VercelCore {
         let sha: String?
         let message: String?
         let aliases: [String]
+        let inspectorURL: URL?
+
+        /// The inspector shows the build log, which also explains an errored deploy whose URL is a 404.
+        var openURL: URL? { inspectorURL ?? url }
 
         var shortSHA: String? { sha.map { String($0.prefix(7)) } }
 
@@ -257,6 +417,7 @@ enum VercelCore {
             sha = meta?.sha ?? source?.sha
             message = meta?.message
             aliases = (try? fields.decode([String].self, forKey: .alias)) ?? []
+            inspectorURL = VercelCore.webURL(fields.vercelString(.inspectorUrl))
         }
     }
 
@@ -264,9 +425,15 @@ enum VercelCore {
         let name: String
         let gitBranch: String?
         let customEnvironmentId: String?
+        let redirect: String?
+        let verified: Bool?
 
         var productionName: String? {
             gitBranch == nil && customEnvironmentId == nil ? name : nil
+        }
+
+        var productionEntry: DomainEntry? {
+            productionName.map { DomainEntry(name: $0, redirect: redirect, verified: verified) }
         }
     }
 
@@ -329,6 +496,11 @@ enum VercelCore {
     static func domainNames(_ names: [String]) -> [String] {
         var seen = Set<String>()
         return names.filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
+    static func domainEntries(_ entries: [DomainEntry]) -> [DomainEntry] {
+        var seen = Set<String>()
+        return entries.filter { !$0.name.isEmpty && seen.insert($0.name.lowercased()).inserted }
     }
 
     static func timestamp(_ value: Double) -> Date? {

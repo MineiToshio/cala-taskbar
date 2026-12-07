@@ -7,7 +7,10 @@ import IOKit.ps
 
 final class FlyoutModel: ObservableObject {
     @Published var kind = ""
-    @Published var token = 0
+    /// Every new pane instance starts on the Vercel list: the pane's own tab state resets with the token.
+    @Published var token = 0 { didSet { vercelRoute = nil } }
+    /// The screen open inside the Projects pane's Vercel tab (nil: the list).
+    @Published var vercelRoute: VercelCore.Route?
     @Published var availableHeight: CGFloat = 700
     @Published var roomAboveBar: CGFloat = 700
     @Published var mailReaderSize = CGSize(width: 672, height: 620)
@@ -153,7 +156,7 @@ struct FlyoutView: View {
             case trayServers: ServersPane(availableHeight: paneBudget)
             case trayProjects:
                 ProjectsPane(availableHeight: paneBudget, fitAfterInteraction: fitAfterInteraction,
-                             didMeasure: { projectsDidMeasure(token) })
+                             didMeasure: { projectsDidMeasure(token) }, vercelRoute: $fm.vercelRoute)
             case trayTasks: TasksPane(availableHeight: paneBudget)
             // The System layout already reserves its own outer padding and the More row.
             case traySystem: SystemPane(maxHeight: Int(min(CGFloat(SystemPanelLayout.maxHeight), fm.availableHeight, fm.roomAboveBar)))
@@ -429,6 +432,11 @@ final class FlyoutController {
                 fm.dockerConfirmation = nil
                 return true
             }
+            // The pane clears a route it isn't showing, so a set route is always the visible screen.
+            if fm.kind == trayProjects, fm.vercelRoute != nil {
+                fm.vercelRoute = nil
+                return true
+            }
             guard fm.kind == trayMail, fm.mailMessage != nil else { return false }
             fm.mailMessage = nil
             return true
@@ -642,6 +650,7 @@ final class FlyoutController {
         fm.musicPlayerOpen = false
         fm.mailMessage = nil
         fm.dockerConfirmation = nil
+        fm.vercelRoute = nil
         if kind == trayDisk { DiskService.shared.refresh(extra: ConfigStore.shared.config.diskFolders) }
         fm.fromMore = false
         fittedKind = nil
@@ -745,6 +754,7 @@ final class FlyoutController {
         fm.musicPlayerOpen = false
         fm.mailMessage = nil
         fm.dockerConfirmation = nil
+        fm.vercelRoute = nil
         trayFrames = [:]
         fm.moreHover = nil
         fm.moreMenuItem = nil

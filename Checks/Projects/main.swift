@@ -1420,3 +1420,137 @@ handIgnored.formUnion(handAdd.ignore)
 expect("Projects tokens: a set-aside name deleted by hand is never reused, so the token is found after a restart",
        handKeychain.isEmpty == false && handAdd.account == "projects:vercel:a1"
        && ProjectsTokenCore.plan(tokenProbe(handKeychain, retired: true, ignored: handIgnored)) == .readCurrent("projects:vercel:a1"))
+
+// MARK: - Vercel redesign (WP2)
+
+func wp2Entry(_ name: String, _ redirect: String? = nil, verified: Bool? = nil) -> VercelCore.DomainEntry {
+    VercelCore.DomainEntry(name: name, redirect: redirect, verified: verified)
+}
+func wp2Primary(_ entries: [VercelCore.DomainEntry], project: String = "cala") -> String? {
+    VercelCore.domainSummary(entries, project: project).primary
+}
+expect("Vercel domain: a redirect target wins over the apex that redirects to it",
+       wp2Primary([wp2Entry("x.com", "www.x.com"), wp2Entry("www.x.com")]) == "www.x.com")
+expect("Vercel domain: an old brand redirecting to a new one shows the new one",
+       wp2Primary([wp2Entry("old.com", "new.com"), wp2Entry("new.com")]) == "new.com")
+let wp2Custom = VercelCore.domainSummary([wp2Entry("cala.example.com"), wp2Entry("www.cala.example.com"),
+                                          wp2Entry("cala.vercel.app")], project: "cala")
+expect("Vercel domain: a custom domain beats vercel.app, fewest labels first, and others drop vercel.app",
+       wp2Custom.primary == "cala.example.com" && wp2Custom.others == ["www.cala.example.com"])
+let wp2Aliases = VercelCore.domainSummary([wp2Entry("cala-web-team.vercel.app"), wp2Entry("cala-web.vercel.app"),
+                                           wp2Entry("cala-web-git-main-team.vercel.app")], project: "cala-web")
+expect("Vercel domain: <project>.vercel.app wins among vercel.app aliases, and git aliases are dropped",
+       wp2Aliases.primary == "cala-web.vercel.app" && wp2Aliases.others == ["cala-web-team.vercel.app"])
+expect("Vercel domain: names are compared case-insensitively",
+       wp2Primary([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")]) == "x.com"
+       && VercelCore.domainSummary([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")], project: "x").others == ["www.x.com"])
+expect("Vercel domain: an unverified domain is not the primary",
+       wp2Primary([wp2Entry("a.com", verified: false), wp2Entry("longer.example.com", verified: true)]) == "longer.example.com"
+       && wp2Primary([wp2Entry("a.com", verified: false)]) == "a.com")
+let wp2Empty = VercelCore.domainSummary([], project: "cala")
+expect("Vercel domain: no entries gives no primary and no others", wp2Empty.primary == nil && wp2Empty.others.isEmpty)
+let wp2Domains = try vercelDecoder.decode(VercelCore.Page<VercelCore.Domain>.self, from: Data("""
+{"domains":[{"name":"x.com","redirect":"www.x.com","verified":true},{"name":"www.x.com","redirect":null},
+            {"name":"pending.example.com","verified":false}]}
+""".utf8)).items
+let wp2AliasProject = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
+{"id":"prj_redirect","name":"cala","alias":[{"domain":"x.com","environment":"production","redirect":"www.x.com"},
+                                             {"domain":"www.x.com","environment":"production"}]}
+""".utf8))
+expect("Vercel domain: redirect and verified decode on domains and aliases; missing keys are nil",
+       wp2Domains.compactMap(\.productionEntry) == [wp2Entry("x.com", "www.x.com", verified: true), wp2Entry("www.x.com"),
+                                                    wp2Entry("pending.example.com", verified: false)]
+       && wp2AliasProject.domainEntries == [wp2Entry("x.com", "www.x.com"), wp2Entry("www.x.com")]
+       && wp2AliasProject.domains == ["x.com", "www.x.com"]
+       && VercelCore.domainSummary(wp2AliasProject.domainEntries, project: "cala").primary == "www.x.com"
+       && firstVercelProject.domainEntries.allSatisfy { $0.redirect == nil && $0.verified == nil })
+
+expect("Vercel compactDomain drops whole leading labels and keeps short names",
+       VercelCore.compactDomain("preview.docs.example.com", maxCharacters: 16) == "…example.com"
+       && VercelCore.compactDomain("cala.example.com", maxCharacters: 28) == "cala.example.com"
+       && VercelCore.compactDomain("a-very-long-name-for-a-domain.com", maxCharacters: 10) == "a-very-long-name-for-a-domain.com")
+expect("Vercel clip cuts at a separator with an ellipsis, never mid-word",
+       VercelCore.clip("Update the onboarding copy for teams", maxCharacters: 20, at: [" "]) == "Update the…"
+       && VercelCore.clip("feature/very-long-branch-name", maxCharacters: 16, at: ["/", "-", "_"]) == "feature/very…"
+       && VercelCore.clip("short", maxCharacters: 20, at: [" "]) == "short"
+       && VercelCore.clip("unbreakablewordthatislong", maxCharacters: 10, at: [" "]) == "unbreakablewordthatislong")
+
+let wp2Projects = try vercelDecoder.decode([VercelCore.Project].self, from: Data("""
+[{"id":"prj_mixed","name":"mixed",
+  "latestDeployments":[{"id":"new_preview","target":null,"readyState":"ERROR","createdAt":1794917900000},
+                       {"id":"old_prod","target":"production","readyState":"READY","createdAt":1794917700000}]},
+ {"id":"prj_preview","name":"preview-only",
+  "latestDeployments":[{"id":"only_preview","target":"preview","readyState":"READY","createdAt":1794917800000}]},
+ {"id":"prj_none","name":"none"}]
+""".utf8))
+let wp2Statuses = wp2Projects.map(VercelCore.rowStatus)
+expect("Vercel rowStatus: production beats a newer preview; preview-only shows the preview; none shows none",
+       wp2Statuses[0] == .init(kind: .production, state: .ready, date: Date(timeIntervalSince1970: 1_794_917_700))
+       && wp2Statuses[1] == .init(kind: .preview, state: .ready, date: Date(timeIntervalSince1970: 1_794_917_800))
+       && wp2Statuses[2] == .init(kind: .none, state: nil, date: nil)
+       && wp2Projects[0].latestDeployment?.id == "new_preview")
+
+let wp2Deployments = try vercelDecoder.decode([VercelCore.Deployment].self, from: Data("""
+[\((0..<10).map { "{\"uid\":\"d\($0)\",\"readyState\":\"READY\"}" }.joined(separator: ","))]
+""".utf8))
+expect("Vercel recentDeployments keeps the first five in API order",
+       VercelCore.recentDeploymentLimit == 5
+       && VercelCore.recentDeployments(wp2Deployments).map(\.id) == ["d0", "d1", "d2", "d3", "d4"]
+       && VercelCore.recentDeployments(Array(wp2Deployments.prefix(3))).map(\.id) == ["d0", "d1", "d2"])
+let wp2Inspected = try vercelDecoder.decode([VercelCore.Deployment].self, from: Data("""
+[{"uid":"a","url":"cala-a.vercel.app","inspectorUrl":"https://vercel.com/team/cala/a"},
+ {"uid":"b","url":"cala-b.vercel.app"}, {"uid":"c"}]
+""".utf8))
+expect("Vercel deployments open the inspector, else the deployment URL",
+       wp2Inspected[0].inspectorURL?.absoluteString == "https://vercel.com/team/cala/a"
+       && wp2Inspected[0].openURL == wp2Inspected[0].inspectorURL
+       && wp2Inspected[1].inspectorURL == nil && wp2Inspected[1].openURL?.absoluteString == "https://cala-b.vercel.app"
+       && wp2Inspected[2].openURL == nil)
+let wp2Group = VercelCore.Group(teamID: "team_1", slug: "team", name: "Team", plan: "pro", projects: [wp2Projects[0]])
+let wp2CalaProject = try vercelDecoder.decode(VercelCore.Project.self, from: Data("{\"id\":\"prj_cala\",\"name\":\"cala\"}".utf8))
+expect("Vercel deploymentsURL points at the project's deployments page",
+       wp2Group.deploymentsURL(wp2CalaProject, username: nil)?.absoluteString == "https://vercel.com/team/cala/deployments")
+expect("Vercel frameworkName maps known slugs and passes others through",
+       VercelCore.frameworkName("nextjs") == "Next.js" && VercelCore.frameworkName("sveltekit-1") == "SvelteKit"
+       && VercelCore.frameworkName("docusaurus-2") == "Docusaurus" && VercelCore.frameworkName("create-react-app") == "Create React App"
+       && VercelCore.frameworkName("vue") == "Vue.js" && VercelCore.frameworkName("nuxtjs") == "Nuxt"
+       && VercelCore.frameworkName("brandnew") == "brandnew" && VercelCore.frameworkName(nil) == nil
+       && VercelCore.frameworkName("") == nil)
+
+func wp2Meter(_ spent: String, currency: String = "USD") -> VercelBilling.Meter? {
+    VercelBilling.meter(spent: Decimal(string: spent)!, currency: currency)
+}
+func wp2Close(_ a: Double?, _ b: Double) -> Bool { a.map { abs($0 - b) < 1e-9 } ?? false }
+expect("Vercel meter: zero spend is normal with the whole credit left",
+       wp2Close(wp2Meter("0")?.fraction, 0) && wp2Meter("0")?.level == .normal
+       && wp2Meter("0")?.remaining == 20 && wp2Meter("0")?.over == 0)
+expect("Vercel meter: $3.56 is 17.8% and normal",
+       wp2Close(wp2Meter("3.56")?.fraction, 0.178) && wp2Meter("3.56")?.level == .normal
+       && wp2Meter("3.56")?.remaining == Decimal(string: "16.44"))
+expect("Vercel meter: 75% is high", wp2Close(wp2Meter("15")?.fraction, 0.75) && wp2Meter("15")?.level == .high)
+expect("Vercel meter: the whole credit is high, not over",
+       wp2Close(wp2Meter("20")?.fraction, 1) && wp2Meter("20")?.level == .high
+       && wp2Meter("20")?.remaining == 0 && wp2Meter("20")?.over == 0)
+expect("Vercel meter: past the credit is over, with a full bar",
+       wp2Close(wp2Meter("30.25")?.fraction, 1) && wp2Meter("30.25")?.level == .over
+       && wp2Meter("30.25")?.remaining == 0 && wp2Meter("30.25")?.over == Decimal(string: "10.25"))
+expect("Vercel meter: a negative spend counts as zero",
+       wp2Close(wp2Meter("-2")?.fraction, 0) && wp2Meter("-2")?.level == .normal && wp2Meter("-2")?.remaining == 20)
+expect("Vercel meter: another currency or no credit gives no meter",
+       wp2Meter("5", currency: "EUR") == nil && VercelBilling.meter(spent: 5, currency: "USD", credit: 0) == nil)
+let wp2Summary = VercelBilling.Summary(cycleStart: .distantPast, cycleEnd: .distantFuture, dataThrough: Date(),
+                                       currency: "USD", spent: Decimal(string: "3.56")!, appliedCredits: nil, services: [])
+expect("Vercel meter: Summary.meter equals the function", wp2Summary.meter == wp2Meter("3.56"))
+
+let wp2Hobby = VercelCore.Group(teamID: "team_hobby", slug: "hobby", name: "Hobby", plan: "hobby", projects: [wp2Projects[1]])
+let wp2Directory = VercelCore.Directory(account: .init(id: "u", username: "sam", defaultTeamId: nil), groups: [wp2Group, wp2Hobby])
+expect("Vercel route: a present project and a Pro team resolve",
+       VercelCore.Route.project(id: "prj_mixed").resolved(in: wp2Directory) == .project(id: "prj_mixed")
+       && VercelCore.Route.project(id: "prj_preview").resolved(in: wp2Directory) == .project(id: "prj_preview")
+       && VercelCore.Route.usage(teamID: "team_1").resolved(in: wp2Directory) == .usage(teamID: "team_1"))
+expect("Vercel route: a gone project, a Hobby team or no directory resolve to nil",
+       VercelCore.Route.project(id: "prj_gone").resolved(in: wp2Directory) == nil
+       && VercelCore.Route.usage(teamID: "team_hobby").resolved(in: wp2Directory) == nil
+       && VercelCore.Route.project(id: "prj_mixed").resolved(in: nil) == nil)
+expect("Vercel route: projectID only for a project",
+       VercelCore.Route.project(id: "p").projectID == "p" && VercelCore.Route.usage(teamID: "t").projectID == nil)

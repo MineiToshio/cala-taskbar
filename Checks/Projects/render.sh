@@ -138,6 +138,8 @@ if [[ "$mode" == after ]]; then
                 .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.tabActions[choice.title] = select } }\
 ' -e '/^ *\.accessibilityValue(isOpen ? tx(/a\
             .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.rowActions[id] = toggle } }\
+' -e '/^ *\.accessibilityValue(open ? tx(/a\
+                .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.rowActions["domains|" + project.id] = toggleDomains } }\
 ' "$work/ProjectsViews.swift"
 fi
 
@@ -178,6 +180,10 @@ extension VercelTabStore {
     }
 
     var fixtureIdle: Bool { directoryTask == nil && detailTasks.isEmpty && billingTasks.isEmpty }
+
+    func publishFixtureRateLimit(retryAt: Date) {
+        rateLimit = VercelCore.RateLimit(retryAt: retryAt)
+    }
 }
 SWIFT
     files=(${files:#Sources/Cala/VercelTabStore.swift} "$work/VercelTabStore.swift")

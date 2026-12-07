@@ -126,6 +126,8 @@ struct ProjectsPane: View {
     let availableHeight: CGFloat
     let fitAfterInteraction: () -> Void
     let didMeasure: () -> Void
+    /// The Vercel screen, kept by the flyout so Esc can go back. The pane clears it whenever it isn't the visible screen.
+    @Binding var vercelRoute: VercelCore.Route?
 
     private enum Tab: CaseIterable, Hashable {
         case activity, repositories, vercel
@@ -152,6 +154,17 @@ struct ProjectsPane: View {
     @State private var editorErrors: [String: String] = [:]
     @State private var openingEditors: Set<String> = []
     @State private var checkedClones = false
+    @State private var pendingScroll: String?
+    @State private var openDomains: Set<String> = []
+
+    private struct RouteState: Equatable {
+        let tab: Tab
+        let route: VercelCore.Route?
+        let active: VercelCore.Route?
+    }
+
+    /// The Vercel screen being shown, or nil for the list. A route whose project or team is gone resolves to nil.
+    private var activeRoute: VercelCore.Route? { vercelRoute?.resolved(in: vercel.directory) }
 
     private var dark: Bool { scheme == .dark }
     private var hasVercelToken: Bool { service.hasToken(.vercel) }
@@ -171,21 +184,33 @@ struct ProjectsPane: View {
                 VStack(alignment: .leading, spacing: 10) {
                     header(now: now)
                     selector
+                    if tab == .vercel, activeRoute != nil { vercelBackBar }
                 }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if tab == .vercel {
-                            vercelTab(now: now)
-                        } else {
-                            sourceWarning(now: now)
-                            if tab == .activity { activity(snapshot, now: now) }
-                            else { repositories(snapshot, now: now) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if tab == .vercel {
+                                vercelTab(now: now, proxy: proxy)
+                            } else {
+                                sourceWarning(now: now)
+                                if tab == .activity { activity(snapshot, now: now) }
+                                else { repositories(snapshot, now: now) }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+                    }
+                    .onChange(of: vercelRoute) { old, new in
+                        if new != nil {
+                            DispatchQueue.main.async { proxy.scrollTo("vercel-top", anchor: .top) }
+                        } else if let id = old?.projectID {
+                            // Back returns to the row that was opened, once the list has laid out again.
+                            pendingScroll = "vercel|\(id)"
+                            DispatchQueue.main.async { scrollToPendingRow(proxy) }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     if let notice {
@@ -210,8 +235,13 @@ struct ProjectsPane: View {
                 }
             }
         }
-        .onAppear { service.panelOpened() }
+        .onAppear {
+            service.panelOpened()
+            normaliseVercelRoute()
+        }
+        .onChange(of: RouteState(tab: tab, route: vercelRoute, active: activeRoute)) { _, _ in normaliseVercelRoute() }
         .onChange(of: vercel.tokenRevision) { _, _ in
+            vercelRoute = nil
             guard tab == .vercel else { return }
             if hasVercelToken { vercel.refresh() }
             else { selectTab(.activity) }
@@ -246,7 +276,7 @@ struct ProjectsPane: View {
                 headerButton("arrow.clockwise", title: tx("Refresh", "Actualizar")) {
                     if tab == .vercel {
                         fitAfterInteraction()
-                        vercel.refresh(force: true, projectID: expanded)
+                        vercel.refresh(force: true, projectID: activeRoute?.projectID)
                     } else {
                         service.refresh()
                     }
@@ -287,6 +317,7 @@ struct ProjectsPane: View {
         fitAfterInteraction()
         tab = choice
         expanded = nil
+        vercelRoute = nil
         if choice == .vercel { vercel.refresh() }
     }
 
@@ -909,9 +940,97 @@ struct ProjectsPane: View {
     }
 }
 
-/// Reserve the header and footer (including any notice) before proposing a height to the scroll view.
+/// The Vercel tab: the list, the usage screen and the project screen. Every screen keeps the panel width.
 private extension ProjectsPane {
-    @ViewBuilder func vercelTab(now: Date) -> some View {
+    struct VercelStateLook {
+        let symbol: String
+        let tone: StatusTone
+        let word: String
+    }
+
+    func vercelState(_ state: VercelCore.State) -> VercelStateLook {
+        switch state {
+        case .ready: VercelStateLook(symbol: "checkmark.circle.fill", tone: .ok, word: tx("Ready", "Listo"))
+        case .building: VercelStateLook(symbol: "clock.arrow.circlepath", tone: .attention, word: tx("Building", "Compilando"))
+        case .queued: VercelStateLook(symbol: "clock", tone: .normal, word: tx("Queued", "En cola"))
+        case .error: VercelStateLook(symbol: "xmark.circle.fill", tone: .critical, word: tx("Error", "Error"))
+        case .canceled: VercelStateLook(symbol: "minus.circle", tone: .normal, word: tx("Canceled", "Cancelado"))
+        case .unknown: VercelStateLook(symbol: "questionmark.circle", tone: .normal, word: tx("Unknown", "Desconocido"))
+        }
+    }
+
+    func vercelTint(_ tone: StatusTone) -> Color { tone == .normal ? muted : color(tone) }
+
+    /// The symbol and, unless `showWord` is false, the word of a deploy state, in its tone.
+    func vercelStateLabel(_ state: VercelCore.State, showWord: Bool = true) -> some View {
+        let look = vercelState(state)
+        return HStack(spacing: 3) {
+            Image(systemName: look.symbol).font(.system(size: 10, weight: .semibold))
+            if showWord { Text(look.word).font(.system(size: 10.5, weight: .semibold)) }
+        }
+        .foregroundStyle(vercelTint(look.tone))
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(look.word)
+    }
+
+    // MARK: Navigation
+
+    func normaliseVercelRoute() {
+        // A route the pane doesn't show must not stay set: Esc would go "back" with nothing visible changing.
+        if vercelRoute != nil && (tab != .vercel || activeRoute == nil) { vercelRoute = nil }
+    }
+
+    func openVercelRoute(_ route: VercelCore.Route) {
+        fitAfterInteraction()
+        vercelRoute = route
+    }
+
+    func scrollToPendingRow(_ proxy: ScrollViewProxy) {
+        guard let id = pendingScroll, activeRoute == nil else { return }
+        pendingScroll = nil
+        proxy.scrollTo(id, anchor: .center)
+    }
+
+    var vercelBackBar: some View {
+        HStack {
+            Button {
+                fitAfterInteraction()
+                vercelRoute = nil
+            } label: {
+                Label(tx("Back", "Volver"), systemImage: "chevron.left").font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.plainPointer).flyoutSecondary()
+            .accessibilityLabel(tx("Back to Vercel projects", "Volver a proyectos de Vercel"))
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder func vercelTab(now: Date, proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: 0).id("vercel-top")
+            if let directory = vercel.directory, let route = activeRoute {
+                switch route {
+                case .usage(let teamID):
+                    if let group = directory.groups.first(where: { $0.billingTeamID == teamID }) {
+                        vercelUsageDetail(group, now: now)
+                    }
+                case .project(let id):
+                    if let group = directory.groups.first(where: { $0.projects.contains { $0.id == id } }),
+                       let project = group.projects.first(where: { $0.id == id }) {
+                        vercelProjectDetail(project, group: group, username: directory.account.username, now: now)
+                    }
+                }
+            } else {
+                vercelList(now: now)
+                    .onAppear { DispatchQueue.main.async { scrollToPendingRow(proxy) } }
+            }
+        }
+    }
+
+    // MARK: List
+
+    @ViewBuilder func vercelRateLimit(now: Date) -> some View {
         if let limit = vercel.rateLimit {
             if limit.retryAt > now {
                 let retry = limit.retryAt.formatted(.dateTime.month().day().hour().minute().second()
@@ -924,135 +1043,525 @@ private extension ProjectsPane {
                                  "Se alcanzó el límite de solicitudes de Vercel. Ya puedes actualizar."), settings: false)
             }
         }
-        if let issue = vercel.directoryProblem {
-            vercelWarning(vercelProblem(issue))
-        }
-        if let directory = vercel.directory {
-            vercelAccount(directory, now: now)
-            if directory.groups.allSatisfy({ $0.projects.isEmpty }), vercel.directoryProblem == nil {
-                Text(tx("There are no projects in this account", "No hay proyectos en esta cuenta"))
+    }
+
+    func vercelList(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            vercelRateLimit(now: now)
+            if let issue = vercel.directoryProblem {
+                vercelWarning(vercelProblem(issue))
+            }
+            if let directory = vercel.directory {
+                let single = directory.groups.count == 1
+                ForEach(directory.groups.filter { $0.billingTeamID != nil }) { group in
+                    vercelUsageStrip(group, single: single, now: now)
+                }
+                ForEach(directory.groups.filter { !$0.projects.isEmpty }) { group in
+                    section(single ? tx("Projects", "Proyectos") : vercelGroupTitle(group), rows: group.projects,
+                            showCount: true) { project in
+                        vercelProjectRow(project, group: group, now: now)
+                    }
+                }
+                if directory.groups.allSatisfy({ $0.projects.isEmpty }), vercel.directoryProblem == nil {
+                    Text(tx("There are no projects in this account", "No hay proyectos en esta cuenta"))
+                        .font(.system(size: 12)).flyoutSecondary().padding(8)
+                }
+                let unbilled = directory.groups.filter { $0.billingTeamID == nil }
+                if !unbilled.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(unbilled) { group in
+                            let title = vercelGroupTitle(group)
+                            textAction(single ? tx("See usage in Vercel", "Ver uso en Vercel")
+                                              : tx("See \(title) usage in Vercel", "Ver uso de \(title) en Vercel"),
+                                       "arrow.up.right") { open(group.usageURL) }
+                        }
+                    }
+                    .padding(.leading, 2)
+                }
+            } else if vercel.refreshing {
+                Text(tx("Loading Vercel projects…", "Cargando proyectos de Vercel…"))
                     .font(.system(size: 12)).flyoutSecondary().padding(8)
             }
-            ForEach(directory.groups.filter { !$0.projects.isEmpty }) { group in
-                let title = directory.groups.count > 1 ? vercelGroupTitle(group) : tx("Projects", "Proyectos")
-                section(title, rows: group.projects, showCount: true) { project in
-                    vercelRow(project, group: group, username: directory.account.username, now: now)
-                }
-            }
-        } else if vercel.refreshing {
-            Text(tx("Loading Vercel projects…", "Cargando proyectos de Vercel…"))
-                .font(.system(size: 12)).flyoutSecondary().padding(8)
         }
     }
 
-    func vercelAccount(_ directory: VercelCore.Directory, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(tx("Account & usage", "Cuenta y uso")).font(.system(size: 11.5, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            if let username = directory.account.username {
-                Text("@\(username)").font(.system(size: 11)).foregroundStyle(muted)
-            }
-            ForEach(directory.groups) { group in
-                VStack(alignment: .leading, spacing: 6) {
-                    if group.id != directory.groups.first?.id { rule }
-                    HStack(alignment: .top, spacing: 4) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(vercelGroupTitle(group)).font(.system(size: 11, weight: .medium))
-                            if let plan = group.plan { Text(vercelPlan(plan)).font(.system(size: 10.5)).foregroundStyle(muted) }
-                        }
-                        Spacer(minLength: 4)
-                        link(tx("View usage on Vercel", "Ver uso en Vercel"), group.usageURL)
+    @ViewBuilder func vercelUsageStrip(_ group: VercelCore.Group, single: Bool, now: Date) -> some View {
+        let teamID = group.billingTeamID ?? group.id
+        let read = vercel.billing[teamID]
+        let title = single ? tx("Usage this cycle", "Uso del ciclo")
+            : VercelCore.clip(vercelGroupTitle(group), maxCharacters: 28, at: [" ", "-", "_"])
+        if let summary = read?.summary?.current(at: now) {
+            let spent = vercelMoney(summary.spent, currency: summary.currency)
+            let credit = vercelMoney(VercelBilling.includedCredit, currency: VercelBilling.creditCurrency)
+            let meter = summary.meter
+            let note = tx("Usage cost before credits, calculated by Cala.", "Coste de uso antes de créditos, calculado por Cala.")
+            let help = read?.problem.map { note + " " + vercelBillingProblem($0) } ?? note
+            Button { openVercelRoute(.usage(teamID: teamID)) } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
+                        Spacer(minLength: 6)
+                        Text(meter == nil ? tx("\(spent) this cycle", "\(spent) en este ciclo")
+                                          : tx("\(spent) of \(credit)", "\(spent) de \(credit)"))
+                            .font(.system(size: 11.5, weight: .semibold)).monospacedDigit().fixedSize()
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(muted).accessibilityHidden(true)
                     }
-                    if let id = group.billingTeamID, let read = vercel.billing[id] {
-                        let summary = read.summary?.current(at: now)
-                        if let summary { vercelBillingSummary(summary) }
-                        if summary == nil && read.loading {
-                            Text(tx("Loading usage…", "Cargando uso…")).font(.system(size: 11)).foregroundStyle(muted)
-                        } else if let problem = read.problem ?? (summary == nil ? .noData : nil) {
-                            Text(vercelBillingProblem(problem))
-                                .font(.system(size: 11)).foregroundStyle(secondary)
+                    if let meter {
+                        HStack(spacing: 8) {
+                            vercelMeterBar(meter, height: 5)
+                            vercelMeterCaption(meter, currency: summary.currency, detailed: false)
+                                .font(.system(size: 10.5)).monospacedDigit().fixedSize()
                         }
                     }
                 }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .modifier(ProjectsRowHover(tint: ink))
+                .background(card, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plainPointer)
+            .help(help)
+            .accessibilityHint(tx("Shows usage details", "Muestra el detalle del uso"))
+        } else {
+            let forbidden = read?.problem == .forbidden
+            let message = if forbidden { tx("Usage not available for your role", "Uso no disponible para tu rol") }
+                else if read == nil || read?.loading == true { tx("Loading usage…", "Cargando uso…") }
+                else { vercelBillingProblem(read?.problem ?? .noData) }
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(forbidden ? muted : Color.primary).lineLimit(1)
+                    Text(message).font(.system(size: 11)).foregroundStyle(forbidden ? muted : secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                vercelIconLink("arrow.up.right", title: tx("See usage in Vercel", "Ver uso en Vercel"), url: group.usageURL)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(card, in: RoundedRectangle(cornerRadius: 8))
         }
-        .padding(8)
-        .background(card, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    func vercelBillingSummary(_ summary: VercelBilling.Summary) -> some View {
-        let language = tx("en", "es")
-        let start = VercelBilling.formatDay(summary.cycleStart, language: language)
-        let end = VercelBilling.formatDay(summary.cycleEnd.addingTimeInterval(-1), language: language)
-        let through = VercelBilling.formatDay(summary.lastUsageDay, language: language)
-        let total = vercelMoney(summary.spent, currency: summary.currency)
-        let credit = vercelMoney(VercelBilling.includedCredit, currency: VercelBilling.creditCurrency)
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(tx("Billing cycle · \(start) – \(end)", "Ciclo de facturación · \(start) – \(end)"))
-                .foregroundStyle(muted)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(tx("Usage cost before credits, calculated by Cala", "Coste de uso antes de créditos, calculado por Cala"))
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                Text(total).font(.system(size: 14, weight: .semibold)).monospacedDigit().fixedSize()
-            }
-            if let progress = summary.creditProgress, let remaining = summary.remaining, let overage = summary.overage {
-                vercelCreditBar(progress, overBudget: overage > 0)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(tx("Included credit · \(credit)", "Crédito incluido · \(credit)"))
-                    Spacer(minLength: 0)
-                    if overage > 0 {
-                        let amount = vercelMoney(overage, currency: summary.currency)
-                        Text(tx("Over by \(amount)", "Exceso de \(amount)")).foregroundStyle(color(.attention))
-                    } else {
-                        let amount = vercelMoney(remaining, currency: summary.currency)
-                        Text(tx("Remaining · \(amount)", "Restante · \(amount)"))
-                    }
-                }
-                .monospacedDigit()
-            } else {
-                Text(tx("Included credit · \(credit) USD", "Crédito incluido · \(credit) USD"))
-            }
-            if let credits = summary.appliedCredits {
-                let amount = vercelMoney(credits, currency: summary.currency)
-                Text(tx("Credits applied · \(amount)", "Créditos aplicados · \(amount)")).monospacedDigit()
-            }
-            if !summary.services.isEmpty {
-                Text(tx("Top services by cost", "Servicios con mayor coste")).fontWeight(.semibold)
-                    .accessibilityAddTraits(.isHeader).padding(.top, 3)
-                ForEach(summary.services) { service in
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(service.name)
-                            if !service.quantities.isEmpty {
-                                Text(service.quantities.map(vercelQuantity).joined(separator: " · "))
-                                    .font(.system(size: 10.5)).foregroundStyle(muted)
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        Text(vercelMoney(service.cost, currency: summary.currency)).monospacedDigit().fixedSize()
-                    }
-                }
-            }
-            Text(tx("Data through \(through)", "Datos hasta \(through)")).foregroundStyle(muted)
-        }
-        .font(.system(size: 11))
-        .foregroundStyle(secondary)
-    }
-
-    func vercelCreditBar(_ progress: Double, overBudget: Bool) -> some View {
+    func vercelMeterBar(_ meter: VercelBilling.Meter, height: CGFloat) -> some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 Capsule().fill(ink.opacity(0.13))
-                Capsule().fill(overBudget ? color(.attention) : accent)
-                    .frame(width: geometry.size.width * progress)
+                Capsule().fill(meter.level == .normal ? accent : color(.attention))
+                    .frame(width: geometry.size.width * meter.fraction)
             }
         }
-        .frame(height: 7)
+        .frame(height: height)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tx("Included credit used", "Crédito incluido utilizado"))
-        .accessibilityValue(progress.formatted(.percent.locale(Locale(identifier: tx("en", "es")))))
+        .accessibilityValue(meter.fraction.formatted(.percent.precision(.fractionLength(0))
+            .locale(Locale(identifier: tx("en", "es")))))
     }
+
+    @ViewBuilder func vercelMeterCaption(_ meter: VercelBilling.Meter, currency: String, detailed: Bool) -> some View {
+        if meter.level == .over {
+            let over = vercelMoney(meter.over, currency: currency)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Image(systemName: "exclamationmark.triangle.fill").accessibilityHidden(true)
+                Text(detailed ? tx("\(over) over the included credit, billed on demand",
+                                   "\(over) por encima del crédito incluido, se cobra según uso")
+                              : tx("\(over) over credit", "\(over) sobre el crédito"))
+            }
+            .foregroundStyle(color(.attention))
+        } else {
+            let left = vercelMoney(meter.remaining, currency: currency)
+            Text(detailed ? tx("\(left) left of the included credit", "Quedan \(left) del crédito incluido")
+                          : tx("\(left) left", "Quedan \(left)"))
+                .foregroundStyle(meter.level == .high ? color(.attention) : secondary)
+        }
+    }
+
+    func vercelProjectRow(_ project: VercelCore.Project, group: VercelCore.Group, now: Date) -> some View {
+        // List data only: the list never loads a project's details.
+        let entries = project.domainEntries.isEmpty ? vercel.details[project.id]?.data?.domains ?? [] : project.domainEntries
+        let primary = VercelCore.domainSummary(entries, project: project.name).primary
+        let framework = VercelCore.frameworkName(project.framework)
+        let status = VercelCore.rowStatus(project)
+        // Very long names are cut at a hyphen or space, so two lines never end mid-word.
+        let name = VercelCore.clip(project.name, maxCharacters: 34, at: ["-", "_", " ", "."])
+        let summary = [project.name, primary ?? framework, vercelStatusSummary(status, now: now)].compactMap { $0 }
+            .joined(separator: ", ")
+        return Button { openVercelRoute(.project(id: project.id)) } label: {
+            HStack(spacing: 8) {
+                repoMark(project.name)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).font(.system(size: 12.5, weight: .semibold)).lineLimit(2)
+                        .help(name == project.name ? "" : project.name)
+                    if let primary {
+                        // The longest form that fits, shortened by whole labels.
+                        ViewThatFits(in: .horizontal) {
+                            ForEach([28, 20, 14], id: \.self) { limit in
+                                Text(VercelCore.compactDomain(primary, maxCharacters: limit)).lineLimit(1)
+                            }
+                        }
+                        .font(.system(size: 10.5)).foregroundStyle(muted).help(primary)
+                    } else if let framework {
+                        Text(framework).font(.system(size: 10.5)).foregroundStyle(muted).lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                vercelRowStatus(status, now: now)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold)).foregroundStyle(muted).frame(width: 9)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 7).padding(.vertical, 5)
+            .frame(minHeight: 44)
+            .modifier(ProjectsRowHover(tint: ink))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plainPointer)
+        .id("vercel|\(project.id)")
+        .accessibilityLabel(summary)
+        .accessibilityHint(tx("Shows the project", "Muestra el proyecto"))
+    }
+
+    func vercelStatusSummary(_ status: VercelCore.RowStatus, now: Date) -> String {
+        let age = status.date.map { self.age($0, now: now) }
+        switch status.kind {
+        case .production:
+            return [tx("Production", "Producción"), status.state.map { vercelState($0).word }, age].compactMap { $0 }.joined(separator: ", ")
+        case .preview:
+            return [tx("Preview", "Vista previa"), status.state.map { vercelState($0).word }, age].compactMap { $0 }.joined(separator: ", ")
+        case .none:
+            return tx("No deployments", "Sin despliegues")
+        }
+    }
+
+    @ViewBuilder func vercelRowStatus(_ status: VercelCore.RowStatus, now: Date) -> some View {
+        let age = status.date.map { self.age($0, now: now) }
+        let help: String? = status.state.map { state in
+            let kind = status.kind == .production ? tx("Production", "Producción") : tx("Preview", "Vista previa")
+            let date = status.date.map {
+                $0.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier: tx("en", "es"))))
+            }
+            return [kind, vercelState(state).word, date].compactMap { $0 }.joined(separator: " · ")
+        }
+        HStack(spacing: 4) {
+            switch status.kind {
+            case .production:
+                if let state = status.state { vercelStateLabel(state, showWord: state != .ready) }
+            case .preview:
+                if let state = status.state { vercelStateLabel(state, showWord: false) }
+                Text(tx("Preview", "Vista previa")).font(.system(size: 10.5)).foregroundStyle(secondary)
+            case .none:
+                Image(systemName: "circle.dashed").font(.system(size: 10, weight: .semibold))
+                Text(tx("No deployments", "Sin despliegues")).font(.system(size: 10.5))
+            }
+            if let age { Text(age).font(.system(size: 10.5)).monospacedDigit() }
+        }
+        .foregroundStyle(muted)
+        .fixedSize()
+        .help(help ?? "")
+    }
+
+    // MARK: Usage screen
+
+    func vercelUsageDetail(_ group: VercelCore.Group, now: Date) -> some View {
+        let teamID = group.billingTeamID ?? group.id
+        let read = vercel.billing[teamID]
+        let summary = read?.summary?.current(at: now)
+        let context = [vercelGroupTitle(group), group.plan.map(vercelPlan)].compactMap { $0 }.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 12) {
+            (Text(tx("Usage", "Uso")).font(.system(size: 13, weight: .semibold))
+             + Text(" · " + context).font(.system(size: 11)).foregroundStyle(muted))
+                .lineLimit(2)
+                .accessibilityAddTraits(.isHeader)
+            if let summary {
+                vercelUsageCard(summary)
+                if !summary.services.isEmpty { vercelServices(summary) }
+                let through = VercelBilling.formatDay(summary.lastUsageDay, language: tx("en", "es"))
+                Text(tx("Data through \(through)", "Datos hasta \(through)")).font(.system(size: 10.5)).foregroundStyle(muted)
+            }
+            if summary == nil && (read == nil || read?.loading == true) {
+                Text(tx("Loading usage…", "Cargando uso…")).font(.system(size: 11)).foregroundStyle(muted)
+            } else if let problem = read?.problem ?? (summary == nil ? .noData : nil) {
+                vercelWarning(vercelBillingProblem(problem), settings: problem == .unauthorized)
+            }
+            ProjectsActionLayout {
+                link(tx("See usage in Vercel", "Ver uso en Vercel"), group.usageURL, primary: true)
+            }
+        }
+    }
+
+    func vercelUsageCard(_ summary: VercelBilling.Summary) -> some View {
+        let language = tx("en", "es")
+        let start = VercelBilling.formatDay(summary.cycleStart, language: language)
+        let end = VercelBilling.formatDay(summary.cycleEnd.addingTimeInterval(-1), language: language)
+        let credit = vercelMoney(VercelBilling.includedCredit, currency: VercelBilling.creditCurrency)
+        let meter = summary.meter
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(tx("Billing cycle · \(start) – \(end)", "Ciclo de facturación · \(start) – \(end)"))
+                .font(.system(size: 11)).foregroundStyle(muted)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(vercelMoney(summary.spent, currency: summary.currency))
+                    .font(.system(size: 20, weight: .semibold)).monospacedDigit().fixedSize()
+                if meter != nil {
+                    Text(tx("of \(credit) included credit", "de \(credit) de crédito incluido"))
+                        .font(.system(size: 11)).foregroundStyle(secondary)
+                }
+            }
+            Text(tx("Usage cost before credits, calculated by Cala", "Coste de uso antes de créditos, calculado por Cala"))
+                .font(.system(size: 10.5)).foregroundStyle(muted)
+            if let meter {
+                vercelMeterBar(meter, height: 7).padding(.top, 3)
+                vercelMeterCaption(meter, currency: summary.currency, detailed: true)
+                    .font(.system(size: 11)).monospacedDigit()
+            }
+            if let credits = summary.appliedCredits {
+                let amount = vercelMoney(credits, currency: summary.currency)
+                Text(tx("Credits applied · \(amount)", "Créditos aplicados · \(amount)"))
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(card, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    func vercelServices(_ summary: VercelBilling.Summary) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(tx("Top services by cost", "Servicios con mayor coste"))
+                .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(secondary)
+                .accessibilityAddTraits(.isHeader).padding(.bottom, 3)
+            ForEach(summary.services) { service in
+                if service.id != summary.services.first?.id { rule }
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(service.name).font(.system(size: 11.5)).lineLimit(2)
+                        if !service.quantities.isEmpty {
+                            Text(service.quantities.map(vercelQuantity).joined(separator: " · "))
+                                .font(.system(size: 10.5)).foregroundStyle(muted).lineLimit(2)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    Text(vercelMoney(service.cost, currency: summary.currency))
+                        .font(.system(size: 11.5)).monospacedDigit().fixedSize()
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    // MARK: Project screen
+
+    func vercelProjectDetail(_ project: VercelCore.Project, group: VercelCore.Group, username: String?,
+                             now: Date) -> some View {
+        let read = vercel.details[project.id]
+        let entries = project.domainEntries.isEmpty ? read?.data?.domains ?? [] : project.domainEntries
+        let domains = VercelCore.domainSummary(entries, project: project.name)
+        return VStack(alignment: .leading, spacing: 12) {
+            vercelRateLimit(now: now)
+            HStack(alignment: .top, spacing: 8) {
+                repoMark(project.name)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(project.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
+                        .accessibilityAddTraits(.isHeader)
+                    if let primary = domains.primary {
+                        Text(VercelCore.compactDomain(primary, maxCharacters: 40))
+                            .font(.system(size: 11)).foregroundStyle(secondary).lineLimit(1)
+                            .help(primary).textSelection(.enabled)
+                    }
+                    if let production = project.latestProduction {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            vercelStateLabel(production.state)
+                            if let date = production.createdAt {
+                                let age = age(date, now: now)
+                                // Only a ready deploy was actually deployed; a failed or running one is an attempt.
+                                Text("· " + (production.state == .ready
+                                             ? tx("Deployed to production \(age)", "Desplegado en producción \(age)")
+                                             : tx("Production · \(age)", "Producción · \(age)")))
+                                    .font(.system(size: 11)).foregroundStyle(muted)
+                            }
+                        }
+                    } else {
+                        Text(tx("No production deploy yet", "Aún no hay despliegue de producción"))
+                            .font(.system(size: 11)).foregroundStyle(muted)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            ProjectsActionLayout {
+                if let primary = domains.primary, let url = VercelCore.webURL(primary) {
+                    link(tx("Visit", "Visitar"), url, primary: true)
+                }
+                if let dashboard = group.projectURL(project, username: username) {
+                    link(tx("Open in Vercel", "Abrir en Vercel"), dashboard, primary: domains.primary == nil)
+                }
+                if let url = project.repoURL { link(tx("Repository", "Repositorio"), url) }
+            }
+            vercelFacts(project, now: now)
+            vercelOtherDomains(project, others: domains.others, error: read?.data?.domainError)
+            vercelDeployments(project, group: group, username: username, read: read, now: now)
+        }
+        .task(id: project.id) { vercel.loadDetail(project, teamID: group.teamID) }
+    }
+
+    @ViewBuilder func vercelFacts(_ project: VercelCore.Project, now: Date) -> some View {
+        let framework = VercelCore.frameworkName(project.framework)
+        if project.productionBranch != nil || framework != nil || project.updatedAt != nil {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
+                if let branch = project.productionBranch {
+                    GridRow {
+                        vercelFactLabel(tx("Production branch", "Rama de producción"))
+                        Text(VercelCore.clip(branch, maxCharacters: 32, at: ["/", "-", "_"]))
+                            .font(.system(size: 10.5, design: .monospaced)).lineLimit(1).help(branch)
+                    }
+                }
+                if let framework {
+                    GridRow {
+                        vercelFactLabel(tx("Framework", "Framework"))
+                        Text(framework).font(.system(size: 11))
+                    }
+                }
+                if let updated = project.updatedAt {
+                    GridRow {
+                        vercelFactLabel(tx("Updated", "Actualizado"))
+                        Text(age(updated, now: now)).font(.system(size: 11))
+                    }
+                }
+            }
+            .foregroundStyle(secondary)
+        }
+    }
+
+    func vercelFactLabel(_ text: String) -> some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(muted).fixedSize()
+    }
+
+    @ViewBuilder func vercelOtherDomains(_ project: VercelCore.Project, others: [String], error: ProjectsProblem?) -> some View {
+        if !others.isEmpty {
+            let open = openDomains.contains(project.id)
+            let count = others.count
+            let toggleDomains = {
+                fitAfterInteraction()
+                if open { openDomains.remove(project.id) } else { openDomains.insert(project.id) }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                textAction(count == 1 ? tx("1 more domain", "1 dominio más") : tx("\(count) more domains", "\(count) dominios más"),
+                           open ? "chevron.down" : "chevron.right", perform: toggleDomains)
+                .accessibilityValue(open ? tx("Expanded", "Desplegado") : tx("Collapsed", "Plegado"))
+                .padding(.leading, -6)
+                if open {
+                    ForEach(others, id: \.self) { domain in
+                        HStack(spacing: 6) {
+                            Text(VercelCore.compactDomain(domain, maxCharacters: 44)).font(.system(size: 11))
+                                .foregroundStyle(secondary).lineLimit(1).textSelection(.enabled)
+                            Spacer(minLength: 6)
+                            if let url = VercelCore.webURL(domain) {
+                                vercelIconLink("arrow.up.right", title: tx("Open \(domain)", "Abrir \(domain)"), url: url)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let error {
+            Text(tx("Production domains · \(error.text)", "Dominios de producción · \(error.text)"))
+                .font(.system(size: 11)).foregroundStyle(muted)
+        }
+    }
+
+    @ViewBuilder func vercelDeployments(_ project: VercelCore.Project, group: VercelCore.Group, username: String?,
+                                        read: VercelTabStore.DetailRead?, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(tx("Recent deployments", "Despliegues recientes"))
+                .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(secondary)
+                .accessibilityAddTraits(.isHeader).padding(.bottom, 3)
+            if let problem = read?.problem {
+                vercelWarning(vercelProblem(problem), settings: problem.isTokenRejection).padding(.vertical, 4)
+            }
+            if let detail = read?.data {
+                let deployments = VercelCore.recentDeployments(detail.deployments)
+                if deployments.isEmpty {
+                    Text(tx("No recent deployments", "No hay despliegues recientes"))
+                        .font(.system(size: 11)).foregroundStyle(muted).padding(.vertical, 4)
+                }
+                ForEach(Array(deployments.enumerated()), id: \.offset) { index, deployment in
+                    if index > 0 { rule }
+                    vercelDeploymentRow(deployment, now: now).padding(.vertical, 5)
+                }
+            } else if read?.loading == true || (read == nil && vercel.rateLimit == nil) {
+                Text(tx("Loading deployments…", "Cargando despliegues…"))
+                    .font(.system(size: 11)).foregroundStyle(muted).padding(.vertical, 4)
+            }
+            if let url = group.deploymentsURL(project, username: username) {
+                textAction(tx("All deployments in Vercel", "Todos los despliegues en Vercel"), "arrow.up.right") { open(url) }
+                    .padding(.leading, -6).padding(.top, 2)
+            }
+        }
+    }
+
+    func vercelDeploymentRow(_ deployment: VercelCore.Deployment, now: Date) -> some View {
+        let message = deployment.message?.split(whereSeparator: \.isNewline).first.map(String.init)
+        var parts: [Text] = []
+        if let branch = deployment.branch {
+            parts.append(Text(VercelCore.clip(branch, maxCharacters: 28, at: ["/", "-", "_"]))
+                .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(muted))
+        }
+        if let sha = deployment.shortSHA {
+            parts.append(Text((parts.isEmpty ? "" : " · ") + sha).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(muted))
+        }
+        if let message {
+            // Two lines hold about 110 characters; the monospaced branch and SHA take a wider share.
+            let used = (deployment.branch.map { min($0.count, 28) } ?? 0) + (deployment.shortSHA == nil ? 0 : 10)
+            let budget = max(40, 100 - used * 6 / 5)
+            parts.append(Text((parts.isEmpty ? "" : "  ") + VercelCore.clip(message, maxCharacters: budget, at: [" "]))
+                .font(.system(size: 11)).foregroundStyle(Color.primary))
+        }
+        let line = parts.dropFirst().reduce(parts.first ?? Text("")) { $0 + $1 }
+        let openTitle = tx("Open in Vercel", "Abrir en Vercel")
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center, spacing: 5) {
+                vercelStateLabel(deployment.state)
+                if deployment.isProduction {
+                    Text(tx("Production", "Producción")).font(.system(size: 10.5)).foregroundStyle(secondary)
+                }
+                Spacer(minLength: 6)
+                if let date = deployment.createdAt {
+                    Text(age(date, now: now)).font(.system(size: 10.5)).monospacedDigit().foregroundStyle(muted).fixedSize()
+                }
+                if let url = deployment.openURL {
+                    vercelIconLink("arrow.up.right", title: openTitle, url: url)
+                }
+            }
+            if !parts.isEmpty {
+                line.lineLimit(2).fixedSize(horizontal: false, vertical: true).help(deployment.message ?? "")
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            if let url = deployment.inspectorURL {
+                Button(openTitle) { open(url) }
+            }
+            if let url = deployment.url {
+                Button(tx("Visit deployment", "Visitar despliegue")) { open(url) }
+                Button(tx("Copy URL", "Copiar URL")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                    notice = tx("Copied.", "Copiado.")
+                    undoID = nil
+                }
+            }
+        }
+    }
+
+    /// A 22 pt icon button that opens a link and closes the panel.
+    func vercelIconLink(_ symbol: String, title label: String, url: URL) -> some View {
+        Button { open(url) } label: {
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
+                .frame(width: 22, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.plainPointer).foregroundStyle(secondary)
+        .help(label).accessibilityLabel(label)
+    }
+
+    // MARK: Shared
 
     func vercelMoney(_ amount: Decimal, currency: String) -> String {
         amount.formatted(.currency(code: currency).locale(Locale(identifier: tx("en_US", "es_PE"))))
@@ -1104,92 +1613,6 @@ private extension ProjectsPane {
         }
     }
 
-    func vercelRow(_ project: VercelCore.Project, group: VercelCore.Group, username: String?, now: Date) -> some View {
-        let domains = project.domains.isEmpty ? vercel.details[project.id]?.data?.domains ?? [] : project.domains
-        let badge = project.latestProduction.map { vercelBadge($0.state) }
-            ?? ProjectBadge(tx("No production deploy", "Sin despliegue de producción"))
-        return row(id: project.id, repository: project.name, title: project.name, meta: [project.framework].compactMap { $0 },
-                   date: project.latestProduction?.createdAt, now: now, badge: badge,
-                   subtitle: domains.isEmpty ? nil : domains.joined(separator: " · ")) {
-            vercelDetail(project, group: group, username: username, domains: domains, now: now)
-                .task(id: project.id) { vercel.loadDetail(project, teamID: group.teamID) }
-        }
-    }
-
-    func vercelDetail(_ project: VercelCore.Project, group: VercelCore.Group, username: String?,
-                      domains: [String], now: Date) -> some View {
-        let read = vercel.details[project.id]
-        return VStack(alignment: .leading, spacing: 7) {
-            if let branch = project.productionBranch {
-                Label(tx("Production branch · \(branch)", "Rama de producción · \(branch)"), systemImage: "arrow.triangle.branch")
-            }
-            if let updated = project.updatedAt {
-                Text(tx("Updated \(age(updated, now: now))", "Actualizado \(age(updated, now: now))"))
-            }
-            ForEach(domains, id: \.self) { domain in
-                if let url = VercelCore.webURL(domain) {
-                    textAction(domain, "arrow.up.right") { open(url) }
-                } else {
-                    Text(domain)
-                }
-            }
-            ProjectsActionLayout {
-                if let dashboard = group.projectURL(project, username: username) {
-                    link(tx("Open in Vercel", "Abrir en Vercel"), dashboard, primary: true)
-                }
-                if let url = project.repoURL { link(tx("Open repository", "Abrir repositorio"), url) }
-            }
-            if let problem = read?.problem { vercelWarning(vercelProblem(problem)) }
-            if let detail = read?.data {
-                if let problem = detail.domainError {
-                    vercelWarning(tx("Production domains · \(problem.text)", "Dominios de producción · \(problem.text)"))
-                }
-                if detail.deployments.isEmpty {
-                    Text(tx("No recent deployments", "No hay despliegues recientes"))
-                } else {
-                    Text(tx("Recent deployments", "Despliegues recientes")).fontWeight(.semibold)
-                        .accessibilityAddTraits(.isHeader)
-                    ForEach(Array(detail.deployments.enumerated()), id: \.offset) { _, deployment in
-                        rule
-                        vercelDeployment(deployment, now: now)
-                    }
-                }
-            } else if read?.loading == true {
-                Text(tx("Loading deployments…", "Cargando despliegues…"))
-            }
-        }
-    }
-
-    func vercelDeployment(_ deployment: VercelCore.Deployment, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
-                badgeView(vercelBadge(deployment.state))
-                Text(deployment.isProduction ? tx("Production", "Producción") : tx("Preview", "Vista previa"))
-                Spacer(minLength: 0)
-                if let date = deployment.createdAt {
-                    Text(age(date, now: now)).monospacedDigit().fixedSize()
-                }
-            }
-            let revision = [deployment.branch, deployment.shortSHA].compactMap { $0 }.joined(separator: " · ")
-            if !revision.isEmpty { Text(revision).font(.system(size: 10.5, design: .monospaced)).lineLimit(1).help(revision) }
-            if let message = deployment.message { Text(message).lineLimit(2).help(message) }
-            if let url = deployment.url, let host = url.host {
-                textAction(host, "arrow.up.right") { open(url) }.help(url.absoluteString)
-            }
-        }
-    }
-
-    func vercelBadge(_ state: VercelCore.State) -> ProjectBadge {
-        switch state {
-        case .ready: ProjectBadge(tx("Ready", "Listo"), "checkmark", .ok)
-        case .building: ProjectBadge(tx("Building", "Compilando"), "clock", .attention)
-        case .error: ProjectBadge(tx("Error", "Error"), "xmark", .critical)
-        case .canceled: ProjectBadge(tx("Canceled", "Cancelado"), "minus.circle")
-        case .queued: ProjectBadge(tx("Queued", "En cola"), "clock")
-        case .unknown: ProjectBadge(tx("Unknown", "Desconocido"))
-        }
-    }
-
     func vercelProblem(_ problem: ProjectsProblem) -> String {
         switch problem {
         case .invalidToken: tx("The Vercel token is invalid or expired.", "El token de Vercel es inválido o ha caducado.")
@@ -1203,6 +1626,7 @@ private extension ProjectsPane {
         VStack(alignment: .leading, spacing: 5) {
             Label(message, systemImage: "exclamationmark.triangle")
                 .font(.system(size: 11)).foregroundStyle(color(.attention))
+                .fixedSize(horizontal: false, vertical: true)
             if settings {
                 action(tx("Open Vercel settings", "Abrir ajustes de Vercel"), "gearshape", perform: openVercelSettings)
             }
@@ -1224,6 +1648,7 @@ private extension ProjectsPane {
     }
 }
 
+/// Reserve the header and footer (including any notice) before proposing a height to the scroll view.
 private struct ProjectsPaneLayout: Layout {
     let maxHeight: CGFloat
     let contentHeight: CGFloat

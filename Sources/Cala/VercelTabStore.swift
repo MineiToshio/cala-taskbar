@@ -276,15 +276,15 @@ extension ProjectsFetch {
         let scope = vercelTeamQuery(teamID)
         let data = try await vercelTabRequest("/v7/deployments", query: scope + [
             URLQueryItem(name: "projectId", value: project.id),
-            URLQueryItem(name: "limit", value: "10")
+            URLQueryItem(name: "limit", value: "\(VercelCore.recentDeploymentLimit)")
         ], token: token)
         let page = try JSONDecoder().decode(VercelCore.Page<VercelCore.Deployment>.self, from: data)
-        var detail = VercelCore.Detail(deployments: Array(page.items.prefix(10)))
+        var detail = VercelCore.Detail(deployments: VercelCore.recentDeployments(page.items))
         if project.domains.isEmpty {
             do {
                 let domains: [VercelCore.Domain] = try await vercelPages("/v9/projects/\(project.id)/domains",
                     cursorKey: "until", teamID: teamID, query: [URLQueryItem(name: "production", value: "true")], token: token)
-                detail.domains = VercelCore.domainNames(domains.compactMap(\.productionName))
+                detail.domains = VercelCore.domainEntries(domains.compactMap(\.productionEntry))
             } catch {
                 detail.domainError = try vercelScopeProblem(error)
             }

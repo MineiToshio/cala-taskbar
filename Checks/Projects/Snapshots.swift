@@ -175,68 +175,217 @@ enum ProjectsSnapshots {
     #if !PROJECTS_BEFORE
     private static func captureVercel(model: TaskbarModel, now: Date, output: URL) throws {
         let decoder = JSONDecoder()
-        let time = Int64(now.addingTimeInterval(-6 * 60).timeIntervalSince1970 * 1_000)
+        func ms(_ minutes: Double) -> Int64 { Int64(now.addingTimeInterval(-minutes * 60).timeIntervalSince1970 * 1_000) }
         let projects = try decoder.decode(VercelCore.Page<VercelCore.Project>.self, from: Data("""
         [
-          {"id":"prj_cala","name":"cala-web","framework":"nextjs","updatedAt":\(time),
-           "alias":[{"domain":"cala.example.com","environment":"production"}],
+          {"id":"prj_cala","name":"cala-web","framework":"nextjs","updatedAt":\(ms(6)),
+           "alias":[{"domain":"cala.example.com","environment":"production","redirect":"www.cala.example.com"},
+                    {"domain":"www.cala.example.com","environment":"production"},
+                    {"domain":"estado.cala.example.com","environment":"production"},
+                    {"domain":"cala-web.vercel.app","environment":"production"},
+                    {"domain":"cala-web-equipo-cala.vercel.app","environment":"production"},
+                    {"domain":"cala-web-git-main-equipo-cala.vercel.app","environment":"production"}],
            "link":{"type":"github","org":"fixture","repo":"cala","productionBranch":"main"},
-           "targets":{"production":{"id":"live","readyState":"READY","createdAt":\(time)}}},
+           "targets":{"production":{"id":"live","target":"production","readyState":"READY","createdAt":\(ms(6))}},
+           "latestDeployments":[{"id":"pre","readyState":"ERROR","createdAt":\(ms(2))}]},
+          {"id":"prj_api","name":"cala-api","framework":"hono","updatedAt":\(ms(25)),
+           "alias":[{"domain":"api.cala.example.com","environment":"production"}],
+           "latestDeployments":[{"id":"api","target":"production","readyState":"ERROR","createdAt":\(ms(25))}]},
+          {"id":"prj_portal","name":"portal-de-clientes-y-proveedores-internacionales","framework":"remix",
+           "alias":[{"domain":"preview.clientes.internacional.example.com","environment":"production"}],
+           "latestDeployments":[{"id":"portal","target":"production","readyState":"BUILDING","createdAt":\(ms(2))}]},
+          {"id":"prj_lab","name":"experimentos","framework":"vite",
+           "alias":[{"domain":"experimentos-laboratorio.vercel.app","environment":"production"},
+                    {"domain":"experimentos.vercel.app","environment":"production"}],
+           "latestDeployments":[{"id":"lab","target":"production","readyState":"READY","createdAt":\(ms(3 * 24 * 60))}]},
           {"id":"prj_docs","name":"documentacion","framework":"astro",
-           "latestDeployments":[{"id":"docs","target":"production","readyState":"BUILDING","createdAt":\(time)}]}
+           "latestDeployments":[{"id":"docs","target":null,"readyState":"READY","createdAt":\(ms(60))}]}
         ]
         """.utf8)).items
         let deployments = try decoder.decode(VercelCore.Page<VercelCore.Deployment>.self, from: Data("""
         {"deployments":[
-            {"uid":"live","readyState":"READY","target":"production","created":\(time),"url":"cala-live.vercel.app",
-             "gitSource":{"ref":"main","sha":"ab123cd45"},"meta":{"githubCommitMessage":"Actualizar el catálogo"}},
-            {"uid":"preview","readyState":"QUEUED","created":\(time),"url":"cala-preview.vercel.app",
-             "meta":{"githubCommitRef":"mejoras","githubCommitSha":"123456789"}}
+            {"uid":"pre","readyState":"ERROR","created":\(ms(2)),"url":"cala-web-k2j3.vercel.app",
+             "inspectorUrl":"https://vercel.com/equipo-cala/cala-web/k2j3",
+             "meta":{"githubCommitRef":"feature/nuevo-panel-de-facturacion-con-graficos-mensuales","githubCommitSha":"9f8e7d6c5b",
+                     "githubCommitMessage":"Rediseñar el panel de facturación con gráficos mensuales, filtros por proyecto y exportación a CSV para el equipo de finanzas\\n\\nDetalles"}},
+            {"uid":"live","readyState":"READY","target":"production","created":\(ms(6)),"url":"cala-web-a1b2.vercel.app",
+             "inspectorUrl":"https://vercel.com/equipo-cala/cala-web/a1b2",
+             "gitSource":{"ref":"main","sha":"ab123cd45"},"meta":{"githubCommitMessage":"Actualizar el catálogo de precios"}},
+            {"uid":"fix","readyState":"READY","created":\(ms(130)),"url":"cala-web-c3d4.vercel.app",
+             "meta":{"githubCommitRef":"fix/login","githubCommitSha":"123456789","githubCommitMessage":"Corregir el inicio de sesión"}},
+            {"uid":"old","readyState":"CANCELED","created":\(ms(300)),"url":"cala-web-e5f6.vercel.app",
+             "meta":{"githubCommitRef":"mejoras","githubCommitSha":"5566778899"}},
+            {"uid":"prev","readyState":"READY","target":"production","created":\(ms(26 * 60)),"url":"cala-web-g7h8.vercel.app",
+             "meta":{"githubCommitRef":"main","githubCommitSha":"aa11bb22cc","githubCommitMessage":"Publicar la versión 2.4"}},
+            {"uid":"sixth","readyState":"QUEUED","created":\(ms(27 * 60)),"url":"cala-web-i9j0.vercel.app"}
         ]}
         """.utf8)).items
+        precondition(deployments.count == 6, "The cala-web fixture has six deployments")
         let account = VercelCore.Account(id: "fixture", username: "sergio", defaultTeamId: "team_cala")
         let groups = [
-            VercelCore.Group(teamID: "team_cala", slug: "equipo-cala", name: "Equipo Cala", plan: "pro", projects: [projects[0]]),
-            VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [projects[1]])
+            VercelCore.Group(teamID: "team_cala", slug: "equipo-cala", name: "Equipo Cala", plan: "pro",
+                             projects: Array(projects[0...2])),
+            VercelCore.Group(teamID: "team_lab", slug: "laboratorio", name: "Laboratorio", plan: "pro", projects: [projects[3]]),
+            VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [projects[4]])
         ]
-        let project = projects[0]
-        let usage = try vercelBillingFixture(now: now)
+        let directory = VercelCore.Directory(account: account, groups: groups)
+        let calaUsage = try vercelBillingFixture(now: now, charges: [
+            ("Fast Data Transfer", "11.63", "465.5", "GB"), ("Edge Requests", "5.18", "25330000", "requests"),
+            ("Fluid Active CPU", "3.36", "37.3", "hours"), ("Image Optimization", "2.34", "12000", "requests"),
+            ("Function Invocations", "1.19", "180000", "invocations")
+        ])
+        let labUsage = try vercelBillingFixture(now: now, charges: [
+            ("Fast Data Transfer", "2.10", "84", "GB"), ("Edge Requests", "1.46", "7140000", "requests")
+        ])
+        precondition(calaUsage.spent == Decimal(string: "23.70") && labUsage.spent == Decimal(string: "3.56"),
+                     "The usage fixtures must spend $23.70 and $3.56")
+        var details: [String: VercelTabStore.DetailRead] = [:]
+        for project in projects { details[project.id] = .init(data: .init(deployments: []), attemptedAt: now) }
+        details["prj_cala"] = .init(data: .init(deployments: deployments), attemptedAt: now)
+        details["prj_api"] = .init(data: nil, loading: true, attemptedAt: now)
+        let billing: [String: VercelTabStore.BillingRead] = [
+            "team_cala": .init(summary: calaUsage, attemptedAt: now),
+            "team_lab": .init(summary: labUsage, attemptedAt: now)
+        ]
+        precondition(Set(groups.compactMap(\.billingTeamID)) == Set(billing.keys), "Every Pro team needs a billing read")
+        let store = ProjectsService.shared.vercelTab
         ProjectsService.shared.publishVercelTokenFixture()
-        ProjectsService.shared.vercelTab.publishFixture(
-            .init(account: account, groups: groups),
-            details: [project.id: .init(data: .init(deployments: deployments), attemptedAt: now),
-                      projects[1].id: .init(data: .init(deployments: []), attemptedAt: now)],
-            billing: ["team_cala": .init(summary: usage, attemptedAt: now)], now: now)
+        store.publishFixture(directory, details: details, billing: billing, now: now)
+
         let flyout = FlyoutController(model: model) { _, _, _ in }
         defer { flyout.stop() }
         open(flyout, barTop: 74, room: 776, budget: 700)
         try waitForLayout("apertura Vercel", flyout, tab: .activity, repos: 11, resize: .opening)
         guard let selectVercel = tabActions[Tab.vercel.rawValue] else { throw SnapshotError("Missing Vercel selector") }
         selectVercel()
-        let list = try capture("14-vercel-cuenta-y-uso", flyout, output, tab: .vercel, repos: 11)
-        guard let listHeight = appliedLayout?.rows.height else { throw SnapshotError("Missing Vercel list height") }
-        guard let expand = rowActions[project.id] else { throw SnapshotError("Missing Vercel row action") }
-        expireInteraction()
-        expand()
-        // The document can grow while the panel stays at its height limit.
-        let deadline = ProcessInfo.processInfo.systemUptime + 10
-        while (appliedLayout?.rows.height ?? 0) <= listHeight + 1 {
-            if ProcessInfo.processInfo.systemUptime >= deadline { throw SnapshotError("Vercel detail did not expand") }
-            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        var frames: [NSRect] = []
+        func vercelCapture(_ step: String) throws {
+            let sample = try capture(step, flyout, output, tab: .vercel, repos: 11)
+            precondition(store.fixtureIdle, "\(step): the Vercel tab started a read")
+            frames.append(sample.frame)
         }
-        try waitForLayout("detalle Vercel", flyout, tab: .vercel, repos: 11)
-        if let scroll = scrollViews(in: flyout.projectsHost).first(where: {
-            ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 1
-        }), let document = scroll.documentView {
-            let clip = scroll.contentView
-            clip.scroll(to: CGPoint(x: clip.bounds.minX, y: document.bounds.maxY - clip.bounds.height))
-            scroll.reflectScrolledClipView(clip)
+        func navigate(_ route: VercelCore.Route?, _ step: String) throws {
+            let before = appliedLayout?.rows.height
+            flyout.fm.vercelRoute = route
+            sendKey(in: flyout)
+            try waitForChange(step, from: before)
+            precondition(flyout.fm.vercelRoute == route, "\(step): the pane must keep a visible route")
+            try vercelCapture(step)
         }
-        let detail = try capture("15-vercel-despliegues", flyout, output, tab: .vercel, repos: 11)
-        precondition(detail.frame.origin == list.frame.origin, "Vercel detail must keep the flyout anchored")
+        try vercelCapture("14-vercel-lista")
+        try navigate(.usage(teamID: "team_cala"), "15-vercel-uso")
+        try navigate(.project(id: "prj_cala"), "16-vercel-proyecto")
+        guard let toggleDomains = rowActions["domains|prj_cala"] else { throw SnapshotError("Missing Vercel domains action") }
+        let collapsed = appliedLayout?.rows.height
+        toggleDomains()
+        try waitForChange("16b-vercel-proyecto-dominios", from: collapsed)
+        try vercelCapture("16b-vercel-proyecto-dominios")
+        try scrollToBottom(flyout)
+        try write("16c-vercel-proyecto-despliegues", flyout: flyout, output: output)
+        try navigate(.project(id: "prj_api"), "17-vercel-proyecto-cargando")
+        try navigate(.project(id: "prj_cala"), "17b-vercel-proyecto-otra-vez")
+
+        // Esc goes back first, and only the second Esc closes the panel.
+        let before = appliedLayout?.rows.height
+        sendEscape(in: flyout)
+        precondition(flyout.fm.vercelRoute == nil && flyout.panel.isVisible, "The first Esc must go back to the list")
+        try waitForChange("18-vercel-volver", from: before)
+        try vercelCapture("18-vercel-volver")
+        for frame in frames {
+            precondition(frame.width == frames[0].width && frame.origin == frames[0].origin,
+                         "Every Vercel screen must keep the panel width and position (\(frame) vs \(frames[0]))")
+        }
+        precondition(frames[0].width == 380,
+                     "The Vercel panel must stay 380 pt wide (\(frames[0].width))")
+        sendEscape(in: flyout)
+        precondition(!flyout.panel.isVisible, "The second Esc must close the panel")
+        print("PASS vercelWidth=\(frames[0].width) vercelOrigin=\(frames[0].origin)")
+
+        // More → Projects → Vercel → detail → More → Projects: the token bump clears the route, so Esc closes.
+        open(flyout, barTop: 74, room: 776, budget: 700)
+        try waitForLayout("reapertura Vercel", flyout, tab: .activity, repos: 11, resize: .opening)
+        guard let selectAgain = tabActions[Tab.vercel.rawValue] else { throw SnapshotError("Missing Vercel selector") }
+        selectAgain()
+        try waitForLayout("lista antes de Más", flyout, tab: .vercel, repos: 11)
+        try navigate(.project(id: "prj_cala"), "18b-vercel-antes-de-mas")
+        expectNewLayout(in: flyout)
+        flyout.fm.fromMore = true
+        flyout.fm.token += 1
+        precondition(flyout.fm.vercelRoute == nil, "A token bump must clear the Vercel route")
+        // The old pane may still report its own last layout while it goes away. A fresh measurement settles it.
+        let settle = ProcessInfo.processInfo.systemUptime + 0.3
+        while ProcessInfo.processInfo.systemUptime < settle { RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+        guard let selectRepos = tabActions[Tab.repos.rawValue] else { throw SnapshotError("Missing Repos selector after More") }
+        selectRepos()
+        try waitForLayout("18b-vercel-vuelta-de-mas", flyout, tab: .repos, repos: 11)
+        precondition(flyout.fm.vercelRoute == nil && flyout.panel.isVisible, "The More round-trip must leave no Vercel route")
+        try write("18b-vercel-vuelta-de-mas", flyout: flyout, output: output)
+        sendEscape(in: flyout)
+        precondition(!flyout.panel.isVisible, "After a More round-trip Esc must close the panel")
+        print("PASS vercelMoreRoundTrip")
+
+        // Other states: a rate limit, Pro teams without usage, and an account with no projects.
+        flyout.fm.fromMore = false
+        open(flyout, barTop: 74, room: 776, budget: 700)
+        try waitForLayout("apertura estados", flyout, tab: .activity, repos: 11, resize: .opening)
+        guard let selectStates = tabActions[Tab.vercel.rawValue] else { throw SnapshotError("Missing Vercel selector") }
+        selectStates()
+        try waitForLayout("lista estados", flyout, tab: .vercel, repos: 11)
+        func republish(_ step: String, _ apply: () -> Void) throws {
+            let before = appliedLayout?.rows.height
+            apply()
+            sendKey(in: flyout)
+            try waitForChange(step, from: before)
+            try vercelCapture(step)
+        }
+        try republish("14b-vercel-limite") {
+            store.publishFixture(directory, details: details, billing: billing, now: now)
+            store.publishFixtureRateLimit(retryAt: now.addingTimeInterval(20 * 60))
+        }
+        try republish("14c-vercel-uso-no-disponible") {
+            store.publishFixture(directory, details: details, billing: [
+                "team_cala": .init(problem: .unavailable(retryAt: nil), attemptedAt: now),
+                "team_lab": .init(problem: .forbidden, attemptedAt: now)
+            ], now: now)
+        }
+        try navigate(.usage(teamID: "team_cala"), "15b-vercel-uso-error")
+        // The usage strip's route resolves only for a team that reports usage.
+        try navigate(nil, "15c-vercel-uso-error-volver")
+        try republish("14d-vercel-sin-proyectos") {
+            let empty = VercelCore.Directory(account: account, groups: [
+                VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [])
+            ])
+            store.publishFixture(empty, details: [:], billing: [:], now: now)
+        }
+        flyout.hide()
     }
 
-    private static func vercelBillingFixture(now: Date) throws -> VercelBilling.Summary {
+    private static func waitForChange(_ step: String, from height: CGFloat?) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while appliedLayout?.rows.height == height {
+            if ProcessInfo.processInfo.systemUptime >= deadline { throw SnapshotError("\(step): the view did not change") }
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+    }
+
+    private static func scrollToBottom(_ flyout: FlyoutController) throws {
+        guard let scroll = scrollViews(in: flyout.projectsHost).first(where: {
+            ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 1
+        }), let document = scroll.documentView else { return }
+        let clip = scroll.contentView
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: document.bounds.maxY - clip.bounds.height))
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private static func sendEscape(in flyout: FlyoutController) {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: flyout.panel.windowNumber,
+                                     context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false,
+                                     keyCode: 53)!
+        flyout.panel.sendEvent(event)
+    }
+
+    private static func vercelBillingFixture(now: Date, charges: [(String, String, String, String)]) throws -> VercelBilling.Summary {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = VercelBilling.timeZone
         let cycle = calendar.dateInterval(of: .month, for: now)!
@@ -244,14 +393,11 @@ enum ProjectsSnapshots {
         let start = iso.string(from: cycle.start)
         let end = iso.string(from: cycle.end)
         let through = iso.string(from: calendar.startOfDay(for: now))
-        let jsonl = """
-        {"ServiceName":"Fast Data Transfer","ChargeCategory":"Usage","ConsumedQuantity":465.5,"ConsumedUnit":"GB","EffectiveCost":"11.63","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
-        {"ServiceName":"Edge Requests","ChargeCategory":"Usage","ConsumedQuantity":"25330000","ConsumedUnit":"requests","EffectiveCost":5.18,"BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
-        {"ServiceName":"Fluid Active CPU","ChargeCategory":"Usage","ConsumedQuantity":37.3,"ConsumedUnit":"hours","EffectiveCost":3.36,"BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
-        {"ServiceName":"Image Optimization","ChargeCategory":"Usage","ConsumedQuantity":12000,"ConsumedUnit":"requests","EffectiveCost":2.34,"BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
-        {"ServiceName":"Function Invocations","ChargeCategory":"Usage","ConsumedQuantity":"180000","ConsumedUnit":"invocations","EffectiveCost":"1.19","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
-        {"ServiceName":"Usage Credit","ChargeCategory":"Credit","EffectiveCost":"-4.50","BillingPeriodStart":"\(start)","BillingPeriodEnd":"\(end)","ChargePeriodEnd":"\(through)","BillingCurrency":"USD"}
-        """
+        let period = "\"BillingPeriodStart\":\"\(start)\",\"BillingPeriodEnd\":\"\(end)\",\"ChargePeriodEnd\":\"\(through)\",\"BillingCurrency\":\"USD\""
+        let jsonl = (charges.map { name, cost, quantity, unit in
+            "{\"ServiceName\":\"\(name)\",\"ChargeCategory\":\"Usage\",\"ConsumedQuantity\":\(quantity),\"ConsumedUnit\":\"\(unit)\",\"EffectiveCost\":\"\(cost)\",\(period)}"
+        } + ["{\"ServiceName\":\"Usage Credit\",\"ChargeCategory\":\"Credit\",\"EffectiveCost\":\"-4.50\",\(period)}"])
+            .joined(separator: "\n")
         let usage = try VercelBilling.summarize(Data(jsonl.utf8), now: now)
         let lastCompletedDay = calendar.date(byAdding: .day, value: -1, to: now)!
         let displayedDate = VercelBilling.formatDay(usage.lastUsageDay, language: "es")
