@@ -36,7 +36,9 @@ final class ProjectsService: ObservableObject {
     @Published private var settingsChecks: [ProjectsProvider: ProjectsConnection] = [:]
     @Published private(set) var checkingTokens = Set<ProjectsProvider>()
     @Published private(set) var changingTokens = Set<ProjectsProvider>()
-    @Published private(set) var storedTokens: [ProjectsProvider: Bool] = [:]
+    /// Decided without reading any secret (ProjectsTokenStore.presence) or from this process's one read of the token.
+    @Published private(set) var tokenStates: [ProjectsProvider: ProjectsTokenState] = [:]
+    func hasToken(_ provider: ProjectsProvider) -> Bool { tokenStates[provider] == .stored }
     @Published private(set) var refreshing = false
     @Published private var providerReads: [ProjectsProvider: Date] = [:]
     private var storedTokenReads: [ProjectsProvider: UUID] = [:]
@@ -160,8 +162,8 @@ final class ProjectsService: ObservableObject {
                     switch event {
                     case .github(let path, let result):
                         applyGitHub(result, path: path)
-                    case .vercelToken(let stored):
-                        publishTokenPresence(stored, for: .vercel)
+                    case .tokenState(let provider, let state):
+                        publishTokenState(state, for: provider)
                         continue
                     case .vercel(let result):
                         applyVercel(result)
@@ -277,6 +279,7 @@ final class ProjectsService: ObservableObject {
         Task {
             let status = await ProjectsFetch.storedConnection(provider)
             settingsChecks[provider] = status
+            if let state = ProjectsTokenStore.shared.cachedState(provider) { publishTokenState(state, for: provider) }
             checkingTokens.remove(provider)
             if status == .connected, connections[provider]?.shouldProbeFromSettings(trayActive: true) == true {
                 refresh()
@@ -287,16 +290,16 @@ final class ProjectsService: ObservableObject {
     func loadStoredTokenPresence(_ provider: ProjectsProvider) async {
         let readID = UUID()
         storedTokenReads[provider] = readID
-        let present = try? await Task.detached { try ProjectsKeychain.token(provider) != nil }.value
-        guard !Task.isCancelled, storedTokenReads[provider] == readID, let present else { return }
-        publishTokenPresence(present, for: provider)
+        let state = await Task.detached { ProjectsTokenStore.shared.presence(provider) }.value
+        guard !Task.isCancelled, storedTokenReads[provider] == readID, let state else { return }
+        publishTokenState(state, for: provider)
     }
 
-    private func publishTokenPresence(_ present: Bool, for provider: ProjectsProvider, tokenChanged: Bool = false) {
-        if storedTokens[provider] != present { storedTokens[provider] = present }
+    private func publishTokenState(_ state: ProjectsTokenState, for provider: ProjectsProvider, tokenChanged: Bool = false) {
+        if tokenStates[provider] != state { tokenStates[provider] = state }
         if provider == .vercel {
-            if tokenChanged { vercelTab.reset(hasToken: present) }
-            else { vercelTab.setTokenPresence(present) }
+            if tokenChanged { vercelTab.reset(hasToken: state == .stored) }
+            else { vercelTab.setTokenPresence(state == .stored) }
         }
     }
 
@@ -304,10 +307,12 @@ final class ProjectsService: ObservableObject {
         guard !changingTokens.contains(provider), checkingTokens.insert(provider).inserted else { return nil }
         defer { checkingTokens.remove(provider) }
         if let draft { return try await ProjectsFetch.validate(draft, for: provider) }
-        let stored = try await Task.detached { try ProjectsKeychain.token(provider) }.value
-        storedTokenReads.removeValue(forKey: provider)
-        publishTokenPresence(stored != nil, for: provider)
-        guard let stored else { throw ProjectsProblem.noStoredToken }
+        let read = await Task.detached { Result { try ProjectsTokenStore.shared.token(provider) } }.value
+        if let state = ProjectsTokenStore.shared.cachedState(provider) {
+            storedTokenReads.removeValue(forKey: provider)
+            publishTokenState(state, for: provider)
+        }
+        guard let stored = try read.get() else { throw ProjectsProblem.noStoredToken }
         return try await ProjectsFetch.validate(stored, for: provider)
     }
 
@@ -326,9 +331,9 @@ final class ProjectsService: ObservableObject {
             nil
         }
         cancelRefresh()
-        try await Task.detached(priority: .userInitiated) { try ProjectsKeychain.save(token, for: provider) }.value
+        try await Task.detached(priority: .userInitiated) { try ProjectsTokenStore.shared.save(token, for: provider) }.value
         storedTokenReads.removeValue(forKey: provider)
-        publishTokenPresence(token != nil, for: provider, tokenChanged: true)
+        publishTokenState(token != nil ? .stored : .missing, for: provider, tokenChanged: true)
         switch provider {
         case .vercel:
             deployments.removeAll()
@@ -483,7 +488,7 @@ enum ProjectsFetch {
 
     enum Event: Sendable {
         case github(String?, ProjectsGitHubRead)
-        case vercelToken(Bool)
+        case tokenState(ProjectsProvider, ProjectsTokenState)
         case vercel(Remote<ProjectDeployment>)
         case sentry(Remote<ProjectSentry>)
     }
@@ -495,11 +500,11 @@ enum ProjectsFetch {
             await withTaskGroup(of: Event.self) { group in
                 group.addTask { .github(path, await read.value) }
                 group.addTask {
-                    .vercel(await remote(.vercel, tokenRead: { publish(.vercelToken($0)) }) {
+                    .vercel(await remote(.vercel, tokenRead: { publish(.tokenState(.vercel, $0)) }) {
                         try await vercel($0, github: read)
                     })
                 }
-                group.addTask { .sentry(await remote(.sentry, fetch: sentry)) }
+                group.addTask { .sentry(await remote(.sentry, tokenRead: { publish(.tokenState(.sentry, $0)) }, fetch: sentry)) }
                 for await event in group where !Task.isCancelled { publish(event) }
             }
         } onCancel: { read.cancel() }
@@ -590,7 +595,7 @@ enum ProjectsFetch {
     static func storedConnection(_ provider: ProjectsProvider) async -> ProjectsConnection {
         do {
             try Task.checkCancellation()
-            guard let token = try ProjectsKeychain.token(provider) else { return .disconnected }
+            guard let token = try ProjectsTokenStore.shared.token(provider) else { return .disconnected }
             _ = try await validate(token, for: provider)
             return .connected
         } catch {
@@ -617,12 +622,16 @@ enum ProjectsFetch {
     }
 
     private static func remote<Value: Sendable>(_ provider: ProjectsProvider,
-                                                tokenRead: (Bool) -> Void = { _ in },
+                                                tokenRead: (ProjectsTokenState) -> Void = { _ in },
                                                 fetch: (String) async throws -> ProjectsScopes<Value>) async -> Remote<Value> {
         do {
             try Task.checkCancellation()
-            let token = try ProjectsKeychain.token(provider)
-            tokenRead(token != nil)
+            let token: String?
+            do { token = try ProjectsTokenStore.shared.token(provider) } catch {
+                if let state = ProjectsTokenStore.shared.cachedState(provider) { tokenRead(state) }
+                throw error
+            }
+            tokenRead(token != nil ? .stored : .missing)
             guard let token else { return Remote(status: .disconnected) }
             let value = try await fetch(token)
             let problems = value.failures

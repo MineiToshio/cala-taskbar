@@ -292,7 +292,7 @@ extension ProjectsFetch {
     }
 
     private static func vercelTabToken() throws -> String {
-        guard let token = try ProjectsKeychain.token(.vercel) else { throw ProjectsProblem.keychain }
+        guard let token = try ProjectsTokenStore.shared.token(.vercel) else { throw ProjectsProblem.keychain }
         return token
     }
 

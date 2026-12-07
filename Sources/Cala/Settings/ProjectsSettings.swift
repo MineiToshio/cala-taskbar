@@ -73,6 +73,7 @@ extension ProjectsConnection {
             switch problem {
             case .sentryPermission, .sentryNoOrganizations: problem.text
             case .invalidToken, .accessDenied: ProjectsProblem.tokenRejectionText
+            case .unreadableToken: ProjectsProblem.repasteText
             default: tx("Couldn’t check the connection (\(problem.text)).", "No se pudo comprobar la conexión (\(problem.text)).")
             }
         case .partial:
@@ -149,16 +150,25 @@ struct ProjectsTokenSettings: View {
     @State private var result: Result<ProjectsTokenIdentity, ProjectsProblem>?
     @State private var storageError: String?
     @State private var resultID = UUID()
+    @FocusState private var fieldFocused: Bool
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
-                Text(connection.settingsText(for: provider))
-                    .font(.system(size: 13, weight: .medium))
-                    .fixedSize(horizontal: false, vertical: true)
+                if needsRepaste {
+                    Label(ProjectsProblem.repasteText, systemImage: "key.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(connection.settingsText(for: provider))
+                        .font(.system(size: 13, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     SecureField(tx("\(provider.name) token", "Token de \(provider.name)"), text: draftBinding)
                         .textFieldStyle(.roundedBorder)
+                        .focused($fieldFocused)
                         .disabled(saving)
                         .onSubmit { if canSave { update(token) } }
                     Button(tx("Save and test", "Guardar y probar")) { update(token) }
@@ -176,7 +186,7 @@ struct ProjectsTokenSettings: View {
                         .settingsPointer()
                         .disabled(busy)
                     }
-                    if hasStoredToken {
+                    if hasStoredToken || needsRepaste {
                         Button(tx("Remove", "Quitar")) { update(nil) }
                             .settingsPointer()
                             .disabled(busy)
@@ -227,7 +237,11 @@ struct ProjectsTokenSettings: View {
             guard snapshot == nil else { return }
             await service.loadStoredTokenPresence(provider)
             guard !Task.isCancelled else { return }
+            if needsRepaste { fieldFocused = true }
             service.checkTokenSettings(provider)
+        }
+        .onChange(of: needsRepaste) { _, repaste in
+            if repaste { fieldFocused = true }
         }
         .onDisappear { clearResult() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
@@ -275,7 +289,8 @@ struct ProjectsTokenSettings: View {
 
     private var connection: ProjectsConnection { service.settingsConnection(provider) }
     private var saving: Bool { submitting || service.changingTokens.contains(provider) }
-    private var hasStoredToken: Bool { service.storedTokens[provider] == true }
+    private var hasStoredToken: Bool { service.hasToken(provider) }
+    private var needsRepaste: Bool { service.tokenStates[provider] == .needsRepaste }
     private var busy: Bool { saving || testing || service.checkingTokens.contains(provider) }
     private var draft: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canSave: Bool { !busy && !draft.isEmpty }

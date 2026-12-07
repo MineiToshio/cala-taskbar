@@ -292,6 +292,9 @@ enum ProjectsConnection: Equatable, Sendable {
         return self == .disconnected
     }
 
+    /// The person has to act in Settings: the token was rejected, or it must be pasted again.
+    var needsTokenAction: Bool { hasTokenRejection || self == .failed(.unreadableToken) }
+
     var hasTokenRejection: Bool {
         switch self {
         case .failed(let problem): problem.isTokenRejection
@@ -324,6 +327,8 @@ enum ProjectsProblem: Error, Equatable, Sendable {
 
     case invalidToken, accessDenied, notFound, keychain, timeout, network, response
     case expiredToken, vercelProjectToken, sentryOrganizationToken, noStoredToken, tokenCheckInProgress
+    /// A token saved by Cala 1.5.31 or earlier that macOS would only open after asking for the Mac password.
+    case unreadableToken
     case offline, rateLimited(Date?), server
     case sentryPermission([SentryPermission]), sentryNoOrganizations
 
@@ -343,7 +348,7 @@ enum ProjectsProblem: Error, Equatable, Sendable {
         default: false
         }
     }
-    var invalidatesScope: Bool { isTokenRejection || self == .notFound }
+    var invalidatesScope: Bool { isTokenRejection || self == .notFound || self == .unreadableToken }
 
     init(_ error: Error) {
         if let problem = error as? ProjectsProblem { self = problem }

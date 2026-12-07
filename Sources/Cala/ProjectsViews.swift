@@ -2,6 +2,11 @@ import SwiftUI
 import AppKit
 
 extension ProjectsProblem {
+    static var repasteText: String {
+        tx("Paste the token again so Cala can read it without asking for your password.",
+           "Vuelve a pegar el token para que Cala pueda leerlo sin pedir tu contraseña.")
+    }
+
     static var tokenRejectionText: String {
         tx("Invalid or expired token, or missing permissions. Review the steps below.",
            "Token inválido, caducado o sin permisos. Revisa los pasos de abajo.")
@@ -22,6 +27,7 @@ extension ProjectsProblem {
         case .accessDenied: tx("access denied", "acceso denegado")
         case .notFound: tx("not found", "no se encontró")
         case .keychain: tx("couldn’t access Keychain", "no se pudo acceder al Llavero")
+        case .unreadableToken: Self.repasteText
         case .timeout: tx("request timed out", "se agotó el tiempo de espera")
         case .network: tx("couldn’t connect", "no se pudo conectar")
         case .offline: tx("there’s no internet connection", "no hay conexión a internet")
@@ -144,7 +150,7 @@ struct ProjectsPane: View {
     @State private var checkedClones = false
 
     private var dark: Bool { scheme == .dark }
-    private var hasVercelToken: Bool { service.storedTokens[.vercel] == true }
+    private var hasVercelToken: Bool { service.hasToken(.vercel) }
     private var card: Color { FlyoutStyle.card(dark: dark) }
     private var secondary: Color { FlyoutStyle.secondary(dark: dark) }
     private var muted: Color { FlyoutStyle.tertiary(dark: dark) }
@@ -754,7 +760,7 @@ struct ProjectsPane: View {
                     let state = service.sourceState(source, now: now)
                     if state == .stale || state == .partial {
                         Text(sourceMessage(source, state: state)).font(.system(size: 11)).foregroundStyle(secondary)
-                        if let provider = source.provider, service.connection(provider).hasTokenRejection {
+                        if let provider = source.provider, service.connection(provider).needsTokenAction {
                             action(tx("Open Integrations", "Abrir Integraciones"), "puzzlepiece.extension", primary: true) {
                                 NotificationCenter.default.post(name: .flyoutHide, object: nil)
                                 SettingsWindowController.shared.show(detail: provider == .vercel ? .vercel : .sentry)

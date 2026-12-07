@@ -1284,3 +1284,70 @@ expect("Vercel Billing caches reads for 15 minutes and manual refresh honors ser
        && !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusRetry, now: billingNow, force: true)
        && !VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusLimit?.retryAt, now: focusRetry, force: true)
        && VercelBilling.canRefresh(lastAttempt: billingNow, retryAt: focusLimit?.retryAt, now: focusReset, force: true))
+
+// Keychain token presence, cache and re-paste state (ProjectsTokenCore). No Keychain is touched here.
+func tokenProbe(_ current: ProjectsTokenProbe.Current, _ legacy: ProjectsTokenProbe.Legacy = .missing,
+                retired: Bool = false) -> ProjectsTokenProbe {
+    ProjectsTokenProbe(current: current, legacy: legacy, legacyRetired: retired)
+}
+expect("Projects tokens: the helper's entry is read only when it opens silently, otherwise re-paste or wait",
+       ProjectsTokenCore.plan(tokenProbe(.silent, .present)) == .readCurrent
+       && ProjectsTokenCore.plan(tokenProbe(.wouldAsk)) == .needsRepaste
+       && ProjectsTokenCore.plan(tokenProbe(.locked)) == .unavailable
+       && ProjectsTokenCore.plan(tokenProbe(.unknown)) == .unavailable)
+expect("Projects tokens: an entry from Cala 1.5.31 is tried silently once, and ignored once a token was saved or removed",
+       ProjectsTokenCore.plan(tokenProbe(.missing, .present)) == .tryLegacy
+       && ProjectsTokenCore.plan(tokenProbe(.missing, .present, retired: true)) == .none
+       && ProjectsTokenCore.plan(tokenProbe(.missing, .missing)) == .none
+       && ProjectsTokenCore.plan(tokenProbe(.missing, .unknown)) == .unavailable)
+expect("Projects tokens: presence comes from attributes alone except for the old entry's silent copy",
+       ProjectsTokenCore.state(.none) == .missing && ProjectsTokenCore.state(.readCurrent) == .stored
+       && ProjectsTokenCore.state(.needsRepaste) == .needsRepaste
+       && ProjectsTokenCore.state(.tryLegacy) == nil && ProjectsTokenCore.state(.unavailable) == nil)
+expect("Projects tokens: the helper's entry counts as silent only with ACL and partition trusting it and an unlocked keychain",
+       ProjectsTokenCore.current(exists: false, aclTrusts: nil, partitionTrusts: nil, locked: nil) == .missing
+       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: true, locked: false) == .silent
+       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: true, locked: true) == .locked
+       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: true, locked: nil) == .unknown
+       && ProjectsTokenCore.current(exists: true, aclTrusts: false, partitionTrusts: true, locked: false) == .wouldAsk
+       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: false, locked: false) == .wouldAsk
+       && ProjectsTokenCore.current(exists: true, aclTrusts: nil, partitionTrusts: true, locked: false) == .wouldAsk
+       && ProjectsTokenCore.current(exists: true, aclTrusts: true, partitionTrusts: nil, locked: false) == .wouldAsk)
+expect("Projects tokens: partitions trust the helper by cdhash or Team ID, and no partition entry trusts everyone",
+       ProjectsTokenCore.partitionTrusts(["apple-tool:", "cdhash:ABC123"], cdhashes: ["abc123"], team: nil)
+       && ProjectsTokenCore.partitionTrusts(["teamid:ABCDE12345"], cdhashes: ["abc123"], team: "ABCDE12345")
+       && !ProjectsTokenCore.partitionTrusts(["cdhash:fff"], cdhashes: ["abc123"], team: nil)
+       && !ProjectsTokenCore.partitionTrusts(["teamid:OTHER"], cdhashes: [], team: "ABCDE12345")
+       && !ProjectsTokenCore.partitionTrusts(["teamid:"], cdhashes: [], team: "")
+       && ProjectsTokenCore.partitionTrusts(nil, cdhashes: [], team: nil))
+expect("Projects tokens: helper accounts never collide with Mail (e-mail) or Tasks accounts",
+       ProjectsTokenCore.account("vercel") == "projects:vercel" && ProjectsTokenCore.account("sentry") == "projects:sentry"
+       && !ProjectsTokenCore.account("vercel").contains("@") && !ProjectsTokenCore.account("vercel").hasPrefix("v2:")
+       && !ProjectsTokenCore.account("vercel").hasPrefix("google-tasks:"))
+
+var tokenCache = ProjectsTokenCache<String>()
+let firstRead = tokenCache.generation("vercel")
+let storedFirst = tokenCache.store(.token("t1"), for: "vercel", generation: firstRead)
+expect("Projects tokens: one read per provider is kept in memory",
+       storedFirst && tokenCache.entry("vercel") == .token("t1") && tokenCache.entry("sentry") == nil
+       && tokenCache.entry("vercel")?.state == .stored)
+let staleRead = tokenCache.generation("vercel")
+let saved = tokenCache.invalidate("vercel")
+tokenCache.store(.token("t2"), for: "vercel", generation: saved)
+expect("Projects tokens: a save replaces the cached token and a read that started before it cannot overwrite it",
+       !tokenCache.store(.token("t1"), for: "vercel", generation: staleRead) && tokenCache.entry("vercel") == .token("t2"))
+tokenCache.store(.needsRepaste, for: "sentry", generation: tokenCache.generation("sentry"))
+let removed = tokenCache.invalidate("sentry")
+expect("Projects tokens: invalidation is per provider and a removal forgets the re-paste state",
+       tokenCache.entry("sentry") == nil && tokenCache.entry("vercel") == .token("t2")
+       && tokenCache.store(.missing, for: "sentry", generation: removed) && tokenCache.entry("sentry")?.state == .missing)
+expect("Projects tokens: re-paste maps to its own state and problem, which clears data and asks for action",
+       ProjectsTokenCache<String>.Entry.needsRepaste.state == .needsRepaste
+       && ProjectsConnection.failed(.unreadableToken).needsTokenAction
+       && !ProjectsConnection.failed(.unreadableToken).hasTokenRejection
+       && ProjectsConnection.failed(.unreadableToken).clearsData
+       && ProjectsConnection.failed(.invalidToken).needsTokenAction
+       && !ProjectsConnection.failed(.keychain).needsTokenAction)
+expect("Projects tokens: a cached token is never printed",
+       "\(ProjectsTokenCache<String>.Entry.token("secret-value"))" == "token(redacted)"
+       && !String(describing: ProjectsTokenCache<String>.Entry.token("secret-value")).contains("secret"))
