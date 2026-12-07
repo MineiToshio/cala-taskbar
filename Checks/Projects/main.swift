@@ -1559,9 +1559,10 @@ let wp3ProdEnvList = try vercelDecoder.decode(VercelCore.Project.self, from: Dat
                                     {"domain":"mirror.example.com","environment":"production"}],
  "customEnvironments":[{"id":"env_p","slug":"mirror","type":"production","domains":[{"name":"mirror.example.com"}]}]}
 """.utf8))
-expect("Vercel environment: a production-typed environment never lends its own domains or aliases (no merge, no exclusion)",
-       wp3ProdEnvGroups.map(\.environment) == [.production, .custom(id: "env_p")]
-       && wp3ProdEnvGroups[1].primary?.name == "live.example.com" && wp3ProdEnvGroups[1].extras.isEmpty
+expect("Vercel environment: a production-typed environment's domains join Production; it never lends its own domains or aliases (no merge, no exclusion)",
+       wp3ProdEnvGroups.map(\.environment) == [.production]
+       && wp3ProdEnvGroups[0].primary?.name == "app.example.com"
+       && wp3ProdEnvGroups[0].extras.map(\.name) == ["live.example.com"]
        && VercelCore.domainGroups([wp3("app.example.com")], environments: [wp3ProdEnv], project: "app",
                                   productionBranch: nil).count == 1
        && wp3ProdEnvList.domains == ["app.example.com", "mirror.example.com"]
@@ -1602,14 +1603,14 @@ let wp3Many = VercelCore.domainGroups([wp3("app.com"), wp3("docs.app.com"), wp3(
                                       project: "app", productionBranch: "main")
 let wp3Collapsed = VercelCore.domainRows(wp3Many, expanded: false)
 let wp3Expanded = VercelCore.domainRows(wp3Many, expanded: true)
-expect("Vercel rows: collapsed shows up to 4 group primaries; open shows at most 3 domains per group and one +N line; hidden counts what opening adds",
+expect("Vercel rows: collapsed shows up to 4 group primaries; open shows at most 3 domains per group and one +N line; hidden counts every domain the closed state hides, +N ones included",
        wp3Many.count == 6 && VercelCore.domainGroupLimit == 4 && VercelCore.domainsPerGroupLimit == 3
        && wp3Collapsed.rows.count == 4 && wp3Collapsed.rows.allSatisfy(\.isPrimary)
        && wp3Collapsed.rows.map { $0.line?.name } == ["app.com", "s.app.com", "staging.app.com", "dev.app.com"]
        && wp3Expanded.rows.map { $0.line?.name ?? "+\($0.more)" }
           == ["app.com", "api.app.com", "docs.app.com", "+1", "s.app.com", "s2.app.com", "staging.app.com", "dev.app.com",
               "beta.app.com", "beta2.app.com", "pagos.app.com"]
-       && wp3Collapsed.hidden == 6 && wp3Expanded.hidden == 6 && wp3Collapsed.expandable
+       && wp3Collapsed.hidden == 7 && wp3Expanded.hidden == 7 && wp3Collapsed.expandable
        && Set(wp3Expanded.rows.map(\.id)).count == wp3Expanded.rows.count
        && VercelCore.domainRows([], expanded: true).hidden == 0 && !VercelCore.domainRows([], expanded: false).expandable)
 let wp3ProductionOnly = VercelCore.domainGroups([wp3("cala.example.com"), wp3("www.cala.example.com"),
@@ -1707,7 +1708,7 @@ expect("Vercel compactDomain keeps the first label and the registrable domain, e
 expect("Vercel compactDomain shortens a long first label at a hyphen and never cuts mid-word",
        VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 31) == "portal…proveedores.example.com"
        && VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 30) == "portal…proveedores.example.com"
-       && VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 22) == "portal-de…example.com"
+       && VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 22) == "portal…proveedores.example.com"
        && VercelCore.compactDomain("internacionalizacion.example.com", maxCharacters: 20) == "internacionalizacion…example.com"
        && !VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 12).hasPrefix("…")
        && VercelCore.compactDomain("portal-de-clientes-y-proveedores.example.com", maxCharacters: 12).hasPrefix("portal"))
@@ -1716,7 +1717,9 @@ let wp3PortalStaging = "portal-de-clientes-y-proveedores-staging.example.com"
 expect("Vercel compactDomain keeps the leading words and the last word of a long first label",
        VercelCore.compactDomain(wp3Portal, maxCharacters: 32) == "portal…proveedores.example.com"
        && VercelCore.compactDomain(wp3PortalStaging, maxCharacters: 32) == "portal-de…staging.example.com"
-       && VercelCore.compactDomain(wp3Portal, maxCharacters: 38) == "portal-de…proveedores.example.com")
+       && VercelCore.compactDomain(wp3Portal, maxCharacters: 38) == "portal-de…proveedores.example.com"
+       && VercelCore.compactDomain(wp3Portal, maxCharacters: 26) == "portal…proveedores.example.com"
+       && (10...60).allSatisfy { VercelCore.compactDomain(wp3Portal, maxCharacters: $0).contains("proveedores") })
 expect("Vercel compactDomains: sibling domains stay distinct at every limit (the 16d pair)",
        (8...60).allSatisfy { width in
            let forms = VercelCore.compactDomains([wp3Portal, wp3PortalStaging], maxCharacters: width)

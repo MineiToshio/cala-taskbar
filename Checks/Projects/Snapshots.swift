@@ -397,7 +397,17 @@ enum ProjectsSnapshots {
             apiDomain("nuevos-pagos.cala-api.com", branch: "feature-pagos")
         ]
         precondition(apiDomains.count == 20, "The cala-api fixture has twenty domains")
-        store.publishFixtureDetail("prj_api", .init(data: .init(deployments: [], domains: apiDomains, environments: [
+        let apiDeployments = try decoder.decode(VercelCore.Page<VercelCore.Deployment>.self, from: Data("""
+        {"deployments":[
+            {"uid":"api1","readyState":"ERROR","target":"production","created":\(ms(25)),"url":"cala-api-q1w2.vercel.app",
+             "meta":{"githubCommitRef":"main","githubCommitSha":"77aa88bb99","githubCommitMessage":"Limitar las solicitudes por cliente"}},
+            {"uid":"api2","readyState":"READY","created":\(ms(90)),"url":"cala-api-e3r4.vercel.app",
+             "meta":{"githubCommitRef":"staging","githubCommitSha":"11cc22dd33","githubCommitMessage":"Probar los webhooks de pagos"}},
+            {"uid":"api3","readyState":"READY","target":"production","created":\(ms(8 * 60)),"url":"cala-api-t5y6.vercel.app",
+             "meta":{"githubCommitRef":"main","githubCommitSha":"44ee55ff66","githubCommitMessage":"Publicar la API 3.1"}}
+        ]}
+        """.utf8)).items
+        store.publishFixtureDetail("prj_api", .init(data: .init(deployments: apiDeployments, domains: apiDomains, environments: [
             .init(id: "env_api_staging", slug: "staging", type: "preview", branchPattern: "staging")
         ])))
         try navigate(.project(id: "prj_api"), "16f-vercel-proyecto-muchos-dominios")

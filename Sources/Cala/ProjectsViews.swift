@@ -1631,7 +1631,7 @@ private extension ProjectsPane {
             undoID = nil
         }
         VStack(alignment: .leading, spacing: -2) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 // The longest form that fits, shortened by whole words and labels.
                 ViewThatFits(in: .horizontal) {
                     ForEach(Array(forms.enumerated()), id: \.offset) { _, form in
@@ -1643,7 +1643,7 @@ private extension ProjectsPane {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(spoken.joined(separator: ", "))
                 .accessibilityAction(named: tx("Copy URL", "Copiar URL"), copy)
-                Spacer(minLength: 6)
+                Spacer(minLength: 2)
                 if let url {
                     vercelIconLink("arrow.up.right", title: tx("Open \(line.name)", "Abrir \(line.name)"), url: url)
                 }

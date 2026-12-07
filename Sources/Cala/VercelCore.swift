@@ -390,12 +390,16 @@ enum VercelCore {
                                           primary: nil, extras: []))
             }
         }
-        add(.production, name: nil, pattern: nil, production, keepEmpty: true)
-
+        var named: [DomainGroup] = []
         var known = Set<String>()
         let listed = (environments ?? []).filter { known.insert($0.id).inserted }
         for environment in listed.sorted(by: { $0.slug.localizedStandardCompare($1.slug) == .orderedAscending }) {
             var items = custom[environment.id] ?? []
+            // A production-typed environment serves production: its domains join the Production row, as in the list.
+            if environment.type?.lowercased() == "production" {
+                production.append(contentsOf: items)
+                continue
+            }
             if environment.isPreview {
                 items = domainEntries(items + environment.domains)
                 if items.isEmpty {
@@ -406,6 +410,10 @@ enum VercelCore {
             add(.custom(id: environment.id), name: environment.slug, pattern: environment.branchPattern, items,
                 keepEmpty: environment.isPreview)
         }
+        named = groups
+        groups = []
+        add(.production, name: nil, pattern: nil, production, keepEmpty: true)
+        groups += named
 
         let staging = stagingBranchNames
         let sortedBranches = branchOrder.sorted { a, b in
@@ -433,7 +441,7 @@ enum VercelCore {
     }
 
     /// The lines to show. Collapsed: the first line of the first `groupLimit` groups. Expanded: every group, at most
-    /// `perGroupLimit` domains each, then one "+N" line for the rest. `hidden` counts the domains that opening adds;
+    /// `perGroupLimit` domains each, then one "+N" line for the rest. `hidden` counts every domain the closed state hides;
     /// `expandable` says whether opening adds anything at all.
     static func domainRows(_ groups: [DomainGroup], expanded: Bool, groupLimit: Int = domainGroupLimit,
                            perGroupLimit: Int = domainsPerGroupLimit)
@@ -448,7 +456,9 @@ enum VercelCore {
                 + (rest > 0 ? [DomainRow(group: group, line: nil, isPrimary: false, more: rest)] : [])
         }
         let closed = groups.prefix(max(0, groupLimit)).map(head)
-        let hidden = open.filter { $0.line != nil }.count - closed.filter { $0.line != nil }.count
+        // Every domain the closed state hides, those an open group leaves to "+N in Vercel" included.
+        let total = groups.reduce(0) { $0 + ($1.primary == nil ? 0 : 1 + $1.extras.count) }
+        let hidden = total - closed.filter { $0.line != nil }.count
         return (expanded ? open : closed, hidden, open.count > closed.count)
     }
 
@@ -540,7 +550,8 @@ enum VercelCore {
                 guard candidate.count <= room, !word.isEmpty else { break }
                 lead = candidate
             }
-            if !lead.isEmpty { return lead + "…" + last + "." + registrable }
+            // Even when no lead fits, the first and last words stay: the last word is what identifies the name.
+            return (lead.isEmpty ? words[0] : lead) + "…" + last + "." + registrable
         }
         let room = maxCharacters - registrable.count
         let clipped = clip(first, maxCharacters: room, at: ["-"])
