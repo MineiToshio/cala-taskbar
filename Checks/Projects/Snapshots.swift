@@ -375,6 +375,7 @@ enum ProjectsSnapshots {
             environments: [
                 .init(id: "env_qa", slug: "qa", type: "preview",
                       aliases: ["experimentos-env-qa-laboratorio.vercel.app", "experimentos-git-qa-laboratorio.vercel.app"]),
+                .init(id: "env_demo", slug: "demo", type: "preview"),
                 .init(id: "env_prod", slug: "produccion-espejo", type: "production",
                       aliases: ["experimentos-env-produccion-espejo.vercel.app"])
             ])))
@@ -384,16 +385,16 @@ enum ProjectsSnapshots {
         }
         let apiDomains = [
             apiDomain("cala-api.com"), apiDomain("www.cala-api.com", redirect: "cala-api.com"), apiDomain("docs.cala-api.com"),
-            apiDomain("status.cala-api.com"), apiDomain("sandbox.cala-api.com"), apiDomain("cala-api.vercel.app"),
+            apiDomain("status.cala-api.com"), apiDomain("sandbox.cala-api.com"), apiDomain("panel.cala-api.com"),
+            apiDomain("pagos.cala-api.com"), apiDomain("webhooks.cala-api.com"), apiDomain("eventos.cala-api.com"),
+            apiDomain("cala-api.vercel.app"),
             apiDomain("staging.cala-api.com", env: "env_api_staging"), apiDomain("admin-staging.cala-api.com", env: "env_api_staging"),
             apiDomain("docs-staging.cala-api.com", env: "env_api_staging"),
-            apiDomain("beta.cala-api.com", branch: "beta"), apiDomain("beta-docs.cala-api.com", branch: "beta"),
-            apiDomain("beta-admin.cala-api.com", branch: "beta"),
-            apiDomain("dev.cala-api.com", branch: "dev"), apiDomain("dev-docs.cala-api.com", branch: "dev"),
-            apiDomain("dev-admin.cala-api.com", branch: "dev"),
-            apiDomain("pagos.cala-api.com", branch: "feature-pagos"), apiDomain("pagos-docs.cala-api.com", branch: "feature-pagos"),
             apiDomain("preprod.cala-api.com", branch: "staging"), apiDomain("preprod-docs.cala-api.com", branch: "staging"),
-            apiDomain("preprod-admin.cala-api.com", branch: "staging")
+            apiDomain("preprod-admin.cala-api.com", branch: "staging"),
+            apiDomain("dev.cala-api.com", branch: "dev"), apiDomain("dev-docs.cala-api.com", branch: "dev"),
+            apiDomain("beta.cala-api.com", branch: "beta"),
+            apiDomain("nuevos-pagos.cala-api.com", branch: "feature-pagos")
         ]
         precondition(apiDomains.count == 20, "The cala-api fixture has twenty domains")
         store.publishFixtureDetail("prj_api", .init(data: .init(deployments: [], domains: apiDomains, environments: [

@@ -1201,9 +1201,14 @@ private extension ProjectsPane {
     }
 
     func vercelProjectRow(_ project: VercelCore.Project, group: VercelCore.Group, now: Date) -> some View {
-        // List data only: the list never loads a project's details.
-        let entries = VercelCore.projectDomainEntries(list: project, detail: vercel.details[project.id]?.data)
-        let primary = VercelCore.primaryDomain(entries, project: project.name, productionBranch: project.productionBranch)?.name
+        // List data first; a detail the project screen already read fills in only when the list has no production
+        // domain. The list never starts a read.
+        let detail = vercel.details[project.id]?.data
+        let primary = (VercelCore.primaryDomain(VercelCore.projectDomainEntries(list: project, detail: nil),
+                                                project: project.name, productionBranch: project.productionBranch)
+            ?? (detail?.domainError == nil ? detail.flatMap {
+                VercelCore.primaryDomain($0.domains, project: project.name, productionBranch: project.productionBranch)
+            } : nil))?.name
         let framework = VercelCore.frameworkName(project.framework)
         let status = VercelCore.rowStatus(project)
         // Very long names are cut at a hyphen or space, so two lines never end mid-word.
@@ -1389,11 +1394,6 @@ private extension ProjectsPane {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(project.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
                         .accessibilityAddTraits(.isHeader)
-                    if let production {
-                        Text(VercelCore.compactDomain(production.name, maxCharacters: 40))
-                            .font(.system(size: 11)).foregroundStyle(secondary).lineLimit(1)
-                            .help(vercelDomainHelp(production)).textSelection(.enabled)
-                    }
                     if let production = project.latestProduction {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
                             vercelStateLabel(production.state)
@@ -1420,7 +1420,8 @@ private extension ProjectsPane {
                 }
                 if let url = project.repoURL { link(tx("Repository", "Repositorio"), url) }
             }
-            vercelDomains(project, groups: groups, error: read?.data?.domainError)
+            vercelDomains(project, groups: groups, domainsURL: group.domainsURL(project, username: username),
+                          error: read?.data?.domainError)
             vercelFacts(project, now: now)
             vercelDeployments(project, group: group, username: username, read: read, now: now)
         }
@@ -1460,95 +1461,115 @@ private extension ProjectsPane {
     }
 
     func vercelFactLabel(_ text: String) -> some View {
-        vercelFactLabel { Text(text).font(.system(size: 11)) }
-    }
-
-    func vercelFactLabel<Label: View>(@ViewBuilder _ label: () -> Label) -> some View {
         // A fixed minimum keeps the value column in the same place from one project to the next.
-        label().foregroundStyle(muted).fixedSize()
+        Text(text).font(.system(size: 11)).foregroundStyle(muted).fixedSize()
             .frame(minWidth: 118, alignment: .leading)
     }
 
-    /// Production first, then each custom environment and preview branch, each with its own primary domain.
-    /// A production-only project keeps a bare fold of its other domains.
-    @ViewBuilder func vercelDomains(_ project: VercelCore.Project, groups: [VercelCore.DomainGroup],
+    /// Production first, then each named environment and preview branch, each with its primary domain.
+    @ViewBuilder func vercelDomains(_ project: VercelCore.Project, groups: [VercelCore.DomainGroup], domainsURL: URL?,
                                     error: ProjectsProblem?) -> some View {
-        let grid = VercelCore.showsEnvironmentGrid(groups)
         let open = openDomains.contains(project.id)
-        let shown = VercelCore.domainRows(grid ? groups : groups.filter { $0.environment == .production }, expanded: open)
+        let shown = VercelCore.domainRows(groups, expanded: open)
         let count = shown.hidden
         let toggleDomains = {
             fitAfterInteraction()
             if open { openDomains.remove(project.id) } else { openDomains.insert(project.id) }
         }
-        if grid || count > 0 {
-            VStack(alignment: .leading, spacing: 2) {
-                if grid {
-                    Text(tx("Domains", "Dominios"))
-                        .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(secondary)
-                        .accessibilityAddTraits(.isHeader).padding(.bottom, 1)
-                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
-                        ForEach(Array(shown.rows.enumerated()), id: \.offset) { _, row in
-                            GridRow {
-                                if row.isPrimary {
-                                    vercelFactLabel { vercelEnvironmentLabel(row.group) }
-                                        .help(vercelEnvironmentHelp(row.group)).accessibilityHidden(true)
-                                } else {
-                                    Color.clear.frame(width: 0, height: 0)
-                                }
-                                vercelDomainValue(row)
+        let labels = Dictionary(zip(groups.map(\.environment), VercelCore.groupLabels(groups)),
+                                uniquingKeysWith: { first, _ in first })
+        let names = shown.rows.compactMap { $0.line?.name }
+        let widths = [32, 26, 20]
+        let compact = Dictionary(uniqueKeysWithValues: widths.map { width in
+            (width, Dictionary(zip(names, VercelCore.compactDomains(names, maxCharacters: width)),
+                               uniquingKeysWith: { first, _ in first }))
+        })
+        let firstGroup = shown.rows.first?.group.environment
+        VStack(alignment: .leading, spacing: 0) {
+            Text(tx("Domains", "Dominios"))
+                .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(secondary)
+                .accessibilityAddTraits(.isHeader).padding(.bottom, 3)
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 0) {
+                ForEach(shown.rows, id: \.id) { row in
+                    // A little more room between environments than between the domains of one.
+                    let gap: CGFloat = row.isPrimary && row.group.environment != firstGroup ? 6 : 0
+                    GridRow {
+                        Group {
+                            if row.isPrimary {
+                                vercelEnvironmentLabel(row.group, label: labels[row.group.environment] ?? nil)
+                                    .help(vercelEnvironmentHelp(row.group)).accessibilityHidden(true)
+                            } else {
+                                Color.clear.frame(width: 0, height: 0)
                             }
                         }
-                    }
-                } else if open {
-                    ForEach(Array(shown.rows.filter { !$0.isPrimary }.enumerated()), id: \.offset) { _, row in
-                        vercelDomainValue(row)
+                        .padding(.top, gap)
+                        Group {
+                            if let line = row.line {
+                                vercelDomainValue(row, line: line, forms: widths.map { compact[$0]?[line.name] ?? line.name })
+                            } else if row.more > 0 {
+                                vercelMoreDomains(row.more, url: domainsURL)
+                            } else {
+                                Text(tx("No domain", "Sin dominio")).font(.system(size: 11)).foregroundStyle(secondary)
+                                    .frame(minHeight: 22)
+                                    .accessibilityLabel(vercelEnvironmentSpoken(row.group, label: labels[row.group.environment] ?? nil)
+                                                        + ", " + tx("No domain", "Sin dominio"))
+                            }
+                        }
+                        .padding(.top, gap)
                     }
                 }
-                if count > 0 {
-                    textAction(count == 1 ? tx("1 more domain", "1 dominio más") : tx("\(count) more domains", "\(count) dominios más"),
-                               open ? "chevron.down" : "chevron.right", perform: toggleDomains)
+            }
+            if shown.expandable {
+                let title = open ? tx("Show less", "Mostrar menos")
+                    : count == 1 ? tx("1 more domain", "1 dominio más")
+                    : count > 1 ? tx("\(count) more domains", "\(count) dominios más") : tx("Show more", "Mostrar más")
+                textAction(title, open ? "chevron.up" : "chevron.down", perform: toggleDomains)
                     .accessibilityValue(open ? tx("Expanded", "Desplegado") : tx("Collapsed", "Plegado"))
-                    .padding(.leading, -6)
-                }
+                    .padding(.leading, -6).padding(.top, 2)
+            }
+            if let error {
+                Text(tx("Domains · \(error.text)", "Dominios · \(error.text)"))
+                    .font(.system(size: 11)).foregroundStyle(muted).padding(.top, 2)
             }
         }
-        if let error {
-            Text(tx("Domains · \(error.text)", "Dominios · \(error.text)"))
-                .font(.system(size: 11)).foregroundStyle(muted)
-        }
+        // 16 pt above the section, as above the deployments.
+        .padding(.top, 4)
     }
 
-    @ViewBuilder func vercelEnvironmentLabel(_ group: VercelCore.DomainGroup) -> some View {
+    @ViewBuilder func vercelEnvironmentLabel(_ group: VercelCore.DomainGroup, label: String?) -> some View {
+        Group {
+            switch group.environment {
+            case .branch(let branch):
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Image(systemName: "arrow.triangle.branch").font(.system(size: 9)).accessibilityHidden(true)
+                    Text(label ?? branch).font(.system(size: 10.5, design: .monospaced))
+                }
+                .foregroundStyle(secondary)
+            default:
+                Text(vercelEnvironmentName(group, label: label))
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary)
+            }
+        }
+        .lineLimit(1).fixedSize()
+        // A fixed minimum keeps the value column in the same place from one project to the next.
+        .frame(minWidth: 118, alignment: .leading)
+    }
+
+    func vercelEnvironmentName(_ group: VercelCore.DomainGroup, label: String?) -> String {
         switch group.environment {
-        case .production:
-            Text(tx("Production", "Producción")).font(.system(size: 11))
-        case .custom:
-            Text(vercelEnvironmentName(group)).font(.system(size: 11))
-        case .branch(let branch):
-            let clipped = VercelCore.clip(branch, maxCharacters: 14, at: ["/", "-", "_"])
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Image(systemName: "arrow.triangle.branch").font(.system(size: 9)).accessibilityHidden(true)
-                if clipped.count > 16 {
-                    Text(tx("Branch", "Rama")).font(.system(size: 11))
-                } else {
-                    Text(clipped).font(.system(size: 10.5, design: .monospaced))
-                }
-            }
+        case .production: return tx("Production", "Producción")
+        case .other: return tx("Other", "Otros")
+        case .custom, .branch: return label ?? group.name ?? tx("Other", "Otros")
         }
-    }
-
-    /// A custom environment's slug, clipped at a separator; "Environment" when it is unknown or too long.
-    func vercelEnvironmentName(_ group: VercelCore.DomainGroup) -> String {
-        guard let slug = group.name else { return tx("Environment", "Entorno") }
-        let clipped = VercelCore.clip(slug, maxCharacters: 16, at: ["-", "_"])
-        return clipped.count > 18 ? tx("Environment", "Entorno") : clipped
     }
 
     func vercelEnvironmentHelp(_ group: VercelCore.DomainGroup) -> String {
         switch group.environment {
         case .production:
             return tx("Production", "Producción")
+        case .other:
+            return tx("Domains of custom environments Cala could not name",
+                      "Dominios de entornos personalizados que Cala no pudo nombrar")
         case .custom:
             var parts = [tx("Custom environment", "Entorno personalizado")]
             if let slug = group.name { parts.append(slug) }
@@ -1560,11 +1581,27 @@ private extension ProjectsPane {
     }
 
     /// What VoiceOver says for the environment of a row.
-    func vercelEnvironmentSpoken(_ group: VercelCore.DomainGroup) -> String {
-        switch group.environment {
-        case .production: return tx("Production", "Producción")
-        case .custom: return vercelEnvironmentName(group)
-        case .branch(let branch): return tx("Branch \(branch)", "Rama \(branch)")
+    func vercelEnvironmentSpoken(_ group: VercelCore.DomainGroup, label: String?) -> String {
+        if case .branch(let branch) = group.environment { return tx("Branch \(branch)", "Rama \(branch)") }
+        return vercelEnvironmentName(group, label: nil)
+    }
+
+    /// "+N in Vercel": the domains an open group leaves out, on the project's Domains page.
+    @ViewBuilder func vercelMoreDomains(_ count: Int, url: URL?) -> some View {
+        let title = tx("+\(count) in Vercel", "+\(count) en Vercel")
+        if let url {
+            Button { open(url) } label: {
+                HStack(spacing: 4) {
+                    Text(title)
+                    Image(systemName: "arrow.up.right").font(.system(size: 8, weight: .semibold)).accessibilityHidden(true)
+                }
+                .font(.system(size: 10.5)).foregroundStyle(secondary)
+                .frame(minHeight: 22).contentShape(Rectangle())
+            }
+            .buttonStyle(.plainPointer)
+            .help(tx("Open the project's domains in Vercel", "Abrir los dominios del proyecto en Vercel"))
+        } else {
+            Text(title).font(.system(size: 10.5)).foregroundStyle(secondary).frame(minHeight: 22)
         }
     }
 
@@ -1580,11 +1617,12 @@ private extension ProjectsPane {
         return line.name
     }
 
-    @ViewBuilder func vercelDomainValue(_ row: VercelCore.DomainRow) -> some View {
-        let line = row.line
+    /// A domain with its ↗ button; `forms` are its shortened forms, widest first.
+    @ViewBuilder func vercelDomainValue(_ row: VercelCore.DomainRow, line: VercelCore.DomainLine, forms: [String]) -> some View {
         let url = VercelCore.webURL(line.name)
         let unverified = line.verified == false
-        let spoken = [vercelEnvironmentSpoken(row.group), line.name] + (unverified ? [tx("Not verified", "Sin verificar")] : [])
+        let spoken = [vercelEnvironmentSpoken(row.group, label: nil), line.name]
+            + (unverified ? [tx("Not verified", "Sin verificar")] : [])
         let copy = {
             guard let url else { return }
             NSPasteboard.general.clearContents()
@@ -1592,12 +1630,12 @@ private extension ProjectsPane {
             notice = tx("Copied.", "Copiado.")
             undoID = nil
         }
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: -2) {
             HStack(spacing: 6) {
-                // The longest form that fits, shortened by whole labels.
+                // The longest form that fits, shortened by whole words and labels.
                 ViewThatFits(in: .horizontal) {
-                    ForEach([32, 26, 20], id: \.self) { limit in
-                        Text(VercelCore.compactDomain(line.name, maxCharacters: limit)).lineLimit(1)
+                    ForEach(Array(forms.enumerated()), id: \.offset) { _, form in
+                        Text(form).lineLimit(1)
                     }
                 }
                 .font(.system(size: 11)).foregroundStyle(row.isPrimary ? secondary : muted)
@@ -1610,6 +1648,7 @@ private extension ProjectsPane {
                     vercelIconLink("arrow.up.right", title: tx("Open \(line.name)", "Abrir \(line.name)"), url: url)
                 }
             }
+            .frame(minHeight: 22)
             if unverified {
                 Label(tx("Not verified", "Sin verificar"), systemImage: "exclamationmark.triangle")
                     .font(.system(size: 10.5)).foregroundStyle(color(.attention))

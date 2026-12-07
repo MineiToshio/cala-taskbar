@@ -289,21 +289,28 @@ extension ProjectsFetch {
 
         let page = try JSONDecoder().decode(VercelCore.Page<VercelCore.Deployment>.self, from: await deploymentData)
         var detail = VercelCore.Detail(deployments: VercelCore.recentDeployments(page.items))
+        // A failed side read, a rate limit included, falls back to list data and keeps the deployments.
         do {
             detail.domains = VercelCore.domainEntries(try await domainItems.map(\.entry))
         } catch {
-            detail.domainError = try vercelScopeProblem(error)
+            detail.domainError = try vercelSideProblem(error)
         }
         do {
             if let data = try await environmentData {
-                detail.environments = try JSONDecoder().decode(VercelCore.Page<VercelCore.CustomEnvironment>.self,
-                                                               from: data).items
+                detail.environments = try JSONDecoder().decode(VercelCore.Page<VercelCore.Lossy<VercelCore.CustomEnvironment>>.self,
+                                                               from: data).items.compactMap(\.value)
             }
         } catch {
-            // Rate limits and a rejected token still fail the read; anything else leaves the "Environment" label.
-            _ = try vercelScopeProblem(error)
+            // Without names, those domains group under "Other".
+            _ = try vercelSideProblem(error)
         }
         return detail
+    }
+
+    private static func vercelSideProblem(_ error: Error) throws -> ProjectsProblem {
+        try Task.checkCancellation()
+        guard let problem = VercelCore.sideReadProblem(error) else { throw error }
+        return problem
     }
 
     private static func vercelScopeProblem(_ error: Error) throws -> ProjectsProblem {

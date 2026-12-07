@@ -73,6 +73,11 @@ enum VercelCore {
         func deploymentsURL(_ project: Project, username: String?) -> URL? {
             projectURL(project, username: username)?.appendingPathComponent("deployments")
         }
+
+        /// The project's Domains settings page.
+        func domainsURL(_ project: Project, username: String?) -> URL? {
+            projectURL(project, username: username)?.appendingPathComponent("settings").appendingPathComponent("domains")
+        }
     }
 
     struct Directory: Sendable {
@@ -121,6 +126,9 @@ enum VercelCore {
         let branchPattern: String?
         let domains: [DomainEntry]
         let aliases: [String]
+
+        /// Only preview-typed (or untyped) environments lend their domains or aliases to a group of their own.
+        var isPreview: Bool { type == nil || type?.lowercased() == "preview" }
 
         init(id: String, slug: String, type: String? = nil, branchPattern: String? = nil,
              domains: [DomainEntry] = [], aliases: [String] = []) {
@@ -204,11 +212,22 @@ enum VercelCore {
 
     // MARK: Domains per environment
 
-    /// Where a domain serves: production, a custom environment (by id), or a preview branch.
+    /// Where a domain serves: production, a custom environment (by id), or a preview branch. `other` groups the
+    /// domains of custom environments whose name is unknown.
     enum DomainEnvironment: Hashable, Sendable {
         case production
         case custom(id: String)
         case branch(String)
+        case other
+
+        var key: String {
+            switch self {
+            case .production: return "production"
+            case .custom(let id): return "custom|" + id
+            case .branch(let name): return "branch|" + name
+            case .other: return "other"
+            }
+        }
     }
 
     /// One domain as shown: an apex folds its `www.` twin into one line.
@@ -226,20 +245,27 @@ enum VercelCore {
 
     struct DomainGroup: Equatable, Sendable {
         let environment: DomainEnvironment
-        /// The custom environment's slug or the branch; nil for production and an unknown environment id.
+        /// The custom environment's slug or the branch; nil for production and other.
         let name: String?
         let branchPattern: String?
-        let primary: DomainLine
+        /// nil for an environment with no domain (production, or a named preview environment).
+        let primary: DomainLine?
         let extras: [DomainLine]
     }
 
+    /// A line of the Domains section: a domain, "No domain" (`line == nil`, `more == 0`), or "+N in Vercel" (`more > 0`).
     struct DomainRow: Equatable, Sendable {
         let group: DomainGroup
-        let line: DomainLine
+        let line: DomainLine?
         let isPrimary: Bool
+        var more = 0
+
+        var id: String { group.environment.key + "|" + (line?.name ?? (more > 0 ? "+more" : "none")) }
     }
 
     static let domainGroupLimit = 4
+    /// The most domains an open group lists; the rest are a link to the project's Domains page.
+    static let domainsPerGroupLimit = 3
     /// Branch names that usually mean a pre-production site; they sort first among branches, in this order.
     static let stagingBranchNames = ["staging", "stage", "stg", "preprod", "pre-prod", "uat", "qa", "test", "testing",
                                      "develop", "development", "dev"]
@@ -299,7 +325,7 @@ enum VercelCore {
         }
         lines.removeAll { folded.contains($0.name) && $0.twin == nil }
 
-        // 3. Rank.
+        // 3. Rank. A custom domain beats *.vercel.app even while it is unverified.
         let own = project.lowercased() + ".vercel.app"
         func key(_ line: DomainLine) -> [Int] {
             let vercel = isVercelApp(line.name)
@@ -307,8 +333,8 @@ enum VercelCore {
             let target = lines.contains { other in
                 other != line && other.redirect != nil && (other.redirect == line.name || other.redirect == line.twin)
             }
-            return [line.verified == false ? 1 : 0,
-                    vercel ? 1 : 0,
+            return [vercel ? 1 : 0,
+                    line.verified == false ? 1 : 0,
                     line.redirectsAway ? 1 : 0,
                     vercel ? (line.name == own ? 0 : line.name.contains("-git-") ? 2 : 1) : 0,
                     labels(bare),
@@ -329,27 +355,24 @@ enum VercelCore {
         return (primary, Array(extras))
     }
 
-    /// The production primary: what the list row, the header and "Visit" show.
+    /// The production primary: what the list row and "Visit" open.
     static func primaryDomain(_ entries: [DomainEntry], project: String, productionBranch: String?) -> DomainLine? {
         domainLines(entries.filter { domainEnvironment($0, productionBranch: productionBranch) == .production },
                     project: project)?.primary
     }
 
-    /// Every environment with a domain: production, custom environments by slug, unknown custom ids, then branches
-    /// (staging-like names first).
+    /// Production (always, with or without a domain), named custom environments by slug, branches (staging-like
+    /// names first), then the domains of unknown custom environments as "other".
     static func domainGroups(_ entries: [DomainEntry], environments: [CustomEnvironment]?,
                              project: String, productionBranch: String?) -> [DomainGroup] {
         var production: [DomainEntry] = []
         var custom: [String: [DomainEntry]] = [:]
-        var customOrder: [String] = []
         var branches: [String: [DomainEntry]] = [:]
         var branchOrder: [String] = []
         for entry in entries {
             switch domainEnvironment(entry, productionBranch: productionBranch) {
-            case .production: production.append(entry)
-            case .custom(let id):
-                if custom[id] == nil { customOrder.append(id) }
-                custom[id, default: []].append(entry)
+            case .production, .other: production.append(entry)
+            case .custom(let id): custom[id, default: []].append(entry)
             case .branch(let branch):
                 if branches[branch] == nil { branchOrder.append(branch) }
                 branches[branch, default: []].append(entry)
@@ -357,26 +380,31 @@ enum VercelCore {
         }
 
         var groups: [DomainGroup] = []
-        func add(_ environment: DomainEnvironment, name: String?, pattern: String?, _ items: [DomainEntry]) {
-            guard let lines = domainLines(items, project: project) else { return }
-            groups.append(DomainGroup(environment: environment, name: name, branchPattern: pattern,
-                                      primary: lines.primary, extras: lines.extras))
+        func add(_ environment: DomainEnvironment, name: String?, pattern: String?, _ items: [DomainEntry],
+                 keepEmpty: Bool = false) {
+            if let lines = domainLines(items, project: project) {
+                groups.append(DomainGroup(environment: environment, name: name, branchPattern: pattern,
+                                          primary: lines.primary, extras: lines.extras))
+            } else if keepEmpty {
+                groups.append(DomainGroup(environment: environment, name: name, branchPattern: pattern,
+                                          primary: nil, extras: []))
+            }
         }
-        add(.production, name: nil, pattern: nil, production)
+        add(.production, name: nil, pattern: nil, production, keepEmpty: true)
 
         var known = Set<String>()
         let listed = (environments ?? []).filter { known.insert($0.id).inserted }
         for environment in listed.sorted(by: { $0.slug.localizedStandardCompare($1.slug) == .orderedAscending }) {
-            var items = domainEntries((custom[environment.id] ?? []) + environment.domains)
-            let type = environment.type?.lowercased()
-            if items.isEmpty && (type == nil || type == "preview") {
-                items = environment.aliases.map(normalizedDomain).filter { !$0.isEmpty && !$0.contains("-git-") }
-                    .map { DomainEntry(name: $0, customEnvironmentId: environment.id) }
+            var items = custom[environment.id] ?? []
+            if environment.isPreview {
+                items = domainEntries(items + environment.domains)
+                if items.isEmpty {
+                    items = environment.aliases.map(normalizedDomain).filter { !$0.isEmpty && !$0.contains("-git-") }
+                        .map { DomainEntry(name: $0, customEnvironmentId: environment.id) }
+                }
             }
-            add(.custom(id: environment.id), name: environment.slug, pattern: environment.branchPattern, items)
-        }
-        for id in customOrder.filter({ !known.contains($0) }).sorted() {
-            add(.custom(id: id), name: nil, pattern: nil, custom[id] ?? [])
+            add(.custom(id: environment.id), name: environment.slug, pattern: environment.branchPattern, items,
+                keepEmpty: environment.isPreview)
         }
 
         let staging = stagingBranchNames
@@ -391,41 +419,96 @@ enum VercelCore {
                 return order == .orderedSame ? a < b : order == .orderedAscending
             }
         }
-        for branch in sortedBranches { add(.branch(branch), name: branch, pattern: nil, branches[branch] ?? []) }
+        // Vercel's automatic -git- URLs are deployment aliases, not a branch's own domain.
+        for branch in sortedBranches {
+            add(.branch(branch), name: branch, pattern: nil, (branches[branch] ?? []).filter {
+                let name = normalizedDomain($0.name)
+                return !(isVercelApp(name) && name.contains("-git-"))
+            })
+        }
+
+        let unknown = custom.keys.filter { !known.contains($0) }.sorted().flatMap { custom[$0] ?? [] }
+        add(.other, name: nil, pattern: nil, unknown)
         return groups
     }
 
-    /// The environment grid shows only when some domain is not production.
-    static func showsEnvironmentGrid(_ groups: [DomainGroup]) -> Bool {
-        groups.contains { $0.environment != .production }
-    }
-
-    /// The rows to show. Collapsed: the primary of the first `groupLimit` groups. Expanded: every row, each group's
-    /// extras under its primary. `hidden` is always what the collapsed state hides.
-    static func domainRows(_ groups: [DomainGroup], expanded: Bool,
-                           groupLimit: Int = domainGroupLimit) -> (rows: [DomainRow], hidden: Int) {
-        let limit = max(0, groupLimit)
-        let hidden = groups.enumerated().reduce(0) { total, item in
-            total + item.element.extras.count + (item.offset < limit ? 0 : 1)
+    /// The lines to show. Collapsed: the first line of the first `groupLimit` groups. Expanded: every group, at most
+    /// `perGroupLimit` domains each, then one "+N" line for the rest. `hidden` counts the domains that opening adds;
+    /// `expandable` says whether opening adds anything at all.
+    static func domainRows(_ groups: [DomainGroup], expanded: Bool, groupLimit: Int = domainGroupLimit,
+                           perGroupLimit: Int = domainsPerGroupLimit)
+        -> (rows: [DomainRow], hidden: Int, expandable: Bool) {
+        func head(_ group: DomainGroup) -> DomainRow { DomainRow(group: group, line: group.primary, isPrimary: true) }
+        let keep = max(0, perGroupLimit - 1)
+        let open = groups.flatMap { group -> [DomainRow] in
+            guard group.primary != nil else { return [head(group)] }
+            let extras = group.extras.prefix(keep).map { DomainRow(group: group, line: $0, isPrimary: false) }
+            let rest = group.extras.count - extras.count
+            return [head(group)] + extras
+                + (rest > 0 ? [DomainRow(group: group, line: nil, isPrimary: false, more: rest)] : [])
         }
-        let rows: [DomainRow] = expanded
-            ? groups.flatMap { group in
-                [DomainRow(group: group, line: group.primary, isPrimary: true)]
-                    + group.extras.map { DomainRow(group: group, line: $0, isPrimary: false) }
-            }
-            : groups.prefix(limit).map { DomainRow(group: $0, line: $0.primary, isPrimary: true) }
-        return (rows, hidden)
+        let closed = groups.prefix(max(0, groupLimit)).map(head)
+        let hidden = open.filter { $0.line != nil }.count - closed.filter { $0.line != nil }.count
+        return (expanded ? open : closed, hidden, open.count > closed.count)
     }
 
-    /// The detail's domains once they loaded without error; until then (or after a failure) the list's.
+    /// Shortens every name to `maxCharacters`, but two different names never end up looking the same: when they
+    /// would, both keep their full name.
+    static func compactDomains(_ names: [String], maxCharacters: Int) -> [String] {
+        distinct(names) { compactDomain($0, maxCharacters: maxCharacters) }
+    }
+
+    /// Applies `shorten` to each name; names whose short forms collide with another name's keep their full form.
+    static func distinct(_ names: [String], _ shorten: (String) -> String) -> [String] {
+        let short = names.map(shorten)
+        var owners: [String: Set<String>] = [:]
+        for (name, value) in zip(names, short) { owners[value, default: []].insert(name) }
+        return zip(names, short).map { name, value in (owners[value]?.count ?? 0) > 1 ? name : value }
+    }
+
+    /// The label of each group: the clipped slug or branch (full when two would look the same); nil for production
+    /// and other.
+    static func groupLabels(_ groups: [DomainGroup]) -> [String?] {
+        let slugs = groups.compactMap { group -> String? in
+            if case .custom = group.environment { return group.name }
+            return nil
+        }
+        let branches = groups.compactMap { group -> String? in
+            if case .branch(let name) = group.environment { return name }
+            return nil
+        }
+        let slugLabels = Dictionary(zip(slugs, distinct(slugs) { clip($0, maxCharacters: 16, at: ["-", "_"]) }),
+                                    uniquingKeysWith: { first, _ in first })
+        let branchLabels = Dictionary(zip(branches, distinct(branches) { clip($0, maxCharacters: 14, at: ["/", "-", "_"]) }),
+                                      uniquingKeysWith: { first, _ in first })
+        return groups.map { group in
+            switch group.environment {
+            case .custom: return group.name.flatMap { slugLabels[$0] }
+            case .branch(let name): return branchLabels[name]
+            case .production, .other: return nil
+            }
+        }
+    }
+
+    /// The detail's domains once they loaded without error; until then (or after a failure) the list's: production
+    /// aliases, branch aliases and the domains of preview custom environments.
     static func projectDomainEntries(list: Project, detail: Detail?) -> [DomainEntry] {
         if let detail, detail.domainError == nil, !detail.domains.isEmpty { return detail.domains }
-        return list.domainEntries + (list.customEnvironments?.flatMap(\.domains) ?? [])
+        return list.domainEntries + list.branchEntries
+            + (list.customEnvironments ?? []).filter(\.isPreview).flatMap(\.domains)
     }
 
     /// Custom environments exist on team plans above Hobby. The list may already carry them.
     static func readsCustomEnvironments(project: Project, teamID: String?, plan: String?) -> Bool {
         project.customEnvironments == nil && teamID != nil && plan?.lowercased() != "hobby"
+    }
+
+    /// What a secondary read of the project screen (domains, custom environments) records instead of failing the
+    /// whole screen. A rate limit is recorded too, so it never blocks other reads; nil means rethrow (a rejected token).
+    static func sideReadProblem(_ error: Error) -> ProjectsProblem? {
+        if let limit = error as? RateLimit { return .rateLimited(limit.retryAt) }
+        let problem = ProjectsProblem(error)
+        return problem == .invalidToken ? nil : problem
     }
 
     private static func isVercelApp(_ name: String) -> Bool { name.hasSuffix(".vercel.app") }
@@ -446,6 +529,19 @@ enum VercelCore {
             }
         }
         let registrable = labels.suffix(2).joined(separator: ".")
+        // A long first label keeps its leading words and its last word, which often tells siblings apart
+        // ("portal…proveedores.example.com", "portal-de…staging.example.com").
+        let words = first.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        if words.count > 2, let last = words.last, !last.isEmpty {
+            let room = maxCharacters - registrable.count - last.count - 2
+            var lead = ""
+            for word in words.dropLast().dropLast() {
+                let candidate = lead.isEmpty ? word : lead + "-" + word
+                guard candidate.count <= room, !word.isEmpty else { break }
+                lead = candidate
+            }
+            if !lead.isEmpty { return lead + "…" + last + "." + registrable }
+        }
         let room = maxCharacters - registrable.count
         let clipped = clip(first, maxCharacters: room, at: ["-"])
         // clip() returns its text unchanged when there is no hyphen to cut at: keep the whole first label.
@@ -505,7 +601,10 @@ enum VercelCore {
         let name: String
         let framework: String?
         let updatedAt: Date?
+        /// Production domains: production aliases (a production-branch alias included), else the production target's.
         let domainEntries: [DomainEntry]
+        /// Aliases of other branches, without Vercel's automatic -git- ones; they show until the detail loads.
+        let branchEntries: [DomainEntry]
         let latestProduction: Deployment?
         /// The newest deploy of any target.
         let latestDeployment: Deployment?
@@ -541,18 +640,34 @@ enum VercelCore {
             customEnvironments = fields.contains(.customEnvironments)
                 ? (try? fields.decode([Lossy<CustomEnvironment>].self, forKey: .customEnvironments))?.compactMap(\.value)
                 : nil
-            // A branch alias or a custom environment's domain is never a production domain, whatever it claims.
-            let environmentNames = Set((customEnvironments ?? []).flatMap(\.domains).map { VercelCore.normalizedDomain($0.name) })
-            let aliases = (try? fields.decode([Alias].self, forKey: .alias)) ?? []
-            let productionAliases = VercelCore.domainEntries(aliases.filter {
-                ($0.environment ?? $0.target)?.lowercased() == "production" && ($0.gitBranch ?? "").isEmpty
-                    && !environmentNames.contains(VercelCore.normalizedDomain($0.domain ?? ""))
-            }.compactMap { alias in alias.domain.map { DomainEntry(name: $0, redirect: alias.redirect) } })
-            domainEntries = productionAliases.isEmpty
-                ? VercelCore.domainEntries((production?.aliases ?? []).map { DomainEntry(name: $0) }) : productionAliases
             let link = try? fields.decode(Repository.self, forKey: .link)
             repoURL = link?.url
-            productionBranch = link?.productionBranch ?? production?.branch
+            let productionBranch = link?.productionBranch ?? production?.branch
+            self.productionBranch = productionBranch
+            // A preview custom environment's domain is never a production domain, whatever its alias claims.
+            let environmentNames = Set((customEnvironments ?? []).filter(\.isPreview).flatMap(\.domains)
+                .map { VercelCore.normalizedDomain($0.name) })
+            let aliases = (try? fields.decode([Alias].self, forKey: .alias)) ?? []
+            let entries = VercelCore.domainEntries(aliases.compactMap { alias -> DomainEntry? in
+                guard let domain = alias.domain, !environmentNames.contains(VercelCore.normalizedDomain(domain)) else {
+                    return nil
+                }
+                let branch = alias.gitBranch.flatMap { $0.isEmpty ? nil : $0 }
+                if branch == nil {
+                    guard (alias.environment ?? alias.target)?.lowercased() == "production" else { return nil }
+                } else if branch != productionBranch && domain.lowercased().contains("-git-") {
+                    return nil
+                }
+                return DomainEntry(name: domain, redirect: alias.redirect, gitBranch: branch)
+            })
+            let productionAliases = entries.filter {
+                VercelCore.domainEnvironment($0, productionBranch: productionBranch) == .production
+            }
+            branchEntries = entries.filter {
+                VercelCore.domainEnvironment($0, productionBranch: productionBranch) != .production
+            }
+            domainEntries = productionAliases.isEmpty
+                ? VercelCore.domainEntries((production?.aliases ?? []).map { DomainEntry(name: $0) }) : productionAliases
         }
 
         var domains: [String] { domainEntries.map(\.name) }
