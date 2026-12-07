@@ -1880,3 +1880,172 @@ expect("Vercel route: a gone project, a Hobby team or no directory resolve to ni
        && VercelCore.Route.project(id: "prj_mixed").resolved(in: nil) == nil)
 expect("Vercel route: projectID only for a project",
        VercelCore.Route.project(id: "p").projectID == "p" && VercelCore.Route.usage(teamID: "t").projectID == nil)
+
+// MARK: Project icons
+
+let initialCases: [(String, String)] = [
+    ("cala-web", "CW"), ("PandaTrack", "PT"), ("OP-Character-Dex", "OC"), ("cala", "C"), ("fixture/cala", "C"),
+    ("über-app", "ÜA"), ("__", "#"), ("🚀", "🚀"), ("tienda_api", "TA"), ("v2-site", "VS")
+]
+expect("Icons: initials split words, drop the owner and fall back to a grapheme or #",
+       initialCases.allSatisfy { ProjectIconCore.initials($0.0) == $0.1 })
+let colorCases: [(String, Int)] = [
+    ("cala", 2), ("cala-web", 1), ("cala-api", 7), ("portal-de-clientes-y-proveedores-internacionales", 0),
+    ("experimentos", 4), ("documentacion", 2), ("mission-control", 1), ("tienda-api", 3)
+]
+expect("Icons: colorIndex is FNV-1a 64 and ignores case",
+       colorCases.allSatisfy { ProjectIconCore.colorIndex($0.0) == $0.1 }
+       && ProjectIconCore.colorIndex("Cala") == ProjectIconCore.colorIndex("cala"))
+let lightContrast = ProjectIconCore.monogramPalette.map {
+    ProjectIconCore.contrastRatio($0.light, ProjectIconCore.blend(0xF4F5F7, toward: $0.light, amount: 0.2))
+}.min() ?? 0
+let darkContrast = ProjectIconCore.monogramPalette.map {
+    ProjectIconCore.contrastRatio($0.dark, ProjectIconCore.blend(0x2D3037, toward: $0.dark, amount: 0.2))
+}.min() ?? 0
+expect("Icons: every monogram colour is at least 4.5:1 on its tinted card (light \(lightContrast), dark \(darkContrast))",
+       ProjectIconCore.monogramPalette.count == 8 && lightContrast >= 4.5 && darkContrast >= 4.5
+       && abs(lightContrast - 4.70) < 0.01 && abs(darkContrast - 4.72) < 0.01)
+let hexAvatar = "0123456789abcdef0123456789abcdef01234567"
+expect("Icons: avatarKey takes a hash and rejects empty, path-like or long values",
+       ProjectIconCore.avatarKey(hexAvatar) == hexAvatar && ProjectIconCore.avatarKey(hexAvatar.uppercased()) != nil
+       && ProjectIconCore.avatarKey(" \(hexAvatar) ") == hexAvatar
+       && [nil, "", "  ", "../x", "a?b", "a/b", String(repeating: "a", count: 129)].allSatisfy { ProjectIconCore.avatarKey($0) == nil })
+func iconLink(_ id: String, team: String? = "team_xyz", name: String = "p", repo: String? = nil,
+              avatar: String? = "abc") -> ProjectIconCore.Link {
+    ProjectIconCore.Link(projectID: id, teamID: team, name: name, repoID: repo, avatar: avatar)
+}
+expect("Icons: avatarURL uses the projectId and teamId route",
+       ProjectIconCore.avatarURL(iconLink("prj_abc"))?.absoluteString
+       == "https://vercel.com/api/www/avatar?projectId=prj_abc&teamId=team_xyz&s=64")
+expect("Icons: avatarURL is nil without a valid team, project or avatar",
+       ProjectIconCore.avatarURL(iconLink("prj_abc", team: nil)) == nil
+       && ProjectIconCore.avatarURL(iconLink("prj_abc", team: "usr_1")) == nil
+       && ProjectIconCore.avatarURL(iconLink("prj_abc", team: "team_&s=1")) == nil
+       && ProjectIconCore.avatarURL(iconLink("prj_a/b")) == nil
+       && ProjectIconCore.avatarURL(iconLink("prj_abc", avatar: nil)) == nil)
+expect("Icons: teamID prefers the team scope, then a team account",
+       ProjectIconCore.teamID(scope: "team_a", accountID: "x") == "team_a"
+       && ProjectIconCore.teamID(scope: nil, accountID: "team_b") == "team_b"
+       && ProjectIconCore.teamID(scope: nil, accountID: "usr_1") == nil)
+let dashedTriangle = """
+<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path fill-rule="evenodd" clip-rule="evenodd" d="M10 4L16 15H4L10 4Z" stroke="#666666" stroke-dasharray="2 2"/>
+</svg>
+"""
+let generatedPattern = """
+<svg width="64" height="64" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges">
+<rect width="64" height="64" fill="#00714f"/>
+<path fill="none" stroke="#00e2b7" transform="translate(0,1)scale(2)" d="M0 0h1m1 0h1"/>
+"""
+expect("Icons: Vercel's placeholders are detected, real logos are not",
+       ProjectIconCore.isVercelPlaceholder(Data(dashedTriangle.utf8))
+       && ProjectIconCore.isVercelPlaceholder(Data(generatedPattern.utf8))
+       && !ProjectIconCore.isVercelPlaceholder(Data(#"<svg viewBox="0 0 32 32"><circle r="9" cx="16" cy="16"/></svg>"#.utf8))
+       && !ProjectIconCore.isVercelPlaceholder(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])))
+
+let iconProjects = try JSONDecoder().decode(VercelCore.Page<VercelCore.Project>.self, from: Data("""
+[{"id":"prj_gh","name":"cala","avatar":"\(hexAvatar)","link":{"type":"github","org":"Fixture","repo":"Cala"}},
+ {"id":"prj_gl","name":"lab","avatar":null,"link":{"type":"gitlab","projectNamespace":"fixture","projectName":"cala"}},
+ {"id":"prj_num","name":"num","avatar":42},
+ {"id":"prj_none","name":"none"}]
+""".utf8)).items
+expect("Icons: VercelCore.Project reads avatar and a GitHub repoID",
+       iconProjects.count == 4 && iconProjects[0].avatar == hexAvatar && iconProjects[0].repoID == "fixture/cala"
+       && iconProjects[1].repoID == nil && iconProjects[1].avatar == nil
+       && iconProjects[2].avatar == nil && iconProjects[3].avatar == nil && iconProjects[3].repoID == nil)
+let iconList = try ProjectsCore.vercelProjects(Data("""
+{"projects":[{"id":"prj_a","name":"cala","avatar":"\(hexAvatar)","accountId":"team_a"},
+             {"id":"prj_b","name":null,"avatar":null},
+             {"id":"prj_c","name":7,"avatar":8,"accountId":9}],"pagination":null}
+""".utf8))
+expect("Icons: VercelProjects.Project reads name, avatar and accountId without failing on bad values",
+       iconList.projects.count == 3 && iconList.projects[0].name == "cala" && iconList.projects[0].avatar == hexAvatar
+       && iconList.projects[0].accountId == "team_a"
+       && iconList.projects[1].name == nil && iconList.projects[1].avatar == nil && iconList.projects[1].accountId == nil
+       && iconList.projects[2].name == nil && iconList.projects[2].avatar == nil && iconList.projects[2].accountId == nil)
+
+let linkSet: [ProjectIconCore.Link] = [
+    iconLink("prj_b", name: "other", repo: "fixture/cala", avatar: "newer"),
+    iconLink("prj_z", name: "cala", repo: "fixture/cala", avatar: nil),
+    iconLink("prj_web", name: "cala-web", avatar: "w")
+]
+let linkMap = Dictionary(uniqueKeysWithValues: linkSet.map { ($0.projectID, $0) })
+expect("Icons: a repo key matches its link regardless of case, and the same-name project wins",
+       ProjectIconCore.linkedProject(forKey: "Fixture/Cala", links: linkMap)?.projectID == "prj_z")
+let noSameName = [
+    iconLink("prj_d", name: "x", repo: "fixture/app", avatar: nil),
+    iconLink("prj_c", name: "y", repo: "fixture/app", avatar: "1"),
+    iconLink("prj_e", name: "z", repo: "fixture/app", avatar: "2")
+]
+let forward = Dictionary(uniqueKeysWithValues: noSameName.map { ($0.projectID, $0) })
+let backward = Dictionary(uniqueKeysWithValues: noSameName.reversed().map { ($0.projectID, $0) })
+expect("Icons: without a same-name project the smallest id with an avatar wins, in any order",
+       ProjectIconCore.linkedProject(forKey: "fixture/app", links: forward)?.projectID == "prj_c"
+       && ProjectIconCore.linkedProject(forKey: "fixture/app", links: backward)?.projectID == "prj_c")
+expect("Icons: a plain key matches by project name; an unknown key matches nothing",
+       ProjectIconCore.linkedProject(forKey: "cala-web", links: linkMap)?.projectID == "prj_web"
+       && ProjectIconCore.linkedProject(forKey: "fixture/unknown", links: linkMap) == nil
+       && ProjectIconCore.linkedProject(forKey: "unknown", links: linkMap) == nil)
+
+let mergeBase: [String: ProjectIconCore.Link] = [
+    "prj_1": iconLink("prj_1", team: "team_a", avatar: "old"),
+    "prj_2": iconLink("prj_2", team: "team_a"),
+    "prj_3": iconLink("prj_3", team: "team_b"),
+    "prj_4": iconLink("prj_4", team: "team_c")
+]
+let mergedComplete = ProjectIconCore.merge(mergeBase, update: [iconLink("prj_1", team: "team_a", avatar: "new"),
+                                                               iconLink("prj_3", team: "team_b")],
+                                           completeTeams: ["team_a"])
+expect("Icons: merge upserts, drops what a complete team no longer lists, keeps the rest",
+       mergedComplete["prj_1"]?.avatar == "new" && mergedComplete["prj_2"] == nil
+       && mergedComplete["prj_3"] != nil && mergedComplete["prj_4"] != nil)
+let mergedPartial = ProjectIconCore.merge(mergeBase, update: [iconLink("prj_1", team: "team_a", avatar: "new")], completeTeams: [])
+expect("Icons: an incomplete read removes nothing", mergedPartial.count == 4 && mergedPartial["prj_1"]?.avatar == "new")
+
+let applyLinks = ["prj_1": iconLink("prj_1", avatar: "a1")]
+expect("Icons: a fetch applies only to the same avatar, generation and project",
+       ProjectIconCore.shouldApply(fetched: ("prj_1", "a1", 3), current: applyLinks, generation: 3)
+       && !ProjectIconCore.shouldApply(fetched: ("prj_1", "a0", 3), current: applyLinks, generation: 3)
+       && !ProjectIconCore.shouldApply(fetched: ("prj_1", "a1", 2), current: applyLinks, generation: 3)
+       && !ProjectIconCore.shouldApply(fetched: ("prj_1", "a1", 3), current: [:], generation: 3))
+
+func iconBuffer(_ pixel: (Int, Int) -> (UInt8, UInt8, UInt8, UInt8)) -> [UInt8] {
+    var buffer = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    for y in 0..<64 {
+        for x in 0..<64 {
+            let (r, g, b, a) = pixel(x, y)
+            buffer[(y * 64 + x) * 4 ..< (y * 64 + x) * 4 + 4] = [r, g, b, a][...]
+        }
+    }
+    return buffer
+}
+let blankTraits = ProjectIconCore.traits(rgba: iconBuffer { _, _ in (0, 0, 0, 0) }, side: 64, sourcePixels: 64)
+expect("Icons: a blank image is not usable", !ProjectIconCore.isUsable(blankTraits))
+let squareBuffer = iconBuffer { _, _ in (11, 122, 85, 255) }
+let square32 = ProjectIconCore.traits(rgba: squareBuffer, side: 64, sourcePixels: 32)
+let square16 = ProjectIconCore.traits(rgba: squareBuffer, side: 64, sourcePixels: 16)
+expect("Icons: an opaque square fills the tile from 32 px, but a 16 px one sits on a plate at 16 pt",
+       ProjectIconCore.plate(for: square32, dark: false) == .fullBleed
+       && ProjectIconCore.plate(for: square16, dark: false) == .neutral && ProjectIconCore.glyphSide(for: square16) == 16
+       && ProjectIconCore.glyphSide(for: square32) == 17)
+let rounded = ProjectIconCore.traits(rgba: iconBuffer { x, y in
+    let dx = Double(max(0, max(14 - x, x - 49)))
+    let dy = Double(max(0, max(14 - y, y - 49)))
+    return dx * dx + dy * dy <= 14 * 14 ? (200, 40, 40, 255) : (0, 0, 0, 0)
+}, side: 64, sourcePixels: 64)
+expect("Icons: a rounded square with transparent extreme corners still fills the tile",
+       rounded.filledCorners && ProjectIconCore.plate(for: rounded, dark: true) == .fullBleed)
+func triangle(_ value: UInt8) -> [UInt8] {
+    iconBuffer { x, y in (y >= 12 && y <= 52 && abs(x - 32) <= (y - 12) / 2) ? (value, value, value, 255) : (0, 0, 0, 0) }
+}
+let blackGlyph = ProjectIconCore.traits(rgba: triangle(0), side: 64, sourcePixels: 64)
+let whiteGlyph = ProjectIconCore.traits(rgba: triangle(255), side: 64, sourcePixels: 64)
+expect("Icons: a dark glyph sits on the card in light mode and on a light plate in dark mode",
+       ProjectIconCore.isUsable(blackGlyph) && !blackGlyph.filledCorners
+       && ProjectIconCore.plate(for: blackGlyph, dark: false) == .neutral
+       && ProjectIconCore.plate(for: blackGlyph, dark: true) == .light)
+expect("Icons: a white glyph sits on a dark plate in light mode",
+       ProjectIconCore.plate(for: whiteGlyph, dark: false) == .dark && ProjectIconCore.plate(for: whiteGlyph, dark: true) == .neutral)
+expect("Icons: retries wait an hour, then a day",
+       ProjectIconCore.retryDelay(failures: 1) == 3_600 && ProjectIconCore.retryDelay(failures: 2) == 86_400
+       && ProjectIconCore.retryDelay(failures: 5) == 86_400)

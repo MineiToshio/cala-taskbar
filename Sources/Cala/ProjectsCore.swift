@@ -399,6 +399,8 @@ struct ProjectsScopes<Item: Sendable>: Sendable {
 
     var outcomes: [ProjectsScope: Outcome]
     var completeProjects: [String: Set<String>] = [:]
+    /// Vercel only: each fully listed scope's projects, for the icon store.
+    var iconLinks: [String: [ProjectIconCore.Link]] = [:]
 
     var failures: [ProjectsScope: ProjectsProblem] {
         var result: [ProjectsScope: ProjectsProblem] = [:]
@@ -520,6 +522,9 @@ struct ProjectsDeployAlertHistory {
 struct ProjectsVercelScopeRead: Sendable {
     let outcome: ProjectsScopes<ProjectDeployment>.Outcome
     let completeProjects: Set<String>
+    /// The scope's projects for the icon store, and whether its project list was read in full.
+    var links: [ProjectIconCore.Link] = []
+    var complete = false
 }
 
 enum ProjectsCore {
@@ -1092,14 +1097,27 @@ enum ProjectsCore {
             let id: String
             let link: Link?
             let publishedID: String?
+            /// Lossy: a missing, null or non-string value is nil and never fails the project.
+            let name: String?
+            let avatar: String?
+            let accountId: String?
 
-            private enum CodingKeys: String, CodingKey { case id, link, targets }
+            private enum CodingKeys: String, CodingKey { case id, link, targets, name, avatar, accountId }
 
             init(from decoder: Decoder) throws {
                 let container = try decoder.container(keyedBy: CodingKeys.self)
                 id = try container.decode(String.self, forKey: .id)
                 link = try container.decodeIfPresent(Link.self, forKey: .link)
                 publishedID = (try? container.decode([String: Target?].self, forKey: .targets))?["production"]??.id
+                name = try? container.decodeIfPresent(String.self, forKey: .name)
+                avatar = ProjectIconCore.avatarKey(try? container.decodeIfPresent(String.self, forKey: .avatar))
+                accountId = try? container.decodeIfPresent(String.self, forKey: .accountId)
+            }
+
+            /// This project as the icon store sees it; `team` is the scope's team id, nil for the personal scope.
+            func iconLink(team: String?) -> ProjectIconCore.Link {
+                ProjectIconCore.Link(projectID: id, teamID: ProjectIconCore.teamID(scope: team, accountID: accountId),
+                                     name: name ?? id, repoID: link?.repository, avatar: avatar)
             }
         }
         let projects: [Project]

@@ -122,6 +122,86 @@ private extension ProjectCheck {
     }
 }
 
+/// A project's tile: its Vercel logo when there is one, else its initials on a colour picked from its name.
+private struct ProjectMark: View {
+    enum Source: Equatable {
+        /// A row key: a repo id ("org/repo") or a project name, matched to a linked Vercel project.
+        case key(String)
+        /// A Vercel project id.
+        case project(String)
+    }
+
+    let source: Source
+    let name: String
+    let dark: Bool
+    let card: Color
+    let line: Color
+    @ObservedObject private var icons = ProjectIconStore.shared
+
+    init(source: Source, name: String, dark: Bool, card: Color, line: Color) {
+        self.source = source
+        self.name = name
+        self.dark = dark
+        self.card = card
+        self.line = line
+    }
+
+    private var ink: Color { dark ? .white : BarTheme.hex(0x182039) }
+
+    var body: some View {
+        let icon: ProjectIconStore.Icon? = switch source {
+        case .key(let key): icons.mark(forKey: key)
+        case .project(let id): icons.mark(projectID: id)
+        }
+        let shape = RoundedRectangle(cornerRadius: 7)
+        Group {
+            if let icon {
+                switch ProjectIconCore.plate(for: icon.traits, dark: dark) {
+                case .fullBleed:
+                    Image(nsImage: icon.image).resizable().interpolation(.high)
+                        .frame(width: 23, height: 23)
+                        .clipShape(shape)
+                        .overlay(shape.strokeBorder(ink.opacity(0.10), lineWidth: 1))
+                case .neutral: glyph(icon, fill: card)
+                case .light: glyph(icon, fill: Color.white.opacity(0.92))
+                case .dark: glyph(icon, fill: BarTheme.hex(0x182039))
+                }
+            } else {
+                monogram
+            }
+        }
+        .frame(width: 23, height: 23)
+        .accessibilityHidden(true)
+    }
+
+    private func glyph(_ icon: ProjectIconStore.Icon, fill: Color) -> some View {
+        let side = ProjectIconCore.glyphSide(for: icon.traits)
+        let shape = RoundedRectangle(cornerRadius: 7)
+        return Image(nsImage: icon.image).resizable().interpolation(.high)
+            .frame(width: side, height: side)
+            .frame(width: 23, height: 23)
+            .background { shape.fill(fill).overlay(shape.strokeBorder(line, lineWidth: 1)) }
+    }
+
+    private var monogram: some View {
+        let short = name.split(separator: "/").last.map(String.init) ?? name
+        let colors = ProjectIconCore.monogramPalette[ProjectIconCore.colorIndex(short)]
+        let tint = BarTheme.hex(dark ? colors.dark : colors.light)
+        let letters = ProjectIconCore.initials(name)
+        let shape = RoundedRectangle(cornerRadius: 7)
+        return Text(letters)
+            .font(.system(size: letters.count == 1 ? 12 : 10.5, weight: .semibold, design: .rounded))
+            .lineLimit(1).minimumScaleFactor(0.7)
+            .foregroundStyle(tint).frame(width: 23, height: 23)
+            .background {
+                shape.fill(card)
+                    .overlay(shape.fill(LinearGradient(colors: [tint.opacity(0.20), tint.opacity(0.08)],
+                                                       startPoint: .topLeading, endPoint: .bottomTrailing)))
+                    .overlay(shape.strokeBorder(tint.opacity(0.24), lineWidth: 1))
+            }
+    }
+}
+
 struct ProjectsPane: View {
     let availableHeight: CGFloat
     let fitAfterInteraction: () -> Void
@@ -434,7 +514,7 @@ struct ProjectsPane: View {
         return VStack(alignment: .leading, spacing: 0) {
             Button(action: toggle) {
                 HStack(spacing: 8) {
-                    repoMark(repository)
+                    projectMark(key: repository)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(important ? 2 : 1)
                         if let subtitle {
@@ -476,21 +556,12 @@ struct ProjectsPane: View {
         .background(isOpen ? ink.opacity(0.065) : .clear, in: RoundedRectangle(cornerRadius: 7))
     }
 
-    private func repoMark(_ repository: String) -> some View {
-        let style = repository.lowercased().utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 3 }
-        let tint = BarTheme.hex((dark ? [0xAEB4FF, 0x79D6F2, 0xB5D88E, 0xFFC281]
-                                     : [0x4B4FB3, 0x006785, 0x4D6E30, 0x924417])[style])
-        let symbol = ["mountain.2", "water.waves", "checkmark.shield", "sparkle"][style]
-        let shape = RoundedRectangle(cornerRadius: 7)
-        return Image(systemName: symbol).font(.system(size: 13, weight: .medium))
-            .foregroundStyle(tint).frame(width: 23, height: 23)
-            .background {
-                shape.fill(card)
-                    .overlay(shape.fill(LinearGradient(colors: [tint.opacity(0.20), tint.opacity(0.08)],
-                                                       startPoint: .topLeading, endPoint: .bottomTrailing)))
-                    .overlay(shape.strokeBorder(tint.opacity(0.24), lineWidth: 1))
-            }
-            .accessibilityHidden(true)
+    private func projectMark(key: String) -> some View {
+        ProjectMark(source: .key(key), name: key, dark: dark, card: card, line: line)
+    }
+
+    private func projectMark(_ project: VercelCore.Project) -> some View {
+        ProjectMark(source: .project(project.id), name: project.name, dark: dark, card: card, line: line)
     }
 
     private func badgeView(_ badge: ProjectBadge) -> some View {
@@ -1217,7 +1288,7 @@ private extension ProjectsPane {
             .joined(separator: ", ")
         return Button { openVercelRoute(.project(id: project.id)) } label: {
             HStack(spacing: 8) {
-                repoMark(project.name)
+                projectMark(project)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).font(.system(size: 12.5, weight: .semibold)).lineLimit(2)
                         .help(name == project.name ? "" : project.name)
@@ -1390,7 +1461,7 @@ private extension ProjectsPane {
         return VStack(alignment: .leading, spacing: 12) {
             vercelRateLimit(now: now)
             HStack(alignment: .top, spacing: 8) {
-                repoMark(project.name)
+                projectMark(project)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(project.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
                         .accessibilityAddTraits(.isHeader)

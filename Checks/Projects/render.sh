@@ -209,6 +209,36 @@ extension VercelTabStore {
 }
 SWIFT
     files=(${files:#Sources/Cala/VercelTabStore.swift} "$work/VercelTabStore.swift")
+
+    # Project icons: seeded links and images drawn in code. The store is never started, so it reads no cache
+    # folder and fetches nothing.
+    cp Sources/Cala/ProjectIconStore.swift "$work/ProjectIconStore.swift"
+    cat >> "$work/ProjectIconStore.swift" <<'SWIFT'
+
+extension ProjectIconStore {
+    /// Seeds links and images through the real normalization, without start(): no disk and no network.
+    func publishFixture(links: [ProjectIconCore.Link], images: [String: NSImage], directory: URL) {
+        Self.directoryOverride = directory
+        self.links = Dictionary(uniqueKeysWithValues: links.map { ($0.projectID, $0) })
+        entries.removeAll()
+        icons.removeAll()
+        for link in links {
+            guard let avatar = link.avatar, let source = images[link.projectID] else { continue }
+            if let normalized = Self.normalize(source), let image = NSImage(data: normalized.png) {
+                entries[link.projectID] = Entry(avatar: avatar, file: nil, traits: normalized.traits)
+                icons[link.projectID] = Icon(image: image, traits: normalized.traits)
+            } else {
+                // Rejected (blank): the row shows its initials, as after a real rejected fetch.
+                entries[link.projectID] = Entry(avatar: avatar, failures: 1, retryAt: .distantFuture)
+            }
+        }
+        revision += 1
+    }
+
+    var fixtureIdle: Bool { !started && tasks.isEmpty && preloadTask == nil && session == nil }
+}
+SWIFT
+    files=(${files:#Sources/Cala/ProjectIconStore.swift} "$work/ProjectIconStore.swift")
 fi
 
 # The harness never reads the real Keychain: in its copy of ProjectsKeychain.swift the token read and the save

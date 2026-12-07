@@ -56,6 +56,8 @@ enum VercelCore {
         let name: String?
         let plan: String?
         var projects: [Project]
+        /// The project list was read in full (not kept from an earlier read after a failure).
+        var complete = true
 
         var id: String { teamID ?? "personal" }
         var billingTeamID: String? { plan?.lowercased() == "pro" ? teamID : nil }
@@ -612,7 +614,7 @@ enum VercelCore {
 
     struct Project: Decodable, Identifiable, Sendable {
         private enum Key: String, CodingKey {
-            case id, name, framework, updatedAt, alias, targets, latestDeployments, link, customEnvironments
+            case id, name, framework, updatedAt, alias, targets, latestDeployments, link, customEnvironments, avatar
         }
 
         private struct Alias: Decodable, Sendable {
@@ -642,6 +644,10 @@ enum VercelCore {
         let productionBranch: String?
         /// nil when the list leaves the key out; [] when the project has none.
         let customEnvironments: [CustomEnvironment]?
+        /// The project's logo in Vercel, sanitized; nil when it has none.
+        let avatar: String?
+        /// "org/repo", lowercased, for a GitHub link; nil otherwise.
+        let repoID: String?
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Key.self)
@@ -650,6 +656,7 @@ enum VercelCore {
             name = fields.vercelString(.name) ?? id
             framework = fields.vercelString(.framework)
             updatedAt = fields.vercelDate(.updatedAt)
+            avatar = ProjectIconCore.avatarKey(try? fields.decodeIfPresent(String.self, forKey: .avatar))
 
             let production = (try? fields.decode(Targets.self, forKey: .targets))?.production
             let deploys = (try? fields.decode([Deployment].self, forKey: .latestDeployments)) ?? []
@@ -672,6 +679,7 @@ enum VercelCore {
                 : nil
             let link = try? fields.decode(Repository.self, forKey: .link)
             repoURL = link?.url
+            repoID = link?.repoID
             let productionBranch = link?.productionBranch ?? production?.branch
             self.productionBranch = productionBranch
             // A preview custom environment's domain is never a production domain, whatever its alias claims.
@@ -706,6 +714,8 @@ enum VercelCore {
     private struct Repository: Decodable {
         let url: URL?
         let productionBranch: String?
+        /// "owner/name", lowercased, for a GitHub link only.
+        let repoID: String?
 
         enum Key: String, CodingKey {
             case type, org, repo, repoOwner, projectName, projectNamespace, slug, repoUrl, url, productionBranch
@@ -717,6 +727,11 @@ enum VercelCore {
             let repo = fields.vercelString(.repo)
             let repoOwner = fields.vercelString(.repoOwner)
             productionBranch = fields.vercelString(.productionBranch)
+            if fields.vercelString(.type)?.lowercased() == "github", let owner = org ?? repoOwner, let repo {
+                repoID = "\(owner)/\(repo)".lowercased()
+            } else {
+                repoID = nil
+            }
 
             if let explicit = VercelCore.webURL(fields.vercelString(.repoUrl) ?? fields.vercelString(.url)) {
                 url = explicit

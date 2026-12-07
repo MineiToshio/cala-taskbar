@@ -105,6 +105,7 @@ final class ProjectsService: ObservableObject {
     func start(store: ConfigStore) {
         guard self.store == nil else { return }
         self.store = store
+        ProjectIconStore.shared.start()
         runID = UUID()
         display = Display()
         refresh()
@@ -117,6 +118,7 @@ final class ProjectsService: ObservableObject {
     }
 
     func stop() {
+        ProjectIconStore.shared.stop()
         vercelTab.reset(hasToken: false)
         display = Display()
         timer?.cancel()
@@ -333,6 +335,7 @@ final class ProjectsService: ObservableObject {
     private func publishTokenState(_ state: ProjectsTokenState, for provider: ProjectsProvider, tokenChanged: Bool = false) {
         if tokenStates[provider] != state { tokenStates[provider] = state }
         if provider == .vercel {
+            if tokenChanged || state == .missing { ProjectIconStore.shared.clearLinks() }
             if tokenChanged { vercelTab.reset(hasToken: state == .stored) }
             else { vercelTab.setTokenPresence(state == .stored) }
         }
@@ -426,17 +429,34 @@ final class ProjectsService: ObservableObject {
 
     private func applyVercel(_ result: ProjectsFetch.Remote<ProjectDeployment>) {
         if let data = result.data {
+            ProjectIconStore.shared.update(links: data.iconLinks.values.flatMap { $0 },
+                                           completeTeams: Self.iconTeams(data))
             let now = Date()
             let reconciled = deploymentTimes.reconcile(data, now: now)
             deployments = reconciled.merging(previous: deployments)
             pendingDeployAlerts += deployAlerts.update(reconciled, now: now)
         } else if result.status.clearsData {
+            ProjectIconStore.shared.clearLinks()
             deployments.removeAll()
             pendingDeployAlerts.removeAll()
             deployAlerts = ProjectsDeployAlertHistory()
             deploymentTimes = ProjectsDeploymentTimes()
         }
         record(result.status, for: .vercel)
+    }
+
+    /// The teams a Vercel read listed in full. The personal scope stands for "" and for its links' own teams.
+    private static func iconTeams(_ data: ProjectsScopes<ProjectDeployment>) -> Set<String> {
+        var teams = Set<String>()
+        for (scope, links) in data.iconLinks {
+            if scope == "personal" {
+                teams.insert("")
+                teams.formUnion(links.compactMap(\.teamID))
+            } else {
+                teams.insert(scope)
+            }
+        }
+        return teams
     }
 
     private func applySentry(_ result: ProjectsFetch.Remote<ProjectSentry>) {
@@ -775,6 +795,7 @@ enum ProjectsFetch {
             for await (scope, read) in group {
                 result.outcomes[scope] = read.outcome
                 result.completeProjects[scope.id] = read.completeProjects
+                if read.complete { result.iconLinks[scope.id] = read.links }
             }
             return result
         }
@@ -797,7 +818,7 @@ enum ProjectsFetch {
         let observedLinks = Dictionary(grouping: head, by: \.projectID).mapValues { Set($0.compactMap(\.repository)) }
         let ready = Dictionary(grouping: head.filter { $0.preview && $0.state == .ready && $0.siteURL != nil }, by: \.projectID)
         let now = Date()
-        return await ProjectsCore.vercelProjectDeployments(recent: head, directory: Set(directory.keys), supplement: { project, items in
+        var read = await ProjectsCore.vercelProjectDeployments(recent: head, directory: Set(directory.keys), supplement: { project, items in
             var result = ProjectsCore.VercelSupplement()
             if let attempt = ProjectsCore.productionAttempt(items), attempt.state == .failed, attempt.finishedAt == nil,
                attempt.createdAt >= now.addingTimeInterval(-ProjectsCore.deploymentTimingWindow), let id = attempt.deploymentID {
@@ -843,6 +864,10 @@ enum ProjectsFetch {
             for index in attempts.indices { attempts[index].publishedID = directory[project]?.publishedID }
             return attempts
         }
+        // The project list was read in full (it throws otherwise), so its links are complete.
+        read.links = directory.values.map { $0.iconLink(team: team) }
+        read.complete = true
+        return read
     }
 
     private static func vercelProjects(scope: [URLQueryItem], token: String) async throws -> [String: ProjectsCore.VercelProjects.Project] {

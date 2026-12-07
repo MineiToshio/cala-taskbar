@@ -62,6 +62,9 @@ enum ProjectsSnapshots {
         let full = fixture(now: now)
         var reduced = full
         reduced.projects = Array(full.projects.prefix(4))
+        #if !PROJECTS_BEFORE
+        try publishIconFixture(now: now)
+        #endif
         ProjectsService.shared.publishFixture(full, now: now)
         let flyout = FlyoutController(model: model) { _, _, _ in }
         defer { flyout.stop() }
@@ -176,33 +179,9 @@ enum ProjectsSnapshots {
     private static func captureVercel(model: TaskbarModel, now: Date, output: URL) throws {
         let decoder = JSONDecoder()
         func ms(_ minutes: Double) -> Int64 { Int64(now.addingTimeInterval(-minutes * 60).timeIntervalSince1970 * 1_000) }
-        let projects = try decoder.decode(VercelCore.Page<VercelCore.Project>.self, from: Data("""
-        [
-          {"id":"prj_cala","name":"cala-web","framework":"nextjs","updatedAt":\(ms(6)),
-           "alias":[{"domain":"cala.example.com","environment":"production","redirect":"www.cala.example.com"},
-                    {"domain":"www.cala.example.com","environment":"production"},
-                    {"domain":"estado.cala.example.com","environment":"production"},
-                    {"domain":"cala-web.vercel.app","environment":"production"},
-                    {"domain":"cala-web-equipo-cala.vercel.app","environment":"production"},
-                    {"domain":"cala-web-git-main-equipo-cala.vercel.app","environment":"production"}],
-           "link":{"type":"github","org":"fixture","repo":"cala","productionBranch":"main"},
-           "customEnvironments":[{"id":"env_staging","slug":"staging","type":"preview","createdAt":\(ms(900)),"updatedAt":\(ms(60))}],
-           "targets":{"production":{"id":"live","target":"production","readyState":"READY","createdAt":\(ms(6))}},
-           "latestDeployments":[{"id":"pre","readyState":"ERROR","createdAt":\(ms(2))}]},
-          {"id":"prj_api","name":"cala-api","framework":"hono","updatedAt":\(ms(25)),
-           "alias":[{"domain":"api.cala.example.com","environment":"production"}],
-           "latestDeployments":[{"id":"api","target":"production","readyState":"ERROR","createdAt":\(ms(25))}]},
-          {"id":"prj_portal","name":"portal-de-clientes-y-proveedores-internacionales","framework":"remix",
-           "alias":[{"domain":"portal-de-clientes-y-proveedores.example.com","environment":"production"}],
-           "latestDeployments":[{"id":"portal","target":"production","readyState":"BUILDING","createdAt":\(ms(2))}]},
-          {"id":"prj_lab","name":"experimentos","framework":"vite",
-           "alias":[{"domain":"experimentos-laboratorio.vercel.app","environment":"production"},
-                    {"domain":"experimentos.vercel.app","environment":"production"}],
-           "latestDeployments":[{"id":"lab","target":"production","readyState":"READY","createdAt":\(ms(3 * 24 * 60))}]},
-          {"id":"prj_docs","name":"documentacion","framework":"astro",
-           "latestDeployments":[{"id":"docs","target":null,"readyState":"READY","createdAt":\(ms(60))}]}
-        ]
-        """.utf8)).items
+        let (projects, directory) = try vercelDirectoryFixture(now: now)
+        let account = directory.account
+        let groups = directory.groups
         let deployments = try decoder.decode(VercelCore.Page<VercelCore.Deployment>.self, from: Data("""
         {"deployments":[
             {"uid":"pre","readyState":"ERROR","created":\(ms(2)),"url":"cala-web-k2j3.vercel.app",
@@ -222,14 +201,6 @@ enum ProjectsSnapshots {
         ]}
         """.utf8)).items
         precondition(deployments.count == 6, "The cala-web fixture has six deployments")
-        let account = VercelCore.Account(id: "fixture", username: "sergio", defaultTeamId: "team_cala")
-        let groups = [
-            VercelCore.Group(teamID: "team_cala", slug: "equipo-cala", name: "Equipo Cala", plan: "pro",
-                             projects: Array(projects[0...2])),
-            VercelCore.Group(teamID: "team_lab", slug: "laboratorio", name: "Laboratorio", plan: "pro", projects: [projects[3]]),
-            VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [projects[4]])
-        ]
-        let directory = VercelCore.Directory(account: account, groups: groups)
         let calaUsage = try vercelBillingFixture(now: now, charges: [
             ("Fast Data Transfer", "11.63", "465.5", "GB"), ("Edge Requests", "5.18", "25330000", "requests"),
             ("Fluid Active CPU", "3.36", "37.3", "hours"), ("Image Optimization", "2.34", "12000", "requests"),
@@ -284,6 +255,16 @@ enum ProjectsSnapshots {
             try vercelCapture(step)
         }
         try vercelCapture("14-vercel-lista")
+        // The fixture's "snow" theme is always light; the System theme follows the panel's appearance.
+        func appearance(_ name: NSAppearance.Name) {
+            ConfigStore.shared.config.theme = name == .darkAqua ? "system" : "snow"
+            flyout.panel.appearance = NSAppearance(named: name)
+            let settle = ProcessInfo.processInfo.systemUptime + 0.3
+            while ProcessInfo.processInfo.systemUptime < settle { RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+        }
+        appearance(.darkAqua)
+        try vercelCapture("14b-vercel-lista-oscuro")
+        appearance(.aqua)
         try navigate(.usage(teamID: "team_cala"), "15-vercel-uso")
         try navigate(.project(id: "prj_cala"), "16-vercel-proyecto")
         guard let toggleDomains = rowActions["domains|prj_cala"] else { throw SnapshotError("Missing Vercel domains action") }
@@ -425,6 +406,119 @@ enum ProjectsSnapshots {
         }
         precondition(frames.allSatisfy { $0.width == 380 }, "Every later Vercel screen must stay 380 pt wide")
         flyout.hide()
+    }
+
+    /// The Vercel fixture's projects in their teams. Every project but `prj_portal` has a logo in Vercel.
+    private static func vercelDirectoryFixture(now: Date) throws -> ([VercelCore.Project], VercelCore.Directory) {
+        func ms(_ minutes: Double) -> Int64 { Int64(now.addingTimeInterval(-minutes * 60).timeIntervalSince1970 * 1_000) }
+        let projects = try JSONDecoder().decode(VercelCore.Page<VercelCore.Project>.self, from: Data("""
+        [
+          {"id":"prj_cala","name":"cala-web","framework":"nextjs","avatar":"9f2c4e1a7b3d5f60812a4c6e8b0d2f4a6c8e0b1d","updatedAt":\(ms(6)),
+           "alias":[{"domain":"cala.example.com","environment":"production","redirect":"www.cala.example.com"},
+                    {"domain":"www.cala.example.com","environment":"production"},
+                    {"domain":"estado.cala.example.com","environment":"production"},
+                    {"domain":"cala-web.vercel.app","environment":"production"},
+                    {"domain":"cala-web-equipo-cala.vercel.app","environment":"production"},
+                    {"domain":"cala-web-git-main-equipo-cala.vercel.app","environment":"production"}],
+           "link":{"type":"github","org":"fixture","repo":"cala","productionBranch":"main"},
+           "customEnvironments":[{"id":"env_staging","slug":"staging","type":"preview","createdAt":\(ms(900)),"updatedAt":\(ms(60))}],
+           "targets":{"production":{"id":"live","target":"production","readyState":"READY","createdAt":\(ms(6))}},
+           "latestDeployments":[{"id":"pre","readyState":"ERROR","createdAt":\(ms(2))}]},
+          {"id":"prj_api","name":"cala-api","framework":"hono","avatar":"1b3d5f7092a4c6e8f0b2d4f6a8c0e2b4d6f8a0c2","updatedAt":\(ms(25)),
+           "alias":[{"domain":"api.cala.example.com","environment":"production"}],
+           "latestDeployments":[{"id":"api","target":"production","readyState":"ERROR","createdAt":\(ms(25))}]},
+          {"id":"prj_portal","name":"portal-de-clientes-y-proveedores-internacionales","framework":"remix",
+           "alias":[{"domain":"portal-de-clientes-y-proveedores.example.com","environment":"production"}],
+           "latestDeployments":[{"id":"portal","target":"production","readyState":"BUILDING","createdAt":\(ms(2))}]},
+          {"id":"prj_lab","name":"experimentos","framework":"vite","avatar":"2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c",
+           "alias":[{"domain":"experimentos-laboratorio.vercel.app","environment":"production"},
+                    {"domain":"experimentos.vercel.app","environment":"production"}],
+           "latestDeployments":[{"id":"lab","target":"production","readyState":"READY","createdAt":\(ms(3 * 24 * 60))}]},
+          {"id":"prj_docs","name":"documentacion","framework":"astro","avatar":"3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f",
+           "latestDeployments":[{"id":"docs","target":null,"readyState":"READY","createdAt":\(ms(60))}]}
+        ]
+        """.utf8)).items
+        let account = VercelCore.Account(id: "fixture", username: "sergio", defaultTeamId: "team_cala")
+        let groups = [
+            VercelCore.Group(teamID: "team_cala", slug: "equipo-cala", name: "Equipo Cala", plan: "pro",
+                             projects: Array(projects[0...2])),
+            VercelCore.Group(teamID: "team_lab", slug: "laboratorio", name: "Laboratorio", plan: "pro", projects: [projects[3]]),
+            VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [projects[4]])
+        ]
+        let directory = VercelCore.Directory(account: account, groups: groups)
+        return (projects, directory)
+    }
+
+    /// Logos drawn in code (no files, no network), seeded through the store's real normalization.
+    private static func publishIconFixture(now: Date) throws {
+        let (_, directory) = try vercelDirectoryFixture(now: now)
+        func bitmap(_ side: Int, _ draw: (NSRect) -> Void) -> NSImage {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
+                                       samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                       bytesPerRow: side * 4, bitsPerPixel: 32)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSGraphicsContext.current?.cgContext.clear(CGRect(x: 0, y: 0, width: side, height: side))
+            draw(NSRect(x: 0, y: 0, width: side, height: side))
+            NSGraphicsContext.restoreGraphicsState()
+            let image = NSImage(size: NSSize(width: side, height: side))
+            image.addRepresentation(rep)
+            return image
+        }
+        // An app icon: an opaque green rounded square with a white "C".
+        let full = bitmap(64) { rect in
+            NSColor(red: 0x0B / 255.0, green: 0x7A / 255.0, blue: 0x55 / 255.0, alpha: 1).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 14, yRadius: 14).fill()
+            let ring = NSBezierPath()
+            ring.appendArc(withCenter: NSPoint(x: 32, y: 32), radius: 15, startAngle: 40, endAngle: 320)
+            ring.lineWidth = 8
+            ring.lineCapStyle = .round
+            NSColor.white.setStroke()
+            ring.stroke()
+        }
+        // A black triangle on a transparent background.
+        let glyph = bitmap(64) { _ in
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: 32, y: 54))
+            path.line(to: NSPoint(x: 56, y: 12))
+            path.line(to: NSPoint(x: 8, y: 12))
+            path.close()
+            NSColor.black.setFill()
+            path.fill()
+        }
+        // A 16 px favicon: a two-colour checker.
+        let tiny = bitmap(16) { _ in
+            for y in 0..<4 {
+                for x in 0..<4 {
+                    ((x + y).isMultiple(of: 2) ? NSColor(red: 0.44, green: 0.22, blue: 0.65, alpha: 1)
+                                               : NSColor(red: 0.98, green: 0.62, blue: 0.2, alpha: 1)).setFill()
+                    NSRect(x: x * 4, y: y * 4, width: 4, height: 4).fill()
+                }
+            }
+        }
+        let blank = bitmap(64) { _ in }
+        let images = ["prj_cala": full, "prj_api": glyph, "prj_lab": tiny, "prj_docs": blank]
+        let links = VercelTabStore.iconLinks(directory)
+        precondition(links.first { $0.projectID == "prj_portal" }?.avatar == nil
+                     && links.filter { $0.avatar != nil }.count == 4, "Four fixture projects have a Vercel logo")
+        guard let support = ProcessInfo.processInfo.environment["CALA_PROJECTS_CHECK_SUPPORT"] else {
+            throw SnapshotError("Missing CALA_PROJECTS_CHECK_SUPPORT")
+        }
+        let store = ProjectIconStore.shared
+        store.publishFixture(links: links, images: images,
+                             directory: URL(fileURLWithPath: support, isDirectory: true).appendingPathComponent("ProjectIcons"))
+        guard let fullIcon = store.mark(projectID: "prj_cala"), let glyphIcon = store.mark(projectID: "prj_api"),
+              let tinyIcon = store.mark(projectID: "prj_lab") else { throw SnapshotError("A fixture logo was rejected") }
+        precondition(ProjectIconCore.plate(for: fullIcon.traits, dark: false) == .fullBleed, "full fills the tile")
+        precondition(ProjectIconCore.plate(for: glyphIcon.traits, dark: false) == .neutral
+                     && ProjectIconCore.plate(for: glyphIcon.traits, dark: true) == .light, "glyph sits on a plate")
+        precondition(ProjectIconCore.plate(for: tinyIcon.traits, dark: false) == .neutral
+                     && ProjectIconCore.glyphSide(for: tinyIcon.traits) == 16, "tiny is drawn at 16 pt")
+        precondition(store.mark(projectID: "prj_docs") == nil && store.mark(projectID: "prj_portal") == nil,
+                     "A blank logo and a project without one show initials")
+        precondition(store.mark(forKey: "fixture/cala")?.traits == fullIcon.traits && store.mark(forKey: "fixture/ventas") == nil,
+                     "fixture/cala resolves through prj_cala; other repos show initials")
+        precondition(store.fixtureIdle, "The icon store must stay idle in the fixture")
     }
 
     private static func waitForChange(_ step: String, from height: CGFloat?) throws {
@@ -585,6 +679,9 @@ enum ProjectsSnapshots {
     }
 
     private static func write(_ name: String, flyout: FlyoutController, output: URL) throws {
+        #if !PROJECTS_BEFORE
+        precondition(ProjectIconStore.shared.fixtureIdle, "\(name): the icon store started")
+        #endif
         let host = flyout.projectsHost
         host.layoutSubtreeIfNeeded()
         guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CocoaError(.fileWriteUnknown) }

@@ -80,6 +80,7 @@ final class VercelTabStore: ObservableObject {
                     retainBilling(for: [])
                 }
                 directory = value
+                ProjectIconStore.shared.update(links: Self.iconLinks(value), completeTeams: Self.iconTeams(value))
                 directoryProblem = issue
                 updatedAt = Date()
                 let visibleIDs = Set(value.groups.flatMap(\.projects).map(\.id))
@@ -113,6 +114,21 @@ final class VercelTabStore: ObservableObject {
                 loadDetail(project, teamID: group.teamID, plan: group.plan, force: true)
             }
         }
+    }
+
+    /// Every project of the directory, as the icon store sees it.
+    static func iconLinks(_ directory: VercelCore.Directory) -> [ProjectIconCore.Link] {
+        directory.groups.flatMap { group in
+            group.projects.map { project in
+                ProjectIconCore.Link(projectID: project.id, teamID: group.teamID ?? directory.account.defaultTeamId,
+                                     name: project.name, repoID: project.repoID, avatar: project.avatar)
+            }
+        }
+    }
+
+    /// The teams whose project list was read in full ("" stands for a group without a team).
+    static func iconTeams(_ directory: VercelCore.Directory) -> Set<String> {
+        Set(directory.groups.filter(\.complete).map { $0.teamID ?? directory.account.defaultTeamId ?? "" })
     }
 
     /// A token that must be pasted again hides the tab right away (after this task has recorded its result).
@@ -254,19 +270,22 @@ extension ProjectsFetch {
             }
 
             let items: [VercelCore.Project]
+            var complete = true
             do {
                 items = try await vercelPages("/v10/projects", cursorKey: "from", teamID: team?.id, token: token,
                                               allowNoDefault: team == nil)
             } catch {
                 let problem = try vercelScopeProblem(error)
                 issue = problem
+                complete = false
                 items = problem.invalidatesScope ? [] : old?.projects ?? []
             }
             let unique = items.filter { projectIDs.insert($0.id).inserted }
             if team != nil || !unique.isEmpty || scopes.isEmpty {
                 groups.append(.init(teamID: team?.id, slug: info?.slug ?? team?.slug ?? old?.slug,
                                     name: info?.name ?? team?.name ?? old?.name,
-                                    plan: info?.billing?.plan ?? team?.billing?.plan ?? old?.plan, projects: unique))
+                                    plan: info?.billing?.plan ?? team?.billing?.plan ?? old?.plan, projects: unique,
+                                    complete: complete))
             }
         }
         return (VercelCore.Directory(account: account, groups: groups), issue)
