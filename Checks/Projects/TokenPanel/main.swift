@@ -1,0 +1,66 @@
+import Foundation
+
+func expect(_ name: String, _ condition: @autoclosure () -> Bool) {
+    if condition() { print("PASS \(name)") } else { print("FAIL \(name)"); exit(1) }
+}
+
+typealias Panel = ProjectsTokenPanel
+
+func resolve(_ token: ProjectsTokenState?, _ connection: ProjectsConnection,
+             test: ProjectsTokenTestRecord? = nil, editing: Bool = false) -> Panel {
+    Panel.resolve(token: token, connection: connection, lastTest: test, editing: editing)
+}
+
+func expectPanel(_ name: String, _ actual: Panel, _ mode: Panel.Mode, _ status: Panel.Status) {
+    expect(name, actual.mode == mode && actual.status == status)
+}
+
+expectPanel("token panel: missing token shows the field", resolve(.missing, .disconnected), .entry, .missing)
+expectPanel("token panel: re-paste beats a connected tray", resolve(.needsRepaste, .connected), .entry, .repaste)
+expectPanel("token panel: stored and connected is a summary", resolve(.stored, .connected), .summary, .connected)
+expectPanel("token panel: editing a connected token is the change mode", resolve(.stored, .connected, editing: true), .change, .connected)
+expectPanel("token panel: an invalid token needs the field even when editing",
+            resolve(.stored, .failed(.invalidToken), editing: true), .entry, .rejected(.invalidToken))
+expectPanel("token panel: Sentry without organizations is rejected",
+            resolve(.stored, .failed(.sentryNoOrganizations)), .entry, .rejected(.sentryNoOrganizations))
+expectPanel("token panel: offline keeps the token and is not verified",
+            resolve(.stored, .failed(.offline)), .summary, .unverified(.offline))
+expectPanel("token panel: Keychain restart with a saved token", resolve(.stored, .failed(.keychainRestart)),
+            .summary, .keychain(.keychainRestart, tokenKnown: true))
+expectPanel("token panel: Keychain error with unknown presence claims no token",
+            resolve(nil, .failed(.keychain)), .summary, .keychain(.keychain, tokenKnown: false))
+expectPanel("token panel: partial connection", resolve(.stored, .partial([ProjectsScope(id: "team", label: "Team"): .accessDenied])), .summary, .partial)
+expectPanel("token panel: checking", resolve(.stored, .checking), .summary, .checking)
+expectPanel("token panel: stored and disconnected is saved, not checking", resolve(.stored, .disconnected), .summary, .saved)
+expectPanel("token panel: no token and disconnected is missing", resolve(nil, .disconnected), .entry, .missing)
+expectPanel("token panel: unknown presence and connected is connected", resolve(nil, .connected), .summary, .connected)
+
+let offline = ProjectsTokenTestRecord(result: .passed, against: .failed(.network))
+expectPanel("token panel: a passed test against the same connection wins",
+            resolve(.stored, .failed(.network), test: offline), .summary, .connected)
+expectPanel("token panel: a newer connection beats an older test",
+            resolve(.stored, .failed(.invalidToken), test: offline), .entry, .rejected(.invalidToken))
+let denied = ProjectsTokenTestRecord(result: .failed(.accessDenied), against: .connected)
+expectPanel("token panel: a failed test against the same connection beats connected",
+            resolve(.stored, .connected, test: denied), .entry, .rejected(.accessDenied))
+expectPanel("token panel: a stale failed test is ignored",
+            resolve(.stored, .partial([:]), test: denied), .summary, .partial)
+expectPanel("token panel: a failed offline test is not verified",
+            resolve(.stored, .connected, test: ProjectsTokenTestRecord(result: .failed(.offline), against: .connected)),
+            .summary, .unverified(.offline))
+expectPanel("token panel: a test cannot override a missing token",
+            resolve(.missing, .connected, test: ProjectsTokenTestRecord(result: .passed, against: .connected)), .entry, .missing)
+
+expectPanel("token panel: unreadable token must be pasted again", Panel.classify(.unreadableToken, token: .stored), .entry, .repaste)
+expectPanel("token panel: no stored token is missing", Panel.classify(.noStoredToken, token: nil), .entry, .missing)
+expectPanel("token panel: a check already running is checking", Panel.classify(.tokenCheckInProgress, token: .stored), .summary, .checking)
+expectPanel("token panel: a project token is rejected", Panel.classify(.vercelProjectToken, token: .stored), .entry, .rejected(.vercelProjectToken))
+expectPanel("token panel: a rate limit is not verified", Panel.classify(.rateLimited(nil), token: .stored), .summary, .unverified(.rateLimited(nil)))
+
+let five = Panel.scopes(["a", "b", "c", "d", "e"])
+expect("token panel: five scopes show three and hide two", five.shown == ["a", "b", "c"] && five.hidden == 2)
+let none = Panel.scopes([])
+expect("token panel: no scopes", none.shown.isEmpty && none.hidden == 0)
+let two = Panel.scopes(["a", "b"])
+expect("token panel: two scopes are all shown", two.shown == ["a", "b"] && two.hidden == 0)
+print("token panel checks passed")

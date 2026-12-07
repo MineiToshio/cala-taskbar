@@ -143,213 +143,225 @@ struct ProjectsTokenSettings: View {
     let provider: ProjectsProvider
     @ObservedObject private var service = ProjectsService.shared
     @Environment(\.settingsSnapshot) private var snapshot
-    @State private var token = ""
-    @State private var submitting = false
-    @State private var testing = false
+    @State private var draft = ""
+    @State private var editing = false
+    @State private var activity = ProjectsTokenCard.Activity.idle
     @State private var guideExpanded = false
-    @State private var result: Result<ProjectsTokenIdentity, ProjectsProblem>?
-    @State private var storageError: String?
+    @State private var lastTest: ProjectsTokenTestRecord?
+    @State private var identity: ProjectsTokenIdentity?
+    @State private var notice: ProjectsTokenCard.Notice?
+    @State private var confirmRemove = false
     @State private var resultID = UUID()
-    @FocusState private var fieldFocused: Bool
+
+    init(provider: ProjectsProvider) {
+        self.provider = provider
+        _identity = State(initialValue: MainActor.assumeIsolated { ProjectsTokenIdentityMemo.identities[provider] })
+    }
+
+    /// What can change the answer to "should the identity be looked up now".
+    private struct AutoKey: Equatable {
+        let token: ProjectsTokenState?
+        let connection: ProjectsConnection
+        let checking: Bool
+    }
 
     var body: some View {
         Card {
-            VStack(alignment: .leading, spacing: 12) {
-                if needsRepaste {
-                    Label(ProjectsProblem.repasteText, systemImage: "key.fill")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text(connection.settingsText(for: provider))
-                        .font(.system(size: 13, weight: .medium))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                HStack {
-                    SecureField(tx("\(provider.name) token", "Token de \(provider.name)"), text: draftBinding)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($fieldFocused)
-                        .disabled(saving)
-                        .onSubmit { if canSave { update(token) } }
-                    Button(tx("Save and test", "Guardar y probar")) { update(token) }
-                        .settingsPointer()
-                        .disabled(!canSave)
-                }
-                HStack {
-                    if !draft.isEmpty || hasStoredToken || testing {
-                        Button(action: test) {
-                            HStack(spacing: 5) {
-                                if testing { ProgressView().controlSize(.small) }
-                                Text(testing ? tx("Testing…", "Probando…") : tx("Test connection", "Probar conexión"))
-                            }
-                        }
-                        .settingsPointer()
-                        .disabled(busy)
-                    }
-                    if hasStoredToken || needsRepaste {
-                        Button(tx("Remove", "Quitar")) { update(nil) }
-                            .settingsPointer()
-                            .disabled(busy)
-                    }
-                    if saving { ProgressView().controlSize(.small) }
-                }
-                if let result { resultLine(result) }
-                if let storageError {
-                    Label(storageError, systemImage: "exclamationmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Button {
-                    guideExpanded.toggle()
-                } label: {
-                    Label(tx("How to create a token", "Cómo crear el token"),
-                          systemImage: guideExpanded ? "chevron.down" : "chevron.right")
-                }
-                .buttonStyle(.plain)
-                .settingsPointer()
-                .accessibilityValue(guideExpanded ? tx("Expanded", "Expandido") : tx("Collapsed", "Contraído"))
-
-                if guideExpanded {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Link("1. " + tokenLinkText, destination: tokenURL).settingsPointer()
-                        if provider == .sentry {
-                            Text(tx("Use a personal token. Organization tokens don't work in Cala.",
-                                    "Usa un personal token. Los organization tokens no funcionan en Cala."))
-                                .foregroundStyle(.secondary)
-                        }
-                        ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                            Text("\(index + 2). \(step)").fixedSize(horizontal: false, vertical: true)
-                        }
-                        if provider == .vercel {
-                            Text(tx("Vercel access tokens have no read-only option. Cala only reads data and stores the token in Keychain.",
-                                    "Vercel no ofrece tokens de solo lectura. Cala solo lee datos y guarda el token en el Llavero."))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .font(.system(size: 12))
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
+            ProjectsTokenCard(provider: provider, panel: panel, connection: connection, identity: identity,
+                              checking: service.checkingTokens.contains(provider) && activity != .testing,
+                              activity: activity, notice: notice, draft: $draft, guideExpanded: $guideExpanded,
+                              test: test, save: save,
+                              beginChange: beginChange, cancelChange: cancelChange,
+                              remove: { confirmRemove = true })
+        }
+        .confirmationDialog(tx("Remove the \(provider.name) token?", "¿Quitar el token de \(provider.name)?"),
+                            isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button(tx("Remove token", "Quitar token"), role: .destructive, action: remove)
+            Button(tx("Cancel", "Cancelar"), role: .cancel) {}
+        } message: {
+            Text(tx("Cala will stop reading \(provider.name) until you add a token again.",
+                    "Cala dejará de leer \(provider.name) hasta que vuelvas a añadir un token."))
         }
         .task {
             guard snapshot == nil else { return }
             await service.loadStoredTokenPresence(provider)
             guard !Task.isCancelled else { return }
-            if needsRepaste { fieldFocused = true }
             service.checkTokenSettings(provider)
         }
-        .onChange(of: needsRepaste) { _, repaste in
-            if repaste { fieldFocused = true }
+        .task(id: AutoKey(token: service.tokenStates[provider], connection: connection,
+                          checking: service.checkingTokens.contains(provider))) {
+            autoIdentity()
+        }
+        .onChange(of: service.tokenStates[provider]) { _, state in
+            if state == .missing || state == .needsRepaste {
+                editing = false
+                identity = nil
+                lastTest = nil
+            }
+        }
+        .onChange(of: panel.mode) { _, mode in
+            if mode == .entry { editing = false }
         }
         .onDisappear { clearResult() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             if let window = notification.object as? NSWindow, window === SettingsWindowController.shared.window {
                 clearResult()
+                editing = false
+                draft = ""
             }
-        }
-    }
-
-    private var steps: [String] {
-        switch provider {
-        case .vercel:
-            [
-                tx("Name the token Cala.", "Ponle Cala como nombre al token."),
-                tx("Under Scope, select Full Account (recommended).",
-                   "En Scope, selecciona Full Account (recomendado)."),
-                tx("Choose an expiry, then click Create.", "Elige cuándo caduca el token y pulsa Create."),
-                tx("Copy the token and paste it here. Vercel shows it only once.",
-                   "Copia el token y pégalo aquí. Vercel lo muestra una sola vez.")
-            ]
-        case .sentry:
-            [
-                tx("In Name, enter Cala.", "En Name, escribe Cala."),
-                tx("In Permissions, set Organization and Issue & Event to Read. Leave everything else at No Access. The preview should show org:read and event:read.",
-                   "En Permissions, pon Organization e Issue & Event en Read. Deja el resto en No Access. La vista previa debe mostrar org:read y event:read."),
-                tx("Click Create Token, copy the token and paste it here.",
-                   "Pulsa Create Token, copia el token y pégalo aquí.")
-            ]
-        }
-    }
-
-    private var tokenLinkText: String {
-        switch provider {
-        case .vercel: tx("Open the token creation page", "Entra a la página de creación de tokens")
-        case .sentry: tx("Open the personal token creation page", "Entra a la página de creación de un personal token")
-        }
-    }
-
-    private var tokenURL: URL {
-        switch provider {
-        case .vercel: URL(string: "https://vercel.com/account/settings/tokens")!
-        case .sentry: URL(string: "https://sentry.io/settings/account/api/auth-tokens/new-token/")!
         }
     }
 
     private var connection: ProjectsConnection { service.settingsConnection(provider) }
-    private var saving: Bool { submitting || service.changingTokens.contains(provider) }
-    private var hasStoredToken: Bool { service.hasToken(provider) }
-    private var needsRepaste: Bool { service.tokenStates[provider] == .needsRepaste }
-    private var busy: Bool { saving || testing || service.checkingTokens.contains(provider) }
-    private var draft: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var canSave: Bool { !busy && !draft.isEmpty }
 
-    private var draftBinding: Binding<String> {
-        Binding(get: { token }, set: { value in
-            guard token != value else { return }
-            token = value
-            clearResult()
-        })
+    private var panel: ProjectsTokenPanel {
+        .resolve(token: service.tokenStates[provider], connection: connection, lastTest: lastTest, editing: editing)
     }
 
+    private var draftValue: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var serviceBusy: Bool { service.checkingTokens.contains(provider) || service.changingTokens.contains(provider) }
+
     private func clearResult() {
-        result = nil
-        storageError = nil
+        notice = nil
         resultID = UUID()
     }
 
+    private func remember(_ value: ProjectsTokenIdentity) {
+        ProjectsTokenIdentityMemo.identities[provider] = value
+        identity = value
+    }
+
+    private func forgetIdentity() {
+        ProjectsTokenIdentityMemo.identities.removeValue(forKey: provider)
+        identity = nil
+    }
+
+    private func beginChange() {
+        guard activity == .idle else { return }
+        clearResult()
+        draft = ""
+        editing = true
+    }
+
+    private func cancelChange() {
+        guard activity != .saving else { return }
+        clearResult()
+        draft = ""
+        editing = false
+    }
+
+    /// Tests the saved token. A rejection sends the card back to the field.
     private func test() {
-        guard !busy, !draft.isEmpty || hasStoredToken else { return }
-        let value = draft.isEmpty ? nil : draft
+        guard activity == .idle else { return }
+        guard !serviceBusy else {
+            notice = .busy
+            return
+        }
         clearResult()
         let id = resultID
-        testing = true
+        activity = .testing
         Task {
-            defer { testing = false }
+            defer { activity = .idle }
             do {
-                let identity = try await service.testToken(value, for: provider)
-                if resultID == id, let identity { result = .success(identity) }
+                guard let found = try await service.testToken(nil, for: provider) else {
+                    if resultID == id { notice = .busy }
+                    return
+                }
+                remember(found)
+                lastTest = ProjectsTokenTestRecord(result: .passed, against: connection)
+                if resultID == id { notice = .works }
             } catch {
-                if resultID == id { result = .failure(ProjectsProblem(error)) }
+                let problem = ProjectsProblem(error)
+                lastTest = ProjectsTokenTestRecord(result: .failed(problem), against: connection)
+                if problem.isTokenRejection {
+                    forgetIdentity()
+                    guideExpanded = true
+                }
             }
         }
     }
 
-    private func update(_ value: String?) {
-        guard !busy else { return }
-        submitting = true
+    /// Checks the new token first and saves it only if it passes; a failure leaves the saved token alone.
+    private func save() {
+        let value = draftValue
+        guard activity == .idle, !serviceBusy, !value.isEmpty else { return }
         clearResult()
         let id = resultID
+        activity = .saving
         Task {
-            defer { submitting = false }
+            defer { activity = .idle }
             do {
-                let identity = try await service.save(value, for: provider)
-                token = ""
-                if resultID == id, let identity { result = .success(identity) }
+                let found = try await service.save(value, for: provider)
+                draft = ""
+                editing = false
+                if let found { remember(found) }
+                lastTest = ProjectsTokenTestRecord(result: .passed, against: connection)
+                if resultID == id { notice = .savedWorks }
             } catch {
                 guard resultID == id else { return }
                 let issue = ProjectsProblem(error)
-                if issue == .keychain {
-                    storageError = storageFailure(removing: value == nil)
+                switch issue {
+                case .keychain: notice = .storage(storageFailure(removing: false))
+                case .keychainRestart, .keychainUnverified: notice = .storage(issue.text)
+                case .tokenCheckInProgress: notice = .busy
+                default:
+                    notice = .draftFailure(issue)
+                    if issue.isTokenRejection { guideExpanded = true }
+                }
+            }
+        }
+    }
+
+    private func remove() {
+        guard activity == .idle, !serviceBusy else { return }
+        clearResult()
+        let id = resultID
+        activity = .saving
+        Task {
+            defer { activity = .idle }
+            do {
+                _ = try await service.save(nil, for: provider)
+                forgetIdentity()
+                lastTest = nil
+                draft = ""
+                editing = false
+            } catch {
+                guard resultID == id else { return }
+                let issue = ProjectsProblem(error)
+                switch issue {
+                case .keychain: notice = .storage(storageFailure(removing: true))
+                case .tokenCheckInProgress: notice = .busy
+                default: notice = .storage(issue.text)
+                }
+            }
+        }
+    }
+
+    /// Looks up who the saved token belongs to, once per provider and process, only when the token is already in
+    /// memory (no Keychain read) and the tray or Settings is not checking it.
+    private func autoIdentity() {
+        guard snapshot == nil, activity == .idle, identity == nil,
+              !ProjectsTokenIdentityMemo.autoTested.contains(provider),
+              ProjectsTokenIdentityMemo.identities[provider] == nil,
+              panel.status == .connected || panel.status == .partial,
+              ProjectsTokenStore.shared.cachedState(provider) == .stored,
+              !serviceBusy else { return }
+        ProjectsTokenIdentityMemo.autoTested.insert(provider)
+        let provider = provider
+        // Not a child of the .task: its key changes as soon as the check starts, which would cancel it.
+        Task { @MainActor in
+            do {
+                guard let found = try await service.testToken(nil, for: provider) else {
+                    ProjectsTokenIdentityMemo.autoTested.remove(provider)
                     return
                 }
-                if issue == .keychainRestart || issue == .keychainUnverified {
-                    storageError = issue.text
-                    return
+                remember(found)
+            } catch {
+                let problem = ProjectsProblem(error)
+                if problem.isTokenRejection {
+                    lastTest = ProjectsTokenTestRecord(result: .failed(problem), against: connection)
+                    forgetIdentity()
                 }
-                result = .failure(issue)
-                if issue.isTokenRejection { guideExpanded = true }
             }
         }
     }
@@ -359,51 +371,10 @@ struct ProjectsTokenSettings: View {
             return tx("Couldn’t remove the token from Keychain. Cala kept your saved token.",
                       "No se pudo quitar el token del Llavero. Cala conserva el token guardado.")
         }
-        if hasStoredToken {
+        if service.hasToken(provider) {
             return tx("Couldn’t save the new token in Keychain. Cala kept your previous token.",
                       "No se pudo guardar el token nuevo en el Llavero. Cala conserva el token anterior.")
         }
         return tx("Couldn’t save the token in Keychain.", "No se pudo guardar el token en el Llavero.")
-    }
-
-    private func resultLine(_ result: Result<ProjectsTokenIdentity, ProjectsProblem>) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            switch result {
-            case .success(let identity):
-                Label(tx("Connection works", "Conexión correcta"), systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                switch identity {
-                case .vercel(let username, let teams, let teamsProblem):
-                    Text(tx("User: \(username)", "Usuario: \(username)"))
-                    if !teams.isEmpty {
-                        Text(tx("Teams: \(teams.joined(separator: ", "))", "Equipos: \(teams.joined(separator: ", "))"))
-                    }
-                    if let teamsProblem {
-                        Text(tx("Teams unavailable", "Equipos no disponibles") + " · " + teamsProblem.text)
-                            .foregroundStyle(.secondary)
-                    }
-                case .sentry(let user, let organizations, let partial):
-                    Text(tx("User: \(user)", "Usuario: \(user)"))
-                    Text(tx("Organizations: \(organizations.joined(separator: ", "))",
-                            "Organizaciones: \(organizations.joined(separator: ", "))"))
-                    if partial {
-                        Text(tx("Partial access. Some organizations couldn’t be checked.",
-                                "Acceso parcial. No se pudieron comprobar algunas organizaciones."))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            case .failure(let problem):
-                Label(tx("Connection failed", "Conexión incorrecta"), systemImage: "exclamationmark.circle.fill")
-                    .foregroundStyle(.red)
-                if problem == .accessDenied {
-                    Text(tx("Vercel denied access. Check the token’s scope and team access.",
-                            "Vercel denegó el acceso. Revisa el alcance del token y su acceso al equipo."))
-                } else {
-                    Text(problem.text)
-                }
-            }
-        }
-        .font(.system(size: 12))
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
