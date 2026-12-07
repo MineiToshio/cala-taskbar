@@ -1846,3 +1846,96 @@ enum ProjectsEditor: String, CaseIterable {
         try await launch(folder, editor)
     }
 }
+
+// MARK: - Settings token card (WP1)
+
+/// The outcome of a Test connection against the stored token.
+enum ProjectsTokenTest: Equatable, Sendable {
+    case passed
+    case failed(ProjectsProblem)
+}
+
+/// A test result together with the connection it was taken against: a newer connection value makes it stale.
+struct ProjectsTokenTestRecord: Equatable, Sendable {
+    let result: ProjectsTokenTest
+    let against: ProjectsConnection
+}
+
+/// What the Settings token card shows for one provider, decided from what Cala knows without reading the secret.
+struct ProjectsTokenPanel: Equatable, Sendable {
+    enum Mode: Equatable, Sendable {
+        /// The field is shown: nothing is saved, it must be pasted again, or the saved token was rejected.
+        case entry
+        /// A token is saved: status and actions, no field.
+        case summary
+        /// Replacing a saved token: current status and the field.
+        case change
+    }
+
+    enum Status: Equatable, Sendable {
+        case missing, repaste, checking, saved, connected, partial
+        case rejected(ProjectsProblem)
+        case unverified(ProjectsProblem)
+        case keychain(ProjectsProblem, tokenKnown: Bool)
+    }
+
+    let mode: Mode
+    let status: Status
+
+    private init(status: Status, editing: Bool) {
+        self.status = status
+        switch status {
+        case .missing, .repaste, .rejected: mode = .entry
+        default: mode = editing ? .change : .summary
+        }
+    }
+
+    static func resolve(token: ProjectsTokenState?, connection: ProjectsConnection,
+                        lastTest: ProjectsTokenTestRecord?, editing: Bool) -> Self {
+        Self(status: status(token: token, connection: connection, lastTest: lastTest), editing: editing)
+    }
+
+    /// The status for a failed check, before any editing.
+    static func classify(_ problem: ProjectsProblem, token: ProjectsTokenState?) -> Self {
+        Self(status: failureStatus(problem, token: token), editing: false)
+    }
+
+    /// The first `limit` names and how many are left out.
+    static func scopes(_ names: [String], limit: Int = 3) -> (shown: [String], hidden: Int) {
+        let shown = Array(names.prefix(max(0, limit)))
+        return (shown, names.count - shown.count)
+    }
+
+    private static func status(token: ProjectsTokenState?, connection: ProjectsConnection,
+                               lastTest: ProjectsTokenTestRecord?) -> Status {
+        switch token {
+        case .needsRepaste: return .repaste
+        case .missing: return .missing
+        case .stored, nil: break
+        }
+        if let lastTest, lastTest.against == connection {
+            switch lastTest.result {
+            case .passed: return .connected
+            case .failed(let problem): return failureStatus(problem, token: token)
+            }
+        }
+        switch connection {
+        case .connected: return .connected
+        case .partial: return .partial
+        case .failed(let problem): return failureStatus(problem, token: token)
+        case .checking: return .checking
+        case .disconnected: return token == .stored ? .saved : .missing
+        }
+    }
+
+    private static func failureStatus(_ problem: ProjectsProblem, token: ProjectsTokenState?) -> Status {
+        switch problem {
+        case .unreadableToken: .repaste
+        case .noStoredToken: .missing
+        case .sentryNoOrganizations: .rejected(problem)
+        case .keychain, .keychainRestart, .keychainUnverified: .keychain(problem, tokenKnown: token == .stored)
+        case .tokenCheckInProgress: .checking
+        default: problem.isTokenRejection ? .rejected(problem) : .unverified(problem)
+        }
+    }
+}

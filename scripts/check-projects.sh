@@ -14,3 +14,6 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-projects" "${core[@]}" Checks/Projects/main.swift
 "$out/cala-projects" "$@"
+
+swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-token-panel" "${core[@]}" Checks/Projects/TokenPanel/main.swift
+"$out/cala-token-panel"
