@@ -1426,33 +1426,80 @@ expect("Projects tokens: a set-aside name deleted by hand is never reused, so th
 func wp2Entry(_ name: String, _ redirect: String? = nil, verified: Bool? = nil) -> VercelCore.DomainEntry {
     VercelCore.DomainEntry(name: name, redirect: redirect, verified: verified)
 }
-func wp2Primary(_ entries: [VercelCore.DomainEntry], project: String = "cala") -> String? {
-    VercelCore.domainSummary(entries, project: project).primary
+func wp2Line(_ entries: [VercelCore.DomainEntry], project: String = "cala") -> VercelCore.DomainLine? {
+    VercelCore.primaryDomain(entries, project: project, productionBranch: nil)
 }
-expect("Vercel domain: a redirect target wins over the apex that redirects to it",
-       wp2Primary([wp2Entry("x.com", "www.x.com"), wp2Entry("www.x.com")]) == "www.x.com")
+func wp2Primary(_ entries: [VercelCore.DomainEntry], project: String = "cala") -> String? {
+    wp2Line(entries, project: project)?.name
+}
+func wp2Extras(_ entries: [VercelCore.DomainEntry], project: String = "cala") -> [String]? {
+    VercelCore.domainLines(entries, project: project)?.extras.map(\.name)
+}
+let wp2ApexToWWW = wp2Line([wp2Entry("x.com", "www.x.com"), wp2Entry("www.x.com")])
+expect("Vercel domain: the apex wins over www even when the apex redirects to www",
+       wp2ApexToWWW?.name == "x.com" && wp2ApexToWWW?.twin == "www.x.com" && wp2ApexToWWW?.twinRedirect == true
+       && wp2Extras([wp2Entry("x.com", "www.x.com"), wp2Entry("www.x.com")]) == []
+       && wp2Primary([wp2Entry("x.com"), wp2Entry("www.x.com", "x.com")]) == "x.com")
 expect("Vercel domain: an old brand redirecting to a new one shows the new one",
-       wp2Primary([wp2Entry("old.com", "new.com"), wp2Entry("new.com")]) == "new.com")
-let wp2Custom = VercelCore.domainSummary([wp2Entry("cala.example.com"), wp2Entry("www.cala.example.com"),
-                                          wp2Entry("cala.vercel.app")], project: "cala")
-expect("Vercel domain: a custom domain beats vercel.app, fewest labels first, and others drop vercel.app",
-       wp2Custom.primary == "cala.example.com" && wp2Custom.others == ["www.cala.example.com"])
-let wp2Aliases = VercelCore.domainSummary([wp2Entry("cala-web-team.vercel.app"), wp2Entry("cala-web.vercel.app"),
-                                           wp2Entry("cala-web-git-main-team.vercel.app")], project: "cala-web")
+       wp2Primary([wp2Entry("old.com", "new.com"), wp2Entry("new.com")]) == "new.com"
+       && wp2Extras([wp2Entry("old.com", "new.com"), wp2Entry("new.com")]) == ["old.com"])
+let wp2Custom = VercelCore.domainLines([wp2Entry("cala.example.com"), wp2Entry("www.cala.example.com"),
+                                        wp2Entry("cala.vercel.app")], project: "cala")
+expect("Vercel domain: a custom domain beats vercel.app, www folds into the apex, and extras drop vercel.app",
+       wp2Custom?.primary.name == "cala.example.com" && wp2Custom?.primary.twin == "www.cala.example.com"
+       && wp2Custom?.extras == [])
+let wp2Aliases = VercelCore.domainLines([wp2Entry("cala-web-team.vercel.app"), wp2Entry("cala-web.vercel.app"),
+                                         wp2Entry("cala-web-git-main-team.vercel.app")], project: "cala-web")
 expect("Vercel domain: <project>.vercel.app wins among vercel.app aliases, and git aliases are dropped",
-       wp2Aliases.primary == "cala-web.vercel.app" && wp2Aliases.others == ["cala-web-team.vercel.app"])
-let wp2GitCustom = VercelCore.domainSummary([wp2Entry("cala.example.com"), wp2Entry("www.my-git-tools.com"),
-                                             wp2Entry("cala-git-main-team.vercel.app")], project: "cala")
+       wp2Aliases?.primary.name == "cala-web.vercel.app" && wp2Aliases?.extras.map(\.name) == ["cala-web-team.vercel.app"])
+let wp2GitCustom = VercelCore.domainLines([wp2Entry("cala.example.com"), wp2Entry("www.my-git-tools.example.com"),
+                                           wp2Entry("cala-git-main-team.vercel.app")], project: "cala")
 expect("Vercel domain: only -git- aliases on vercel.app are dropped, a custom domain named -git- stays",
-       wp2GitCustom.primary == "cala.example.com" && wp2GitCustom.others == ["www.my-git-tools.com"])
+       wp2GitCustom?.primary.name == "cala.example.com" && wp2GitCustom?.extras.map(\.name) == ["www.my-git-tools.example.com"])
+let wp2Cased = wp2Line([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")], project: "x")
 expect("Vercel domain: names are compared case-insensitively",
-       wp2Primary([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")]) == "x.com"
-       && VercelCore.domainSummary([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")], project: "x").others == ["www.x.com"])
+       wp2Cased?.name == "x.com" && wp2Cased?.twin == "www.x.com"
+       && wp2Extras([wp2Entry("WWW.x.com"), wp2Entry("www.x.com"), wp2Entry("x.com")], project: "x") == [])
 expect("Vercel domain: an unverified domain is not the primary",
        wp2Primary([wp2Entry("a.com", verified: false), wp2Entry("longer.example.com", verified: true)]) == "longer.example.com"
        && wp2Primary([wp2Entry("a.com", verified: false)]) == "a.com")
-let wp2Empty = VercelCore.domainSummary([], project: "cala")
-expect("Vercel domain: no entries gives no primary and no others", wp2Empty.primary == nil && wp2Empty.others.isEmpty)
+expect("Vercel domain: no entries gives no lines", VercelCore.domainLines([], project: "cala") == nil
+       && wp2Primary([]) == nil && VercelCore.domainLines([wp2Entry(" ")], project: "cala") == nil)
+expect("Vercel domain: only www exists → www is primary",
+       wp2Line([wp2Entry("www.x.com")])?.name == "www.x.com" && wp2Line([wp2Entry("www.x.com")])?.twin == nil)
+let wp2UnverifiedApex = VercelCore.domainLines([wp2Entry("x.com", "www.x.com", verified: false), wp2Entry("www.x.com")],
+                                               project: "x")
+expect("Vercel domain: an unverified apex does not fold its www twin, and www leads",
+       wp2UnverifiedApex?.primary.name == "www.x.com" && wp2UnverifiedApex?.primary.twin == nil
+       && wp2UnverifiedApex?.extras.map(\.name) == ["x.com"])
+let wp2Away = VercelCore.domainLines([wp2Entry("x.com", "y.com"), wp2Entry("www.x.com"), wp2Entry("y.com")], project: "x")
+expect("Vercel domain: a redirect away from the pair is never primary (x→y, www.x, y → y)",
+       wp2Away?.primary.name == "y.com" && wp2Away?.extras.map(\.name) == ["www.x.com", "x.com"]
+       && wp2Away?.extras.last?.redirectsAway == true)
+expect("Vercel domain: www-stripped label count beats raw labels (www.cala.pe vs app.foo.cala.pe)",
+       wp2Primary([wp2Entry("app.foo.cala.pe"), wp2Entry("www.cala.pe")]) == "www.cala.pe"
+       && wp2Primary([wp2Entry("app.cala.pe"), wp2Entry("cala.pe")]) == "cala.pe")
+let wp2Inbound = VercelCore.domainLines([wp2Entry("x.com"), wp2Entry("docs.x.com"), wp2Entry("old-docs.x.com", "docs.x.com")],
+                                        project: "x")
+expect("Vercel domain: an inbound redirect does not lift a subdomain over the apex (x, docs.x, old-docs.x→docs.x → x)",
+       wp2Inbound?.primary.name == "x.com" && wp2Inbound?.extras.map(\.name) == ["docs.x.com", "old-docs.x.com"]
+       && wp2Primary([wp2Entry("a.com"), wp2Entry("b.com"), wp2Entry("c.com", "b.com")]) == "b.com")
+expect("Vercel domain: the result does not depend on input order (brand-b, brand-a → brand-a, either order)",
+       wp2Primary([wp2Entry("brand-b.com"), wp2Entry("brand-a.com")]) == "brand-a.com"
+       && wp2Primary([wp2Entry("brand-a.com"), wp2Entry("brand-b.com")]) == "brand-a.com"
+       && VercelCore.domainGroups([wp2Entry("old.com", "new.com"), wp2Entry("new.com"), wp2Entry("www.new.com")],
+                                  environments: nil, project: "c", productionBranch: nil)
+          == VercelCore.domainGroups([wp2Entry("www.new.com"), wp2Entry("new.com"), wp2Entry("old.com", "new.com")],
+                                     environments: nil, project: "c", productionBranch: nil))
+let wp2Normalized = wp2Line([wp2Entry(" X.COM. ", "WWW.X.com."), wp2Entry("www.x.com")])
+expect("Vercel domain: names normalize case and trailing dot before folding",
+       wp2Normalized?.name == "x.com" && wp2Normalized?.twin == "www.x.com" && wp2Normalized?.twinRedirect == true
+       && VercelCore.normalizedDomain("Cala.Example.COM.") == "cala.example.com"
+       && VercelCore.wwwTwin(of: "www.x.com") == "x.com" && VercelCore.wwwTwin(of: "x.com") == "www.x.com"
+       && VercelCore.wwwTwin(of: "www.com") == nil)
+let wp2Loop = VercelCore.domainLines([wp2Entry("b.com", "a.com"), wp2Entry("a.com", "b.com")], project: "x")
+expect("Vercel domain: a redirect loop ranks without following chains",
+       wp2Loop?.primary.name == "a.com" && wp2Loop?.extras.map(\.name) == ["b.com"])
 let wp2Domains = try vercelDecoder.decode(VercelCore.Page<VercelCore.Domain>.self, from: Data("""
 {"domains":[{"name":"x.com","redirect":"www.x.com","verified":true},{"name":"www.x.com","redirect":null},
             {"name":"pending.example.com","verified":false}]}
@@ -1466,9 +1513,142 @@ expect("Vercel domain: redirect and verified decode on domains and aliases; miss
                                                     wp2Entry("pending.example.com", verified: false)]
        && wp2AliasProject.domainEntries == [wp2Entry("x.com", "www.x.com"), wp2Entry("www.x.com")]
        && wp2AliasProject.domains == ["x.com", "www.x.com"]
-       && VercelCore.domainSummary(wp2AliasProject.domainEntries, project: "cala").primary == "www.x.com"
+       && wp2Primary(wp2AliasProject.domainEntries) == "x.com"
        && firstVercelProject.domainEntries.allSatisfy { $0.redirect == nil && $0.verified == nil })
 
+typealias WP3Entry = VercelCore.DomainEntry
+func wp3(_ name: String, branch: String? = nil, env: String? = nil, verified: Bool? = nil) -> WP3Entry {
+    WP3Entry(name: name, verified: verified, gitBranch: branch, customEnvironmentId: env)
+}
+expect("Vercel environment: customEnvironmentId beats gitBranch; gitBranch == production branch is production; neither is production",
+       VercelCore.domainEnvironment(wp3("a.com", branch: "dev", env: "env_1"), productionBranch: "main") == .custom(id: "env_1")
+       && VercelCore.domainEnvironment(wp3("a.com", branch: "main"), productionBranch: "main") == .production
+       && VercelCore.domainEnvironment(wp3("a.com", branch: "Main"), productionBranch: "main") == .branch("Main")
+       && VercelCore.domainEnvironment(wp3("a.com", branch: "dev"), productionBranch: nil) == .branch("dev")
+       && VercelCore.domainEnvironment(wp3("a.com"), productionBranch: "main") == .production)
+
+let wp3Envs = [
+    VercelCore.CustomEnvironment(id: "env_merge", slug: "staging", type: "preview",
+                                 domains: [wp3("staging-own.example.com"), wp3("staging.example.com")],
+                                 aliases: ["never-used.vercel.app"]),
+    VercelCore.CustomEnvironment(id: "env_alias", slug: "qa", type: "preview",
+                                 aliases: ["app-git-qa-team.vercel.app", "app-env-qa-team.vercel.app"]),
+    VercelCore.CustomEnvironment(id: "env_untyped", slug: "uat", aliases: ["app-env-uat-team.vercel.app"]),
+    VercelCore.CustomEnvironment(id: "env_prod", slug: "prod-copy", type: "production", aliases: ["app-env-prod.vercel.app"]),
+    VercelCore.CustomEnvironment(id: "env_devel", slug: "local", type: "development", aliases: ["app-env-local.vercel.app"]),
+    VercelCore.CustomEnvironment(id: "env_empty", slug: "empty", type: "preview")
+]
+let wp3Merged = VercelCore.domainGroups([wp3("app.example.com"), wp3("staging.example.com", env: "env_merge"),
+                                         wp3("api-staging.example.com", env: "env_merge")],
+                                        environments: wp3Envs, project: "app", productionBranch: "main")
+expect("Vercel environment: custom env domains merge /domains and env.domains; currentDeploymentAliases without -git- only when both are empty and type is preview or missing; production/development envs with no domains make no group",
+       wp3Merged.map(\.environment) == [.production, .custom(id: "env_alias"), .custom(id: "env_merge"), .custom(id: "env_untyped")]
+       && wp3Merged.map(\.name) == [nil, "qa", "staging", "uat"]
+       && wp3Merged[2].primary.name == "staging.example.com"
+       && Set(wp3Merged[2].extras.map(\.name)) == ["api-staging.example.com", "staging-own.example.com"]
+       && wp3Merged[1].primary.name == "app-env-qa-team.vercel.app" && wp3Merged[1].extras.isEmpty
+       && wp3Merged[3].primary.name == "app-env-uat-team.vercel.app")
+let wp3Unknown = VercelCore.domainGroups([wp3("app.example.com"), wp3("z.example.com", env: "env_z"),
+                                          wp3("a.example.com", env: "env_a"), wp3("s.example.com", env: "env_merge"),
+                                          wp3("dev.example.com", branch: "dev")],
+                                         environments: [wp3Envs[0]], project: "app", productionBranch: "main")
+expect("Vercel environment: an unknown custom id groups as an unnamed environment after the known ones",
+       wp3Unknown.map(\.environment) == [.production, .custom(id: "env_merge"), .custom(id: "env_a"), .custom(id: "env_z"),
+                                         .branch("dev")]
+       && wp3Unknown.map(\.name) == [nil, "staging", nil, nil, "dev"]
+       && VercelCore.domainGroups([wp3("a.example.com", env: "env_a")], environments: nil, project: "app",
+                                  productionBranch: nil).map(\.name) == [nil])
+let wp3Ordered = VercelCore.domainGroups([wp3("beta.example.com", branch: "beta"), wp3("dev.example.com", branch: "dev"),
+                                          wp3("pagos.example.com", branch: "feature-pagos"),
+                                          wp3("staging.example.com", branch: "staging"),
+                                          wp3("u.example.com", env: "env_u"), wp3("app.example.com"),
+                                          wp3("q.example.com", env: "env_alias"), wp3("m.example.com", env: "env_merge")],
+                                         environments: wp3Envs, project: "app", productionBranch: "main")
+expect("Vercel groups: order is production, custom by slug, unknown custom, staging-like branches in list order, other branches by name",
+       wp3Ordered.map(\.environment) == [.production, .custom(id: "env_alias"), .custom(id: "env_merge"),
+                                         .custom(id: "env_untyped"), .custom(id: "env_u"),
+                                         .branch("staging"), .branch("dev"), .branch("beta"), .branch("feature-pagos")])
+
+let wp3Many = VercelCore.domainGroups([wp3("app.com"), wp3("docs.app.com"), wp3("status.app.com"),
+                                       wp3("s.app.com", env: "env_merge"), wp3("s2.app.com", env: "env_merge"),
+                                       wp3("dev.app.com", branch: "dev"), wp3("staging.app.com", branch: "staging"),
+                                       wp3("beta.app.com", branch: "beta"), wp3("beta2.app.com", branch: "beta"),
+                                       wp3("pagos.app.com", branch: "feature-pagos")],
+                                      environments: [VercelCore.CustomEnvironment(id: "env_merge", slug: "staging")],
+                                      project: "app", productionBranch: "main")
+let wp3Collapsed = VercelCore.domainRows(wp3Many, expanded: false)
+let wp3Expanded = VercelCore.domainRows(wp3Many, expanded: true)
+expect("Vercel rows: collapsed shows up to 4 group primaries; hidden counts extras plus hidden groups' rows and is the same when expanded; expanded shows every row",
+       wp3Many.count == 6 && VercelCore.domainGroupLimit == 4
+       && wp3Collapsed.rows.count == 4 && wp3Collapsed.rows.allSatisfy(\.isPrimary)
+       && wp3Collapsed.rows.map(\.line.name) == ["app.com", "s.app.com", "staging.app.com", "dev.app.com"]
+       && wp3Collapsed.hidden == 2 + 1 + 2 + 1 && wp3Expanded.hidden == wp3Collapsed.hidden
+       && wp3Expanded.rows.count == 10 && wp3Expanded.rows.count == wp3Collapsed.rows.count + wp3Collapsed.hidden
+       && wp3Expanded.rows.map(\.line.name).prefix(4) == ["app.com", "docs.app.com", "status.app.com", "s.app.com"]
+       && VercelCore.domainRows([], expanded: true).hidden == 0)
+let wp3ProductionOnly = VercelCore.domainGroups([wp3("cala.example.com"), wp3("www.cala.example.com"),
+                                                 wp3("cala.vercel.app"), wp3("cala-team.vercel.app")],
+                                                environments: [], project: "cala", productionBranch: "main")
+expect("Vercel rows: the grid shows only with a non-production group; a production-only project with a custom primary and vercel.app aliases has no extras",
+       !VercelCore.showsEnvironmentGrid(wp3ProductionOnly) && wp3ProductionOnly.count == 1
+       && wp3ProductionOnly[0].extras.isEmpty && VercelCore.domainRows(wp3ProductionOnly, expanded: false).hidden == 0
+       && VercelCore.showsEnvironmentGrid(wp3Many) && !VercelCore.showsEnvironmentGrid([]))
+
+let wp3ListProject = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
+{"id":"prj_env","name":"app",
+ "alias":[{"domain":"app.example.com","environment":"production"},
+          {"domain":"dev.example.com","environment":"production","gitBranch":"dev"},
+          {"domain":"Staging.example.com.","environment":"production"}],
+ "customEnvironments":[{"id":"env_s","slug":"staging","type":"preview","createdAt":1,"updatedAt":2,
+                        "domains":[{"name":"staging.example.com","apexName":"example.com","projectId":"prj_env","verified":true}]}]}
+""".utf8))
+let wp3Loaded = VercelCore.Detail(deployments: [], domains: [wp3("loaded.example.com")])
+var wp3Failed = VercelCore.Detail(deployments: [], domains: [wp3("loaded.example.com")])
+wp3Failed.domainError = .network
+expect("Vercel domains source: detail domains win only when the detail loaded them without error and non-empty; otherwise list production + list env domains",
+       VercelCore.projectDomainEntries(list: wp3ListProject, detail: wp3Loaded).map(\.name) == ["loaded.example.com"]
+       && VercelCore.projectDomainEntries(list: wp3ListProject, detail: wp3Failed).map(\.name)
+          == ["app.example.com", "staging.example.com"]
+       && VercelCore.projectDomainEntries(list: wp3ListProject, detail: .init(deployments: [])).map(\.name)
+          == ["app.example.com", "staging.example.com"]
+       && VercelCore.projectDomainEntries(list: wp3ListProject, detail: nil).last?.customEnvironmentId == "env_s")
+let wp3Bare = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
+{"id":"prj_bare","name":"bare","alias":[{"domain":"bare.example.com","environment":"production"}]}
+""".utf8))
+let wp3EmptyEnvs = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
+{"id":"prj_none","name":"none","customEnvironments":[]}
+""".utf8))
+expect("Vercel decode: /v10 project reads customEnvironments (nil when absent, [] when empty), alias gitBranch; branch aliases and custom-env domain names are not production domainEntries",
+       wp3Bare.customEnvironments == nil && wp3EmptyEnvs.customEnvironments == []
+       && wp3ListProject.customEnvironments?.map(\.slug) == ["staging"]
+       && wp3ListProject.customEnvironments?.first?.domains.first?.customEnvironmentId == "env_s"
+       && wp3ListProject.domains == ["app.example.com"])
+let wp3EnvPage = try vercelDecoder.decode(VercelCore.Page<VercelCore.CustomEnvironment>.self, from: Data("""
+{"accountLimit":{"total":1},"environments":[
+  {"id":"env_1","slug":"staging","type":"preview","createdAt":1,"updatedAt":2,
+   "branchMatcher":{"type":"equals","pattern":"staging"},"currentDeploymentAliases":["app-env-staging.vercel.app"],
+   "domains":[{"name":"staging.example.com","verified":false},{"verified":true}]},
+  {"id":"env_2","slug":"feature","type":"preview","createdAt":1,"updatedAt":2,"branchMatcher":{"type":"startsWith","pattern":"feat/"}},
+  {"id":"env_3","slug":"odd","branchMatcher":"weird","currentDeploymentAliases":42}
+]}
+""".utf8))
+expect("Vercel decode: custom-environments response decodes through Page<CustomEnvironment> (environments key, accountLimit ignored, branchMatcher equals → pattern, an item with an odd branchMatcher still decodes)",
+       wp3EnvPage.items.map(\.id) == ["env_1", "env_2", "env_3"]
+       && wp3EnvPage.items.map(\.branchPattern) == ["staging", nil, nil]
+       && wp3EnvPage.items[2].aliases.isEmpty && wp3EnvPage.items[2].type == nil
+       && wp3EnvPage.items.first?.branchPattern == "staging"
+       && wp3EnvPage.items.first?.domains == [WP3Entry(name: "staging.example.com", verified: false, customEnvironmentId: "env_1")]
+       && wp3EnvPage.items.first?.aliases == ["app-env-staging.vercel.app"]
+       && (try? vercelDecoder.decode(VercelCore.CustomEnvironment.self, from: Data(#"{"slug":"no-id"}"#.utf8))) == nil)
+let wp3Hobby = VercelCore.Group(teamID: "team_h", slug: "h", name: "H", plan: "hobby", projects: [])
+expect("Vercel reads custom environments only for team projects off Hobby whose list lacked them",
+       VercelCore.readsCustomEnvironments(project: wp3Bare, teamID: "team_1", plan: "pro")
+       && VercelCore.readsCustomEnvironments(project: wp3Bare, teamID: "team_1", plan: nil)
+       && !VercelCore.readsCustomEnvironments(project: wp3Bare, teamID: wp3Hobby.teamID, plan: wp3Hobby.plan)
+       && !VercelCore.readsCustomEnvironments(project: wp3Bare, teamID: "team_1", plan: "Hobby")
+       && !VercelCore.readsCustomEnvironments(project: wp3Bare, teamID: nil, plan: "pro")
+       && !VercelCore.readsCustomEnvironments(project: wp3EmptyEnvs, teamID: "team_1", plan: "pro")
+       && !VercelCore.readsCustomEnvironments(project: wp3ListProject, teamID: "team_1", plan: "enterprise"))
 expect("Vercel compactDomain keeps the first label and the registrable domain, eliding the middle labels",
        VercelCore.compactDomain("preview.docs.example.com", maxCharacters: 16) == "preview…example.com"
        && VercelCore.compactDomain("cala.example.com", maxCharacters: 28) == "cala.example.com"

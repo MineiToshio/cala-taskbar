@@ -141,6 +141,10 @@ if [[ "$mode" == after ]]; then
 ' -e '/^ *\.accessibilityValue(open ? tx(/a\
                 .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.rowActions["domains|" + project.id] = toggleDomains } }\
 ' "$work/ProjectsViews.swift"
+    if [[ "$(/usr/bin/grep -c 'rowActions\["domains|"' "$work/ProjectsViews.swift")" != 1 ]]; then
+        print -u2 'The Vercel domains hook no longer matches ProjectsViews.swift'
+        exit 1
+    fi
 fi
 
 # Disable clone discovery in the fixture process. The service is never started.
@@ -191,6 +195,13 @@ extension VercelTabStore {
     }
 
     var fixtureIdle: Bool { directoryTask == nil && detailTasks.isEmpty && billingTasks.isEmpty }
+
+    /// Publishes one project's detail as already read, so the project screen starts no read.
+    func publishFixtureDetail(_ id: String, _ read: DetailRead) {
+        var read = read
+        read.attemptedAt = Date()
+        details[id] = read
+    }
 
     func publishFixtureRateLimit(retryAt: Date) {
         rateLimit = VercelCore.RateLimit(retryAt: retryAt)

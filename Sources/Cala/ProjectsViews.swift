@@ -1202,8 +1202,8 @@ private extension ProjectsPane {
 
     func vercelProjectRow(_ project: VercelCore.Project, group: VercelCore.Group, now: Date) -> some View {
         // List data only: the list never loads a project's details.
-        let entries = project.domainEntries.isEmpty ? vercel.details[project.id]?.data?.domains ?? [] : project.domainEntries
-        let primary = VercelCore.domainSummary(entries, project: project.name).primary
+        let entries = VercelCore.projectDomainEntries(list: project, detail: vercel.details[project.id]?.data)
+        let primary = VercelCore.primaryDomain(entries, project: project.name, productionBranch: project.productionBranch)?.name
         let framework = VercelCore.frameworkName(project.framework)
         let status = VercelCore.rowStatus(project)
         // Very long names are cut at a hyphen or space, so two lines never end mid-word.
@@ -1378,8 +1378,10 @@ private extension ProjectsPane {
     func vercelProjectDetail(_ project: VercelCore.Project, group: VercelCore.Group, username: String?,
                              now: Date) -> some View {
         let read = vercel.details[project.id]
-        let entries = project.domainEntries.isEmpty ? read?.data?.domains ?? [] : project.domainEntries
-        let domains = VercelCore.domainSummary(entries, project: project.name)
+        let entries = VercelCore.projectDomainEntries(list: project, detail: read?.data)
+        let groups = VercelCore.domainGroups(entries, environments: read?.data?.environments ?? project.customEnvironments,
+                                             project: project.name, productionBranch: project.productionBranch)
+        let production = groups.first { $0.environment == .production }?.primary
         return VStack(alignment: .leading, spacing: 12) {
             vercelRateLimit(now: now)
             HStack(alignment: .top, spacing: 8) {
@@ -1387,10 +1389,10 @@ private extension ProjectsPane {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(project.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
                         .accessibilityAddTraits(.isHeader)
-                    if let primary = domains.primary {
-                        Text(VercelCore.compactDomain(primary, maxCharacters: 40))
+                    if let production {
+                        Text(VercelCore.compactDomain(production.name, maxCharacters: 40))
                             .font(.system(size: 11)).foregroundStyle(secondary).lineLimit(1)
-                            .help(primary).textSelection(.enabled)
+                            .help(vercelDomainHelp(production)).textSelection(.enabled)
                     }
                     if let production = project.latestProduction {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -1410,19 +1412,19 @@ private extension ProjectsPane {
                 Spacer(minLength: 0)
             }
             ProjectsActionLayout {
-                if let primary = domains.primary, let url = VercelCore.webURL(primary) {
+                if let production, let url = VercelCore.webURL(production.name) {
                     link(tx("Visit", "Visitar"), url, primary: true)
                 }
                 if let dashboard = group.projectURL(project, username: username) {
-                    link(tx("Open in Vercel", "Abrir en Vercel"), dashboard, primary: domains.primary == nil)
+                    link(tx("Open in Vercel", "Abrir en Vercel"), dashboard, primary: production == nil)
                 }
                 if let url = project.repoURL { link(tx("Repository", "Repositorio"), url) }
             }
+            vercelDomains(project, groups: groups, error: read?.data?.domainError)
             vercelFacts(project, now: now)
-            vercelOtherDomains(project, others: domains.others, error: read?.data?.domainError)
             vercelDeployments(project, group: group, username: username, read: read, now: now)
         }
-        .task(id: project.id) { vercel.loadDetail(project, teamID: group.teamID) }
+        .task(id: project.id) { vercel.loadDetail(project, teamID: group.teamID, plan: group.plan) }
     }
 
     @ViewBuilder func vercelFacts(_ project: VercelCore.Project, now: Date) -> some View {
@@ -1458,41 +1460,168 @@ private extension ProjectsPane {
     }
 
     func vercelFactLabel(_ text: String) -> some View {
+        vercelFactLabel { Text(text).font(.system(size: 11)) }
+    }
+
+    func vercelFactLabel<Label: View>(@ViewBuilder _ label: () -> Label) -> some View {
         // A fixed minimum keeps the value column in the same place from one project to the next.
-        Text(text).font(.system(size: 11)).foregroundStyle(muted).fixedSize()
+        label().foregroundStyle(muted).fixedSize()
             .frame(minWidth: 118, alignment: .leading)
     }
 
-    @ViewBuilder func vercelOtherDomains(_ project: VercelCore.Project, others: [String], error: ProjectsProblem?) -> some View {
-        if !others.isEmpty {
-            let open = openDomains.contains(project.id)
-            let count = others.count
-            let toggleDomains = {
-                fitAfterInteraction()
-                if open { openDomains.remove(project.id) } else { openDomains.insert(project.id) }
-            }
+    /// Production first, then each custom environment and preview branch, each with its own primary domain.
+    /// A production-only project keeps a bare fold of its other domains.
+    @ViewBuilder func vercelDomains(_ project: VercelCore.Project, groups: [VercelCore.DomainGroup],
+                                    error: ProjectsProblem?) -> some View {
+        let grid = VercelCore.showsEnvironmentGrid(groups)
+        let open = openDomains.contains(project.id)
+        let shown = VercelCore.domainRows(grid ? groups : groups.filter { $0.environment == .production }, expanded: open)
+        let count = shown.hidden
+        let toggleDomains = {
+            fitAfterInteraction()
+            if open { openDomains.remove(project.id) } else { openDomains.insert(project.id) }
+        }
+        if grid || count > 0 {
             VStack(alignment: .leading, spacing: 2) {
-                textAction(count == 1 ? tx("1 more domain", "1 dominio más") : tx("\(count) more domains", "\(count) dominios más"),
-                           open ? "chevron.down" : "chevron.right", perform: toggleDomains)
-                .accessibilityValue(open ? tx("Expanded", "Desplegado") : tx("Collapsed", "Plegado"))
-                .padding(.leading, -6)
-                if open {
-                    ForEach(others, id: \.self) { domain in
-                        HStack(spacing: 6) {
-                            Text(VercelCore.compactDomain(domain, maxCharacters: 44)).font(.system(size: 11))
-                                .foregroundStyle(secondary).lineLimit(1).textSelection(.enabled)
-                            Spacer(minLength: 6)
-                            if let url = VercelCore.webURL(domain) {
-                                vercelIconLink("arrow.up.right", title: tx("Open \(domain)", "Abrir \(domain)"), url: url)
+                if grid {
+                    Text(tx("Domains", "Dominios"))
+                        .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(secondary)
+                        .accessibilityAddTraits(.isHeader).padding(.bottom, 1)
+                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
+                        ForEach(Array(shown.rows.enumerated()), id: \.offset) { _, row in
+                            GridRow {
+                                if row.isPrimary {
+                                    vercelFactLabel { vercelEnvironmentLabel(row.group) }
+                                        .help(vercelEnvironmentHelp(row.group)).accessibilityHidden(true)
+                                } else {
+                                    Color.clear.frame(width: 0, height: 0)
+                                }
+                                vercelDomainValue(row)
                             }
                         }
                     }
+                } else if open {
+                    ForEach(Array(shown.rows.filter { !$0.isPrimary }.enumerated()), id: \.offset) { _, row in
+                        vercelDomainValue(row)
+                    }
+                }
+                if count > 0 {
+                    textAction(count == 1 ? tx("1 more domain", "1 dominio más") : tx("\(count) more domains", "\(count) dominios más"),
+                               open ? "chevron.down" : "chevron.right", perform: toggleDomains)
+                    .accessibilityValue(open ? tx("Expanded", "Desplegado") : tx("Collapsed", "Plegado"))
+                    .padding(.leading, -6)
                 }
             }
         }
         if let error {
-            Text(tx("Production domains · \(error.text)", "Dominios de producción · \(error.text)"))
+            Text(tx("Domains · \(error.text)", "Dominios · \(error.text)"))
                 .font(.system(size: 11)).foregroundStyle(muted)
+        }
+    }
+
+    @ViewBuilder func vercelEnvironmentLabel(_ group: VercelCore.DomainGroup) -> some View {
+        switch group.environment {
+        case .production:
+            Text(tx("Production", "Producción")).font(.system(size: 11))
+        case .custom:
+            Text(vercelEnvironmentName(group)).font(.system(size: 11))
+        case .branch(let branch):
+            let clipped = VercelCore.clip(branch, maxCharacters: 14, at: ["/", "-", "_"])
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Image(systemName: "arrow.triangle.branch").font(.system(size: 9)).accessibilityHidden(true)
+                if clipped.count > 16 {
+                    Text(tx("Branch", "Rama")).font(.system(size: 11))
+                } else {
+                    Text(clipped).font(.system(size: 10.5, design: .monospaced))
+                }
+            }
+        }
+    }
+
+    /// A custom environment's slug, clipped at a separator; "Environment" when it is unknown or too long.
+    func vercelEnvironmentName(_ group: VercelCore.DomainGroup) -> String {
+        guard let slug = group.name else { return tx("Environment", "Entorno") }
+        let clipped = VercelCore.clip(slug, maxCharacters: 16, at: ["-", "_"])
+        return clipped.count > 18 ? tx("Environment", "Entorno") : clipped
+    }
+
+    func vercelEnvironmentHelp(_ group: VercelCore.DomainGroup) -> String {
+        switch group.environment {
+        case .production:
+            return tx("Production", "Producción")
+        case .custom:
+            var parts = [tx("Custom environment", "Entorno personalizado")]
+            if let slug = group.name { parts.append(slug) }
+            if let pattern = group.branchPattern { parts.append(tx("branch \(pattern)", "rama \(pattern)")) }
+            return parts.joined(separator: " · ")
+        case .branch(let branch):
+            return tx("Preview · branch \(branch)", "Vista previa · rama \(branch)")
+        }
+    }
+
+    /// What VoiceOver says for the environment of a row.
+    func vercelEnvironmentSpoken(_ group: VercelCore.DomainGroup) -> String {
+        switch group.environment {
+        case .production: return tx("Production", "Producción")
+        case .custom: return vercelEnvironmentName(group)
+        case .branch(let branch): return tx("Branch \(branch)", "Rama \(branch)")
+        }
+    }
+
+    /// The full name, and where its www twin or redirect goes.
+    func vercelDomainHelp(_ line: VercelCore.DomainLine) -> String {
+        if let twin = line.twin {
+            return line.name + " · " + (line.twinRedirect ? tx("Redirects to \(twin)", "Redirige a \(twin)")
+                                                         : tx("Also answers at \(twin)", "También responde en \(twin)"))
+        }
+        if line.redirectsAway, let target = line.redirect {
+            return line.name + " · " + tx("Redirects to \(target)", "Redirige a \(target)")
+        }
+        return line.name
+    }
+
+    @ViewBuilder func vercelDomainValue(_ row: VercelCore.DomainRow) -> some View {
+        let line = row.line
+        let url = VercelCore.webURL(line.name)
+        let unverified = line.verified == false
+        let spoken = [vercelEnvironmentSpoken(row.group), line.name] + (unverified ? [tx("Not verified", "Sin verificar")] : [])
+        let copy = {
+            guard let url else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            notice = tx("Copied.", "Copiado.")
+            undoID = nil
+        }
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                // The longest form that fits, shortened by whole labels.
+                ViewThatFits(in: .horizontal) {
+                    ForEach([32, 26, 20], id: \.self) { limit in
+                        Text(VercelCore.compactDomain(line.name, maxCharacters: limit)).lineLimit(1)
+                    }
+                }
+                .font(.system(size: 11)).foregroundStyle(row.isPrimary ? secondary : muted)
+                .help(vercelDomainHelp(line))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(spoken.joined(separator: ", "))
+                .accessibilityAction(named: tx("Copy URL", "Copiar URL"), copy)
+                Spacer(minLength: 6)
+                if let url {
+                    vercelIconLink("arrow.up.right", title: tx("Open \(line.name)", "Abrir \(line.name)"), url: url)
+                }
+            }
+            if unverified {
+                Label(tx("Not verified", "Sin verificar"), systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 10.5)).foregroundStyle(color(.attention))
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            if let url {
+                Button(tx("Visit", "Visitar")) { open(url) }
+                Button(tx("Copy URL", "Copiar URL"), action: copy)
+            }
         }
     }
 

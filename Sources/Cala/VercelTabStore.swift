@@ -110,7 +110,7 @@ final class VercelTabStore: ObservableObject {
             refreshBilling(force: force)
             if let projectID, let group = directory?.groups.first(where: { $0.projects.contains { $0.id == projectID } }),
                let project = group.projects.first(where: { $0.id == projectID }) {
-                loadDetail(project, teamID: group.teamID, force: true)
+                loadDetail(project, teamID: group.teamID, plan: group.plan, force: true)
             }
         }
     }
@@ -161,7 +161,7 @@ final class VercelTabStore: ObservableObject {
         }
     }
 
-    func loadDetail(_ project: VercelCore.Project, teamID: String?, force: Bool = false) {
+    func loadDetail(_ project: VercelCore.Project, teamID: String?, plan: String?, force: Bool = false) {
         let now = Date()
         var read = details[project.id] ?? DetailRead()
         guard canRead(at: now), detailTasks[project.id] == nil,
@@ -172,7 +172,8 @@ final class VercelTabStore: ObservableObject {
         rateLimit = nil
         detailTasks[project.id] = Task {
             do {
-                let data = try await ProjectsFetch.vercelDetail(project, teamID: teamID)
+                let environments = VercelCore.readsCustomEnvironments(project: project, teamID: teamID, plan: plan)
+                let data = try await ProjectsFetch.vercelDetail(project, teamID: teamID, environments: environments)
                 guard !Task.isCancelled else { return }
                 read.data = data
                 read.problem = nil
@@ -271,23 +272,36 @@ extension ProjectsFetch {
         return (VercelCore.Directory(account: account, groups: groups), issue)
     }
 
-    static func vercelDetail(_ project: VercelCore.Project, teamID: String?) async throws -> VercelCore.Detail {
+    static func vercelDetail(_ project: VercelCore.Project, teamID: String?,
+                             environments: Bool) async throws -> VercelCore.Detail {
         let token = try vercelTabToken()
         let scope = vercelTeamQuery(teamID)
-        let data = try await vercelTabRequest("/v7/deployments", query: scope + [
+        async let deploymentData = vercelTabRequest("/v7/deployments", query: scope + [
             URLQueryItem(name: "projectId", value: project.id),
             URLQueryItem(name: "limit", value: "\(VercelCore.recentDeploymentLimit)")
         ], token: token)
-        let page = try JSONDecoder().decode(VercelCore.Page<VercelCore.Deployment>.self, from: data)
+        // Every domain of every environment; the view classifies them from their raw fields.
+        async let domainItems: [VercelCore.Domain] = vercelPages("/v9/projects/\(project.id)/domains",
+                                                                 cursorKey: "until", teamID: teamID, token: token)
+        // Not paginated, so not through vercelPages (which would add limit=100).
+        async let environmentData: Data? = environments
+            ? vercelTabRequest("/v9/projects/\(project.id)/custom-environments", query: scope, token: token) : nil
+
+        let page = try JSONDecoder().decode(VercelCore.Page<VercelCore.Deployment>.self, from: await deploymentData)
         var detail = VercelCore.Detail(deployments: VercelCore.recentDeployments(page.items))
-        if project.domains.isEmpty {
-            do {
-                let domains: [VercelCore.Domain] = try await vercelPages("/v9/projects/\(project.id)/domains",
-                    cursorKey: "until", teamID: teamID, query: [URLQueryItem(name: "production", value: "true")], token: token)
-                detail.domains = VercelCore.domainEntries(domains.compactMap(\.productionEntry))
-            } catch {
-                detail.domainError = try vercelScopeProblem(error)
+        do {
+            detail.domains = VercelCore.domainEntries(try await domainItems.map(\.entry))
+        } catch {
+            detail.domainError = try vercelScopeProblem(error)
+        }
+        do {
+            if let data = try await environmentData {
+                detail.environments = try JSONDecoder().decode(VercelCore.Page<VercelCore.CustomEnvironment>.self,
+                                                               from: data).items
             }
+        } catch {
+            // Rate limits and a rejected token still fail the read; anything else leaves the "Environment" label.
+            _ = try vercelScopeProblem(error)
         }
         return detail
     }

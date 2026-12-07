@@ -186,6 +186,7 @@ enum ProjectsSnapshots {
                     {"domain":"cala-web-equipo-cala.vercel.app","environment":"production"},
                     {"domain":"cala-web-git-main-equipo-cala.vercel.app","environment":"production"}],
            "link":{"type":"github","org":"fixture","repo":"cala","productionBranch":"main"},
+           "customEnvironments":[{"id":"env_staging","slug":"staging","type":"preview","createdAt":\(ms(900)),"updatedAt":\(ms(60))}],
            "targets":{"production":{"id":"live","target":"production","readyState":"READY","createdAt":\(ms(6))}},
            "latestDeployments":[{"id":"pre","readyState":"ERROR","createdAt":\(ms(2))}]},
           {"id":"prj_api","name":"cala-api","framework":"hono","updatedAt":\(ms(25)),
@@ -241,7 +242,17 @@ enum ProjectsSnapshots {
                      "The usage fixtures must spend $23.70 and $3.56")
         var details: [String: VercelTabStore.DetailRead] = [:]
         for project in projects { details[project.id] = .init(data: .init(deployments: []), attemptedAt: now) }
-        details["prj_cala"] = .init(data: .init(deployments: deployments), attemptedAt: now)
+        let calaDomains = try decoder.decode(VercelCore.Page<VercelCore.Domain>.self, from: Data("""
+        {"domains":[
+            {"name":"cala.example.com","redirect":"www.cala.example.com","verified":true},
+            {"name":"www.cala.example.com","verified":true},
+            {"name":"estado.cala.example.com","verified":true},
+            {"name":"cala-web.vercel.app","verified":true},
+            {"name":"staging.cala.example.com","customEnvironmentId":"env_staging","verified":true},
+            {"name":"dev.cala.example.com","gitBranch":"dev","verified":true}
+        ]}
+        """.utf8)).items.map(\.entry)
+        details["prj_cala"] = .init(data: .init(deployments: deployments, domains: calaDomains), attemptedAt: now)
         details["prj_api"] = .init(data: nil, loading: true, attemptedAt: now)
         let billing: [String: VercelTabStore.BillingRead] = [
             "team_cala": .init(summary: calaUsage, attemptedAt: now),
@@ -351,12 +362,57 @@ enum ProjectsSnapshots {
         try navigate(.usage(teamID: "team_cala"), "15b-vercel-uso-error")
         // The usage strip's route resolves only for a team that reports usage.
         try navigate(nil, "15c-vercel-uso-error-volver")
+
+        // Domains per environment: long names, an environment with no domain of its own, and many domains.
+        store.publishFixtureDetail("prj_portal", .init(data: .init(deployments: [], domains: [
+            .init(name: "portal-de-clientes-y-proveedores.example.com", redirect: nil, verified: true),
+            .init(name: "portal-de-clientes-y-proveedores-staging.example.com", redirect: nil, verified: false,
+                  gitBranch: "release/preparacion-trimestral")])))
+        try navigate(.project(id: "prj_portal"), "16d-vercel-proyecto-nombres-largos")
+        store.publishFixtureDetail("prj_lab", .init(data: .init(deployments: [], domains: [
+            .init(name: "experimentos.vercel.app", redirect: nil, verified: true),
+            .init(name: "pruebas.example.com", redirect: nil, verified: true, customEnvironmentId: "env_unknown")],
+            environments: [
+                .init(id: "env_qa", slug: "qa", type: "preview",
+                      aliases: ["experimentos-env-qa-laboratorio.vercel.app", "experimentos-git-qa-laboratorio.vercel.app"]),
+                .init(id: "env_prod", slug: "produccion-espejo", type: "production",
+                      aliases: ["experimentos-env-produccion-espejo.vercel.app"])
+            ])))
+        try navigate(.project(id: "prj_lab"), "16e-vercel-proyecto-entorno-sin-dominio")
+        func apiDomain(_ name: String, branch: String? = nil, env: String? = nil, redirect: String? = nil) -> VercelCore.DomainEntry {
+            .init(name: name, redirect: redirect, verified: true, gitBranch: branch, customEnvironmentId: env)
+        }
+        let apiDomains = [
+            apiDomain("cala-api.com"), apiDomain("www.cala-api.com", redirect: "cala-api.com"), apiDomain("docs.cala-api.com"),
+            apiDomain("status.cala-api.com"), apiDomain("sandbox.cala-api.com"), apiDomain("cala-api.vercel.app"),
+            apiDomain("staging.cala-api.com", env: "env_api_staging"), apiDomain("admin-staging.cala-api.com", env: "env_api_staging"),
+            apiDomain("docs-staging.cala-api.com", env: "env_api_staging"),
+            apiDomain("beta.cala-api.com", branch: "beta"), apiDomain("beta-docs.cala-api.com", branch: "beta"),
+            apiDomain("beta-admin.cala-api.com", branch: "beta"),
+            apiDomain("dev.cala-api.com", branch: "dev"), apiDomain("dev-docs.cala-api.com", branch: "dev"),
+            apiDomain("dev-admin.cala-api.com", branch: "dev"),
+            apiDomain("pagos.cala-api.com", branch: "feature-pagos"), apiDomain("pagos-docs.cala-api.com", branch: "feature-pagos"),
+            apiDomain("preprod.cala-api.com", branch: "staging"), apiDomain("preprod-docs.cala-api.com", branch: "staging"),
+            apiDomain("preprod-admin.cala-api.com", branch: "staging")
+        ]
+        precondition(apiDomains.count == 20, "The cala-api fixture has twenty domains")
+        store.publishFixtureDetail("prj_api", .init(data: .init(deployments: [], domains: apiDomains, environments: [
+            .init(id: "env_api_staging", slug: "staging", type: "preview", branchPattern: "staging")
+        ])))
+        try navigate(.project(id: "prj_api"), "16f-vercel-proyecto-muchos-dominios")
+        guard let toggleMany = rowActions["domains|prj_api"] else { throw SnapshotError("Missing domains action for prj_api") }
+        let collapsedMany = appliedLayout?.rows.height
+        toggleMany()
+        try waitForChange("16g-vercel-proyecto-muchos-dominios-abierto", from: collapsedMany)
+        try vercelCapture("16g-vercel-proyecto-muchos-dominios-abierto")
+        try navigate(nil, "16h-vercel-volver-de-dominios")
         try republish("14d-vercel-sin-proyectos") {
             let empty = VercelCore.Directory(account: account, groups: [
                 VercelCore.Group(teamID: "team_docs", slug: "documentacion", name: "Documentación", plan: "hobby", projects: [])
             ])
             store.publishFixture(empty, details: [:], billing: [:], now: now)
         }
+        precondition(frames.allSatisfy { $0.width == 380 }, "Every later Vercel screen must stay 380 pt wide")
         flyout.hide()
     }
 
