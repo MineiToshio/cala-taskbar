@@ -361,8 +361,8 @@ enum VercelCore {
                     project: project)?.primary
     }
 
-    /// Production (always, with or without a domain), named custom environments by slug, branches (staging-like
-    /// names first), then the domains of unknown custom environments as "other".
+    /// Production (always, with or without a domain), then staging-like environments and branches, then the other named
+    /// custom environments by slug, the other branches by name, and the domains of unknown custom environments as "other".
     static func domainGroups(_ entries: [DomainEntry], environments: [CustomEnvironment]?,
                              project: String, productionBranch: String?) -> [DomainGroup] {
         var production: [DomainEntry] = []
@@ -437,7 +437,26 @@ enum VercelCore {
 
         let unknown = custom.keys.filter { !known.contains($0) }.sorted().flatMap { custom[$0] ?? [] }
         add(.other, name: nil, pattern: nil, unknown)
-        return groups
+        return stagingFirst(groups)
+    }
+
+    /// Production first, then every environment or branch with a staging-like name (in `stagingBranchNames` order,
+    /// a custom environment before a branch of the same name), then the rest in the order they came.
+    static func stagingFirst(_ groups: [DomainGroup]) -> [DomainGroup] {
+        func rank(_ group: DomainGroup) -> Int? {
+            switch group.environment {
+            case .production, .other: return nil
+            case .custom, .branch:
+                guard let index = group.name.flatMap({ stagingBranchNames.firstIndex(of: $0.lowercased()) }) else { return nil }
+                if case .branch = group.environment { return index * 2 + 1 }
+                return index * 2
+            }
+        }
+        let ranked = groups.enumerated().compactMap { offset, group in rank(group).map { (rank: $0, offset: offset, group: group) } }
+            .sorted { ($0.rank, $0.offset) < ($1.rank, $1.offset) }
+        let production = groups.filter { $0.environment == .production }
+        let rest = groups.filter { $0.environment != .production && rank($0) == nil }
+        return production + ranked.map(\.group) + rest
     }
 
     /// The lines to show. Collapsed: the first line of the first `groupLimit` groups. Expanded: every group, at most

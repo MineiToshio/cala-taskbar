@@ -1429,24 +1429,17 @@ private extension ProjectsPane {
     }
 
     @ViewBuilder func vercelFacts(_ project: VercelCore.Project, now: Date) -> some View {
-        let framework = VercelCore.frameworkName(project.framework)
         // The header already says when production changed; repeating the same age adds nothing.
         let updated = project.updatedAt.flatMap { date in
             project.latestProduction?.createdAt.map({ age($0, now: now) }) == age(date, now: now) ? nil : date
         }
-        if project.productionBranch != nil || framework != nil || updated != nil {
+        if project.productionBranch != nil || updated != nil {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
                 if let branch = project.productionBranch {
                     GridRow {
                         vercelFactLabel(tx("Production branch", "Rama de producción"))
                         Text(VercelCore.clip(branch, maxCharacters: 32, at: ["/", "-", "_"]))
                             .font(.system(size: 10.5, design: .monospaced)).lineLimit(1).help(branch)
-                    }
-                }
-                if let framework {
-                    GridRow {
-                        vercelFactLabel(tx("Framework", "Framework"))
-                        Text(framework).font(.system(size: 11))
                     }
                 }
                 if let updated {
@@ -1479,7 +1472,7 @@ private extension ProjectsPane {
         let labels = Dictionary(zip(groups.map(\.environment), VercelCore.groupLabels(groups)),
                                 uniquingKeysWith: { first, _ in first })
         let names = shown.rows.compactMap { $0.line?.name }
-        let widths = [32, 26, 20]
+        let widths = [46, 38, 32, 26, 20]
         let compact = Dictionary(uniqueKeysWithValues: widths.map { width in
             (width, Dictionary(zip(names, VercelCore.compactDomains(names, maxCharacters: width)),
                                uniquingKeysWith: { first, _ in first }))
@@ -1536,23 +1529,9 @@ private extension ProjectsPane {
         .padding(.top, 4)
     }
 
-    @ViewBuilder func vercelEnvironmentLabel(_ group: VercelCore.DomainGroup, label: String?) -> some View {
-        Group {
-            switch group.environment {
-            case .branch(let branch):
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Image(systemName: "arrow.triangle.branch").font(.system(size: 9)).accessibilityHidden(true)
-                    Text(label ?? branch).font(.system(size: 10.5, design: .monospaced))
-                }
-                .foregroundStyle(secondary)
-            default:
-                Text(vercelEnvironmentName(group, label: label))
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary)
-            }
-        }
-        .lineLimit(1).fixedSize()
-        // A fixed minimum keeps the value column in the same place from one project to the next.
-        .frame(minWidth: 118, alignment: .leading)
+    /// One style for every environment: the same label as the facts below; the domains carry the emphasis.
+    func vercelEnvironmentLabel(_ group: VercelCore.DomainGroup, label: String?) -> some View {
+        vercelFactLabel(vercelEnvironmentName(group, label: label)).lineLimit(1)
     }
 
     func vercelEnvironmentName(_ group: VercelCore.DomainGroup, label: String?) -> String {
@@ -1617,7 +1596,7 @@ private extension ProjectsPane {
         return line.name
     }
 
-    /// A domain with its ↗ button; `forms` are its shortened forms, widest first.
+    /// A domain that is itself the link; `forms` are its shortened forms, widest first.
     @ViewBuilder func vercelDomainValue(_ row: VercelCore.DomainRow, line: VercelCore.DomainLine, forms: [String]) -> some View {
         let url = VercelCore.webURL(line.name)
         let unverified = line.verified == false
@@ -1630,25 +1609,30 @@ private extension ProjectsPane {
             notice = tx("Copied.", "Copiado.")
             undoID = nil
         }
-        VStack(alignment: .leading, spacing: -2) {
-            HStack(spacing: 4) {
-                // The longest form that fits, shortened by whole words and labels.
-                ViewThatFits(in: .horizontal) {
-                    ForEach(Array(forms.enumerated()), id: \.offset) { _, form in
-                        Text(form).lineLimit(1)
-                    }
-                }
-                .font(.system(size: 11)).foregroundStyle(row.isPrimary ? secondary : muted)
-                .help(vercelDomainHelp(line))
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(spoken.joined(separator: ", "))
-                .accessibilityAction(named: tx("Copy URL", "Copiar URL"), copy)
-                Spacer(minLength: 2)
-                if let url {
-                    vercelIconLink("arrow.up.right", title: tx("Open \(line.name)", "Abrir \(line.name)"), url: url)
-                }
+        // The longest form that fits, shortened by whole words and labels.
+        let text = ViewThatFits(in: .horizontal) {
+            ForEach(Array(forms.enumerated()), id: \.offset) { _, form in
+                Text(form).lineLimit(1)
             }
-            .frame(minHeight: 22)
+        }
+        .font(.system(size: 11)).foregroundStyle(row.isPrimary ? Color.primary : secondary)
+        VStack(alignment: .leading, spacing: -2) {
+            HStack(spacing: 0) {
+                if let url {
+                    Button { open(url) } label: { text.frame(minHeight: 22).contentShape(Rectangle()) }
+                        .buttonStyle(.plainPointer)
+                        .help(vercelDomainHelp(line))
+                        .accessibilityLabel(spoken.joined(separator: ", "))
+                        .accessibilityHint(tx("Opens in the browser", "Se abre en el navegador"))
+                        .accessibilityAction(named: tx("Copy URL", "Copiar URL"), copy)
+                } else {
+                    text.frame(minHeight: 22)
+                        .help(vercelDomainHelp(line))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(spoken.joined(separator: ", "))
+                }
+                Spacer(minLength: 0)
+            }
             if unverified {
                 Label(tx("Not verified", "Sin verificar"), systemImage: "exclamationmark.triangle")
                     .font(.system(size: 10.5)).foregroundStyle(color(.attention))

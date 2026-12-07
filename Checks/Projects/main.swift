@@ -1542,14 +1542,14 @@ let wp3Merged = VercelCore.domainGroups([wp3("app.example.com"), wp3("staging.ex
                                          wp3("api-staging.example.com", env: "env_merge")],
                                         environments: wp3Envs, project: "app", productionBranch: "main")
 expect("Vercel environment: custom env domains merge /domains and env.domains; currentDeploymentAliases without -git- only when both are empty and type is preview or missing; production/development envs with no domains make no group",
-       wp3Merged.map(\.environment) == [.production, .custom(id: "env_empty"), .custom(id: "env_alias"), .custom(id: "env_merge"),
-                                        .custom(id: "env_untyped")]
-       && wp3Merged.map(\.name) == [nil, "empty", "qa", "staging", "uat"]
-       && wp3Merged[1].primary == nil && wp3Merged[1].extras.isEmpty
-       && wp3Merged[3].primary?.name == "staging.example.com"
-       && wp3Merged[3].extras.map(\.name) == ["api-staging.example.com", "staging-own.example.com"]
-       && wp3Merged[2].primary?.name == "app-env-qa-team.vercel.app" && wp3Merged[2].extras.isEmpty
-       && wp3Merged[4].primary?.name == "app-env-uat-team.vercel.app")
+       wp3Merged.map(\.environment) == [.production, .custom(id: "env_merge"), .custom(id: "env_untyped"), .custom(id: "env_alias"),
+                                        .custom(id: "env_empty")]
+       && wp3Merged.map(\.name) == [nil, "staging", "uat", "qa", "empty"]
+       && wp3Merged[4].primary == nil && wp3Merged[4].extras.isEmpty
+       && wp3Merged[1].primary?.name == "staging.example.com"
+       && wp3Merged[1].extras.map(\.name) == ["api-staging.example.com", "staging-own.example.com"]
+       && wp3Merged[3].primary?.name == "app-env-qa-team.vercel.app" && wp3Merged[3].extras.isEmpty
+       && wp3Merged[2].primary?.name == "app-env-uat-team.vercel.app")
 let wp3ProdEnv = VercelCore.CustomEnvironment(id: "env_p", slug: "mirror", type: "production",
                                               domains: [wp3("mirror.example.com")], aliases: ["app-env-mirror.vercel.app"])
 let wp3ProdEnvGroups = VercelCore.domainGroups([wp3("app.example.com"), wp3("live.example.com", env: "env_p")],
@@ -1583,10 +1583,20 @@ let wp3Ordered = VercelCore.domainGroups([wp3("beta.example.com", branch: "beta"
                                           wp3("u.example.com", env: "env_u"), wp3("app.example.com"),
                                           wp3("q.example.com", env: "env_alias"), wp3("m.example.com", env: "env_merge")],
                                          environments: Array(wp3Envs.dropLast()), project: "app", productionBranch: "main")
-expect("Vercel groups: order is production, named environments by slug, staging-like branches in list order, other branches by name, then other",
-       wp3Ordered.map(\.environment) == [.production, .custom(id: "env_alias"), .custom(id: "env_merge"),
-                                         .custom(id: "env_untyped"),
-                                         .branch("staging"), .branch("dev"), .branch("beta"), .branch("feature-pagos"), .other])
+expect("Vercel groups: order is production, then every staging-like environment or branch (in the staging-names order, an environment before a branch of the same name), then the other branches by name, then other",
+       wp3Ordered.map(\.environment) == [.production, .custom(id: "env_merge"), .branch("staging"),
+                                         .custom(id: "env_untyped"), .custom(id: "env_alias"),
+                                         .branch("dev"), .branch("beta"), .branch("feature-pagos"), .other])
+let wp3Late = VercelCore.domainGroups([wp3("app.example.com"), wp3("a.example.com", env: "env_alpha"),
+                                       wp3("z.example.com", env: "env_zed"), wp3("s.example.com", branch: "Staging"),
+                                       wp3("b.example.com", branch: "beta"), wp3("t.example.com", env: "env_test")],
+                                      environments: [VercelCore.CustomEnvironment(id: "env_alpha", slug: "alpha", type: "preview"),
+                                                     VercelCore.CustomEnvironment(id: "env_zed", slug: "zed", type: "preview"),
+                                                     VercelCore.CustomEnvironment(id: "env_test", slug: "TEST", type: "preview")],
+                                      project: "app", productionBranch: "main")
+expect("Vercel groups: a branch called staging comes right after production, ahead of any other custom environment; names match case-insensitively",
+       wp3Late.map(\.environment) == [.production, .branch("Staging"), .custom(id: "env_test"), .custom(id: "env_alpha"),
+                                      .custom(id: "env_zed"), .branch("beta")])
 expect("Vercel groups: a branch whose only domain is a -git- alias has no group; production shows even with no domain",
        VercelCore.domainGroups([wp3("app-git-dev-team.vercel.app", branch: "dev")], environments: [], project: "app",
                                productionBranch: "main").map(\.environment) == [.production]
