@@ -143,9 +143,12 @@ struct ProjectsTokenSettings: View {
     @ObservedObject private var service = ProjectsService.shared
     @Environment(\.settingsSnapshot) private var snapshot
     @State private var token = ""
-    @State private var saving = false
+    @State private var submitting = false
+    @State private var testing = false
     @State private var guideExpanded = false
-    @State private var problem: String?
+    @State private var result: Result<ProjectsTokenIdentity, ProjectsProblem>?
+    @State private var storageError: String?
+    @State private var resultID = UUID()
 
     var body: some View {
         Card {
@@ -154,7 +157,7 @@ struct ProjectsTokenSettings: View {
                     .font(.system(size: 13, weight: .medium))
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    SecureField(tx("\(provider.name) token", "Token de \(provider.name)"), text: $token)
+                    SecureField(tx("\(provider.name) token", "Token de \(provider.name)"), text: draftBinding)
                         .textFieldStyle(.roundedBorder)
                         .disabled(saving)
                         .onSubmit { if canSave { update(token) } }
@@ -163,21 +166,29 @@ struct ProjectsTokenSettings: View {
                         .disabled(!canSave)
                 }
                 HStack {
-                    if connection.canDisconnect {
-                        Button(tx("Check connection", "Probar conexión")) {
-                            problem = nil
-                            service.checkTokenSettings(provider, force: true)
+                    if !draft.isEmpty || hasStoredToken || testing {
+                        Button(action: test) {
+                            HStack(spacing: 5) {
+                                if testing { ProgressView().controlSize(.small) }
+                                Text(testing ? tx("Testing…", "Probando…") : tx("Test connection", "Probar conexión"))
+                            }
                         }
                         .settingsPointer()
                         .disabled(busy)
+                    }
+                    if hasStoredToken {
                         Button(tx("Remove", "Quitar")) { update(nil) }
                             .settingsPointer()
                             .disabled(busy)
                     }
-                    if busy { ProgressView().controlSize(.small) }
+                    if saving { ProgressView().controlSize(.small) }
                 }
-                if let problem {
-                    Text(problem).font(.system(size: 12)).foregroundStyle(.secondary)
+                if let result { resultLine(result) }
+                if let storageError {
+                    Label(storageError, systemImage: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Button {
                     guideExpanded.toggle()
@@ -191,16 +202,20 @@ struct ProjectsTokenSettings: View {
 
                 if guideExpanded {
                     VStack(alignment: .leading, spacing: 6) {
+                        Link("1. " + tokenLinkText, destination: tokenURL).settingsPointer()
+                        if provider == .sentry {
+                            Text(tx("Use a personal token. Organization tokens don't work in Cala.",
+                                    "Usa un personal token. Los organization tokens no funcionan en Cala."))
+                                .foregroundStyle(.secondary)
+                        }
                         ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                            Text("\(index + 1). \(step)").fixedSize(horizontal: false, vertical: true)
+                            Text("\(index + 2). \(step)").fixedSize(horizontal: false, vertical: true)
                         }
                         if provider == .vercel {
                             Text(tx("Vercel access tokens have no read-only option. Cala only reads data and stores the token in Keychain.",
                                     "Vercel no ofrece tokens de solo lectura. Cala solo lee datos y guarda el token en el Llavero."))
                                 .foregroundStyle(.secondary)
                         }
-                        Link(tx("Open token creation page", "Abrir página de creación"), destination: tokenURL)
-                            .settingsPointer()
                     }
                     .font(.system(size: 12))
                 }
@@ -209,7 +224,16 @@ struct ProjectsTokenSettings: View {
             .padding(16)
         }
         .task {
-            if snapshot == nil { service.checkTokenSettings(provider) }
+            guard snapshot == nil else { return }
+            await service.loadStoredTokenPresence(provider)
+            guard !Task.isCancelled else { return }
+            service.checkTokenSettings(provider)
+        }
+        .onDisappear { clearResult() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
+            if let window = notification.object as? NSWindow, window === SettingsWindowController.shared.window {
+                clearResult()
+            }
         }
     }
 
@@ -217,25 +241,28 @@ struct ProjectsTokenSettings: View {
         switch provider {
         case .vercel:
             [
-                tx("In your Vercel account, go to Settings → Tokens.", "En tu cuenta de Vercel, entra en Settings → Tokens."),
                 tx("Name the token Cala.", "Ponle Cala como nombre al token."),
-                tx("Under Scope, pick your team and select All Projects if shown. Pick Full Account if you use multiple teams or personal projects.",
-                   "En Scope, elige tu equipo y selecciona All Projects si aparece. Elige Full Account si usas varios equipos o proyectos personales."),
-                tx("Choose 90 days if available, then click Create. Cala will tell you when the token stops working.",
-                   "Elige 90 días si aparece esa opción y pulsa Create. Cala te avisará cuando el token deje de funcionar."),
+                tx("Under Scope, select Full Account (recommended).",
+                   "En Scope, selecciona Full Account (recomendado)."),
+                tx("Choose an expiry, then click Create.", "Elige cuándo caduca el token y pulsa Create."),
                 tx("Copy the token and paste it here. Vercel shows it only once.",
                    "Copia el token y pégalo aquí. Vercel lo muestra una sola vez.")
             ]
         case .sentry:
             [
-                tx("Go to Personal Tokens and click Create New Token. Choose a Personal Token. Organization Tokens won’t work in Cala.",
-                   "Entra en Personal Tokens y pulsa Create New Token. Usa un Personal Token. Los Organization Tokens no funcionan en Cala."),
                 tx("In Name, enter Cala.", "En Name, escribe Cala."),
                 tx("In Permissions, set Organization and Issue & Event to Read. Leave everything else at No Access. The preview should show org:read and event:read.",
                    "En Permissions, pon Organization e Issue & Event en Read. Deja el resto en No Access. La vista previa debe mostrar org:read y event:read."),
                 tx("Click Create Token, copy the token and paste it here.",
                    "Pulsa Create Token, copia el token y pégalo aquí.")
             ]
+        }
+    }
+
+    private var tokenLinkText: String {
+        switch provider {
+        case .vercel: tx("Open the token creation page", "Entra a la página de creación de tokens")
+        case .sentry: tx("Open the personal token creation page", "Entra a la página de creación de un personal token")
         }
     }
 
@@ -247,33 +274,117 @@ struct ProjectsTokenSettings: View {
     }
 
     private var connection: ProjectsConnection { service.settingsConnection(provider) }
-    private var busy: Bool { saving || service.checkingTokens.contains(provider) }
-    private var canSave: Bool { !busy && !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var saving: Bool { submitting || service.changingTokens.contains(provider) }
+    private var hasStoredToken: Bool { service.storedTokens[provider] == true }
+    private var busy: Bool { saving || testing || service.checkingTokens.contains(provider) }
+    private var draft: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSave: Bool { !busy && !draft.isEmpty }
+
+    private var draftBinding: Binding<String> {
+        Binding(get: { token }, set: { value in
+            guard token != value else { return }
+            token = value
+            clearResult()
+        })
+    }
+
+    private func clearResult() {
+        result = nil
+        storageError = nil
+        resultID = UUID()
+    }
+
+    private func test() {
+        guard !busy, !draft.isEmpty || hasStoredToken else { return }
+        let value = draft.isEmpty ? nil : draft
+        clearResult()
+        let id = resultID
+        testing = true
+        Task {
+            defer { testing = false }
+            do {
+                let identity = try await service.testToken(value, for: provider)
+                if resultID == id, let identity { result = .success(identity) }
+            } catch {
+                if resultID == id { result = .failure(ProjectsProblem(error)) }
+            }
+        }
+    }
 
     private func update(_ value: String?) {
-        saving = true
-        problem = nil
+        guard !busy else { return }
+        submitting = true
+        clearResult()
+        let id = resultID
         Task {
-            defer { saving = false }
+            defer { submitting = false }
             do {
-                try await service.save(value, for: provider)
+                let identity = try await service.save(value, for: provider)
                 token = ""
+                if resultID == id, let identity { result = .success(identity) }
             } catch {
+                guard resultID == id else { return }
                 let issue = ProjectsProblem(error)
-                if case .sentryPermission = issue {
-                    problem = tx("The new token wasn’t saved. \(issue.text)", "No se guardó el token nuevo. \(issue.text)")
-                    guideExpanded = true
-                } else if issue == .sentryNoOrganizations {
-                    problem = tx("The new token wasn’t saved. \(issue.text)", "No se guardó el token nuevo. \(issue.text)")
-                } else if issue.isTokenRejection {
-                    problem = ProjectsProblem.tokenRejectionText
-                    guideExpanded = true
-                } else if value == nil || issue == .keychain {
-                    problem = tx("Couldn’t save the change (\(issue.text)).", "No se pudo guardar el cambio (\(issue.text)).")
+                if issue == .keychain {
+                    storageError = storageFailure(removing: value == nil)
+                    return
+                }
+                result = .failure(issue)
+                if issue.isTokenRejection { guideExpanded = true }
+            }
+        }
+    }
+
+    private func storageFailure(removing: Bool) -> String {
+        if removing {
+            return tx("Couldn’t remove the token from Keychain. Cala kept your saved token.",
+                      "No se pudo quitar el token del Llavero. Cala conserva el token guardado.")
+        }
+        if hasStoredToken {
+            return tx("Couldn’t save the new token in Keychain. Cala kept your previous token.",
+                      "No se pudo guardar el token nuevo en el Llavero. Cala conserva el token anterior.")
+        }
+        return tx("Couldn’t save the token in Keychain.", "No se pudo guardar el token en el Llavero.")
+    }
+
+    private func resultLine(_ result: Result<ProjectsTokenIdentity, ProjectsProblem>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            switch result {
+            case .success(let identity):
+                Label(tx("Connection works", "Conexión correcta"), systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                switch identity {
+                case .vercel(let username, let teams, let teamsProblem):
+                    Text(tx("User: \(username)", "Usuario: \(username)"))
+                    if !teams.isEmpty {
+                        Text(tx("Teams: \(teams.joined(separator: ", "))", "Equipos: \(teams.joined(separator: ", "))"))
+                    }
+                    if let teamsProblem {
+                        Text(tx("Teams unavailable", "Equipos no disponibles") + " · " + teamsProblem.text)
+                            .foregroundStyle(.secondary)
+                    }
+                case .sentry(let user, let organizations, let partial):
+                    Text(tx("User: \(user)", "Usuario: \(user)"))
+                    Text(tx("Organizations: \(organizations.joined(separator: ", "))",
+                            "Organizaciones: \(organizations.joined(separator: ", "))"))
+                    if partial {
+                        Text(tx("Partial access. Some organizations couldn’t be checked.",
+                                "Acceso parcial. No se pudieron comprobar algunas organizaciones."))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            case .failure(let problem):
+                Label(tx("Connection failed", "Conexión incorrecta"), systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                if problem == .accessDenied {
+                    Text(tx("Vercel denied access. Check the token’s scope and team access.",
+                            "Vercel denegó el acceso. Revisa el alcance del token y su acceso al equipo."))
                 } else {
-                    problem = tx("Couldn’t test the connection (\(issue.text)).", "No se pudo probar la conexión (\(issue.text)).")
+                    Text(problem.text)
                 }
             }
         }
+        .font(.system(size: 12))
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

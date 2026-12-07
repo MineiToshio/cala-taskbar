@@ -35,8 +35,11 @@ final class ProjectsService: ObservableObject {
     @Published private(set) var connections: [ProjectsProvider: ProjectsConnection] = [:]
     @Published private var settingsChecks: [ProjectsProvider: ProjectsConnection] = [:]
     @Published private(set) var checkingTokens = Set<ProjectsProvider>()
+    @Published private(set) var changingTokens = Set<ProjectsProvider>()
+    @Published private(set) var storedTokens: [ProjectsProvider: Bool] = [:]
     @Published private(set) var refreshing = false
     @Published private var providerReads: [ProjectsProvider: Date] = [:]
+    private var storedTokenReads: [ProjectsProvider: UUID] = [:]
     private var pinned = Set<String>()
     private var snoozes: [String: Date] = [:]
     private var presentation = ProjectsSnapshotCache()
@@ -80,7 +83,6 @@ final class ProjectsService: ObservableObject {
 
     private var store: ConfigStore?
     private var runID: UUID?
-    private var changingTokens = Set<ProjectsProvider>()
     private var timer: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var lastAttempt = Date.distantPast
@@ -159,7 +161,7 @@ final class ProjectsService: ObservableObject {
                     case .github(let path, let result):
                         applyGitHub(result, path: path)
                     case .vercelToken(let stored):
-                        vercelTab.setTokenPresence(stored)
+                        publishTokenPresence(stored, for: .vercel)
                         continue
                     case .vercel(let result):
                         applyVercel(result)
@@ -266,37 +268,69 @@ final class ProjectsService: ObservableObject {
     }
 
     func settingsConnection(_ provider: ProjectsProvider) -> ProjectsConnection {
-        settingsChecks[provider] ?? connection(provider)
+        connections[provider] ?? settingsChecks[provider] ?? .checking
     }
 
-    func checkTokenSettings(_ provider: ProjectsProvider, force: Bool = false) {
-        guard force || settingsConnection(provider).shouldProbeFromSettings(trayActive: store != nil) else { return }
+    func checkTokenSettings(_ provider: ProjectsProvider) {
+        guard settingsConnection(provider).shouldProbeFromSettings(trayActive: store != nil) else { return }
         guard !changingTokens.contains(provider), checkingTokens.insert(provider).inserted else { return }
         Task {
             let status = await ProjectsFetch.storedConnection(provider)
             settingsChecks[provider] = status
             checkingTokens.remove(provider)
+            if status == .connected, connections[provider]?.shouldProbeFromSettings(trayActive: true) == true {
+                refresh()
+            }
         }
     }
 
-    func save(_ token: String?, for provider: ProjectsProvider) async throws {
-        let token = token?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let token, token.isEmpty || token.contains(where: { $0.isWhitespace || $0.isNewline }) {
-            throw ProjectsProblem.invalidToken
+    func loadStoredTokenPresence(_ provider: ProjectsProvider) async {
+        let readID = UUID()
+        storedTokenReads[provider] = readID
+        let present = try? await Task.detached { try ProjectsKeychain.token(provider) != nil }.value
+        guard !Task.isCancelled, storedTokenReads[provider] == readID, let present else { return }
+        publishTokenPresence(present, for: provider)
+    }
+
+    private func publishTokenPresence(_ present: Bool, for provider: ProjectsProvider, tokenChanged: Bool = false) {
+        if storedTokens[provider] != present { storedTokens[provider] = present }
+        if provider == .vercel {
+            if tokenChanged { vercelTab.reset(hasToken: present) }
+            else { vercelTab.setTokenPresence(present) }
         }
+    }
+
+    func testToken(_ draft: String?, for provider: ProjectsProvider) async throws -> ProjectsTokenIdentity? {
+        guard !changingTokens.contains(provider), checkingTokens.insert(provider).inserted else { return nil }
+        defer { checkingTokens.remove(provider) }
+        if let draft { return try await ProjectsFetch.validate(draft, for: provider) }
+        let stored = try await Task.detached { try ProjectsKeychain.token(provider) }.value
+        storedTokenReads.removeValue(forKey: provider)
+        publishTokenPresence(stored != nil, for: provider)
+        guard let stored else { throw ProjectsProblem.noStoredToken }
+        return try await ProjectsFetch.validate(stored, for: provider)
+    }
+
+    func save(_ token: String?, for provider: ProjectsProvider) async throws -> ProjectsTokenIdentity? {
+        let token = token?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !checkingTokens.contains(provider), changingTokens.insert(provider).inserted else {
-            throw ProjectsProblem.keychain
+            throw ProjectsProblem.tokenCheckInProgress
         }
         defer {
             changingTokens.remove(provider)
             refresh()
         }
-        if let token { try await ProjectsFetch.validate(token, for: provider) }
+        let identity: ProjectsTokenIdentity? = if let token {
+            try await ProjectsFetch.validate(token, for: provider)
+        } else {
+            nil
+        }
         cancelRefresh()
         try await Task.detached(priority: .userInitiated) { try ProjectsKeychain.save(token, for: provider) }.value
+        storedTokenReads.removeValue(forKey: provider)
+        publishTokenPresence(token != nil, for: provider, tokenChanged: true)
         switch provider {
         case .vercel:
-            vercelTab.reset(hasToken: token != nil)
             deployments.removeAll()
             pendingDeployAlerts.removeAll()
             deployAlerts = ProjectsDeployAlertHistory()
@@ -307,6 +341,7 @@ final class ProjectsService: ObservableObject {
         settingsChecks.removeValue(forKey: provider)
         connections[provider] = token == nil ? .disconnected : .connected
         invalidateSnapshot()
+        return identity
     }
 
     private func cancelRefresh() {
@@ -556,24 +591,25 @@ enum ProjectsFetch {
         do {
             try Task.checkCancellation()
             guard let token = try ProjectsKeychain.token(provider) else { return .disconnected }
-            try await validate(token, for: provider)
+            _ = try await validate(token, for: provider)
             return .connected
         } catch {
             return .failed(ProjectsProblem(error))
         }
     }
 
-    static func validate(_ token: String, for provider: ProjectsProvider) async throws {
+    static func validate(_ token: String, for provider: ProjectsProvider) async throws -> ProjectsTokenIdentity {
+        guard !token.isEmpty, !token.contains(where: \.isWhitespace) else { throw ProjectsProblem.invalidToken }
+        let read: ProjectsCore.TokenProbe = { host, path, query in
+            try await rawRequest(host: host, path: path, query: query, token: token)
+        }
         do {
             switch provider {
             case .vercel:
-                _ = try await request(host: vercelHost, path: vercelTeamsPath,
-                                      query: [URLQueryItem(name: "limit", value: "1")], token: token)
+                return try await ProjectsCore.checkVercelToken(read: read)
             case .sentry:
-                try await ProjectsCore.validateSentry { host, path, query in
-                    let (data, _) = try await request(host: host, path: path, query: query, token: token)
-                    return data
-                }
+                if let problem = ProjectsCore.sentryTokenTypeProblem(token) { throw problem }
+                return try await ProjectsCore.checkSentryToken(read: read)
             }
         } catch {
             throw ProjectsProblem(error)
@@ -636,6 +672,14 @@ enum ProjectsFetch {
                             ProjectsProblem.httpStatus(response.statusCode)
                         })
         async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await rawRequest(host: host, path: path, query: query, token: token, accept: accept)
+        if let problem = statusProblem(data, response) { throw problem }
+        return (data, response)
+    }
+
+    private static func rawRequest(host: String, path: String, query: [URLQueryItem], token: String,
+                                   accept: String = "application/json")
+        async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         var components = URLComponents()
         components.scheme = "https"
@@ -649,12 +693,11 @@ enum ProjectsFetch {
         request.setValue(accept, forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ProjectsProblem.response }
-        if let problem = statusProblem(data, http) { throw problem }
         return (data, http)
     }
 
-    private static let vercelHost = "api.vercel.com"
-    private static let vercelTeamsPath = "/v2/teams"
+    private static let vercelHost = ProjectsCore.vercelHost
+    private static let vercelTeamsPath = ProjectsCore.vercelTeamsPath
 
     private static func vercel(_ token: String, github: Task<ProjectsGitHubRead, Never>) async throws -> ProjectsScopes<ProjectDeployment> {
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))

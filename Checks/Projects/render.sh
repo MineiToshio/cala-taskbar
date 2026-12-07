@@ -151,6 +151,12 @@ extension ProjectsService {
         display = Display(status: .connected("fixture"), updatedAt: now)
         snapshot = value
     }
+
+    #if !PROJECTS_BEFORE
+    func publishVercelTokenFixture() {
+        publishTokenPresence(true, for: .vercel)
+    }
+    #endif
 }
 SWIFT
 

@@ -201,6 +201,7 @@ enum ProjectsSnapshots {
         ]
         let project = projects[0]
         let usage = try vercelBillingFixture(now: now)
+        ProjectsService.shared.publishVercelTokenFixture()
         ProjectsService.shared.vercelTab.publishFixture(.init(account: account, groups: groups), project: project,
                                                        detail: .init(deployments: deployments), teamID: "team_cala",
                                                        usage: usage, now: now)
