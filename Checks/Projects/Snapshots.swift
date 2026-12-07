@@ -202,9 +202,11 @@ enum ProjectsSnapshots {
         let project = projects[0]
         let usage = try vercelBillingFixture(now: now)
         ProjectsService.shared.publishVercelTokenFixture()
-        ProjectsService.shared.vercelTab.publishFixture(.init(account: account, groups: groups), project: project,
-                                                       detail: .init(deployments: deployments), teamID: "team_cala",
-                                                       usage: usage, now: now)
+        ProjectsService.shared.vercelTab.publishFixture(
+            .init(account: account, groups: groups),
+            details: [project.id: .init(data: .init(deployments: deployments), attemptedAt: now),
+                      projects[1].id: .init(data: .init(deployments: []), attemptedAt: now)],
+            billing: ["team_cala": .init(summary: usage, attemptedAt: now)], now: now)
         let flyout = FlyoutController(model: model) { _, _, _ in }
         defer { flyout.stop() }
         open(flyout, barTop: 74, room: 776, budget: 700)

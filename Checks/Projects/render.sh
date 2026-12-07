@@ -27,6 +27,7 @@ _ = NSApplication.shared
 do {
     try MainActor.assumeIsolated {
         try ProjectsSnapshots.run(output: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
+        // SETTINGS_SNAPSHOTS
     }
 } catch {
     fputs("Projects snapshot failed: \(error)\n", stderr)
@@ -154,7 +155,7 @@ extension ProjectsService {
 
     #if !PROJECTS_BEFORE
     func publishVercelTokenFixture() {
-        publishTokenPresence(true, for: .vercel)
+        publishTokenState(.stored, for: .vercel)
     }
     #endif
 }
@@ -166,18 +167,52 @@ if [[ "$mode" == after ]]; then
     cat >> "$work/VercelTabStore.swift" <<'SWIFT'
 
 extension VercelTabStore {
-    func publishFixture(_ value: VercelCore.Directory, project: VercelCore.Project, detail: VercelCore.Detail,
-                        teamID: String, usage: VercelBilling.Summary, now: Date) {
+    /// Seeds every read so the tab never starts a fetch (and so never asks the Keychain for the token).
+    func publishFixture(_ value: VercelCore.Directory, details: [String: DetailRead], billing: [String: BillingRead], now: Date) {
         reset(hasToken: true)
         directory = value
         updatedAt = now
         lastAttempt = now
-        details[project.id] = DetailRead(data: detail, attemptedAt: now)
-        billing[teamID] = BillingRead(summary: usage, attemptedAt: now)
+        self.details = details
+        self.billing = billing
     }
+
+    var fixtureIdle: Bool { directoryTask == nil && detailTasks.isEmpty && billingTasks.isEmpty }
 }
 SWIFT
     files=(${files:#Sources/Cala/VercelTabStore.swift} "$work/VercelTabStore.swift")
+fi
+
+# The harness never reads the real Keychain: in its copy of ProjectsKeychain.swift the token read and the save
+# throw, and the presence probe reports "unknown". Any fixture gap then fails as a Keychain error instead of
+# asking macOS for the secret.
+/usr/bin/sed -e '/^    func token(_ provider: ProjectsProvider) throws -> String? {$/a\
+        throw ProjectsProblem.keychain
+' -e '/^    func save(_ token: String?, for provider: ProjectsProvider) throws {$/a\
+        throw ProjectsProblem.keychain
+' -e '/^    func presence(_ provider: ProjectsProvider) -> ProjectsTokenState? {$/a\
+        return nil
+' Sources/Cala/ProjectsKeychain.swift > "$work/ProjectsKeychain.swift"
+inserted=$(/usr/bin/diff Sources/Cala/ProjectsKeychain.swift "$work/ProjectsKeychain.swift" | /usr/bin/grep -c '^> ' || true)
+if [[ "$inserted" != 3 ]]; then
+    print -u2 "The Keychain guard no longer matches ProjectsKeychain.swift ($inserted of 3 insertions)"
+    exit 1
+fi
+files=(${files:#Sources/Cala/ProjectsKeychain.swift} "$work/ProjectsKeychain.swift")
+if (( ${#files[(r)Sources/Cala/ProjectsKeychain.swift]} )) || (( ! ${#files[(r)$work/ProjectsKeychain.swift]} )); then
+    print -u2 'The Keychain guard copy was not swapped into the sources'
+    exit 1
+fi
+
+# Settings captures, when the Settings harness exists.
+extra=()
+if [[ "$mode" == after && -f "$harness/SettingsSnapshots.swift" ]]; then
+    extra+=("$harness/SettingsSnapshots.swift")
+    /usr/bin/sed -i '' 's#^        // SETTINGS_SNAPSHOTS$#        try ProjectsSettingsSnapshots.run(output: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))#' "$work/main.swift"
+    if ! /usr/bin/grep -q 'ProjectsSettingsSnapshots.run' "$work/main.swift"; then
+        print -u2 'The Settings snapshot hook did not apply'
+        exit 1
+    fi
 fi
 sdk=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
 flags=()
@@ -191,5 +226,5 @@ swiftc "${flags[@]}" -sdk "$sdk" -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "${CALA_MODULE_CACHE:-$work/modules}" -whole-module-optimization -num-threads 4 \
     -framework OpenDirectory -o "$work/projects-snapshots" \
     "$work/main.swift" "$work/AppPaths.swift" "$work/Flyout.swift" "$work/ProjectsService.swift" \
-    "$work/ProjectsViews.swift" "$harness/Snapshots.swift" "${files[@]}"
+    "$work/ProjectsViews.swift" "$harness/Snapshots.swift" "${extra[@]}" "${files[@]}"
 "$work/projects-snapshots" "$output" -AppleShowScrollBars Always
