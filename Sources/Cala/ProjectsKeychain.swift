@@ -159,6 +159,7 @@ enum ProjectsKeychain {
             return (nil, nil, nil, locked)
         }
         var aclTrusts: Bool?
+        var aclUnknown = false
         var asks = false
         var partitions: [String]?
         for acl in acls {
@@ -175,7 +176,13 @@ enum ProjectsKeychain {
                 if aclTrusts == nil { aclTrusts = false }
                 guard let applications else { aclTrusts = true; continue } // no list: any application
                 guard let apps = applications as? [SecTrustedApplication] else { return (nil, nil, nil, locked) }
-                if apps.contains(where: trusts) { aclTrusts = true }
+                for app in apps {
+                    switch trusts(app) {
+                    case true?: aclTrusts = true
+                    case false?: break
+                    case nil: aclUnknown = true
+                    }
+                }
             }
             if authorizations.contains(kSecACLAuthorizationPartitionID as String) {
                 guard let description, let ids = MailKeychainAccess.partitionIDs(description as String) else {
@@ -184,21 +191,24 @@ enum ProjectsKeychain {
                 partitions = (partitions ?? []) + ids
             }
         }
+        // An application that could not be checked leaves the answer open unless another one already trusts the helper.
+        if aclUnknown && aclTrusts != true { return (nil, nil, nil, locked) }
         return (aclTrusts, ProjectsTokenCore.partitionTrusts(partitions, cdhashes: helper.cdhashes, team: helper.team),
                 aclTrusts == nil ? nil : asks, locked)
     }
 
     /// The access-list application is the bundled helper: by code requirement when macOS gives it, else by path.
+    /// nil: could not be checked (only a failed requirement, errSecCSReqFailed, means another program).
     @available(macOS, deprecated: 10.10)
-    private static func trusts(_ application: SecTrustedApplication) -> Bool {
+    private static func trusts(_ application: SecTrustedApplication) -> Bool? {
         if let copyRequirement, let code = helper.code {
             var requirement: Unmanaged<SecRequirement>?
             if copyRequirement(application, &requirement) == errSecSuccess, let requirement = requirement?.takeRetainedValue() {
-                return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
+                return ProjectsTokenCore.requirementTrusts(SecStaticCodeCheckValidity(code, [], requirement))
             }
         }
         var data: CFData?
-        guard SecTrustedApplicationCopyData(application, &data) == errSecSuccess, let data = data as Data? else { return false }
+        guard SecTrustedApplicationCopyData(application, &data) == errSecSuccess, let data = data as Data? else { return nil }
         let path = String(decoding: data.prefix { $0 != 0 }, as: UTF8.self)
         return URL(fileURLWithPath: path).resolvingSymlinksInPath().path == helper.path
     }

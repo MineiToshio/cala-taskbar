@@ -1404,3 +1404,19 @@ expect("Projects tokens: a cached token is never printed, debug-printed, dumped 
 expect("Projects tokens: helper refusals are their own problems, not a generic Keychain failure or a re-paste",
        ProjectsProblem.keychainRestart != .keychain && !ProjectsConnection.failed(.keychainRestart).needsTokenAction
        && !ProjectsConnection.failed(.keychainUnverified).clearsData)
+expect("Projects tokens: only a failed code requirement means another program; other errors mean try later",
+       ProjectsTokenCore.requirementTrusts(0) == true && ProjectsTokenCore.requirementTrusts(-67050) == false
+       && ProjectsTokenCore.requirementTrusts(-67061) == nil && ProjectsTokenCore.requirementTrusts(-67062) == nil)
+
+// An ignored entry deleted by hand: remove, re-add, restart. The new token must not land in an ignored name.
+var handIgnored: Set<String> = ["projects:vercel"]          // set aside by an earlier re-paste
+var handKeychain: [ProjectsTokenEntry] = [tokenEntry("projects:vercel:s1", .silent)] // "projects:vercel" deleted by hand
+let handRemove = ProjectsTokenCore.write(provider: "vercel", entries: handKeychain, ignored: handIgnored, removing: true, suffix: "r1")
+handKeychain.removeAll { handRemove.delete.contains($0.account) }
+handIgnored.formUnion(handRemove.ignore)
+let handAdd = ProjectsTokenCore.write(provider: "vercel", entries: handKeychain, ignored: handIgnored, removing: false, suffix: "a1")
+if let account = handAdd.account { handKeychain.append(tokenEntry(account, .silent, 10)) }
+handIgnored.formUnion(handAdd.ignore)
+expect("Projects tokens: a set-aside name deleted by hand is never reused, so the token is found after a restart",
+       handKeychain.isEmpty == false && handAdd.account == "projects:vercel:a1"
+       && ProjectsTokenCore.plan(tokenProbe(handKeychain, retired: true, ignored: handIgnored)) == .readCurrent("projects:vercel:a1"))

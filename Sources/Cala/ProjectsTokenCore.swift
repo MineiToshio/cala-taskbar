@@ -114,6 +114,16 @@ enum ProjectsTokenCore {
         return false
     }
 
+    /// Result of checking the bundled helper against an access-list application's code requirement: only a failed
+    /// requirement (errSecCSReqFailed) means another program; any other error leaves it unknown ("try later").
+    static func requirementTrusts(_ status: OSStatus) -> Bool? {
+        switch status {
+        case 0: true
+        case -67050: false // errSecCSReqFailed
+        default: nil
+        }
+    }
+
     /// The newest entry the helper reads silently wins; anything unknown means "try later", never "re-paste".
     static func current(_ entries: [ProjectsTokenEntry], ignored: Set<String>, locked: Bool?) -> ProjectsTokenProbe.Current {
         let live = entries.filter { !ignored.contains($0.account) }
@@ -162,7 +172,8 @@ enum ProjectsTokenCore {
             return ProjectsTokenWrite(account: target.account, delete: silent.map(\.account).sorted(), ignore: ignore)
         }
         // No entry the helper may update: a name no entry uses yet, so the helper adds instead of updating.
-        let taken = Set(entries.map(\.account))
+        // Set-aside names are skipped too: one deleted by hand would otherwise be reused and stay ignored.
+        let taken = Set(entries.map(\.account)).union(ignored)
         var account = self.account(provider)
         var extra = 0
         while taken.contains(account) {
