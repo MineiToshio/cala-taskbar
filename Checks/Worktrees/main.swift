@@ -72,7 +72,7 @@ final class WTSandbox {
         try git(["config", "user.name", "Cala Test"])
         try git(["config", "user.email", "test@example.com"])
         try git(["config", "commit.gpgsign", "false"])
-        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n")
+        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n.DS_Store\n")
         try write("README.md", "# Fixture\n")
         try write("Sources/App.swift", "func a() -> Int { 1 }\n")
         try write(".claude/launch.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
@@ -214,7 +214,7 @@ enum WTCases {
         expect(behind.verdict == .clean, "clean worktree on a surviving branch should be clean, \(describe(behind))")
         expect(behind.verdict.removable, "clean is removable")
 
-        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false)
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(message == nil, "removing a cleanMerged worktree should succeed, got \(String(describing: message))")
         expect(!wtExists(merged), "worktree directory should be gone")
         let survivors = try sb.branches()
@@ -290,12 +290,12 @@ enum WTCases {
         expect(WorktreeCleanupCore.removalOrder(childA).map(wtReal) == [wtReal(deep), wtReal(a)],
                "removalOrder of a subtree is deepest first")
 
-        let refused = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false)
+        let refused = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(refused != nil, "unique work in the group: remove without confirmation must refuse")
         expect([p, a, integration, deep].allSatisfy(wtExists), "nothing may be deleted when refused")
         expect(wtExists(a + "/Sources/Logic.swift"), "unique file must still be there")
 
-        let removed = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: true)
+        let removed = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: true, busyDirs: [])
         expect(removed == nil, "confirmed removal should succeed, got \(String(describing: removed))")
         expect([p, a, integration, deep].allSatisfy { !wtExists($0) }, "every worktree of the family is gone")
         let branches = try sb.branches()
@@ -340,7 +340,7 @@ enum WTCases {
         expect(spec?.kind == .identicalToCommitted, "same blob as the parent branch, \(describe(lane))")
         expect(spec?.matchedRef?.contains("parent") == true, "matchedRef should name the parent branch, got \(String(describing: spec?.matchedRef))")
         expect(lane.changes.contains { $0.path.hasPrefix("node_modules") && $0.kind == .generated }, "node_modules is generated, \(describe(lane))")
-        expect(change(lane, ".DS_Store")?.kind == .generated, ".DS_Store is generated, \(describe(lane))")
+        expect(change(lane, ".DS_Store")?.kind == .generated, "an ignored .DS_Store is generated, \(describe(lane))")
 
         expect(laneD.verdict == .unique, "same path with different content is unique, \(describe(laneD))")
         expect(change(laneD, "notes/spec.md")?.kind == .unique, "spec.md differs from every ref, \(describe(laneD))")
@@ -349,11 +349,11 @@ enum WTCases {
         expect(!parent.inMain, "parent has a commit that is not in main")
         expect(parent.groupVerdict == .unique, "group verdict is unique because of d, \(describe(parent))")
 
-        let refusedGroup = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false)
+        let refusedGroup = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(refusedGroup != nil, "the group has unique work: refuse")
         expect([p, c, d].allSatisfy(wtExists), "nothing deleted when refused")
 
-        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, confirmedUnique: false)
+        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(removedLane == nil, "a disposable worktree is removed without confirmation, got \(String(describing: removedLane))")
         expect(!wtExists(c), "c is gone")
         expect(wtExists(p) && wtExists(d), "the parent and the sibling are untouched")
@@ -380,7 +380,7 @@ enum WTCases {
         expect((app?.added ?? 0) >= 1, "added lines counted, got \(String(describing: app))")
         expect(change(node, "Sources/New.swift")?.kind == .unique, "new source file is unique, \(describe(node))")
 
-        let refused = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false)
+        let refused = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(refused != nil, "unconfirmed removal of unique work must refuse")
         expect(wtExists(wt + "/Sources/New.swift") && wtExists(wt + "/Sources/App.swift"), "files must remain")
 
@@ -418,7 +418,7 @@ enum WTCases {
         let recovered = files(under: extract).first { ($0 as NSString).lastPathComponent == "New.swift" }
         expect(recovered.flatMap { text(extract + "/" + $0) } == "struct Fresh { let value = \"new file\" }\n", "untracked file content should round-trip")
 
-        let removed = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true)
+        let removed = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: [])
         expect(removed == nil, "confirmed removal should succeed, got \(String(describing: removed))")
         expect(!wtExists(wt), "worktree gone")
         let featBranches = try sb.branches()
@@ -444,14 +444,14 @@ enum WTCases {
         expect(node.locked, "locked flag")
         expect(node.verdict == .locked && node.groupVerdict == .locked, "locked verdict, \(describe(node))")
         expect(!node.verdict.removable && !node.verdict.needsBackupOrConfirm, "locked is neither removable nor confirmable")
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false) != nil, "locked: refuse")
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true) != nil, "locked: refuse even when confirmed")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: []) != nil, "locked: refuse")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "locked: refuse even when confirmed")
         expect(wtExists(l), "locked worktree is untouched")
 
         expect(child.verdict == .locked, "nested locked child, \(describe(child))")
         expect(holder.verdict == .cleanMerged, "the holder itself is clean, \(describe(holder))")
         expect(holder.groupVerdict == .locked, "a locked descendant locks the group, \(describe(holder))")
-        expect(WorktreeCleanupCore.remove(holder, repoRoot: sb.repo, confirmedUnique: true) != nil, "group with a locked child: refuse")
+        expect(WorktreeCleanupCore.remove(holder, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "group with a locked child: refuse")
         expect(wtExists(p) && wtExists(c), "neither the holder nor its locked child may be deleted")
     }
 

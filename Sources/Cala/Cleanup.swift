@@ -122,7 +122,7 @@ struct WorktreeDetail: Equatable {
     struct Change: Equatable {
         let path: String
         let label: String
-        /// "+A −R" for unique changes that have line counts.
+        /// "+A −R" for unique changes that have line counts; the size for binaries and files over 8 MB.
         let lines: String?
         let unique: Bool
     }
@@ -139,8 +139,7 @@ struct WorktreeDetail: Equatable {
             return ia != ib ? ia < ib : a.path < b.path
         }
         let changes = sorted.prefix(limit).map { c in
-            Change(path: c.path, label: WorktreeText.kind(c), lines: c.kind == .unique && c.added + c.removed > 0 ? "+\(c.added) −\(c.removed)" : nil,
-                   unique: c.kind == .unique)
+            Change(path: c.path, label: WorktreeText.kind(c), lines: WorktreeText.lines(c), unique: c.kind == .unique)
         }
         let unique = node.changes.filter { $0.kind == .unique }
         let total = unique.isEmpty ? nil : calendarText(
@@ -183,18 +182,32 @@ enum WorktreeText {
         }
     }
 
-    /// Short English messages from the core, in the app's language. Unknown ones (git's own errors) are wrapped.
+    /// The core's own short English messages, in the app's language. Messages of git, tar or the file system are
+    /// never reworded: they get a translated label in front and stay as they came.
     static func core(_ message: String) -> String {
+        let tools: [(tag: String, en: String, es: String)] = [
+            (WorktreeCleanupCore.tagGit, "Git error: ", "Error de git: "),
+            (WorktreeCleanupCore.tagTar, "tar error: ", "Error de tar: "),
+            (WorktreeCleanupCore.tagFile, "File error: ", "Error de archivo: "),
+        ]
+        for t in tools {
+            if let r = message.range(of: t.tag) {
+                return String(message[..<r.lowerBound]) + calendarText(t.en, t.es) + String(message[r.upperBound...])
+            }
+        }
         let phrases: [(String, String)] = [
             ("the worktree changed since it was checked; scan again", "el worktree cambió desde que se comprobó; vuelve a analizar"),
             ("not in the worktree list anymore; scan again", "ya no está en la lista de worktrees; vuelve a analizar"),
             ("has unique changes; back them up or confirm", "tiene cambios únicos; respáldalos o confirma"),
+            ("could not check which folders are in use", "no se pudo comprobar qué carpetas están en uso; no se borró nada"),
+            ("could not keep the orphan commits", "no se pudieron guardar los commits sin rama"),
             ("refusing to remove the main worktree", "no se quita el worktree principal"),
             ("not in the worktree list anymore", "ya no está en la lista de worktrees"),
             ("another repository inside", "otro repositorio dentro"),
             ("on a disk that is not connected", "en un disco que no está conectado"),
             ("admin folder does not match", "la carpeta de git no coincide"),
             ("could not check commits", "no se pudieron comprobar los commits"),
+            ("could not read a folder", "no se pudo leer una carpeta"),
             ("git worktree remove failed", "falló git worktree remove"),
             ("not prunable anymore", "ya no está huérfana"),
             ("folder is missing", "falta la carpeta"),
@@ -206,16 +219,45 @@ enum WorktreeText {
             ("locked", "bloqueado"),
             ("no HEAD", "sin HEAD"),
         ]
-        guard phrases.contains(where: { message.contains($0.0) }) else {
-            return calendarText("Git error: \(message)", "Error de git: \(message)")
+        // The phrase is the whole message or what follows "<worktree>: ", optionally with " (detail)" after it.
+        for (en, es) in phrases {
+            let tr = calendarText(en, es)
+            if message == en { return tr }
+            if message.hasPrefix(en + " (") { return tr + String(message.dropFirst(en.count)) }
+            if message.hasSuffix(": " + en) { return String(message.dropLast(en.count)) + tr }
+            if let r = message.range(of: ": " + en + " (") {
+                return String(message[..<r.lowerBound]) + ": " + tr + " (" + String(message[r.upperBound...])
+            }
         }
-        guard appLanguageIsSpanish else { return message }
-        var out = message
-        for (en, es) in phrases where out.contains(en) { out = out.replacingOccurrences(of: en, with: es) }
-        return out
+        return calendarText("Error: ", "Error: ") + message
     }
 
-    private static var appLanguageIsSpanish: Bool { calendarText("en", "es") == "es" }
+    /// git's reasons for a prunable entry (git runs in English inside Cala).
+    static func prunableReason(_ reason: String) -> String {
+        let known: [(String, String, String)] = [
+            ("gitdir file points to non-existent location", "Its folder no longer exists", "Su carpeta ya no existe"),
+            ("gitdir file does not exist", "Git's link file is missing", "Falta el archivo de enlace de git"),
+            ("not a valid directory", "Not a valid folder", "No es una carpeta válida"),
+            ("not a valid path", "Not a valid path", "No es una ruta válida"),
+            ("unable to read gitdir file", "Git's link file cannot be read", "No se puede leer el archivo de enlace de git"),
+            ("invalid gitdir file", "Git's link file is not valid", "El archivo de enlace de git no es válido"),
+            ("prunable", "Its folder no longer exists", "Su carpeta ya no existe"),
+        ]
+        for (git, en, es) in known where reason.hasPrefix(git) { return calendarText(en, es) }
+        return reason
+    }
+
+    /// "+A −R" for unique text changes, the size for binaries and files over 8 MB.
+    static func lines(_ c: WorktreeFileChange) -> String? {
+        guard c.kind == .unique else { return nil }
+        if c.binary { return c.bytes > 0 ? diskBytes(c.bytes) : nil }
+        return c.added + c.removed > 0 ? "+\(c.added) −\(c.removed)" : nil
+    }
+
+    static func orphanNote(_ n: Int) -> String {
+        calendarText("\(n) commit\(n == 1 ? "" : "s") on no branch; kept in refs/cala-backups",
+                     "\(n) commit\(n == 1 ? "" : "s") sin rama; se guardarán en refs/cala-backups")
+    }
 
     static func kind(_ c: WorktreeFileChange) -> String {
         switch c.kind {
@@ -275,7 +317,12 @@ enum WorktreeText {
         case .busy: return calendarText("A running process has its working folder inside.", "Un proceso abierto trabaja dentro de esta carpeta.")
         case .foreignNested(let p): return calendarText("Inside: ", "Dentro: ") + (WorktreeCleanupCore.relative(p, to: node.path) ?? p)
         case .error(let m): return core(m)
-        case .cleanMerged, .clean: return branch(node, mainBranch: mainBranch)
+        case .cleanMerged: return branch(node, mainBranch: mainBranch)
+        case .clean:
+            // Removing it keeps the branch, but the branch itself is the only copy of that work.
+            guard node.branch != nil, !node.inMain, node.onRemote != true else { return branch(node, mainBranch: mainBranch) }
+            return branch(node, mainBranch: mainBranch) + " · " + calendarText("Its branch is not in \(mainBranch) or on the remote (it is kept)",
+                                                                                 "Su rama no está en \(mainBranch) ni en el remoto (se conserva)")
         case .disposable:
             var counts: [String] = []
             let lane = node.changes.filter { $0.kind == .laneConfig }.count
@@ -313,22 +360,35 @@ struct WorktreeRemovalPlan: Equatable {
     var bytes: Int64 { rows.reduce(0) { $0 + ($1.bytes ?? 0) } }
 
     /// One line per worktree for the confirmation, plus what a unique one would lose without a backup.
-    func itemLines() -> [String] {
-        rows.flatMap { r -> [String] in
-            var lines = [r.repoName + " / " + r.name + (r.bytes.map { " (≈ " + diskBytes($0) + ")" } ?? "")]
-            guard r.verdict == .unique else { return lines }
-            for n in [r.node] + WorktreeCleanupCore.descendants(r.node) where n.verdict == .unique {
-                var own = n
-                own.children = []
-                let branch = n.branch.map { calendarText("branch \($0)", "rama \($0)") } ?? calendarText("detached HEAD", "HEAD separado")
-                let main = n.inMain ? calendarText("in \(r.mainBranch)", "en \(r.mainBranch)") : calendarText("not in \(r.mainBranch)", "no está en \(r.mainBranch)")
-                let remote = n.onRemote.map { $0 ? calendarText("on the remote", "en el remoto") : calendarText("not on the remote", "no está en el remoto") }
-                    ?? calendarText("no remote", "sin remoto")
-                lines.append("   " + n.name + ": " + calendarText("lost without a backup: ", "se perdería sin respaldo: ")
-                             + WorktreeText.lossText(WorktreeText.loss(own)) + " · " + branch + " " + main + ", " + remote)
-            }
-            return lines
+    func itemLines() -> [String] { rows.flatMap(lines(for:)) }
+
+    /// The list in the confirmation: every unique worktree and what it would lose, always, whatever the limit;
+    /// the other worktrees and `others` fill up to `limit` lines, then one "…and N more" line.
+    func confirmationLines(others: [String] = [], limit: Int = 16) -> [String] {
+        var out = rows.filter { $0.verdict == .unique }.flatMap(lines(for:))
+        let rest = rows.filter { $0.verdict != .unique }.flatMap(lines(for:)) + others
+        let room = max(0, limit - out.count)
+        out += rest.prefix(room)
+        let bullets = out.map { $0.hasPrefix(" ") ? $0 : "• " + $0 }
+        guard rest.count > room else { return bullets }
+        let n = rest.count - room
+        return bullets + [calendarText("• …and \(n) more line\(n == 1 ? "" : "s")", "• …y \(n) línea\(n == 1 ? "" : "s") más")]
+    }
+
+    private func lines(for r: WorktreeRow) -> [String] {
+        var lines = [r.repoName + " / " + r.name + (r.bytes.map { " (≈ " + diskBytes($0) + ")" } ?? "")]
+        guard r.verdict == .unique else { return lines }
+        for n in [r.node] + WorktreeCleanupCore.descendants(r.node) where n.verdict == .unique {
+            var own = n
+            own.children = []
+            let branch = n.branch.map { calendarText("branch \($0)", "rama \($0)") } ?? calendarText("detached HEAD", "HEAD separado")
+            let main = n.inMain ? calendarText("in \(r.mainBranch)", "en \(r.mainBranch)") : calendarText("not in \(r.mainBranch)", "no está en \(r.mainBranch)")
+            let remote = n.onRemote.map { $0 ? calendarText("on the remote", "en el remoto") : calendarText("not on the remote", "no está en el remoto") }
+                ?? calendarText("no remote", "sin remoto")
+            lines.append("   " + n.name + ": " + calendarText("lost without a backup: ", "se perdería sin respaldo: ")
+                         + WorktreeText.lossText(WorktreeText.loss(own)) + " · " + branch + " " + main + ", " + remote)
         }
+        return lines
     }
 
     /// Notes after the list: branches stay, the estimated total, where backups go.
@@ -376,6 +436,14 @@ enum WorktreeRemoval {
     static func run(_ plan: WorktreeRemovalPlan, decision: WorktreeUniqueDecision, backupEnabled: Bool,
                     backupRoot: URL = backupRoot, busyDirs: [String]?) -> Outcome {
         var out = Outcome()
+        // Without the list of processes nothing can be proven idle: nothing is backed up or removed.
+        guard let busyDirs else {
+            if !plan.rows.isEmpty {
+                out.problems.append(calendarText("Cala could not check which folders are in use, so no worktree was removed. Try again.",
+                                                 "Cala no pudo comprobar qué carpetas están en uso, así que no se quitó ningún worktree. Vuelve a intentarlo."))
+            }
+            return out
+        }
         for row in plan.rows {
             if needsBackup(row, decision: decision, backupEnabled: backupEnabled) {
                 do {
@@ -832,6 +900,24 @@ final class CleanupModel: ObservableObject {
 
     func selectSafe() { selected.formUnion(worktrees.filter { $0.verdict.removable }.map(\.id)) }
 
+    /// Asks first, then cleans one orphan entry.
+    func confirmPrune(_ o: WorktreeOrphanEntry) {
+        guard !working, !o.entry.onUnmountedVolume else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = calendarText("Clean the orphan entry \((o.entry.path as NSString).lastPathComponent)?",
+                                         "¿Limpiar la entrada huérfana \((o.entry.path as NSString).lastPathComponent)?")
+        var lines = [(o.entry.path as NSString).abbreviatingWithTildeInPath,
+                     calendarText("Only git's note about this worktree is removed; its folder is already gone.",
+                                  "Solo se quita la nota que guarda git de este worktree; su carpeta ya no existe.")]
+        if o.entry.orphanCommits > 0 { lines.append(WorktreeText.orphanNote(o.entry.orphanCommits) + ".") }
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.addButton(withTitle: calendarText("Clean", "Limpiar"))
+        alert.addButton(withTitle: calendarText("Cancel", "Cancelar")).keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        prune([o])
+    }
+
     /// Cleans only the given orphan entries, each checked again by the core; then rescans their repositories.
     func prune(_ entries: [WorktreeOrphanEntry]) {
         let entries = entries.filter { !$0.entry.onUnmountedVolume }
@@ -873,10 +959,9 @@ final class CleanupModel: ObservableObject {
         var lines: [String] = []
         let others = cs.map { $0.name + " (" + size($0.bytes) + ")" }
             + (trash ? [calendarText("Trash (\(trashCount ?? 0) items)", "Papelera (\(trashCount ?? 0) elementos)")] : [])
-        let items = plan.itemLines() + others
         lines.append(calendarText("This will delete:", "Se va a eliminar:"))
-        lines += items.prefix(16).map { $0.hasPrefix(" ") ? $0 : "• " + $0 }
-        if items.count > 16 { lines.append(calendarText("• …and \(items.count - 16) more lines", "• …y \(items.count - 16) líneas más")) }
+        // Every worktree with unique changes is listed with what it would lose; only the rest is shortened.
+        lines += plan.confirmationLines(others: others)
         lines.append("")
         lines += plan.notes(backupEnabled: backupEnabled, backupRoot: WorktreeRemoval.backupRoot)
         if trash { lines.append(calendarText("Everything in the Trash is deleted for good.", "Todo lo que hay en la Papelera se borra para siempre.")) }
@@ -1157,13 +1242,17 @@ struct CleanupView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text((o.entry.path as NSString).abbreviatingWithTildeInPath).font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                Text(o.repoName + " · " + o.entry.reason).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                Text(o.repoName + " · " + WorktreeText.prunableReason(o.entry.reason)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                if o.entry.orphanCommits > 0 {
+                    Text(WorktreeText.orphanNote(o.entry.orphanCommits)).font(.system(size: 11))
+                        .foregroundStyle(StatusColor.color(.attention)).lineLimit(2)
+                }
             }
             Spacer(minLength: 8)
             if o.entry.onUnmountedVolume {
                 Text(calendarText("Volume not mounted", "Volumen no montado")).font(.system(size: 11)).foregroundStyle(.secondary)
             } else {
-                Button(calendarText("Clean", "Limpiar")) { model.prune([o]) }.disabled(model.working)
+                Button(calendarText("Clean", "Limpiar")) { model.confirmPrune(o) }.disabled(model.working)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)

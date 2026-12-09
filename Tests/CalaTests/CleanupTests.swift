@@ -165,6 +165,88 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(wtExists(f.parent))
     }
 
+    // Fix 5: lsof unreadable at deletion time, even for a row that looked idle: nothing removed, a translated error.
+    func testFix5UnknownBusyAtDeletionRemovesNothingAndSaysWhy() throws {
+        let f = try nestedFixture()
+        var inventory = WorktreeInventory()
+        inventory.add(WorktreeCleanupCore.scan(repoRoot: f.sb.repo, busyDirs: []), busyKnown: true)
+        let parent = try XCTUnwrap(inventory.rows.first { $0.id == f.parent })
+        let outcome = WorktreeRemoval.run(WorktreeRemovalPlan(rows: [parent]), decision: .backupAndRemove, backupEnabled: true,
+                                          backupRoot: URL(fileURLWithPath: f.sb.base + "/backups"), busyDirs: nil)
+        XCTAssertEqual(outcome.removed, [])
+        XCTAssertEqual(outcome.backups, [])
+        XCTAssertEqual(outcome.problems, ["Cala no pudo comprobar qué carpetas están en uso, así que no se quitó ningún worktree. Vuelve a intentarlo."])
+        XCTAssertEqual(WorktreeText.core("b: could not check which folders are in use"),
+                       "b: no se pudo comprobar qué carpetas están en uso; no se borró nada")
+        XCTAssertTrue([f.parent, f.a, f.b].allSatisfy(wtExists))
+    }
+
+    // Fix 6: the orphan entry row says how many commits it keeps and where.
+    func testFix6OrphanEntryTexts() {
+        XCTAssertEqual(WorktreeText.orphanNote(2), "2 commits sin rama; se guardarán en refs/cala-backups")
+        XCTAssertEqual(WorktreeText.orphanNote(1), "1 commit sin rama; se guardarán en refs/cala-backups")
+    }
+
+    // Fix 7: binaries and files over 8 MB show their size, not lines.
+    func testFix7BinaryChangeShowsSize() {
+        var big = WorktreeFileChange(path: "big.bin", status: "??", kind: .unique, matchedRef: nil, added: 0, removed: 0, bytes: 9_000_000)
+        big.binary = true
+        XCTAssertEqual(WorktreeText.lines(big), diskBytes(9_000_000))
+        let text = WorktreeFileChange(path: "a.swift", status: "M", kind: .unique, matchedRef: nil, added: 3, removed: 1, bytes: 10)
+        XCTAssertEqual(WorktreeText.lines(text), "+3 −1")
+    }
+
+    // Fix 12: git, tar and file system messages keep their words; only a translated label goes in front.
+    func testFix12ToolMessagesAreLabelledNotReworded() {
+        XCTAssertEqual(WorktreeText.core("wt: [git] fatal: 'wt' is a locked working tree, in use"),
+                       "wt: Error de git: fatal: 'wt' is a locked working tree, in use")
+        XCTAssertEqual(WorktreeText.core("wt: [tar] Cannot open: Permission denied"), "wt: Error de tar: Cannot open: Permission denied")
+        XCTAssertEqual(WorktreeText.core("[file] You don’t have permission."), "Error de archivo: You don’t have permission.")
+        XCTAssertEqual(WorktreeText.core("could not read a folder (secret)"), "no se pudo leer una carpeta (secret)")
+        XCTAssertEqual(WorktreeText.core("wt: another repository inside (/x/locked)"), "wt: otro repositorio dentro (/x/locked)")
+        XCTAssertEqual(WorktreeText.prunableReason("gitdir file points to non-existent location"), "Su carpeta ya no existe")
+        XCTAssertEqual(WorktreeText.prunableReason("something new"), "something new")
+    }
+
+    private func row(_ name: String, verdict: WorktreeVerdict, branch: String = "b") -> WorktreeRow {
+        var n = WorktreeNode(path: "/x/" + name, branch: branch, head: "abc", locked: false, detached: false)
+        n.verdict = verdict; n.groupVerdict = verdict; n.inMain = true
+        if verdict == .unique {
+            n.changes = [WorktreeFileChange(path: "f.swift", status: "M", kind: .unique, matchedRef: nil, added: 1, removed: 0, bytes: 5)]
+        }
+        return WorktreeRow(repoRoot: "/x/repo", mainBranch: "main", node: n, bytes: 1024)
+    }
+
+    // Fix 13: the confirmation never cuts a worktree with unique changes, however long the list.
+    func testFix13ConfirmationListsEveryUniqueWorktree() {
+        let safe = (1...20).map { row("safe\($0)", verdict: .cleanMerged) }
+        let unique = (1...3).map { row("unique\($0)", verdict: .unique) }
+        let lines = WorktreeRemovalPlan(rows: safe + unique).confirmationLines(others: ["Chrome (1 MB)"], limit: 16)
+        for u in unique {
+            XCTAssertTrue(lines.contains { $0.contains("repo / " + u.name) }, "\(u.name) missing: \(lines)")
+            XCTAssertTrue(lines.contains { $0.contains(u.name + ": se perdería sin respaldo") }, "\(u.name) loss missing: \(lines)")
+        }
+        XCTAssertEqual(lines.last, "• …y 11 líneas más", "\(lines)")
+        XCTAssertEqual(lines.count, 17)
+    }
+
+    // Fix 13 and 14: no main branch means no "merged" text; a clean branch only kept locally says so.
+    func testFix14CleanBranchNotInMainNorRemoteSaysItIsKept() throws {
+        let sb = try WTSandbox()
+        try sb.git(["branch", "-m", "main", "develop"])
+        let wt = sb.base + "/dev"
+        try sb.addWorktree(wt, branch: "feature", from: "develop")
+        let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
+        let node = try XCTUnwrap(WTCases.find(scan, wt))
+        XCTAssertEqual(WorktreeText.status(node.verdict, mainBranch: scan.mainBranch), "Sin cambios · la rama se conserva")
+        XCTAssertTrue(WorktreeText.reason(node, mainBranch: scan.mainBranch)
+            .hasSuffix("Su rama no está en \(scan.mainBranch) ni en el remoto (se conserva)"), WorktreeText.reason(node, mainBranch: scan.mainBranch))
+        var merged = node
+        merged.inMain = true
+        merged.verdict = .cleanMerged
+        XCTAssertFalse(WorktreeText.reason(merged, mainBranch: "main").contains("Su rama no está"))
+    }
+
     func testRepoErrorBecomesItsOwnRowAndCoreMessagesAreTranslated() {
         var inventory = WorktreeInventory()
         let missing = NSTemporaryDirectory() + "cala-missing-" + UUID().uuidString
@@ -174,7 +256,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(WorktreeText.core("wt: locked"), "wt: bloqueado")
         XCTAssertEqual(WorktreeText.core("wt: the worktree changed since it was checked; scan again"),
                        "wt: el worktree cambió desde que se comprobó; vuelve a analizar")
-        XCTAssertEqual(WorktreeText.core("fatal: bad object"), "Error de git: fatal: bad object")
+        XCTAssertEqual(WorktreeText.core("[git] fatal: bad object"), "Error de git: fatal: bad object")
         XCTAssertEqual(WorktreeText.status(.error("folder is missing"), mainBranch: "main"), "falta la carpeta")
         XCTAssertEqual(WorktreeText.reclaimable(0).hasSuffix("liberables (estimado: los clones APFS pueden liberar menos)"), true)
     }

@@ -70,7 +70,7 @@ final class WTSandbox {
         try git(["config", "user.name", "Cala Test"])
         try git(["config", "user.email", "test@example.com"])
         try git(["config", "commit.gpgsign", "false"])
-        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n")
+        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n.DS_Store\n")
         try write("README.md", "# Fixture\n")
         try write("Sources/App.swift", "func a() -> Int { 1 }\n")
         try write(".claude/launch.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
@@ -212,7 +212,7 @@ enum WTCases {
         expect(behind.verdict == .clean, "clean worktree on a surviving branch should be clean, \(describe(behind))")
         expect(behind.verdict.removable, "clean is removable")
 
-        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false)
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(message == nil, "removing a cleanMerged worktree should succeed, got \(String(describing: message))")
         expect(!wtExists(merged), "worktree directory should be gone")
         let survivors = try sb.branches()
@@ -288,12 +288,12 @@ enum WTCases {
         expect(WorktreeCleanupCore.removalOrder(childA).map(wtReal) == [wtReal(deep), wtReal(a)],
                "removalOrder of a subtree is deepest first")
 
-        let refused = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false)
+        let refused = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(refused != nil, "unique work in the group: remove without confirmation must refuse")
         expect([p, a, integration, deep].allSatisfy(wtExists), "nothing may be deleted when refused")
         expect(wtExists(a + "/Sources/Logic.swift"), "unique file must still be there")
 
-        let removed = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: true)
+        let removed = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: true, busyDirs: [])
         expect(removed == nil, "confirmed removal should succeed, got \(String(describing: removed))")
         expect([p, a, integration, deep].allSatisfy { !wtExists($0) }, "every worktree of the family is gone")
         let branches = try sb.branches()
@@ -338,7 +338,7 @@ enum WTCases {
         expect(spec?.kind == .identicalToCommitted, "same blob as the parent branch, \(describe(lane))")
         expect(spec?.matchedRef?.contains("parent") == true, "matchedRef should name the parent branch, got \(String(describing: spec?.matchedRef))")
         expect(lane.changes.contains { $0.path.hasPrefix("node_modules") && $0.kind == .generated }, "node_modules is generated, \(describe(lane))")
-        expect(change(lane, ".DS_Store")?.kind == .generated, ".DS_Store is generated, \(describe(lane))")
+        expect(change(lane, ".DS_Store")?.kind == .generated, "an ignored .DS_Store is generated, \(describe(lane))")
 
         expect(laneD.verdict == .unique, "same path with different content is unique, \(describe(laneD))")
         expect(change(laneD, "notes/spec.md")?.kind == .unique, "spec.md differs from every ref, \(describe(laneD))")
@@ -347,11 +347,11 @@ enum WTCases {
         expect(!parent.inMain, "parent has a commit that is not in main")
         expect(parent.groupVerdict == .unique, "group verdict is unique because of d, \(describe(parent))")
 
-        let refusedGroup = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false)
+        let refusedGroup = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(refusedGroup != nil, "the group has unique work: refuse")
         expect([p, c, d].allSatisfy(wtExists), "nothing deleted when refused")
 
-        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, confirmedUnique: false)
+        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(removedLane == nil, "a disposable worktree is removed without confirmation, got \(String(describing: removedLane))")
         expect(!wtExists(c), "c is gone")
         expect(wtExists(p) && wtExists(d), "the parent and the sibling are untouched")
@@ -378,7 +378,7 @@ enum WTCases {
         expect((app?.added ?? 0) >= 1, "added lines counted, got \(String(describing: app))")
         expect(change(node, "Sources/New.swift")?.kind == .unique, "new source file is unique, \(describe(node))")
 
-        let refused = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false)
+        let refused = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
         expect(refused != nil, "unconfirmed removal of unique work must refuse")
         expect(wtExists(wt + "/Sources/New.swift") && wtExists(wt + "/Sources/App.swift"), "files must remain")
 
@@ -416,7 +416,7 @@ enum WTCases {
         let recovered = files(under: extract).first { ($0 as NSString).lastPathComponent == "New.swift" }
         expect(recovered.flatMap { text(extract + "/" + $0) } == "struct Fresh { let value = \"new file\" }\n", "untracked file content should round-trip")
 
-        let removed = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true)
+        let removed = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: [])
         expect(removed == nil, "confirmed removal should succeed, got \(String(describing: removed))")
         expect(!wtExists(wt), "worktree gone")
         let featBranches = try sb.branches()
@@ -442,14 +442,14 @@ enum WTCases {
         expect(node.locked, "locked flag")
         expect(node.verdict == .locked && node.groupVerdict == .locked, "locked verdict, \(describe(node))")
         expect(!node.verdict.removable && !node.verdict.needsBackupOrConfirm, "locked is neither removable nor confirmable")
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false) != nil, "locked: refuse")
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true) != nil, "locked: refuse even when confirmed")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: []) != nil, "locked: refuse")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "locked: refuse even when confirmed")
         expect(wtExists(l), "locked worktree is untouched")
 
         expect(child.verdict == .locked, "nested locked child, \(describe(child))")
         expect(holder.verdict == .cleanMerged, "the holder itself is clean, \(describe(holder))")
         expect(holder.groupVerdict == .locked, "a locked descendant locks the group, \(describe(holder))")
-        expect(WorktreeCleanupCore.remove(holder, repoRoot: sb.repo, confirmedUnique: true) != nil, "group with a locked child: refuse")
+        expect(WorktreeCleanupCore.remove(holder, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "group with a locked child: refuse")
         expect(wtExists(p) && wtExists(c), "neither the holder nor its locked child may be deleted")
     }
 
@@ -565,7 +565,7 @@ extension WTCases {
         expect(node.orphanCommits == 1, "one commit is not reachable from any branch, remote or tag, got \(node.orphanCommits)")
         expect(!node.inMain, "orphan commit is not in main")
         expect(node.verdict == .unique, "\(describe(node))")
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false) != nil, "unconfirmed: refuse")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: []) != nil, "unconfirmed: refuse")
         expect(wtExists(wt), "worktree untouched")
 
         let folder = try WorktreeCleanupCore.backup(node, repoRoot: sb.repo, into: URL(fileURLWithPath: sb.base + "/backups"))
@@ -578,7 +578,7 @@ extension WTCases {
         let branchesAfterBackup = try sb.branches()
         expect(!branchesAfterBackup.contains { $0.contains("cala-backups") }, "the backup ref is not a branch")
 
-        let removed = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true)
+        let removed = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: [])
         expect(removed == nil, "confirmed removal should succeed, got \(String(describing: removed))")
         expect(!wtExists(wt), "worktree gone")
         expect(wtRun("/usr/bin/git", ["cat-file", "-e", head + "^{commit}"], cwd: sb.repo).status == 0,
@@ -604,7 +604,7 @@ extension WTCases {
         expect(isForeign(node.verdict), "another repo inside: foreignNested, \(describe(node))")
         expect(isForeign(node.groupVerdict), "group verdict follows, \(describe(node))")
         expect(!node.verdict.removable, "not removable")
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true) != nil, "foreignNested: refuse even when confirmed")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "foreignNested: refuse even when confirmed")
         expect(wtExists(other + "/lib.txt"), "the foreign repo must be untouched")
     }
 
@@ -635,7 +635,7 @@ extension WTCases {
         expect(child.verdict == .busy, "\(describe(child))")
         expect(parent.verdict == .cleanMerged, "the parent itself is idle, \(describe(parent))")
         expect(parent.groupVerdict == .busy, "a busy descendant makes the group busy, \(describe(parent))")
-        expect(WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: true) != nil, "busy group: refuse")
+        expect(WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "busy group: refuse")
         expect(wtExists(p) && wtExists(c), "nothing deleted")
     }
 
@@ -690,6 +690,270 @@ extension WTCases {
     }
 }
 
+// MARK: - Regression cases from the review (XCTest only): each one fails without its fix
+
+extension WTCases {
+    static func initForeignRepo(_ sb: WTSandbox, at path: String) throws {
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        try sb.git(["init", "-q", "-b", "main"], in: path)
+        try sb.git(["config", "commit.gpgsign", "false"], in: path)
+        try sb.write("w.txt", "someone else's work\n", in: path)
+        try sb.commit("other", in: path)
+    }
+
+    // 1. Another repository or worktree inside a generated folder, even one that holds known inner worktrees.
+    static func r1ForeignInsideGenerated() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "build/\n")
+        let p = sb.base + "/p", child = p + "/.pandacorp/run/wt/a"
+        try sb.addWorktree(p, branch: "p")
+        try sb.addWorktree(child, branch: "a")
+        let other = sb.base + "/other"
+        try initForeignRepo(sb, at: other)
+        let foreignWT = p + "/.pandacorp/run/foreign"
+        try sb.git(["worktree", "add", "-q", "-b", "f", foreignWT], in: other)
+        try sb.write("precious.txt", "uncommitted\n", in: foreignWT)
+
+        let j = sb.base + "/j"
+        try sb.addWorktree(j, branch: "j")
+        try initForeignRepo(sb, at: j + "/build/lib")
+
+        let result = scan(sb)
+        guard let parent = find(result, p), let lib = find(result, j) else { expect(false, "p or j missing"); return }
+        expect(parent.verdict == .foreignNested(foreignWT), "a foreign worktree in .pandacorp/run blocks, \(describe(parent))")
+        expect(lib.verdict == .foreignNested(j + "/build/lib"), "a repository inside build/ blocks, \(describe(lib))")
+        expect(WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "refuse")
+        expect(WorktreeCleanupCore.remove(lib, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "refuse")
+        expect(wtExists(foreignWT + "/precious.txt") && wtExists(j + "/build/lib/w.txt"), "foreign work untouched")
+    }
+
+    // 2a. A clean worktree is removed without --force: a file that appears after the last check stops git.
+    static func r2CleanRemovedWithoutForce() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/c"
+        try sb.addWorktree(wt, branch: "c")
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(node.verdict == .cleanMerged, describe(node))
+        WorktreeCleanupCore.beforeRemoveHook = { p in
+            if wtReal(p) == wtReal(wt) { try? Data("late work\n".utf8).write(to: URL(fileURLWithPath: wt + "/late.txt")) }
+        }
+        defer { WorktreeCleanupCore.beforeRemoveHook = nil }
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
+        expect(message != nil, "git must refuse a worktree that gained a file")
+        expect(text(wt + "/late.txt") == "late work\n", "the late file must survive")
+    }
+
+    // 2b. An edit that keeps the size, or a lane config rewritten again, after the user saw the list: refuse.
+    static func r2ChangedContentSinceScanRefuses() throws {
+        let sb = try WTSandbox()
+        let u = sb.base + "/u", l = sb.base + "/l"
+        try sb.addWorktree(u, branch: "u")
+        try sb.addWorktree(l, branch: "l")
+        try sb.write("notes.txt", "abc\n", in: u)
+        try sb.write(".claude/launch.json", "{\n  \"port\": 3101,\n  \"name\": \"web\"\n}\n", in: l)
+        let first = scan(sb)
+        guard let un = find(first, u), let ln = find(first, l) else { expect(false, "missing"); return }
+        expect(un.verdict == .unique && ln.verdict == .disposable, "\(describe(un)) \(describe(ln))")
+        try sb.write("notes.txt", "xyz\n", in: u)   // same size
+        try sb.write(".claude/launch.json", "{\n  \"port\": 3102,\n  \"name\": \"web\"\n}\n", in: l)
+        expect(WorktreeCleanupCore.remove(un, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "same-size edit: refuse")
+        expect(WorktreeCleanupCore.remove(ln, repoRoot: sb.repo, confirmedUnique: false, busyDirs: []) != nil, "lane config changed: refuse")
+        expect(text(u + "/notes.txt") == "xyz\n" && wtExists(l + "/.claude/launch.json"), "nothing deleted")
+    }
+
+    // 3. skip-worktree and assume-unchanged hide edits from git status: they are unique and backed up.
+    static func r3HiddenTrackedEditsAreUnique() throws {
+        let sb = try WTSandbox()
+        let a = sb.base + "/a", d = sb.base + "/d", same = sb.base + "/same"
+        try sb.addWorktree(a, branch: "a")
+        try sb.addWorktree(d, branch: "d")
+        try sb.addWorktree(same, branch: "same")
+        try sb.write("Sources/App.swift", "func a() -> Int { 42 } // work\n", in: a)
+        try sb.git(["update-index", "--skip-worktree", "Sources/App.swift"], in: a)
+        try sb.write("Sources/App.swift", "func a() -> Int { 7 }\n", in: d)
+        try sb.git(["update-index", "--assume-unchanged", "Sources/App.swift"], in: d)
+        try sb.git(["update-index", "--skip-worktree", "README.md"], in: same)   // flagged but unchanged
+
+        let result = scan(sb)
+        guard let na = find(result, a), let nd = find(result, d), let ns = find(result, same) else { expect(false, "missing"); return }
+        expect(change(na, "Sources/App.swift")?.kind == .unique && na.verdict == .unique, "skip-worktree edit, \(describe(na))")
+        expect(change(nd, "Sources/App.swift")?.kind == .unique && nd.verdict == .unique, "assume-unchanged edit, \(describe(nd))")
+        expect(ns.verdict == .cleanMerged, "a flagged file equal to HEAD is no change, \(describe(ns))")
+        let folder = try WorktreeCleanupCore.backup(na, repoRoot: sb.repo, into: URL(fileURLWithPath: sb.base + "/backups"))
+        let tar = files(under: folder.path).first { $0.hasSuffix(".untracked.tar") }
+        let listing = tar.map { wtRun("/usr/bin/tar", ["-tf", folder.path + "/" + $0]).out } ?? ""
+        expect(listing.contains("Sources/App.swift"), "the hidden edit is in the backup, got \(listing)")
+        expect(WorktreeCleanupCore.remove(na, repoRoot: sb.repo, confirmedUnique: false, busyDirs: []) != nil, "refuse unconfirmed")
+    }
+
+    // 4. Generated by name: ambiguous names only as the ignored entry itself; build-only names anywhere.
+    static func r4GeneratedByName() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "*.local.json\n/build/\n.site/\n*.tsbuildinfo\nnext-env.d.ts\n.wrangler/\nlogs/\n")
+        let wt = sb.base + "/g"
+        try sb.addWorktree(wt, branch: "g")
+        try sb.write("tools/build/prod.local.json", "{\"token\": \"work\"}\n", in: wt)
+        try sb.write("build/out.o", "obj\n", in: wt)
+        try sb.write(".site/index.html", "<p>mine</p>\n", in: wt)
+        try sb.write("app.tsbuildinfo", "{}\n", in: wt)
+        try sb.write("next-env.d.ts", "/// ref\n", in: wt)
+        try sb.write(".wrangler/state/v3/x", "cache\n", in: wt)
+        try sb.write("logs/dist/report.txt", "mine\n", in: wt)   // ambiguous name below an ignored folder
+
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(change(node, "tools/build/prod.local.json")?.kind == .unique, "a file below a folder named build is not generated, \(describe(node))")
+        expect(change(node, "build/")?.kind == .generated, "the ignored build/ folder itself is generated, \(describe(node))")
+        expect(change(node, ".site/index.html")?.kind == .unique, ".site is not generated, \(describe(node))")
+        expect(change(node, "app.tsbuildinfo")?.kind == .generated, describe(node))
+        expect(change(node, "next-env.d.ts")?.kind == .generated, describe(node))
+        expect(node.changes.contains { $0.path.hasPrefix(".wrangler") && $0.kind == .generated }, describe(node))
+        expect(node.changes.contains { $0.path.hasPrefix("logs/dist") && $0.kind == .unique }, describe(node))
+        expect(node.verdict == .unique, describe(node))
+
+        // .DS_Store, next-env.d.ts and *.tsbuildinfo only when git ignores them; an untracked one is someone's file.
+        expect(!WorktreeCleanupCore.isGenerated(".DS_Store", status: "??", isDir: false), "an untracked .DS_Store is not generated")
+        expect(WorktreeCleanupCore.isGenerated("a/.DS_Store", status: "!!", isDir: false), "an ignored .DS_Store is generated")
+        expect(!WorktreeCleanupCore.isGenerated("out", status: "!!", isDir: false, gitEntry: false), "ambiguous name found by Cala")
+    }
+
+    // 5. lsof could not be read: nothing is removed.
+    static func r5UnknownBusyRemovesNothing() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/b"
+        try sb.addWorktree(wt, branch: "b")
+        guard let node = find(scan(sb, busy: []), wt) else { expect(false, "missing"); return }
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: nil)
+        expect(message?.hasSuffix("could not check which folders are in use") == true, "\(String(describing: message))")
+        expect(wtExists(wt), "nothing removed")
+    }
+
+    // 6. A prunable detached entry with a commit on no branch: pruning keeps it in refs/cala-backups first.
+    static func r6PruneKeepsOrphanCommits() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/gone"
+        try sb.addWorktree(wt, detach: true)
+        try sb.write("o.txt", "orphan\n", in: wt)
+        try sb.commit("orphan work", in: wt)
+        let head = try sb.head(in: wt)
+        try FileManager.default.removeItem(atPath: wt)
+
+        guard let entry = scan(sb).prunable.first(where: { wtReal($0.path) == wtReal(wt) || $0.path.hasSuffix("/gone") }) else {
+            expect(false, "prunable entry missing"); return
+        }
+        expect(entry.orphanCommits == 1, "one commit on no branch, got \(entry.orphanCommits)")
+        let result = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo)
+        expect(result[entry.path] == .some(nil), "pruned, got \(result)")
+        let ref = "refs/cala-backups/gone-" + String(head.prefix(8))
+        let target = wtRun("/usr/bin/git", ["rev-parse", "--verify", "-q", ref], cwd: sb.repo)
+        expect(target.out.trimmingCharacters(in: .whitespacesAndNewlines) == head, "\(ref) keeps the orphan, got \(target.out)")
+        expect(!wtExists(entry.adminDir), "admin folder removed")
+    }
+
+    // 7. Line counts never follow symlinks and never read files over 8 MB.
+    static func r7LineCountsSafe() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/lc"
+        try sb.addWorktree(wt, branch: "lc")
+        try sb.write("outside.txt", "1\n2\n3\n", in: sb.base)
+        try FileManager.default.createSymbolicLink(atPath: wt + "/link.txt", withDestinationPath: sb.base + "/outside.txt")
+        let big = String(repeating: "line\n", count: 1_800_000)   // 9 MB
+        try sb.write("big.txt", big, in: wt)
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        let link = change(node, "link.txt"), large = change(node, "big.txt")
+        expect(link?.added == 0, "a symlink's target is not read, got \(String(describing: link))")
+        expect(large?.added == 0 && large?.binary == true && large?.bytes == Int64(big.utf8.count),
+               "a file over 8 MB counts by size, got \(String(describing: large))")
+    }
+
+    // 8. The backup diff applies whatever the user's diff config (colour, no prefixes).
+    static func r8BackupDiffIgnoresUserConfig() throws {
+        let sb = try WTSandbox()
+        try sb.git(["config", "color.ui", "always"])
+        try sb.git(["config", "diff.noprefix", "true"])
+        let wt = sb.base + "/w8"
+        try sb.addWorktree(wt, branch: "w8")
+        let edited = "func a() -> Int { 99 }\n"
+        try sb.write("Sources/App.swift", edited, in: wt)
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        let folder = try WorktreeCleanupCore.backup(node, repoRoot: sb.repo, into: URL(fileURLWithPath: sb.base + "/backups"))
+        guard let diff = files(under: folder.path).first(where: { $0.hasSuffix(".diff") }) else { expect(false, "no diff"); return }
+        let clone = sb.base + "/clone"
+        try sb.git(["clone", "-q", sb.repo, clone], in: sb.base)
+        let applied = wtRun("/usr/bin/git", ["-c", "color.ui=never", "apply", folder.path + "/" + diff], cwd: clone)
+        expect(applied.status == 0, "git apply failed: \(applied.out)")
+        expect(text(clone + "/Sources/App.swift") == edited, "the diff recovers the edit")
+    }
+
+    // 9. git status could not read a folder (exit 0 with a warning): error, never removable.
+    static func r9UnreadableFolderIsError() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/k"
+        try sb.addWorktree(wt, branch: "k")
+        try sb.write("secret/x.txt", "hidden work\n", in: wt)
+        chmod(wt + "/secret", 0)
+        defer { chmod(wt + "/secret", 0o755) }
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        if case .error = node.verdict {} else { expect(false, "unreadable folder must be an error, \(describe(node))") }
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "refuse")
+        chmod(wt + "/secret", 0o755)
+        expect(text(wt + "/secret/x.txt") == "hidden work\n", "nothing deleted")
+    }
+
+    // 10. Commits only the worktree's HEAD reflog remembers are orphans; a detached HEAD on main and amended
+    // branch commits (kept by the branch reflog) are not.
+    static func r10ReflogOrphans() throws {
+        let sb = try WTSandbox()
+        let l = sb.base + "/lost", m = sb.base + "/onmain", b = sb.base + "/amended"
+        try sb.addWorktree(l, detach: true)
+        try sb.write("lost.txt", "x\n", in: l)
+        try sb.commit("reflog only", in: l)
+        let lost = try sb.head(in: l)
+        try sb.git(["checkout", "-q", "--detach", "main"], in: l)
+        try sb.addWorktree(m, detach: true)
+        try sb.addWorktree(b, branch: "amended")
+        try sb.write("b.txt", "1\n", in: b)
+        try sb.commit("first", in: b)
+        try sb.write("b.txt", "2\n", in: b)
+        try sb.git(["add", "-A"], in: b)
+        try sb.git(["commit", "-q", "--amend", "-m", "first again"], in: b)
+
+        let result = scan(sb)
+        guard let nl = find(result, l), let nm = find(result, m), let nb = find(result, b) else { expect(false, "missing"); return }
+        expect(nl.orphanCommits == 1 && nl.verdict == .unique, "reflog-only commit, \(describe(nl)) orphans=\(nl.orphanCommits)")
+        expect(nm.orphanCommits == 0 && nm.verdict == .cleanMerged, "detached on main, \(describe(nm))")
+        expect(nb.orphanCommits == 0, "amended commits stay in the branch reflog, got \(nb.orphanCommits)")
+        _ = try WorktreeCleanupCore.backup(nl, repoRoot: sb.repo, into: URL(fileURLWithPath: sb.base + "/backups"))
+        let ref = "refs/cala-backups/lost-reflog-" + String(lost.prefix(8))
+        let target = wtRun("/usr/bin/git", ["rev-parse", "--verify", "-q", ref], cwd: sb.repo)
+        expect(target.out.trimmingCharacters(in: .whitespacesAndNewlines) == lost, "\(ref) keeps the reflog commit, got \(target.out)")
+    }
+
+    // 11. A prunable entry whose parent folder is gone counts as an unmounted volume and is not touched.
+    static func r11MissingParentIsUnmounted() throws {
+        let sb = try WTSandbox()
+        let holder = sb.base + "/disk", wt = holder + "/w"
+        try sb.addWorktree(wt, branch: "w")
+        try FileManager.default.removeItem(atPath: holder)
+        guard let entry = scan(sb).prunable.first(where: { $0.path.hasSuffix("/disk/w") }) else { expect(false, "missing"); return }
+        expect(entry.onUnmountedVolume, "parent folder missing: treated as unmounted")
+        let result = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo)
+        expect(result[entry.path] != .some(nil), "not pruned, got \(result)")
+        expect(wtExists(entry.adminDir), "admin folder kept")
+    }
+
+    // 13. Without origin/HEAD, main or master nothing counts as merged (the current branch is not "main").
+    static func r13NoMainBranchMeansNotMerged() throws {
+        let sb = try WTSandbox()
+        try sb.git(["branch", "-m", "main", "develop"])
+        let wt = sb.base + "/dev"
+        try sb.addWorktree(wt, branch: "feature", from: "develop")
+        let result = scan(sb)
+        guard let node = find(result, wt) else { expect(false, "missing"); return }
+        expect(!node.inMain && node.verdict == .clean, "no main branch: clean, never merged, \(describe(node))")
+        expect(result.mainBranch != "develop", "the current branch is not taken for main, got \(result.mainBranch)")
+    }
+}
+
 // MARK: - XCTest
 
 final class WorktreeCleanupCoreTests: XCTestCase {
@@ -711,4 +975,19 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testCase8ForeignNestedRepoBlocks() throws { try WTCases.case8ForeignNested() }
     func testBusyDirectoriesBlockTheGroup() throws { try WTCases.caseBusy() }
     func testCase9ReclaimableBytesCountsHardLinksOnceAndSkipsOutsideLinks() throws { try WTCases.case9ReclaimableBytes() }
+
+    // Review regressions.
+    func testFix1ForeignRepoInsideGeneratedFolderBlocks() throws { try WTCases.r1ForeignInsideGenerated() }
+    func testFix2CleanWorktreeIsRemovedWithoutForce() throws { try WTCases.r2CleanRemovedWithoutForce() }
+    func testFix2ContentChangedSinceScanRefuses() throws { try WTCases.r2ChangedContentSinceScanRefuses() }
+    func testFix3SkipWorktreeAndAssumeUnchangedEditsAreUnique() throws { try WTCases.r3HiddenTrackedEditsAreUnique() }
+    func testFix4GeneratedOnlyByUnambiguousNameOrIgnoredEntryItself() throws { try WTCases.r4GeneratedByName() }
+    func testFix5UnknownBusyDirectoriesRemoveNothing() throws { try WTCases.r5UnknownBusyRemovesNothing() }
+    func testFix6PruneKeepsOrphanCommitsInBackupRef() throws { try WTCases.r6PruneKeepsOrphanCommits() }
+    func testFix7LineCountsDoNotFollowSymlinksOrReadLargeFiles() throws { try WTCases.r7LineCountsSafe() }
+    func testFix8BackupDiffAppliesWhateverTheDiffConfig() throws { try WTCases.r8BackupDiffIgnoresUserConfig() }
+    func testFix9StatusReadWarningIsAnError() throws { try WTCases.r9UnreadableFolderIsError() }
+    func testFix10ReflogOnlyCommitsAreOrphans() throws { try WTCases.r10ReflogOrphans() }
+    func testFix11PrunableWithMissingParentIsNotTouched() throws { try WTCases.r11MissingParentIsUnmounted() }
+    func testFix13NoMainBranchMeansNothingIsMerged() throws { try WTCases.r13NoMainBranchMeansNotMerged() }
 }
