@@ -103,6 +103,8 @@ struct Config: Codable, Equatable {
     var monitorBarMetric = "cpu"
     /// Extra folders measured in the storage panel (e.g. where your projects or git worktrees live).
     var diskFolders: [String] = []
+    /// "Free up space" window: back up a worktree's changes before deleting it (unique changes always ask).
+    var worktreeBackupBeforeDelete = true
     var weatherUnit: WeatherUnit = .celsius
     var weatherLocationMode: WeatherLocationMode = .automatic
     var weatherCity: WeatherPlace?
@@ -131,7 +133,7 @@ struct Config: Codable, Equatable {
         case musicEmbeddedSignedIn, musicFocusPlaylist, musicPreferredSource
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
-        case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
+        case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, worktreeBackupBeforeDelete, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
         case dockBackupSaved, dockBackupAutohide, dockBackupDelay
         case dockOverridePending, dockBackupNoBouncingSaved, dockBackupNoBouncing
         case crashReports, relaunchOnCrash, updateChecks, updateAutoInstall, restartAdvice, menuBarHiddenIcons, menuBarIconBackupV2, hideMenuBar, restoreMenuBarOnQuit, menuBarBackupSaved, menuBarBackupOption, menuBarBackupHide, menuBarBackupFullscreen
@@ -223,6 +225,7 @@ extension Config {
         moreColumns = field(Int.self, .moreColumns) ?? moreColumns
         if !(3...10).contains(moreColumns) { moreColumns = 6; invalid = true }
         diskFolders = field([String].self, .diskFolders) ?? diskFolders
+        worktreeBackupBeforeDelete = field(Bool.self, .worktreeBackupBeforeDelete) ?? worktreeBackupBeforeDelete
         weatherUnit = field(WeatherUnit.self, .weatherUnit) ?? weatherUnit
         weatherCity = field(WeatherPlace.self, .weatherCity)
         weatherDevicePlace = field(WeatherPlace.self, .weatherDevicePlace)
