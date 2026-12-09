@@ -195,7 +195,11 @@ enum WorktreeCleanupCore {
     /// Ignored files that are always rebuilt (plus `*.tsbuildinfo`).
     static let generatedFileNames: Set<String> = [".DS_Store", "next-env.d.ts"]
     /// Dependency caches the search for other repositories skips: package managers keep git checkouts there.
-    static let dependencyCaches: [[String]] = [["node_modules"], [".pnpm-store"], [".build", "checkouts"], [".build", "repositories"]]
+    static let dependencyCaches: [[String]] = [
+        ["node_modules"], [".pnpm-store"], [".build", "checkouts"], [".build", "repositories"],
+        ["SourcePackages", "checkouts"], ["SourcePackages", "repositories"],   // Xcode (build/ or DerivedData)
+        [".venv", "src"], ["venv", "src"], [".terraform", "modules"],
+    ]
     /// Tracked files whose digit-only (port) changes count as lane config. Code files never do: a changed constant
     /// in a source file is real work.
     static let laneConfigExtensions: Set<String> = [
@@ -496,19 +500,23 @@ enum WorktreeCleanupCore {
 
     private static func isTrackedStatus(_ s: String) -> Bool { s != "??" && s != "!!" }
 
-    /// Ignored ("!!") entries that are always rebuilt. A name that only build output uses counts anywhere in the path;
-    /// an ambiguous name ("build", "out", "dist"...) only when it is the ignored entry git reported itself, never as
-    /// the folder above an ignored file (`tools/build/prod.local.json` is someone's file, not build output).
+    /// Entries that are always rebuilt. Folder names only build output uses count anywhere among the folders of the
+    /// path; an ambiguous folder name ("build", "out", "dist"...) only when git reported that ignored folder itself,
+    /// never as the folder above an ignored file (`tools/build/prod.local.json` is someone's file). A file is never
+    /// generated because of its own name matching a folder name (`analysis/out`, `target` are someone's files).
+    /// `.DS_Store` is generated whether ignored or untracked.
     static func isGenerated(_ path: String, status: String, isDir: Bool, gitEntry: Bool = true) -> Bool {
-        guard status == "!!" else { return false }
         let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
         let comps = trimmed.split(separator: "/").map(String.init)
         guard let last = comps.last else { return false }
-        for (i, c) in comps.enumerated() {
+        if !isDir && last == ".DS_Store" && (status == "!!" || status == "??") { return true }
+        guard status == "!!" else { return false }
+        let folders = isDir ? comps : Array(comps.dropLast())
+        for (i, c) in folders.enumerated() {
             if generatedComponents.contains(c) { return true }
-            if i + 1 < comps.count, generatedPairs.contains(where: { $0.0 == c && $0.1 == comps[i + 1] }) { return true }
+            if i + 1 < folders.count, generatedPairs.contains(where: { $0.0 == c && $0.1 == folders[i + 1] }) { return true }
         }
-        if gitEntry && ambiguousGeneratedComponents.contains(last) { return true }
+        if isDir && gitEntry && ambiguousGeneratedComponents.contains(last) { return true }
         if !isDir && (generatedFileNames.contains(last) || last.hasSuffix(".tsbuildinfo")) { return true }
         return false
     }
@@ -824,9 +832,26 @@ enum WorktreeCleanupCore {
         guard lossSignature(current).isSubset(of: lossSignature(node)) else { return changed }
         let nodes = Dictionary(([current] + descendants(current)).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
         for p in removalOrder(current) {
+            let name = (p as NSString).lastPathComponent
             guard p != fresh.repoRoot else { return node.name + ": refusing to remove the main worktree" }
-            let force = nodes[p].map(needsForce) ?? false
             beforeRemoveHook?(p)
+            // Checked again right before this one goes (its inner worktrees are already gone): anything that is not
+            // generated and appeared or changed meanwhile (a new .env.local, a lock, a repository...) stops here.
+            let again = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: p)
+            if let e = again.error { return name + ": " + e }
+            guard let was = nodes[p], let now = find(p, in: again.roots) else { return name + ": not in the worktree list anymore; scan again" }
+            let changedHere = name + ": the worktree changed since it was checked; scan again"
+            guard now.head == was.head, now.branch == was.branch, now.children.isEmpty else { return changedHere }
+            switch now.verdict {
+            case .locked: return name + ": locked"
+            case .busy: return name + ": in use"
+            case .error(let m): return name + ": " + m
+            case .foreignNested(let f): return name + ": another repository inside (\(f))"
+            case .unique where !confirmedUnique: return name + ": has unique changes; back them up or confirm"
+            default: break
+            }
+            guard lossSignature(now, withDescendants: false).isSubset(of: lossSignature(was, withDescendants: false)) else { return changedHere }
+            let force = needsForce(now)
             let r = WorktreeGit.run(["worktree", "remove"] + (force ? ["--force"] : []) + [p], cwd: fresh.repoRoot, timeout: 600)
             if r.status != 0 {
                 return (p as NSString).lastPathComponent + ": " + gitMessage(r.err, or: "git worktree remove failed")
@@ -835,15 +860,16 @@ enum WorktreeCleanupCore {
         return nil
     }
 
-    /// `--force` only when the worktree has changes git would refuse to drop (anything but ignored generated files).
+    /// `--force` only when the worktree has changes git would refuse to drop: anything but ignored ("!!") generated
+    /// files. An untracked generated file (.DS_Store) needs it too; the check just before removal saw no other.
     static func needsForce(_ node: WorktreeNode) -> Bool {
-        node.changes.contains { $0.kind != .generated }
+        node.changes.contains { $0.kind != .generated || $0.status != "!!" }
     }
 
     /// Everything that is not generated, with its fingerprint, and the orphan commits, of the node and every descendant.
-    private static func lossSignature(_ node: WorktreeNode) -> Set<String> {
+    private static func lossSignature(_ node: WorktreeNode, withDescendants: Bool = true) -> Set<String> {
         var s = Set<String>()
-        for n in [node] + descendants(node) {
+        for n in [node] + (withDescendants ? descendants(node) : []) {
             let p = realPath(n.path)
             if n.orphanCommits > 0 {
                 s.insert(p + "\0orphans\0" + n.head + "\0\(n.orphanCommits)\0" + n.orphanTips.sorted().joined(separator: ","))
@@ -1156,20 +1182,30 @@ private struct RepoContext {
         return !r.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Commits of this worktree's HEAD reflog, newest first. nil when git could not read it.
+    /// Commits this worktree's HEAD reflog says were made here (commit, amend, merge, cherry-pick, revert), newest
+    /// first. Checkouts, resets and rebase steps (pick, fixup, squash: intermediates of a rewrite) are not work of
+    /// their own. Commits made on a branch are dropped later through the branch reflogs, so what stays is what was
+    /// committed while detached. nil when git could not read it.
     func reflog(worktree: String) -> [String]? {
-        parseReflog(WorktreeGit.run(["reflog", "show", "--format=%H", "HEAD"], cwd: worktree, timeout: 60))
+        parseReflog(WorktreeGit.run(["reflog", "show", "--format=%H%x09%gs", "HEAD"], cwd: worktree, timeout: 60))
     }
 
     /// The same for an entry whose folder is gone, read through its admin folder.
     func reflog(gitDir: String) -> [String]? {
-        parseReflog(WorktreeGit.run(["--git-dir=" + gitDir, "reflog", "show", "--format=%H", "HEAD"], cwd: mainPath, timeout: 60))
+        parseReflog(WorktreeGit.run(["--git-dir=" + gitDir, "reflog", "show", "--format=%H%x09%gs", "HEAD"], cwd: mainPath, timeout: 60))
     }
+
+    static let reflogWorkActions = ["commit", "cherry-pick", "revert", "merge"]
 
     private func parseReflog(_ r: (status: Int32, out: String, err: String)) -> [String]? {
         guard r.status == 0 else { return nil }
-        return r.out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.count >= 40 && $0.allSatisfy(\.isHexDigit) }
+        return r.out.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            let sha = parts[0].trimmingCharacters(in: .whitespaces)
+            guard sha.count >= 40, sha.allSatisfy(\.isHexDigit), parts.count == 2 else { return nil }
+            let action = parts[1].prefix { $0 != ":" }   // "commit (amend)", "rebase (fixup)", "checkout"...
+            return Self.reflogWorkActions.contains { action == $0 || action.hasPrefix($0 + " ") } ? sha : nil
+        }
     }
 
     /// Commits only this worktree keeps: its HEAD when detached, and what its HEAD reflog remembers, minus what any

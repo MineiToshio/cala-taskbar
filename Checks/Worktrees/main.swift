@@ -72,7 +72,7 @@ final class WTSandbox {
         try git(["config", "user.name", "Cala Test"])
         try git(["config", "user.email", "test@example.com"])
         try git(["config", "commit.gpgsign", "false"])
-        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n.DS_Store\n")
+        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n")
         try write("README.md", "# Fixture\n")
         try write("Sources/App.swift", "func a() -> Int { 1 }\n")
         try write(".claude/launch.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
@@ -340,7 +340,7 @@ enum WTCases {
         expect(spec?.kind == .identicalToCommitted, "same blob as the parent branch, \(describe(lane))")
         expect(spec?.matchedRef?.contains("parent") == true, "matchedRef should name the parent branch, got \(String(describing: spec?.matchedRef))")
         expect(lane.changes.contains { $0.path.hasPrefix("node_modules") && $0.kind == .generated }, "node_modules is generated, \(describe(lane))")
-        expect(change(lane, ".DS_Store")?.kind == .generated, "an ignored .DS_Store is generated, \(describe(lane))")
+        expect(change(lane, ".DS_Store")?.kind == .generated, ".DS_Store is generated, \(describe(lane))")
 
         expect(laneD.verdict == .unique, "same path with different content is unique, \(describe(laneD))")
         expect(change(laneD, "notes/spec.md")?.kind == .unique, "spec.md differs from every ref, \(describe(laneD))")

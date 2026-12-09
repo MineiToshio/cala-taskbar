@@ -912,9 +912,13 @@ final class CleanupModel: ObservableObject {
                                   "Solo se quita la nota que guarda git de este worktree; su carpeta ya no existe.")]
         if o.entry.orphanCommits > 0 { lines.append(WorktreeText.orphanNote(o.entry.orphanCommits) + ".") }
         alert.informativeText = lines.joined(separator: "\n")
-        alert.addButton(withTitle: calendarText("Clean", "Limpiar"))
-        alert.addButton(withTitle: calendarText("Cancel", "Cancelar")).keyEquivalent = "\u{1b}"
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        // Cancel is the default button (Return); cleaning takes a deliberate click.
+        let cancel = alert.addButton(withTitle: calendarText("Cancel", "Cancelar"))
+        cancel.keyEquivalent = "\r"
+        let clean = alert.addButton(withTitle: calendarText("Clean", "Limpiar"))
+        clean.keyEquivalent = ""
+        clean.hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         prune([o])
     }
 
