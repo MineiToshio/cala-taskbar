@@ -83,6 +83,9 @@ struct WorktreeNode: Equatable {
     var onRemote: Bool? = nil
     var verdict: WorktreeVerdict = .error("not scanned")
     var groupVerdict: WorktreeVerdict = .error("not scanned")
+    /// Extra lane config paths (the user's setting, normalized) this node was classified with. Backup and removal
+    /// scan again with the same list, so a setting changed meanwhile cannot change what the user confirmed.
+    var laneConfigPaths: [String] = []
 
     var name: String { (path as NSString).lastPathComponent }
 }
@@ -180,8 +183,24 @@ enum WorktreeGit {
 // MARK: - Core
 
 enum WorktreeCleanupCore {
-    /// Lane configuration: files each parallel lane rewrites (ports, server env). Losing them loses nothing.
+    /// Lane configuration: files each parallel lane rewrites (ports, server env). Losing them loses nothing. The
+    /// user can add more (`worktreeLaneConfigPaths`); they are added to these, never replace them.
     static let laneConfigPaths: [String] = [".claude/launch.json", "e2e/server-env.json"]
+
+    /// The user's extra lane config paths as exact paths relative to the worktree: trimmed, without a leading "./",
+    /// duplicates and the fixed ones dropped. Absolute paths, "~", folders ("…/") and ".." never match anything.
+    static func normalizedLaneConfigPaths(_ extra: [String]) -> [String] {
+        var out: [String] = []
+        for raw in extra {
+            var p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while p.hasPrefix("./") { p.removeFirst(2) }
+            guard !p.isEmpty, !p.hasPrefix("/"), !p.hasPrefix("~"), !p.hasSuffix("/"), !p.contains("\n") else { continue }
+            let comps = p.split(separator: "/", omittingEmptySubsequences: false)
+            guard !comps.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { continue }
+            if !laneConfigPaths.contains(p) && !out.contains(p) { out.append(p) }
+        }
+        return out
+    }
     /// Ignored folders that only build tools write: generated wherever they appear in the path.
     static let generatedComponents: Set<String> = [
         "node_modules", ".next", ".nuxt", ".turbo", ".build", "DerivedData", ".swiftpm", "__pycache__", ".pytest_cache",
@@ -195,7 +214,7 @@ enum WorktreeCleanupCore {
     /// Ignored files that are always rebuilt (plus `*.tsbuildinfo`).
     static let generatedFileNames: Set<String> = [".DS_Store", "next-env.d.ts"]
     /// Dependency caches the search for other repositories does not walk: package managers keep git checkouts there.
-    /// The checkouts at their first levels are still inspected (`dependencyCache`).
+    /// The checkouts they keep are still inspected (`dependencyCache`).
     static let dependencyCaches: [[String]] = [
         ["node_modules"], [".pnpm-store"], [".build", "checkouts"], [".build", "repositories"],
         ["SourcePackages", "checkouts"], ["SourcePackages", "repositories"],   // Xcode (build/ or DerivedData)
@@ -209,13 +228,14 @@ enum WorktreeCleanupCore {
 
     // MARK: Scan
 
-    static func scan(repoRoot: String, busyDirs: [String]?) -> WorktreeRepoScan {
-        scan(repoRoot: repoRoot, busyDirs: busyDirs, only: nil)
+    /// `laneConfigPaths`: extra per-lane config files (relative to each worktree), added to the fixed ones.
+    static func scan(repoRoot: String, busyDirs: [String]?, laneConfigPaths extra: [String] = []) -> WorktreeRepoScan {
+        scan(repoRoot: repoRoot, busyDirs: busyDirs, only: nil, lanes: normalizedLaneConfigPaths(extra))
     }
 
     /// `only`: scan just that worktree and its inner worktrees (removal and backup check the current state of the
     /// group they touch, not the whole repository). Prunable entries are only listed by a full scan.
-    private static func scan(repoRoot: String, busyDirs: [String]?, only: String?) -> WorktreeRepoScan {
+    private static func scan(repoRoot: String, busyDirs: [String]?, only: String?, lanes: [String]) -> WorktreeRepoScan {
         let ctx: RepoContext
         switch RepoContext.load(repoRoot) {
         case .failure(let e): return WorktreeRepoScan(repoRoot: realPath(repoRoot), mainBranch: "main", roots: [], prunable: [], error: e.message)
@@ -242,7 +262,7 @@ enum WorktreeCleanupCore {
         func build(_ e: WorktreeListEntry, parentBranch: String?) -> WorktreeNode {
             let kids = live.filter { parents[$0.path] == e.path }.sorted { $0.path < $1.path }
                 .map { build($0, parentBranch: e.branch) }
-            return evaluate(e, children: kids, parentBranch: parentBranch, ctx: ctx, busyDirs: busy)
+            return evaluate(e, children: kids, parentBranch: parentBranch, ctx: ctx, busyDirs: busy, lanes: lanes)
         }
         let tops: [WorktreeListEntry]
         if let only {
@@ -258,16 +278,18 @@ enum WorktreeCleanupCore {
     }
 
     private static func evaluate(_ e: WorktreeListEntry, children: [WorktreeNode], parentBranch: String?,
-                                 ctx: RepoContext, busyDirs: [String]?) -> WorktreeNode {
+                                 ctx: RepoContext, busyDirs: [String]?, lanes: [String]) -> WorktreeNode {
         var node = WorktreeNode(path: e.path, branch: e.branch, head: e.head, locked: e.locked, detached: e.detached,
                                 children: children)
+        node.laneConfigPaths = lanes
         var problem: String?
         var foreign: String?
         let present = isDirectory(e.path)
         if !present {
             problem = "folder is missing"
         } else {
-            switch changes(in: e.path, head: e.head, childPaths: children.map(\.path), parentBranch: parentBranch, ctx: ctx) {
+            switch changes(in: e.path, head: e.head, childPaths: children.map(\.path), parentBranch: parentBranch, ctx: ctx,
+                           lanes: lanes) {
             case .success(let c): node.changes = c
             case .failure(let err): problem = err.message
             }
@@ -323,7 +345,7 @@ enum WorktreeCleanupCore {
     static let hiddenStatus = "S"
 
     private static func changes(in wt: String, head: String, childPaths: [String], parentBranch: String?,
-                                ctx: RepoContext) -> Result<[WorktreeFileChange], WorktreeCleanupError> {
+                                ctx: RepoContext, lanes: [String]) -> Result<[WorktreeFileChange], WorktreeCleanupError> {
         let st = WorktreeGit.run(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], cwd: wt)
         guard st.status == 0 else { return .failure(WorktreeCleanupError(message: gitMessage(st.err, or: "git status failed"))) }
         // git status exits 0 even when it could not read a folder: what it did not see cannot be judged.
@@ -378,7 +400,7 @@ enum WorktreeCleanupCore {
         for (i, r) in raw.enumerated() {
             if isGenerated(r.path, status: r.status, isDir: r.isDir, gitEntry: r.fromGit) { kinds[i] = (.generated, nil); continue }
             if r.status == hiddenStatus || r.status.contains("U") { kinds[i] = (.unique, nil); continue }
-            if laneConfigPaths.contains(r.path) { kinds[i] = (.laneConfig, nil); continue }
+            if laneConfigPaths.contains(r.path) || lanes.contains(r.path) { kinds[i] = (.laneConfig, nil); continue }
             if r.isDir { kinds[i] = (.unique, nil); continue }
             if isLaneCandidate(r), isDigitOnlyDiff(wt: wt, path: r.path) { kinds[i] = (.laneConfig, nil) }
         }
@@ -662,8 +684,8 @@ enum WorktreeCleanupCore {
     /// A git repository or worktree inside `wt` that is not one of its known inner worktrees. Generated folders
     /// are searched too (a `.pandacorp/run` or `build` folder can hold someone else's repository). Any unknown nested
     /// `.git` blocks, whichever repository it belongs to, and a folder that cannot be read blocks as well: what was
-    /// not seen cannot be judged. Dependency caches are not walked, but the checkouts at their first levels are
-    /// inspected: only a clean one that its remote already has is allowed (see `dependencyCheckout`).
+    /// not seen cannot be judged. Dependency caches are not walked, but the checkouts they keep (nested `node_modules`
+    /// included) are inspected: only a clean one that its remote already has is allowed (see `dependencyCheckout`).
     static func foreignNested(in wt: String, childPaths: [String]) -> NestedSearch {
         var found = NestedSearch.none
         walk(wt, noStat: true) { path, info, _ in
@@ -687,26 +709,18 @@ enum WorktreeCleanupCore {
         return found
     }
 
-    /// The git checkouts a dependency cache keeps at its first levels (`node_modules/<pkg>`, `node_modules/@scope/<pkg>`,
-    /// `checkouts/<x>`, `src/<x>`, `modules/<x>`): the first one that would lose work, or `.none`.
+    /// Nested `node_modules` levels searched below a dependency cache. Deeper than this is not inspected, so it blocks
+    /// like a folder that cannot be read.
+    static let dependencyDepthLimit = 12
+
+    /// The git checkouts a dependency cache keeps (`node_modules/<pkg>`, `node_modules/@scope/<pkg>`, `checkouts/<x>`,
+    /// `src/<x>`, `modules/<x>`): the first one that would lose work, or `.none`. Inside `node_modules` the search
+    /// goes on through each package's own `node_modules` and pnpm's `.pnpm/<pkg@version>/node_modules`, scoped
+    /// packages included at any depth, down to `dependencyDepthLimit` levels. Symlinks are never followed.
     static func dependencyCache(_ dir: String) -> NestedSearch {
-        let fm = FileManager.default
-        func isRealDir(_ p: String) -> Bool {
-            var st = stat()
-            return lstat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
-        }
-        guard let level1 = try? fm.contentsOfDirectory(atPath: dir) else { return .unreadable(dir) }
         var checkouts: [String] = pathExists(dir + "/.git") ? [dir] : []
-        for a in level1.sorted() {
-            let p1 = dir + "/" + a
-            guard isRealDir(p1) else { continue }
-            if pathExists(p1 + "/.git") { checkouts.append(p1); continue }
-            guard a.hasPrefix("@") else { continue }
-            guard let level2 = try? fm.contentsOfDirectory(atPath: p1) else { return .unreadable(p1) }
-            for b in level2.sorted() where isRealDir(p1 + "/" + b) && pathExists(p1 + "/" + b + "/.git") {
-                checkouts.append(p1 + "/" + b)
-            }
-        }
+        let isNodeModules = (dir as NSString).lastPathComponent == "node_modules"
+        if let problem = dependencyCheckouts(in: dir, nodeModules: isNodeModules, depth: 0, into: &checkouts) { return problem }
         for c in checkouts {
             let state = dependencyCheckout(c)
             if state != .none { return state }
@@ -714,17 +728,64 @@ enum WorktreeCleanupCore {
         return .none
     }
 
-    /// A dependency checkout loses nothing when git can read it, it has no uncommitted changes, it has a remote and
-    /// every commit of its HEAD, branches and stash is on a remote-tracking branch. Otherwise it blocks like any
-    /// other repository inside (an editable `pip install -e git+…` with a local fix, say).
+    private static func isRealDirectory(_ p: String) -> Bool {
+        var st = stat()
+        return lstat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    /// Adds the checkouts among the packages of one dependency folder to `out`. nil, or the folder that could not be
+    /// read (or lies deeper than the limit).
+    private static func dependencyCheckouts(in dir: String, nodeModules: Bool, depth: Int, into out: inout [String]) -> NestedSearch? {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return .unreadable(dir) }
+        var packages: [String] = [], nested: [String] = []
+        for a in entries.sorted() {
+            let p = dir + "/" + a
+            guard isRealDirectory(p) else { continue }
+            if a.hasPrefix("@") {
+                guard let scoped = try? fm.contentsOfDirectory(atPath: p) else { return .unreadable(p) }
+                packages += scoped.sorted().map { p + "/" + $0 }.filter(isRealDirectory)
+            } else if nodeModules && a == ".pnpm" {
+                guard let versions = try? fm.contentsOfDirectory(atPath: p) else { return .unreadable(p) }
+                nested += versions.sorted().map { p + "/" + $0 + "/node_modules" }.filter(isRealDirectory)
+            } else {
+                packages.append(p)
+            }
+        }
+        for p in packages {
+            if pathExists(p + "/.git") { out.append(p) }
+            if nodeModules, isRealDirectory(p + "/node_modules") { nested.append(p + "/node_modules") }
+        }
+        for n in nested {
+            guard depth < dependencyDepthLimit else { return .unreadable(n) }
+            if let problem = dependencyCheckouts(in: n, nodeModules: true, depth: depth + 1, into: &out) { return problem }
+        }
+        return nil
+    }
+
+    /// A dependency checkout loses nothing when git can read it, it has no uncommitted changes and no ignored file
+    /// that is not generated (a hand-made `.env`; build output such as `dist/` or its own `node_modules` is fine,
+    /// judged like a worktree's ignored files), it has a remote, and every commit of its HEAD, branches, tags and
+    /// stash is on a remote-tracking branch. Otherwise it blocks like any other repository inside (an editable
+    /// `pip install -e git+…` with a local fix, say).
     static func dependencyCheckout(_ dir: String) -> NestedSearch {
-        let st = WorktreeGit.run(["status", "--porcelain", "--untracked-files=normal"], cwd: dir, timeout: 120)
+        let st = WorktreeGit.run(["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"],
+                                 cwd: dir, timeout: 120)
         guard st.status == 0, readWarning(st.err) == nil else { return .unreadable(dir) }
-        if !st.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .foreign(dir) }
+        for (status, path) in parseStatus(st.out) {
+            let isDir = path.hasSuffix("/")
+            if isGenerated(path, status: status, isDir: isDir) { continue }
+            if status == "!!" && isDir {
+                let inside = expandIgnoredDir(wt: dir, rel: String(path.dropLast()), childRels: [])
+                if inside.allSatisfy({ isGenerated($0.path, status: $0.status, isDir: $0.isDir, gitEntry: $0.fromGit) }) { continue }
+            }
+            return .foreign(dir)
+        }
         let remotes = WorktreeGit.run(["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"], cwd: dir, timeout: 60)
         guard remotes.status == 0 else { return .unreadable(dir) }
         if remotes.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .foreign(dir) }
-        let local = WorktreeGit.run(["rev-list", "--count", "HEAD", "--branches", "--glob=refs/stash", "--not", "--remotes"], cwd: dir, timeout: 120)
+        let local = WorktreeGit.run(["rev-list", "--count", "HEAD", "--branches", "--tags", "--glob=refs/stash", "--not", "--remotes"],
+                                    cwd: dir, timeout: 120)
         guard local.status == 0, let n = Int(local.out.trimmingCharacters(in: .whitespacesAndNewlines)) else { return .unreadable(dir) }
         return n == 0 ? .none : .foreign(dir)
     }
@@ -754,7 +815,7 @@ enum WorktreeCleanupCore {
     }
 
     static func backup(_ node: WorktreeNode, repoRoot: String, into dir: URL) throws -> URL {
-        let fresh = scan(repoRoot: repoRoot, busyDirs: nil, only: node.path)
+        let fresh = scan(repoRoot: repoRoot, busyDirs: nil, only: node.path, lanes: node.laneConfigPaths)
         if let e = fresh.error { throw WorktreeCleanupError(message: e) }
         guard let current = find(realPath(node.path), in: fresh.roots) else {
             throw WorktreeCleanupError(message: node.name + ": not in the worktree list anymore")
@@ -779,6 +840,7 @@ enum WorktreeCleanupCore {
         }
         try fileStep { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
 
+        var allRefs: [String] = []
         for wt in [current] + descendants(current) {
             let kept = wt.changes.filter { $0.kind != .generated }
             guard !kept.isEmpty || wt.orphanCommits > 0 else { continue }
@@ -815,6 +877,7 @@ enum WorktreeCleanupCore {
                 case .failure(let e): throw WorktreeCleanupError(message: wt.name + ": " + e.message)
                 }
             }
+            allRefs += keptRefs
             var info = "path: \(wt.path)\nbranch: \(wt.branch ?? "(detached)")\nHEAD: \(wt.head)\n"
             info += "date: \(ISO8601DateFormatter().string(from: Date()))\nrepository: \(fresh.repoRoot)\n"
             info += "orphan commits: \(wt.orphanCommits)\n"
@@ -823,7 +886,160 @@ enum WorktreeCleanupCore {
             for c in wt.changes { info += "\(c.kind.rawValue)\t\(c.status)\t\(c.path)\t\(c.matchedRef ?? "")\n" }
             try fileStep { try Data(info.utf8).write(to: folder.appendingPathComponent(rel + ".info.txt")) }
         }
+
+        // The manifest goes last: it names whose backup this is and lists what was written, so the backup can be
+        // checked. Only a backup that checks out replaces the older backups of the same worktree.
+        let identity = BackupIdentity(repository: fresh.repoRoot, worktree: current.path, branch: current.branch ?? detachedLabel)
+        var manifest = "cala-backup: 1\n" + identity.lines + "head: \(current.head)\n"
+        for ref in allRefs {
+            let r = WorktreeGit.run(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd: fresh.repoRoot, timeout: 30)
+            let sha = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard r.status == 0, !sha.isEmpty else { throw WorktreeCleanupError(message: current.name + ": could not read " + ref) }
+            manifest += "ref: \(ref) \(sha)\n"
+        }
+        let written = try fileStep { try fm.contentsOfDirectory(atPath: folder.path) }.filter { $0 != backupManifestName }.sorted()
+        for name in written { manifest += "file: \(fileSize(folder.path + "/" + name))\t\(name)\n" }
+        try fileStep { try Data(manifest.utf8).write(to: folder.appendingPathComponent(backupManifestName)) }
+        if let problem = verifyBackup(folder, repo: fresh.repoRoot, identity: identity) {
+            throw WorktreeCleanupError(message: current.name + ": the backup did not check out (\(problem))")
+        }
+        removeOlderBackups(of: identity, keeping: folder, in: base, repo: fresh.repoRoot)
         return folder
+    }
+
+    // MARK: Backup retention
+
+    /// Written last in every backup folder: whose backup it is, the refs it keeps and every file with its size.
+    static let backupManifestName = ".cala-backup"
+    static let detachedLabel = "(detached)"
+
+    /// Which worktree a backup belongs to. A backup only ever replaces one with the same repository, worktree path
+    /// and branch: a lane folder reused later for another branch is another worktree, and its backup stays.
+    struct BackupIdentity: Equatable {
+        let repository: String
+        let worktree: String
+        let branch: String
+        var lines: String { "repository: \(repository)\nworktree: \(worktree)\nbranch: \(branch)\n" }
+    }
+
+    private struct BackupRecord {
+        var identity: BackupIdentity?
+        /// Ref and the commit it was written with ("" for backups made before the manifest).
+        var refs: [(ref: String, sha: String)] = []
+        var files: [(name: String, size: Int64)] = []
+        var hasManifest = false
+    }
+
+    private static func fields(_ text: String) -> [(key: String, value: String)] {
+        text.split(separator: "\n").compactMap { line in
+            guard let r = line.range(of: ": ") else { return nil }
+            return (String(line[..<r.lowerBound]), String(line[r.upperBound...]))
+        }
+    }
+
+    /// Reads a backup folder: its manifest, or for a backup made before the manifest existed, the `.info.txt` of the
+    /// worktree it is named after (`<date>-<name>[-n]` holding `<name>.info.txt`). nil when it is not a backup.
+    private static func readBackup(_ folder: String) -> BackupRecord? {
+        if let text = try? String(contentsOfFile: folder + "/" + backupManifestName, encoding: .utf8) {
+            var rec = BackupRecord(hasManifest: true)
+            var repo: String?, wt: String?, branch: String?, version: String?
+            for (k, v) in fields(text) {
+                switch k {
+                case "cala-backup": version = v
+                case "repository": repo = v
+                case "worktree": wt = v
+                case "branch": branch = v
+                case "ref":
+                    let parts = v.split(separator: " ")
+                    if parts.count == 2 { rec.refs.append((String(parts[0]), String(parts[1]))) }
+                case "file":
+                    if let tab = v.firstIndex(of: "\t"), let size = Int64(v[..<tab]) {
+                        rec.files.append((String(v[v.index(after: tab)...]), size))
+                    }
+                default: break
+                }
+            }
+            if version == "1", let repo, let wt, let branch { rec.identity = BackupIdentity(repository: repo, worktree: wt, branch: branch) }
+            return rec
+        }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return nil }
+        let folderName = (folder as NSString).lastPathComponent
+        var rec = BackupRecord()
+        for name in names.sorted() where name.hasSuffix(".info.txt") {
+            guard let text = try? String(contentsOfFile: folder + "/" + name, encoding: .utf8) else { continue }
+            let f = fields(text)
+            for (k, v) in f where k == "kept at" { rec.refs.append((v, "")) }
+            let wtName = String(name.dropLast(".info.txt".count))
+            guard !wtName.contains("__"),
+                  folderName.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}-", options: .regularExpression) != nil,
+                  String(folderName.dropFirst(18)) == wtName || String(folderName.dropFirst(18)).hasPrefix(wtName + "-"),
+                  let path = f.first(where: { $0.key == "path" })?.value, (path as NSString).lastPathComponent == wtName,
+                  let repo = f.first(where: { $0.key == "repository" })?.value,
+                  let branch = f.first(where: { $0.key == "branch" })?.value else { continue }
+            rec.identity = BackupIdentity(repository: repo, worktree: path, branch: branch)
+        }
+        return rec
+    }
+
+    /// nil when the folder holds exactly the files its manifest lists, with their sizes, every tar can be listed and
+    /// every ref still points at the commit it was written with. Otherwise what is wrong.
+    static func verifyBackup(_ folder: URL, repo: String, identity: BackupIdentity) -> String? {
+        guard let rec = readBackup(folder.path), rec.hasManifest else { return "no manifest" }
+        guard rec.identity == identity else { return "manifest does not match" }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return "folder unreadable" }
+        let listed = Dictionary(rec.files.map { ($0.name, $0.size) }, uniquingKeysWith: { a, _ in a })
+        let present = Set(names.filter { $0 != backupManifestName })
+        guard present == Set(listed.keys) else { return "files differ from the manifest" }
+        for (name, size) in listed {
+            let path = folder.path + "/" + name
+            guard fileSize(path) == size else { return name + " has the wrong size" }
+            if name.hasSuffix(".diff") && size == 0 { return name + " is empty" }
+            if name.hasSuffix(".tar") {
+                let r = WorktreeGit.runProcess("/usr/bin/tar", ["-tf", path], cwd: nil, env: nil, timeout: 1800)
+                guard r.status == 0 else { return name + " cannot be read" }
+            }
+        }
+        for (ref, sha) in rec.refs {
+            let r = WorktreeGit.run(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd: repo, timeout: 30)
+            guard r.status == 0, r.out.trimmingCharacters(in: .whitespacesAndNewlines) == sha else { return ref + " is missing" }
+        }
+        return nil
+    }
+
+    /// Keeps only the newest backup of a worktree: deletes the other backups in `base` (the repository's folder) with
+    /// the same identity, folder and `refs/cala-backups/` refs. A ref another remaining backup also lists stays, a ref
+    /// that moved since is not touched, and a folder whose refs could not all be deleted stays. Backups of any other
+    /// worktree, and folders that are not backups, are never touched. Returns the folders deleted.
+    @discardableResult
+    static func removeOlderBackups(of identity: BackupIdentity, keeping newest: URL, in base: URL, repo: String) -> [URL] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: base.path) else { return [] }
+        let keep = realPath(newest.path)
+        var old: [(String, BackupRecord)] = [], stayingRefs = Set<String>()
+        for name in names.sorted() {
+            let folder = base.path + "/" + name
+            guard isRealDirectory(folder), let rec = readBackup(folder) else { continue }
+            if realPath(folder) != keep, rec.identity == identity { old.append((folder, rec)) }
+            else { stayingRefs.formUnion(rec.refs.map(\.ref)) }
+        }
+        var removed: [URL] = []
+        for (folder, rec) in old {
+            var refsGone = true
+            for (ref, sha) in rec.refs where ref.hasPrefix("refs/cala-backups/") && !stayingRefs.contains(ref) {
+                let r = WorktreeGit.run(["rev-parse", "--verify", "--quiet", ref], cwd: repo, timeout: 30)
+                guard r.status == 0 else { continue }   // already gone
+                let current = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
+                // It must still point at the commit it was written with; for older backups (no recorded commit),
+                // where its name says (`…-<first 8 hex digits>`).
+                let short = String(ref.split(separator: "-").last ?? "")
+                let unchanged = sha.isEmpty ? short.count == 8 && short.allSatisfy(\.isHexDigit) && current.hasPrefix(short) : current == sha
+                guard unchanged else { refsGone = false; continue }
+                if WorktreeGit.run(["update-ref", "-d", ref, current], cwd: repo, timeout: 30).status != 0 { refsGone = false }
+            }
+            guard refsGone else { continue }
+            if (try? fm.removeItem(atPath: folder)) != nil { removed.append(URL(fileURLWithPath: folder, isDirectory: true)) }
+        }
+        return removed
     }
 
     /// Keeps orphan commits alive under `refs/cala-backups/` (not branches): `<name>-<head8>` for the HEAD and
@@ -849,7 +1065,7 @@ enum WorktreeCleanupCore {
     /// `--force` is only for lane config, identical copies and unique changes the user confirmed or backed up.
     static func remove(_ node: WorktreeNode, repoRoot: String, confirmedUnique: Bool, busyDirs: [String]?) -> String? {
         guard let busyDirs else { return node.name + ": " + "could not check which folders are in use" }
-        let fresh = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: node.path)
+        let fresh = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: node.path, lanes: node.laneConfigPaths)
         if let e = fresh.error { return node.name + ": " + e }
         let path = realPath(node.path)
         guard let current = find(path, in: fresh.roots) else {
@@ -884,7 +1100,7 @@ enum WorktreeCleanupCore {
             beforeRemoveHook?(p)
             // Checked again right before this one goes (its inner worktrees are already gone): anything that is not
             // generated and appeared or changed meanwhile (a new .env.local, a lock, a repository...) stops here.
-            let again = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: p)
+            let again = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: p, lanes: node.laneConfigPaths)
             if let e = again.error { return name + ": " + e }
             guard let was = nodes[p], let now = find(p, in: again.roots) else { return name + ": not in the worktree list anymore; scan again" }
             let changedHere = name + ": the worktree changed since it was checked; scan again"

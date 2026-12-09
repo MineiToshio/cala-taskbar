@@ -780,10 +780,11 @@ final class CleanupModel: ObservableObject {
         scanningWorktrees = true
         worktrees = []; repoProblems = []; orphans = []
         let extra = ConfigStore.shared.config.diskFolders
+        let lanes = ConfigStore.shared.config.worktreeLaneConfigPaths
         worktreeScanID += 1
         let id = worktreeScanID
         DispatchQueue.global(qos: .utility).async {
-            self.scanRepos(Cleanup.repositories(extra: extra), id: id) {
+            self.scanRepos(Cleanup.repositories(extra: extra), lanes: lanes, id: id) {
                 self.hasScannedWorktrees = true
                 self.scanningWorktrees = false
             }
@@ -797,8 +798,9 @@ final class CleanupModel: ObservableObject {
         if scanningWorktrees { scanningWorktrees = false; scanWorktrees(); done(); return }
         scanningWorktrees = true
         let id = worktreeScanID
+        let lanes = ConfigStore.shared.config.worktreeLaneConfigPaths
         DispatchQueue.global(qos: .utility).async {
-            self.scanRepos(repos.sorted(), id: id, replacing: repos) {
+            self.scanRepos(repos.sorted(), lanes: lanes, id: id, replacing: repos) {
                 self.scanningWorktrees = false
                 done()
             }
@@ -807,7 +809,8 @@ final class CleanupModel: ObservableObject {
 
     /// Off-main: one core scan per repository, at most 4 at a time, rows published as each repository finishes.
     /// Then sizes, one group after another with one shared set of files, so what groups share is counted once.
-    private func scanRepos(_ repos: [String], id: Int, replacing: Set<String> = [], done: @escaping () -> Void) {
+    /// `lanes`: the user's extra per-lane config paths; each node keeps them, so backup and removal judge the same way.
+    private func scanRepos(_ repos: [String], lanes: [String], id: Int, replacing: Set<String> = [], done: @escaping () -> Void) {
         let busy = Cleanup.busyDirectories()
         DispatchQueue.main.async {
             guard self.worktreeScanID == id else { return }
@@ -821,7 +824,7 @@ final class CleanupModel: ObservableObject {
             DispatchQueue.global(qos: .utility).async {
                 defer { limit.signal(); group.leave() }
                 var part = WorktreeInventory()
-                part.add(WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: busy), busyKnown: busy != nil)
+                part.add(WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: busy, laneConfigPaths: lanes), busyKnown: busy != nil)
                 for i in part.rows.indices { part.rows[i].lastCommit = Cleanup.lastCommit(part.rows[i].node.path) }
                 lock.lock(); found += part.rows; lock.unlock()
                 DispatchQueue.main.async {
@@ -1188,12 +1191,13 @@ struct CleanupView: View {
             Toggle(isOn: $store.config.worktreeBackupBeforeDelete) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(calendarText("Back up changes before deleting", "Respaldar cambios antes de borrar")).font(.system(size: 12))
-                    Text(calendarText("Saved in ~/Library/Application Support/Cala/worktree-backups/. Unique changes always ask.",
-                                      "Se guardan en ~/Library/Application Support/Cala/worktree-backups/. Los cambios únicos siempre preguntan."))
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(calendarText("Saved in ~/Library/Application Support/Cala/worktree-backups/; only the latest backup of each worktree is kept. Unique changes always ask.",
+                                      "Se guardan en ~/Library/Application Support/Cala/worktree-backups/; de cada worktree solo se conserva el último respaldo. Los cambios únicos siempre preguntan."))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .toggleStyle(.checkbox).disabled(model.working)
+            WorktreeLaneConfigField(store: store, disabled: model.working) { if model.canRescan { model.scan(force: true) } }
             let plan = model.worktreePlan
             if !plan.rows.isEmpty {
                 Text(calendarText("Selected worktrees: ", "Worktrees seleccionados: ") + (plan.measured ? WorktreeText.reclaimable(plan.bytes) : calendarText("size still being measured", "tamaño aún sin medir")))
@@ -1442,5 +1446,40 @@ struct WorktreeChildRow: View {
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.035)))
         .help(node.path)
+    }
+}
+
+/// Extra per-lane config files for the worktree list, in the style of the storage panel's extra folders field.
+/// Saving scans again so the rows reflect the new list.
+struct WorktreeLaneConfigField: View {
+    @ObservedObject var store: ConfigStore
+    let disabled: Bool
+    let saved: () -> Void
+    @State private var paths = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(calendarText("More per-lane config files", "Más archivos de config por lane")).font(.system(size: 12))
+            Text(calendarText("Paths inside each worktree, separated by commas. Like .claude/launch.json, changes to them never block deleting.",
+                              "Rutas dentro de cada worktree, separadas por comas. Como .claude/launch.json, sus cambios nunca impiden borrar."))
+                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField(calendarText("More per-lane config files", "Más archivos de config por lane"),
+                          text: $paths, prompt: Text(".env.lane, config/ports.json"))
+                    .labelsHidden().textFieldStyle(.roundedBorder).onSubmit(apply)
+                Button(calendarText("Save", "Guardar"), action: apply)
+                    .disabled(paths == store.config.worktreeLaneConfigPaths.joined(separator: ", "))
+            }
+        }
+        .disabled(disabled)
+        .onAppear { paths = store.config.worktreeLaneConfigPaths.joined(separator: ", ") }
+    }
+
+    private func apply() {
+        let parsed = paths.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        paths = parsed.joined(separator: ", ")
+        guard parsed != store.config.worktreeLaneConfigPaths else { return }
+        store.config.worktreeLaneConfigPaths = parsed
+        saved()
     }
 }
