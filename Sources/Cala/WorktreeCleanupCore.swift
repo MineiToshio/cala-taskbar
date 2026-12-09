@@ -890,17 +890,20 @@ enum WorktreeCleanupCore {
                                              "--output=" + out.path], cwd: wt.path, timeout: 600)
                     guard r.status == 0 else { throw WorktreeCleanupError(message: wt.name + ": " + gitMessage(r.err, or: "git diff failed")) }
                     // What the patch restores, read from the worktree (or the index) itself, for the check below.
-                    let ns = WorktreeGit.run(["diff"] + cached + ["HEAD", "--name-status", "-z", "--no-renames", "--no-ext-diff"],
+                    let ns = WorktreeGit.run(["diff"] + cached + ["HEAD", "--raw", "-z", "--no-renames", "--no-ext-diff", "--abbrev=40"],
                                              cwd: wt.path, timeout: 600)
                     guard ns.status == 0 else { throw WorktreeCleanupError(message: wt.name + ": " + gitMessage(ns.err, or: "git diff failed")) }
-                    let listed = parseNameStatus(ns.out)
+                    let listed = parseRawDiff(ns.out)
                     if fileSize(out.path) == 0 || listed.allSatisfy({ $0.status == "U" }) { try? fm.removeItem(at: out) }
                     let present = listed.filter { $0.status != "D" && $0.status != "U" }.map(\.path)
                     let hashes = staged ? indexBlobs(wt: wt.path) : worktreeHashes(wt: wt.path, paths: present)
                     for c in listed {
-                        // Unmerged entries are not in a patch: such a backup is never taken as holding them.
+                        // Unmerged entries are not in a patch: such a backup is never taken as holding them. The staged
+                        // side is "<mode>:<blob>" already; the worktree side takes the mode git sees (core.fileMode).
                         let state = c.status == "D" ? BackupManifest.deleted
-                            : c.status == "U" ? BackupManifest.unverifiable : (hashes[c.path] ?? BackupManifest.unverifiable)
+                            : c.status == "U" ? BackupManifest.unverifiable
+                            : staged ? (hashes[c.path] ?? BackupManifest.unverifiable)
+                            : (hashes[c.path].map { c.mode + ":" + $0 } ?? BackupManifest.unverifiable)
                         manifest.entries.append(.init(worktree: wi, kind: staged ? .staged : .tracked, state: state, path: c.path))
                     }
                 }
@@ -962,22 +965,23 @@ enum WorktreeCleanupCore {
         return folder
     }
 
-    /// "<status>\0<path>\0" pairs of `git diff --name-status -z --no-renames`.
-    private static func parseNameStatus(_ out: String) -> [(status: String, path: String)] {
+    /// ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0" records of `git diff --raw -z --no-renames`.
+    private static func parseRawDiff(_ out: String) -> [(status: String, mode: String, path: String)] {
         let t = out.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-        var result: [(String, String)] = []
+        var result: [(String, String, String)] = []
         var i = 0
         while i + 1 < t.count {
-            if !t[i].isEmpty { result.append((String(t[i].prefix(1)), t[i + 1])) }
+            let f = t[i].split(separator: " ")
+            if t[i].hasPrefix(":"), f.count == 5 { result.append((String(f[4].prefix(1)), String(f[1]), t[i + 1])) }
             i += 2
         }
         return result
     }
 
-    /// Blob of every stage-0 index entry (gitlinks give their commit), from `git ls-files -s -z` of the current
-    /// index, or of `indexFile` when given.
+    /// "<mode>:<blob>" of every stage-0 index entry (gitlinks give their commit), from `git ls-files -s -z` of the
+    /// current index, or of `indexFile` when given.
     private static func indexBlobs(wt: String, indexFile: String? = nil) -> [String: String] {
-        let r = WorktreeGit.run(["ls-files", "-s", "-z"], cwd: wt, timeout: 300,
+        let r = WorktreeGit.run(quietGit + ["ls-files", "-s", "-z"], cwd: wt, timeout: 300,
                                 extraEnv: indexFile.map { ["GIT_INDEX_FILE": $0] } ?? [:])
         guard r.status == 0 else { return [:] }
         var out: [String: String] = [:]
@@ -985,41 +989,47 @@ enum WorktreeCleanupCore {
             guard let tab = rec.firstIndex(of: "\t") else { continue }
             let meta = rec[..<tab].split(separator: " ")
             guard meta.count == 3, meta[2] == "0" else { continue }
-            out[String(rec[rec.index(after: tab)...])] = String(meta[1])
+            out[String(rec[rec.index(after: tab)...])] = String(meta[0]) + ":" + String(meta[1])
         }
         return out
     }
 
-    /// Blob ids of files exactly as they are on disk (no filters): regular files, and symlinks by their target.
+    /// "<mode>:<blob>" of files exactly as they are on disk (no filters), with git's modes: 100755 when the owner may
+    /// run it, 100644 otherwise, 120000 for a symlink (hashed by its target).
     private static func rawHashes(root: String, paths: [String]) -> [String: String] {
-        var result: [String: String] = [:], regular: [String] = []
+        var result: [String: String] = [:], regular: [String] = [], modes: [String: String] = [:]
         for p in paths where !p.contains("\n") {
             var st = stat()
             guard lstat(root + "/" + p, &st) == 0 else { continue }
             switch st.st_mode & S_IFMT {
-            case S_IFREG: regular.append(p)
+            case S_IFREG:
+                regular.append(p)
+                modes[p] = (st.st_mode & S_IXUSR) != 0 ? "100755" : "100644"
             case S_IFLNK:
                 if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: root + "/" + p) {
-                    let r = WorktreeGit.run(["hash-object", "--no-filters", "--stdin"], cwd: root, input: Data(target.utf8))
+                    let r = WorktreeGit.run(quietGit + ["hash-object", "--no-filters", "--stdin"], cwd: root, input: Data(target.utf8))
                     let h = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if r.status == 0, !h.isEmpty { result[p] = "link:" + h }
+                    if r.status == 0, !h.isEmpty { result[p] = "120000:" + h }
                 }
             default: continue
             }
         }
         guard !regular.isEmpty else { return result }
-        let r = WorktreeGit.run(["hash-object", "--no-filters", "--stdin-paths"], cwd: root, timeout: 600,
+        let r = WorktreeGit.run(quietGit + ["hash-object", "--no-filters", "--stdin-paths"], cwd: root, timeout: 600,
                                 input: Data((regular.joined(separator: "\n") + "\n").utf8))
         let lines = r.out.split(separator: "\n").map(String.init)
         guard r.status == 0, lines.count == regular.count else { return result }
-        for (p, h) in zip(regular, lines) { result[p] = h }
+        for (p, h) in zip(regular, lines) { result[p] = (modes[p] ?? "100644") + ":" + h }
         return result
     }
 
     // MARK: Backup manifest and retention
 
     /// Written last in every backup folder: whose backup it is, which worktrees it covers, what each patch and tar
-    /// restores (path and content hash), the refs it keeps and every file it holds.
+    /// restores (path, git file mode and content hash), the refs it keeps and every file it holds.
+    /// Verification runs git without hooks and without split-index files: it must not run the user's code or leave
+    /// files in the repository's git folder.
+    static let quietGit = ["-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false"]
     static let backupManifestName = ".cala-backup"
     static let detachedLabel = "(detached)"
 
@@ -1032,7 +1042,7 @@ enum WorktreeCleanupCore {
     }
 
     struct BackupManifest {
-        static let version = "2"
+        static let version = "3"
         static let deleted = "deleted", unverifiable = "unverifiable"
         enum Kind: String { case tracked, staged, file, folder }
         struct Worktree: Equatable { var path: String; var head: String; var rel: String }
@@ -1069,7 +1079,7 @@ enum WorktreeCleanupCore {
             return t
         }
 
-        /// nil unless it is a complete version-2 manifest.
+        /// nil unless it is a complete current-version manifest.
         static func parse(_ text: String) -> BackupManifest? {
             var version: String?, repo: String?, wt: String?, branch: String?
             var worktrees: [Worktree] = [], entries: [Entry] = [], refs: [Ref] = [], files: [String] = []
@@ -1104,7 +1114,7 @@ enum WorktreeCleanupCore {
         }
     }
 
-    /// Refs a backup folder names: from a version-2 manifest, or from older backups (an earlier manifest format or
+    /// Refs a backup folder names: from a current-version manifest, or from older backups (an earlier manifest format or
     /// only `.info.txt` files) by their "kept at:" lines and "ref:" lines.
     private static func refsNamed(in folder: String) -> [String] {
         if let m = readManifest(folder) { return m.refs.map(\.ref) }
@@ -1149,8 +1159,8 @@ enum WorktreeCleanupCore {
                 guard hasPatch else { continue }
                 let index = scratch + "/index-\(wi)-\(kind.rawValue)"
                 let env = ["GIT_INDEX_FILE": index]
-                guard WorktreeGit.run(["read-tree", w.head], cwd: w.path, timeout: 300, extraEnv: env).status == 0,
-                      WorktreeGit.run(["apply", "--cached", "--whitespace=nowarn", patch], cwd: w.path, timeout: 600, extraEnv: env).status == 0
+                guard WorktreeGit.run(quietGit + ["read-tree", w.head], cwd: w.path, timeout: 300, extraEnv: env).status == 0,
+                      WorktreeGit.run(quietGit + ["apply", "--cached", "--whitespace=nowarn", patch], cwd: w.path, timeout: 600, extraEnv: env).status == 0
                 else { return w.rel + suffix + " does not apply" }
                 let rebuilt = indexBlobs(wt: w.path, indexFile: index)
                 for e in expected where e.state != BackupManifest.unverifiable {
@@ -1176,7 +1186,7 @@ enum WorktreeCleanupCore {
             }
         }
         for r in m.refs {
-            let out = WorktreeGit.run(["rev-parse", "--verify", "--quiet", r.ref + "^{commit}"], cwd: repo, timeout: 30)
+            let out = WorktreeGit.run(quietGit + ["rev-parse", "--verify", "--quiet", r.ref + "^{commit}"], cwd: repo, timeout: 30)
             guard out.status == 0, out.out.trimmingCharacters(in: .whitespacesAndNewlines) == r.sha else { return r.ref + " is missing" }
         }
         return nil
@@ -1194,9 +1204,9 @@ enum WorktreeCleanupCore {
 
     /// Deletes the older backups of the same worktree (same repository, worktree path and branch) in `base` that
     /// the newest one makes redundant: every worktree they cover is covered again, every file and version they
-    /// restore (same path, same content hash) is in the newest one, and every commit their refs keep is reachable
-    /// from a branch, a remote-tracking branch, a tag or a `refs/cala-backups/` ref that stays. Anything else is
-    /// kept, and so are backups without a version-2 manifest, every backup when the newest one is empty, and other
+    /// restore (same path, mode and content hash) is in the newest one, and every commit their refs keep is reachable
+    /// from a branch, a tag or a `refs/cala-backups/` ref that stays. Anything else is
+    /// kept, and so are backups without a current-version manifest, every backup when the newest one is empty, and other
     /// worktrees' backups. The folder goes first; its refs only once it is gone, and only those no remaining backup
     /// names and that still point where they did. Returns the folders deleted.
     @discardableResult
@@ -1225,7 +1235,7 @@ enum WorktreeCleanupCore {
                 let leavingNames = Set(leaving.map(\.ref))
                 let staying = all.out.split(separator: "\n").map(String.init).filter { !leavingNames.contains($0) }
                 let r = WorktreeGit.run(["rev-list", "--count"] + Array(Set(old.refs.map(\.sha))).sorted()
-                                        + ["--not", "--branches", "--remotes", "--tags"] + staying, cwd: repo, timeout: 120)
+                                        + ["--not", "--branches", "--tags"] + staying, cwd: repo, timeout: 120)
                 guard r.status == 0, r.out.trimmingCharacters(in: .whitespacesAndNewlines) == "0" else { continue }
             }
             guard (try? fm.removeItem(atPath: folder)) != nil, !pathExists(folder) else { continue }

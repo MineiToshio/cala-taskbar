@@ -1571,6 +1571,73 @@ extension WTCases {
     }
 }
 
+// MARK: - Sixth review round (XCTest only)
+
+extension WTCases {
+    // R6-1. The file mode is part of what a backup restores: a backup with deploy.sh (and a tracked file) at 755 is
+    // not covered by a newer one with the same content at 644. A later backup identical to the first does cover it.
+    static func r6_1RetentionComparesFileMode() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/wt"
+        try sb.addWorktree(w, branch: "wt")
+        try sb.write("deploy.sh", "#!/bin/sh\necho deploy\n", in: w)
+        try sb.write("README.md", "#!/bin/sh\necho readme\n", in: w)
+        chmod(w + "/deploy.sh", 0o755); chmod(w + "/README.md", 0o755)
+        let first = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        chmod(w + "/deploy.sh", 0o644); chmod(w + "/README.md", 0o644)
+        let second = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(wtExists(first.path), "the 755 backup is not covered by a 644 one")
+        chmod(w + "/deploy.sh", 0o755); chmod(w + "/README.md", 0o755)
+        _ = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(!wtExists(first.path) && wtExists(second.path), "an identical 755 backup covers the first, the 644 one stays")
+    }
+
+    // R6-2. A commit a remote-tracking branch reaches is not safe to drop from refs/cala-backups (a fetch can move
+    // or delete that branch): the older backup and its ref stay.
+    static func r6_2RemoteTrackingRefsDoNotCount() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/keep"
+        try sb.addWorktree(w, detach: true)
+        try sb.write("a.txt", "first\n", in: w)
+        try sb.git(["add", "a.txt"], in: w)
+        try sb.git(["commit", "-q", "-m", "first"], in: w)
+        let t1 = try sb.head(in: w)
+        try sb.write("notes.txt", "draft\n", in: w)
+        let first = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        let ref = "refs/cala-backups/keep-" + String(t1.prefix(8))
+        try sb.git(["update-ref", "refs/remotes/origin/pushed", t1])
+        let n2 = try node(sb, w)
+        expect(n2.orphanCommits == 0, "fixture: on a remote, the commit is no orphan any more")
+        _ = try WorktreeCleanupCore.backup(n2, repoRoot: sb.repo, into: backups)
+        expect(wtExists(first.path) && refValue(sb, ref) == t1, "the older backup and its ref stay")
+    }
+
+    // R6-3. Verification runs git without hooks and without split-index files, even when the repository asks for them.
+    static func r6_3VerificationRunsNoHooksAndWritesNoSharedIndex() throws {
+        let sb = try WTSandbox()
+        let w = sb.base + "/wt"
+        try sb.addWorktree(w, branch: "wt")
+        try sb.write("README.md", "staged\n", in: w)
+        try sb.git(["add", "README.md"], in: w)
+        try sb.write("README.md", "changed again\n", in: w)
+        try sb.git(["config", "core.splitIndex", "true"])
+        let marker = sb.base + "/hook-ran"
+        try sb.write(".git/hooks/post-index-change", "#!/bin/sh\necho ran >> '\(marker)'\n")
+        chmod(sb.repo + "/.git/hooks/post-index-change", 0o755)
+        func sharedIndexes() -> [String] {
+            (FileManager.default.enumerator(atPath: sb.repo + "/.git")?.allObjects as? [String] ?? [])
+                .filter { ($0 as NSString).lastPathComponent.hasPrefix("sharedindex.") }.sorted()
+        }
+        let before = sharedIndexes()
+        let folder = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: URL(fileURLWithPath: sb.base + "/backups"))
+        expect(wtExists(folder.path + "/wt.staged.diff"), "fixture: the verification replayed a staged patch")
+        expect(!wtExists(marker), "no hook ran: \(text(marker) ?? "")")
+        expect(sharedIndexes() == before, "no sharedindex file written, before \(before) after \(sharedIndexes())")
+    }
+}
+
 // MARK: - XCTest
 
 final class WorktreeCleanupCoreTests: XCTestCase {
@@ -1637,4 +1704,9 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testRound5Fix4BackupKeepsStagedVersionAndCheckIsIndependent() throws { try WTCases.r5_4BackupKeepsStagedVersionAndCheckIsIndependent() }
     func testRound5Fix5DependencyCheckoutLowFindings() throws { try WTCases.r5_5DependencyCheckoutLowFindings() }
     func testRound5Fix6LaneConfigSaveDuringScanQueuesRescan() { WTCases.r5_6LaneConfigSaveDuringScanQueuesRescan() }
+
+    // Sixth review round.
+    func testRound6Fix1RetentionComparesFileMode() throws { try WTCases.r6_1RetentionComparesFileMode() }
+    func testRound6Fix2RemoteTrackingRefsDoNotCount() throws { try WTCases.r6_2RemoteTrackingRefsDoNotCount() }
+    func testRound6Fix3VerificationRunsNoHooksAndWritesNoSharedIndex() throws { try WTCases.r6_3VerificationRunsNoHooksAndWritesNoSharedIndex() }
 }
