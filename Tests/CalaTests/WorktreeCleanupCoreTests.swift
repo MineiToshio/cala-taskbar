@@ -1002,15 +1002,16 @@ extension WTCases {
         expect(text(clean + "/.env.local") == "SECRET=2\n", "the new ignored file in the clean worktree survives")
     }
 
-    // R2-3. Xcode's package checkouts under build/SourcePackages are dependencies, not someone else's repository.
+    // R2-3. Xcode's clean package checkouts under build/SourcePackages are dependencies, not someone else's repository.
     static func r2_3XcodePackageCheckoutsAreNotForeign() throws {
         let sb = try WTSandbox()
         try sb.write(".git/info/exclude", "build/\n")
         let wt = sb.base + "/xc"
         try sb.addWorktree(wt, branch: "xc")
-        try initForeignRepo(sb, at: wt + "/build/SourcePackages/checkouts/dep")
+        try initForeignRepo(sb, at: sb.base + "/dep")
+        try sb.git(["clone", "-q", sb.base + "/dep", wt + "/build/SourcePackages/checkouts/dep"], in: sb.base)
         guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
-        expect(!isForeign(node.verdict) && node.verdict.removable, "package checkouts do not block, \(describe(node))")
+        expect(!isForeign(node.verdict) && node.verdict.removable, "clean package checkouts do not block, \(describe(node))")
     }
 
     // R2-5. Rebase -i with fixup on a branch leaves intermediates only in the HEAD reflog: not orphans.
@@ -1066,6 +1067,62 @@ extension WTCases {
     }
 }
 
+// MARK: - Third review round (XCTest only)
+
+extension WTCases {
+    // R3-1. A dependency checkout with a local, unpushed commit (pip install -e git+…) blocks; a clean one that its
+    // remote has (an Xcode package checkout) does not.
+    static func r3_1DependencyCheckoutsAreInspected() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", ".venv/\nbuild/\nnode_modules/\n")
+        let dep = sb.base + "/dep"
+        try initForeignRepo(sb, at: dep)
+        let v = sb.base + "/v", xc = sb.base + "/xc", nm = sb.base + "/nm"
+        try sb.addWorktree(v, branch: "v")
+        try sb.addWorktree(xc, branch: "xc")
+        try sb.addWorktree(nm, branch: "nm")
+        try sb.git(["clone", "-q", dep, v + "/.venv/src/dep"], in: sb.base)
+        try sb.write("lib.py", "def f(): return 42  # my fix\n", in: v + "/.venv/src/dep")
+        try sb.commit("local fix, not pushed", in: v + "/.venv/src/dep")
+        try sb.git(["clone", "-q", dep, xc + "/build/SourcePackages/checkouts/dep"], in: sb.base)
+        try sb.git(["clone", "-q", dep, nm + "/node_modules/@scope/pkg"], in: sb.base)
+        try sb.write("w.txt", "edited, not committed\n", in: nm + "/node_modules/@scope/pkg")
+
+        let result = scan(sb)
+        guard let nv = find(result, v), let nx = find(result, xc), let nn = find(result, nm) else { expect(false, "missing"); return }
+        expect(nv.verdict == .foreignNested(v + "/.venv/src/dep"), "an unpushed commit in .venv/src blocks, \(describe(nv))")
+        expect(nn.verdict == .foreignNested(nm + "/node_modules/@scope/pkg"), "an uncommitted edit in a scoped package blocks, \(describe(nn))")
+        expect(nx.verdict == .disposable, "a clean checkout its remote has stays disposable, \(describe(nx))")
+        expect(WorktreeCleanupCore.remove(nv, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "refuse")
+        expect(wtExists(v + "/.venv/src/dep/lib.py"), "the local fix survives")
+    }
+
+    // R3-2. A rebase run with HEAD detached keeps its new commits only in the HEAD reflog: they count. A rebase -i on
+    // a branch (it returns to refs/heads/…) still does not.
+    static func r3_2DetachedRebaseCommitsAreOrphans() throws {
+        let sb = try WTSandbox()
+        let d = sb.base + "/drb", b = sb.base + "/brb"
+        try sb.addWorktree(d, detach: true)
+        try sb.write("d.txt", "detached work\n", in: d)
+        try sb.commit("detached work", in: d)
+        try sb.addWorktree(b, branch: "brb")
+        for n in ["one", "two"] { try sb.write(n + ".txt", n + "\n", in: b); try sb.commit(n, in: b) }
+        try sb.write("m.txt", "m\n")
+        try sb.commit("main moves")
+        expect(wtRun("/usr/bin/git", ["-c", "commit.gpgsign=false", "rebase", "-q", "main"], cwd: d).status == 0, "fixture: detached rebase")
+        let rebased = try sb.head(in: d)
+        try sb.git(["checkout", "-q", "--detach", "main"], in: d)
+        let editor = "sed -i '' '2s/^pick/fixup/'"
+        let r = wtRun("/usr/bin/env", ["GIT_SEQUENCE_EDITOR=" + editor, "/usr/bin/git", "-c", "commit.gpgsign=false", "rebase", "-q", "-i", "main"], cwd: b)
+        expect(r.status == 0, "fixture: rebase -i failed \(r.out)")
+
+        let result = scan(sb)
+        guard let nd = find(result, d), let nb = find(result, b) else { expect(false, "missing"); return }
+        expect(nd.verdict == .unique && nd.orphanTips.contains(rebased), "the detached rebase result is kept, \(describe(nd)) tips=\(nd.orphanTips)")
+        expect(nb.orphanCommits == 0 && nb.verdict == .clean, "rebase -i on a branch is not orphan work, \(describe(nb)) orphans=\(nb.orphanCommits)")
+    }
+}
+
 // MARK: - XCTest
 
 final class WorktreeCleanupCoreTests: XCTestCase {
@@ -1109,4 +1166,8 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testRound2Fix3XcodePackageCheckoutsAreNotForeign() throws { try WTCases.r2_3XcodePackageCheckoutsAreNotForeign() }
     func testRound2Fix5RebaseIntermediatesAreNotOrphans() throws { try WTCases.r2_5RebaseIntermediatesAreNotOrphans() }
     func testRound2Fix7SubtreeRescanCatchesLateChanges() throws { try WTCases.r2_7SubtreeRescanCatchesLateChanges() }
+
+    // Third review round.
+    func testRound3Fix1DependencyCheckoutsWithLocalWorkBlock() throws { try WTCases.r3_1DependencyCheckoutsAreInspected() }
+    func testRound3Fix2DetachedRebaseCommitsAreOrphans() throws { try WTCases.r3_2DetachedRebaseCommitsAreOrphans() }
 }

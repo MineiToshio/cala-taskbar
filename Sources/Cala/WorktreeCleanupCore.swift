@@ -194,7 +194,8 @@ enum WorktreeCleanupCore {
     static let generatedPairs: [(String, String)] = [(".vercel", "output"), (".pandacorp", "run")]
     /// Ignored files that are always rebuilt (plus `*.tsbuildinfo`).
     static let generatedFileNames: Set<String> = [".DS_Store", "next-env.d.ts"]
-    /// Dependency caches the search for other repositories skips: package managers keep git checkouts there.
+    /// Dependency caches the search for other repositories does not walk: package managers keep git checkouts there.
+    /// The checkouts at their first levels are still inspected (`dependencyCache`).
     static let dependencyCaches: [[String]] = [
         ["node_modules"], [".pnpm-store"], [".build", "checkouts"], [".build", "repositories"],
         ["SourcePackages", "checkouts"], ["SourcePackages", "repositories"],   // Xcode (build/ or DerivedData)
@@ -659,9 +660,10 @@ enum WorktreeCleanupCore {
     enum NestedSearch: Equatable { case none, foreign(String), unreadable(String) }
 
     /// A git repository or worktree inside `wt` that is not one of its known inner worktrees. Generated folders
-    /// are searched too (a `.pandacorp/run` or `build` folder can hold someone else's repository); only dependency
-    /// caches are skipped. Any unknown nested `.git` blocks, whichever repository it belongs to, and a folder that
-    /// cannot be read blocks as well: what was not seen cannot be judged.
+    /// are searched too (a `.pandacorp/run` or `build` folder can hold someone else's repository). Any unknown nested
+    /// `.git` blocks, whichever repository it belongs to, and a folder that cannot be read blocks as well: what was
+    /// not seen cannot be judged. Dependency caches are not walked, but the checkouts at their first levels are
+    /// inspected: only a clean one that its remote already has is allowed (see `dependencyCheckout`).
     static func foreignNested(in wt: String, childPaths: [String]) -> NestedSearch {
         var found = NestedSearch.none
         walk(wt, noStat: true) { path, info, _ in
@@ -674,12 +676,57 @@ enum WorktreeCleanupCore {
             if name == ".git" { return false }
             if let r = relative(path, to: wt) {
                 let comps = r.split(separator: "/").map(String.init)
-                if dependencyCaches.contains(where: { comps.count >= $0.count && Array(comps.suffix($0.count)) == $0 }) { return false }
+                if dependencyCaches.contains(where: { comps.count >= $0.count && Array(comps.suffix($0.count)) == $0 }) {
+                    found = dependencyCache(path)
+                    return false
+                }
             }
             if pathExists(path + "/.git") { found = .foreign(path); return false }
             return true
         }
         return found
+    }
+
+    /// The git checkouts a dependency cache keeps at its first levels (`node_modules/<pkg>`, `node_modules/@scope/<pkg>`,
+    /// `checkouts/<x>`, `src/<x>`, `modules/<x>`): the first one that would lose work, or `.none`.
+    static func dependencyCache(_ dir: String) -> NestedSearch {
+        let fm = FileManager.default
+        func isRealDir(_ p: String) -> Bool {
+            var st = stat()
+            return lstat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+        }
+        guard let level1 = try? fm.contentsOfDirectory(atPath: dir) else { return .unreadable(dir) }
+        var checkouts: [String] = pathExists(dir + "/.git") ? [dir] : []
+        for a in level1.sorted() {
+            let p1 = dir + "/" + a
+            guard isRealDir(p1) else { continue }
+            if pathExists(p1 + "/.git") { checkouts.append(p1); continue }
+            guard a.hasPrefix("@") else { continue }
+            guard let level2 = try? fm.contentsOfDirectory(atPath: p1) else { return .unreadable(p1) }
+            for b in level2.sorted() where isRealDir(p1 + "/" + b) && pathExists(p1 + "/" + b + "/.git") {
+                checkouts.append(p1 + "/" + b)
+            }
+        }
+        for c in checkouts {
+            let state = dependencyCheckout(c)
+            if state != .none { return state }
+        }
+        return .none
+    }
+
+    /// A dependency checkout loses nothing when git can read it, it has no uncommitted changes, it has a remote and
+    /// every commit of its HEAD, branches and stash is on a remote-tracking branch. Otherwise it blocks like any
+    /// other repository inside (an editable `pip install -e git+…` with a local fix, say).
+    static func dependencyCheckout(_ dir: String) -> NestedSearch {
+        let st = WorktreeGit.run(["status", "--porcelain", "--untracked-files=normal"], cwd: dir, timeout: 120)
+        guard st.status == 0, readWarning(st.err) == nil else { return .unreadable(dir) }
+        if !st.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .foreign(dir) }
+        let remotes = WorktreeGit.run(["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"], cwd: dir, timeout: 60)
+        guard remotes.status == 0 else { return .unreadable(dir) }
+        if remotes.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .foreign(dir) }
+        let local = WorktreeGit.run(["rev-list", "--count", "HEAD", "--branches", "--glob=refs/stash", "--not", "--remotes"], cwd: dir, timeout: 120)
+        guard local.status == 0, let n = Int(local.out.trimmingCharacters(in: .whitespacesAndNewlines)) else { return .unreadable(dir) }
+        return n == 0 ? .none : .foreign(dir)
     }
 
     // MARK: Order, backup, removal
@@ -1183,9 +1230,9 @@ private struct RepoContext {
     }
 
     /// Commits this worktree's HEAD reflog says were made here (commit, amend, merge, cherry-pick, revert), newest
-    /// first. Checkouts, resets and rebase steps (pick, fixup, squash: intermediates of a rewrite) are not work of
-    /// their own. Commits made on a branch are dropped later through the branch reflogs, so what stays is what was
-    /// committed while detached. nil when git could not read it.
+    /// first, plus the steps of a rebase that ended with HEAD detached. Checkouts, resets and the steps of a rebase
+    /// that returned to a branch are not work of their own. Commits made on a branch are dropped later through the
+    /// branch reflogs, so what stays is what was committed while detached. nil when git could not read it.
     func reflog(worktree: String) -> [String]? {
         parseReflog(WorktreeGit.run(["reflog", "show", "--format=%H%x09%gs", "HEAD"], cwd: worktree, timeout: 60))
     }
@@ -1197,15 +1244,34 @@ private struct RepoContext {
 
     static let reflogWorkActions = ["commit", "cherry-pick", "revert", "merge"]
 
+    /// Oldest first, a rebase's steps (pick, continue, squash...) are rewrites of work a branch keeps when the rebase
+    /// finishes "returning to refs/heads/…". A rebase that ended with HEAD detached (no such finish: git writes none
+    /// for a detached rebase, or it was aborted or is still running) keeps its steps only in this reflog: they count.
     private func parseReflog(_ r: (status: Int32, out: String, err: String)) -> [String]? {
         guard r.status == 0 else { return nil }
-        return r.out.split(separator: "\n").compactMap { line in
+        var entries: [(sha: String, subject: Substring)] = []
+        for line in r.out.split(separator: "\n") {
             let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
             let sha = parts[0].trimmingCharacters(in: .whitespaces)
-            guard sha.count >= 40, sha.allSatisfy(\.isHexDigit), parts.count == 2 else { return nil }
-            let action = parts[1].prefix { $0 != ":" }   // "commit (amend)", "rebase (fixup)", "checkout"...
-            return Self.reflogWorkActions.contains { action == $0 || action.hasPrefix($0 + " ") } ? sha : nil
+            guard sha.count >= 40, sha.allSatisfy(\.isHexDigit), parts.count == 2 else { continue }
+            entries.append((sha, parts[1]))
         }
+        var out: [String] = [], steps: [String] = []
+        for e in entries.reversed() {
+            let action = e.subject.prefix { $0 != ":" }   // "commit (amend)", "rebase -i (fixup)", "checkout"...
+            if action.hasPrefix("rebase") || action.contains("--rebase") {
+                if action.hasSuffix("(start)") { out += steps; steps = [] }
+                else if action.hasSuffix("(finish)") {
+                    if !e.subject.contains("returning to refs/heads/") { out += steps }
+                    steps = []
+                } else if action.hasSuffix("(abort)") { out += steps; steps = [] }
+                else { steps.append(e.sha) }
+                continue
+            }
+            if Self.reflogWorkActions.contains(where: { action == $0 || action.hasPrefix($0 + " ") }) { out.append(e.sha) }
+        }
+        out += steps
+        return out.reversed()
     }
 
     /// Commits only this worktree keeps: its HEAD when detached, and what its HEAD reflog remembers, minus what any
