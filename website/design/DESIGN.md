@@ -152,4 +152,4 @@ Las siglas y los nombres de archivo a continuación identifican material histór
 
 - **SB** · `spec-bar.md.out`, derivado de `33edb65`, «Bar and appearance», «Window hover preview», «Option-Tab window switcher» y «Zones».
 - **ST** · `spec-tray.md.out`, «Shared bar and flyout geometry», cada panel de bandeja, «Themes» y «Settings that change appearance».
-- **Renders 2×** · `.claude/worktrees/render-refs/refs-out/INDEX.md`, PNGs de las vistas de producción con datos sintéticos. Su fondo neutro sustituye al compositor en vivo y sus iconos de aplicación pueden venir vacíos.
+- **Renders 2×** · `render-refs/INDEX.md`, PNGs de las vistas de producción con datos sintéticos. Su fondo neutro sustituye al compositor en vivo y sus iconos de aplicación pueden venir vacíos.

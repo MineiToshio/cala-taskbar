@@ -463,7 +463,7 @@ El brief v9, **SB** (`spec-bar.md.out`) y **ST** (`spec-tray.md.out`) usan el c�
 | V9-12 | Detalles de Sistema desde el panel y regreso. Memoria, incluida la de disco, con usado y total. Rótulo del medidor de energía entero y desglose con un decimal. | `SystemDetails.swift:56–172`, `Formatting.swift:7–47`, `SystemMonitor.swift:917–938,1085–1127`; V8-60 y código del panel |
 | V9-13 | Tema en cuadrícula 3 × 3 con motivos, selección y aplicación a la barra y paneles. | `Settings/GeneralSettings.swift:83–159`, `Theme.swift:13–33,75–102`, `Settings/BarSettings.swift:219–236`; V8-55 |
 | V9-14 | Explorador y requisitos de los 17 widgets configurables, el reloj y Unirse contextual. Tareas necesita una copia con la integración habilitada y cuenta que pueda usarla. | V8-05, V8-08, V8-09, V8-11, V8-27, V8-35, V8-54, V8-57 a V8-62, V8-79, V8-81, V8-105, V8-107 a V8-111, V8-114, V8-115, V8-118 a V8-120, V9-05 a V9-09; `TasksViews.swift:73–78`, `TasksViews.swift:1022–1029`; `docs/releases/1.0.0.en.md:9–10`, `docs/releases/1.2.0.en.md:3–4` |
-| V9-15 | Nombres de muestras y cifras etiquetadas de sistema, cuentas, proyectos, buzón, tareas, servidores y eventos. Ninguna cifra se presenta como medida del visitante. | V8-46, V8-53, V8-83 revisadas, `Sources/Cala/BarView.swift:249–565`; SB y ST, `refs-out/INDEX.md` (muestras sintéticas) |
+| V9-15 | Nombres de muestras y cifras etiquetadas de sistema, cuentas, proyectos, buzón, tareas, servidores y eventos. Ninguna cifra se presenta como medida del visitante. | V8-46, V8-53, V8-83 revisadas, `Sources/Cala/BarView.swift:249–565`; SB y ST, `render-refs/INDEX.md` (muestras sintéticas) |
 
 ### V9-10 · Cadenas de interfaz citadas
 

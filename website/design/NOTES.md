@@ -46,7 +46,7 @@ La tabla resume FB12-1…11. `owner-feedback-v11.md` y `brief-v12.md` son materi
 
 **Decisiones y desviaciones de v12**
 - **Tamaño de letra (D1).** No existe ese ajuste en `Sources` (ni en `Config.swift` ni en `Settings/*`). Se omite; el control más cercano es el tamaño de iconos.
-- **Referencia de la tarjeta.** El paso 0 se hizo: `settings-taskbar-style-{light,dark}.png` en `refs-out/` del worktree de render (sin commits). Sigue pendiente volver a comprobar `tray-projects` frente a 1.5.2.
+- **Referencia de la tarjeta.** El paso 0 se hizo: `settings-taskbar-style-{light,dark}.png` en `render-refs/`. Sigue pendiente volver a comprobar `tray-projects` frente a 1.5.2.
 - **Columnas del selector.** El brief pide 2 × 2 con 4 ventanas, pero `SwitcherLayout.layout` empata 2 y 3 columnas a 360 y elige más columnas: 3 en escritorio. En el teléfono, la pantalla representada mide 390 ÷ s y la misma fórmula da 2 columnas a 151 px.
 - **Selector en pantallas bajas.** A 1280 × 720 la tabla pide tarjetas de 151 px, pero la rejilla de 2 filas no cabe en los 340 px de la pantalla. Como `byH` de `SwitcherLayout`, las tarjetas se reducen hasta caber (139 px).
 - **Duración de la visita.** Tras la ronda de corrección dura unos 25 s (antes 32 s).
@@ -229,7 +229,7 @@ La [v8 revisada](archive/v8-index.html) quedó archivada íntegra antes de la it
 
 ## Referencias y límites de fidelidad
 
-- Se consultaron `spec-bar.md.out` (SB), `spec-tray.md.out` (ST) y los renders 2× de `.claude/worktrees/render-refs/refs-out/`, material histórico externo al repositorio. Los PNG se generan con vistas de producción, datos sintéticos y un fondo neutro. La bienvenida conserva su texto. La captura permanece pendiente fuera de la página. [Respaldo versionado](INVENTORY-v8.md#10-tabla-de-respaldo)
+- Se consultaron `spec-bar.md.out` (SB), `spec-tray.md.out` (ST) y los renders 2× de `render-refs/` (copiado desde el worktree de render). Los PNG se generan con vistas de producción, datos sintéticos y un fondo neutro. La bienvenida conserva su texto. La captura permanece pendiente fuera de la página. [Respaldo versionado](INVENTORY-v8.md#10-tabla-de-respaldo)
 - Los renders y la web comparten medidas, rellenos, orden y composición. Los renders muestran dos miniaturas y una ventana minimizada, mientras el hero usa tres para enseñar Peek. Más muestra los nueve elementos de la configuración del render, incluidos Disco, Docker y Tareas. Las palabras propias de Cala siguen el código. Por ejemplo, Disco usa «Xcode and simulators» / «Xcode y simuladores», aunque el render de prueba dice «Developer tools».
 - Sistema y sus gráficos, Más, el selector y el explorador contienen datos ficticios. Los símbolos, tipos de letra, menús de AppKit, puntero, reloj y material de Sistema quedan sujetos a la diferencia de rasterización y compositor de macOS. El teclado usa nombres de fuente del sistema. Formatos y datos de cuentas, procesos, archivos y eventos son ejemplos, con evidencia en §13.
 - A 375 px se muestran dos iconos de apps cuando tres celdas con Inicio, Más, Wi-Fi, Batería, reloj y franja excederían el ancho. La geometría interna de 48 px se conserva. Los paneles con contenido más alto que el display tienen desplazamiento vertical. Las capturas incluyen el final del contenido cuando corresponde.
