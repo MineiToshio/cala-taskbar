@@ -208,6 +208,8 @@ enum WorktreeText {
             ("admin folder does not match", "la carpeta de git no coincide"),
             ("could not check commits", "no se pudieron comprobar los commits"),
             ("could not read a folder", "no se pudo leer una carpeta"),
+            ("folder tree too deep to check", "árbol de carpetas demasiado profundo para comprobarlo"),
+            ("the backup did not check out", "el respaldo no pasó la comprobación"),
             ("git worktree remove failed", "falló git worktree remove"),
             ("not prunable anymore", "ya no está huérfana"),
             ("folder is missing", "falta la carpeta"),
@@ -409,6 +411,24 @@ struct WorktreeRemovalPlan: Equatable {
 }
 
 enum WorktreeUniqueDecision: Equatable { case backupAndRemove, removeWithoutBackup }
+
+/// A rescan that was asked for while another scan or a removal was running is kept until they end, then runs once.
+struct PendingRescan: Equatable {
+    private(set) var pending = false
+
+    /// true: run it now. false: it waits for `becameIdle`.
+    mutating func request(canRun: Bool) -> Bool {
+        pending = !canRun
+        return canRun
+    }
+
+    /// true once, when something was waiting and it can run now.
+    mutating func becameIdle(canRun: Bool) -> Bool {
+        guard pending, canRun else { return false }
+        pending = false
+        return true
+    }
+}
 
 /// Backs up and removes a confirmed plan. No UI: the window asks first, then runs this off the main thread.
 enum WorktreeRemoval {
@@ -699,15 +719,15 @@ final class CleanupModel: ObservableObject {
     /// Backup folders written by the last removal, shown with "Show in Finder".
     @Published var lastBackups: [URL] = []
     @Published var caches: [CacheItem] = []
-    @Published private(set) var scanningWorktrees = false
+    @Published private(set) var scanningWorktrees = false { didSet { if !scanningWorktrees { runPendingRescan() } } }
     @Published private var scanningCaches = false
-    @Published var working = false
+    @Published var working = false { didSet { if !working { runPendingRescan() } } }
     @Published var selected = Set<String>()
     @Published var message = ""
     /// nil until checked: counting the Trash goes through Finder, which makes macOS ask for permission once.
     @Published var trashCount: Int?
     @Published var trashDenied = false
-    @Published var trashChecking = false
+    @Published var trashChecking = false { didSet { if !trashChecking { runPendingRescan() } } }
     /// Bundle IDs of running apps that block a cache (a browser must be closed before its cache is emptied).
     @Published var running = Set<String>()
     private var hasScannedWorktrees = false
@@ -717,6 +737,22 @@ final class CleanupModel: ObservableObject {
 
     var scanning: Bool { scanningWorktrees || scanningCaches }
     var canRescan: Bool { !working && !scanningWorktrees && !trashChecking }
+    /// A rescan asked for while one could not start (a scan or a removal running): it starts once they end.
+    private var pendingRescan = PendingRescan()
+
+    /// Scans again now, or as soon as the scan or removal in progress ends (the lane config setting changed).
+    func rescanWhenIdle() {
+        if pendingRescan.request(canRun: canRescan) { scan(force: true) }
+    }
+
+    private func runPendingRescan() {
+        guard pendingRescan.pending else { return }
+        // Deferred: the flag that just changed may be set again by the code that changed it.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pendingRescan.becameIdle(canRun: self.canRescan) else { return }
+            self.scan(force: true)
+        }
+    }
 
     init() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -1191,13 +1227,13 @@ struct CleanupView: View {
             Toggle(isOn: $store.config.worktreeBackupBeforeDelete) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(calendarText("Back up changes before deleting", "Respaldar cambios antes de borrar")).font(.system(size: 12))
-                    Text(calendarText("Saved in ~/Library/Application Support/Cala/worktree-backups/; only the latest backup of each worktree is kept. Unique changes always ask.",
-                                      "Se guardan en ~/Library/Application Support/Cala/worktree-backups/; de cada worktree solo se conserva el último respaldo. Los cambios únicos siempre preguntan."))
+                    Text(calendarText("Saved in ~/Library/Application Support/Cala/worktree-backups/. An older backup of the same worktree is deleted only when the new one holds everything it held. Unique changes always ask.",
+                                      "Se guardan en ~/Library/Application Support/Cala/worktree-backups/. Un respaldo anterior del mismo worktree solo se borra si el nuevo guarda todo lo que tenía. Los cambios únicos siempre preguntan."))
                         .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .toggleStyle(.checkbox).disabled(model.working)
-            WorktreeLaneConfigField(store: store, disabled: model.working) { if model.canRescan { model.scan(force: true) } }
+            WorktreeLaneConfigField(store: store, disabled: model.working) { model.rescanWhenIdle() }
             let plan = model.worktreePlan
             if !plan.rows.isEmpty {
                 Text(calendarText("Selected worktrees: ", "Worktrees seleccionados: ") + (plan.measured ? WorktreeText.reclaimable(plan.bytes) : calendarText("size still being measured", "tamaño aún sin medir")))
@@ -1460,8 +1496,8 @@ struct WorktreeLaneConfigField: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(calendarText("More per-lane config files", "Más archivos de config por lane")).font(.system(size: 12))
-            Text(calendarText("Paths inside each worktree, separated by commas. Like .claude/launch.json, changes to them never block deleting.",
-                              "Rutas dentro de cada worktree, separadas por comas. Como .claude/launch.json, sus cambios nunca impiden borrar."))
+            Text(calendarText("Applies to every repository. Paths inside each worktree, separated by commas. Like .claude/launch.json, an unstaged edit to one of these tracked files does not block deleting; anything else (staged, new, deleted) is judged as usual.",
+                              "Se aplica a todos los repositorios. Rutas dentro de cada worktree, separadas por comas. Como con .claude/launch.json, una edición sin preparar de uno de estos archivos con seguimiento no impide borrar; lo demás (preparado, nuevo, borrado) se juzga como siempre."))
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 TextField(calendarText("More per-lane config files", "Más archivos de config por lane"),
@@ -1470,9 +1506,24 @@ struct WorktreeLaneConfigField: View {
                 Button(calendarText("Save", "Guardar"), action: apply)
                     .disabled(paths == store.config.worktreeLaneConfigPaths.joined(separator: ", "))
             }
+            ForEach(Array(WorktreeCleanupCore.checkLaneConfigPaths(store.config.worktreeLaneConfigPaths).rejected.enumerated()), id: \.offset) { _, r in
+                Text(calendarText("Ignored: ", "Se ignora: ") + r.entry + " — " + Self.reason(r.reason))
+                    .font(.system(size: 11)).foregroundStyle(StatusColor.color(.attention)).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .disabled(disabled)
         .onAppear { paths = store.config.worktreeLaneConfigPaths.joined(separator: ", ") }
+    }
+
+    static func reason(_ r: WorktreeCleanupCore.LaneConfigRejection) -> String {
+        switch r {
+        case .absolute: return calendarText("absolute path; use a path inside the worktree", "ruta absoluta; usa una ruta dentro del worktree")
+        case .home: return calendarText("“~” is not allowed; use a path inside the worktree", "no se admite «~»; usa una ruta dentro del worktree")
+        case .folder: return calendarText("a folder; only files can be listed", "es una carpeta; solo se admiten archivos")
+        case .invalidComponent: return calendarText("“.”, “..” or an empty part in the path", "«.», «..» o una parte vacía en la ruta")
+        case .builtIn: return calendarText("already included", "ya está incluido")
+        case .duplicate: return calendarText("listed twice", "repetido")
+        }
     }
 
     private func apply() {
