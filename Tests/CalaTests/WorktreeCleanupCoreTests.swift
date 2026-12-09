@@ -1123,6 +1123,521 @@ extension WTCases {
     }
 }
 
+// MARK: - Fourth review round (XCTest only)
+
+extension WTCases {
+    static func clone(_ sb: WTSandbox, _ from: String, to path: String) throws {
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try sb.git(["clone", "-q", from, path], in: sb.base)
+        try sb.git(["config", "commit.gpgsign", "false"], in: path)
+    }
+
+    // R4-1. A hand-made ignored file (.env, a file in an ignored notes/ folder) inside a clean, pushed dependency
+    // checkout is lost with the worktree: it blocks. Build output the dependency ignores (dist/, its own
+    // node_modules) still does not.
+    static func r4_1IgnoredHandMadeFileInDependencyCheckoutBlocks() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", ".venv/\nnode_modules/\n")
+        let dep = sb.base + "/dep"
+        try initForeignRepo(sb, at: dep)
+        let v = sb.base + "/v", n = sb.base + "/n", g = sb.base + "/g"
+        for (path, branch) in [(v, "v"), (n, "n"), (g, "g")] { try sb.addWorktree(path, branch: branch) }
+        let vdep = v + "/.venv/src/dep", ndep = n + "/node_modules/pkg", gdep = g + "/node_modules/pkg"
+        for d in [vdep, ndep, gdep] { try clone(sb, dep, to: d) }
+        try sb.write(".git/info/exclude", ".env\ndist/\nnode_modules/\n", in: vdep)
+        try sb.write(".env", "TOKEN=typed by hand\n", in: vdep)
+        try sb.write(".git/info/exclude", "notes/\n", in: ndep)
+        try sb.write("notes/todo.txt", "my notes\n", in: ndep)
+        try sb.write(".git/info/exclude", "dist/\nnode_modules/\n", in: gdep)
+        try sb.write("dist/bundle.js", "built\n", in: gdep)
+        try sb.write("node_modules/x/index.js", "installed\n", in: gdep)
+
+        let result = scan(sb)
+        guard let nv = find(result, v), let nn = find(result, n), let ng = find(result, g) else { expect(false, "missing"); return }
+        expect(nv.verdict == .foreignNested(vdep), "an ignored .env in .venv/src blocks, \(describe(nv))")
+        expect(nn.verdict == .foreignNested(ndep), "an ignored hand-made file in node_modules/<pkg> blocks, \(describe(nn))")
+        expect(ng.verdict == .disposable, "build output inside the dependency does not block, \(describe(ng))")
+        expect(WorktreeCleanupCore.remove(nv, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "refuse")
+        expect(wtExists(vdep + "/.env"), "the .env survives")
+    }
+
+    // R4-2. A commit only a local tag reaches is lost with the checkout: it blocks. A tag on a pushed commit does not.
+    static func r4_2TagOnlyCommitInDependencyCheckoutBlocks() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "node_modules/\n")
+        let dep = sb.base + "/dep"
+        try initForeignRepo(sb, at: dep)
+        let t = sb.base + "/t", ok = sb.base + "/ok"
+        try sb.addWorktree(t, branch: "t")
+        try sb.addWorktree(ok, branch: "ok")
+        let tdep = t + "/node_modules/pkg", okdep = ok + "/node_modules/pkg"
+        try clone(sb, dep, to: tdep)
+        try clone(sb, dep, to: okdep)
+        try sb.write("fix.js", "patched\n", in: tdep)
+        try sb.commit("only on a tag", in: tdep)
+        try sb.git(["tag", "my-fix"], in: tdep)
+        try sb.git(["reset", "-q", "--hard", "HEAD~1"], in: tdep)
+        try sb.git(["tag", "pushed"], in: okdep)
+
+        let result = scan(sb)
+        guard let nt = find(result, t), let no = find(result, ok) else { expect(false, "missing"); return }
+        expect(nt.verdict == .foreignNested(tdep), "a commit only a local tag keeps blocks, \(describe(nt))")
+        expect(no.verdict == .disposable, "a tag on a pushed commit does not block, \(describe(no))")
+    }
+
+    // R4-3. Checkouts nested in node_modules (node_modules/a/node_modules/b, scoped @x/y at any depth, pnpm's
+    // .pnpm/<pkg@v>/node_modules/<pkg>) are inspected. Symlinks are not followed. Deeper than the limit blocks.
+    static func r4_3NestedDependencyCheckoutsAreInspected() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "node_modules/\n")
+        let dep = sb.base + "/dep"
+        try initForeignRepo(sb, at: dep)
+        let a = sb.base + "/a", b = sb.base + "/b", c = sb.base + "/c", d = sb.base + "/d", e = sb.base + "/e"
+        for (path, branch) in [(a, "a"), (b, "b"), (c, "c"), (d, "d"), (e, "e")] { try sb.addWorktree(path, branch: branch) }
+
+        try sb.write("node_modules/lib/package.json", "{}\n", in: a)
+        let adep = a + "/node_modules/lib/node_modules/inner"
+        try clone(sb, dep, to: adep)
+        try sb.write("w.txt", "edited, not committed\n", in: adep)
+
+        try sb.write("node_modules/lib/package.json", "{}\n", in: b)
+        let bdep = b + "/node_modules/lib/node_modules/@x/y"
+        try clone(sb, dep, to: bdep)
+        try sb.write("y.js", "local fix\n", in: bdep)
+        try sb.commit("not pushed", in: bdep)
+
+        let cdep = c + "/node_modules/.pnpm/y@1.0.0/node_modules/y"
+        try clone(sb, dep, to: cdep)
+        try sb.write("w.txt", "edited in the pnpm store\n", in: cdep)
+
+        // d: a nested checkout that is clean, plus a symlinked node_modules pointing at a dirty checkout outside.
+        let outside = sb.base + "/outside/node_modules/z"
+        try clone(sb, dep, to: outside)
+        try sb.write("w.txt", "dirty, but outside the worktree\n", in: outside)
+        try clone(sb, dep, to: d + "/node_modules/lib/node_modules/clean")
+        try sb.write("node_modules/other/package.json", "{}\n", in: d)
+        try FileManager.default.createSymbolicLink(atPath: d + "/node_modules/other/node_modules",
+                                                   withDestinationPath: sb.base + "/outside/node_modules")
+        try FileManager.default.createSymbolicLink(atPath: d + "/node_modules/linked", withDestinationPath: outside)
+
+        // e: nested deeper than the limit.
+        var deep = e + "/node_modules"
+        for _ in 0...WorktreeCleanupCore.dependencyDepthLimit { deep += "/p/node_modules" }
+        try sb.write("q/package.json", "{}\n", in: deep)
+
+        let result = scan(sb)
+        guard let na = find(result, a), let nb = find(result, b), let nc = find(result, c),
+              let nd = find(result, d), let ne = find(result, e) else { expect(false, "missing"); return }
+        expect(na.verdict == .foreignNested(adep), "node_modules/a/node_modules/b with an edit blocks, \(describe(na))")
+        expect(nb.verdict == .foreignNested(bdep), "a nested scoped package with an unpushed commit blocks, \(describe(nb))")
+        expect(nc.verdict == .foreignNested(cdep), "a pnpm store checkout with an edit blocks, \(describe(nc))")
+        expect(nd.verdict == .disposable, "a clean nested checkout passes and symlinks are not followed, \(describe(nd))")
+        if case .error = ne.verdict {} else { expect(false, "deeper than the limit blocks, \(describe(ne))") }
+    }
+
+    // R4-4. Extra per-lane config paths from the settings are added to the fixed ones, normalized (invalid entries
+    // are reported with a reason), and kept on the node so removal checks again with the same list.
+    static func r4_4ConfiguredLaneConfigPaths() throws {
+        let checked = WorktreeCleanupCore.checkLaneConfigPaths([" ./config/lane.yml ", "/abs/x.json", "~/x.json", "../x.json",
+                                                                "a/../b.json", "dir/", "", ".claude/launch.json", "config/lane.yml"])
+        expect(checked.accepted == ["config/lane.yml"], "normalized, got \(checked.accepted)")
+        expect(checked.rejected.map(\.reason) == [.absolute, .home, .invalidComponent, .invalidComponent, .folder, .builtIn, .duplicate],
+               "each ignored entry has its reason, got \(checked.rejected)")
+        expect(checked.rejected.first?.entry == "/abs/x.json", "the entry is reported as typed, got \(checked.rejected)")
+
+        let sb = try WTSandbox()
+        try sb.write("config/lane.yml", "api: http://lane-a.local\n")
+        try sb.commit("lane file")
+        let w = sb.base + "/lane"
+        try sb.addWorktree(w, branch: "lane")
+        try sb.write("config/lane.yml", "api: http://lane-b.local\n", in: w)
+
+        guard let plain = find(scan(sb), w) else { expect(false, "missing"); return }
+        expect(plain.verdict == .unique, "without the setting the edit is unique, \(describe(plain))")
+        let result = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [], laneConfigPaths: ["./config/lane.yml"])
+        guard let node = find(result, w) else { expect(false, "missing"); return }
+        expect(change(node, "config/lane.yml")?.kind == .laneConfig, "configured path is lane config, \(describe(node))")
+        expect(node.verdict == .disposable && node.laneConfigPaths == ["config/lane.yml"], "\(describe(node)) lanes=\(node.laneConfigPaths)")
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmedUnique: false, busyDirs: [])
+        expect(message == nil, "removal checks again with the same list, got \(String(describing: message))")
+        expect(!wtExists(w), "worktree gone")
+    }
+}
+
+// MARK: - Fifth review round (XCTest only)
+
+extension WTCases {
+    static func refValue(_ sb: WTSandbox, _ ref: String) -> String? {
+        let out = wtRun("/usr/bin/git", ["rev-parse", "--verify", "-q", ref], cwd: sb.repo)
+        return out.status == 0 ? out.out.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+    }
+    static func calaRefs(_ sb: WTSandbox) -> [String] {
+        wtRun("/usr/bin/git", ["for-each-ref", "--format=%(refname)", "refs/cala-backups/"], cwd: sb.repo).out
+            .split(separator: "\n").map(String.init)
+    }
+    static func reachableFromAnyRef(_ sb: WTSandbox, _ sha: String) -> Bool {
+        !wtRun("/usr/bin/git", ["for-each-ref", "--contains", sha, "--format=%(refname)"], cwd: sb.repo).out
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    static func node(_ sb: WTSandbox, _ path: String) throws -> WorktreeNode {
+        guard let n = find(scan(sb), path) else { throw WTSetupError(description: "\(path) not scanned") }
+        return n
+    }
+
+    // R5-1a. A group backup (outer + inner), the inner removed and the outer refused, then a backup of the outer
+    // alone: the first backup is the only copy of the inner worktree's work, so it stays, with its ref.
+    static func r5_1aPartialGroupRemovalKeepsTheGroupBackup() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let o = sb.base + "/outer", i = o + "/.claude/worktrees/inner"
+        try sb.addWorktree(o, branch: "outer")
+        try sb.addWorktree(i, detach: true)
+        try sb.write("inner-work.txt", "hand-written in the inner worktree\n", in: i)
+        try sb.write("fix.swift", "committed detached\n", in: i)
+        try sb.git(["add", "fix.swift"], in: i)
+        try sb.git(["commit", "-q", "-m", "detached fix"], in: i)
+        let orphan = try sb.head(in: i)
+        try sb.write(".claude/launch.json", "{\n  \"port\": 3111,\n  \"name\": \"web\"\n}\n", in: o)
+        let n1 = try node(sb, o)
+        let b1 = try WorktreeCleanupCore.backup(n1, repoRoot: sb.repo, into: backups)
+        let innerRefs = calaRefs(sb)
+        expect(innerRefs.count == 1, "fixture: one ref for the inner orphan, got \(innerRefs)")
+        WorktreeCleanupCore.beforeRemoveHook = { p in if p == wtReal(o) { try? sb.write("agent-late.txt", "written during removal\n", in: o) } }
+        let refused = WorktreeCleanupCore.remove(n1, repoRoot: sb.repo, confirmedUnique: true, busyDirs: [])
+        WorktreeCleanupCore.beforeRemoveHook = nil
+        expect(refused != nil && !wtExists(i) && wtExists(o), "fixture: inner removed, outer refused (\(String(describing: refused)))")
+
+        _ = try WorktreeCleanupCore.backup(try node(sb, o), repoRoot: sb.repo, into: backups)
+        expect(wtExists(b1.path), "the group backup, only copy of inner-work.txt, stays")
+        expect(innerRefs.allSatisfy { refValue(sb, $0) != nil } && reachableFromAnyRef(sb, orphan), "the inner orphan commit stays kept")
+    }
+
+    // R5-1b. The same lane folder reused for the same branch: a later backup holding only lane config does not
+    // replace the backup of the earlier session's notes.
+    static func r5_1bReusedLaneKeepsEarlierSessionBackup() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/lane-1"
+        try sb.addWorktree(w, branch: "lane-1")
+        try sb.write("session1-notes.txt", "session 1 work, never committed\n", in: w)
+        let n1 = try node(sb, w)
+        let b1 = try WorktreeCleanupCore.backup(n1, repoRoot: sb.repo, into: backups)
+        expect(WorktreeCleanupCore.remove(n1, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) == nil, "fixture: removed")
+        try sb.git(["worktree", "add", "-q", w, "lane-1"])
+        try sb.write(".claude/launch.json", "{\n  \"port\": 3222,\n  \"name\": \"web\"\n}\n", in: w)
+        _ = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(wtExists(b1.path), "the backup of session 1 stays")
+    }
+
+    // R5-1c. Two detached worktrees at one path: the second's backup does not replace the first's (its detached
+    // commit is reachable only from the first backup's ref).
+    static func r5_1cDetachedReuseKeepsBackupAndRef() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/review"
+        try sb.addWorktree(w, detach: true)
+        try sb.write("README.md", "detached work 1\n", in: w)
+        try sb.git(["commit", "-q", "-am", "detached 1"], in: w)
+        let c1 = try sb.head(in: w)
+        let n1 = try node(sb, w)
+        let b1 = try WorktreeCleanupCore.backup(n1, repoRoot: sb.repo, into: backups)
+        expect(WorktreeCleanupCore.remove(n1, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) == nil, "fixture: removed")
+        try sb.addWorktree(w, detach: true)
+        try sb.write("g.txt", "new session\n", in: w)
+        _ = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(wtExists(b1.path) && reachableFromAnyRef(sb, c1), "the first backup and its detached commit stay")
+    }
+
+    // R5-1d. A backup that holds nothing never replaces older ones.
+    static func r5_1dEmptyBackupReplacesNothing() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/wt"
+        try sb.addWorktree(w, branch: "wt")
+        try sb.write("draft.txt", "draft\n", in: w)
+        let n1 = try node(sb, w)
+        let b1 = try WorktreeCleanupCore.backup(n1, repoRoot: sb.repo, into: backups)
+        try FileManager.default.removeItem(atPath: w + "/draft.txt")
+        let b2 = try WorktreeCleanupCore.backup(n1, repoRoot: sb.repo, into: backups)
+        expect(wtExists(b1.path), "the older backup (only copy of draft.txt) stays after an empty backup at \(b2.lastPathComponent)")
+    }
+
+    // R5-1e. An older backup that the newer one makes redundant (same files with the same content, its commit
+    // reachable from the newer ref) is deleted with its ref. Other worktrees' backups, a same-named worktree of
+    // another repository, a backup without a current manifest and other folders stay.
+    static func r5_1eRedundantOlderBackupIsDeleted() throws {
+        let sb = try WTSandbox(), other = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        func ref(_ sha: String) -> String { "refs/cala-backups/keep-" + String(sha.prefix(8)) }
+        let w = sb.base + "/keep", w2 = sb.base + "/keep2", ow = other.base + "/keep"
+        try sb.addWorktree(w, detach: true)
+        try sb.write("a.txt", "first\n", in: w)
+        try sb.git(["add", "a.txt"], in: w)
+        try sb.git(["commit", "-q", "-m", "first"], in: w)
+        let t1 = try sb.head(in: w)
+        try sb.write("notes.txt", "draft\n", in: w)
+        let first = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(refValue(sb, ref(t1)) == t1, "first backup keeps its orphan commit")
+
+        try sb.addWorktree(w2, branch: "k2")
+        try sb.write("n2.txt", "other worktree\n", in: w2)
+        let second = try WorktreeCleanupCore.backup(try node(sb, w2), repoRoot: sb.repo, into: backups)
+        try other.addWorktree(ow, detach: true)
+        try other.write("notes.txt", "draft\n", in: ow)
+        let third = try WorktreeCleanupCore.backup(try node(other, ow), repoRoot: other.repo, into: backups)
+        expect(first.deletingLastPathComponent().path == third.deletingLastPathComponent().path, "fixture: both repos share one folder")
+        let notes = backups.path + "/repo/notes"
+        try sb.write("readme.txt", "mine\n", in: notes)
+        let legacy = backups.path + "/repo/2020-01-01-000000-keep"
+        try sb.write("keep.info.txt", "path: \(wtReal(w))\nbranch: (detached)\nHEAD: \(t1)\ndate: 2020\nrepository: \(sb.repo)\n", in: legacy)
+
+        try sb.write("a.txt", "second\n", in: w)
+        try sb.git(["commit", "-q", "-am", "second"], in: w)
+        let t2 = try sb.head(in: w)
+        let fourth = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+
+        expect(!wtExists(first.path), "the redundant older backup of the same worktree is deleted")
+        expect(refValue(sb, ref(t1)) == nil && refValue(sb, ref(t2)) == t2, "its ref goes, the new one stays")
+        expect(reachableFromAnyRef(sb, t1), "its commit is still reachable from the new ref")
+        expect([fourth.path, second.path, third.path, notes, legacy].allSatisfy(wtExists),
+               "the newest, other worktrees', the other repository's, the legacy backup and other folders stay")
+    }
+
+    // R5-1f. When the older folder cannot be deleted, its refs stay.
+    static func r5_1fFolderThatCannotBeDeletedKeepsItsRefs() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/keep"
+        try sb.addWorktree(w, detach: true)
+        try sb.write("a.txt", "first\n", in: w)
+        try sb.git(["add", "a.txt"], in: w)
+        try sb.git(["commit", "-q", "-m", "first"], in: w)
+        let t1 = try sb.head(in: w)
+        try sb.write("notes.txt", "draft\n", in: w)
+        let first = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        let stuck = first.path + "/stuck"
+        try sb.write("x.txt", "cannot be removed\n", in: stuck)
+        chmod(stuck, 0o555)
+        defer { chmod(stuck, 0o755) }
+        try sb.write("a.txt", "second\n", in: w)
+        try sb.git(["commit", "-q", "-am", "second"], in: w)
+        _ = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(wtExists(stuck + "/x.txt"), "fixture: the folder could not be deleted")
+        expect(refValue(sb, "refs/cala-backups/keep-" + String(t1.prefix(8))) == t1, "its ref stays")
+    }
+
+    // R5-2. A path the user lists counts as lane config only for an unstaged edit of a tracked file (" M"). Staged,
+    // staged-and-changed, deleted and untracked versions of listed paths are judged as usual.
+    static func r5_2UserLanePathsOnlyForUnstagedEdits() throws {
+        let sb = try WTSandbox()
+        let lanes = ["Sources/App.swift", "new.json", "README.md"]
+        let mm = sb.base + "/mm", st = sb.base + "/st", nw = sb.base + "/nw", dl = sb.base + "/dl", ok = sb.base + "/ok"
+        for (p, b) in [(mm, "mm"), (st, "st"), (nw, "nw"), (dl, "dl"), (ok, "ok")] { try sb.addWorktree(p, branch: b) }
+        try sb.write("Sources/App.swift", "staged version\n", in: mm)
+        try sb.git(["add", "Sources/App.swift"], in: mm)
+        try sb.write("Sources/App.swift", "worktree version\n", in: mm)
+        try sb.write("Sources/App.swift", "staged only\n", in: st)
+        try sb.git(["add", "Sources/App.swift"], in: st)
+        try sb.write("new.json", "{\"mine\": true}\n", in: nw)
+        try FileManager.default.removeItem(atPath: dl + "/README.md")
+        try sb.write("Sources/App.swift", "func a() -> Int { 2 }\n", in: ok)
+
+        let result = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [], laneConfigPaths: lanes)
+        for (p, what) in [(mm, "staged and changed again"), (st, "staged"), (nw, "untracked"), (dl, "deleted")] {
+            guard let n = find(result, p) else { expect(false, "missing \(p)"); continue }
+            expect(n.verdict == .unique, "\(what): judged as usual, \(describe(n))")
+            expect(WorktreeCleanupCore.remove(n, repoRoot: sb.repo, confirmedUnique: false, busyDirs: []) != nil && wtExists(p),
+                   "\(what): not removed without confirmation")
+        }
+        guard let n = find(result, ok) else { expect(false, "missing"); return }
+        expect(change(n, "Sources/App.swift")?.kind == .laneConfig && n.verdict == .disposable, "an unstaged edit counts, \(describe(n))")
+    }
+
+    // R5-3. Metadata tools write inside a pushed dependency checkout (egg-info, __pycache__, *.pyc, .eslintcache,
+    // *.log, build/) does not block; a hand-made .env still does.
+    static func r5_3DependencyMetadataDoesNotBlock() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", ".venv/\n")
+        let up = sb.base + "/up"
+        try FileManager.default.createDirectory(atPath: up, withIntermediateDirectories: true)
+        try sb.git(["init", "-q", "-b", "main"], in: up)
+        try sb.git(["config", "commit.gpgsign", "false"], in: up)
+        try sb.write(".gitignore", "*.egg-info/\n.eggs/\n.tox/\n__pycache__/\n*.pyc\n.eslintcache\n*.log\nbuild/\n.env\n", in: up)
+        try sb.write("setup.py", "from setuptools import setup\nsetup(name='dep')\n", in: up)
+        try sb.commit("dep", in: up)
+        let ok = sb.base + "/ok", env = sb.base + "/env"
+        try sb.addWorktree(ok, branch: "ok")
+        try sb.addWorktree(env, branch: "env")
+        let okdep = ok + "/.venv/src/dep", envdep = env + "/.venv/src/dep"
+        try clone(sb, up, to: okdep)
+        try clone(sb, up, to: envdep)
+        for d in [okdep, envdep] {
+            try sb.write("dep.egg-info/PKG-INFO", "Metadata-Version: 2.1\nName: dep\n", in: d)
+            try sb.write(".eggs/x/README", "x\n", in: d)
+            try sb.write(".tox/py/log.txt", "x\n", in: d)
+            try sb.write("pkg/__pycache__/m.cpython-312.pyc", "x", in: d)
+            try sb.write("pkg/m.pyc", "x", in: d)
+            try sb.write(".eslintcache", "{}", in: d)
+            try sb.write("npm-debug.log", "x\n", in: d)
+            try sb.write("build/lib/m.py", "x\n", in: d)
+        }
+        try sb.write(".env", "TOKEN=typed by hand\n", in: envdep)
+
+        let result = scan(sb)
+        guard let nok = find(result, ok), let nenv = find(result, env) else { expect(false, "missing"); return }
+        expect(nok.verdict == .disposable, "tool metadata does not block, \(describe(nok))")
+        expect(nenv.verdict == .foreignNested(envdep), "a hand-made .env still blocks, \(describe(nenv))")
+    }
+
+    // R5-4. A file staged and changed again keeps both versions in the backup (the staged one in .staged.diff), and
+    // the check recomputes what the backup restores: a patch changed after writing (same size) fails it.
+    static func r5_4BackupKeepsStagedVersionAndCheckIsIndependent() throws {
+        let sb = try WTSandbox()
+        let w = sb.base + "/wt"
+        try sb.addWorktree(w, branch: "wt")
+        try sb.write("README.md", "STAGED VERSION\n", in: w)
+        try sb.git(["add", "README.md"], in: w)
+        try sb.write("README.md", "worktree version\n", in: w)
+        let n = try node(sb, w)
+        let folder = try WorktreeCleanupCore.backup(n, repoRoot: sb.repo, into: URL(fileURLWithPath: sb.base + "/backups"))
+        let staged = folder.path + "/wt.staged.diff", plain = folder.path + "/wt.diff"
+        expect(wtExists(staged) && (text(staged) ?? "").contains("STAGED VERSION"), "the staged version is kept, got \(files(under: folder.path))")
+
+        // Restore in a fresh clone: the staged patch into the index, the worktree patch into the files.
+        let clone = sb.base + "/clone"
+        try sb.git(["clone", "-q", "-b", "main", sb.repo, clone], in: sb.base)
+        expect(wtRun("/usr/bin/git", ["apply", "--cached", staged], cwd: clone).status == 0, "staged patch applies")
+        expect(wtRun("/usr/bin/git", ["apply", plain], cwd: clone).status == 0, "worktree patch applies")
+        expect(wtRun("/usr/bin/git", ["show", ":README.md"], cwd: clone).out == "STAGED VERSION\n", "index restored")
+        expect(text(clone + "/README.md") == "worktree version\n", "worktree restored")
+
+        let identity = WorktreeCleanupCore.BackupIdentity(repository: sb.repo, worktree: wtReal(w), branch: "wt")
+        expect(WorktreeCleanupCore.verifyBackup(folder, repo: sb.repo, identity: identity) == nil, "the backup checks out")
+        let original = text(plain) ?? ""
+        try Data(original.replacingOccurrences(of: "+worktree version", with: "+worktree VERSION").utf8).write(to: URL(fileURLWithPath: plain))
+        expect(fileSize(plain) == original.utf8.count, "fixture: same size")
+        expect(WorktreeCleanupCore.verifyBackup(folder, repo: sb.repo, identity: identity) != nil, "a changed patch fails the check")
+    }
+
+    // R5-5. Dependency checkouts: a commit only a reflog keeps blocks; a package folder that cannot be read blocks;
+    // a checkout anywhere inside (node_modules/.cache/gh-pages/<repo>) is found; too deep says so.
+    static func r5_5DependencyCheckoutLowFindings() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "node_modules/\n")
+        let dep = sb.base + "/dep"
+        try initForeignRepo(sb, at: dep)
+        let rl = sb.base + "/rl", ur = sb.base + "/ur", gh = sb.base + "/gh", deep = sb.base + "/deep"
+        for (p, b) in [(rl, "rl"), (ur, "ur"), (gh, "gh"), (deep, "deep")] { try sb.addWorktree(p, branch: b) }
+
+        let rldep = rl + "/node_modules/pkg"
+        try clone(sb, dep, to: rldep)
+        try sb.write("w.txt", "local fix\n", in: rldep)
+        try sb.git(["commit", "-q", "-am", "local fix"], in: rldep)
+        try sb.git(["reset", "-q", "--hard", "HEAD~1"], in: rldep)
+
+        try sb.write("node_modules/locked/node_modules/x/keep.txt", "inside\n", in: ur)
+        chmod(ur + "/node_modules/locked", 0)
+        defer { chmod(ur + "/node_modules/locked", 0o755) }
+
+        let ghdep = gh + "/node_modules/.cache/gh-pages/site"
+        try clone(sb, dep, to: ghdep)
+        try sb.write("w.txt", "published locally\n", in: ghdep)
+        try sb.git(["commit", "-q", "-am", "unpushed"], in: ghdep)
+
+        var d = deep + "/node_modules"
+        for _ in 0...WorktreeCleanupCore.dependencyDepthLimit { d += "/p/node_modules" }
+        try sb.write("q/package.json", "{}\n", in: d)
+
+        let result = scan(sb)
+        guard let nrl = find(result, rl), let nur = find(result, ur), let ngh = find(result, gh), let ndeep = find(result, deep)
+        else { expect(false, "missing"); return }
+        expect(nrl.verdict == .foreignNested(rldep), "a reflog-only commit blocks, \(describe(nrl))")
+        if case .error(let m) = nur.verdict { expect(m.contains("could not read"), "unreadable package: \(m)") }
+        else { expect(false, "a package folder that cannot be read blocks, \(describe(nur))") }
+        expect(WorktreeCleanupCore.remove(nur, repoRoot: sb.repo, confirmedUnique: true, busyDirs: []) != nil, "refuse")
+        expect(ngh.verdict == .foreignNested(ghdep), "a checkout inside node_modules/.cache is found, \(describe(ngh))")
+        if case .error(let m) = ndeep.verdict { expect(m.contains("too deep"), "the message says too deep, got \(m)") }
+        else { expect(false, "too deep blocks, \(describe(ndeep))") }
+    }
+
+    // R5-6. Saving the lane config while a scan runs queues one rescan for when it ends.
+    static func r5_6LaneConfigSaveDuringScanQueuesRescan() {
+        var q = PendingRescan()
+        expect(q.request(canRun: false) == false && q.pending, "busy: the rescan waits")
+        expect(q.becameIdle(canRun: false) == false && q.pending, "still busy: keeps waiting")
+        expect(q.becameIdle(canRun: true) == true && !q.pending, "idle: runs once")
+        expect(q.becameIdle(canRun: true) == false, "and only once")
+        expect(q.request(canRun: true) == true && !q.pending, "idle at once: runs now")
+    }
+}
+
+// MARK: - Sixth review round (XCTest only)
+
+extension WTCases {
+    // R6-1. The file mode is part of what a backup restores: a backup with deploy.sh (and a tracked file) at 755 is
+    // not covered by a newer one with the same content at 644. A later backup identical to the first does cover it.
+    static func r6_1RetentionComparesFileMode() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/wt"
+        try sb.addWorktree(w, branch: "wt")
+        try sb.write("deploy.sh", "#!/bin/sh\necho deploy\n", in: w)
+        try sb.write("README.md", "#!/bin/sh\necho readme\n", in: w)
+        chmod(w + "/deploy.sh", 0o755); chmod(w + "/README.md", 0o755)
+        let first = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        chmod(w + "/deploy.sh", 0o644); chmod(w + "/README.md", 0o644)
+        let second = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(wtExists(first.path), "the 755 backup is not covered by a 644 one")
+        chmod(w + "/deploy.sh", 0o755); chmod(w + "/README.md", 0o755)
+        _ = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        expect(!wtExists(first.path) && wtExists(second.path), "an identical 755 backup covers the first, the 644 one stays")
+    }
+
+    // R6-2. A commit a remote-tracking branch reaches is not safe to drop from refs/cala-backups (a fetch can move
+    // or delete that branch): the older backup and its ref stay.
+    static func r6_2RemoteTrackingRefsDoNotCount() throws {
+        let sb = try WTSandbox()
+        let backups = URL(fileURLWithPath: sb.base + "/backups")
+        let w = sb.base + "/keep"
+        try sb.addWorktree(w, detach: true)
+        try sb.write("a.txt", "first\n", in: w)
+        try sb.git(["add", "a.txt"], in: w)
+        try sb.git(["commit", "-q", "-m", "first"], in: w)
+        let t1 = try sb.head(in: w)
+        try sb.write("notes.txt", "draft\n", in: w)
+        let first = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: backups)
+        let ref = "refs/cala-backups/keep-" + String(t1.prefix(8))
+        try sb.git(["update-ref", "refs/remotes/origin/pushed", t1])
+        let n2 = try node(sb, w)
+        expect(n2.orphanCommits == 0, "fixture: on a remote, the commit is no orphan any more")
+        _ = try WorktreeCleanupCore.backup(n2, repoRoot: sb.repo, into: backups)
+        expect(wtExists(first.path) && refValue(sb, ref) == t1, "the older backup and its ref stay")
+    }
+
+    // R6-3. Verification runs git without hooks and without split-index files, even when the repository asks for them.
+    static func r6_3VerificationRunsNoHooksAndWritesNoSharedIndex() throws {
+        let sb = try WTSandbox()
+        let w = sb.base + "/wt"
+        try sb.addWorktree(w, branch: "wt")
+        try sb.write("README.md", "staged\n", in: w)
+        try sb.git(["add", "README.md"], in: w)
+        try sb.write("README.md", "changed again\n", in: w)
+        try sb.git(["config", "core.splitIndex", "true"])
+        let marker = sb.base + "/hook-ran"
+        try sb.write(".git/hooks/post-index-change", "#!/bin/sh\necho ran >> '\(marker)'\n")
+        chmod(sb.repo + "/.git/hooks/post-index-change", 0o755)
+        func sharedIndexes() -> [String] {
+            (FileManager.default.enumerator(atPath: sb.repo + "/.git")?.allObjects as? [String] ?? [])
+                .filter { ($0 as NSString).lastPathComponent.hasPrefix("sharedindex.") }.sorted()
+        }
+        let before = sharedIndexes()
+        let folder = try WorktreeCleanupCore.backup(try node(sb, w), repoRoot: sb.repo, into: URL(fileURLWithPath: sb.base + "/backups"))
+        expect(wtExists(folder.path + "/wt.staged.diff"), "fixture: the verification replayed a staged patch")
+        expect(!wtExists(marker), "no hook ran: \(text(marker) ?? "")")
+        expect(sharedIndexes() == before, "no sharedindex file written, before \(before) after \(sharedIndexes())")
+    }
+}
+
 // MARK: - XCTest
 
 final class WorktreeCleanupCoreTests: XCTestCase {
@@ -1170,4 +1685,28 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     // Third review round.
     func testRound3Fix1DependencyCheckoutsWithLocalWorkBlock() throws { try WTCases.r3_1DependencyCheckoutsAreInspected() }
     func testRound3Fix2DetachedRebaseCommitsAreOrphans() throws { try WTCases.r3_2DetachedRebaseCommitsAreOrphans() }
+
+    // Fourth review round.
+    func testRound4Fix1IgnoredHandMadeFileInDependencyCheckoutBlocks() throws { try WTCases.r4_1IgnoredHandMadeFileInDependencyCheckoutBlocks() }
+    func testRound4Fix2TagOnlyCommitInDependencyCheckoutBlocks() throws { try WTCases.r4_2TagOnlyCommitInDependencyCheckoutBlocks() }
+    func testRound4Fix3NestedDependencyCheckoutsAreInspected() throws { try WTCases.r4_3NestedDependencyCheckoutsAreInspected() }
+    func testRound4Fix4ConfiguredLaneConfigPaths() throws { try WTCases.r4_4ConfiguredLaneConfigPaths() }
+    func testRound4Fix5RedundantOlderBackupIsDeleted() throws { try WTCases.r5_1eRedundantOlderBackupIsDeleted() }
+
+    // Fifth review round.
+    func testRound5Fix1aPartialGroupRemovalKeepsTheGroupBackup() throws { try WTCases.r5_1aPartialGroupRemovalKeepsTheGroupBackup() }
+    func testRound5Fix1bReusedLaneKeepsEarlierSessionBackup() throws { try WTCases.r5_1bReusedLaneKeepsEarlierSessionBackup() }
+    func testRound5Fix1cDetachedReuseKeepsBackupAndRef() throws { try WTCases.r5_1cDetachedReuseKeepsBackupAndRef() }
+    func testRound5Fix1dEmptyBackupReplacesNothing() throws { try WTCases.r5_1dEmptyBackupReplacesNothing() }
+    func testRound5Fix1fFolderThatCannotBeDeletedKeepsItsRefs() throws { try WTCases.r5_1fFolderThatCannotBeDeletedKeepsItsRefs() }
+    func testRound5Fix2UserLanePathsOnlyForUnstagedEdits() throws { try WTCases.r5_2UserLanePathsOnlyForUnstagedEdits() }
+    func testRound5Fix3DependencyMetadataDoesNotBlock() throws { try WTCases.r5_3DependencyMetadataDoesNotBlock() }
+    func testRound5Fix4BackupKeepsStagedVersionAndCheckIsIndependent() throws { try WTCases.r5_4BackupKeepsStagedVersionAndCheckIsIndependent() }
+    func testRound5Fix5DependencyCheckoutLowFindings() throws { try WTCases.r5_5DependencyCheckoutLowFindings() }
+    func testRound5Fix6LaneConfigSaveDuringScanQueuesRescan() { WTCases.r5_6LaneConfigSaveDuringScanQueuesRescan() }
+
+    // Sixth review round.
+    func testRound6Fix1RetentionComparesFileMode() throws { try WTCases.r6_1RetentionComparesFileMode() }
+    func testRound6Fix2RemoteTrackingRefsDoNotCount() throws { try WTCases.r6_2RemoteTrackingRefsDoNotCount() }
+    func testRound6Fix3VerificationRunsNoHooksAndWritesNoSharedIndex() throws { try WTCases.r6_3VerificationRunsNoHooksAndWritesNoSharedIndex() }
 }

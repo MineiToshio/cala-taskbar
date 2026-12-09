@@ -105,6 +105,9 @@ struct Config: Codable, Equatable {
     var diskFolders: [String] = []
     /// "Free up space" window: back up a worktree's changes before deleting it (unique changes always ask).
     var worktreeBackupBeforeDelete = true
+    /// "Free up space" window: extra per-lane config files (relative to each worktree), added to `.claude/launch.json`
+    /// and `e2e/server-env.json`. Changes to them never block deleting a worktree.
+    var worktreeLaneConfigPaths: [String] = []
     var weatherUnit: WeatherUnit = .celsius
     var weatherLocationMode: WeatherLocationMode = .automatic
     var weatherCity: WeatherPlace?
@@ -133,7 +136,7 @@ struct Config: Codable, Equatable {
         case musicEmbeddedSignedIn, musicFocusPlaylist, musicPreferredSource
         case pinned, autoHide, attentionEdgeCue, iconSize, previewDelay, previewWidth, alignments, order, theme, barOpacity
         case hideNativeDock, switcherEnabled, switcherReplaceCmdTab, restoreDockOnQuit
-        case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, worktreeBackupBeforeDelete, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
+        case calendarEnabled, calendarJoinEnabled, calendarDays, calendarExcludedIDs, diskEnabled, diskFolders, worktreeBackupBeforeDelete, worktreeLaneConfigPaths, monitorEnabled, monitorBarMetric, trayLayout, trayOrder, moreColumns
         case dockBackupSaved, dockBackupAutohide, dockBackupDelay
         case dockOverridePending, dockBackupNoBouncingSaved, dockBackupNoBouncing
         case crashReports, relaunchOnCrash, updateChecks, updateAutoInstall, restartAdvice, menuBarHiddenIcons, menuBarIconBackupV2, hideMenuBar, restoreMenuBarOnQuit, menuBarBackupSaved, menuBarBackupOption, menuBarBackupHide, menuBarBackupFullscreen
@@ -226,6 +229,7 @@ extension Config {
         if !(3...10).contains(moreColumns) { moreColumns = 6; invalid = true }
         diskFolders = field([String].self, .diskFolders) ?? diskFolders
         worktreeBackupBeforeDelete = field(Bool.self, .worktreeBackupBeforeDelete) ?? worktreeBackupBeforeDelete
+        worktreeLaneConfigPaths = field([String].self, .worktreeLaneConfigPaths) ?? worktreeLaneConfigPaths
         weatherUnit = field(WeatherUnit.self, .weatherUnit) ?? weatherUnit
         weatherCity = field(WeatherPlace.self, .weatherCity)
         weatherDevicePlace = field(WeatherPlace.self, .weatherDevicePlace)

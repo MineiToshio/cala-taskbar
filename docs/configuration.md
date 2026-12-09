@@ -29,6 +29,8 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 | `mailLoadsRemoteImages` | bool | `true` | Load remote images in emails (the sender can tell the message was opened) |
 | `diskEnabled` | bool | `true` | Legacy visibility fallback for Disk when no explicit placement is saved |
 | `diskFolders` | array of paths | `[]` | Extra folders measured in the storage panel (`~` allowed) |
+| `worktreeBackupBeforeDelete` | bool | `true` | "Free up space": back up a worktree's changes before deleting it (unique changes always ask). An older backup of the same worktree is deleted only when the new one holds everything it held |
+| `worktreeLaneConfigPaths` | array of paths | `[]` | "Free up space": extra per-lane config files for every repository, relative to each worktree, added to `.claude/launch.json` and `e2e/server-env.json`; an unstaged edit of one of these tracked files does not block deleting, anything else is judged as usual |
 | `weatherUnit` | string | `"celsius"` | Set `"fahrenheit"` to display °F |
 | `weatherLocationMode` | string | `"automatic"` | Uses the Mac’s approximate location while Weather is enabled. `"manual"` uses a chosen city. An older config with only a saved city starts in manual mode |
 | `weatherCity` | object | unset | Manually selected city with its name and coordinates rounded to two decimals |
