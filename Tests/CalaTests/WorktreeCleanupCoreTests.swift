@@ -1770,6 +1770,89 @@ extension WTCases {
     }
 }
 
+// MARK: - Third review
+
+extension WTCases {
+    // A folder or a symlink at the path of a copy in the Trash is not the copy: Cala's lock stays. The copy itself,
+    // put back, is recognised by its .git file pointing at this entry's admin folder.
+    static func cc16OnlyTheCopyItselfLiftsTheLock() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/back"
+        try sb.addWorktree(wt, branch: "back")
+        try sb.write("Sources/New.swift", "let x = 1\n", in: wt)
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) == nil, "trashed")
+        guard let inTrash = trashed(sb, "back") else { expect(false, "not in the Trash"); return }
+
+        try FileManager.default.createDirectory(atPath: wt, withIntermediateDirectories: false)
+        var result = scan(sb)
+        expect(listEntry(sb, wt).contains("locked"), "a plain folder at the path keeps the lock")
+        expect(result.prunable.contains { $0.path.hasSuffix("/back") && $0.trashLocked }, "still listed as in the Trash")
+        expect(!result.roots.contains { $0.path.hasSuffix("/back") }, "and not as a copy")
+        let refused = WorktreeCleanupCore.prune(result.prunable.filter { $0.path.hasSuffix("/back") }, repoRoot: sb.repo)
+        expect(refused.values.allSatisfy { $0 != nil }, "nor cleaned while something is at its path, got \(refused)")
+
+        try FileManager.default.removeItem(atPath: wt)
+        try FileManager.default.createSymbolicLink(atPath: wt, withDestinationPath: inTrash)
+        result = scan(sb)
+        expect(listEntry(sb, wt).contains("locked"), "a symlink to the copy in the Trash keeps the lock")
+        expect(!result.roots.contains { $0.path.hasSuffix("/back") || $0.path == wtReal(inTrash) }, "and is not a copy either")
+
+        try FileManager.default.removeItem(atPath: wt)
+        try FileManager.default.moveItem(atPath: inTrash, toPath: wt)
+        result = scan(sb)
+        expect(!listEntry(sb, wt).contains("locked"), "the copy itself, put back, lifts the lock")
+        expect(find(result, wt)?.verdict == .unique, "and is a copy again")
+    }
+
+    static func npmProject(_ sb: WTSandbox, _ name: String) throws -> String {
+        try sb.write("package.json", "{\"name\":\"app\"}\n")
+        try sb.write("package-lock.json", "{}\n")
+        try sb.commit("node project")
+        let wt = sb.base + "/" + name
+        try sb.addWorktree(wt, branch: name)
+        try npmInstall(sb, in: wt)
+        try sb.write("Sources/Work.swift", "let unsaved = 1\n", in: wt)
+        return wt
+    }
+
+    // Emptying before the Trash is not ignored: a dependency folder left half deleted inside the copy stops the move
+    // (the copy stays where it was, unlocked, with the reason)…
+    static func cc17HalfDeletedFolderStopsTheTrash() throws {
+        let sb = try WTSandbox()
+        let wt = try npmProject(sb, "half")
+        let stuck = wt + "/node_modules/pkg/index.js"
+        try sb.write(WorktreeCleanupCore.stagingName, "not a folder\n", in: try adminDir(sb, wt))   // no staging: in place
+        expect(chflags(stuck, UInt32(UF_IMMUTABLE)) == 0, "fixture: immutable file")
+        defer { _ = chflags(stuck, 0) }
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(regenerableKinds(node) == ["node_modules"], "fixture: node_modules can be emptied")
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
+        expect(message?.contains("node_modules: could not be emptied completely; the copy was not moved to the Trash") == true,
+               "refused with the reason, got \(String(describing: message))")
+        expect(trashed(sb, "half") == nil && text(wt + "/Sources/Work.swift") == "let unsaved = 1\n", "the copy stays in place")
+        expect(!listEntry(sb, wt).contains("locked"), "and is not left locked")
+    }
+
+    // …while a folder already out of the copy that could not be deleted is reported and the copy still goes.
+    static func cc18StagingLeftoverIsReportedAndTheCopyGoes() throws {
+        let sb = try WTSandbox()
+        let wt = try npmProject(sb, "left")
+        let staging = try adminDir(sb, wt) + "/" + WorktreeCleanupCore.stagingName
+        expect(chflags(wt + "/node_modules/pkg/index.js", UInt32(UF_IMMUTABLE)) == 0, "fixture: immutable file")
+        defer { wtRun("/usr/bin/chflags", ["-R", "nouchg", staging]) }
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        var warnings: [String] = []
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [], warnings: { warnings.append($0) })
+        expect(message == nil, "moved to the Trash, got \(String(describing: message))")
+        expect(warnings.count == 1 && warnings[0].contains("node_modules: moved out of the copy but could not be deleted"),
+               "the leftover is reported, got \(warnings)")
+        guard let inTrash = trashed(sb, "left") else { expect(false, "not in the Trash"); return }
+        expect(!wtExists(inTrash + "/node_modules") && text(inTrash + "/Sources/Work.swift") == "let unsaved = 1\n",
+               "the copy went without its dependencies")
+    }
+}
+
 // MARK: - XCTest
 
 final class WorktreeCleanupCoreTests: XCTestCase {
@@ -1845,4 +1928,9 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testAllFoldersLeaveTheCopyBeforeAnyIsDeleted() throws { try WTCases.cc13AllFoldersLeaveBeforeDeleting() }
     func testEditedFileCountsAsActivity() throws { try WTCases.cc14EditedFileIsActivity() }
     func testStagingLeftoversAreReported() throws { try WTCases.cc15StagingLeftoversAreReported() }
+
+    // Third review.
+    func testOnlyTheCopyItselfLiftsCalasTrashLock() throws { try WTCases.cc16OnlyTheCopyItselfLiftsTheLock() }
+    func testHalfDeletedFolderStopsTheMoveToTheTrash() throws { try WTCases.cc17HalfDeletedFolderStopsTheTrash() }
+    func testStagingLeftoverIsReportedAndTheCopyStillGoes() throws { try WTCases.cc18StagingLeftoverIsReportedAndTheCopyGoes() }
 }

@@ -297,6 +297,8 @@ enum WorktreeText {
             ("could not save the changes", "no se pudieron guardar los cambios"),
             ("could not lock the worktree", "no se pudo proteger la copia"),
             ("could not unlock the worktree", "no se pudo quitar la protección de la copia"),
+            ("could not be emptied completely; the copy was not moved to the Trash",
+             "no se pudo vaciar del todo; la copia no se movió a la Papelera"),
             ("moved out of the copy but could not be deleted; Cala tries again on the next scan",
              "se sacó de la copia pero no se pudo borrar; Cala lo intentará en el próximo análisis"),
             ("refusing to remove the main worktree", "la copia principal del proyecto no se quita"),
@@ -575,7 +577,8 @@ enum WorktreeRemoval {
         }
         for row in plan.delete {
             guard let busyDirs = current() else { continue }
-            if let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, busyDirs: busyDirs) {
+            if let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, busyDirs: busyDirs,
+                                                        warnings: { out.problems.append(WorktreeText.core($0)) }) {
                 out.problems.append(WorktreeText.core(problem))
             } else {
                 out.removed.append(row.id)
@@ -590,7 +593,8 @@ enum WorktreeRemoval {
                 try? WorktreeTrashLog.add(WorktreeTrashRecord(path: path, repo: row.repoRoot, trashPath: dest, date: Date()), to: trashLog)
                 return dest
             }
-            let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: recording, busyDirs: busyDirs)
+            let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: recording, busyDirs: busyDirs,
+                                                     warnings: { out.problems.append(WorktreeText.core($0)) })
             out.trashed += count
             if let problem { out.problems.append(WorktreeText.core(problem)) } else { out.removed.append(row.id) }
         }
@@ -1146,14 +1150,7 @@ final class CleanupModel: ObservableObject {
         alert.alertStyle = .warning
         alert.messageText = calendarText("Clean the record of \((o.entry.path as NSString).lastPathComponent)?",
                                          "¿Limpiar el registro de \((o.entry.path as NSString).lastPathComponent)?")
-        var lines = [(o.entry.path as NSString).abbreviatingWithTildeInPath,
-                     o.leftTrash
-                     ? calendarText("Cala moved this copy to the Trash and it is not there anymore. Only git's note about it is removed, which frees its branch.",
-                                    "Cala movió esta copia a la Papelera y ya no está allí. Solo se quita la nota que guarda git de ella, lo que libera su rama.")
-                     : calendarText("Only git's note about this copy is removed; its folder is already gone.",
-                                    "Solo se quita la nota que guarda git de esta copia; su carpeta ya no existe.")]
-        if o.entry.orphanCommits > 0 { lines.append(WorktreeText.orphanNote(o.entry.orphanCommits) + ".") }
-        alert.informativeText = lines.joined(separator: "\n")
+        alert.informativeText = Self.pruneLines(o).joined(separator: "\n")
         // Cancel is the default button (Return); cleaning takes a deliberate click.
         let cancel = alert.addButton(withTitle: calendarText("Cancel", "Cancelar"))
         cancel.keyEquivalent = "\r"
@@ -1162,6 +1159,22 @@ final class CleanupModel: ObservableObject {
         clean.hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         prune([o])
+    }
+
+    /// The text of the "clean this record?" dialog.
+    static func pruneLines(_ o: WorktreeOrphanEntry) -> [String] {
+        var lines = [(o.entry.path as NSString).abbreviatingWithTildeInPath]
+        if o.leftTrash {
+            lines.append(calendarText("Cala moved this copy to the Trash and it is not there anymore. Only git's note about it is removed, which frees its branch.",
+                                      "Cala movió esta copia a la Papelera y ya no está allí. Solo se quita la nota que guarda git de ella, lo que libera su rama."))
+            lines.append(calendarText("If you took it out of the Trash, put it back in its original place first.",
+                                      "Si la sacaste de la Papelera, devuélvela primero a su lugar original."))
+        } else {
+            lines.append(calendarText("Only git's note about this copy is removed; its folder is already gone.",
+                                      "Solo se quita la nota que guarda git de esta copia; su carpeta ya no existe."))
+        }
+        if o.entry.orphanCommits > 0 { lines.append(WorktreeText.orphanNote(o.entry.orphanCommits) + ".") }
+        return lines
     }
 
     /// Cleans only the given orphan entries, each checked again by the core; then rescans their repositories.

@@ -268,8 +268,9 @@ enum WorktreeCleanupCore {
         var stagingLeft: [String] = []
         if only == nil {
             stagingLeft = clearStaging(commonDir: ctx.commonDir)
-            // A copy put back from the Trash is in its place again: Cala's lock has done its job.
-            let restored = ctx.entries.dropFirst().filter { $0.locked && $0.lockReason == trashLockReason && isDirectory($0.path) }
+            // A copy put back from the Trash is in its place again: Cala's lock has done its job. Only that copy: a
+            // folder or a symlink someone put at the same path does not count.
+            let restored = ctx.entries.dropFirst().filter { $0.locked && $0.lockReason == trashLockReason && isRestoredCopy($0, ctx: ctx) }
             if !restored.isEmpty {
                 for e in restored { _ = WorktreeGit.run(["worktree", "unlock", e.path], cwd: ctx.mainPath, timeout: 30) }
                 if case .success(let again) = RepoContext.load(repoRoot) { ctx = again }
@@ -277,9 +278,9 @@ enum WorktreeCleanupCore {
         }
         let busy = busyDirs.map { $0.map { realPath($0) } }
         let linked = ctx.entries.dropFirst().filter { !$0.bare }
-        let live = linked.filter { $0.prunable == nil && !isTrashLocked($0) }
+        let live = linked.filter { $0.prunable == nil && !isTrashLocked($0, ctx: ctx) }
         let prunable: [WorktreePrunable] = only != nil ? [] : linked.compactMap { e in
-            let trashLocked = isTrashLocked(e)
+            let trashLocked = isTrashLocked(e, ctx: ctx)
             guard let reason = trashLocked ? "in the Trash" : e.prunable else { return nil }
             let admin = ctx.adminDir(for: e.path) ?? ""
             var p = WorktreePrunable(path: e.path, reason: reason, adminDir: admin,
@@ -316,9 +317,23 @@ enum WorktreeCleanupCore {
         return result
     }
 
-    /// An entry Cala locked when it moved the folder to the Trash, and whose folder is still not in its place.
-    private static func isTrashLocked(_ e: WorktreeListEntry) -> Bool {
-        e.locked && e.lockReason == trashLockReason && !isDirectory(e.path)
+    /// An entry Cala locked when it moved the folder to the Trash, and whose copy is still not back in its place.
+    private static func isTrashLocked(_ e: WorktreeListEntry, ctx: RepoContext) -> Bool {
+        e.locked && e.lockReason == trashLockReason && !isRestoredCopy(e, ctx: ctx)
+    }
+
+    /// The entry's own copy is at its path: a real folder (not a symlink) whose `.git` is a regular file pointing at
+    /// this entry's admin folder in the repository. Checked at the path git lists, before any symlink is followed.
+    private static func isRestoredCopy(_ e: WorktreeListEntry, ctx: RepoContext) -> Bool {
+        let path = e.gitPath.isEmpty ? e.path : e.gitPath
+        guard isRealDirectory(path), isRegularFile(path + "/.git"), fileSize(path + "/.git") < 65_536,
+              let admin = ctx.adminDir(for: path),
+              let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8) else { return false }
+        let line = text.split(separator: "\n").first.map(String.init) ?? ""
+        guard line.hasPrefix("gitdir:") else { return false }
+        var dir = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+        if !dir.hasPrefix("/") { dir = path + "/" + dir }
+        return realPath(dir) == realPath(admin)
     }
 
     private static func evaluate(_ e: WorktreeListEntry, children: [WorktreeNode], parentBranch: String?,
@@ -928,8 +943,10 @@ enum WorktreeCleanupCore {
     /// `trash` given (it moves a folder to the Trash and returns where it went) its dependency and cache folders are
     /// emptied and the folder goes to the Trash, keeping git's registration (its commits stay reachable); without it,
     /// it refuses.
+    /// `warnings` gets what went wrong without stopping the removal (a dependency folder that stayed in the copy and
+    /// goes to the Trash with it, or one left in the staging folder for the next scan).
     static func remove(_ node: WorktreeNode, repoRoot: String, trash: ((String) throws -> String?)? = nil,
-                       busyDirs: [String]?) -> String? {
+                       busyDirs: [String]?, warnings: ((String) -> Void)? = nil) -> String? {
         guard let busyDirs else { return node.name + ": " + "could not check which folders are in use" }
         let fresh = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: node.path)
         if let e = fresh.error { return node.name + ": " + e }
@@ -964,8 +981,18 @@ enum WorktreeCleanupCore {
                 // What git alone keeps is saved in refs first, then the entry is locked so no prune or gc drops its
                 // admin folder (index, HEAD, reflog) while the copy is in the Trash.
                 if let why = protectForTrash(now, repo: fresh.repoRoot) { return name + ": " + why }
-                // Only what regenerates is deleted; the rest of the folder, work included, goes to the Trash.
-                _ = discardAll(now.regenerable, worktree: p, stagingRoot: stagingRoot(worktree: p))
+                // Only what regenerates is deleted; the rest of the folder, work included, goes to the Trash. A folder
+                // left half deleted inside the copy stops it (the copy stays, unlocked, with the reason); anything
+                // else that went wrong is reported and the copy still goes.
+                let problems = discardAll(now.regenerable, worktree: p, stagingRoot: stagingRoot(worktree: p))
+                if let (dir, problem) = problems.filter({ $0.value.halfDeleted }).min(by: { $0.key < $1.key }) {
+                    _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
+                    return name + ": " + (dir as NSString).lastPathComponent + ": " + "could not be emptied completely; the copy was not moved to the Trash"
+                        + " (" + problem.message.replacingOccurrences(of: tagFile, with: "") + ")"
+                }
+                for (dir, problem) in problems.sorted(by: { $0.key < $1.key }) {
+                    warnings?(name + ": " + (dir as NSString).lastPathComponent + ": " + problem.message)
+                }
                 do { _ = try trash(p) } catch {
                     _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
                     return name + ": " + tagFile + error.localizedDescription
@@ -1315,18 +1342,24 @@ enum WorktreeCleanupCore {
     }
 
     /// Takes every folder out first, then deletes them: a copy is never left with some folders emptied and others
-    /// still being deleted. Returns the problems by folder path.
+    /// still being deleted. Returns the problems by folder path; `halfDeleted`: the folder was being deleted in place
+    /// and part of it is still inside the copy.
     @discardableResult
-    static func discardAll(_ dirs: [WorktreeRegenerableDir], worktree: String, stagingRoot: String?) -> [String: String] {
-        var staged: [(String, Staged)] = [], problems: [String: String] = [:]
+    static func discardAll(_ dirs: [WorktreeRegenerableDir], worktree: String,
+                           stagingRoot: String?) -> [String: (message: String, halfDeleted: Bool)] {
+        var staged: [(String, Staged)] = [], problems: [String: (message: String, halfDeleted: Bool)] = [:]
         for dir in dirs {
             beforeEmptyHook?(dir.path)
             switch stage(dir, worktree: worktree, stagingRoot: stagingRoot) {
-            case .failure(let e): problems[dir.path] = e.message
+            case .failure(let e): problems[dir.path] = (e.message, false)
             case .success(let s): staged.append((dir.path, s))
             }
         }
-        for (path, s) in staged { if let e = finish(s) { problems[path] = e } }
+        for (path, s) in staged {
+            if let e = finish(s) {
+                if case .inPlace = s { problems[path] = (e, true) } else { problems[path] = (e, false) }
+            }
+        }
         return problems
     }
 
@@ -1453,7 +1486,7 @@ enum WorktreeCleanupCore {
             func fail(_ m: String) { result.updateValue(m, forKey: x.path) }
             guard let e = ctx.entries.dropFirst().first(where: { $0.path == x.path }) else { fail("not in the worktree list anymore"); continue }
             // Cala's own Trash lock is the only lock lifted here, and only when the entry was listed as such.
-            let trashLocked = x.trashLocked && isTrashLocked(e)
+            let trashLocked = x.trashLocked && isTrashLocked(e, ctx: ctx)
             guard e.prunable != nil || trashLocked else { fail("not prunable anymore"); continue }
             guard !e.locked || trashLocked else { fail("locked"); continue }
             guard !pathExists(x.path) else { fail("folder exists"); continue }
@@ -1605,6 +1638,8 @@ enum WorktreeCleanupCore {
 
 struct WorktreeListEntry: Equatable {
     var path: String
+    /// The path exactly as git lists it (`path` has symlinks resolved).
+    var gitPath = ""
     var head = ""
     var branch: String?
     var detached = false
@@ -1679,7 +1714,8 @@ private struct RepoContext {
             if line.hasPrefix("worktree ") {
                 flush()
                 let raw = String(line.dropFirst(9))
-                cur = WorktreeListEntry(path: WorktreeCleanupCore.pathExists(raw) ? WorktreeCleanupCore.realPath(raw) : (raw as NSString).standardizingPath)
+                cur = WorktreeListEntry(path: WorktreeCleanupCore.pathExists(raw) ? WorktreeCleanupCore.realPath(raw) : (raw as NSString).standardizingPath,
+                                        gitPath: raw)
             } else if line.hasPrefix("HEAD ") { cur?.head = String(line.dropFirst(5)) }
             else if line.hasPrefix("branch ") {
                 let b = String(line.dropFirst(7))

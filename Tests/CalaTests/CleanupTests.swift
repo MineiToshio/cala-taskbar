@@ -492,4 +492,17 @@ final class CleanupTests: XCTestCase {
         }
         XCTAssertEqual(Set(WorktreeTrashLog.load(url).map(\.path)), Set((0..<40).map { "/x/\($0)" }))
     }
+
+    // The "clean this record?" dialog for a copy that left the Trash asks to put it back first if it was taken out.
+    func testCleanDialogForACopyThatLeftTheTrash() {
+        var e = WorktreePrunable(path: "/x/w", reason: "in the Trash", adminDir: "/x/repo/.git/worktrees/w", onUnmountedVolume: false)
+        e.trashLocked = true
+        let left = WorktreeOrphanEntry(repoRoot: "/x/repo", entry: e, inTrash: false)
+        XCTAssertTrue(left.leftTrash)
+        XCTAssertTrue(CleanupModel.pruneLines(left).contains("Si la sacaste de la Papelera, devuélvela primero a su lugar original."))
+        let plain = WorktreeOrphanEntry(repoRoot: "/x/repo", entry: WorktreePrunable(path: "/x/v", reason: "prunable", adminDir: "", onUnmountedVolume: false))
+        XCTAssertFalse(CleanupModel.pruneLines(plain).contains { $0.hasPrefix("Si la sacaste") })
+        XCTAssertEqual(WorktreeText.core("w: node_modules: could not be emptied completely; the copy was not moved to the Trash (Operation not permitted)"),
+                       "w: node_modules: no se pudo vaciar del todo; la copia no se movió a la Papelera (Operation not permitted)")
+    }
 }
