@@ -96,6 +96,8 @@ struct WorktreeOrphanEntry: Identifiable, Equatable {
     let entry: WorktreePrunable
     /// Cala moved its folder to the Trash and it is still there: nothing is offered (the work can be put back).
     var inTrash = false
+    /// Cala moved it to the Trash and the Trash was emptied since: cleaning unlocks the entry and frees its branch.
+    var leftTrash: Bool { entry.trashLocked && !inTrash }
     var repoName: String { (repoRoot as NSString).lastPathComponent }
 }
 
@@ -113,8 +115,15 @@ struct WorktreeInventory: Equatable {
             return
         }
         rows += scan.roots.map { WorktreeRow(repoRoot: scan.repoRoot, mainBranch: scan.mainBranch, node: busyKnown ? $0 : Self.assumeBusy($0)) }
+        // An entry Cala locked for the Trash without a record of where it went counts as still in the Trash.
         orphans += scan.prunable.map {
-            WorktreeOrphanEntry(repoRoot: scan.repoRoot, entry: $0, inTrash: WorktreeTrashLog.inTrash($0.path, records: trashed))
+            WorktreeOrphanEntry(repoRoot: scan.repoRoot, entry: $0, inTrash: WorktreeTrashLog.inTrash($0.path, records: trashed) ?? $0.trashLocked)
+        }
+        if !scan.stagingLeft.isEmpty {
+            problems.append(WorktreeRepoProblem(repoRoot: scan.repoRoot, message: calendarText(
+                "Some emptied folders could not be deleted yet; Cala tries again on the next scan: ",
+                "Algunas carpetas vaciadas aún no se pudieron borrar; Cala lo intentará en el próximo análisis: ")
+                + scan.stagingLeft.joined(separator: "; ")))
         }
     }
 
@@ -132,10 +141,12 @@ struct WorktreeInventory: Equatable {
         return n
     }
 
-    /// Records worth keeping after a scan: the entry is still listed, or its repository could not be scanned.
-    static func liveTrashRecords(_ records: [WorktreeTrashRecord], scannedRepos: Set<String>, orphans: [WorktreeOrphanEntry]) -> [WorktreeTrashRecord] {
+    /// Records worth keeping after a scan: the entry is still listed, its repository could not be scanned, or the
+    /// record was written after the scan started (a removal that ran meanwhile).
+    static func liveTrashRecords(_ records: [WorktreeTrashRecord], scannedRepos: Set<String>, orphans: [WorktreeOrphanEntry],
+                                 scanStarted: Date = .distantFuture) -> [WorktreeTrashRecord] {
         let listed = Set(orphans.map(\.entry.path))
-        return records.filter { !scannedRepos.contains($0.repo) || listed.contains($0.path) }
+        return records.filter { !scannedRepos.contains($0.repo) || listed.contains($0.path) || $0.date >= scanStarted }
     }
 }
 
@@ -251,8 +262,13 @@ enum WorktreeText {
             out.append((.empty, calendarText("Empty dependencies and caches", "Vaciar dependencias y cachés") + size(row.emptyBytes)))
         }
         if row.canDelete {
-            out.append((.delete, (row.goesToTrash ? calendarText("Move copy to the Trash", "Mover copia a la Papelera")
-                                                  : calendarText("Delete copy", "Borrar copia")) + size(row.deleteBytes)))
+            if row.goesToTrash {
+                // Only its dependencies and caches are freed now; the rest still takes space in the Trash.
+                out.append((.delete, calendarText("Move copy to the Trash", "Mover copia a la Papelera")
+                            + (row.regenerable.isEmpty ? "" : size(row.emptyBytes))))
+            } else {
+                out.append((.delete, calendarText("Delete copy", "Borrar copia") + size(row.deleteBytes)))
+            }
         }
         return out
     }
@@ -278,6 +294,11 @@ enum WorktreeText {
             ("could not check which folders are in use", "no se pudo comprobar qué carpetas están en uso; no se borró nada"),
             ("the folder changed since it was checked", "la carpeta cambió desde que se revisó"),
             ("could not keep the orphan commits", "no se pudieron guardar los commits sin rama"),
+            ("could not save the changes", "no se pudieron guardar los cambios"),
+            ("could not lock the worktree", "no se pudo proteger la copia"),
+            ("could not unlock the worktree", "no se pudo quitar la protección de la copia"),
+            ("moved out of the copy but could not be deleted; Cala tries again on the next scan",
+             "se sacó de la copia pero no se pudo borrar; Cala lo intentará en el próximo análisis"),
             ("refusing to remove the main worktree", "la copia principal del proyecto no se quita"),
             ("not in the worktree list anymore", "git ya no la tiene en su lista"),
             ("another repository inside", "otro proyecto dentro"),
@@ -321,6 +342,7 @@ enum WorktreeText {
             ("unable to read gitdir file", "Git's link file cannot be read", "No se puede leer el archivo de enlace de git"),
             ("invalid gitdir file", "Git's link file is not valid", "El archivo de enlace de git no es válido"),
             ("prunable", "Its folder no longer exists", "Su carpeta ya no existe"),
+            ("in the Trash", "Cala moved it to the Trash", "Cala la movió a la Papelera"),
         ]
         for (git, en, es) in known where reason.hasPrefix(git) { return calendarText(en, es) }
         return reason
@@ -487,7 +509,7 @@ struct WorktreePlan: Equatable {
         if !trash.isEmpty {
             out.append(calendarText("Moved to the Trash (you can get them back from the Trash):",
                                     "Van a la Papelera (puedes recuperarlas desde la Papelera):"))
-            out += trash.map { r in item(r, r.deleteBytes) + " — " + WorktreeText.state(r.node, mainBranch: r.mainBranch) }
+            out += trash.map { r in item(r, r.regenerable.isEmpty ? nil : r.emptyBytes) + " — " + WorktreeText.state(r.node, mainBranch: r.mainBranch) }
         }
         if !others.isEmpty {
             out.append(calendarText("Also emptied:", "También se vacía:"))
@@ -506,6 +528,8 @@ struct WorktreePlan: Equatable {
         if !trash.isEmpty {
             lines.append(calendarText("A copy in the Trash keeps taking space until you empty the Trash.",
                                       "Una copia en la Papelera sigue ocupando espacio hasta que vacíes la Papelera."))
+            lines.append(calendarText("While it is in the Trash its branch stays reserved for it; put it back and it works again.",
+                                      "Mientras esté en la Papelera, su rama sigue reservada para ella; si la recuperas, vuelve a funcionar."))
         }
         return lines
     }
@@ -533,16 +557,24 @@ enum WorktreeRemoval {
 
     static func run(_ plan: WorktreePlan, busyDirs: [String]?, trash: @escaping (String) throws -> String? = moveToTrash,
                     trashLog: URL = trashLogURL) -> Outcome {
+        run(plan, busy: { busyDirs }, trash: trash, trashLog: trashLog)
+    }
+
+    /// `busy` is asked again before each copy: a program opened while earlier copies were handled still counts.
+    static func run(_ plan: WorktreePlan, busy: () -> [String]?, trash: @escaping (String) throws -> String? = moveToTrash,
+                    trashLog: URL = trashLogURL) -> Outcome {
         var out = Outcome()
+        let unknown = calendarText("Cala could not check which folders are in use, so nothing was deleted. Try again.",
+                                   "Cala no pudo comprobar qué carpetas están en uso, así que no se borró nada. Vuelve a intentarlo.")
         // Without the list of open files nothing can be proven idle: nothing is touched.
-        guard let busyDirs else {
-            if !plan.isEmpty {
-                out.problems.append(calendarText("Cala could not check which folders are in use, so nothing was deleted. Try again.",
-                                                 "Cala no pudo comprobar qué carpetas están en uso, así que no se borró nada. Vuelve a intentarlo."))
-            }
-            return out
+        var warned = false
+        func current() -> [String]? {
+            let b = busy()
+            if b == nil && !warned { out.problems.append(unknown); warned = true }
+            return b
         }
         for row in plan.delete {
+            guard let busyDirs = current() else { continue }
             if let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, busyDirs: busyDirs) {
                 out.problems.append(WorktreeText.core(problem))
             } else {
@@ -550,6 +582,7 @@ enum WorktreeRemoval {
             }
         }
         for row in plan.trash {
+            guard let busyDirs = current() else { continue }
             var count = 0
             let recording: (String) throws -> String? = { path in
                 let dest = try trash(path)
@@ -562,6 +595,7 @@ enum WorktreeRemoval {
             if let problem { out.problems.append(WorktreeText.core(problem)) } else { out.removed.append(row.id) }
         }
         for row in plan.empty {
+            guard let busyDirs = current() else { continue }
             let r = WorktreeCleanupCore.emptyRegenerable(row.node, repoRoot: row.repoRoot, busyDirs: busyDirs)
             out.problems += r.problems.map(WorktreeText.core)
             if !r.emptied.isEmpty { out.emptied.append(row.id) }
@@ -672,12 +706,17 @@ enum Cleanup {
         return out
     }
 
-    /// Working folders and open files of this user's running processes (one `lsof` call). nil when they could not be
-    /// read: then every worktree counts as in use (`WorktreeInventory.assumeBusy`), so nothing is offered on a guess.
-    static func busyPaths() -> [String]? {
+    /// Working folders and open files of this user's running processes (one `lsof` call), except Cala's own and those
+    /// of the processes it started (git during a scan, lsof itself). nil when they could not be read: then every
+    /// worktree counts as in use (`WorktreeInventory.assumeBusy`), so nothing is offered on a guess. lsof runs with a
+    /// UTF-8 locale; whatever it still escapes (`\xNN`, `\\`) is decoded by `parseLsof`.
+    static func busyPaths(excludingDescendantsOf root: pid_t? = getpid()) -> [String]? {
         let p = Process(), o = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        p.arguments = ["-w", "-u", String(getuid()), "-Fn"]
+        p.arguments = ["-w", "-u", String(getuid()), "-FpRn"]
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "en_US.UTF-8"
+        p.environment = env
         p.standardOutput = o; p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
         // lsof can stall on an unreachable network volume; a stuck scan must not block the window forever.
@@ -686,18 +725,68 @@ enum Cleanup {
         let data = o.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit(); killer.cancel()
         guard p.terminationReason == .exit, p.terminationStatus == 0 || !data.isEmpty else { return nil }
-        return parseLsof(data)
+        return parseLsof(data, excludingDescendantsOf: root)
     }
 
-    /// The paths of `lsof -Fn` output ("n/…" lines), once each. Sockets, pipes and the like are not paths.
-    static func parseLsof(_ data: Data) -> [String] {
+    /// The paths of `lsof -FpRn` output ("n/…" lines), once each, decoded. Sockets, pipes and the like are not paths.
+    /// `root`: that process and every process below it (by the "R" parent field) are left out.
+    static func parseLsof(_ data: Data, excludingDescendantsOf root: pid_t? = nil) -> [String] {
+        var parent: [pid_t: pid_t] = [:]
+        var byPid: [(pid: pid_t, path: String)] = []
+        var pid: pid_t = 0
+        for line in data.split(separator: UInt8(ascii: "\n")) {
+            guard let field = line.first else { continue }
+            let value = line.dropFirst()
+            switch field {
+            case UInt8(ascii: "p"): pid = pid_t(String(decoding: value, as: UTF8.self)) ?? 0
+            case UInt8(ascii: "R"): parent[pid] = pid_t(String(decoding: value, as: UTF8.self)) ?? 0
+            case UInt8(ascii: "n") where value.first == UInt8(ascii: "/"):
+                var path = decodeLsofName(value)
+                if path.hasSuffix(" (deleted)") { path = String(path.dropLast(10)) }
+                byPid.append((pid, path))
+            default: break
+            }
+        }
+        var excluded = Set<pid_t>()
+        if let root {
+            excluded.insert(root)
+            var grew = true
+            while grew {
+                grew = false
+                for (child, p) in parent where !excluded.contains(child) && excluded.contains(p) { excluded.insert(child); grew = true }
+            }
+        }
         var seen = Set<String>(), out: [String] = []
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") where line.hasPrefix("n/") {
-            var path = String(line.dropFirst())
-            if path.hasSuffix(" (deleted)") { path = String(path.dropLast(10)) }
+        for (p, path) in byPid where !excluded.contains(p) {
             if seen.insert(path).inserted { out.append(path) }
         }
         return out
+    }
+
+    /// lsof writes bytes it does not print as `\xNN` and a backslash as `\\` (also `\n`, `\t`, `\r`, `\b`, `\f`).
+    static func decodeLsofName(_ raw: Data.SubSequence) -> String {
+        let b = Array(raw)
+        var out: [UInt8] = []
+        out.reserveCapacity(b.count)
+        func hex(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 65...70: return c - 55
+            case 97...102: return c - 87
+            default: return nil
+            }
+        }
+        var i = 0
+        while i < b.count {
+            if b[i] == 92, i + 1 < b.count {
+                let n = b[i + 1]
+                if n == 120, i + 3 < b.count, let h = hex(b[i + 2]), let l = hex(b[i + 3]) { out.append(h << 4 | l); i += 4; continue }
+                let simple: [UInt8: UInt8] = [92: 92, 110: 10, 116: 9, 114: 13, 98: 8, 102: 12]
+                if let c = simple[n] { out.append(c); i += 2; continue }
+            }
+            out.append(b[i]); i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     // MARK: Caches
@@ -922,6 +1011,7 @@ final class CleanupModel: ObservableObject {
     /// Off-main: one core scan per repository, at most 4 at a time, rows published as each repository finishes.
     /// Then the sizes of each copy: deleting it, and emptying its dependency and cache folders.
     private func scanRepos(_ repos: [String], id: Int, replacing: Set<String> = [], done: @escaping () -> Void) {
+        let started = Date()
         let busy = Cleanup.busyPaths()
         let logURL = WorktreeRemoval.trashLogURL
         let trashed = WorktreeTrashLog.load(logURL)
@@ -950,8 +1040,9 @@ final class CleanupModel: ObservableObject {
         group.wait()
         // Forget copies whose entry git no longer lists (cleaned, or put back from the Trash).
         let scanned = Set(repos).subtracting(found.problems.map(\.repoRoot))
-        let live = WorktreeInventory.liveTrashRecords(trashed, scannedRepos: scanned, orphans: found.orphans)
-        if live != trashed { try? WorktreeTrashLog.save(live, to: logURL) }
+        try? WorktreeTrashLog.update(logURL) {
+            $0 = WorktreeInventory.liveTrashRecords($0, scannedRepos: scanned, orphans: found.orphans, scanStarted: started)
+        }
         for row in found.rows.sorted(by: { $0.id < $1.id }) {
             let deleteBytes = WorktreeSizing.estimate([row.id])
             let dirs = row.regenerable.map(\.path)
@@ -1056,8 +1147,11 @@ final class CleanupModel: ObservableObject {
         alert.messageText = calendarText("Clean the record of \((o.entry.path as NSString).lastPathComponent)?",
                                          "¿Limpiar el registro de \((o.entry.path as NSString).lastPathComponent)?")
         var lines = [(o.entry.path as NSString).abbreviatingWithTildeInPath,
-                     calendarText("Only git's note about this copy is removed; its folder is already gone.",
-                                  "Solo se quita la nota que guarda git de esta copia; su carpeta ya no existe.")]
+                     o.leftTrash
+                     ? calendarText("Cala moved this copy to the Trash and it is not there anymore. Only git's note about it is removed, which frees its branch.",
+                                    "Cala movió esta copia a la Papelera y ya no está allí. Solo se quita la nota que guarda git de ella, lo que libera su rama.")
+                     : calendarText("Only git's note about this copy is removed; its folder is already gone.",
+                                    "Solo se quita la nota que guarda git de esta copia; su carpeta ya no existe.")]
         if o.entry.orphanCommits > 0 { lines.append(WorktreeText.orphanNote(o.entry.orphanCommits) + ".") }
         alert.informativeText = lines.joined(separator: "\n")
         // Cancel is the default button (Return); cleaning takes a deliberate click.
@@ -1102,7 +1196,8 @@ final class CleanupModel: ObservableObject {
     /// Asks for confirmation (nothing is deleted before), then runs the choices in the background.
     func removeSelected() {
         let plan = worktreePlan, cs = selectedCaches, trash = trashSelected
-        guard !plan.isEmpty || !cs.isEmpty || trash, !working else { return }
+        // Not while a scan runs: what it is about to show may differ from what was chosen.
+        guard !plan.isEmpty || !cs.isEmpty || trash, !working, !scanningWorktrees else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = Self.confirmationTitle(copies: !plan.isEmpty, caches: !cs.isEmpty, trash: trash,
@@ -1134,7 +1229,7 @@ final class CleanupModel: ObservableObject {
             var problems: [String] = []
             var outcome = WorktreeRemoval.Outcome()
             if !plan.isEmpty {
-                outcome = WorktreeRemoval.run(plan, busyDirs: Cleanup.busyPaths())
+                outcome = WorktreeRemoval.run(plan, busy: { Cleanup.busyPaths() })
                 problems += outcome.problems
             }
             for c in cs { if let p = Cleanup.empty(c) { problems.append(c.name + ": " + p) } }
@@ -1257,8 +1352,8 @@ struct CleanupView: View {
                                 orphanRow(o)
                             }
                         }
-                        Text(calendarText("Git still remembers these copies but their folder is gone. Cleaning removes only git's note about them; nothing else is touched. A copy Cala moved to the Trash shows “In the Trash”: put it back from the Trash and it shows up again above.",
-                                          "Git aún recuerda estas copias pero su carpeta ya no existe. Limpiar quita solo la nota que guarda git; no se toca nada más. Una copia que Cala movió a la Papelera dice «En la Papelera»: si la recuperas desde la Papelera, vuelve a aparecer arriba."))
+                        Text(calendarText("Git still remembers these copies but their folder is gone. Cleaning removes only git's note about them; nothing else is touched. A copy Cala moved to the Trash shows “In the Trash” and keeps its branch reserved: put it back from the Trash and it works again above; once you empty the Trash, “Clean” frees the branch.",
+                                          "Git aún recuerda estas copias pero su carpeta ya no existe. Limpiar quita solo la nota que guarda git; no se toca nada más. Una copia que Cala movió a la Papelera dice «En la Papelera» y mantiene su rama reservada: si la recuperas desde la Papelera, vuelve a funcionar arriba; cuando vacíes la Papelera, «Limpiar» libera la rama."))
                             .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     SectionTitle(text: calendarText("Trash", "Papelera"))
@@ -1286,7 +1381,7 @@ struct CleanupView: View {
                        ? tx("Review and free up ≈ \(diskBytes(model.selectedBytes))…", "Revisar y liberar ≈ \(diskBytes(model.selectedBytes))…")
                        : tx("Review and free up space…", "Revisar y liberar espacio…")) { model.removeSelected() }
                     .buttonStyle(.prominentPointer)
-                    .disabled(model.working || (model.worktreePlan.isEmpty && model.selectedCaches.isEmpty && !model.trashSelected))
+                    .disabled(model.working || model.scanningWorktrees || (model.worktreePlan.isEmpty && model.selectedCaches.isEmpty && !model.trashSelected))
             }
             .padding(14)
         }

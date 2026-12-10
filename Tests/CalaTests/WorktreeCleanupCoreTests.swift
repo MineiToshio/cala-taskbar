@@ -1303,6 +1303,9 @@ extension WTCases {
     // C2. A file in a package folder of node_modules newer than the install marker is a hand edit: unique, and the
     // folder is not emptied. Files written after the install in dot folders (.cache) are tool output.
     static func cc2NodeModulesHandEditIsWork() throws {
+        let saved = WorktreeCleanupCore.installSlack
+        WorktreeCleanupCore.installSlack = 0   // the edits below come right after the install
+        defer { WorktreeCleanupCore.installSlack = saved }
         let sb = try WTSandbox()
         try sb.write("package.json", "{\"name\":\"app\"}\n")
         try sb.write("package-lock.json", "{}\n")
@@ -1382,7 +1385,7 @@ extension WTCases {
     }
 
     static let allKinds = [".angular", ".next", ".nox", ".nuxt", ".output", ".parcel-cache", ".pytest_cache", ".ruff_cache",
-                           ".mypy_cache", ".svelte-kit", ".tox", ".turbo", ".vercel/output", "Rust target", "Swift .build",
+                           ".mypy_cache", ".svelte-kit", ".tox", ".turbo/cache", ".vercel/output", "Rust target", "Swift .build",
                            "__pycache__", "node_modules"].sorted()
 
     // D1. Every ecosystem is found and emptied; the copy, its code, its changes and the Vercel project link stay.
@@ -1550,6 +1553,223 @@ extension WTCases {
     }
 }
 
+// MARK: - Second review: the Trash keeps git's state, hand edits by ctime, .turbo, both-phase emptying
+
+extension WTCases {
+    /// git's output, or "<git failed>" (for checks inside `expect`).
+    static func gitOut(_ sb: WTSandbox, _ args: [String], in cwd: String? = nil) -> String {
+        (try? sb.git(args, in: cwd)) ?? "<git failed>"
+    }
+
+    static func listEntry(_ sb: WTSandbox, _ path: String) -> String {
+        let blocks = gitOut(sb, ["worktree", "list", "--porcelain"]).components(separatedBy: "\n\n")
+        return blocks.first { $0.contains("worktree " + path) || $0.contains("worktree " + wtReal(path)) } ?? ""
+    }
+
+    // H1a. Before a copy goes to the Trash its orphan commits and its tracked changes (staged ones too) are kept in
+    // refs/cala-backups and the entry is locked: git's own prune and gc leave its admin folder alone, and a copy put
+    // back from the Trash is a working copy again (Cala lifts its lock on the next scan).
+    static func cc8TrashKeepsGitStateAndRestores() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/keep"
+        try sb.addWorktree(wt, detach: true)
+        try sb.write("lost.txt", "only here\n", in: wt)
+        try sb.commit("orphan work", in: wt)
+        let head = try sb.head(in: wt)
+        try sb.write("Sources/App.swift", "func a() -> Int { 2 } // staged\n", in: wt)
+        try sb.git(["add", "Sources/App.swift"], in: wt)
+        try sb.write("Sources/App.swift", "func a() -> Int { 3 } // working\n", in: wt)
+        try sb.write("notes.txt", "untracked\n", in: wt)
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(node.verdict == .unique, describe(node))
+
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) == nil, "trashed")
+        guard let inTrash = trashed(sb, "keep") else { expect(false, "not in the Trash"); return }
+        let entry = listEntry(sb, wt)
+        expect(entry.contains("locked " + WorktreeCleanupCore.trashLockReason), "the entry is locked by Cala, got \(entry)")
+        let refs = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups"]).split(separator: "\n").map(String.init)
+        expect(refs.contains("refs/cala-backups/keep-" + String(head.prefix(8))), "the orphan commit is kept, got \(refs)")
+        guard let changes = refs.first(where: { $0.hasPrefix("refs/cala-backups/keep-changes-") }) else {
+            expect(false, "the changes are kept in a ref, got \(refs)"); return
+        }
+        expect(gitOut(sb, ["show", changes + "^2:Sources/App.swift"]) == "func a() -> Int { 2 } // staged", "the staged version is kept")
+        expect(gitOut(sb, ["show", changes + ":Sources/App.swift"]) == "func a() -> Int { 3 } // working", "the working version is kept")
+
+        // git's own cleanup, as another tool or a gc would run it, leaves the entry alone.
+        try sb.git(["worktree", "prune", "--expire", "now"])
+        try sb.git(["-c", "gc.worktreePruneExpire=now", "gc", "-q", "--prune=now"])
+        expect(listEntry(sb, wt).contains("locked"), "prune and gc keep the locked entry")
+        expect(wtRun("/usr/bin/git", ["cat-file", "-e", head + "^{commit}"], cwd: sb.repo).status == 0, "the orphan commit survives gc")
+
+        let listed = scan(sb)
+        guard let p = listed.prunable.first(where: { $0.path.hasSuffix("/keep") }) else { expect(false, "entry not listed"); return }
+        expect(p.trashLocked && p.reason == "in the Trash" && !p.onUnmountedVolume, "listed as in the Trash, got \(p)")
+        expect(!listed.roots.contains { $0.path.hasSuffix("/keep") }, "not a row while it is in the Trash")
+
+        // Put back from the Trash: a working copy again, with its staged change, and Cala's lock is lifted.
+        try FileManager.default.moveItem(atPath: inTrash, toPath: wt)
+        guard let back = find(scan(sb), wt) else { expect(false, "the restored copy is not listed"); return }
+        expect(!back.locked && back.verdict == .unique, "restored and unlocked, \(describe(back))")
+        expect(!(listEntry(sb, wt)).contains("locked"), "the lock is gone")
+        expect(gitOut(sb, ["show", ":Sources/App.swift"], in: wt) == "func a() -> Int { 2 } // staged", "its index is intact")
+        expect(text(wt + "/notes.txt") == "untracked\n", "its untracked file is back")
+    }
+
+    // H1b. Once the Trash is emptied the entry can be cleaned: Cala lifts only its own lock and removes git's note,
+    // which frees the branch. A lock with another reason is never lifted.
+    static func cc9CleanAfterTheTrashIsEmptied() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/gone", other = sb.base + "/mine"
+        try sb.addWorktree(wt, branch: "gone-branch")
+        try sb.addWorktree(other, branch: "mine-branch")
+        try sb.write("Sources/New.swift", "let x = 1\n", in: wt)
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) == nil, "trashed")
+        guard let inTrash = trashed(sb, "gone") else { expect(false, "not in the Trash"); return }
+        try FileManager.default.removeItem(atPath: inTrash)   // the user empties the Trash
+        try sb.git(["worktree", "lock", "--reason", "my disk", other])
+        try FileManager.default.removeItem(atPath: other)
+
+        let result = scan(sb)
+        guard let entry = result.prunable.first(where: { $0.path.hasSuffix("/gone") }) else { expect(false, "entry missing"); return }
+        expect(entry.trashLocked, "the entry is Cala's")
+        expect(!result.prunable.contains { $0.path.hasSuffix("/mine") }, "another lock is not offered for cleaning")
+        expect(wtRun("/usr/bin/git", ["worktree", "add", "-q", sb.base + "/again", "gone-branch"], cwd: sb.repo).status != 0,
+               "the branch is reserved while the entry exists")
+        let pruned = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo)
+        expect(pruned[entry.path] == .some(nil), "cleaned, got \(pruned)")
+        expect(listEntry(sb, wt).isEmpty, "git forgot the entry")
+        try sb.git(["worktree", "add", "-q", sb.base + "/again", "gone-branch"])
+        var fake = WorktreePrunable(path: wtReal(sb.base) + "/mine", reason: "in the Trash", adminDir: "", onUnmountedVolume: false)
+        fake.trashLocked = true
+        let refused = WorktreeCleanupCore.prune([fake], repoRoot: sb.repo)
+        expect(refused[fake.path] != .some(nil), "a lock with another reason is never lifted, got \(refused)")
+        expect(listEntry(sb, other).contains("locked my disk"), "that lock stays")
+    }
+
+    // M3. node_modules hand edits are seen by the status change time too (cp -p, touch -t), inside pnpm's .pnpm store
+    // and in .pnpm_patches; a status change from a hard link another project made is not an edit.
+    static func cc10NodeModulesCtimeAndPnpm() throws {
+        let saved = WorktreeCleanupCore.installSlack
+        WorktreeCleanupCore.installSlack = 0
+        defer { WorktreeCleanupCore.installSlack = saved }
+        let sb = try WTSandbox()
+        try sb.write("package.json", "{\"name\":\"app\"}\n")
+        try sb.write("pnpm-lock.yaml", "lockfileVersion: 9\n")
+        try sb.commit("pnpm project")
+        func pnpmInstall(_ wt: String) throws {
+            try sb.write("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/index.js", "module.exports = 1\n", in: wt)
+            try sb.write("node_modules/.pnpm/lock.yaml", "x\n", in: wt)
+            try FileManager.default.createSymbolicLink(atPath: wt + "/node_modules/pkg", withDestinationPath: ".pnpm/pkg@1.0.0/node_modules/pkg")
+            try sb.write("node_modules/.modules.yaml", "layoutVersion: 5\n", in: wt)
+        }
+        let names = ["clean", "backdated", "store", "patches", "linked"]
+        for n in names { try sb.addWorktree(sb.base + "/" + n, branch: n); try pnpmInstall(sb.base + "/" + n) }
+        // Copied back with its old date: only the status change time tells.
+        try sb.write("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/index.js", "module.exports = 2\n", in: sb.base + "/backdated")
+        try setModified(sb.base + "/backdated/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/index.js", secondsAgo: 30 * 86400)
+        try sb.write("node_modules/pkg/index.js", "module.exports = 3 // through the symlink, into the store\n", in: sb.base + "/store")
+        try sb.write("node_modules/.pnpm_patches/pkg@1.0.0.patch", "--- a\n+++ b\n", in: sb.base + "/patches")
+        // Another project's install links the same file: its status changes, its content does not.
+        try FileManager.default.linkItem(atPath: sb.base + "/linked/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/index.js",
+                                         toPath: sb.base + "/other-project-index.js")
+        let result = scan(sb)
+        for n in names {
+            guard let node = find(result, sb.base + "/" + n) else { expect(false, "missing \(n)"); continue }
+            let edited = ["backdated", "store", "patches"].contains(n)
+            expect(change(node, "node_modules/")?.kind == (edited ? .unique : .generated), "\(n): \(describe(node))")
+            expect(node.regenerable.isEmpty == edited, "\(n): emptied only when not edited, got \(node.regenerable)")
+        }
+    }
+
+    // M4. Turborepo: only `.turbo/cache` is emptied; `.turbo/config.json` (the remote cache link) is work and stays,
+    // logs and run state regenerate.
+    static func cc11TurboKeepsItsConfig() throws {
+        let sb = try WTSandbox()
+        try sb.write(".gitignore", ".turbo/\n")
+        try sb.write("turbo.json", "{}\n")
+        try sb.commit("turbo")
+        let wt = sb.base + "/t"
+        try sb.addWorktree(wt, branch: "t")
+        try sb.write(".turbo/cache/abc.tar.zst", "cached\n", in: wt)
+        try sb.write(".turbo/runs/run.json", "{}\n", in: wt)
+        try sb.write(".turbo/turbo-build.log", "built\n", in: wt)
+        try sb.write(".turbo/config.json", "{\"teamId\":\"team_x\"}\n", in: wt)
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(regenerableKinds(node) == [".turbo/cache"], "only the cache is emptied, got \(node.regenerable)")
+        expect(change(node, ".turbo/config.json")?.kind == .unique, "the config is work, \(describe(node))")
+        expect(change(node, ".turbo/turbo-build.log")?.kind == .generated, "logs regenerate, \(describe(node))")
+        expect(change(node, ".turbo/cache/")?.kind == .generated && change(node, ".turbo/runs/")?.kind == .generated, describe(node))
+        let r = WorktreeCleanupCore.emptyRegenerable(node, repoRoot: sb.repo, busyDirs: [])
+        expect(r.problems.isEmpty && !wtExists(wt + "/.turbo/cache"), "the cache is emptied, got \(r)")
+        expect(text(wt + "/.turbo/config.json") == "{\"teamId\":\"team_x\"}\n", "the config stays")
+    }
+
+    // M5. Every folder emptying finds is also generated for the classification: both always agree.
+    static func cc12EveryEmptiedKindIsGenerated() throws {
+        let sb = try WTSandbox()
+        try everyEcosystem(sb)
+        let wt = sb.base + "/eco"
+        try sb.addWorktree(wt, branch: "eco")
+        try fillEveryEcosystem(sb, in: wt)
+        guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
+        expect(regenerableKinds(node) == allKinds, "fixture: every kind, got \(regenerableKinds(node))")
+        for dir in node.regenerable {
+            guard let rel = WorktreeCleanupCore.relative(dir.path, to: node.path) else { continue }
+            expect(WorktreeCleanupCore.isGenerated(rel + "/", status: "!!", isDir: true), "\(rel) is generated")
+            let inside = node.changes.filter { ($0.path.hasSuffix("/") ? String($0.path.dropLast()) : $0.path).hasPrefix(rel) }
+            expect(!inside.isEmpty && inside.allSatisfy { $0.kind == .generated }, "\(rel): \(inside.map { "\($0.path)=\($0.kind)" })")
+        }
+    }
+
+    // M7. Every folder of the copy leaves it before any is deleted.
+    static func cc13AllFoldersLeaveBeforeDeleting() throws {
+        let sb = try WTSandbox()
+        try everyEcosystem(sb)
+        let wt = sb.base + "/two"
+        try sb.addWorktree(wt, branch: "two")
+        try fillEveryEcosystem(sb, in: wt)
+        guard let node = find(scan(sb), wt), let staging = WorktreeCleanupCore.stagingRoot(worktree: wtReal(wt)) else {
+            expect(false, "missing"); return
+        }
+        var seen: [Int] = []
+        WorktreeCleanupCore.beforeEmptyHook = { _ in
+            seen.append(((try? FileManager.default.contentsOfDirectory(atPath: staging)) ?? []).count)
+        }
+        defer { WorktreeCleanupCore.beforeEmptyHook = nil }
+        let r = WorktreeCleanupCore.emptyRegenerable(node, repoRoot: sb.repo, busyDirs: [])
+        expect(r.problems.isEmpty && r.emptied.count == allKinds.count, "all emptied, got \(r)")
+        expect(seen == Array(0..<allKinds.count), "each folder waits in staging until all have left, got \(seen)")
+    }
+
+    // M8. Editing a file moves none of git's files: the newest changed file counts as activity.
+    static func cc14EditedFileIsActivity() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/w"
+        try sb.addWorktree(wt, branch: "w")
+        try sb.write("Sources/Draft.swift", "let draft = 1\n", in: wt)
+        let future = Date().addingTimeInterval(3600)
+        try FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: wt + "/Sources/Draft.swift")
+        guard let node = find(scan(sb), wt), let activity = node.lastActivity else { expect(false, "no activity"); return }
+        expect(activity.timeIntervalSince(future) > -1, "the edited file is the newest activity, got \(activity)")
+    }
+
+    // Low: what an emptying left and could not delete is reported, not dropped silently.
+    static func cc15StagingLeftoversAreReported() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/w"
+        try sb.addWorktree(wt, branch: "w")
+        let staging = try adminDir(sb, wt) + "/" + WorktreeCleanupCore.stagingName
+        try sb.write("x/locked.bin", "cannot go\n", in: staging)
+        expect(chflags(staging + "/x/locked.bin", UInt32(UF_IMMUTABLE)) == 0, "fixture: immutable file")
+        defer { _ = chflags(staging + "/x/locked.bin", 0) }
+        let result = scan(sb)
+        expect(result.stagingLeft.count == 1 && result.stagingLeft[0].hasPrefix(staging), "reported, got \(result.stagingLeft)")
+        _ = chflags(staging + "/x/locked.bin", 0)
+        expect(scan(sb).stagingLeft.isEmpty && !wtExists(staging), "deleted on the next scan")
+    }
+}
+
 // MARK: - XCTest
 
 final class WorktreeCleanupCoreTests: XCTestCase {
@@ -1615,4 +1835,14 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testEmptyingChecksAgainRightBeforeActing() throws { try WTCases.cc5EmptyingChecksAgain() }
     func testStagingLeftoversAreCleanedAndFallbackDeletesInPlace() throws { try WTCases.cc6StagingLeftoversAndFallback() }
     func testOpenFilesMakeItBusyAndActivityIsRead() throws { try WTCases.cc7OpenFilesAndActivity() }
+
+    // Second review.
+    func testTrashKeepsGitStateLockedAndARestoredCopyWorks() throws { try WTCases.cc8TrashKeepsGitStateAndRestores() }
+    func testCleanAfterTheTrashIsEmptiedLiftsOnlyCalasLock() throws { try WTCases.cc9CleanAfterTheTrashIsEmptied() }
+    func testNodeModulesEditsByCtimeInPnpmStoreAndPatches() throws { try WTCases.cc10NodeModulesCtimeAndPnpm() }
+    func testTurboOnlyCacheIsEmptiedConfigStays() throws { try WTCases.cc11TurboKeepsItsConfig() }
+    func testEveryEmptiedKindIsGenerated() throws { try WTCases.cc12EveryEmptiedKindIsGenerated() }
+    func testAllFoldersLeaveTheCopyBeforeAnyIsDeleted() throws { try WTCases.cc13AllFoldersLeaveBeforeDeleting() }
+    func testEditedFileCountsAsActivity() throws { try WTCases.cc14EditedFileIsActivity() }
+    func testStagingLeftoversAreReported() throws { try WTCases.cc15StagingLeftoversAreReported() }
 }

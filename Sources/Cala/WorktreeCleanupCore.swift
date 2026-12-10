@@ -124,6 +124,9 @@ struct WorktreePrunable: Equatable {
     var head: String = ""
     /// Commits only this entry keeps (detached HEAD or its HEAD reflog). Pruning saves them in refs/cala-backups first.
     var orphanCommits: Int = 0
+    /// Cala moved its folder to the Trash and locked the entry (`trashLockReason`) so no prune or gc of git can drop
+    /// what it references while the copy can still be put back. Cleaning it unlocks it first.
+    var trashLocked = false
 }
 
 struct WorktreeRepoScan: Equatable {
@@ -133,6 +136,8 @@ struct WorktreeRepoScan: Equatable {
     var prunable: [WorktreePrunable]
     /// Set when the repository itself could not be read (then roots and prunable are empty).
     var error: String? = nil
+    /// Staging folders of an interrupted emptying that could not be deleted (with the reason); retried on every scan.
+    var stagingLeft: [String] = []
 }
 
 struct WorktreeCleanupError: LocalizedError {
@@ -208,19 +213,27 @@ enum WorktreeGit {
 enum WorktreeCleanupCore {
     /// Lane configuration: files each parallel lane rewrites (ports, server env). Losing them loses nothing.
     static let laneConfigPaths: [String] = [".claude/launch.json", "e2e/server-env.json"]
+    /// Reason of the lock Cala puts on a copy it moves to the Trash. Only a lock with exactly this reason is ever
+    /// lifted by Cala: when the folder is back in its place, or when the user cleans the entry after emptying the Trash.
+    static let trashLockReason = "Cala: en la Papelera"
 
     /// Ignored folders that only build tools write: generated wherever they appear in the path. `.wrangler` is not
     /// one: it keeps a local database's state.
+    /// Every folder "Vaciar dependencias y cachés" empties is generated here too, so both always agree. `.turbo` is
+    /// not (its `config.json` links the repository to a remote cache): only its cache, logs and run state are.
     static let generatedComponents: Set<String> = [
-        "node_modules", ".next", ".nuxt", ".turbo", ".build", "DerivedData", ".swiftpm", "__pycache__", ".pytest_cache",
-        ".venv", ".gradle", ".parcel-cache", ".wxt", ".output", ".svelte-kit", ".angular",
-        "playwright-report", "test-results",
+        "node_modules", ".next", ".nuxt", ".build", "DerivedData", ".swiftpm", "__pycache__", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".venv", ".gradle", ".parcel-cache", ".wxt", ".output",
+        ".svelte-kit", ".angular", "playwright-report", "test-results",
     ]
     /// Names people also give their own folders: generated only when git reports that ignored folder itself. `build`
     /// and `.cache` are not: they hold signed apps, disk images and downloaded files that are not rebuilt.
     static let ambiguousGeneratedComponents: Set<String> = ["out", "dist", "target", "coverage", "venv"]
-    /// Two-component generated folders: `.vercel/output`, `.pandacorp/run`.
-    static let generatedPairs: [(String, String)] = [(".vercel", "output"), (".pandacorp", "run")]
+    /// Two-component generated folders: `.vercel/output`, `.pandacorp/run`, Turborepo's cache and run state.
+    static let generatedPairs: [(String, String)] = [
+        (".vercel", "output"), (".pandacorp", "run"),
+        (".turbo", "cache"), (".turbo", "cookies"), (".turbo", "daemon"), (".turbo", "runs"),
+    ]
     /// Ignored files that are always rebuilt (plus `*.tsbuildinfo`).
     static let generatedFileNames: Set<String> = [".DS_Store", "next-env.d.ts"]
     /// Dependency caches the search for other repositories does not walk: package managers keep git checkouts there.
@@ -247,19 +260,31 @@ enum WorktreeCleanupCore {
     /// `only`: scan just that worktree and its inner worktrees (removal and emptying check the current state of the
     /// group they touch, not the whole repository). Prunable entries are only listed by a full scan.
     private static func scan(repoRoot: String, busyDirs: [String]?, only: String?) -> WorktreeRepoScan {
-        let ctx: RepoContext
+        var ctx: RepoContext
         switch RepoContext.load(repoRoot) {
         case .failure(let e): return WorktreeRepoScan(repoRoot: realPath(repoRoot), mainBranch: "main", roots: [], prunable: [], error: e.message)
         case .success(let c): ctx = c
         }
-        if only == nil { clearStaging(commonDir: ctx.commonDir) }
+        var stagingLeft: [String] = []
+        if only == nil {
+            stagingLeft = clearStaging(commonDir: ctx.commonDir)
+            // A copy put back from the Trash is in its place again: Cala's lock has done its job.
+            let restored = ctx.entries.dropFirst().filter { $0.locked && $0.lockReason == trashLockReason && isDirectory($0.path) }
+            if !restored.isEmpty {
+                for e in restored { _ = WorktreeGit.run(["worktree", "unlock", e.path], cwd: ctx.mainPath, timeout: 30) }
+                if case .success(let again) = RepoContext.load(repoRoot) { ctx = again }
+            }
+        }
         let busy = busyDirs.map { $0.map { realPath($0) } }
         let linked = ctx.entries.dropFirst().filter { !$0.bare }
-        let live = linked.filter { $0.prunable == nil }
+        let live = linked.filter { $0.prunable == nil && !isTrashLocked($0) }
         let prunable: [WorktreePrunable] = only != nil ? [] : linked.compactMap { e in
-            guard let reason = e.prunable else { return nil }
+            let trashLocked = isTrashLocked(e)
+            guard let reason = trashLocked ? "in the Trash" : e.prunable else { return nil }
             let admin = ctx.adminDir(for: e.path) ?? ""
-            var p = WorktreePrunable(path: e.path, reason: reason, adminDir: admin, onUnmountedVolume: onUnmountedVolume(e.path))
+            var p = WorktreePrunable(path: e.path, reason: reason, adminDir: admin,
+                                     onUnmountedVolume: trashLocked ? volumeMissing(e.path) : onUnmountedVolume(e.path))
+            p.trashLocked = trashLocked
             p.head = e.head
             if !admin.isEmpty, let log = ctx.reflog(gitDir: admin),
                let o = ctx.orphans(head: e.head, detached: e.branch == nil, reflog: log) { p.orphanCommits = o.count }
@@ -286,7 +311,14 @@ enum WorktreeCleanupCore {
         let roots = tops.sorted { $0.path < $1.path }.map { e in
             build(e, parentBranch: parents[e.path].flatMap { q in live.first { $0.path == q }?.branch })
         }
-        return WorktreeRepoScan(repoRoot: ctx.mainPath, mainBranch: ctx.mainBranch, roots: roots, prunable: prunable)
+        var result = WorktreeRepoScan(repoRoot: ctx.mainPath, mainBranch: ctx.mainBranch, roots: roots, prunable: prunable)
+        result.stagingLeft = stagingLeft
+        return result
+    }
+
+    /// An entry Cala locked when it moved the folder to the Trash, and whose folder is still not in its place.
+    private static func isTrashLocked(_ e: WorktreeListEntry) -> Bool {
+        e.locked && e.lockReason == trashLockReason && !isDirectory(e.path)
     }
 
     private static func evaluate(_ e: WorktreeListEntry, children: [WorktreeNode], parentBranch: String?,
@@ -306,7 +338,10 @@ enum WorktreeCleanupCore {
             }
             let activity = recentActivity(wt: e.path, admin: ctx.adminDir(for: e.path))
             node.lastCommit = activity.commit
-            node.lastActivity = activity.newest
+            // Editing a file moves none of git's files: the newest changed or new file counts too.
+            let edited = node.changes.filter { $0.kind != .generated && !$0.path.hasSuffix("/") && $0.status != "D" }
+                .compactMap { modificationTime(e.path + "/" + $0.path) }.max().map { Date(timeIntervalSince1970: $0) }
+            node.lastActivity = [activity.newest, edited].compactMap { $0 }.max()
             switch foreignNested(in: e.path, childPaths: children.map(\.path)) {
             case .none: break
             case .foreign(let p): foreign = p
@@ -580,6 +615,8 @@ enum WorktreeCleanupCore {
         }
         if isDir && gitEntry && ambiguousGeneratedComponents.contains(last) { return true }
         if !isDir && (generatedFileNames.contains(last) || last.hasSuffix(".tsbuildinfo")) { return true }
+        // Turborepo's task logs (`.turbo/turbo-build.log`).
+        if !isDir && folders.last == ".turbo" && last.hasSuffix(".log") { return true }
         return false
     }
 
@@ -924,10 +961,15 @@ enum WorktreeCleanupCore {
             if let why = removalBlocker(now.verdict, trashing: trash != nil) { return name + ": " + why }
             guard lossSignature(now, withDescendants: false).isSubset(of: lossSignature(was, withDescendants: false)) else { return changedHere }
             if now.verdict.hasUniqueWork, let trash {
+                // What git alone keeps is saved in refs first, then the entry is locked so no prune or gc drops its
+                // admin folder (index, HEAD, reflog) while the copy is in the Trash.
+                if let why = protectForTrash(now, repo: fresh.repoRoot) { return name + ": " + why }
                 // Only what regenerates is deleted; the rest of the folder, work included, goes to the Trash.
-                let staging = stagingRoot(worktree: p)
-                for dir in now.regenerable { _ = discard(dir, worktree: p, stagingRoot: staging) }
-                do { _ = try trash(p) } catch { return name + ": " + tagFile + error.localizedDescription }
+                _ = discardAll(now.regenerable, worktree: p, stagingRoot: stagingRoot(worktree: p))
+                do { _ = try trash(p) } catch {
+                    _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
+                    return name + ": " + tagFile + error.localizedDescription
+                }
                 continue
             }
             let force = needsForce(now)
@@ -936,6 +978,29 @@ enum WorktreeCleanupCore {
                 return (p as NSString).lastPathComponent + ": " + gitMessage(r.err, or: "git worktree remove failed")
             }
         }
+        return nil
+    }
+
+    /// Before a copy goes to the Trash: its orphan commits and its tracked changes, staged ones included (`git stash
+    /// create`, which touches neither the worktree nor the stash list), are kept under refs/cala-backups, and the
+    /// entry is locked with `trashLockReason`. nil = done.
+    static func protectForTrash(_ node: WorktreeNode, repo: String) -> String? {
+        let name = (node.path as NSString).lastPathComponent
+        if node.orphanCommits > 0, case .failure(let e) = keepOrphans(name: name, head: node.head, tips: node.orphanTips, repo: repo) {
+            return e.message
+        }
+        if !node.head.isEmpty {
+            let st = WorktreeGit.run(["stash", "create"], cwd: node.path, timeout: 300)
+            guard st.status == 0 else { return gitMessage(st.err, or: "could not save the changes") }
+            let sha = st.out.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sha.isEmpty {
+                let ref = "refs/cala-backups/" + refSafe(name) + "-changes-" + String(sha.prefix(8))
+                let r = WorktreeGit.run(["update-ref", ref, sha], cwd: repo)
+                guard r.status == 0 else { return gitMessage(r.err, or: "could not save the changes") }
+            }
+        }
+        let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, node.path], cwd: repo, timeout: 30)
+        guard lock.status == 0 else { return gitMessage(lock.err, or: "could not lock the worktree") }
         return nil
     }
 
@@ -970,7 +1035,8 @@ enum WorktreeCleanupCore {
     static let pythonProjectFiles = ["pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini", "mypy.ini",
                                      "ruff.toml", ".ruff.toml", "requirements.txt"]
     /// Seconds a file in `node_modules` may be newer than the install marker and still count as part of the install.
-    static let installSlack: TimeInterval = 2
+    /// A variable only so tests can check edits made right after an install without waiting.
+    static var installSlack: TimeInterval = 2
 
     /// What a walk of a folder found: a git checkout inside, a folder it could not read and, for `node_modules`, its
     /// install marker and whether a package file was changed after the install.
@@ -981,15 +1047,21 @@ enum WorktreeCleanupCore {
         var handEdited = false
     }
 
-    /// Walks `dir` without following symlinks. For `node_modules`: a file inside a package folder (not a dot folder
-    /// such as `.pnpm`, `.cache` or `.bin`) newer than the install marker means someone edited the install by hand.
-    /// Without a marker nothing can be compared, so nothing counts as edited (and the folder is not emptied).
+    /// Walks `dir` without following symlinks. For `node_modules`: a file in a package folder changed after the install
+    /// marker was written means someone edited the install by hand. Package folders are the ones not starting with a
+    /// dot, plus pnpm's `.pnpm/<package>/…` (where pnpm keeps the real files) and `.pnpm_patches`; other dot folders
+    /// (`.cache`, `.bin`, `.vite`) are tool output. "Changed" is the modification time or the status change time
+    /// (`ctime`, which `cp -p`, `touch -t` or an unpacked archive cannot set back); a status change alone is ignored on
+    /// a file with other hard links, because pnpm and Yarn link the same file into other projects. An edit made before
+    /// a later reinstall cannot be told from the install. Without a marker nothing can be compared, so nothing counts
+    /// as edited (and the folder is not emptied).
     static func inspectTree(_ dir: String, nodeModules: Bool) -> TreeInfo {
         var info = TreeInfo()
         var markerTime: TimeInterval?
         if nodeModules, let m = nodeModulesMarkers.map({ dir + "/" + $0 }).first(where: isRegularFile) {
             info.marker = m
-            markerTime = modificationTime(m)
+            var st = stat()
+            if lstat(m, &st) == 0 { markerTime = max(seconds(st.st_mtimespec), seconds(st.st_ctimespec)) }
         }
         walk(dir, noStat: markerTime == nil) { path, ftsInfo, st in
             if info.hasGit && (markerTime == nil || info.handEdited) { return false }
@@ -998,14 +1070,26 @@ enum WorktreeCleanupCore {
             let comps = rel.split(separator: "/")
             if comps.last == ".git" { info.hasGit = true; return false }
             if ftsInfo == FTS_D { return true }
-            if let markerTime, !info.handEdited, ftsInfo == FTS_F, comps.count >= 2, !comps[0].hasPrefix("."), let st {
-                let t = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9
-                if t > markerTime + installSlack { info.handEdited = true }
+            if let markerTime, !info.handEdited, ftsInfo == FTS_F, let st, path != info.marker, isPackageFile(comps) {
+                let limit = markerTime + installSlack
+                if seconds(st.st_mtimespec) > limit || (seconds(st.st_ctimespec) > limit && st.st_nlink <= 1) {
+                    info.handEdited = true
+                }
             }
             return false
         }
         return info
     }
+
+    /// A file of an installed package inside node_modules (relative path components), not tool output.
+    private static func isPackageFile(_ comps: [Substring]) -> Bool {
+        guard let top = comps.first else { return false }
+        if top == ".pnpm" { return comps.count >= 3 }
+        if top == ".pnpm_patches" { return comps.count >= 2 }
+        return !top.hasPrefix(".") && comps.count >= 2
+    }
+
+    private static func seconds(_ t: timespec) -> TimeInterval { TimeInterval(t.tv_sec) + TimeInterval(t.tv_nsec) / 1e9 }
 
     /// "a/node_modules" for "a/node_modules/" or "a/node_modules/x/y.js": the outermost node_modules of a path.
     static func nodeModulesRoot(_ path: String) -> String? {
@@ -1016,7 +1100,7 @@ enum WorktreeCleanupCore {
 
     /// Ignored folders git reports itself (`!! dir/`) that an install or a build recreates, each next to the tracked
     /// file that recreates it: `node_modules` (package.json, a lockfile here or above, the install marker, not edited
-    /// by hand), `.next`, `.nuxt`, `.output`, `.svelte-kit`, `.angular`, `.turbo`, `.parcel-cache`, `.vercel/output`
+    /// by hand), `.next`, `.nuxt`, `.output`, `.svelte-kit`, `.angular`, `.turbo/cache`, `.parcel-cache`, `.vercel/output`
     /// (their tool's config or dependency), SwiftPM's `.build` (Package.swift, CACHEDIR.TAG), Cargo's `target`
     /// (Cargo.toml, CACHEDIR.TAG) and Python caches. Each must be a real folder (no symlink on the way), hold no inner
     /// worktree and no git checkout, and be fully readable. Never `.venv`, `build`, `dist`, `out`, `.cache`, `.wrangler`,
@@ -1054,7 +1138,15 @@ enum WorktreeCleanupCore {
             case ".output": ok = tool(configs("nuxt.config", js) + configs("nitro.config", js), deps: ["nuxt", "nitropack", "nitro"])
             case ".svelte-kit": ok = tool(configs("svelte.config", js), deps: ["@sveltejs/kit"])
             case ".angular": ok = tool(["angular.json"], deps: ["@angular/cli", "@angular/core"])
-            case ".turbo": ok = tool(["turbo.json"], deps: ["turbo"])
+            case ".turbo", "cache":
+                // Only Turborepo's cache: `.turbo/config.json` links the repository to a remote cache and stays.
+                let turbo = name == ".turbo" ? rel : parent
+                guard (turbo as NSString).lastPathComponent == ".turbo" else { continue }
+                target = turbo + "/cache"; kind = ".turbo/cache"
+                let root = (turbo as NSString).deletingLastPathComponent
+                let json = root.isEmpty ? "turbo.json" : root + "/turbo.json"
+                ok = tracked.contains(json) || dependsOn(wt: wt, packageJSON: root.isEmpty ? "package.json" : root + "/package.json",
+                                                        tracked: tracked, any: ["turbo"])
             case ".parcel-cache": ok = tool([".parcelrc"], deps: ["parcel"])
             case ".vercel", "output":
                 // `.vercel/` ignored whole (it also holds the project link, which stays) or `.vercel/output/` itself.
@@ -1082,6 +1174,7 @@ enum WorktreeCleanupCore {
                 let info = inspectTree(wt + "/" + target, nodeModules: false)
                 guard !info.hasGit, !info.unreadable else { continue }
             }
+            guard !out.contains(where: { $0.path == wt + "/" + target }) else { continue }
             out.append(WorktreeRegenerableDir(path: wt + "/" + target, kind: kind, marker: marker))
         }
         return out
@@ -1129,44 +1222,118 @@ enum WorktreeCleanupCore {
         return dir + "/" + stagingName
     }
 
-    /// Deletes what an emptying left in the staging folders (Cala quit or failed halfway).
-    static func clearStaging(commonDir: String) {
+    /// Deletes what an emptying left in the staging folders (Cala quit or failed halfway). Returns the ones that could
+    /// not be deleted, with the reason.
+    @discardableResult
+    static func clearStaging(commonDir: String) -> [String] {
         let base = commonDir + "/worktrees"
+        var left: [String] = []
         for id in (try? FileManager.default.contentsOfDirectory(atPath: base)) ?? [] {
-            let staging = base + "/" + id + "/" + stagingName
-            if isRealDirectory(staging) { try? FileManager.default.removeItem(atPath: staging) }
+            let admin = base + "/" + id
+            guard isRealDirectory(admin + "/" + stagingName) else { continue }
+            let fd = open(admin, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { left.append(admin + "/" + stagingName + ": " + errnoText()); continue }
+            defer { close(fd) }
+            if let e = removeTree(at: fd, stagingName) { left.append(admin + "/" + stagingName + ": " + e) }
         }
+        return left
     }
 
     /// Hook for tests: runs right before each folder is emptied, after the last check.
     static var beforeEmptyHook: ((String) -> Void)?
 
-    /// Deletes one regenerable folder. It is moved in one step into the staging folder (so the worktree never holds
-    /// half of it) and deleted there; symlinks inside are removed, never followed. If it cannot be moved (another
-    /// disk), the install marker goes first and the folder is deleted in place. Never runs an install.
-    static func discard(_ dir: WorktreeRegenerableDir, worktree: String, stagingRoot: String?) -> String? {
-        guard let rel = relative(dir.path, to: worktree), realDirectoryChain(wt: worktree, rel: rel) else {
-            return "the folder changed since it was checked"
-        }
-        let fm = FileManager.default
+    /// A folder taken out of the worktree, or one that has to be deleted where it is.
+    enum Staged {
+        /// Renamed into the staging folder under this name.
+        case moved(stagingRoot: String, name: String)
+        /// Could not be moved (another disk): its install marker is already gone, the folder is deleted in place.
+        case inPlace(WorktreeRegenerableDir, worktree: String)
+    }
+
+    /// Step one of emptying a folder: opens every folder on the way without following symlinks (so a folder swapped
+    /// for a symlink after the check is refused, or only the symlink itself is moved), then renames it in one step into
+    /// the staging folder. If that is not possible, its install marker is deleted, so a half-deleted folder is never
+    /// taken for a complete install.
+    static func stage(_ dir: WorktreeRegenerableDir, worktree: String, stagingRoot: String?) -> Result<Staged, WorktreeCleanupError> {
+        let changed = WorktreeCleanupError(message: "the folder changed since it was checked")
+        guard let rel = relative(dir.path, to: worktree), realDirectoryChain(wt: worktree, rel: rel) else { return .failure(changed) }
+        let comps = rel.split(separator: "/").map(String.init)
+        guard let name = comps.last else { return .failure(changed) }
+        let parent = openNoFollow(worktree, comps.dropLast())
+        guard parent >= 0 else { return .failure(changed) }
+        defer { close(parent) }
+        var st = stat()
+        guard fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return .failure(changed) }
         if let stagingRoot {
-            try? fm.createDirectory(atPath: stagingRoot, withIntermediateDirectories: false)
-            let target = stagingRoot + "/" + UUID().uuidString
-            if isRealDirectory(stagingRoot), rename(dir.path, target) == 0 {
-                // A failure here only leaves it for the next scan's cleanup: it is out of the worktree already.
-                try? fm.removeItem(atPath: target)
-                return nil
+            _ = mkdir(stagingRoot, 0o700)
+            let target = open(stagingRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if target >= 0 {
+                defer { close(target) }
+                let staged = UUID().uuidString
+                if renameat(parent, name, target, staged) == 0 { return .success(.moved(stagingRoot: stagingRoot, name: staged)) }
             }
         }
-        if let m = dir.marker, isRegularFile(m) { unlink(m) }
-        do { try fm.removeItem(atPath: dir.path) } catch { return tagFile + error.localizedDescription }
-        return nil
+        if let marker = dir.marker, (marker as NSString).deletingLastPathComponent == dir.path {
+            let inside = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard inside >= 0 else { return .failure(changed) }
+            defer { close(inside) }
+            if unlinkat(inside, (marker as NSString).lastPathComponent, 0) != 0 && errno != ENOENT {
+                return .failure(WorktreeCleanupError(message: tagFile + errnoText()))
+            }
+        }
+        return .success(.inPlace(dir, worktree: worktree))
+    }
+
+    /// Step two: deletes a staged folder, never following a symlink. A folder already out of the worktree that cannot
+    /// be fully deleted is reported; the next scan tries again.
+    static func finish(_ staged: Staged) -> String? {
+        let leftover = "moved out of the copy but could not be deleted; Cala tries again on the next scan"
+        switch staged {
+        case .moved(let root, let name):
+            let fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return leftover + " (" + errnoText() + ")" }
+            defer { close(fd) }
+            return removeTree(at: fd, name).map { leftover + " (" + $0 + ")" }
+        case .inPlace(let dir, let worktree):
+            let changed = "the folder changed since it was checked"
+            guard let rel = relative(dir.path, to: worktree) else { return changed }
+            let comps = rel.split(separator: "/").map(String.init)
+            guard let name = comps.last else { return changed }
+            let parent = openNoFollow(worktree, comps.dropLast())
+            guard parent >= 0 else { return changed }
+            defer { close(parent) }
+            return removeTree(at: parent, name).map { tagFile + $0 }
+        }
+    }
+
+    /// Deletes one regenerable folder now (both steps). Never runs an install.
+    static func discard(_ dir: WorktreeRegenerableDir, worktree: String, stagingRoot: String?) -> String? {
+        switch stage(dir, worktree: worktree, stagingRoot: stagingRoot) {
+        case .failure(let e): return e.message
+        case .success(let staged): return finish(staged)
+        }
+    }
+
+    /// Takes every folder out first, then deletes them: a copy is never left with some folders emptied and others
+    /// still being deleted. Returns the problems by folder path.
+    @discardableResult
+    static func discardAll(_ dirs: [WorktreeRegenerableDir], worktree: String, stagingRoot: String?) -> [String: String] {
+        var staged: [(String, Staged)] = [], problems: [String: String] = [:]
+        for dir in dirs {
+            beforeEmptyHook?(dir.path)
+            switch stage(dir, worktree: worktree, stagingRoot: stagingRoot) {
+            case .failure(let e): problems[dir.path] = e.message
+            case .success(let s): staged.append((dir.path, s))
+            }
+        }
+        for (path, s) in staged { if let e = finish(s) { problems[path] = e } }
+        return problems
     }
 
     /// Empties the dependency and cache folders of the node and its inner worktrees, after checking that group again:
     /// same HEAD, branch and inner worktrees, nothing locked, in use, with another project inside or unreadable, and
-    /// each folder still found by the same rules. The worktrees, their code and their changes stay. Returns the folders
-    /// emptied and what stopped the rest.
+    /// each folder still found by the same rules. Every folder is taken out of the copy before any is deleted. The
+    /// worktrees, their code and their changes stay. Returns the folders emptied and what stopped the rest.
     static func emptyRegenerable(_ node: WorktreeNode, repoRoot: String, busyDirs: [String]?) -> (emptied: [String], problems: [String]) {
         guard let busyDirs else { return ([], [node.name + ": could not check which folders are in use"]) }
         let fresh = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: node.path)
@@ -1182,24 +1349,80 @@ enum WorktreeCleanupCore {
         }
         let group = [current] + descendants(current)
         let now = Dictionary(group.flatMap(\.regenerable).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-        var emptied: [String] = [], problems: [String] = []
-        var staging: [String: String?] = [:]
+        var problems: [String] = []
+        // Every planned folder is checked against the fresh scan before anything moves.
+        var byOwner: [String: [WorktreeRegenerableDir]] = [:]
         for planned in ([node] + descendants(node)).flatMap(\.regenerable) {
             let rel = (planned.path as NSString).lastPathComponent
-            guard let dir = now[realPath(planned.path)] ?? now[planned.path], dir.kind == planned.kind else {
+            guard let dir = now[realPath(planned.path)] ?? now[planned.path], dir.kind == planned.kind,
+                  let owner = group.filter({ dir.path.hasPrefix($0.path + "/") }).max(by: { $0.path.count < $1.path.count }) else {
                 problems.append(node.name + ": " + rel + ": the folder changed since it was checked"); continue
             }
-            guard let owner = group.filter({ dir.path.hasPrefix($0.path + "/") }).max(by: { $0.path.count < $1.path.count }) else { continue }
-            beforeEmptyHook?(dir.path)
-            if staging[owner.path] == nil { staging[owner.path] = stagingRoot(worktree: owner.path) }
-            if let problem = discard(dir, worktree: owner.path, stagingRoot: staging[owner.path] ?? nil) {
-                problems.append(node.name + ": " + rel + ": " + problem)
-            } else {
-                emptied.append(dir.path)
+            byOwner[owner.path, default: []].append(dir)
+        }
+        var staged: [(String, Staged)] = []
+        for (owner, dirs) in byOwner.sorted(by: { $0.key < $1.key }) {
+            let root = stagingRoot(worktree: owner)
+            for dir in dirs {
+                beforeEmptyHook?(dir.path)
+                switch stage(dir, worktree: owner, stagingRoot: root) {
+                case .failure(let e): problems.append(node.name + ": " + (dir.path as NSString).lastPathComponent + ": " + e.message)
+                case .success(let s): staged.append((dir.path, s))
+                }
             }
+        }
+        var emptied: [String] = []
+        for (path, s) in staged {
+            if let e = finish(s) { problems.append(node.name + ": " + (path as NSString).lastPathComponent + ": " + e) }
+            else { emptied.append(path) }
         }
         return (emptied, problems)
     }
+
+    /// Opens `base` and then each of `components`, never following a symlink. -1 when one is missing or a symlink.
+    static func openNoFollow(_ base: String, _ components: ArraySlice<String>) -> Int32 {
+        var fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        for c in components where fd >= 0 {
+            let next = openat(fd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            close(fd)
+            fd = next
+        }
+        return fd
+    }
+
+    /// Deletes `name` inside the folder `parent` and everything below it through file descriptors: a symlink is
+    /// removed, never followed, and a folder swapped for a symlink midway cannot be opened. nil = gone.
+    static func removeTree(at parent: Int32, _ name: String) -> String? {
+        name.withCString { removeTree(at: parent, cName: $0) }
+    }
+
+    private static func removeTree(at parent: Int32, cName: UnsafePointer<CChar>) -> String? {
+        var st = stat()
+        guard fstatat(parent, cName, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT ? nil : errnoText() }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            return unlinkat(parent, cName, 0) == 0 || errno == ENOENT ? nil : errnoText()
+        }
+        let fd = openat(parent, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return errnoText() }
+        guard let dir = fdopendir(fd) else { let e = errnoText(); close(fd); return e }
+        var names: [[CChar]] = []
+        while let ent = readdir(dir) {
+            let len = Int(ent.pointee.d_namlen)
+            let name = withUnsafeBytes(of: ent.pointee.d_name) { raw in Array(raw.bindMemory(to: CChar.self).prefix(len)) + [0] }
+            if name == [46, 0] || name == [46, 46, 0] { continue }
+            names.append(name)
+        }
+        var first: String?
+        for n in names {
+            let e = n.withUnsafeBufferPointer { removeTree(at: fd, cName: $0.baseAddress!) }
+            if first == nil { first = e }
+        }
+        closedir(dir)
+        if unlinkat(parent, cName, AT_REMOVEDIR) != 0 && errno != ENOENT { return first ?? errnoText() }
+        return first
+    }
+
+    private static func errnoText() -> String { String(cString: strerror(errno)) }
 
     // MARK: Activity
 
@@ -1229,13 +1452,17 @@ enum WorktreeCleanupCore {
         for x in entries {
             func fail(_ m: String) { result.updateValue(m, forKey: x.path) }
             guard let e = ctx.entries.dropFirst().first(where: { $0.path == x.path }) else { fail("not in the worktree list anymore"); continue }
-            guard e.prunable != nil else { fail("not prunable anymore"); continue }
-            guard !e.locked else { fail("locked"); continue }
+            // Cala's own Trash lock is the only lock lifted here, and only when the entry was listed as such.
+            let trashLocked = x.trashLocked && isTrashLocked(e)
+            guard e.prunable != nil || trashLocked else { fail("not prunable anymore"); continue }
+            guard !e.locked || trashLocked else { fail("locked"); continue }
             guard !pathExists(x.path) else { fail("folder exists"); continue }
-            guard !x.onUnmountedVolume, !onUnmountedVolume(x.path) else { fail("on a disk that is not connected"); continue }
+            guard !x.onUnmountedVolume, trashLocked ? !volumeMissing(x.path) : !onUnmountedVolume(x.path) else {
+                fail("on a disk that is not connected"); continue
+            }
             guard let admin = ctx.adminDir(for: x.path), admin == x.adminDir,
                   admin.hasPrefix(ctx.commonDir + "/worktrees/"), !(admin as NSString).lastPathComponent.isEmpty,
-                  !pathExists(admin + "/locked") else { fail("admin folder does not match"); continue }
+                  trashLocked || !pathExists(admin + "/locked") else { fail("admin folder does not match"); continue }
             guard let log = ctx.reflog(gitDir: admin),
                   let orphans = ctx.orphans(head: e.head, detached: e.branch == nil, reflog: log) else { fail("could not check commits"); continue }
             if orphans.count > 0 {
@@ -1243,6 +1470,10 @@ enum WorktreeCleanupCore {
                                                          tips: orphans.tips, repo: ctx.mainPath) {
                     fail(err.message); continue
                 }
+            }
+            if trashLocked {
+                let r = WorktreeGit.run(["worktree", "unlock", x.path], cwd: ctx.mainPath, timeout: 30)
+                guard r.status == 0 else { fail(gitMessage(r.err, or: "could not unlock the worktree")); continue }
             }
             do {
                 try FileManager.default.removeItem(atPath: admin)
@@ -1259,6 +1490,12 @@ enum WorktreeCleanupCore {
     static func onUnmountedVolume(_ path: String) -> Bool {
         let parent = (path as NSString).deletingLastPathComponent
         if !parent.isEmpty, parent != path, !isDirectory(parent) { return true }
+        return volumeMissing(path)
+    }
+
+    /// Under /Volumes/<X> with X not mounted. (A copy Cala moved to the Trash may have lost its parent folder too,
+    /// when that was a copy deleted afterwards: only the volume says whether it is reachable.)
+    static func volumeMissing(_ path: String) -> Bool {
         let comps = (path as NSString).pathComponents
         guard comps.count >= 3, comps[0] == "/", comps[1] == "Volumes" else { return false }
         return !pathExists("/Volumes/" + comps[2])
@@ -1581,14 +1818,22 @@ struct WorktreeTrashRecord: Codable, Equatable {
 }
 
 enum WorktreeTrashLog {
+    /// Every read-modify-write of the file goes through this lock (scans and removals run on other threads).
+    private static let lock = NSLock()
+
     static func load(_ url: URL) -> [WorktreeTrashRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return read(url)
+    }
+
+    private static func read(_ url: URL) -> [WorktreeTrashRecord] {
         guard let data = try? Data(contentsOf: url) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return (try? decoder.decode([WorktreeTrashRecord].self, from: data)) ?? []
     }
 
-    static func save(_ records: [WorktreeTrashRecord], to url: URL) throws {
+    private static func write(_ records: [WorktreeTrashRecord], to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -1596,14 +1841,32 @@ enum WorktreeTrashLog {
         try encoder.encode(records).write(to: url, options: .atomic)
     }
 
-    /// Adds a record (replacing an older one for the same folder).
-    static func add(_ record: WorktreeTrashRecord, to url: URL) throws {
-        try save(load(url).filter { $0.path != record.path } + [record], to: url)
+    static func save(_ records: [WorktreeTrashRecord], to url: URL) throws {
+        lock.lock(); defer { lock.unlock() }
+        try write(records, to: url)
     }
 
-    /// The folder Cala moved to the Trash from `path` is still there (or macOS did not say where it went).
-    static func inTrash(_ path: String, records: [WorktreeTrashRecord]) -> Bool {
-        guard let r = records.last(where: { $0.path == path }) else { return false }
-        return r.trashPath.map(WorktreeCleanupCore.pathExists) ?? true
+    /// Reads, changes and writes the file as one step. Nothing is written when the change leaves it as it was.
+    static func update(_ url: URL, _ change: (inout [WorktreeTrashRecord]) -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        let before = read(url)
+        var records = before
+        change(&records)
+        if records != before { try write(records, to: url) }
+    }
+
+    /// Adds a record (replacing an older one for the same folder).
+    static func add(_ record: WorktreeTrashRecord, to url: URL) throws {
+        try update(url) { $0 = $0.filter { $0.path != record.path } + [record] }
+    }
+
+    /// Whether the folder Cala moved to the Trash from `path` is still there: nil when Cala has no record of it,
+    /// false only when its place in the Trash is certainly gone (the Trash was emptied or it was put back elsewhere).
+    /// A place that cannot be checked (no permission) counts as still in the Trash.
+    static func inTrash(_ path: String, records: [WorktreeTrashRecord]) -> Bool? {
+        guard let r = records.last(where: { $0.path == path }) else { return nil }
+        guard let place = r.trashPath else { return true }
+        var st = stat()
+        return lstat(place, &st) == 0 || errno != ENOENT
     }
 }
