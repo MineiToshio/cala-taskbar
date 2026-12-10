@@ -29,8 +29,6 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 | `mailLoadsRemoteImages` | bool | `true` | Load remote images in emails (the sender can tell the message was opened) |
 | `diskEnabled` | bool | `true` | Legacy visibility fallback for Disk when no explicit placement is saved |
 | `diskFolders` | array of paths | `[]` | Extra folders measured in the storage panel (`~` allowed) |
-| `worktreeBackupBeforeDelete` | bool | `true` | "Free up space": back up a worktree's changes before deleting it (unique changes always ask). An older backup of the same worktree is deleted only when the new one holds everything it held |
-| `worktreeLaneConfigPaths` | array of paths | `[]` | "Free up space": extra per-lane config files for every repository, relative to each worktree, added to `.claude/launch.json` and `e2e/server-env.json`; an unstaged edit of one of these tracked files does not block deleting, anything else is judged as usual |
 | `weatherUnit` | string | `"celsius"` | Set `"fahrenheit"` to display °F |
 | `weatherLocationMode` | string | `"automatic"` | Uses the Mac’s approximate location while Weather is enabled. `"manual"` uses a chosen city. An older config with only a saved city starts in manual mode |
 | `weatherCity` | object | unset | Manually selected city with its name and coordinates rounded to two decimals |
@@ -113,3 +111,5 @@ Fields decode independently: malformed calendar settings do not reset other vali
 
 ### `language`
 Interface language: `"system"` (default, follows the first preferred language of macOS; Spanish if it is Spanish, English otherwise), `"en"` or `"es"`. Set in Settings → General → Language. Most texts switch at once; menus and tray names built at launch switch after reopening Cala.
+
+Cala also writes `~/Library/Application Support/Cala/trashed-worktrees.json`: the agent working copies it moved to the Trash from the "Free up space" window (path, repository, place in the Trash, date), so their git entry shows «En la Papelera» instead of offering to clean it. A record is dropped once git no longer lists that entry.
