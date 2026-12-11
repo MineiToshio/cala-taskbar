@@ -125,6 +125,8 @@ final class ProjectDiscoveryTests: XCTestCase {
         let projects = discover()
         XCTAssertEqual(projects.map(\.repoRoot), Array(repos.dropFirst().reversed()))
         XCTAssertEqual(projects.first?.origins, [.userFolders, .editor])
+        XCTAssertEqual(Set(gitCalls), Set(repos.dropFirst()))
+        XCTAssertEqual(gitCalls.count, 2 * CleanupLimits.maxProjects)
     }
 
     func testICloudAndNonLocalSkipped() throws {

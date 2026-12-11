@@ -25,15 +25,23 @@ struct ProjectSpaceSource: CleanupSource {
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard !ctx.projects.isEmpty, !ctx.isCancelled() else { return [] }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
-        let claimed = ctx.claimed.map(WorktreeCleanupCore.realPath)
+        let claimed = (ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx)).map(WorktreeCleanupCore.realPath)
         let busy = ctx.busyPaths()?.map(WorktreeCleanupCore.realPath)
         let projects = parallelMap(Array(ctx.projects.prefix(CleanupLimits.maxProjects)), ctx.isCancelled) { project -> ScannedProject? in
             guard let directory = paths.directory(project.repoRoot), directory.path == project.repoRoot else { return nil }
-            let result = scan(project.repoRoot)
+            var result = scan(project.repoRoot)
             guard result.repoRoot == project.repoRoot else { return nil }
             let regenerable = result.error == nil ? result.regenerable.filter {
                 safeDirectory($0.path, in: result.repoRoot, paths: paths)
             } : []
+            let cutoff = ctx.now.addingTimeInterval(-CleanupLimits.projectQuiet)
+            if !regenerable.isEmpty, let activity = result.lastActivity, activity < cutoff,
+               (project.lastOpened ?? .distantPast) < cutoff {
+                let newest = CleanupDiscoveryPaths.newestModification(
+                    in: directory.path, cutoff: cutoff, excluding: Set(regenerable.map(\.path)), isCancelled: ctx.isCancelled
+                )
+                result.lastActivity = newest.map { max(activity, $0) }
+            }
             return .init(project: project, scan: result, regenerable: regenerable)
         }
         guard !ctx.isCancelled() else { return [] }
@@ -137,7 +145,7 @@ struct ProjectSpaceSource: CleanupSource {
             return .init(rowID: row.id, done: false, problems: ["No se pudo comprobar qué carpetas están en uso."])
         }
 
-        let claimed = ctx.claimed.map(WorktreeCleanupCore.realPath)
+        let claimed = (ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx)).map(WorktreeCleanupCore.realPath)
         var allowed: [WorktreeRegenerableDir] = []
         var problems: [String] = []
         for dir in planned {
@@ -168,7 +176,7 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     private func overlaps(_ lhs: String, _ rhs: String) -> Bool {
-        CleanupDiscoveryPaths.contains(lhs, in: rhs) || CleanupDiscoveryPaths.contains(rhs, in: lhs)
+        CacheSourceSupport.overlaps(lhs, any: [rhs])
     }
 
     private func inUse(_ root: String, busy: [String]) -> Bool {

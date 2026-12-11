@@ -3,6 +3,31 @@ import XCTest
 @testable import Cala
 
 final class XDGCacheSourceTests: XCTestCase {
+    func testXDGInLibraryCachesYieldsOnlyEligibleModelContentsAndRecognizedTools() throws {
+        let fixture = try CacheSourceFixture()
+        let root = "Library/Caches"
+        let hub = try fixture.directory(root + "/huggingface/hub")
+        let models = try fixture.directory(root + "/lm-studio/models")
+        let pip = try fixture.directory(root + "/pip")
+        for relative in ["huggingface/stored_tokens", "lm-studio/conversations/chat", "com.apple.example/file",
+                         "Google/Chrome/file", "unrecognized/file"] {
+            try fixture.file(root + "/" + relative)
+        }
+        let ctx = fixture.context(variables: ["XDG_CACHE_HOME": fixture.home + "/" + root])
+        XCTAssertEqual(Set(XDGCacheSource().discover(ctx).flatMap(\.paths)), [hub, models, pip])
+    }
+
+    func testRedirectedModelCannotTargetInactiveCacheRootCredentialsOrChats() throws {
+        let fixture = try CacheSourceFixture()
+        try fixture.directory("custom")
+        for root in [".cache/lm-studio/conversations", "Library/Caches/huggingface"] {
+            let path = try fixture.directory(root)
+            try fixture.file(root + "/token")
+            let ctx = fixture.context(variables: ["XDG_CACHE_HOME": fixture.home + "/custom", "TORCH_HOME": path])
+            XCTAssertTrue(XDGCacheSource().discover(ctx).filter(\.isSelectable).isEmpty)
+        }
+    }
+
     func testOneRowPerSubfolderWithReadableNames() throws {
         let fixture = try CacheSourceFixture()
         let poetry = try fixture.directory(".cache/pypoetry")

@@ -9,10 +9,11 @@ struct AppCacheSource: CleanupSource {
         let cacheRoot = ctx.home + "/Library/Caches"
         let supportRoot = ctx.home + "/Library/Application Support"
         let runningIDs = Set(ctx.runningApps.compactMap { $0.bundleID?.lowercased() })
+        let protected = CacheSourceSupport.protectedDataPaths(ctx) + CacheSourceSupport.modelStoragePaths(ctx)
         var rows: [CleanupRow] = []
         for browser in CleanupBrowserCache.all where !ctx.isCancelled() {
             let paths = browser.paths(cacheRoot: cacheRoot, supportRoot: supportRoot).filter {
-                !CacheSourceSupport.overlaps($0, any: ctx.claimed)
+                !CacheSourceSupport.overlaps($0, any: ctx.claimed + protected)
             }
             guard !paths.isEmpty else { continue }
             let sameVolume = paths.allSatisfy(ctx.sameVolumeAsHome)
@@ -32,7 +33,7 @@ struct AppCacheSource: CleanupSource {
         }
 
         // Always reserve the browser folders, including browsers blocked by a running app or a claim.
-        let reserved = ctx.claimed + CleanupBrowserCache.all.map { cacheRoot + "/" + $0.caches }
+        let reserved = ctx.claimed + protected + CleanupBrowserCache.all.map { cacheRoot + "/" + $0.caches }
         let runningNames = Set(ctx.runningApps.flatMap { [$0.name, $0.executableName].compactMap { $0?.lowercased() } })
         let ownID = ctx.ownBundleID?.lowercased()
         var eligible: [String] = []
@@ -104,16 +105,28 @@ private struct CleanupBrowserCache {
     ]
 
     static let profileCaches = ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
-                                "Service Worker/CacheStorage", "Service Worker/ScriptCache"]
+                                "Service Worker/ScriptCache"]
     static let topCaches = ["GrShaderCache", "ShaderCache", "GraphiteDawnCache", "component_crx_cache"]
 
     func paths(cacheRoot: String, supportRoot: String) -> [String] {
         let fm = FileManager.default
         let cachesPath = cacheRoot + "/" + caches
         var paths: [String] = []
-        if CacheSourceSupport.isRealDirectory(cachesPath),
-           (try? fm.contentsOfDirectory(atPath: cachesPath)) != nil {
-            paths.append(cachesPath)
+        if support != nil {
+            // Profiles under Library/Caches do not carry Preferences. Select cache leaves there
+            // too, so a Service Worker store cannot be reached by emptying a profile ancestor.
+            let profiles = CacheSourceSupport.children(cachesPath)
+            paths += Self.topCaches.map { cachesPath + "/" + $0 }.filter(CacheSourceSupport.isRealDirectory)
+            for profile in profiles {
+                paths += Self.profileCaches.map { cachesPath + "/" + profile + "/" + $0 }.filter(CacheSourceSupport.isRealDirectory)
+            }
+        } else if caches == "Firefox" {
+            let profiles = cachesPath + "/Profiles"
+            for profile in CacheSourceSupport.children(profiles) {
+                paths += ["cache2", "startupCache"].map { profiles + "/" + profile + "/" + $0 }.filter(CacheSourceSupport.isRealDirectory)
+            }
+        } else {
+            paths += ["WebKitCache", "fsCachedData"].map { cachesPath + "/" + $0 }.filter(CacheSourceSupport.isRealDirectory)
         }
         guard let support else { return paths }
         let root = supportRoot + "/" + support

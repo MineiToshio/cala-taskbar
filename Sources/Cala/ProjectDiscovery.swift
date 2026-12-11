@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Records where a project candidate was found.
@@ -109,9 +110,8 @@ enum ProjectDiscovery {
             }
         }
 
-        // Visit recent candidates first. Once the cap is reached, further paths can still add origins
-        // to projects already found, but cannot displace a newer project.
-        let order = byPath.values.sorted(by: mostRecentFirst)
+        // Bound the expensive Git probes, including probes that fail or resolve to the same checkout.
+        let order = byPath.values.sorted(by: mostRecentFirst).prefix(CleanupLimits.maxProjects)
         var mainByCheckout: [String: String] = [:]
         var attemptedCheckouts = Set<String>()
         var projects: [String: DiscoveredProject] = [:]
@@ -130,7 +130,7 @@ enum ProjectDiscovery {
             if var existing = projects[main] {
                 existing.origins.formUnion(candidate.origins)
                 projects[main] = existing
-            } else if projects.count < CleanupLimits.maxProjects {
+            } else {
                 projects[main] = .init(repoRoot: main, origins: candidate.origins, lastOpened: candidate.lastOpened)
             }
         }
@@ -436,6 +436,61 @@ struct CleanupDiscoveryPaths {
     func children(_ path: String) -> [URL] {
         guard let directory = directory(path) else { return [] }
         return (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+    }
+
+    /// Inspects directory entries incrementally so even a very wide directory respects the budget.
+    /// A partial walk can prove recent activity but cannot prove that a tree is old.
+    static func newestModification(in root: String, cutoff: Date, excluding: Set<String> = [],
+                                   history: Bool = false, isCancelled: () -> Bool) -> Date? {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let rootFD = open(root, flags)
+        guard rootFD >= 0 else { return nil }
+        defer { close(rootFD) }
+        var rootInfo = stat()
+        guard fstat(rootFD, &rootInfo) == 0 else { return nil }
+        func modified(_ info: stat) -> Date {
+            Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+        }
+
+        var newest = modified(rootInfo)
+        var remaining = 4096
+        func walk(_ fd: Int32, _ path: String, depth: Int) -> Bool {
+            guard depth <= 64, let stream = fdopendir(fd) else { close(fd); return false }
+            defer { closedir(stream) }
+            while newest < cutoff {
+                guard !isCancelled() else { return false }
+                errno = 0
+                guard let entry = readdir(stream) else { return errno == 0 }
+                guard let name = withUnsafeBytes(of: entry.pointee.d_name, {
+                    String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }) else { return false }
+                if name == "." || name == ".." { continue }
+                guard remaining > 0 else { return false }
+                remaining -= 1
+                let child = path + "/" + name
+                if excluding.contains(child) || (!history && name == ".git") { continue }
+                var info = stat()
+                guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == rootInfo.st_dev else { return false }
+                let type = info.st_mode & S_IFMT
+                if history && type != S_IFDIR && type != S_IFREG { return false }
+                newest = max(newest, modified(info))
+                if type == S_IFDIR, newest < cutoff {
+                    let childFD = openat(fd, name, flags)
+                    guard childFD >= 0 else { return false }
+                    var opened = stat()
+                    guard fstat(childFD, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino else {
+                        close(childFD)
+                        return false
+                    }
+                    newest = max(newest, modified(opened))
+                    guard walk(childFD, child, depth: depth + 1) else { return false }
+                }
+            }
+            return true
+        }
+        let fd = dup(rootFD)
+        guard fd >= 0, walk(fd, root, depth: 0), !isCancelled() else { return nil }
+        return newest
     }
 
     /// Finds compatible storage layouts without requiring known editor names or bundle IDs.

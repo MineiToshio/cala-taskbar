@@ -30,11 +30,17 @@ struct XcodeSource: CleanupSource {
         if row.id == "xcode:unavailable-simulators" {
             guard xcodeFolder(ctx) != nil, let (tool, session) = simulatorSession(ctx),
                   let current = simulatorRow(tool, session, ctx), current.isSelectable,
-                  current.paths == row.paths, current.operation == row.operation,
-                  case let .commands(commands) = current.operation, let command = commands.first else { return unavailable }
-            let output = session.run(command)
-            let done = session.succeeded(output)
-            return .init(rowID: row.id, done: done, problems: done ? [] : [session.problem(output, tool: "simctl")])
+                  case let .commands(approved) = row.operation, approved.count == 1,
+                  approved[0] == deleteSimulators(tool, paths: row.paths) else { return unavailable }
+            let availableForDeletion = Set(current.paths)
+            let paths = row.paths.filter(availableForDeletion.contains)
+            guard !paths.isEmpty else { return unavailable }
+            let output = session.run(deleteSimulators(tool, paths: paths))
+            guard session.succeeded(output) else {
+                return .init(rowID: row.id, done: false, problems: [session.problem(output, tool: "simctl")])
+            }
+            let complete = paths.count == row.paths.count
+            return .init(rowID: row.id, done: complete, problems: complete ? [] : ["Se conservaron los simuladores que cambiaron."])
         }
 
         guard let current = fileRows(ctx).first(where: { $0.id == row.id }),
@@ -63,42 +69,58 @@ struct XcodeSource: CleanupSource {
         let busy = needsUsageCheck && !isXcodeOpen ? ctx.busyPaths() : nil
         var rows: [CleanupRow] = []
         if let derived {
-            rows.append(cacheRow(derived, key: "derived-data", title: "Datos de compilación de Xcode",
-                                 detail: "Xcode los genera cuando vuelves a compilar.", safety: .safe,
-                                 isXcodeOpen: isXcodeOpen, busy: busy, ctx: ctx))
+            // Only approve named build outputs. SourcePackages can contain edited checkouts,
+            // untracked files and local commits even when the Git working tree looks clean.
+            let shared = ["ModuleCache.noindex", "SDKStatCaches.noindex", "SymbolCache.noindex"]
+            let output = ["Build", "Index.noindex", "Logs"]
+            var roots = shared.compactMap { realDirectory(derived.appendingPathComponent($0)) }
+            let children = (try? FileManager.default.contentsOfDirectory(at: derived, includingPropertiesForKeys: nil)) ?? []
+            for project in children where project.lastPathComponent.lowercased() != "sourcepackages" {
+                guard !ctx.isCancelled(), realDirectory(project) != nil, !shared.contains(project.lastPathComponent) else { continue }
+                roots += output.compactMap { realDirectory(project.appendingPathComponent($0)) }
+            }
+            if let row = cacheRow(derived, roots: roots, key: "derived-data", title: "Datos de compilación de Xcode",
+                                  detail: "Xcode los genera cuando vuelves a compilar.", safety: .safe,
+                                  isXcodeOpen: isXcodeOpen, busy: busy, ctx: ctx) { rows.append(row) }
         }
         if let archives = realDirectory(xcode.appendingPathComponent("Archives")) {
             rows.append(informationRow(archives, key: "archives", title: "Archivos de Xcode",
                                        detail: "Compilaciones archivadas para distribución. Puedes verlas en Finder."))
         }
         for directory in support {
-            rows.append(cacheRow(directory, key: "device-support:" + directory.lastPathComponent,
+            if let row = cacheRow(directory, roots: [directory], key: "device-support:" + directory.lastPathComponent,
                                  title: directory.lastPathComponent,
                                  detail: "Archivos de soporte para depurar en dispositivos.",
                                  warning: "Xcode volverá a copiarlos desde el dispositivo. Puede tardar.",
-                                 safety: .review, isXcodeOpen: isXcodeOpen, busy: busy, ctx: ctx))
+                                 safety: .review, isXcodeOpen: isXcodeOpen, busy: busy, ctx: ctx) { rows.append(row) }
         }
         return rows
     }
 
-    private func cacheRow(_ directory: URL, key: String, title: String, detail: String, warning: String? = nil,
-                          safety: CleanupSafety, isXcodeOpen: Bool, busy: [String]?, ctx: CleanupContext) -> CleanupRow {
+    private func cacheRow(_ directory: URL, roots: [URL], key: String, title: String, detail: String, warning: String? = nil,
+                          safety: CleanupSafety, isXcodeOpen: Bool, busy: [String]?, ctx: CleanupContext) -> CleanupRow? {
         let path = directory.path
-        guard ctx.sameVolumeAsHome(path) else {
+        let protected = CacheSourceSupport.protectedDataPaths(ctx)
+        let eligible = roots.map(\.path).filter {
+            !CacheSourceSupport.overlaps($0, any: protected)
+        }.sorted()
+        guard !eligible.isEmpty else { return nil }
+        guard ctx.sameVolumeAsHome(path), eligible.allSatisfy(ctx.sameVolumeAsHome) else {
             return informationRow(directory, key: key, title: title, detail: "Esta carpeta está en otro volumen.")
         }
         let reason: String?
         if isXcodeOpen {
             reason = "Cierra Xcode para liberar este espacio."
         } else if let busy {
-            reason = busy.contains { $0 == path || $0.hasPrefix(path + "/") } ? "La carpeta está en uso." : nil
+            let inUse = busy.contains { CacheSourceSupport.contains(WorktreeCleanupCore.realPath($0), in: path) }
+            reason = inUse ? "La carpeta está en uso." : nil
         } else {
             reason = "No se pudo comprobar si la carpeta está en uso."
         }
         return .init(id: "xcode:" + key, source: id, title: title, detail: detail, warning: warning,
-                     paths: [path], measureRoots: [path], safety: safety, recognized: true,
+                     paths: eligible, measureRoots: eligible, safety: safety, recognized: true,
                      autoMarkable: safety == .safe, requiresClosedApps: [xcodeBundleID], blockedReason: reason,
-                     operation: .emptyContents(roots: [path], keep: []), revealPath: path)
+                     operation: .emptyContents(roots: eligible, keep: []), revealPath: path)
     }
 
     private func simulatorSession(_ ctx: CleanupContext) -> (tool: String, session: CleanupDeveloperToolSession)? {
@@ -123,14 +145,16 @@ struct XcodeSource: CleanupSource {
                                        arguments: ["simctl", "list", "devices", "unavailable", "--json"], timeout: 10))
         guard session.succeeded(output),
               let list = try? JSONDecoder().decode(DeviceList.self, from: Data(output.stdout.utf8)) else { return nil }
+        let protected = CacheSourceSupport.protectedDataPaths(ctx)
         var roots: Set<String> = []
         for device in list.devices.values.joined() {
-            guard device.isAvailable != true, UUID(uuidString: device.udid) != nil,
+            guard device.isAvailable == false, UUID(uuidString: device.udid) != nil,
                   let directory = realDirectory(deviceRoot.appendingPathComponent(device.udid)),
-                  ctx.sameVolumeAsHome(directory.path) else { return nil }
+                  ctx.sameVolumeAsHome(directory.path),
+                  !CacheSourceSupport.overlaps(directory.path, any: protected) else { return nil }
             if let dataPath = device.dataPath {
                 let expected = directory.appendingPathComponent("data").path
-                guard dataPath.hasPrefix("/"), URL(fileURLWithPath: dataPath).resolvingSymlinksInPath().path == expected else { return nil }
+                guard dataPath.hasPrefix("/"), WorktreeCleanupCore.realPath(dataPath) == expected else { return nil }
             }
             roots.insert(directory.path)
         }
@@ -138,14 +162,20 @@ struct XcodeSource: CleanupSource {
         let paths = roots.sorted()
         return .init(id: "xcode:unavailable-simulators", source: id, title: "Simuladores no disponibles",
                      detail: "Dispositivos virtuales cuyos runtimes ya no están disponibles.",
-                     paths: paths, measureRoots: paths, safety: .safe, recognized: true, autoMarkable: true,
-                     operation: .commands([.init(executable: tool, arguments: ["simctl", "delete", "unavailable"], timeout: 120)]))
+                     warning: "Se eliminarán los datos de estos simuladores.",
+                     paths: paths, measureRoots: paths, safety: .review, recognized: true, autoMarkable: false,
+                     operation: .commands([deleteSimulators(tool, paths: paths)]))
+    }
+
+    private func deleteSimulators(_ tool: String, paths: [String]) -> ToolCommand {
+        let ids = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
+        return .init(executable: tool, arguments: ["simctl", "delete"] + ids, timeout: 120)
     }
 
     private func androidRows(_ ctx: CleanupContext) -> [CleanupRow] {
         var rows: [CleanupRow] = []
         let variables = ctx.environment.variables
-        let home = URL(fileURLWithPath: ctx.home).resolvingSymlinksInPath()
+        let home = URL(fileURLWithPath: WorktreeCleanupCore.realPath(ctx.home))
         let sdk = [variables["ANDROID_HOME"], variables["ANDROID_SDK_ROOT"], home.appendingPathComponent("Library/Android/sdk").path]
             .compactMap { $0 }
             .lazy.filter { $0.hasPrefix("/") }
@@ -169,15 +199,10 @@ struct XcodeSource: CleanupSource {
     }
 
     private func homeDirectory(_ relative: String, _ ctx: CleanupContext) -> URL? {
-        realDirectory(URL(fileURLWithPath: ctx.home).resolvingSymlinksInPath().appendingPathComponent(relative))
+        realDirectory(URL(fileURLWithPath: WorktreeCleanupCore.realPath(ctx.home)).appendingPathComponent(relative))
     }
 
     private func realDirectory(_ url: URL) -> URL? {
-        let canonical = url.resolvingSymlinksInPath()
-        guard canonical.path == url.standardizedFileURL.path,
-              let properties = try? canonical.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-              properties.isDirectory == true, properties.isSymbolicLink == false else { return nil }
-        return canonical
+        CacheSourceSupport.isRealDirectory(url.path) ? url : nil
     }
-
 }

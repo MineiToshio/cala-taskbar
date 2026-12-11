@@ -14,6 +14,19 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try fixture.remove()
     }
 
+    func testRecentlyEditedFileInsideOldUntrackedDirectoryKeepsProjectUnrecommended() throws {
+        let dependencies = try directory(".build")
+        let drafts = try directory("drafts")
+        let old = fixture.now.addingTimeInterval(-CleanupLimits.projectQuiet - 10)
+        try fixture.write(Data([1]), at: "checkout/drafts/file")
+        try fixture.date("checkout/drafts/file", fixture.now)
+        try fixture.date("checkout/drafts", old)
+        let source = ProjectSpaceSource(scan: scanner(regenerable: [dependencies], untracked: [drafts], lastActivity: old))
+        let row = try XCTUnwrap(source.discover(fixture.context(projects: [project()])).first)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertEqual(row.lastUsed, fixture.now)
+    }
+
     func testActiveProjectNotRecommended() throws {
         let dependencies = try directory("node_modules")
         let lastActivity = fixture.now.addingTimeInterval(-CleanupLimits.projectQuiet - 1)
@@ -30,6 +43,16 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let unknownGitActivity = ProjectSpaceSource(scan: scanner(regenerable: [dependencies]))
         let oldEditorActivity = fixture.context(projects: [project(lastOpened: lastActivity)])
         XCTAssertFalse(try XCTUnwrap(unknownGitActivity.discover(oldEditorActivity).first).isRecommended)
+    }
+
+    func testIncompleteDepthLimitedActivityWalkCannotRecommend() throws {
+        let dependencies = try directory(".build")
+        let nested = Array(repeating: "d", count: 68).joined(separator: "/")
+        _ = try directory(nested)
+        let source = ProjectSpaceSource(scan: scanner(regenerable: [dependencies], lastActivity: .distantPast))
+        let row = try XCTUnwrap(source.discover(fixture.context(projects: [project()])).first)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertNil(row.lastUsed)
     }
 
     func testBusyDirBlocked() throws {
