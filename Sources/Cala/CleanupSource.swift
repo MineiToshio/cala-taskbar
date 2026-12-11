@@ -1,0 +1,141 @@
+import Foundation
+
+/// Orders cleanup rows by the level of review they require.
+enum CleanupSafety: Int, Comparable {
+    case safe, review, showOnly
+
+    /// Compares levels from safe to informational only.
+    static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+}
+
+/// Identifies each cleanup category independently of its displayed title.
+enum CleanupSourceID: String, CaseIterable {
+    case toolCaches, xcode, docker, xdgCache, aiModels, browsers, projects, bigFolders, agentHistory, appCaches
+}
+
+/// Distinguishes a disk measurement, an upper bound, and a tool-reported estimate.
+enum CleanupEstimateKind: Equatable {
+    case exact, upTo, reported
+}
+
+/// Carries the estimated reclaimable bytes and how they were obtained.
+struct CleanupEstimate: Equatable {
+    var bytes: Int64
+    var kind: CleanupEstimateKind
+}
+
+/// Describes a bounded command whose executable is an absolute path resolved by the locator.
+struct ToolCommand: Equatable, Hashable {
+    var executable: String
+    var arguments: [String]
+    var timeout: TimeInterval
+    var extraEnvironment: [String: String] = [:]
+}
+
+/// Describes the requested action so it can be revalidated before execution.
+enum CleanupOperation: Equatable {
+    case none
+    /// Empties the roots while preserving the directories themselves and the listed entries.
+    case emptyContents(roots: [String], keep: [String])
+    /// Removes specific entries using file descriptors without following symlinks.
+    case removeItems([String])
+    /// Moves entries to Trash only after an explicit user action.
+    case moveToTrash([String])
+    /// Runs the tool's official cleanup commands in order.
+    case commands([ToolCommand])
+    /// Empties verified regenerable directories in the main checkout.
+    case projectRegenerable(repoRoot: String, dirs: [WorktreeRegenerableDir])
+}
+
+/// Describes one cleanup offer, including its measurement inputs and safeguards.
+struct CleanupRow: Identifiable, Equatable {
+    /// A stable, language-independent identifier in the form `<source>:<key>`.
+    let id: String
+    let source: CleanupSourceID
+    var title: String
+    var detail: String
+    var warning: String? = nil
+    var paths: [String] = []
+    var measureRoots: [String] = []
+    var measureExcluding: [String] = []
+    var safety: CleanupSafety
+    var recognized: Bool
+    var autoMarkable: Bool
+    var requiresClosedApps: [String] = []
+    /// A visible reason why the offer cannot be selected.
+    var blockedReason: String? = nil
+    var lastUsed: Date? = nil
+    /// Nil while measurement is pending.
+    var estimate: CleanupEstimate? = nil
+    var operation: CleanupOperation
+    var revealPath: String? = nil
+
+    /// Allows unblocked actions while measuring or when they meet the minimum size.
+    var isSelectable: Bool {
+        safety != .showOnly && blockedReason == nil && (estimate.map { $0.bytes >= CleanupLimits.minimumOffer } ?? true)
+    }
+
+    /// Includes only selectable, recognized safe rows that opt into automatic selection.
+    var isRecommended: Bool { autoMarkable && recognized && safety == .safe && isSelectable }
+}
+
+/// Defines the shared size, age, count, and concurrency limits for cleanup.
+enum CleanupLimits {
+    static let minimumOffer: Int64 = 1_000_000
+    static let rescanAfter: TimeInterval = 600
+    static let projectQuiet: TimeInterval = 7 * 86_400
+    static let oldConversations: TimeInterval = 180 * 86_400
+    static let maxProjects = 150
+    static let bigFolderCount = 10
+    static let bigFolderMinimum: Int64 = 200_000_000
+    static let snapshotMaxFile: Int64 = 100_000_000
+    static let parallelMeasures = 4
+}
+
+/// Identifies a running app without depending on the app framework.
+struct RunningAppInfo: Hashable {
+    let bundleID: String?
+    let name: String?
+    let executableName: String?
+}
+
+/// Supplies the home, tools, and state used to discover, measure, and revalidate offers.
+struct CleanupContext {
+    let home: String
+    let environment: LoginEnvironment
+    let tools: ToolLocating
+    let runner: ToolRunning
+    /// Captured on the main thread and refreshed before execution.
+    let runningApps: [RunningAppInfo]
+    let ownBundleID: String?
+    /// Nil means the busy paths could not be determined and direct deletion is disallowed.
+    let busyPaths: () -> [String]?
+    let projects: [DiscoveredProject]
+    let now: Date
+    let isCancelled: () -> Bool
+    let sameVolumeAsHome: (String) -> Bool
+    /// Paths already offered by earlier sources in the discovery order.
+    var claimed: [String] = []
+}
+
+/// Reports completion and any problems for a single row.
+struct CleanupRunResult: Equatable {
+    var rowID: String
+    var done: Bool
+    var problems: [String] = []
+}
+
+/// Discovers, measures, and executes cleanup offers for one source.
+protocol CleanupSource {
+    /// Primary identifier for the source, which may emit rows in related categories.
+    var id: CleanupSourceID { get }
+
+    /// Discovers offers off the main thread without deleting or downloading anything.
+    func discover(_ ctx: CleanupContext) -> [CleanupRow]
+
+    /// Estimates reclaimable space for the row, or returns nil if unavailable.
+    func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate?
+
+    /// Rediscovers the offer and checks current safeguards before acting.
+    func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult
+}
