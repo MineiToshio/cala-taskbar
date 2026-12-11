@@ -79,6 +79,8 @@ struct CleanupRow: Identifiable, Equatable {
     }
     var discovery: Discovery? = nil
     var identities: [String: CleanupFS.Identity] = [:]
+    /// Frozen, individually revalidated actions behind a conversation filter.
+    var conversationItems: [CleanupRow]? = nil
 
     /// Allows unblocked actions while measuring or when they meet the minimum size.
     var isSelectable: Bool {
