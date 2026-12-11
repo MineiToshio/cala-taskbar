@@ -35,8 +35,8 @@ struct ToolCacheSource: CleanupSource {
         var kind: CleanupEstimateKind = .exact
         switch cache {
         case .brew:
-            if let brew = executable("brew", ctx),
-               let output = query(brew, ["cleanup", "-n", "-s"], timeout: 60, ctx),
+            if let path = row.paths.first, let brew = executable("brew", ctx),
+               let output = query(brew, ["cleanup", "-n", "-s"], timeout: 60, environment: Self.brewEnvironment(path), ctx),
                let bytes = Self.brewReclaimableBytes(output.stdout + "\n" + output.stderr), !ctx.isCancelled() {
                 return .init(bytes: bytes, kind: .reported)
             }
@@ -55,7 +55,17 @@ struct ToolCacheSource: CleanupSource {
         guard row.source == id, row.isSelectable, let cache = Cache(rowID: row.id), !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false)
         }
+        if cache == .maven { return performMaven(row, ctx) }
         let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }
+        if cache == .pnpm {
+            // Some versions append a version to --store-dir. Check the same executable and flags before lsof.
+            guard let store = rediscovered.first, store.paths == row.paths,
+                  store.operation == row.operation, case let .commands(commands) = store.operation,
+                  let command = commands.first, let path = store.paths.first,
+                  queriedRoot(command.executable, ["store", "path"] + Self.pnpmStoreOption(path), ctx)?.path == path else {
+                return .init(rowID: row.id, done: false, problems: ["No se pudo verificar el almacén de pnpm aprobado."])
+            }
+        }
         guard let current = checkBusyPaths(in: rediscovered, ctx).first, !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false, problems: ["La caché ya no está disponible."])
         }
@@ -66,7 +76,9 @@ struct ToolCacheSource: CleanupSource {
 
         switch current.operation {
         case let .emptyContents(roots, keep):
-            let problems = emptyContents(roots, keep, ctx)
+            guard case let .emptyContents(_, approvedKeep) = row.operation else { return .init(rowID: row.id, done: false) }
+            let exclusions = Set(approvedKeep + keep + row.measureExcluding + current.measureExcluding)
+            let problems = emptyContents(roots, exclusions.sorted(), ctx)
             return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
         case let .commands(commands):
             for command in commands {
@@ -154,34 +166,60 @@ struct ToolCacheSource: CleanupSource {
         guard !ctx.isCancelled() else { return [] }
         switch tool {
         case .npm: return npmRows(ctx)
-        case .pnpm: return queriedRow(.pnpm, tool: "pnpm", query: ["store", "path"], clean: ["store", "prune"], timeout: 600, ctx)
+        case .pnpm: return queriedRow(.pnpm, query: ["store", "path"], ctx)
         case .yarn: return yarnRows(ctx)
-        case .bun: return queriedRow(.bun, tool: "bun", query: ["pm", "cache"], clean: ["pm", "cache", "rm"], timeout: 120, ctx)
+        case .bun: return queriedRow(.bun, query: ["pm", "cache"], ctx)
         case .pip: return pipRows(ctx)
-        case .uv: return queriedRow(.uv, tool: "uv", query: ["cache", "dir"], clean: ["cache", "prune"], timeout: 300, ctx)
+        case .uv: return queriedRow(.uv, query: ["cache", "dir"], ctx)
         case .cargo: return cargoRows(ctx)
         case .go: return goRows(ctx)
         case .gradle: return gradleRows(ctx)
-        case .maven: return mavenRows(ctx)
+        case .maven: return mavenOffer(ctx).map { [$0.row] } ?? []
         case .cocoapods:
             guard let pod = executable("pod", ctx), let cache = root(ctx.home + "/Library/Caches/CocoaPods", ctx) else { return [] }
-            return [commandRow(.cocoapods, cache, pod, ["cache", "clean", "--all"], timeout: 120)]
-        case .brew: return queriedRow(.brew, tool: "brew", query: ["--cache"], clean: ["cleanup", "-s"], timeout: 900, ctx)
+            return [commandRow(.cocoapods, cache, pod, ["cache", "clean", "--all"], timeout: 120,
+                               environment: ["CP_CACHE_DIR": cache.path])]
+        case .brew: return queriedRow(.brew, query: ["--cache"], ctx)
         }
     }
 
     private func queriedRow(
-        _ cache: Cache, tool: String, query arguments: [String], clean: [String], timeout: TimeInterval, _ ctx: CleanupContext
+        _ cache: Cache, query arguments: [String], _ ctx: CleanupContext
     ) -> [CleanupRow] {
-        guard let tool = executable(tool, ctx), let root = queriedRoot(tool, arguments, ctx) else { return [] }
-        return [commandRow(cache, root, tool, clean, timeout: timeout)]
+        guard let tool = executable(cache.rawValue, ctx), let root = queriedRoot(tool, arguments, ctx) else { return [] }
+        switch cache {
+        case .pnpm:
+            // prune also evicts registry metadata and dlx entries from cache-dir. Use the private, empty cwd.
+            let arguments = ["store", "prune", "--config.cache-dir=."] + Self.pnpmStoreOption(root.path)
+            return [commandRow(cache, root, tool, arguments, timeout: 600)]
+        case .uv:
+            return [commandRow(cache, root, tool, ["cache", "prune", "--cache-dir", root.path], timeout: 300)]
+        case .bun:
+            return [commandRow(cache, root, tool, ["pm", "cache", "rm"], timeout: 120,
+                               environment: ["BUN_INSTALL_CACHE_DIR": root.path])]
+        case .brew:
+            return [commandRow(cache, root, tool, ["cleanup", "-s"], timeout: 900, environment: Self.brewEnvironment(root.path))]
+        default:
+            return []
+        }
+    }
+
+    private static func pnpmStoreOption(_ path: String) -> [String] {
+        let url = URL(fileURLWithPath: path)
+        let version = url.lastPathComponent
+        let versioned = version.range(of: #"^v[0-9]+$"#, options: .regularExpression) != nil
+        return ["--store-dir", versioned ? url.deletingLastPathComponent().path : path]
+    }
+
+    private static func brewEnvironment(_ path: String) -> [String: String] {
+        ["HOMEBREW_CACHE": path, "HOMEBREW_NO_AUTOREMOVE": "1"]
     }
 
     private func npmRows(_ ctx: CleanupContext) -> [CleanupRow] {
         guard let npm = executable("npm", ctx), let cache = queriedRoot(npm, ["config", "get", "cache"], ctx) else { return [] }
         var rows: [CleanupRow] = []
         if let content = childRoot("_cacache", of: cache, ctx) {
-            rows.append(commandRow(.npm, content, npm, ["cache", "clean", "--force"], timeout: 120))
+            rows.append(commandRow(.npm, content, npm, ["cache", "clean", "--force", "--cache", cache.path], timeout: 120))
         }
         if executable("npx", ctx) != nil, let content = childRoot("_npx", of: cache, ctx) {
             rows.append(directRow(.npx, [content]))
@@ -195,8 +233,13 @@ struct ToolCacheSource: CleanupSource {
               let major = Int(first), major >= 1 else { return [] }
         let arguments = major == 1 ? ["cache", "dir"] : ["config", "get", "cacheFolder"]
         guard let cache = queriedRoot(yarn, arguments, ctx) else { return [] }
-        let clean = major == 1 ? ["cache", "clean"] : ["cache", "clean", "--mirror"]
-        return [commandRow(.yarn, cache, yarn, clean, timeout: 300)]
+        if major == 1 {
+            // Classic removes the entire --cache-folder, even though cache dir reports its versioned child.
+            return [commandRow(.yarn, cache, yarn, ["cache", "clean", "--cache-folder", cache.path], timeout: 300)]
+        }
+        return [commandRow(.yarn, cache, yarn, ["cache", "clean"], timeout: 300, environment: [
+            "YARN_CACHE_FOLDER": cache.path, "YARN_ENABLE_GLOBAL_CACHE": "false", "YARN_ENABLE_MIRROR": "false"
+        ])]
     }
 
     private func pipRows(_ ctx: CleanupContext) -> [CleanupRow] {
@@ -204,7 +247,7 @@ struct ToolCacheSource: CleanupSource {
               let output = query(pip, ["cache", "dir"], ctx),
               !(output.stdout + "\n" + output.stderr).localizedCaseInsensitiveContains("cache is disabled"),
               let cache = root(Self.pathOutput(output.stdout), ctx) else { return [] }
-        return [commandRow(.pip, cache, pip, ["cache", "purge"], timeout: 120)]
+        return [commandRow(.pip, cache, pip, ["cache", "purge", "--cache-dir", cache.path], timeout: 120)]
     }
 
     private func cargoRows(_ ctx: CleanupContext) -> [CleanupRow] {
@@ -220,10 +263,11 @@ struct ToolCacheSource: CleanupSource {
         guard lines.count == 2 || (lines.count == 3 && lines[2].isEmpty) else { return [] }
         var rows: [CleanupRow] = []
         if let builds = root(String(lines[0]), ctx) {
-            rows.append(commandRow(.goBuild, builds, go, ["clean", "-cache"], timeout: 300))
+            rows.append(commandRow(.goBuild, builds, go, ["clean", "-cache"], timeout: 300, environment: ["GOCACHE": builds.path]))
         }
         if let modules = root(String(lines[1]), ctx) {
-            rows.append(commandRow(.goMod, modules, go, ["clean", "-modcache"], timeout: 300, autoMarkable: false))
+            rows.append(commandRow(.goMod, modules, go, ["clean", "-modcache"], timeout: 300, autoMarkable: false,
+                                   environment: ["GOMODCACHE": modules.path]))
         }
         return rows
     }
@@ -234,18 +278,43 @@ struct ToolCacheSource: CleanupSource {
         return [directRow(.gradle, [cache])]
     }
 
-    private func mavenRows(_ ctx: CleanupContext) -> [CleanupRow] {
+    private func mavenOffer(_ ctx: CleanupContext) -> (row: CleanupRow, files: [MavenArtifact])? {
         let settings = ctx.home + "/.m2/settings.xml"
-        guard let path = MavenSettings.repository(settings: settings, home: ctx.home), let cache = root(path, ctx) else { return [] }
+        guard let path = MavenSettings.repository(settings: settings, home: ctx.home), let cache = root(path, ctx) else { return nil }
         let cargoHome = toolHome("CARGO_HOME", fallback: ".cargo", ctx)
         let gradleHome = toolHome("GRADLE_USER_HOME", fallback: ".gradle", ctx)
         let protected = [settings, ctx.home + "/.npmrc", cargoHome + "/bin", cargoHome + "/credentials.toml",
                          cargoHome + "/credentials", cargoHome + "/config.toml", cargoHome + "/config", gradleHome + "/gradle.properties"]
             .compactMap(Self.absolutePath)
-        guard !protected.contains(where: { Self.contains(cache.path, $0) || Self.contains($0, cache.path) }) else { return [] }
-        var row = directRow(.maven, [cache], safety: .review)
-        row.warning = "Puede eliminar paquetes que instalaste localmente con mvn install."
-        return [row]
+        guard !protected.contains(where: { Self.contains(cache.path, $0) || Self.contains($0, cache.path) }) else { return nil }
+        let archives = ctx.home + "/Library/Developer/Xcode/Archives"
+        guard cache.sameVolume, !Self.contains(cache.path, archives), !Self.contains(archives, cache.path),
+              !ctx.projects.contains(where: { Self.contains($0.repoRoot, cache.path) || Self.contains(cache.path, $0.repoRoot) }),
+              let files = MavenArtifact.inventory(cache.path, ctx) else {
+            var info = row(.maven, [cache], operation: .none, safety: .showOnly, autoMarkable: false)
+            info.detail = "No se pudo verificar que esta carpeta contenga solo un repositorio de Maven."
+            info.recognized = false
+            return (info, [])
+        }
+        let paths = files.map(\.path)
+        var offer = row(.maven, [cache], operation: .removeItems(paths), safety: .review, autoMarkable: false)
+        offer.measureRoots = paths
+        offer.warning = "Puede eliminar paquetes que instalaste localmente con mvn install."
+        return (offer, files)
+    }
+
+    private func performMaven(_ approved: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
+        guard let busy = ctx.busyPaths(), let current = mavenOffer(ctx), current.row.isSelectable,
+              current.row.safety == approved.safety, current.row.paths == approved.paths, current.row.operation == approved.operation,
+              let root = current.row.paths.first, !busy.contains(where: { Self.contains(root, $0) }) else {
+            return .init(rowID: approved.id, done: false, problems: ["El repositorio de Maven cambió o está en uso."])
+        }
+        for file in current.files {
+            guard !ctx.isCancelled(), file.removeIfUnchanged() else {
+                return .init(rowID: approved.id, done: false, problems: ["No se pudo borrar el archivo de Maven: " + file.path])
+            }
+        }
+        return .init(rowID: approved.id, done: true)
     }
 
     private func toolHome(_ variable: String, fallback: String, _ ctx: CleanupContext) -> String {
@@ -256,9 +325,10 @@ struct ToolCacheSource: CleanupSource {
     }
 
     private func commandRow(
-        _ cache: Cache, _ root: Root, _ executable: String, _ arguments: [String], timeout: TimeInterval, autoMarkable: Bool = true
+        _ cache: Cache, _ root: Root, _ executable: String, _ arguments: [String], timeout: TimeInterval, autoMarkable: Bool = true,
+        environment: [String: String] = [:]
     ) -> CleanupRow {
-        let command = Self.command(executable, arguments, timeout: timeout)
+        let command = Self.command(executable, arguments, timeout: timeout, environment: environment)
         return row(cache, [root], operation: .commands([command]), safety: .safe, autoMarkable: autoMarkable)
     }
 
@@ -280,22 +350,25 @@ struct ToolCacheSource: CleanupSource {
     }
 
     private func checkBusyPaths(in rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
-        guard rows.contains(where: { row in
-            if case .emptyContents = row.operation { return true }
-            return false
-        }) else { return rows }
+        func needsUsageCheck(_ row: CleanupRow) -> Bool {
+            switch row.operation {
+            case .emptyContents, .removeItems: return true
+            case .commands: return row.id == Cache.pnpm.rowID
+            default: return false
+            }
+        }
+        guard rows.contains(where: needsUsageCheck) else { return rows }
         let busy = ctx.busyPaths()?.map { "/" + $0.split(separator: "/").joined(separator: "/") }
         return rows.map { row in
-            guard case let .emptyContents(roots, _) = row.operation else { return row }
+            guard needsUsageCheck(row), let root = row.paths.first else { return row }
             var row = row
             guard let busy else {
                 row.blockedReason = "No se pudo comprobar si la caché está en uso."
                 return row
             }
-            if row.id == Cache.gradle.rowID, busy.contains(where: { Self.contains(roots[0], $0) }) {
-                row.blockedReason = "Gradle está usando la caché."
+            if [Cache.gradle.rowID, Cache.pnpm.rowID, Cache.maven.rowID].contains(row.id), busy.contains(where: { Self.contains(root, $0) }) {
+                row.blockedReason = "La caché está en uso."
             } else if row.id == Cache.npx.rowID {
-                let root = roots[0]
                 let active = busy.filter { Self.contains(root, $0) }
                 if active.contains(where: { Self.contains($0, root) }) {
                     row.blockedReason = "npx está usando la caché."
@@ -310,7 +383,7 @@ struct ToolCacheSource: CleanupSource {
                     })
                     let keep = children.filter { busyChildren.contains($0.lowercased()) }.sorted().map { root + "/" + $0 }
                     row.measureExcluding = keep
-                    row.operation = .emptyContents(roots: roots, keep: keep)
+                    row.operation = .emptyContents(roots: [root], keep: keep)
                 }
             }
             return row
@@ -320,7 +393,7 @@ struct ToolCacheSource: CleanupSource {
     private static func sameAction(_ displayed: CleanupOperation, _ current: CleanupOperation) -> Bool {
         if case let .emptyContents(displayedRoots, _) = displayed,
            case let .emptyContents(currentRoots, _) = current {
-            // Use the fresh exclusions if a process opened or closed an npx directory.
+            // Exclusions from both scans are kept at execution.
             return displayedRoots == currentRoots
         }
         return displayed == current
@@ -366,18 +439,20 @@ struct ToolCacheSource: CleanupSource {
         return path
     }
 
-    private func query(_ executable: String, _ arguments: [String], timeout: TimeInterval = 10, _ ctx: CleanupContext) -> ToolOutput? {
-        let output = run(Self.command(executable, arguments, timeout: timeout), ctx)
+    private func query(_ executable: String, _ arguments: [String], timeout: TimeInterval = 10,
+                       environment: [String: String] = [:], _ ctx: CleanupContext) -> ToolOutput? {
+        let output = run(Self.command(executable, arguments, timeout: timeout, environment: environment), ctx)
         return Self.succeeded(output) && !ctx.isCancelled() ? output : nil
     }
 
-    private static func command(_ executable: String, _ arguments: [String], timeout: TimeInterval) -> ToolCommand {
+    private static func command(_ executable: String, _ arguments: [String], timeout: TimeInterval,
+                                environment: [String: String]) -> ToolCommand {
         .init(executable: executable, arguments: arguments, timeout: timeout, extraEnvironment: [
             "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1",
             "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0", "COREPACK_ENABLE_NETWORK": "0",
             "npm_config_update_notifier": "false", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
             "NO_COLOR": "1", "TERM": "dumb", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"
-        ])
+        ].merging(environment) { _, pinned in pinned })
     }
 
     private func run(_ command: ToolCommand, _ ctx: CleanupContext) -> ToolOutput {
@@ -392,6 +467,10 @@ struct ToolCacheSource: CleanupSource {
         var environment = ctx.environment.processEnvironment(base: ProcessInfo.processInfo.environment)
         environment["HOME"] = ctx.home
         environment["PWD"] = cwd
+        if command.extraEnvironment["BUN_INSTALL_CACHE_DIR"] != nil {
+            // Older Bun versions also purge bunx packages from the temporary directory.
+            environment["TMPDIR"] = cwd
+        }
         environment.merge(command.extraEnvironment) { _, fixed in fixed }
         return ctx.runner.run(command, environment: environment, cwd: cwd, isCancelled: ctx.isCancelled)
     }
@@ -409,6 +488,123 @@ struct ToolCacheSource: CleanupSource {
               let multiplier = ["B": 1.0, "K": 1024, "M": 1_048_576, "G": 1_073_741_824, "T": 1_099_511_627_776][String(text[unit].prefix(1)).uppercased()]
         else { return nil }
         return Int64(exactly: (value * multiplier).rounded(.down))
+    }
+}
+
+/// A Maven repository is configurable and may actually be a checkout or a directory of user files.
+/// Only regular files matching group/artifact/version/artifact-version[-classifier].{jar,pom} are candidates.
+private struct MavenArtifact {
+    let path: String
+    let info: stat
+
+    static func inventory(_ root: String, _ ctx: CleanupContext) -> [MavenArtifact]? {
+        let components = root.split(separator: "/").map(String.init)
+        guard !components.contains(where: { $0.lowercased() == ".git" || $0.lowercased().hasSuffix(".xcarchive") }),
+              outsideCheckout(root) else { return nil }
+        let fd = WorktreeCleanupCore.openNoFollow("/", components[...])
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        var files: [MavenArtifact] = []
+        guard fstat(fd, &info) == 0, scan(fd, path: root, parts: [], device: info.st_dev, files: &files, ctx) else { return nil }
+        return files.sorted { $0.path < $1.path }
+    }
+
+    private static func outsideCheckout(_ path: String) -> Bool {
+        var directory = path
+        var info = stat()
+        while !directory.isEmpty {
+            guard lstat(directory + "/.git", &info) == -1, errno == ENOENT else { return false }
+            guard let slash = directory.lastIndex(of: "/") else { return false }
+            directory = String(directory[..<slash])
+        }
+        return true
+    }
+
+    private static func scan(_ fd: Int32, path: String, parts: [String], device: dev_t,
+                             files: inout [MavenArtifact], _ ctx: CleanupContext) -> Bool {
+        guard !ctx.isCancelled(), parts.count < 64 else { return false }
+        let listing = dup(fd)
+        guard listing >= 0 else { return false }
+        guard let dir = fdopendir(listing) else { close(listing); return false }
+        defer { closedir(dir) }
+        let start = files.count
+        var regular: [String: stat] = [:]
+        while !ctx.isCancelled() {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                guard errno == 0 else { return false }
+                break
+            }
+            let name = withUnsafeBytes(of: entry.pointee.d_name) {
+                String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+            }
+            guard let name else { return false }
+            if name == "." || name == ".." { continue }
+            guard validComponent(name) else { return false }
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == device else { return false }
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR:
+                guard !name.lowercased().hasSuffix(".xcarchive") else { return false }
+                let child = openat(fd, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                guard child >= 0 else { return false }
+                defer { close(child) }
+                var opened = stat()
+                guard fstat(child, &opened) == 0, opened.st_dev == device, opened.st_ino == info.st_ino,
+                      scan(child, path: path + "/" + name, parts: parts + [name], device: device, files: &files, ctx)
+                else { return false }
+            case S_IFREG: regular[name] = info
+            default: return false
+            }
+        }
+        guard !ctx.isCancelled() else { return false }
+        let artifacts = Set(regular.keys.filter { isArtifact($0, parts: parts) })
+        for (name, info) in regular {
+            if artifacts.contains(name) {
+                files.append(.init(path: path + "/" + name, info: info))
+            } else {
+                // Metadata and checksums are evidence of layout, never deletion targets.
+                let ext = (name as NSString).pathExtension
+                let base = ["md5", "sha1", "sha256", "sha512"].contains(ext) ? (name as NSString).deletingPathExtension : name
+                let metadata = base == "maven-metadata.xml" || (base.hasPrefix("maven-metadata-") && base.hasSuffix(".xml"))
+                guard (!parts.isEmpty && metadata) || (!artifacts.isEmpty && name == "_remote.repositories") ||
+                        (name != base && artifacts.contains(base)) else { return false }
+            }
+        }
+        // Every branch, including each top-level group, must lead to at least one coordinate-matched artifact.
+        return files.count > start
+    }
+
+    private static func validComponent(_ name: String) -> Bool {
+        !name.hasPrefix(".") && name.utf8.allSatisfy { byte in
+            (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) ||
+                [43, 45, 46, 95].contains(byte)
+        }
+    }
+
+    private static func isArtifact(_ name: String, parts: [String]) -> Bool {
+        guard parts.count >= 3, name.hasSuffix(".jar") || name.hasSuffix(".pom") else { return false }
+        let stem = name.dropLast(4)
+        let coordinate = parts[parts.count - 2] + "-" + parts[parts.count - 1]
+        return stem == coordinate || (stem.hasPrefix(coordinate + "-") && stem.count > coordinate.count + 1)
+    }
+
+    func removeIfUnchanged() -> Bool {
+        let url = URL(fileURLWithPath: path)
+        let parent = url.deletingLastPathComponent().path
+        guard Self.outsideCheckout(parent) else { return false }
+        let fd = WorktreeCleanupCore.openNoFollow("/", parent.split(separator: "/").map(String.init)[...])
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var current = stat()
+        let name = url.lastPathComponent
+        guard fstatat(fd, name, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_mode & S_IFMT == S_IFREG,
+              current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+              current.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+              current.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else { return false }
+        // No recursive operation: even a last-instant directory replacement cannot have its contents removed.
+        return unlinkat(fd, name, 0) == 0
     }
 }
 
