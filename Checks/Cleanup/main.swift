@@ -69,6 +69,10 @@ func runChecks() throws {
     let untouched = try String(contentsOf: outside, encoding: .utf8)
     try expect(untouched == "protected", "a symlink target outside the root must survive")
 
+    appLanguageOverride = "es"
+    defer { appLanguageOverride = nil }
+    try expect(CleanupText.archives.text() == "Archivos de compilaciones", "cleanup must use the app language")
+
     let cache = CleanupMeasurementCache()
     cache.store("row", 123)
     try expect(cache.value("row") == 123, "measurements should be reusable")

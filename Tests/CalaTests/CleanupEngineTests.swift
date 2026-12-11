@@ -219,14 +219,201 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertEqual(count.calls, 1)
     }
 
-    private func context(busy: @escaping () -> [String]? = { [] }) -> CleanupContext {
+    func testCheckoutMarkersProtectAncestorsDescendantsAndTheirSiblings() throws {
+        for marker in ["directory", "gitfile", "dangling"] {
+            let cache = try directory(marker)
+            let repo = try directory(marker + "/packages/checkout")
+            let file = try write(marker + "/packages/checkout/output/work")
+            let sibling = try write(marker + "/unrelated")
+            let markerPath = repo + "/.git"
+            XCTAssertTrue(CleanupFS.isAcceptableRoot(cache, home: home))
+            switch marker {
+            case "directory": try FileManager.default.createDirectory(atPath: markerPath, withIntermediateDirectories: false)
+            case "gitfile": try Data("gitdir: elsewhere".utf8).write(to: URL(fileURLWithPath: markerPath))
+            default: try FileManager.default.createSymbolicLink(atPath: markerPath, withDestinationPath: "missing")
+            }
+            for root in [cache, repo, repo + "/output"] {
+                XCTAssertFalse(CleanupFS.isAcceptableRoot(root, home: home), root)
+                XCTAssertFalse(CleanupFS.emptyContents(roots: [root], keep: [], context: context()).isEmpty)
+                XCTAssertFalse(CleanupFS.removeItems([root], context: context()).isEmpty)
+                XCTAssertFalse(CleanupFS.moveToTrash([root], context: context()).isEmpty)
+            }
+            XCTAssertFalse(CleanupFS.removeItems([file], context: context()).isEmpty)
+            XCTAssertTrue(exists(file))
+            XCTAssertTrue(exists(sibling))
+        }
+        let file = try write("cache/output")
+        _ = try write(".git")
+        XCTAssertFalse(CleanupFS.isAcceptableRoot(home + "/cache", home: home))
+        XCTAssertFalse(CleanupFS.removeItems([file], context: context()).isEmpty)
+        XCTAssertTrue(exists(file))
+    }
+
+    func testArchivesProtectsAncestorsAndContentsOnly() throws {
+        let xcode = try directory("Library/Developer/Xcode")
+        let archives = xcode + "/Archives"
+        let work = try write("Library/Developer/Xcode/Archives/build/payload")
+        let sibling = try directory("Library/Developer/Xcode/Archives-old")
+        for path in [xcode, archives, archives + "/build"] {
+            XCTAssertFalse(CleanupFS.isAcceptableRoot(path, home: home))
+            XCTAssertFalse(CleanupFS.emptyContents(roots: [path], keep: [], context: context()).isEmpty)
+            XCTAssertFalse(CleanupFS.removeItems([path], context: context()).isEmpty)
+            XCTAssertFalse(CleanupFS.moveToTrash([path], context: context()).isEmpty)
+        }
+        XCTAssertTrue(exists(work))
+        XCTAssertTrue(CleanupFS.isAcceptableRoot(sibling, home: home))
+    }
+
+    func testRegenerableProjectExceptionStillProtectsArchives() throws {
+        let source = StubSource(id: .projects, act: { row, _ in .init(rowID: row.id, done: true) })
+        let engine = CleanupEngine(sources: [source])
+        for (folder, expected) in [("repo", true), ("Library/Developer/Xcode/Archives/repo", false)] {
+            let repo = try directory(folder)
+            _ = try write(folder + "/.git")
+            let generated = try directory(folder + "/.build")
+            var offer = row(.projects, repo, paths: [generated])
+            offer.operation = .projectRegenerable(repoRoot: repo, dirs: [.init(path: generated, kind: ".build")])
+            XCTAssertEqual(engine.perform([offer], context()).map(\.done), [expected])
+        }
+    }
+
+    func testNewlyOpenedXcodeKeepsDerivedDataDuringRun() throws {
+        let work = try write("Library/Developer/Xcode/DerivedData/build")
+        var apps: [RunningAppInfo] = []
+        var refreshes = 0
+        let ctx = context(refresh: { refreshes += 1; return apps }, volume: { _ in true })
+        let first = StubSource(id: .toolCaches, act: { row, ctx in
+            XCTAssertTrue(ctx.runningApps.isEmpty)
+            apps = [.init(bundleID: "com.apple.dt.Xcode", name: "Xcode", executableName: nil)]
+            return .init(rowID: row.id, done: true)
+        })
+        let xcode = XcodeSource()
+        let derived = try XCTUnwrap(xcode.discover(ctx).first { $0.id == "xcode:derived-data" })
+        XCTAssertTrue(derived.isSelectable)
+        let result = CleanupEngine(sources: [xcode, first]).perform([derived, row(.toolCaches, "first")], ctx)
+        XCTAssertEqual(result.map(\.done), [true, false])
+        XCTAssertEqual(refreshes, 2)
+        XCTAssertTrue(exists(work))
+    }
+
+    func testOverlappingDiscoveriesKeepCurrentClaims() throws {
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        var first = context(), second = context()
+        first.claimed = ["old"]
+        second.claimed = ["new"]
+        let oldContext = first
+        let source = StubSource(id: .toolCaches, find: { ctx in
+            if ctx.claimed == ["old"] {
+                entered.signal()
+                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+            }
+            return [self.row(.toolCaches, "shared")]
+        }, act: { row, ctx in
+            XCTAssertEqual(ctx.claimed, ["new"])
+            return .init(rowID: row.id, done: true)
+        })
+        let engine = CleanupEngine(sources: [source])
+        let finished = expectation(description: "superseded scan returned")
+        DispatchQueue.global().async {
+            engine.discoverAll(oldContext) { _ in XCTFail("Stale discovery delivered") }
+            finished.fulfill()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        var rows: [CleanupRow] = []
+        engine.discoverAll(second) { rows = $0 }
+        resume.signal()
+        wait(for: [finished], timeout: 5)
+        XCTAssertEqual(engine.perform(rows, context()).map(\.done), [true])
+    }
+
+    func testMeasurementFromSupersededDiscoveryCannotPublishOrPopulateCache() throws {
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        var calls = 0
+        let source = StubSource(id: .docker, find: { _ in [self.row(.docker, "images")] }, size: { _, _ in
+            calls += 1
+            if calls == 1 {
+                entered.signal()
+                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+            }
+            return .init(bytes: Int64(calls), kind: .exact)
+        })
+        let engine = CleanupEngine(sources: [source]), ctx = context()
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let old = rows
+        let finished = expectation(description: "old measurement returned")
+        DispatchQueue.global().async {
+            engine.measureAll(old, ctx) { _, _ in XCTFail("Stale in-flight measurement delivered") }
+            finished.fulfill()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        engine.discoverAll(ctx) { rows = $0 }
+        resume.signal()
+        wait(for: [finished], timeout: 5)
+        engine.measureAll(old, ctx) { _, _ in XCTFail("Stale rows started after a rescan") }
+        var sizes: [Int64?] = []
+        engine.measureAll(rows, ctx) { _, value in sizes.append(value?.bytes) }
+        XCTAssertEqual(sizes, [2])
+    }
+
+    func testSelectionPreservesPerRowExclusionsAndOverlappingRoots() throws {
+        let root = try directory("npx"), kept = try directory("npx/active")
+        let a = try write("npx/removable"), b = try write("npx/active/selected"), c = try write("npx/active/busy")
+        for path in [a, b, c] {
+            try Data(repeating: 42, count: 65536).write(to: URL(fileURLWithPath: path))
+        }
+        var parent = row(.toolCaches, "npx", paths: [root])
+        parent.measureExcluding = [kept]
+        let estimator = CleanupSelectionEstimator()
+        func check(_ rows: [CleanupRow], _ expected: Int64) {
+            let result = expectation(description: "selection with exclusions")
+            estimator.request(exactRows: rows, additive: 7) {
+                XCTAssertEqual($0, expected + 7)
+                result.fulfill()
+            }
+            wait(for: [result], timeout: 5)
+        }
+        let onlyParent = DiskEstimate.reclaimable(roots: [root], excluding: [kept], isCancelled: { false })
+        let child = row(.projects, "another-selection", paths: [b])
+        let childSize = DiskEstimate.reclaimable(roots: [b])
+        XCTAssertGreaterThan(childSize, 0)
+        check([parent], onlyParent)
+        check([parent, child], onlyParent + childSize)
+        parent.measureExcluding = []
+        check([parent, child], DiskEstimate.reclaimable(roots: [root]))
+    }
+
+    func testPerformAndRescanExpireSelectionMemo() {
+        var next: Int64 = 1
+        let estimator = CleanupSelectionEstimator { _ in next }
+        let engine = CleanupEngine(sources: [StubSource(id: .toolCaches)], cache: .init(selectionEstimator: estimator))
+        func check(_ expected: Int64) {
+            let result = expectation(description: "fresh selection")
+            engine.selectionEstimator.request(exactRoots: [home + "/cache"], additive: 0) {
+                XCTAssertEqual($0, expected)
+                result.fulfill()
+            }
+            wait(for: [result], timeout: 5)
+        }
+        check(1)
+        next = 2
+        engine.discoverAll(context()) { _ in }
+        check(2)
+        next = 3
+        _ = engine.perform([row(.toolCaches, "cache")], context())
+        check(3)
+    }
+
+    private func context(busy: @escaping () -> [String]? = { [] }, refresh: (() -> [RunningAppInfo])? = nil,
+                         volume: ((String) -> Bool)? = nil) -> CleanupContext {
         let environment = LoginEnvironment(path: [], variables: [:])
         let testHome = home!
         return CleanupContext(home: testHome, environment: environment,
                               tools: ToolLocator(environment: environment, home: testHome, developerToolsInstalled: false),
                               runner: UnusedRunner(), runningApps: [], ownBundleID: nil, busyPaths: busy,
                               projects: [], now: Date(), isCancelled: { false },
-                              sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: testHome) })
+                              sameVolumeAsHome: volume ?? { CleanupFS.sameVolumeAsHome($0, home: testHome) },
+                              refreshRunningApps: refresh)
     }
 
     private func row(_ source: CleanupSourceID, _ key: String, paths: [String] = []) -> CleanupRow {

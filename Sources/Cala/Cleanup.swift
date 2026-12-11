@@ -803,9 +803,11 @@ final class CleanupModel: ObservableObject {
     private var lastWorktreeScan: Date?
     private var scanToken: ModuleCancellation?
     private var scanContext: CleanupContext?
-    private var selectionEstimator = CleanupModel.makeEstimator()
-    private var recommendationEstimator = CleanupModel.makeEstimator()
-    private let measurementCache = CleanupMeasurementCache()
+    private let recommendationEstimator = CleanupSelectionEstimator()
+    private lazy var measurementCache = CleanupMeasurementCache(
+        selectionEstimator: CleanupSelectionEstimator { WorktreeSizing.estimate($0) },
+        additionalEstimators: [recommendationEstimator]
+    )
     private let worktreeScanQueue = DispatchQueue(label: "cala.cleanup.worktrees", qos: .utility)
     private let history = AgentHistorySource()
     private lazy var engine = CleanupEngine(
@@ -870,12 +872,15 @@ final class CleanupModel: ObservableObject {
                      runner: runner, runningApps: apps, ownBundleID: ownBundleID,
                      busyPaths: { Cleanup.busyPaths() }, projects: projects, now: Date(),
                      isCancelled: { token.isCancelled },
-                     sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: home) })
+                     sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: home) },
+                     refreshRunningApps: {
+                         if Thread.isMainThread { return currentApps() }
+                         return DispatchQueue.main.sync { currentApps() }
+                     })
     }
 
-    private static func currentContext(_ context: CleanupContext) -> CleanupContext {
+    private static func datedContext(_ context: CleanupContext) -> CleanupContext {
         var context = context
-        context.runningApps = DispatchQueue.main.sync { currentApps() }
         context.now = Date()
         return context
     }
@@ -944,8 +949,6 @@ final class CleanupModel: ObservableObject {
         scanningWorktrees = scope.contains(.worktrees)
         scanningRows = scope.contains(.sources)
         recommendedBytes = nil
-        selectionEstimator = Self.makeEstimator()
-        recommendationEstimator = Self.makeEstimator()
         let token = ModuleCancellation()
         scanToken = token
         let config = ConfigStore.shared.config
@@ -957,6 +960,12 @@ final class CleanupModel: ObservableObject {
         let logURL = WorktreeRemoval.trashLogURL
         DispatchQueue.global(qos: .utility).async {
             let context = Self.context(config: config, serverPaths: serverPaths, apps: apps, ownBundleID: ownBundleID, token: token)
+            guard !token.isCancelled else { return }
+            // Discovery starts a generation. Start both measurement batches after it is established.
+            var discovered: [CleanupRow] = []
+            if scope.contains(.sources) {
+                engine.discoverAll(context) { discovered = $0 }
+            }
             guard !token.isCancelled else { return }
             let repos = context.projects.map(\.repoRoot)
             if scope.contains(.worktrees) {
@@ -978,8 +987,6 @@ final class CleanupModel: ObservableObject {
                 }
             }
             if scope.contains(.sources) {
-                var discovered: [CleanupRow] = []
-                engine.discoverAll(context) { discovered = $0 }
                 var estimates: [String: CleanupEstimate] = [:]
                 engine.measureAll(discovered, context) { estimates[$0] = $1 }
                 let measured = discovered.compactMap { row -> CleanupRow? in
@@ -1084,32 +1091,21 @@ final class CleanupModel: ObservableObject {
     var worktreePlan: WorktreePlan { WorktreePlan.make(worktrees, actions: actions) }
     var selectedRows: [CleanupRow] { rows.filter { selected.contains($0.id) && canSelect($0) } }
 
-    private static func makeEstimator() -> CleanupSelectionEstimator {
-        CleanupSelectionEstimator(measureWithExclusions: { roots, excluded in
-            excluded.isEmpty ? WorktreeSizing.estimate(roots) : CleanupMeasure.exact(roots, excluding: excluded, isCancelled: { false })
-        })
-    }
-
     private func estimate(_ plan: WorktreePlan, rows: [CleanupRow], with estimator: CleanupSelectionEstimator,
                           done: @escaping (Int64) -> Void) {
         let exact = rows.filter { $0.estimate?.kind == .exact && !$0.measureRoots.isEmpty }
-        let roots = plan.roots + exact.flatMap(\.measureRoots)
-        let unfiltered = plan.roots + exact.filter { $0.measureExcluding.isEmpty }.flatMap(\.measureRoots)
-        let excluded = exact.flatMap(\.measureExcluding).filter { path in
-            !unfiltered.contains { CleanupDiscoveryPaths.contains(path, in: $0) }
-        }
         let additive = rows.filter { $0.estimate?.kind != .exact || $0.measureRoots.isEmpty }
             .reduce(Int64(0)) { total, row in
                 let (sum, overflow) = total.addingReportingOverflow(max(0, row.estimate?.bytes ?? 0))
                 return overflow ? Int64.max : sum
             }
-        estimator.request(exactRoots: roots, excluding: excluded, additive: additive, done: done)
+        estimator.request(exactRows: exact, additionalRoots: plan.roots, additive: additive, done: done)
     }
 
     private func refreshSelectionSize() {
         let plan = worktreePlan, rows = selectedRows
         selectionBytes = plan.roots.isEmpty && rows.isEmpty ? 0 : nil
-        estimate(plan, rows: rows, with: selectionEstimator) { [weak self] in self?.selectionBytes = $0 }
+        estimate(plan, rows: rows, with: engine.selectionEstimator) { [weak self] in self?.selectionBytes = $0 }
     }
 
     private func recommendation(now: Date = Date()) -> (rows: Set<String>, actions: [String: WorktreeAction]) {
@@ -1239,8 +1235,7 @@ final class CleanupModel: ObservableObject {
             DispatchQueue.main.async {
                 self.working = false
                 self.message = problem ?? tx("Copy returned to its original folder.", "Copia devuelta a su carpeta original.")
-                self.measurementCache.invalidate()
-                self.scan([.worktrees, .trash], replacing: [record.repo])
+                self.scan([.worktrees, .sources, .trash], replacing: [record.repo])
             }
         }
     }
@@ -1251,7 +1246,7 @@ final class CleanupModel: ObservableObject {
         message = ""
         let engine = self.engine, history = self.history
         DispatchQueue.global(qos: .utility).async {
-            let offer = history.oldConversationsAction(Self.currentContext(context))
+            let offer = history.oldConversationsAction(Self.datedContext(context))
             DispatchQueue.main.async {
                 guard let offer else {
                     self.working = false
@@ -1271,7 +1266,7 @@ final class CleanupModel: ObservableObject {
                 }
                 self.selected.remove(Self.trashID)
                 DispatchQueue.global(qos: .utility).async {
-                    let results = engine.perform([offer], context, refreshing: Self.currentContext)
+                    let results = engine.perform([offer], Self.datedContext(context))
                     DispatchQueue.main.async {
                         self.working = false
                         self.message = results.allSatisfy(\.done)
@@ -1357,7 +1352,7 @@ final class CleanupModel: ObservableObject {
             var problems = outcome.problems
             if let context, !offers.isEmpty {
                 let titles = Dictionary(uniqueKeysWithValues: offers.map { ($0.id, $0.title) })
-                for result in engine.perform(offers, context, refreshing: Self.currentContext) where !result.done {
+                for result in engine.perform(offers, Self.datedContext(context)) where !result.done {
                     let detail = result.problems.isEmpty ? tx("Action unavailable", "Acción no disponible") : result.problems.joined(separator: "\n")
                     problems.append((titles[result.rowID] ?? result.rowID) + ": " + detail)
                 }
@@ -1383,7 +1378,6 @@ final class CleanupModel: ObservableObject {
                 self.message = CleanupText.doneMessage(freed: freed, estimated: estimated, trashed: outcome.trashed)
                     + (problems.isEmpty ? "" : "\n" + problems.prefix(5).joined(separator: "\n"))
                 guard finished == nil else { finished?(); return }
-                self.measurementCache.invalidate()
                 let repos = Set(plan.rows.map(\.repoRoot))
                 var scope = CleanupScanScope.afterRemoval(sources: !offers.isEmpty || !repos.isEmpty,
                                                           trash: mayEmptyTrash || outcome.trashed > 0)

@@ -93,6 +93,17 @@ final class DiskEstimateTests: XCTestCase {
         assertNear(DiskEstimate.reclaimable(roots: [root + "/a.bin"]), 0)
     }
 
+    func testSameCloneIDOnTwoDevicesOnlyCountsCompleteFamilies() {
+        var families = DiskEstimate.CloneFamilies()
+        families.record(device: 1, cloneID: 42, refCount: 2, allocated: 4096)
+        families.record(device: 2, cloneID: 42, refCount: 2, allocated: 8192)
+        XCTAssertEqual(families.reclaimable(isCancelled: { false }), 0)
+        families.record(device: 2, cloneID: 42, refCount: 2, allocated: 8192)
+        XCTAssertEqual(families.reclaimable(isCancelled: { false }), 8192)
+        families.record(device: 1, cloneID: 42, refCount: 2, allocated: 4096)
+        XCTAssertEqual(families.reclaimable(isCancelled: { false }), 12288)
+    }
+
     func testHardLinkSplitAcrossRoots() throws {
         let r1 = try dir("r1")
         let r2 = try dir("r2")

@@ -118,9 +118,11 @@ struct LoginEnvironment: Equatable {
 struct ToolLocator: ToolLocating {
     let developerToolsInstalled: Bool
     private let directories: [String]
+    private let interpreterPath: [String]
 
     init(environment: LoginEnvironment, home: String, developerToolsInstalled: Bool) {
         self.developerToolsInstalled = developerToolsInstalled
+        interpreterPath = Self.absoluteDirectories(environment.path)
         directories = Self.absoluteDirectories(environment.path + Self.typicalDirectories(home: home))
     }
 
@@ -130,17 +132,78 @@ struct ToolLocator: ToolLocating {
         }
         for directory in directories {
             let path = directory + "/" + name
-            var info = stat()
-            guard stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, access(path, X_OK) == 0 else { continue }
-            if !developerToolsInstalled {
-                guard let resolved = realpath(path, nil) else { continue }
-                defer { free(resolved) }
-                guard directory.lowercased() != "/usr/bin",
-                      !String(cString: resolved).lowercased().hasPrefix("/usr/bin/") else { continue }
-            }
+            guard Self.isExecutableFile(path) else { continue }
+            if !developerToolsInstalled, !canLaunchWithoutCLT(path, seen: []) { continue }
             return path
         }
         return nil
+    }
+
+    private static func isExecutableFile(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0
+    }
+
+    private func interpreter(_ name: String) -> String? {
+        if name.hasPrefix("/") { return name }
+        guard !name.contains("/"), !name.isEmpty else { return nil }
+        // env and shell wrappers invoke the FIRST executable on the actual child PATH, including
+        // a developer shim. They do not apply the locator's fallback or skip unsafe candidates.
+        return interpreterPath.lazy.map { $0 + "/" + name }.first(where: Self.isExecutableFile)
+    }
+
+    private func canLaunchWithoutCLT(_ path: String, seen: Set<String>) -> Bool {
+        guard seen.count < 8, Self.isExecutableFile(path), let resolved = realpath(path, nil) else { return false }
+        defer { free(resolved) }
+        let target = String(cString: resolved)
+        guard !path.lowercased().hasPrefix("/usr/bin/"), !target.lowercased().hasPrefix("/usr/bin/"), !seen.contains(target) else { return false }
+        let fd = open(target, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        let count = read(fd, &bytes, bytes.count)
+        guard count >= 4 else { return false }
+        let prefix = bytes.prefix(count)
+        if !prefix.starts(with: [35, 33]) {
+            // Only native executables may terminate the chain. A shell can reinterpret plain text.
+            let magic = prefix.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            return [0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe,
+                    0xbebafeca, 0xcafebabf, 0xbfbafeca].contains(magic)
+        }
+        guard let newline = prefix.firstIndex(of: 10),
+              let line = String(bytes: prefix[2..<newline], encoding: .utf8) else { return false }
+        var words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard let first = words.first, first.hasPrefix("/") else { return false }
+        var program = first
+        words.removeFirst()
+        if URL(fileURLWithPath: first).resolvingSymlinksInPath().path == "/usr/bin/env" {
+            if words.first == "-S" { words.removeFirst() }
+            guard words.count == 1, let name = words.first, !name.hasPrefix("-"), !name.contains("="),
+                  let executable = interpreter(name) else { return false }
+            program = executable
+            words.removeAll()
+        }
+        let visited = seen.union([target])
+        guard canLaunchWithoutCLT(program, seen: visited) else { return false }
+        let shell = URL(fileURLWithPath: program).resolvingSymlinksInPath().lastPathComponent
+        guard ["sh", "bash", "zsh", "ksh", "dash", "fish", "csh", "tcsh"].contains(shell) else { return true }
+
+        // Dynamic shell wrappers can delegate to a shim even with a /bin/sh shebang. Accept a
+        // literal forwarding command only when we can validate its destination without executing it.
+        guard words.isEmpty, count < bytes.count,
+              let body = String(bytes: prefix[(newline + 1)...], encoding: .utf8) else { return false }
+        let lines = body.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        guard lines.count == 1 else { return false }
+        let tokens = lines[0].split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        // Literal shell builtins do not spawn an interpreter.
+        if let command = tokens.first, [":", "true", "false", "echo", "printf", "exit"].contains(command) {
+            return tokens.dropFirst().allSatisfy { $0.range(of: #"^[a-zA-Z0-9._%-]+$"#, options: .regularExpression) != nil }
+        }
+        guard tokens.first == "exec", tokens.count == 2 || (tokens.count == 3 && tokens[2] == #""$@""#),
+              tokens[1].range(of: #"^[a-zA-Z0-9_./+-]+$"#, options: .regularExpression) != nil,
+              let forwarded = interpreter(tokens[1]) else { return false }
+        return canLaunchWithoutCLT(forwarded, seen: visited)
     }
 
     fileprivate static func absoluteDirectories(_ paths: [String]) -> [String] {

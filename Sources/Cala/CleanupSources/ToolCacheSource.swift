@@ -280,7 +280,9 @@ struct ToolCacheSource: CleanupSource {
 
     private func mavenOffer(_ ctx: CleanupContext) -> (row: CleanupRow, files: [MavenArtifact])? {
         let settings = ctx.home + "/.m2/settings.xml"
-        guard let path = MavenSettings.repository(settings: settings, home: ctx.home), let cache = root(path, ctx) else { return nil }
+        guard let configured = MavenSettings.repository(settings: settings, home: ctx.home),
+              let path = Self.candidatePath(configured, home: ctx.home) else { return nil }
+        let cache = Root(path: path, sameVolume: ctx.sameVolumeAsHome(path))
         let cargoHome = toolHome("CARGO_HOME", fallback: ".cargo", ctx)
         let gradleHome = toolHome("GRADLE_USER_HOME", fallback: ".gradle", ctx)
         let protected = [settings, ctx.home + "/.npmrc", cargoHome + "/bin", cargoHome + "/credentials.toml",
@@ -288,12 +290,19 @@ struct ToolCacheSource: CleanupSource {
             .compactMap(Self.absolutePath)
         guard !protected.contains(where: { Self.contains(cache.path, $0) || Self.contains($0, cache.path) }) else { return nil }
         let archives = ctx.home + "/Library/Developer/Xcode/Archives"
-        guard cache.sameVolume, !Self.contains(cache.path, archives), !Self.contains(archives, cache.path),
+        let acceptable = isAcceptableRoot(cache.path, ctx.home)
+        guard acceptable, cache.sameVolume, !Self.contains(cache.path, archives), !Self.contains(archives, cache.path),
               !ctx.projects.contains(where: { Self.contains($0.repoRoot, cache.path) || Self.contains(cache.path, $0.repoRoot) }),
               let files = MavenArtifact.inventory(cache.path, ctx) else {
             var info = row(.maven, [cache], operation: .none, safety: .showOnly, autoMarkable: false)
             info.detail = "No se pudo verificar que esta carpeta contenga solo un repositorio de Maven."
             info.recognized = false
+            if !acceptable {
+                let fd = WorktreeCleanupCore.openNoFollow("/", path.split(separator: "/").map(String.init)[...])
+                guard fd >= 0 else { return nil }
+                close(fd)
+                info.measureRoots = []
+            }
             return (info, [])
         }
         let paths = files.map(\.path)
@@ -412,9 +421,14 @@ struct ToolCacheSource: CleanupSource {
         return "/" + components.joined(separator: "/")
     }
 
-    private func root(_ raw: String, _ ctx: CleanupContext) -> Root? {
+    private static func candidatePath(_ raw: String, home: String) -> String? {
         guard let path = Self.absolutePath(raw), path != "/",
-              let home = Self.absolutePath(ctx.home), !Self.contains(path, home),
+              let home = Self.absolutePath(home), !Self.contains(path, home) else { return nil }
+        return path
+    }
+
+    private func root(_ raw: String, _ ctx: CleanupContext) -> Root? {
+        guard let path = Self.candidatePath(raw, home: ctx.home),
               isAcceptableRoot(path, ctx.home) else { return nil }
         return .init(path: path, sameVolume: ctx.sameVolumeAsHome(path))
     }

@@ -70,6 +70,14 @@ struct CleanupRow: Identifiable, Equatable {
     var operation: CleanupOperation
     var revealPath: String? = nil
 
+    /// Immutable inputs from the discovery that produced this offer.
+    struct Discovery: Equatable {
+        let generation: UUID
+        let home: String
+        let claimed: [String]
+    }
+    var discovery: Discovery? = nil
+
     /// Allows unblocked actions while measuring or when they meet the minimum size.
     var isSelectable: Bool {
         safety != .showOnly && blockedReason == nil && (estimate.map { $0.bytes >= CleanupLimits.minimumOffer } ?? true)
@@ -116,6 +124,28 @@ struct CleanupContext {
     let sameVolumeAsHome: (String) -> Bool
     /// Paths already offered by earlier sources in the discovery order.
     var claimed: [String] = []
+
+    let refreshRunningApps: () -> [RunningAppInfo]
+
+    init(home: String, environment: LoginEnvironment, tools: ToolLocating, runner: ToolRunning,
+         runningApps: [RunningAppInfo], ownBundleID: String?, busyPaths: @escaping () -> [String]?,
+         projects: [DiscoveredProject], now: Date, isCancelled: @escaping () -> Bool,
+         sameVolumeAsHome: @escaping (String) -> Bool, claimed: [String] = [],
+         refreshRunningApps: (() -> [RunningAppInfo])? = nil) {
+        self.home = home
+        self.environment = environment
+        self.tools = tools
+        self.runner = runner
+        self.runningApps = runningApps
+        self.ownBundleID = ownBundleID
+        self.busyPaths = busyPaths
+        self.projects = projects
+        self.now = now
+        self.isCancelled = isCancelled
+        self.sameVolumeAsHome = sameVolumeAsHome
+        self.claimed = claimed
+        self.refreshRunningApps = refreshRunningApps ?? { runningApps }
+    }
 }
 
 /// Reports completion and any problems for a single row.

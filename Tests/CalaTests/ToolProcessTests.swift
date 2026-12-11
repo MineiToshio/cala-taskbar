@@ -135,6 +135,28 @@ final class ToolProcessTests: XCTestCase {
         XCTAssertEqual(enabled.executable(alias), bin + "/" + alias)
     }
 
+    func testLocatorChecksDirectEnvAndForwardedInterpretersWithoutCLT() throws {
+        let bin = home + "/wrappers"
+        let shim = "cala-fixture-python"
+        try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: bin + "/" + shim, withDestinationPath: "/usr/bin/python3")
+        let env = LoginEnvironment(path: [bin, "/usr/bin", "/bin"], variables: [:])
+        let absent = ToolLocator(environment: env, home: home, developerToolsInstalled: false)
+        let present = ToolLocator(environment: env, home: home, developerToolsInstalled: true)
+        let bad = ["#!/usr/bin/python3", "#!/usr/bin/env python3", "#!/usr/bin/env -S " + shim,
+                   "#!" + bin + "/" + shim, "#!/bin/sh\nexec /usr/bin/python3 \"$@\"",
+                   "#!/usr/bin/env -S PATH=/usr/bin python3", "#!" + bin + "/cala-wrapper",
+                   "#!/usr/bin/env " + shim]
+        let path = try makeExecutable(in: bin, name: "cala-wrapper")
+        for script in bad {
+            try Data((script + "\n").utf8).write(to: URL(fileURLWithPath: path))
+            XCTAssertNil(absent.executable("cala-wrapper"), script)
+            XCTAssertEqual(present.executable("cala-wrapper"), path)
+        }
+        try Data("#!/usr/bin/env sh\nexec /bin/echo \"$@\"\n".utf8).write(to: URL(fileURLWithPath: path))
+        XCTAssertEqual(absent.executable("cala-wrapper"), path)
+    }
+
     func testLocatorPrefersLoginPathOrder() throws {
         let first = try makeExecutable(in: home + "/first", name: "cala-test-tool")
         _ = try makeExecutable(in: home + "/second", name: "cala-test-tool")
