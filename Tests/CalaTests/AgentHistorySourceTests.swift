@@ -12,6 +12,20 @@ final class AgentHistorySourceTests: XCTestCase {
         try fixture.remove()
     }
 
+    func testEditingNestedCompanionKeepsTheWholeConversationAtExecution() throws {
+        let prefix = ".claude/projects/project/session"
+        let old = -CleanupLimits.oldConversations - 10
+        _ = try transcript(prefix, age: old)
+        _ = try transcript(prefix + "/subagents/work", age: old)
+        for dir in [prefix + "/subagents", prefix] { try fixture.date(dir, fixture.now.addingTimeInterval(old)) }
+        let source = AgentHistorySource(trash: { _, _ in XCTFail("Active group was moved"); return [] })
+        let ctx = fixture.context()
+        let row = try XCTUnwrap(source.oldConversationsAction(ctx))
+        try fixture.date(prefix + "/subagents/work.jsonl", fixture.now)
+        XCTAssertNil(source.oldConversationsAction(ctx))
+        XCTAssertFalse(source.perform(row, ctx).done)
+    }
+
     func testOldConversationsOnlyOlderThan180dAndNotBusy() throws {
         let cut = -CleanupLimits.oldConversations
         let old = try transcript(".claude/projects/project/old", age: cut - 1)
@@ -27,7 +41,7 @@ final class AgentHistorySourceTests: XCTestCase {
         _ = try transcript("Library/Application Support/Independent Editor/User/workspaceStorage/editor", age: cut - 1)
         var moved: [String] = []
         let source = AgentHistorySource(trash: { paths, _ in
-            moved = paths
+            moved += paths
             return []
         })
         let ctx = fixture.context(busy: { [busyFolder + "/open", busyTranscript] })
@@ -36,7 +50,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(Set(paths), [old, companion, closed, archived])
         XCTAssertFalse(row.isRecommended)
         XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(moved, paths)
+        XCTAssertEqual(Set(moved), Set(paths))
     }
 
     func testHistoryNeverRecommended() throws {
@@ -70,7 +84,7 @@ final class AgentHistorySourceTests: XCTestCase {
         let newlyOld = try transcript(".claude/projects/project/newly-old", age: cut + 1)
         var moved: [String] = []
         let source = AgentHistorySource(trash: { paths, _ in
-            moved = paths
+            moved += paths
             return []
         })
         let row = try XCTUnwrap(source.oldConversationsAction(fixture.context()))
@@ -95,6 +109,24 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertFalse(source.perform(row, unknown).done)
         _ = try fixture.directory(".claude/projects/project/old")
         XCTAssertFalse(source.perform(row, fixture.context()).done)
+    }
+
+    func testNewlyBusyCompanionAbortsEntireTrashOperation() throws {
+        let name = ".claude/projects/project/old"
+        let old = -CleanupLimits.oldConversations - 1
+        let transcript = try transcript(name, age: old)
+        let nested = try self.transcript(name + "/subagents/session", age: old)
+        for dir in [name, name + "/subagents"] { try fixture.date(dir, fixture.now.addingTimeInterval(old)) }
+        let source = AgentHistorySource()
+        let row = try XCTUnwrap(source.oldConversationsAction(fixture.context()))
+        var reads = 0
+        let ctx = fixture.context(busy: {
+            reads += 1
+            return reads == 1 ? [] : [nested]
+        })
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: transcript))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nested))
     }
 
     private func transcript(_ relative: String, age: TimeInterval) throws -> String {

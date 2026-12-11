@@ -2,6 +2,42 @@ import XCTest
 @testable import Cala
 
 final class AppCacheSourceTests: XCTestCase {
+    func testAppAndBrowserCleanupPreserveReservedDataEvenWithoutModels() throws {
+        let fixture = try CacheSourceFixture()
+        let token = try fixture.file("Library/Caches/HuggingFace/token")
+        let stored = try fixture.file("Library/Caches/HuggingFace/stored_tokens")
+        let conversation = try fixture.file("Library/Caches/lm-studio/conversations/chat")
+        let profile = "Library/Application Support/Google/Chrome/Default"
+        try fixture.file(profile + "/Preferences")
+        let offline = try fixture.file(profile + "/Service Worker/CacheStorage/document")
+        let cache = try fixture.file(profile + "/Cache/image")
+        let alternate = try fixture.file("Library/Caches/Google/Chrome/Default/Service Worker/CacheStorage/document")
+        let ordinaryPage = try fixture.file("Library/Caches/Google/Chrome/Default/Cache/image")
+        let ordinary = try fixture.file("Library/Caches/ordinary/data")
+        let ctx = fixture.context(variables: ["XDG_CACHE_HOME": fixture.home + "/Library/Caches"])
+        let source = AppCacheSource(emptyContents: fixture.emptyContents)
+        for row in source.discover(ctx) where row.isSelectable {
+            XCTAssertTrue(source.perform(row, ctx).done)
+        }
+        for path in [token, stored, conversation, offline, alternate] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path), path)
+        }
+        for path in [cache, ordinary, ordinaryPage] { XCTAssertFalse(FileManager.default.fileExists(atPath: path)) }
+    }
+
+    func testConfiguredCredentialHomeThroughAliasBlocksBrowserAndGenericAncestors() throws {
+        let fixture = try CacheSourceFixture()
+        let alias = fixture.home + "/credentials"
+        let store = try fixture.directory("Library/Caches/ordinary/nested")
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: store)
+        let profile = "Library/Application Support/Google/Chrome/Default"
+        try fixture.file(profile + "/Preferences")
+        let apiToken = try fixture.file(profile + "/Cache/secret")
+        let ctx = fixture.context(variables: ["HF_HOME": alias, "HF_TOKEN_PATH": apiToken])
+        // The token under HF_HOME may be created between discovery and execution.
+        XCTAssertTrue(AppCacheSource().discover(ctx).isEmpty)
+    }
+
     func testAppleOwnAndRunningSkipped() throws {
         let fixture = try CacheSourceFixture()
         for name in ["COM.APPLE.Test", "org.example.Cala", "ORG.EXAMPLE.CALA.mail", "org.example.Open", "org.example.OPEN.helper"] {
@@ -72,7 +108,7 @@ final class AppCacheSourceTests: XCTestCase {
 
     func testBrowserBlockedWhileRunning() throws {
         let fixture = try CacheSourceFixture()
-        let content = try fixture.file("Library/Caches/Google/Chrome/content")
+        let content = try fixture.file("Library/Caches/Google/Chrome/Default/Cache/content")
         let source = AppCacheSource(emptyContents: fixture.emptyContents)
         let closed = try XCTUnwrap(source.discover(fixture.context()).first)
         XCTAssertTrue(closed.isRecommended)
@@ -90,7 +126,7 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: content))
     }
 
-    func testBrowserPathsSameAsBefore() throws {
+    func testBrowserCatalogIncludesOnlyCacheLeaves() throws {
         let fixture = try CacheSourceFixture()
         let catalog: [(id: String, caches: String, support: String?)] = [
             ("com.google.Chrome", "Google/Chrome", "Google/Chrome"),
@@ -105,10 +141,11 @@ final class AppCacheSourceTests: XCTestCase {
         ]
         let topCaches = ["GrShaderCache", "ShaderCache", "GraphiteDawnCache", "component_crx_cache"]
         let profileCaches = ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
-                             "Service Worker/CacheStorage", "Service Worker/ScriptCache"]
+                             "Service Worker/ScriptCache"]
         var expected: [String: [String]] = [:]
         for browser in catalog {
-            var paths = [try fixture.directory("Library/Caches/" + browser.caches)]
+            let leaf = browser.support != nil ? "Default/Cache" : (browser.caches == "Firefox" ? "Profiles/profile/cache2" : "WebKitCache")
+            var paths = [try fixture.directory("Library/Caches/" + browser.caches + "/" + leaf)]
             if let support = browser.support {
                 let root = "Library/Application Support/" + support
                 for cache in topCaches { paths.append(try fixture.directory(root + "/" + cache)) }

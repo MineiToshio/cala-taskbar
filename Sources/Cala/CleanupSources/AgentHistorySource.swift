@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Reports local history sizes and supports a separate, explicit Trash action for old conversations.
@@ -21,8 +22,10 @@ struct AgentHistorySource: CleanupSource {
         let codex: [URL]
     }
 
-    private struct Conversation {
-        let files: [String]
+    private struct Conversation: Equatable {
+        let transcript: String
+        let companion: String?
+        var files: [String] { [transcript] + [companion].compactMap { $0 } }
     }
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
@@ -67,7 +70,9 @@ struct AgentHistorySource: CleanupSource {
 
     /// Called by a dedicated history action. The rows for the general cleanup plan are informational.
     func oldConversationsAction(_ ctx: CleanupContext) -> CleanupRow? {
-        let files = oldConversations(ctx).flatMap(\.files)
+        var files: [String] = []
+        visitOldConversations(ctx) { files += $0.files }
+        files.sort()
         guard !files.isEmpty, !ctx.isCancelled() else { return nil }
         return .init(id: Self.trashActionID, source: .agentHistory,
                      title: "Mover a la Papelera las conversaciones de hace más de 6 meses…",
@@ -81,30 +86,64 @@ struct AgentHistorySource: CleanupSource {
               row.blockedReason == nil, case let .moveToTrash(planned) = row.operation,
               !planned.isEmpty, !ctx.isCancelled() else { return .init(rowID: row.id, done: false) }
         let approved = Set(planned)
-        // Recheck complete groups. A companion that appeared after confirmation needs a new offer.
-        let files = oldConversations(ctx).filter { approved.isSuperset(of: $0.files) }.flatMap(\.files)
-        guard !files.isEmpty, !ctx.isCancelled() else {
-            return .init(rowID: row.id, done: false, problems: ["Ya no hay conversaciones seleccionadas disponibles para mover."])
+        let paths = CleanupDiscoveryPaths(home: ctx.home)
+        var attempted = Set<String>()
+        var problems: [String] = []
+        visitOldConversations(ctx) { conversation in
+            let companion = (conversation.transcript as NSString).deletingPathExtension
+            guard approved.contains(conversation.transcript),
+                  approved.contains(companion) == (conversation.companion != nil) else { return }
+            guard let busy = ctx.busyPaths(), !Self.inUse(conversation.files, busy: busy),
+                  oldGroup(at: conversation.transcript, paths: paths, ctx: ctx) == conversation, !ctx.isCancelled() else { return }
+            attempted.formUnion(conversation.files)
+            // Move every member against the same just-verified snapshot. A new partial
+            // busy list inside CleanupFS could otherwise move only half the conversation.
+            let moveContext = CleanupContext(
+                home: ctx.home, environment: ctx.environment, tools: ctx.tools, runner: ctx.runner,
+                runningApps: ctx.runningApps, ownBundleID: ctx.ownBundleID, busyPaths: { busy },
+                projects: ctx.projects, now: ctx.now, isCancelled: ctx.isCancelled,
+                sameVolumeAsHome: ctx.sameVolumeAsHome, claimed: ctx.claimed
+            )
+            problems += trash(conversation.files, moveContext)
         }
-        var problems = trash(files, ctx)
-        if Set(files) != approved {
+        if attempted != approved || ctx.isCancelled() {
             problems.append("Se conservaron las conversaciones seleccionadas que cambiaron o están en uso.")
         }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
     }
 
-    private func oldConversations(_ ctx: CleanupContext) -> [Conversation] {
-        guard !ctx.isCancelled(), let busy = ctx.busyPaths()?.map(WorktreeCleanupCore.realPath) else { return [] }
+    private static func inUse(_ group: [String], busy: [String]) -> Bool {
+        busy.contains { path in
+            let physical = WorktreeCleanupCore.realPath(path)
+            return group.contains { CacheSourceSupport.contains(physical, in: $0) }
+        }
+    }
+
+    private func oldGroup(at transcript: String, paths: CleanupDiscoveryPaths, ctx: CleanupContext) -> Conversation? {
+        let cutoff = ctx.now.addingTimeInterval(-CleanupLimits.oldConversations)
+        guard let file = paths.datedFile(transcript), file.date < cutoff else { return nil }
+        let companion = file.url.deletingPathExtension().path
+        var info = stat()
+        if lstat(companion, &info) != 0 {
+            return errno == ENOENT ? Conversation(transcript: file.url.path, companion: nil) : nil
+        }
+        guard let folder = paths.directory(companion), ctx.sameVolumeAsHome(folder.path),
+              let newest = CleanupDiscoveryPaths.newestModification(
+                in: folder.path, cutoff: cutoff, history: true, isCancelled: ctx.isCancelled
+              ), newest < cutoff else { return nil }
+        return Conversation(transcript: file.url.path, companion: folder.path)
+    }
+
+    private func visitOldConversations(_ ctx: CleanupContext, visit: (Conversation) -> Void) {
+        guard !ctx.isCancelled(), let busy = ctx.busyPaths()?.map(WorktreeCleanupCore.realPath) else { return }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let roots = historyRoots(ctx, paths: paths)
         let claudeProjects = roots.claude.map { paths.children($0.path) } ?? []
-        let cutoff = ctx.now.addingTimeInterval(-CleanupLimits.oldConversations)
-        let claimed = ctx.claimed.map(WorktreeCleanupCore.realPath)
+        let claimed = (ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx)).map(WorktreeCleanupCore.realPath)
         var pending = (claudeProjects.map { ($0, false) } + roots.codex.map { ($0, true) })
         var visited = Set<String>()
-        var conversations: [Conversation] = []
         while let (candidate, recursive) = pending.popLast() {
-            guard !ctx.isCancelled() else { return [] }
+            guard !ctx.isCancelled() else { return }
             guard let directory = paths.directory(candidate.path), ctx.sameVolumeAsHome(directory.path),
                   visited.insert(directory.path).inserted else { continue }
             let entries = paths.children(directory.path)
@@ -115,24 +154,15 @@ struct AgentHistorySource: CleanupSource {
             }
 
             for transcript in transcripts {
-                guard !ctx.isCancelled() else { return [] }
-                guard let file = paths.datedFile(transcript.path), file.date < cutoff else { continue }
-                let companion = file.url.deletingPathExtension().path
-                var group = [file.url.path]
-                if entries.contains(where: { $0.path == companion }) {
-                    guard let folder = paths.directory(companion) else { continue }
-                    group.append(folder.path)
-                }
-                guard group.allSatisfy({ path in
+                guard !ctx.isCancelled() else { return }
+                guard let group = oldGroup(at: transcript.path, paths: paths, ctx: ctx) else { continue }
+                guard group.files.allSatisfy({ path in
                     ctx.sameVolumeAsHome(path)
-                        && !busy.contains(where: { CleanupDiscoveryPaths.contains($0, in: path) })
-                        && !claimed.contains(where: {
-                            CleanupDiscoveryPaths.contains($0, in: path) || CleanupDiscoveryPaths.contains(path, in: $0)
-                        })
+                        && !busy.contains(where: { CacheSourceSupport.contains($0, in: path) })
+                        && !CacheSourceSupport.overlaps(path, any: claimed)
                 }) else { continue }
-                conversations.append(.init(files: group))
+                visit(group)
             }
         }
-        return conversations.sorted { $0.files[0] < $1.files[0] }
     }
 }

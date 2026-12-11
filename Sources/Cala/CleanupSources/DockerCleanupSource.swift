@@ -1,13 +1,16 @@
+import Darwin
 import Foundation
 
 /// Offers Docker cleanup only with a running daemon in a local context.
 struct DockerCleanupSource: CleanupSource {
     let id: CleanupSourceID = .docker
 
+    var resolveSocket: (String) -> String? = DockerCleanupSource.ownedSocket
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               let session = CleanupDeveloperToolSession(ctx) else { return [] }
-        return discover(docker, session)
+        return discover(docker, session, home: ctx.home)
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -21,9 +24,10 @@ struct DockerCleanupSource: CleanupSource {
         guard row.source == id, row.isSelectable,
               let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               var session = CleanupDeveloperToolSession(ctx),
-              let current = discover(docker, session).first(where: { $0.id == row.id }),
+              let current = discover(docker, session, home: ctx.home).first(where: { $0.id == row.id }),
               current.isSelectable, current.operation == row.operation,
-              case let .commands(commands) = current.operation, let command = commands.first else { return result }
+              case let .commands(commands) = current.operation, let command = commands.first,
+              let endpoint = command.extraEnvironment["DOCKER_HOST"], localHost(endpoint, home: ctx.home) == endpoint else { return result }
         session.environment.removeValue(forKey: "DOCKER_CONTEXT")
         let output = session.run(command)
         result.done = session.succeeded(output)
@@ -31,14 +35,13 @@ struct DockerCleanupSource: CleanupSource {
         return result
     }
 
-    private func discover(_ docker: String, _ session: CleanupDeveloperToolSession) -> [CleanupRow] {
+    private func discover(_ docker: String, _ session: CleanupDeveloperToolSession, home: String) -> [CleanupRow] {
         let context = session.run(.init(executable: docker, arguments: [
             "context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"
         ], timeout: 5))
         guard session.succeeded(context),
               let host = try? JSONDecoder().decode(String.self, from: Data(context.stdout.utf8)),
-              host.hasPrefix("unix:///"), host.count > "unix:///".count,
-              !host.utf8.contains(0) else { return [] }
+              let verifiedHost = localHost(host, home: home) else { return [] }
         if let override = session.environment["DOCKER_HOST"], !override.isEmpty, override != host,
            (session.environment["DOCKER_CONTEXT"] ?? "").isEmpty || session.environment["DOCKER_CONTEXT"] == "default" {
             return []
@@ -47,7 +50,7 @@ struct DockerCleanupSource: CleanupSource {
         // Pin the inspected socket for daemon requests, even if the configured context changes.
         var local = session
         local.environment.removeValue(forKey: "DOCKER_CONTEXT")
-        let endpoint = ["DOCKER_HOST": host]
+        let endpoint = ["DOCKER_HOST": verifiedHost]
         let info = local.run(.init(executable: docker, arguments: [
             "info", "--format", "{{json .ServerVersion}}"
         ], timeout: 8, extraEnvironment: endpoint))
@@ -84,6 +87,38 @@ struct DockerCleanupSource: CleanupSource {
                               estimate: .init(bytes: volumes, kind: .reported), operation: .none))
         }
         return rows
+    }
+
+    private static func ownedSocket(_ path: String) -> String? {
+        var info = stat()
+        if path == "/var/run/docker.sock" {
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK else { return nil }
+        }
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        guard lstat(resolved, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK,
+              info.st_uid == getuid() else { return nil }
+        return String(cString: resolved)
+    }
+
+    private func localHost(_ host: String, home: String) -> String? {
+        guard host.hasPrefix("unix:///") else { return nil }
+        let path = String(host.dropFirst("unix://".count))
+        guard CacheSourceSupport.absolutePath(path) == path else { return nil }
+        func known(_ path: String, under home: String) -> Bool {
+            guard let relative = WorktreeCleanupCore.relative(path, to: home) else { return false }
+            switch relative {
+            case ".docker/run/docker.sock", ".orbstack/run/docker.sock", ".rd/docker.sock",
+                 "Library/Containers/com.docker.docker/Data/docker.raw.sock": return true
+            default:
+                let parts = relative.split(separator: "/")
+                return parts.count == 3 && parts[0] == ".colima" && parts[2] == "docker.sock"
+            }
+        }
+        let canonicalHome = WorktreeCleanupCore.realPath(home)
+        guard path == "/var/run/docker.sock" || known(path, under: home) || known(path, under: canonicalHome),
+              let physical = resolveSocket(path), known(physical, under: canonicalHome) else { return nil }
+        return "unix://" + physical
     }
 
     static func parseDF(_ output: String) -> [String: Int64] {

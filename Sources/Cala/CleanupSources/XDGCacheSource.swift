@@ -38,8 +38,7 @@ struct XDGCacheSource: CleanupSource {
 
         let huggingFaceHomes = hfHome == hfDefault ? [hfHome] : [hfHome, hfDefault]
         let lmStudio = root + "/lm-studio"
-        let protectedModelPaths = huggingFaceHomes.flatMap { [$0 + "/token", $0 + "/stored_tokens"] }
-            + [lmStudio + "/conversations"]
+        let protectedModelPaths = CacheSourceSupport.protectedDataPaths(ctx)
         let huggingFaceCaches = [hfHub] + huggingFaceHomes.flatMap { home in
             (home == hfHome ? ["xet", "datasets"] : ["hub", "xet", "datasets"]).map { home + "/" + $0 }
         }
@@ -51,7 +50,7 @@ struct XDGCacheSource: CleanupSource {
             ("lm-studio", "LM Studio", [lmStudio + "/models"]),
             ("ollama", "Ollama", [ollama]),
         ]
-        let reserved = huggingFaceHomes + [lmStudio, ollama, defaultOllama] + models.flatMap(\.paths)
+        let reserved = huggingFaceHomes + [lmStudio, ollama, defaultOllama] + models.flatMap(\.paths) + protectedModelPaths
         var claimed = ctx.claimed + [ollama, defaultOllama]
 
         var rows = CacheSourceSupport.children(root).compactMap { name -> CleanupRow? in
@@ -59,6 +58,8 @@ struct XDGCacheSource: CleanupSource {
             guard !ctx.isCancelled(), CacheSourceSupport.isRealDirectory(path),
                   !CacheSourceSupport.overlaps(path, any: claimed + reserved) else { return nil }
             let title = Self.cacheNames[name.lowercased()]
+            // When the two cache roots coincide, AppCacheSource owns app and browser folders.
+            if CacheSourceSupport.contains(root, in: ctx.home + "/Library/Caches"), title == nil { return nil }
             return row(key: name, source: .xdgCache, title: title ?? name,
                        detail: title == nil
                            ? calendarText("Cala doesn't recognize this folder.", "Cala no reconoce esta carpeta.")
@@ -101,7 +102,11 @@ struct XDGCacheSource: CleanupSource {
         guard let value = ctx.environment.variables[key],
               let path = CacheSourceSupport.absolutePath(value),
               !CacheSourceSupport.contains(ctx.home, in: path),
-              !CacheSourceSupport.overlaps(path, any: protectedHome + protectedSystem) else { return nil }
+              !CacheSourceSupport.overlaps(path, any: protectedSystem) else { return nil }
+        // This specific shared cache root can be enumerated by XDG. A model override
+        // pointing at another app's Library data must not turn it into a model cache.
+        if key == "XDG_CACHE_HOME", path.caseInsensitiveCompare(ctx.home + "/Library/Caches") == .orderedSame { return path }
+        guard !CacheSourceSupport.overlaps(path, any: protectedHome) else { return nil }
         return path
     }
 
@@ -124,6 +129,35 @@ enum CacheSourceSupport {
 
     static var otherVolume: String {
         calendarText("This cache is on another volume.", "Esta caché está en otro volumen.")
+    }
+
+    private static func cacheRoots(_ ctx: CleanupContext) -> [String] {
+        [ctx.home + "/.cache", ctx.home + "/Library/Caches", ctx.environment.variables["XDG_CACHE_HOME"]]
+            .compactMap { $0.flatMap(absolutePath) }
+    }
+
+    static func modelStoragePaths(_ ctx: CleanupContext) -> [String] {
+        let variables = ctx.environment.variables
+        let known = cacheRoots(ctx).flatMap { root in
+            ["huggingface", "lm-studio", "torch", "whisper", "clip"].map { root + "/" + $0 }
+        }
+        return known + [ctx.home + "/.ollama/models"] + ["HF_HOME", "HF_HUB_CACHE", "TORCH_HOME", "OLLAMA_MODELS"]
+            .compactMap { variables[$0].flatMap(absolutePath) }
+    }
+
+    /// Independent of which source claims a row or whether model files exist.
+    static func protectedDataPaths(_ ctx: CleanupContext) -> [String] {
+        let variables = ctx.environment.variables
+        let roots = cacheRoots(ctx)
+        let hfHomes = [ctx.home + "/.huggingface"] + roots.map { $0 + "/huggingface" } + [variables["HF_HOME"]].compactMap { $0 }
+        let paths = [ctx.home + "/.lmstudio/conversations"] + hfHomes.flatMap { [$0 + "/token", $0 + "/stored_tokens"] }
+            + roots.map { $0 + "/lm-studio/conversations" } + [variables["HF_TOKEN_PATH"]].compactMap { $0 }
+        // Include the physical spelling when a configured parent is a symlink.
+        return paths.filter { $0.hasPrefix("/") }.flatMap {
+            let url = URL(fileURLWithPath: $0)
+            return [$0, WorktreeCleanupCore.realPath($0),
+                    WorktreeCleanupCore.realPath(url.deletingLastPathComponent().path) + "/" + url.lastPathComponent]
+        }
     }
 
     static func absolutePath(_ value: String) -> String? {

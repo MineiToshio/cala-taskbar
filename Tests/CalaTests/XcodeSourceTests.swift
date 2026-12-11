@@ -6,9 +6,27 @@ final class XcodeSourceTests: XCTestCase {
     private let xcode = "Library/Developer/Xcode"
     private let devices = "Library/Developer/CoreSimulator/Devices"
     private let unavailable = ["simctl", "list", "devices", "unavailable", "--json"]
-    private let delete = ["simctl", "delete", "unavailable"]
+    private var delete: [String] { ["simctl", "delete", firstID, secondID] }
     private let firstID = "A1111111-1111-1111-1111-111111111111"
     private let secondID = "B2222222-2222-2222-2222-222222222222"
+
+    func testDerivedDataKeepsPackageCheckoutWithLocalFiles() throws {
+        let fixture = try DeveloperCleanupFixture()
+        let base = xcode + "/DerivedData/Example"
+        let checkout = try fixture.directory(base + "/SourcePackages/checkouts/package")
+        let build = try fixture.directory(base + "/Build")
+        let patch = checkout.appendingPathComponent("local.patch")
+        let output = build.appendingPathComponent("compiled")
+        try Data([1]).write(to: patch)
+        try Data([2]).write(to: output)
+        let ctx = fixture.context()
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        XCTAssertEqual(row.measureRoots, [build.path])
+        XCTAssertEqual(row.operation, .emptyContents(roots: [build.path], keep: []))
+        XCTAssertTrue(source.perform(row, ctx).done)
+        XCTAssertEqual(try Data(contentsOf: patch), Data([1]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
 
     func testNoXcodeFolderNoRows() throws {
         let fixture = try simulatorFixture()
@@ -19,7 +37,7 @@ final class XcodeSourceTests: XCTestCase {
 
     func testDerivedDataBlockedWhileXcodeOpen() throws {
         let fixture = try DeveloperCleanupFixture()
-        let path = try fixture.directory(xcode + "/DerivedData").path
+        let path = WorktreeCleanupCore.realPath(try fixture.directory(xcode + "/DerivedData/Example/Build").path)
         let row = try XCTUnwrap(source.discover(fixture.context()).first)
         XCTAssertEqual(row.operation, .emptyContents(roots: [path], keep: []))
         XCTAssertTrue(row.isRecommended)
@@ -33,7 +51,7 @@ final class XcodeSourceTests: XCTestCase {
 
     func testDerivedDataBlockedWithBusyOrUnknownFiles() throws {
         let fixture = try DeveloperCleanupFixture()
-        let path = try fixture.directory(xcode + "/DerivedData").path
+        let path = WorktreeCleanupCore.realPath(try fixture.directory(xcode + "/DerivedData/Example/Build").path)
         for busy: [String]? in [[path + "/Build/cache"], nil] {
             let row = try XCTUnwrap(source.discover(fixture.context(busy: busy)).first)
             XCTAssertNotNil(row.blockedReason)
@@ -86,13 +104,14 @@ final class XcodeSourceTests: XCTestCase {
         XCTAssertEqual(source.measure(row, ctx), .init(bytes: CleanupMeasure.exact(
             [first.path, second.path], excluding: [], isCancelled: { false }
         ), kind: .upTo))
-        XCTAssertTrue(row.isRecommended)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertEqual(row.safety, .review)
         XCTAssertTrue(source.perform(row, ctx).done)
         XCTAssertEqual(fixture.runner.calls.map(\.arguments), [unavailable, unavailable, delete])
         XCTAssertEqual(fixture.runner.calls.last?.timeout, 120)
     }
 
-    func testSimulatorDeletionRefusesNewlyUnavailableDevice() throws {
+    func testSimulatorDeletionTargetsOnlyApprovedStillUnavailableDevice() throws {
         let fixture = try simulatorFixture()
         _ = try fixture.directory(devices + "/" + firstID)
         _ = try fixture.directory(devices + "/" + secondID)
@@ -100,8 +119,21 @@ final class XcodeSourceTests: XCTestCase {
         let ctx = fixture.context()
         let row = try XCTUnwrap(source.discover(ctx).first)
         fixture.runner.outputs[unavailable] = .success(deviceList([firstID, secondID]))
+        let approved = ["simctl", "delete", firstID]
+        fixture.runner.outputs[approved] = .success("")
+        XCTAssertTrue(source.perform(row, ctx).done)
+        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [unavailable, unavailable, approved])
+    }
+
+    func testSimulatorThatBecameAvailableCannotBeDeleted() throws {
+        let fixture = try simulatorFixture()
+        _ = try fixture.directory(devices + "/" + firstID)
+        fixture.runner.outputs[unavailable] = .success(deviceList([firstID]))
+        let ctx = fixture.context()
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        fixture.runner.outputs[unavailable] = .success(deviceList([firstID]).replacingOccurrences(of: "false", with: "true"))
         XCTAssertFalse(source.perform(row, ctx).done)
-        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [unavailable, unavailable])
+        XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("delete") })
     }
 
     func testUnverifiedSimulatorPathsNeverOffered() throws {
@@ -157,7 +189,7 @@ final class DeveloperCleanupFixture {
     let locator = DeveloperCleanupFakeLocator()
 
     init() throws {
-        home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        home = URL(fileURLWithPath: WorktreeCleanupCore.realPath(FileManager.default.temporaryDirectory.path))
             .appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
     }
