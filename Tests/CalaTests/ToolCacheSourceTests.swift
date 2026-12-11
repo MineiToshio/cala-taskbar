@@ -279,6 +279,19 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertTrue(source.discover(context(["bun"], busy: { nil })).isEmpty)
     }
 
+    func testZeroBytesNotSelectable() throws {
+        let path = try directory("empty")
+        runner.respond("bun", ["pm", "cache"], [.success(path)])
+        let ctx = context(["bun"])
+        var row = try XCTUnwrap(source.discover(ctx).only)
+        row.estimate = try XCTUnwrap(source.measure(row, ctx))
+        XCTAssertEqual(row.estimate?.bytes, 0)
+        XCTAssertFalse(row.isSelectable)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertEqual(runner.calls.map(\.command.arguments), [["pm", "cache"]])
+    }
+
     private func context(
         _ tools: [String] = [], overrides: [String: String] = [:], variables: [String: String] = [:],
         busy: @escaping () -> [String]? = { [] }, sameVolume: @escaping (String) -> Bool = { _ in true }

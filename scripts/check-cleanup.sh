@@ -7,7 +7,6 @@ sources=(
     "$core"/Cleanup{Source,FS,Engine,Rules,Backups}.swift
     "$core"/{ToolProcess,DiskEstimate,ProjectDiscovery,WorktreeMainProject}.swift
     "$core"/CleanupSources/*.swift
-    "$core"/AgentConversationFilter.swift(N)
     "$core"/WorktreeCleanupCore.swift
     "$core"/{CalendarText,Formatting}.swift
     "$core"/{ProjectsCore,ProjectsTokenCore,VercelCore,VercelBilling,ProjectIconCore}.swift

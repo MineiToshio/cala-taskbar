@@ -47,7 +47,7 @@ enum ProjectDiscovery {
     private static let metadataLimit = 40_000_000
     private static let transcriptPrefix = 65_536
 
-    /// Resolves candidates to real local main checkouts and returns up to 150 of the most recent projects.
+    /// Resolves candidates to real local main checkouts, sorted by latest known activity.
     static func discover(_ i: Inputs, isCancelled: () -> Bool) -> [DiscoveredProject] {
         guard !isCancelled() else { return [] }
         return discover(i, services: .live, isCancelled: isCancelled)
@@ -111,8 +111,7 @@ enum ProjectDiscovery {
             }
         }
 
-        // Bound the expensive Git probes, including probes that fail or resolve to the same checkout.
-        let order = byPath.values.sorted(by: mostRecentFirst).prefix(CleanupLimits.maxProjects)
+        let order = byPath.values.sorted(by: mostRecentFirst)
         var mainByCheckout: [String: String] = [:]
         var attemptedCheckouts = Set<String>()
         var projects: [String: DiscoveredProject] = [:]
@@ -130,6 +129,9 @@ enum ProjectDiscovery {
             guard let main = mainByCheckout[checkout] else { continue }
             if var existing = projects[main] {
                 existing.origins.formUnion(candidate.origins)
+                if let date = candidate.lastOpened, existing.lastOpened.map({ $0 < date }) ?? true {
+                    existing.lastOpened = date
+                }
                 projects[main] = existing
             } else {
                 projects[main] = .init(repoRoot: main, origins: candidate.origins, lastOpened: candidate.lastOpened)

@@ -37,7 +37,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
-    func testExcludesDirtySymlinkedUnignoredAndSmallDependencies() throws {
+    func testExcludesDirtySymlinkedAndUnignoredDependenciesButCountsSmallProjects() throws {
         let dirty = try project("dirty")
         try fixture.write(Data("{ \"changed\": true }".utf8), at: "dirty/package.json")
         let staged = try project("staged")
@@ -52,7 +52,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try fixture.write(Data([1]), at: "small/node_modules/tiny")
         let ok = try project("ok")
         let ctx = fixture.context(projects: [dirty, staged, linked, unignored, small, ok])
-        XCTAssertEqual(ProjectSpaceSource().discover(ctx).compactMap(\.projectName), ["ok"])
+        let rows = ProjectSpaceSource().discover(ctx)
+        XCTAssertEqual(rows.compactMap(\.projectName), ["small", "ok"])
+        XCTAssertTrue(rows.allSatisfy(\.isSelectable))
     }
 
     func testClaimedWorktreePathsAreExcluded() throws {
@@ -79,6 +81,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
         let ctx = fixture.context(projects: [checkout], sameVolume: { $0 != path })
         XCTAssertTrue(source.discover(ctx).isEmpty)
+        let approved = try XCTUnwrap(source.discover(fixture.context(projects: [checkout])).first)
+        XCTAssertFalse(source.perform(approved, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
     }
 
     func testPerformMovesWholeDirectoryToFixtureTrash() throws {

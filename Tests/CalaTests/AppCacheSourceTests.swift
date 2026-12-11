@@ -29,16 +29,48 @@ final class AppCacheSourceTests: XCTestCase {
         let chrome = try fixture.file("Library/Caches/Google/Chrome/Default/Cache/page")
         let source = AppCacheSource()
         let rows = source.discover(fixture.context())
-        let app = RunningAppInfo(bundleID: "org.mozilla.firefoxdeveloperedition", name: "Firefox", executableName: nil)
-        let context = fixture.context(runningApps: [app])
         let opened = try XCTUnwrap(rows.first { $0.title == "Firefox" })
         let closed = try XCTUnwrap(rows.first { $0.title == "Chrome" })
-        XCTAssertNotNil(opened.appBlockReason(context.runningApps))
-        XCTAssertNil(closed.appBlockReason(context.runningApps))
-        XCTAssertFalse(source.perform(opened, context).done)
-        XCTAssertTrue(source.perform(closed, context).done)
+        for id in ["org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly", "org.mozilla.firefox.Custom"] {
+            let context = fixture.context(runningApps: [.init(bundleID: id, name: nil, executableName: nil)])
+            XCTAssertNotNil(opened.appBlockReason(context.runningApps), id)
+            XCTAssertFalse(source.perform(opened, context).done)
+        }
+        let context = fixture.context(runningApps: [.init(bundleID: "COM.GOOGLE.CHROME", name: nil, executableName: nil)])
+        XCTAssertNotNil(closed.appBlockReason(context.runningApps))
+        XCTAssertFalse(source.perform(closed, context).done)
+        XCTAssertTrue(source.perform(closed, fixture.context()).done)
         XCTAssertTrue(FileManager.default.fileExists(atPath: firefox))
         XCTAssertFalse(FileManager.default.fileExists(atPath: chrome))
+    }
+
+    func testConfiguredCredentialHomeThroughAliasBlocksBrowserCache() throws {
+        let fixture = try CacheSourceFixture()
+        let cache = try fixture.directory("Library/Caches/Google/Chrome/Default/Cache")
+        let token = try fixture.file("Library/Caches/Google/Chrome/Default/Cache/data")
+        let alias = fixture.home + "/credentials"
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: cache)
+        let source = AppCacheSource()
+        let row = try XCTUnwrap(source.discover(fixture.context()).first)
+        let protected = fixture.context(variables: ["HF_HOME": alias])
+        XCTAssertTrue(source.discover(protected).isEmpty)
+        XCTAssertFalse(source.perform(row, protected).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: token))
+    }
+
+    func testBrowserCatalogIncludesOnlyCacheLeaves() throws {
+        let fixture = try CacheSourceFixture()
+        let catalog = [
+            "Google/Chrome/Default/Cache", "BraveSoftware/Brave-Browser/Default/Cache",
+            "Microsoft Edge/Default/Cache", "Arc/Default/Cache", "Vivaldi/Default/Cache",
+            "com.operasoftware.Opera/Default/Cache", "Chromium/Default/Cache",
+            "Firefox/Profiles/sample/cache2", "com.apple.Safari/WebKitCache", "com.apple.Safari/fsCachedData"
+        ]
+        let roots = try catalog.map { try fixture.directory("Library/Caches/" + $0) }
+        let rows = AppCacheSource().discover(fixture.context())
+        XCTAssertEqual(rows.count, 9)
+        XCTAssertEqual(Set(rows.flatMap(\.paths)), Set(roots))
+        XCTAssertTrue(rows.allSatisfy { $0.operation == .emptyContents(roots: $0.paths, keep: []) })
     }
 
     func testClaimedRootsProtectedDataAndSymlinkedProfilesAreExcluded() throws {

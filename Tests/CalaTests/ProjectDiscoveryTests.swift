@@ -152,9 +152,9 @@ final class ProjectDiscoveryTests: XCTestCase {
         XCTAssertEqual(discover(), [.init(repoRoot: main, origins: [.claudeConfig, .diskFolders], lastOpened: nil)])
     }
 
-    func testDedupAndCapNewest() throws {
+    func testDedupAndKeepEveryProjectInRecencyOrder() throws {
         let base = "Library/Application Support/Independent Editor/User/workspaceStorage"
-        let count = CleanupLimits.maxProjects + 1
+        let count = 151
         var repos: [String] = []
         for index in 0..<count {
             let project = try repo("repo-\(index)")
@@ -168,10 +168,10 @@ final class ProjectDiscoveryTests: XCTestCase {
         try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: newest)
         inputs.userFolders = [alias]
         let projects = discover()
-        XCTAssertEqual(projects.map(\.repoRoot), Array(repos.dropFirst().reversed()))
+        XCTAssertEqual(projects.map(\.repoRoot), Array(repos.reversed()))
         XCTAssertEqual(projects.first?.origins, [.userFolders, .editor])
-        XCTAssertEqual(Set(gitCalls), Set(repos.dropFirst()))
-        XCTAssertEqual(gitCalls.count, 2 * CleanupLimits.maxProjects)
+        XCTAssertEqual(Set(gitCalls), Set(repos))
+        XCTAssertEqual(gitCalls.count, 2 * count)
     }
 
     func testICloudAndNonLocalSkipped() throws {

@@ -47,6 +47,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let settings = BlockItem(tx("Settings…", "Configuración…")) { SettingsWindowController.shared.show() }
         settings.keyEquivalent = ","
         menu.addItem(settings)
+        CleanupWindowController.shared.addMenuItems(to: menu)
         menu.addItem(.separator())
 
         let items = modules.zones ? zones?.zonesStatusMenuItems() : nil

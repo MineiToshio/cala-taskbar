@@ -1033,7 +1033,7 @@ enum WorktreeCleanupCore {
 
     /// Moves a verified leaf checkout intact, retaining its index and a separate snapshot.
     static func remove(_ node: WorktreeNode, repoRoot: String, trash: ((String) throws -> String?)? = nil,
-                       busyDirs: [String]?, warnings: ((String) -> Void)? = nil) -> String? {
+                       busyDirs: [String]?, finishedOnly: Bool = false, warnings: ((String) -> Void)? = nil) -> String? {
         let name = node.name, p = node.path
         guard let trash, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
         guard let busyDirs else { return name + ": could not check which folders are in use" }
@@ -1043,6 +1043,7 @@ enum WorktreeCleanupCore {
         if let error = fresh.error { return name + ": " + error }
         guard p != fresh.repoRoot, let now = find(p, in: fresh.roots), now.children.isEmpty,
               now.identity != nil, now.identity == node.identity, now.head == node.head, now.branch == node.branch,
+              !finishedOnly || (now.groupVerdict == .cleanMerged && now.lastActivity != nil),
               lossSignature(now).isSubset(of: lossSignature(node)) else {
             return name + ": the worktree changed since it was checked; scan again"
         }

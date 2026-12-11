@@ -65,8 +65,10 @@ struct CleanupRow: Identifiable, Equatable {
     var cacheOwner: String? = nil
     /// A visible reason why the offer cannot be selected.
     var blockedReason: String? = nil
+    /// Project display metadata, or the activity date of a single conversation.
     var projectName: String? = nil
     var lastUsed: Date? = nil
+    /// Identifies one of the alternative conversation offers.
     var conversationFilter: AgentConversationFilter? = nil
     /// Nil while measurement is pending.
     var estimate: CleanupEstimate? = nil
@@ -86,8 +88,8 @@ struct CleanupRow: Identifiable, Equatable {
 
     /// Allows unblocked actions while measuring or when they meet the minimum size.
     var isSelectable: Bool {
-        // These components are presented and thresholded as groups in the window.
-        let grouped: Set<CleanupSourceID> = [.browsers, .toolCaches, .xcode, .docker]
+        // Grouped offers and conversation filters can contribute any positive size.
+        let grouped: Set<CleanupSourceID> = [.browsers, .toolCaches, .xcode, .docker, .projects, .agentHistory]
         let minimum = grouped.contains(source) ? 1 : CleanupLimits.minimumOffer
         return safety != .showOnly && blockedReason == nil && (estimate.map { $0.bytes >= minimum } ?? true)
     }
@@ -116,7 +118,6 @@ enum CleanupLimits {
     static let rescanAfter: TimeInterval = 600
     static let projectQuiet: TimeInterval = 7 * 86_400
     static let oldConversations: TimeInterval = 180 * 86_400
-    static let maxProjects = 150
     static let bigFolderCount = 10
     static let bigFolderMinimum: Int64 = 200_000_000
     static let snapshotMaxFile: Int64 = 100_000_000
@@ -185,6 +186,8 @@ struct CleanupRunResult: Equatable {
     var done: Bool
     var problems: [String] = []
     var freedBytes: Int64? = nil
+    var trashedBytes: Int64? = nil
+    var skippedItems: Int? = nil
 }
 
 /// Discovers, measures, and executes cleanup offers for one source.

@@ -26,22 +26,8 @@ enum AgentConversationFilter: String, CaseIterable {
 }
 
 extension CleanupRow {
-    var conversationFilter: AgentConversationFilter? {
-        guard source == .agentHistory else { return nil }
-        return AgentConversationFilter.allCases.first { $0.rowID == id }
-    }
-
-    var conversationTrashBytes: Int64 {
-        (conversationItems ?? []).reduce(0) { total, item in
-            if case .moveToTrash = item.operation { return total + (item.estimate?.bytes ?? 0) }
-            return total
-        }
-    }
-
-    var conversationPermanentBytes: Int64 {
-        guard conversationFilter != nil else { return 0 }
-        return (estimate?.bytes ?? 0) - conversationTrashBytes
-    }
+    var conversationTrashBytes: Int64 { conversationFilter == nil ? 0 : selectedTrashBytes }
+    var conversationPermanentBytes: Int64 { conversationFilter == nil ? 0 : selectedPermanentBytes }
 }
 
 fileprivate struct HistoryItem {
@@ -71,7 +57,8 @@ struct AgentHistorySource: CleanupSource {
                               detail: tx("Open conversations and agent memory are kept.",
                                          "Las abiertas y la memoria de los agentes no se tocan."),
                               paths: paths, safety: selected.isEmpty ? .showOnly : .review,
-                              recognized: true, autoMarkable: false, estimate: .init(bytes: bytes, kind: .exact),
+                              recognized: true, autoMarkable: false, conversationFilter: filter,
+                              estimate: .init(bytes: bytes, kind: .exact),
                               operation: selected.isEmpty ? .none : commands.isEmpty ? .moveToTrash(paths) : .commands(commands),
                               conversationItems: selected)
         }
@@ -86,9 +73,13 @@ struct AgentHistorySource: CleanupSource {
               !approved.isEmpty else { return .init(rowID: row.id, done: false) }
         let store = HistoryStore(ctx)
         var skipped = 0
+        var failed = 0
+        var freed: Int64 = 0
+        var trashed: Int64 = 0
         var problems = [String]()
-        for item in approved {
+        for (index, item) in approved.enumerated() {
             guard !ctx.isCancelled() else {
+                failed += approved.count - index
                 problems.append(tx("The operation was canceled.", "Se canceló la operación."))
                 break
             }
@@ -101,11 +92,22 @@ struct AgentHistorySource: CleanupSource {
                   fresh.row == item else { skipped += 1; continue }
             switch fresh.row.operation {
             case let .moveToTrash(paths):
-                problems += CleanupFS.moveToTrash(paths, context: actionContext)
+                let issues = CleanupFS.moveToTrash(paths, context: actionContext)
+                if issues.isEmpty {
+                    trashed += fresh.row.estimate?.bytes ?? 0
+                } else {
+                    failed += 1
+                    problems += issues
+                }
             case let .commands(commands):
                 guard let command = commands.first, store.run(command) != nil else {
+                    failed += 1
                     problems.append(tx("Codex could not delete the conversation.", "Codex no pudo borrar la conversación."))
                     continue
+                }
+                if let path = fresh.row.paths.first {
+                    var info = stat()
+                    if lstat(path, &info) != 0, errno == ENOENT { freed += fresh.row.estimate?.bytes ?? 0 }
                 }
             default: skipped += 1
             }
@@ -113,7 +115,8 @@ struct AgentHistorySource: CleanupSource {
         if skipped > 0 {
             problems.append(tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped))
         }
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
+        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed, trashedBytes: trashed,
+                     skippedItems: skipped + failed)
     }
 }
 
@@ -122,8 +125,8 @@ struct AgentHistorySource: CleanupSource {
 private final class HistoryStore {
     let ctx: CleanupContext
     let home: String
-    var claude: String { home + "/.claude" }
-    var codex: String { home + "/.codex" }
+    let claude: String?
+    let codex: String?
     private var desktopCache = [String: (CleanupFS.Identity, String?, Bool)]()
     private let iso = ISO8601DateFormatter()
     private let fractional = ISO8601DateFormatter()
@@ -133,6 +136,15 @@ private final class HistoryStore {
     init(_ ctx: CleanupContext) {
         self.ctx = ctx
         home = WorktreeCleanupCore.realPath(ctx.home)
+        let paths = CleanupDiscoveryPaths(home: ctx.home)
+        func store(_ key: String, defaultFolder: String) -> String? {
+            let raw = ctx.environment.variables[key] ?? ctx.home + "/" + defaultFolder
+            guard let path = paths.expandingHome(raw), let root = paths.directory(path)?.path,
+                  root != "/", root != WorktreeCleanupCore.realPath(ctx.home), ctx.sameVolumeAsHome(root) else { return nil }
+            return root
+        }
+        claude = store("CLAUDE_CONFIG_DIR", defaultFolder: ".claude")
+        codex = store("CODEX_HOME", defaultFolder: ".codex")
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     }
 
@@ -155,7 +167,7 @@ private final class HistoryStore {
 
     func discover() -> [HistoryItem] {
         var result = [HistoryItem]()
-        if let projects = names(claude + "/projects"), let state = claudeState() {
+        if let claude, let projects = names(claude + "/projects"), let state = claudeState() {
             for slug in projects where allowedName(slug) {
                 if ctx.isCancelled() { return [] }
                 let root = claude + "/projects/" + slug
@@ -165,6 +177,7 @@ private final class HistoryStore {
                 }
             }
         }
+        guard let codex else { return result }
         var files = [String: [String]]()
         for directory in ["sessions", "archived_sessions"] {
             let complete = walk(codex + "/" + directory, skipLinks: true) { path in
@@ -203,7 +216,7 @@ private final class HistoryStore {
 
     func recheck(_ row: CleanupRow) -> HistoryItem? {
         guard let path = row.paths.first else { return nil }
-        if path.hasPrefix(claude + "/projects/") {
+        if let claude, path.hasPrefix(claude + "/projects/") {
             return claudeItem(path, state: claudeState())
         }
         guard let id = rolloutID(path), let tool = verifiedCodex(),
@@ -268,6 +281,7 @@ private final class HistoryStore {
     }
 
     private func claudeState() -> ClaudeState? {
+        guard let claude else { return nil }
         var state = ClaudeState()
         let sessions = claude + "/sessions"
         guard let entries = names(sessions) else { return nil }
@@ -297,6 +311,7 @@ private final class HistoryStore {
     }
 
     private func claudeItem(_ path: String, state currentState: @autoclosure () -> ClaudeState?) -> HistoryItem? {
+        guard let claude else { return nil }
         let parts = path.dropFirst((claude + "/projects/").count).split(separator: "/")
         guard parts.count == 2, allowedName(String(parts[0])), path.hasSuffix(".jsonl") else { return nil }
         let id = String(parts[1].dropLast(6)).lowercased()
@@ -424,6 +439,7 @@ private final class HistoryStore {
     }
 
     private func rolloutID(_ path: String) -> String? {
+        guard let codex else { return nil }
         guard path.hasPrefix(codex + "/sessions/") || path.hasPrefix(codex + "/archived_sessions/") else { return nil }
         guard path.dropFirst(codex.count + 1).split(separator: "/").allSatisfy({ allowedName(String($0)) }) else { return nil }
         let name = (path as NSString).lastPathComponent
@@ -438,7 +454,7 @@ private final class HistoryStore {
     /// The CLI captures bounded output. Query small batches by validated UUID, with the
     /// live WAL visible. No migration, checkpoint or write SQL is issued by Cala.
     private func threadStates(_ ids: [String]) -> [String: ThreadState]? {
-        guard let files = names(codex) else { return nil }
+        guard let codex, let files = names(codex) else { return nil }
         let stores = files.filter { $0.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil }
         guard let latest = stores.max(by: { $0.compare($1, options: .numeric) == .orderedAscending }) else { return [:] }
         let db = codex + "/" + latest
@@ -474,7 +490,7 @@ private final class HistoryStore {
     }
 
     private func codexItem(_ path: String, id: String, thread: ThreadState?, tool: String, running: Bool) -> HistoryItem? {
-        guard ctx.environment.variables["CODEX_THREAD_ID"]?.lowercased() != id,
+        guard let codex, ctx.environment.variables["CODEX_THREAD_ID"]?.lowercased() != id,
               ProcessInfo.processInfo.environment["CODEX_THREAD_ID"]?.lowercased() != id,
               let info = eligibleFile(path) else { return nil }
         if let indexed = thread?.rollout_path, indexed != path { return nil }

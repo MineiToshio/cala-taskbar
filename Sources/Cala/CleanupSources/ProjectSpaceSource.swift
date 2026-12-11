@@ -23,7 +23,7 @@ struct ProjectSpaceSource: CleanupSource {
             }
             guard !roots.isEmpty, !ctx.isCancelled() else { return nil }
             let bytes = CleanupMeasure.exact(roots, excluding: [], isCancelled: ctx.isCancelled)
-            guard bytes >= CleanupLimits.minimumOffer, !ctx.isCancelled() else { return nil }
+            guard bytes > 0, !ctx.isCancelled() else { return nil }
             let commit = WorktreeCleanupCore.recentActivity(wt: root, admin: nil).commit
             let modified = ([root] + roots).compactMap { WorktreeCleanupCore.modificationTime($0) }
                 .max().map { Date(timeIntervalSince1970: $0) }

@@ -10,6 +10,32 @@ final class CleanupTests: XCTestCase {
         model.removeSelected(confirm: { _, _, _ in XCTFail("No executable selection"); return false })
     }
 
+    func testRemoveSelectedNeverEmptiesTrashWithTrashCopies() throws {
+        let sb = try WTSandbox(), path = sb.base + "/finished"
+        try sb.addWorktree(path, branch: "finished")
+        let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 1024)
+        let model = CleanupModel()
+        model.worktrees = [copy]
+        model.setAction(copy.id, .delete)
+        model.selected.insert("__trash")
+        let completed = expectation(description: "finished")
+        model.removeSelected(confirm: { title, lines, button in
+            XCTAssertEqual(title, "¿Mover a la Papelera?")
+            XCTAssertEqual(lines, ["Van a la Papelera: 1 worktree (\(diskBytes(1024)))."])
+            XCTAssertEqual(button, "Mover a la Papelera")
+            return true
+        }, runWorktrees: { plan in
+            XCTAssertEqual(plan.trash, [copy])
+            XCTAssertTrue(plan.empty.isEmpty)
+            return .init(problems: ["Move failed"])
+        }, finished: { completed.fulfill() })
+        wait(for: [completed], timeout: 2)
+        XCTAssertEqual(model.result?.freed, 0)
+        XCTAssertEqual(model.result?.trashed, 0)
+        XCTAssertEqual(model.result?.skipped, 1)
+        XCTAssertTrue(wtExists(path))
+    }
+
     // MARK: Worktree rows on the new classifier (real `git init` repositories in a temporary folder)
 
     override func tearDown() {
@@ -241,9 +267,44 @@ final class CleanupTests: XCTestCase {
         model.setSelected([permanent, project], true)
         XCTAssertEqual(model.summary, .init(freed: 500_000_000, trashed: 300_000_000, hasPermanent: true, hasTrash: true))
         let lines = CleanupModel.confirmationLines(model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertTrue(lines.contains { $0.contains(diskBytes(300_000_000)) })
+        XCTAssertEqual(lines, [
+            "Se borrarán descargas guardadas por tus herramientas. Esos archivos se volverán a crear cuando hagan falta.",
+            "Van a la Papelera: Descargas de tus proyectos (\(diskBytes(300_000_000)))."
+        ])
+        XCTAssertEqual(model.summary.trashLine, "· y \(diskBytes(300_000_000)) más irán a la Papelera")
         model.setSelected([permanent], false)
         XCTAssertEqual(model.summary.button, CleanupWindowText.move)
+        XCTAssertEqual(model.summary.freed, 0)
+    }
+
+    func testConfirmationTitleAndDoneMessage() {
+        let summary = CleanupSummary(freed: 1_200_000_000, trashed: 2_000_000_000, hasPermanent: true, hasTrash: true)
+        let planned = diskBytes(summary.freed)
+        let result = CleanupResult(freed: 1_000_000_000, trashed: summary.trashed, openBrowsers: ["Chrome"], skipped: 1)
+        XCTAssertEqual(summary.title, "Puedes liberar \(planned)")
+        XCTAssertEqual(summary.button, "Liberar \(planned)")
+        XCTAssertEqual(summary.confirmation, "¿Liberar \(planned)?")
+        XCTAssertEqual(result.title, "Listo. Liberaste \(diskBytes(result.freed)).")
+        XCTAssertEqual(result.notes.count, 3)
+        appLanguageOverride = "en"
+        XCTAssertEqual(summary.button, "Free up \(diskBytes(summary.freed))")
+        XCTAssertEqual(result.title, "Done. You freed up \(diskBytes(result.freed)).")
+    }
+
+    func testProjectDisclosureUsesOnlyAnAggregateThreshold() {
+        let model = CleanupModel()
+        let projects = [99_000_000, 1_000_000, 4096].enumerated().map { index, bytes in
+            CleanupRow(id: "projects:\(index)", source: .projects, title: "Project \(index)", detail: "",
+                safety: .safe, recognized: true, autoMarkable: false, projectName: "Project \(index)",
+                estimate: .init(bytes: Int64(bytes), kind: .exact), operation: .moveToTrash(["/fixture/\(index)"]))
+        }
+        model.rows = [projects[0], projects[2]]
+        XCTAssertTrue(model.offers(.projects).isEmpty)
+        model.rows = projects
+        XCTAssertEqual(model.offers(.projects), projects)
+        XCTAssertTrue(model.selectedRows.isEmpty)
+        model.setSelected(projects[2].id, true)
+        XCTAssertEqual(model.summary.trashed, 4096)
         XCTAssertEqual(model.summary.freed, 0)
     }
 
@@ -296,6 +357,26 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(row.cleanupState, "Terminado")
         XCTAssertFalse(row.preselectedForCleanup(now: date + 86_399))
         XCTAssertTrue(row.preselectedForCleanup(now: date + 86_400))
+    }
+
+    func testWorktreeThatStopsBeingFinishedIsKept() throws {
+        let sb = try WTSandbox(), path = sb.base + "/finished"
+        try sb.write("project.txt", "new work")
+        try sb.commit("Integrated work")
+        try sb.addWorktree(path, branch: "finished")
+        let node = try WTCases.node(sb, path)
+        XCTAssertEqual(node.verdict, .cleanMerged)
+        WorktreeCleanupCore.beforeRemoveHook = { _ in
+            do { try sb.git(["update-ref", "refs/heads/main", "HEAD^"]) }
+            catch { XCTFail("Could not update fixture branch: \(error)") }
+        }
+        defer { WorktreeCleanupCore.beforeRemoveHook = nil }
+        let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { _ in
+            XCTFail("The worktree is no longer finished")
+            return nil
+        }, busyDirs: [], finishedOnly: true)
+        XCTAssertNotNil(problem)
+        XCTAssertTrue(wtExists(path))
     }
 
     func testReviewUsesAllocatedSizeAndIgnoresSymlinksAndPlaceholders() throws {

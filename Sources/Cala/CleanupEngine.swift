@@ -285,21 +285,9 @@ final class CleanupEngine {
                 return execution
             }
             guard measureOutcome else { return .init(result: source.perform(row, context)) }
-            if let items = row.conversationItems {
-                let present = items.filter { item in
-                    !item.paths.isEmpty && item.paths.allSatisfy { path in
-                        item.identities[path].map { CleanupFS.Identity.read(path) == $0 } ?? false
-                    }
-                }
+            if row.conversationFilter != nil {
                 let result = source.perform(row, context)
-                let removed = present.filter { item in
-                    item.paths.allSatisfy { path in
-                        var info = stat()
-                        return lstat(path, &info) != 0 && errno == ENOENT
-                    }
-                }
-                return .init(result: result, freed: removed.filter { !$0.movesToTrash }.reduce(0) { $0 + ($1.estimate?.bytes ?? 0) },
-                             trashed: removed.filter(\.movesToTrash).reduce(0) { $0 + ($1.estimate?.bytes ?? 0) })
+                return .init(result: result, freed: result.freedBytes ?? 0, trashed: result.trashedBytes ?? 0)
             }
             func currentBytes() -> Int64 {
                 let roots = row.measureRoots.filter { path in

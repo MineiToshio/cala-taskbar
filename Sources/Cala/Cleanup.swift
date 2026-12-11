@@ -248,12 +248,7 @@ enum WorktreeRemoval {
         }
         for row in plan.trash {
             guard let busyDirs = current() else { continue }
-            if finishedOnly {
-                let scan = WorktreeCleanupCore.scan(repoRoot: row.repoRoot, busyDirs: busyDirs)
-                guard row.finishedForCleanup,
-                      let current = WorktreeCleanupCore.find(row.id, in: scan.roots),
-                      current.groupVerdict == .cleanMerged, current.lastActivity != nil else { continue }
-            }
+            if finishedOnly && !row.finishedForCleanup { continue }
             var count = 0
             let recording: (String) throws -> String? = { path in
                 if finishedOnly {
@@ -287,6 +282,7 @@ enum WorktreeRemoval {
                 return dest
             }
             let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: recording, busyDirs: busyDirs,
+                                                     finishedOnly: finishedOnly,
                                                      warnings: { out.problems.append(CleanupText.worktreeProblem($0)) })
             out.trashed += count
             if let problem { out.problems.append(CleanupText.worktreeProblem(problem)) } else { out.removed.append(row.id) }
@@ -475,24 +471,17 @@ enum CleanupWindowText {
     static var builds: String { tx("Files Xcode recreates", "Archivos que Xcode vuelve a crear") }
     static var downloads: String { tx("Downloads saved by your tools", "Descargas guardadas por tus herramientas") }
     static var projects: String { tx("Downloads from your projects", "Descargas de tus proyectos") }
+    static var searchProjects: String { tx("Search for projects in another folder…", "Buscar proyectos en otra carpeta…") }
+    static var recoverWorktree: String { tx("Recover a worktree…", "Recuperar un worktree…") }
     static var move: String { tx("Move to Trash", "Mover a la Papelera") }
     static var done: String { tx("Done", "Listo") }
-
-    static func filterTitle(_ filter: AgentConversationFilter) -> String {
-        switch filter {
-        case .olderThan30Days: return tx("Older than 30 days", "Más de 30 días")
-        case .olderThan7Days: return tx("Older than 7 days", "Más de 7 días")
-        case .archivedOnly: return tx("Archived only", "Solo archivadas")
-        case .allExceptOpen: return tx("All except open", "Todas menos las abiertas")
-        }
-    }
 
     static func buildTitle(_ rows: [CleanupRow]) -> String {
         guard rows.contains(where: { $0.source == .toolCaches }) else { return builds }
         if rows.contains(where: { $0.source == .xcode }) {
-            return tx("Files Xcode and Go recreate", "Archivos que Xcode y Go vuelven a crear")
+            return tx("Files Xcode and other tools recreate", "Archivos que Xcode y otras herramientas vuelven a crear")
         }
-        return tx("Files Go recreates", "Archivos que Go vuelve a crear")
+        return tx("Files your tools recreate", "Archivos que tus herramientas vuelven a crear")
     }
 
     static func browserTitle(_ rows: [CleanupRow]) -> String {
@@ -525,7 +514,7 @@ enum CleanupWindowText {
 
     static func projectAge(_ date: Date) -> String {
         if Date().timeIntervalSince(date) < 86_400 {
-            return tx("Not opened today", "Sin abrir hoy")
+            return tx("Opened today", "Abierto hoy")
         }
         let relative = age(date)
         return tx("Opened \(relative)", "Sin abrir \(relative)")
@@ -584,7 +573,7 @@ struct CleanupResult: Identifiable {
             lines.append(tx("\(size) stayed in the Trash in case you need them.", "\(size) quedaron en la Papelera por si los necesitas."))
         }
         lines += openBrowsers.map {
-            tx("\($0) was open and was left for next time.", "\($0) estaba abierto: se dejó para la próxima vez.")
+            tx("\($0) was open and was left for next time.", "\($0) estaba abierto y se dejó para la próxima vez.")
         }
         if skipped == 1 {
             lines.append(tx("1 item changed or could not be cleaned up and was skipped.", "1 elemento cambió o no se pudo quitar y se dejó intacto."))
@@ -611,6 +600,7 @@ final class CleanupModel: ObservableObject {
     @Published var working = false
     @Published var message = ""
     @Published var result: CleanupResult?
+    @Published var showRecovery = false
     @Published var selected = Set<String>() {
         didSet { if selected != oldValue { refreshSelectionSize() } }
     }
@@ -971,10 +961,10 @@ final class CleanupModel: ObservableObject {
             DispatchQueue.main.async {
                 self.working = false
                 switch result {
-                case .success(let branch):
-                    self.message = tx("Work restored as branch \(branch).", "Trabajo restaurado en la rama \(branch).")
-                case .failure(let error):
-                    self.message = CleanupText.worktreeProblem(error.message)
+                case .success(let name):
+                    self.message = tx("Saved work recovered under \(name).", "Se recuperó el trabajo guardado con el nombre \(name).")
+                case .failure:
+                    self.message = tx("Cala could not recover the saved work.", "Cala no pudo recuperar el trabajo guardado.")
                 }
             }
         }
@@ -987,7 +977,9 @@ final class CleanupModel: ObservableObject {
             let problem = CleanupBackups.putBack(record, fileExists: FileManager.default.fileExists(atPath:))
             DispatchQueue.main.async {
                 self.working = false
-                self.message = problem ?? tx("Worktree returned to its original folder.", "Worktree devuelto a su carpeta original.")
+                self.message = problem == nil
+                    ? tx("Worktree returned to its original folder.", "Worktree devuelto a su carpeta original.")
+                    : tx("Cala could not put the worktree back.", "Cala no pudo devolver el worktree a su carpeta original.")
                 self.scan(force: true)
             }
         }
@@ -1016,12 +1008,13 @@ final class CleanupModel: ObservableObject {
         if !builds.isEmpty { regenerable.append(CleanupWindowText.buildTitle(builds)) }
         if permanent.contains(where: CleanupOfferGroup.downloads.includes) { regenerable.append(CleanupWindowText.downloads) }
         if !regenerable.isEmpty {
-            let names = CleanupWindowText.joined(regenerable)
-            lines.append(tx("Cala will delete these files. They come back as needed.\n\(names).",
-                            "Se borrarán estos archivos y se crearán otra vez cuando hagan falta.\n\(names)."))
+            let names = CleanupWindowText.joined(regenerable.map { $0.prefix(1).lowercased() + $0.dropFirst() })
+            lines.append(tx("Cala will delete \(names). They come back as needed.",
+                            "Se borrarán \(names). Esos archivos se volverán a crear cuando hagan falta."))
         }
         if permanent.contains(where: { $0.conversationFilter != nil }) {
-            lines.append(tx("The selected conversations will be deleted.", "Se borrarán las conversaciones seleccionadas."))
+            lines.append(tx("The selected Codex conversations will be deleted permanently.",
+                            "Se borrarán definitivamente las conversaciones seleccionadas de Codex."))
         }
         if total.hasTrash {
             var items: [String] = []
@@ -1048,9 +1041,15 @@ final class CleanupModel: ObservableObject {
         let plan = worktreePlan, offers = selectedRows, total = summary
         let context = scanContext
         guard canRemove, offers.isEmpty || context != nil else { return }
+        let openBrowsers = self.offers(.browsers).filter { appBlockReason($0) != nil }.map(\.title)
         isConfirming = true
-        let approved = confirm(total.confirmation, Self.confirmationLines(offers, worktrees: plan.trash, total: total),
+        var approved = confirm(total.confirmation, Self.confirmationLines(offers, worktrees: plan.trash, total: total),
                                total.confirmationButton)
+        if approved && offers.contains(where: { $0.conversationFilter == .allExceptOpen }) {
+            approved = confirm(tx("Continue with all closed conversations?", "¿Continuar con todas las conversaciones cerradas?"),
+                               [tx("This includes recent conversations that are closed.",
+                                   "Esto incluye conversaciones recientes que están cerradas.")], total.confirmationButton)
+        }
         isConfirming = false
         guard approved else { return }
         working = true
@@ -1066,8 +1065,9 @@ final class CleanupModel: ObservableObject {
             let copied = plan.trash.filter { removed.contains($0.id) }
             let trashed = copied.reduce(0) { $0 + ($1.deleteBytes ?? 0) } + executions.reduce(0) { $0 + $1.trashed }
             let freed = executions.reduce(0) { $0 + $1.freed }
-            let browsers = Array(Set(executions.compactMap(\.openBrowser))).sorted()
-            let skipped = plan.trash.count - copied.count + executions.filter { !$0.result.done && $0.openBrowser == nil }.count
+            let browsers = Array(Set(openBrowsers + executions.compactMap(\.openBrowser))).sorted()
+            let skipped = executions.filter { !$0.result.done && $0.openBrowser == nil }
+                .reduce(plan.trash.count - copied.count) { $0 + ($1.result.skippedItems ?? 1) }
             DispatchQueue.main.async {
                 self.working = false
                 self.selected = []
@@ -1151,12 +1151,15 @@ struct CleanupReview {
 
     var cards: [Card] = []
     var photos: Int64?
+    var photosSizeUnknown = false
     var photosTip: String? {
-        photos.map {
-            let size = diskBytes($0)
-            return tx("Photos uses \(size). Turn on “Optimize Mac Storage” in Photos › Settings › iCloud.",
-                      "Fotos ocupa \(size): activa «Optimizar almacenamiento del Mac» en Fotos › Ajustes › iCloud.")
+        guard let photos else {
+            return photosSizeUnknown ? tx("Turn on “Optimize Mac Storage” in Photos › Settings › iCloud.",
+                                          "Activa «Optimizar almacenamiento del Mac» en Fotos › Ajustes › iCloud.") : nil
         }
+        let size = diskBytes(photos)
+        return tx("Photos uses \(size). Turn on “Optimize Mac Storage” in Photos › Settings › iCloud.",
+                  "Fotos ocupa \(size). Activa «Optimizar almacenamiento del Mac» en Fotos › Ajustes › iCloud.")
     }
 
     static func ordered(_ cards: [Card]) -> [Card] {
@@ -1190,13 +1193,17 @@ struct CleanupReview {
         let orderedCards = ordered(cards)
         if !token.isCancelled { onCards(orderedCards) }
         let pictures = home.appendingPathComponent("Pictures", isDirectory: true).path
-        let libraries = CacheSourceSupport.children(pictures).filter { $0.hasSuffix(".photoslibrary") }
-        let photos = libraries.lazy.compactMap { library -> Int64? in
-            guard !token.isCancelled, let size = allocatedSize(pictures + "/" + library, token: token),
-                  !size.denied, size.bytes >= 10_000_000_000 else { return nil }
+        let libraries = CacheSourceSupport.isRealDirectory(pictures)
+            ? try? FileManager.default.contentsOfDirectory(atPath: pictures) : nil
+        let photosSizes = (libraries ?? []).filter { $0.hasSuffix(".photoslibrary") }.map {
+            allocatedSize(pictures + "/" + $0, token: token)
+        }
+        let photos = photosSizes.compactMap { size -> Int64? in
+            guard let size, !size.partial, size.bytes >= 10_000_000_000 else { return nil }
             return size.bytes
         }.max()
-        return .init(cards: orderedCards, photos: photos)
+        return .init(cards: orderedCards, photos: photos,
+                     photosSizeUnknown: libraries == nil || photosSizes.contains { $0?.partial != false })
     }
 
     struct AllocatedSize {
@@ -1306,6 +1313,17 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
     static let shared = CleanupWindowController()
     private var window: NSWindow?
 
+    func addMenuItems(to menu: NSMenu) {
+        menu.addItem(BlockItem(CleanupWindowText.searchProjects) {
+            self.show()
+            CleanupModel.shared.addFolder()
+        })
+        menu.addItem(BlockItem(CleanupWindowText.recoverWorktree) {
+            self.show()
+            CleanupModel.shared.showRecovery = true
+        })
+    }
+
     func show() {
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 620),
@@ -1334,7 +1352,6 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
 
 struct CleanupView: View {
     @ObservedObject var model: CleanupModel
-    @State private var showRecovery = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1365,7 +1382,7 @@ struct CleanupView: View {
             .padding(22)
             .frame(minWidth: 340, maxWidth: 460, alignment: .leading)
         }
-        .sheet(isPresented: $showRecovery) { recovery }
+        .sheet(isPresented: $model.showRecovery) { recovery }
     }
 
     private var header: some View {
@@ -1413,7 +1430,7 @@ struct CleanupView: View {
     @ViewBuilder private var worktreeSection: some View {
         if !model.worktrees.isEmpty {
             let groups = Dictionary(grouping: model.worktrees, by: \.repoRoot)
-            section("Worktrees") {
+            section("Worktrees", uppercase: false) {
                 ForEach(groups.keys.sorted(), id: \.self) { path in
                     if let rows = groups[path], let project = rows.first?.repoName {
                         DisclosureGroup(project) {
@@ -1427,7 +1444,7 @@ struct CleanupView: View {
                                             Text(row.name).foregroundStyle(.secondary)
                                         }
                                         Spacer(minLength: 5)
-                                        if let date = row.lastActivity { hint(CleanupWindowText.age(date)) }
+                                        hint(row.lastActivity.map { CleanupWindowText.age($0) } ?? tx("Date unknown", "Fecha desconocida"))
                                         hint(row.cleanupState)
                                         size(row.deleteBytes, faded: !row.finishedForCleanup)
                                     }
@@ -1450,13 +1467,14 @@ struct CleanupView: View {
                             get: { model.conversation.map { model.selected.contains($0.id) } ?? false },
                             set: model.checkConversation
                         ))
+                        .labelsHidden()
                         .disabled(model.conversation.map { !model.canSelect($0) } ?? true)
                         Spacer()
                         Picker(tx("Conversation age", "Antigüedad de las conversaciones"), selection: Binding(
                             get: { model.conversationFilter }, set: model.chooseConversation
                         )) {
                             ForEach(AgentConversationFilter.allCases, id: \.self) { filter in
-                                Text(CleanupWindowText.filterTitle(filter)).tag(filter)
+                                Text(filter.title).tag(filter)
                             }
                         }
                         .labelsHidden()
@@ -1464,7 +1482,7 @@ struct CleanupView: View {
                         .fixedSize()
                         size(model.conversation?.estimate?.bytes ?? 0)
                     }
-                    hint(tx("Open conversations and agent memory are kept.", "Las abiertas y la memoria de los agentes no se tocan."))
+                    hint(model.conversation?.detail ?? "")
                         .padding(.leading, 21)
                 }
             }
@@ -1484,7 +1502,6 @@ struct CleanupView: View {
                 if !download.isEmpty {
                     groupRow(CleanupWindowText.downloads, download,
                              detail: tx("They download again when needed.", "Se vuelven a bajar cuando hagan falta."))
-                    .help(download.map(\.title).joined(separator: ", "))
                 }
                 if !projects.isEmpty {
                     HStack(alignment: .top, spacing: 4) {
@@ -1554,9 +1571,7 @@ struct CleanupView: View {
 
     private var footer: some View {
         HStack(alignment: .center, spacing: 13) {
-            Button(tx("Search for projects in another folder…", "Buscar proyectos en otra carpeta…"), action: model.addFolder)
-                .disabled(model.working)
-            Button(tx("Recover a worktree…", "Recuperar un worktree…")) { showRecovery = true }
+            Button(CleanupWindowText.recoverWorktree) { model.showRecovery = true }
                 .disabled(model.working)
             Spacer(minLength: 0)
             Button {
@@ -1581,7 +1596,9 @@ struct CleanupView: View {
     private var recovery: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(tx("Recover a worktree", "Recuperar un worktree")).font(.title2.weight(.semibold))
-            if model.trashedCopies.isEmpty && model.backups.isEmpty {
+            if model.scanningWorktrees {
+                hint(CleanupWindowText.calculating)
+            } else if model.trashedCopies.isEmpty && model.backups.isEmpty {
                 hint(tx("There are no worktrees to recover.", "No hay worktrees para recuperar."))
             } else {
                 ScrollView {
@@ -1591,14 +1608,14 @@ struct CleanupView: View {
                                         action: tx("Put back", "Devolver")) { model.putBack(record) }
                         }
                         ForEach(model.backups) { backup in
-                            recoveryRow(backup.name, action: tx("Restore as branch", "Restaurar como rama")) { model.restore(backup) }
+                            recoveryRow(backup.name, action: tx("Recover saved work", "Recuperar trabajo guardado")) { model.restore(backup) }
                         }
                     }
                 }
                 .frame(maxHeight: 240)
             }
             if !model.message.isEmpty { hint(model.message) }
-            Button(CleanupWindowText.done) { showRecovery = false }
+            Button(CleanupWindowText.done) { model.showRecovery = false }
                 .keyboardShortcut(.defaultAction)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -1614,9 +1631,9 @@ struct CleanupView: View {
         }
     }
 
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func section<Content: View>(_ title: String, uppercase: Bool = true, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(uppercase ? title.uppercased() : title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 5, content: content)
                 .disabled(model.working || model.scanning)

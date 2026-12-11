@@ -48,8 +48,9 @@ final class AgentHistorySourceTests: XCTestCase {
         var deletes: [ToolCommand] { calls.filter { $0.arguments.starts(with: ["delete", "--force"]) } }
     }
 
-    private func context(runningApps: [RunningAppInfo] = [], busy: @escaping () -> [String]? = { [] }) -> CleanupContext {
-        .init(home: fixture.home, environment: .init(path: [], variables: [:]), tools: tools, runner: tools,
+    private func context(runningApps: [RunningAppInfo] = [], busy: @escaping () -> [String]? = { [] },
+                         variables: [String: String] = [:]) -> CleanupContext {
+        .init(home: fixture.home, environment: .init(path: [], variables: variables), tools: tools, runner: tools,
               runningApps: runningApps, ownBundleID: nil, busyPaths: busy, projects: [], now: fixture.now,
               isCancelled: { false }, sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: self.fixture.home) })
     }
@@ -107,7 +108,22 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(source.measure(oldRow, context())?.bytes, expected)
         XCTAssertEqual(oldRow.conversationTrashBytes, expected)
         XCTAssertEqual(oldRow.conversationPermanentBytes, 0)
-        XCTAssertTrue(source.perform(oldRow, context()).done)
+        let model = CleanupModel()
+        model.rows = rows
+        XCTAssertTrue(model.selectedRows.isEmpty)
+        model.checkConversation(true)
+        XCTAssertEqual(model.selectedRows, [oldRow])
+        model.chooseConversation(.olderThan7Days)
+        XCTAssertEqual(model.selectedRows, [try row(.olderThan7Days, rows)])
+        XCTAssertEqual(model.summary.trashed, expected + (try allocated(weekPath)))
+        model.chooseConversation(.archivedOnly)
+        XCTAssertEqual(model.summary.trashed, expected)
+        model.chooseConversation(.allExceptOpen)
+        XCTAssertEqual(model.summary.trashed, expected + (try allocated(weekPath)) + (try allocated(recentPath)))
+        let result = source.perform(oldRow, context())
+        XCTAssertTrue(result.done)
+        XCTAssertEqual(result.trashedBytes, expected)
+        XCTAssertEqual(result.freedBytes, 0)
         for name in [old, old + ".jsonl", old + "/subagents/agent-1.jsonl"] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/" + name))
         }
@@ -158,6 +174,7 @@ final class AgentHistorySourceTests: XCTestCase {
         let result = source.perform(selection, context())
         XCTAssertFalse(result.done)
         XCTAssertFalse(result.problems.isEmpty)
+        XCTAssertEqual(result.skippedItems, 3)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/" + transcript(good)))
         for id in [changed, live, nested, added] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/" + transcript(id)))
@@ -234,6 +251,21 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
     }
 
+    func testBusyOrUnverifiableCompanionKeepsEntireConversation() throws {
+        let id = uuid()
+        let transcript = try write(transcript(id), message(50))
+        let companion = ".claude/projects/project/" + id
+        let child = try write(companion + "/subagents/agent.jsonl", message(50))
+        let selected = try row(.olderThan30Days, source.discover(context()))
+        for busy: [String]? in [nil, [child]] {
+            XCTAssertFalse(source.perform(selected, context(busy: { busy })).done)
+        }
+        try write(companion + "/.git", "gitdir: elsewhere")
+        XCTAssertFalse(source.perform(selected, context()).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: transcript))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: child))
+    }
+
     func testRecentCodexThreadInRunningAppAndDuplicateUUIDAreExcluded() throws {
         let recent = uuid(), duplicated = uuid(), unique = uuid()
         try write(".codex/sessions/rollout-" + recent + ".jsonl", message(0.5))
@@ -270,6 +302,20 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(approved.paths, [path])
         tools.available = false
         XCTAssertFalse(source.perform(approved, context()).done)
+        XCTAssertTrue(tools.deletes.isEmpty)
+    }
+
+    func testConfiguredStoresReplaceDefaultsAndAreNeverPreselected() throws {
+        let claude = try write("custom-claude/projects/repo/" + uuid() + ".jsonl", message(60))
+        let codex = try write("custom-codex/sessions/rollout-" + uuid() + ".jsonl", message(60))
+        try write(transcript(uuid()), message(60))
+        try write(".codex/sessions/rollout-" + uuid() + ".jsonl", message(60))
+        let ctx = context(variables: ["CLAUDE_CONFIG_DIR": "~/custom-claude", "CODEX_HOME": "~/custom-codex"])
+        let rows = source.discover(ctx)
+        let offer = try row(.olderThan30Days, rows)
+        XCTAssertEqual(Set(offer.paths), [claude, codex])
+        XCTAssertFalse(rows.contains(where: \.isRecommended))
+        XCTAssertTrue(tools.homes.allSatisfy { $0 == fixture.home + "/custom-codex" })
         XCTAssertTrue(tools.deletes.isEmpty)
     }
 }

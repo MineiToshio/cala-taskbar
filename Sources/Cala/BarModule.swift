@@ -930,6 +930,7 @@ final class BarController {
         menu.addItem(transItem)
         menu.addItem(.separator())
         menu.addItem(BlockItem(tx("Settings…", "Configuración…")) { SettingsWindowController.shared.show() })
+        CleanupWindowController.shared.addMenuItems(to: menu)
         menu.addItem(BlockItem(tx("Report a Problem…", "Reportar un problema…")) { FeedbackWindowController.shared.show() })
         return menu
     }
