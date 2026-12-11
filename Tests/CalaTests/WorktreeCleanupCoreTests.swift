@@ -2061,8 +2061,11 @@ extension WorktreeCleanupCoreTests {
                 .compactMap { WorktreeCleanupCore.relative($0.path, to: sb.repo) }
         }
         XCTAssertEqual(folders(), ["apps/client/.next", "target", "vendor/bundle"])
-        try sb.write(".venv/pyvenv.cfg", "home = /example\n")
         try FileManager.default.removeItem(atPath: sb.repo + "/node_modules/package/.git")
+        try sb.write("node_modules/package/.git/HEAD", "ref: refs/heads/main\n")
+        XCTAssertEqual(folders(), ["apps/client/.next", "target", "vendor/bundle"])
+        try FileManager.default.removeItem(atPath: sb.repo + "/node_modules/package/.git")
+        try sb.write(".venv/pyvenv.cfg", "home = /example\n")
         XCTAssertEqual(folders(), [".venv", "apps/client/.next", "node_modules", "target", "vendor/bundle"])
         try sb.git(["update-index", "--assume-unchanged", "package-lock.json"])
         try sb.write("package-lock.json", "{\"local\":true}\n")
@@ -2080,7 +2083,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertTrue(WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false }).isEmpty)
     }
 
-    func testTrashClassifierRequiresLockInHeadIndexAndDiskAndRejectsInternalLinks() throws {
+    func testTrashClassifierRequiresLockInHeadIndexAndDisk() throws {
         let sb = try WTSandbox()
         try sb.write("package.json", "{}\n")
         try sb.commit("unlocked manifest")
@@ -2097,9 +2100,7 @@ extension WorktreeCleanupCoreTests {
         try sb.git(["rm", "package-lock.json"])
         XCTAssertTrue(folders().isEmpty)
         try sb.git(["restore", "--source=HEAD", "--staged", "--worktree", "package-lock.json"])
-        let link = sb.repo + "/node_modules/link"
-        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "pkg")
-        XCTAssertTrue(folders().isEmpty)
+        XCTAssertEqual(folders().count, 1)
     }
 
     func testMainEmptyRefusesChangedAndBusyAndPreservesCode() throws {
@@ -2444,18 +2445,60 @@ extension WorktreeCleanupCoreTests {
         XCTAssertFalse(WTCases.calaRefs(sb).isEmpty)
     }
 
-    func testWorktreeTrashInventoryRejectsCommittedSymlinks() throws {
-        let sb = try WTSandbox(), wt = sb.base + "/clean"
-        try FileManager.default.createSymbolicLink(atPath: sb.repo + "/link", withDestinationPath: "README.md")
-        try sb.commit("save link")
-        try sb.addWorktree(wt, branch: "clean")
-        let node = try WTCases.node(sb, wt)
-        XCTAssertEqual(node.verdict, .cleanMerged)
-        XCTAssertNil(node.trashInventory)
-        XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { _ in
-            XCTFail("Unexpected Trash move")
-            return nil
-        }, busyDirs: []))
+    func testFinishedWorktreeWithNodeModulesBinSymlinkIsOfferedAndMoved() throws {
+        let sb = try WTSandbox(), wt = sb.repo + "/.claude/worktrees/finished"
+        let link = "/node_modules/.bin/tool"
+        let target = "../pkg/tool.js"
+        try sb.write("node_modules/pkg/tool.js", "package tool\n")
+        try FileManager.default.createDirectory(atPath: sb.repo + "/node_modules/.bin", withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: sb.repo + link, withDestinationPath: target)
+        try sb.git(["add", "-f", "node_modules"])
+        try sb.commit("save node_modules fixture")
+        try sb.addWorktree(wt, branch: "finished")
+
+        var inventory = WorktreeInventory()
+        inventory.add(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []), busyKnown: true)
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let row = try XCTUnwrap(inventory.agentCopies(codexHome: fixture.home, context: fixture.context()).first)
+        XCTAssertEqual(row.id, wt)
+        XCTAssertTrue(row.finishedForCleanup)
+        let plan = WorktreePlan.make([row], actions: [wt: .delete])
+        let log = URL(fileURLWithPath: sb.base + "/trash-log.json")
+        let result = WorktreeRemoval.run(plan, usage: { _ in [] }, trash: WTCases.trasher(sb), trashLog: log, finishedOnly: true)
+        XCTAssertEqual(result.removed, [wt], result.problems.joined(separator: "\n"))
+        let moved = try XCTUnwrap(WTCases.trashed(sb, "finished"))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved + link), target)
+        XCTAssertEqual(WTCases.text(moved + "/node_modules/pkg/tool.js"), "package tool\n")
+    }
+
+    func testWorktreeSkipsOrRollsBackSymlinkChangedAfterOffer() throws {
+        for afterMove in [false, true] {
+            let sb = try WTSandbox(), wt = sb.base + "/copy"
+            let link = "/node_modules/.bin/tool"
+            try sb.addWorktree(wt, branch: "copy")
+            try FileManager.default.createDirectory(atPath: wt + "/node_modules/.bin", withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(atPath: wt + link, withDestinationPath: "../first")
+            let node = try WTCases.node(sb, wt)
+            XCTAssertNotNil(node.trashInventory)
+
+            func changeLink(in directory: String) throws {
+                try FileManager.default.removeItem(atPath: directory + link)
+                try FileManager.default.createSymbolicLink(atPath: directory + link, withDestinationPath: "../other")
+            }
+            let result = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { path in
+                guard afterMove else { XCTFail("Worktree changed before the move"); return nil }
+                let moved = try XCTUnwrap(WTCases.trasher(sb)(path))
+                try changeLink(in: moved)
+                return moved
+            }, busyDirs: [], beforeMove: {
+                if !afterMove { try changeLink(in: wt) }
+            })
+            XCTAssertNotNil(result)
+            XCTAssertNil(WTCases.trashed(sb, "copy"))
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: wt + link), "../other")
+            XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
+        }
     }
 
     func testWorktreeRollsBackReplacementDirectoryMovedDuringRename() throws {

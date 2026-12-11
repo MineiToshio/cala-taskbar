@@ -1203,10 +1203,8 @@ enum WorktreeCleanupCore {
                 regular.append((path, st.st_mode & 0o100 == 0 ? "100644" : "100755", stable))
                 if regular.count == batchLimit { try flush() }
             case S_IFLNK:
-                var bytes = [UInt8](repeating: 0, count: Int(PATH_MAX))
-                let n = readlinkat(parent, name, &bytes, bytes.count)
-                guard n > 0, n < bytes.count else { throw snapshotChanged }
-                let id = try readGit(hash + ["--stdin"], input: Data(bytes[..<n])).trimmingCharacters(in: .newlines)
+                guard let target = readLink(at: parent, name: name) else { throw snapshotChanged }
+                let id = try readGit(hash + ["--stdin"], input: target).trimmingCharacters(in: .newlines)
                 records.append((path, "120000", id))
             default:
                 throw WorktreeCleanupError(message: tx("Could not save the file: ", "No se pudo guardar el archivo: ") + path)
@@ -1340,17 +1338,21 @@ enum WorktreeCleanupCore {
     }
 
     struct TrashInventory: Equatable {
+        fileprivate struct Entry: Equatable {
+            let version: String
+            var linkTarget: Data? = nil
+        }
+
         fileprivate let root: String
-        fileprivate let entries: [Data: String]
+        fileprivate let entries: [Data: Entry]
     }
 
     static func trashInventory(_ dir: String, linkedWorktree: Bool = false,
                                isCancelled: () -> Bool = { false }) -> TrashInventory? {
-        guard realPath(dir) == dir else { return nil }
         var root = stat()
-        guard lstat(dir, &root) == 0, let id = WorktreeDirectoryID(root) else { return nil }
+        guard lstat(dir, &root) == 0, let id = WorktreeDirectoryID(root), realPath(dir) == dir else { return nil }
         let rootVersion = fileVersion(root)
-        var entries: [Data: String] = [:]
+        var entries: [Data: TrashInventory.Entry] = [:]
         var valid = true
         func version(_ info: stat) -> String {
             let birth = info.st_birthtimespec
@@ -1358,16 +1360,33 @@ enum WorktreeCleanupCore {
         }
         walk(dir, postorder: true) { path, info, st in
             guard valid, !isCancelled(), let st, st.st_dev == id.device,
-                  [FTS_D, FTS_DP, FTS_F].contains(info), !isArchivesDirectory(path) else { valid = false; return false }
-            guard let rel = relative(path, to: dir) else { return true }
+                  [FTS_D, FTS_DP, FTS_F, FTS_SL, FTS_SLNONE].contains(info),
+                  !isArchivesDirectory(path) else { valid = false; return false }
+            guard let rel = relative(path, to: dir) else {
+                valid = WorktreeDirectoryID(st) == id
+                return valid
+            }
             let isGit = (rel as NSString).lastPathComponent.lowercased() == ".git"
             guard !isGit || (linkedWorktree && rel == ".git" && info == FTS_F) else { valid = false; return false }
             let key = Data(rel.utf8)
-            if info == FTS_DP {
+            switch info {
+            case FTS_DP:
                 var current = stat()
-                valid = lstat(path, &current) == 0 && entries[key] == version(current)
-            } else {
-                valid = entries.updateValue(version(st), forKey: key) == nil
+                valid = lstat(path, &current) == 0 && entries[key]?.version == version(current)
+            case FTS_SL, FTS_SLNONE:
+                let components = path.split(separator: "/").map(String.init)
+                guard let name = components.last else { valid = false; return false }
+                let parent = openNoFollow("/", components.dropLast())
+                guard parent >= 0 else { valid = false; return false }
+                defer { close(parent) }
+                let expected = version(st)
+                var current = stat()
+                guard let target = readLink(at: parent, name: name),
+                      fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                      version(current) == expected else { valid = false; return false }
+                valid = entries.updateValue(.init(version: expected, linkTarget: target), forKey: key) == nil
+            default:
+                valid = entries.updateValue(.init(version: version(st)), forKey: key) == nil
             }
             return valid
         }
@@ -1758,6 +1777,14 @@ enum WorktreeCleanupCore {
             fd = next
         }
         return fd
+    }
+
+    /// Read the link's raw payload, including dangling or non-UTF-8 targets.
+    private static func readLink(at parent: Int32, name: String) -> Data? {
+        var bytes = [UInt8](repeating: 0, count: Int(PATH_MAX))
+        let count = readlinkat(parent, name, &bytes, bytes.count)
+        guard count > 0, count < bytes.count else { return nil }
+        return Data(bytes[..<count])
     }
 
     /// Deletes `name` inside the folder `parent` and everything below it through file descriptors: a symlink is

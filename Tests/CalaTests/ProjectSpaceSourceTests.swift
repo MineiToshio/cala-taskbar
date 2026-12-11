@@ -47,6 +47,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try fixture.write(Data("{}".utf8), at: "staged/package.json")
         let linked = try project("linked", folder: false)
         let outside = try fixture.directory("outside")
+        try fixture.write(Data([42]), at: "outside/payload")
         try FileManager.default.createSymbolicLink(atPath: linked.repoRoot + "/node_modules", withDestinationPath: outside)
         let unignored = try project("unignored", ignore: false)
         let small = try project("small", folder: false)
@@ -101,6 +102,50 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let moved = try XCTUnwrap(trashed.first(where: { $0.hasPrefix("node_modules-") }))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/" + moved + "/payload"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/node_modules/previous"))
+    }
+
+    func testNodeModulesMovesInternalAndExternalSymlinksWithoutCountingTargets() throws {
+        let checkout = try project("checkout")
+        let directory = checkout.repoRoot + "/node_modules"
+        let bin = try fixture.directory("checkout/node_modules/.bin")
+        _ = try fixture.directory("checkout/node_modules/.pnpm/pkg@1/node_modules/pkg")
+        let outside = try fixture.directory("outside")
+        let payload = Data(repeating: 24, count: 2_000_000)
+        try fixture.write(payload, at: "outside/.git/data")
+        let ctx = fixture.context(projects: [checkout])
+        let source = ProjectSpaceSource()
+        let before = try XCTUnwrap(source.discover(ctx).first?.estimate)
+        try FileManager.default.createSymbolicLink(atPath: bin + "/tool", withDestinationPath: "../payload")
+        try FileManager.default.createSymbolicLink(atPath: directory + "/pkg", withDestinationPath: ".pnpm/pkg@1/node_modules/pkg")
+        try FileManager.default.createSymbolicLink(atPath: directory + "/external", withDestinationPath: outside)
+
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        XCTAssertEqual(row.estimate, before)
+        let result = source.perform(row, ctx)
+        XCTAssertTrue(result.done, result.problems.joined(separator: "\n"))
+        XCTAssertEqual(result.trashedBytes, before.bytes)
+        let moved = fixture.home + "/.Trash/node_modules"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved + "/.bin/tool"), "../payload")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved + "/pkg"), ".pnpm/pkg@1/node_modules/pkg")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved + "/external"), outside)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: outside + "/.git/data")), payload)
+    }
+
+    func testPythonVenvWithBinPythonSymlinkIsOffered() throws {
+        let checkout = try project("python", folder: false)
+        try fixture.write(Data(".venv/\n".utf8), at: "python/.gitignore")
+        try fixture.write(Data("[project]\n".utf8), at: "python/pyproject.toml")
+        try fixture.write(Data("# lock\n".utf8), at: "python/uv.lock")
+        try git(["add", ".gitignore", "pyproject.toml", "uv.lock"], in: checkout.repoRoot)
+        try git(["-c", "user.name=Cala Tests", "-c", "user.email=tests@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-qm", "Python project"], in: checkout.repoRoot)
+        try fixture.write(Data("home = /example\n".utf8), at: "python/.venv/pyvenv.cfg")
+        let bin = try fixture.directory("python/.venv/bin")
+        try FileManager.default.createSymbolicLink(atPath: bin + "/python", withDestinationPath: "/example/python3")
+        let row = try XCTUnwrap(ProjectSpaceSource().discover(fixture.context(projects: [checkout])).first)
+        XCTAssertTrue(row.isSelectable)
+        XCTAssertEqual(row.operation, .moveToTrash([checkout.repoRoot + "/.venv"]))
     }
 
     func testPerformRefusesChangedManifestBusyAndReplacedFolders() throws {
@@ -169,6 +214,25 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertFalse(result.done)
         XCTAssertEqual(result.trashedBytes, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/new.patch"))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/.Trash").isEmpty)
+    }
+
+    func testRestoresDependencyWhenSymlinkChangesAfterTrashMove() throws {
+        let checkout = try project("checkout")
+        let ctx = fixture.context(projects: [checkout])
+        let directory = checkout.repoRoot + "/node_modules"
+        try FileManager.default.createSymbolicLink(atPath: directory + "/link", withDestinationPath: "payload")
+        let source = ProjectSpaceSource(afterTrashMove: { moved in
+            do {
+                try FileManager.default.removeItem(atPath: moved + "/link")
+                try FileManager.default.createSymbolicLink(atPath: moved + "/link", withDestinationPath: "changed")
+            } catch { XCTFail("Could not change the link: \(error)") }
+        })
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.trashedBytes, 0)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: directory + "/link"), "changed")
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/.Trash").isEmpty)
     }
 

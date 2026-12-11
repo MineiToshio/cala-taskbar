@@ -12,7 +12,7 @@ import Foundation
 /// - Partially shared files count their private size.
 /// - Hard links count only when all of the file's links are inside the roots.
 /// - Without the APFS attributes (other file systems) the allocated size is used.
-/// Symlinks are never followed; unreadable entries are skipped.
+/// Symlinks and unreadable entries are skipped.
 enum DiskEstimate {
     static let cancellationState = TaskLocal<(() -> Bool)?>(wrappedValue: nil)
     static var cancellation: (() -> Bool)? { cancellationState.get() }
@@ -151,6 +151,8 @@ enum DiskEstimate {
                     continue
                 }
                 switch info {
+                case FTS_SL, FTS_SLNONE:
+                    continue
                 case FTS_DP, FTS_DNR, FTS_ERR, FTS_NS, FTS_NSOK, FTS_DC:
                     // Post-order visit, unreadable, or cycle: nothing (more) to count.
                     if info == FTS_DNR, let st = entry.pointee.fts_statp?.pointee {
