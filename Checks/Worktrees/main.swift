@@ -75,8 +75,8 @@ final class WTSandbox {
         try write(".gitignore", "node_modules/\n.work-copies/\n.env.local\n*.local.*\n")
         try write("README.md", "# Fixture\n")
         try write("Sources/App.swift", "func a() -> Int { 1 }\n")
-        try write(".claude/launch.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
-        try write("e2e/server-env.json", "{\"PORT\":\"3000\"}\n")
+        try write("config/service.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
+        try write("tests/settings.json", "{\"PORT\":\"3000\"}\n")
         try write("config/ports.env", "PORT=3000\nDEBUG_PORT=9229\n")
         try commit("base")
     }
@@ -325,8 +325,8 @@ enum WTCases {
                "the trashed worktree stays registered (its folder is in the Trash), the rest are gone, got \(registered)")
     }
 
-    // 4. Only disposable changes: lane config, identical to a committed copy, generated. Plus a near-miss that stays unique.
-    static func case4Disposable() throws {
+    // 4. Config edits and unverified files require Trash, including when a parent branch holds the same blob.
+    static func case4ConfigRequiresTrash() throws {
         let sb = try WTSandbox()
         let p = sb.base + "/p"
         let c = p + "/.work-copies/build/wt/c"
@@ -336,8 +336,8 @@ enum WTCases {
         try sb.commit("parent notes", in: p)
         try sb.addWorktree(c, branch: "lane")
         try sb.addWorktree(d, branch: "lane-d")
-        try sb.write(".claude/launch.json", "{\n  \"port\": 3101,\n  \"name\": \"web\"\n}\n", in: d)
-        try sb.write("e2e/server-env.json", "{\"PORT\":\"3101\"}\n", in: d)
+        try sb.write("config/service.json", "{\n  \"port\": 3101,\n  \"name\": \"web\"\n}\n", in: d)
+        try sb.write("tests/settings.json", "{\"PORT\":\"3101\"}\n", in: d)
         try sb.write("config/ports.env", "PORT=3101\nDEBUG_PORT=9330\n", in: c)
         try sb.write("notes/spec.md", "# Spec\nshared notes\n", in: c)   // identical to the parent branch's committed copy
         try sb.write("node_modules/pkg/index.js", "module.exports = 1\n", in: c)
@@ -348,19 +348,17 @@ enum WTCases {
         guard let parent = find(result, p), let lane = find(result, c), let laneD = find(result, d) else {
             expect(false, "p, c or d missing from the scan"); return
         }
-        expect(lane.verdict == .disposable, "only disposable changes, \(describe(lane))")
-        expect(lane.verdict.removable && !lane.verdict.hasUniqueWork, "disposable is removable")
-        expect(!lane.changes.contains { $0.kind == .unique }, "nothing unique expected, \(describe(lane))")
-        let launch = change(laneD, ".claude/launch.json")
+        expect(lane.verdict == .unique && !lane.verdict.removable, "modified settings must go to Trash")
+        let launch = change(laneD, "config/service.json")
         expect(launch?.kind == .unique, "launch.json edits are work, \(describe(laneD))")
         expect(launch?.added == 1 && launch?.removed == 1, "launch.json is a one-line change, got \(String(describing: launch))")
-        expect(change(laneD, "e2e/server-env.json")?.kind == .unique, "server-env.json edits are work, \(describe(laneD))")
-        expect(change(lane, "config/ports.env")?.kind == .laneConfig, "a digits-only diff is lane config, \(describe(lane))")
+        expect(change(laneD, "tests/settings.json")?.kind == .unique, "server-env.json edits are work, \(describe(laneD))")
+        expect(change(lane, "config/ports.env")?.kind == .unique, "a port change is work, \(describe(lane))")
         let spec = change(lane, "notes/spec.md")
         expect(spec?.kind == .identicalToCommitted, "same blob as the parent branch, \(describe(lane))")
         expect(spec?.matchedRef?.contains("parent") == true, "matchedRef should name the parent branch, got \(String(describing: spec?.matchedRef))")
-        expect(lane.changes.contains { $0.path.hasPrefix("node_modules") && $0.kind == .generated }, "node_modules is generated, \(describe(lane))")
-        expect(change(lane, ".DS_Store")?.kind == .generated, ".DS_Store is generated, \(describe(lane))")
+        expect(lane.changes.contains { $0.path.hasPrefix("node_modules") && $0.kind == .unique }, "package contents are not verified, \(describe(lane))")
+        expect(change(lane, ".DS_Store")?.kind == .unique, "untracked files stay with the copy, \(describe(lane))")
 
         expect(laneD.verdict == .unique, "same path with different content is unique, \(describe(laneD))")
         expect(change(laneD, "notes/spec.md")?.kind == .unique, "spec.md differs from every ref, \(describe(laneD))")
@@ -373,11 +371,12 @@ enum WTCases {
         expect(refusedGroup != nil, "the group has unique work: refuse")
         expect([p, c, d].allSatisfy(wtExists), "nothing deleted when refused")
 
-        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, busyDirs: [])
-        expect(removedLane == nil, "a disposable worktree is removed without confirmation, got \(String(describing: removedLane))")
+        expect(WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, busyDirs: []) != nil, "no permanent deletion")
+        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
+        expect(removedLane == nil, "the confirmed copy goes to Trash, got \(String(describing: removedLane))")
         expect(!wtExists(c), "c is gone")
         let backup = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups/work/"])
-        expect(!backup.isEmpty, "forced removal must first publish a snapshot")
+        expect(!backup.isEmpty, "moving to Trash publishes a snapshot")
         let ports = try sb.git(["show", backup + ":config/ports.env"])
         expect(ports.contains("3101"), "the snapshot contains the exact port change")
         expect(wtExists(p) && wtExists(d), "the parent and the sibling are untouched")
@@ -517,7 +516,7 @@ let wtCases: [(String, () throws -> Void)] = [
     ("1 clean and merged", WTCases.case1CleanMerged),
     ("2 detached on ancestor", WTCases.case2DetachedOnAncestor),
     ("3 nested worktrees", WTCases.case3Nested),
-    ("4 disposable config", WTCases.case4Disposable),
+    ("4 configuration changes require Trash", WTCases.case4ConfigRequiresTrash),
     ("5 unique work goes to the Trash", WTCases.case5UniqueAndTrash),
     ("snapshot keeps new work and leaves ignored work in the copy", {
         let sb = try WTSandbox()

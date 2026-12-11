@@ -54,6 +54,9 @@ final class CleanupTests: XCTestCase {
     /// Parent clean (merged) with a disposable and a unique inner worktree, plus a locked one.
     private func nestedFixture() throws -> (sb: WTSandbox, parent: String, a: String, b: String, locked: String) {
         let sb = try WTSandbox()
+        try sb.write("next.config.js", "module.exports = {}")
+        try sb.write(".git/info/exclude", ".next/\n")
+        try sb.commit("Next project")
         let parent = sb.base + "/parent", a = parent + "/.work-copies/wt/a", b = parent + "/.work-copies/wt/b"
         let locked = sb.base + "/locked"
         try sb.addWorktree(parent, branch: "feat-parent")
@@ -61,7 +64,7 @@ final class CleanupTests: XCTestCase {
         try sb.addWorktree(b, branch: "feat-b")
         try sb.addWorktree(locked, branch: "feat-locked")
         try sb.git(["worktree", "lock", "--reason", "agent running", locked])
-        try sb.write("node_modules/pkg/index.js", "module.exports = 1\n", in: a)
+        try sb.write(".next/cache/output", "output", in: a)
         try sb.write("Sources/Feature.swift", "func feature() -> Int {\n    42\n}\n", in: b)
         try sb.write("Sources/App.swift", "func a() -> Int { 2 }\n", in: b)
         return (sb, wtReal(parent), wtReal(a), wtReal(b), wtReal(locked))
@@ -142,7 +145,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(entry.leftTrash)
         XCTAssertFalse(entry.entry.onUnmountedVolume, "its parent copy is gone, but that is not a disconnected disk")
         XCTAssertEqual(WorktreeInventory.liveTrashRecords(records, scannedRepos: [f.sb.repo], orphans: after.orphans), records)
-        XCTAssertEqual(WorktreeInventory.liveTrashRecords(records, scannedRepos: [f.sb.repo], orphans: []), [], "forgotten once git forgets it")
+        XCTAssertEqual(WorktreeInventory.liveTrashRecords(records, scannedRepos: [f.sb.repo], orphans: []), records, "the copy in Trash still has its record even if Git forgets it")
         try FileManager.default.removeItem(atPath: inTrash)   // the user emptied the Trash
         var emptied = WorktreeInventory()
         emptied.add(WorktreeCleanupCore.scan(repoRoot: f.sb.repo, busyDirs: []), busyKnown: true, trashed: records)
@@ -175,7 +178,7 @@ final class CleanupTests: XCTestCase {
     }
 
     /// A copy with unsaved work and an npm install: its dependencies are emptied first, then the rest goes to the Trash.
-    func testTrashEmptiesDependenciesFirstAndKeepsTheWork() throws {
+    func testTrashPreservesDependenciesWithTheWork() throws {
         let sb = try WTSandbox()
         try sb.write("package.json", "{\"name\":\"app\"}\n")
         try sb.write("package-lock.json", "{}\n")
@@ -188,30 +191,39 @@ final class CleanupTests: XCTestCase {
         inventory.add(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []), busyKnown: true)
         var row = try XCTUnwrap(inventory.rows.first)
         XCTAssertEqual(row.verdict, .unique)
-        XCTAssertEqual(row.regenerable.map(\.kind), ["node_modules"])
+        XCTAssertTrue(row.regenerable.isEmpty)
         row.emptyBytes = 60_000_000
         let plan = WorktreePlan.make([row], actions: [row.id: .delete])
         XCTAssertEqual(plan.trash.map(\.id), [row.id])
-        XCTAssertEqual(plan.roots, [wtReal(wt) + "/node_modules"], "a copy in the Trash frees only its dependencies now")
-        XCTAssertEqual(plan.notes().first, "Las dependencias se reinstalan la próxima vez que se ejecute el proyecto.")
-        let outcome = WorktreeRemoval.run(plan, busyDirs: [], trash: WTCases.trasher(sb), trashLog: tempLog(sb))
+        XCTAssertTrue(plan.roots.isEmpty)
+        XCTAssertFalse(plan.notes().contains(CleanupText.dependenciesReinstall.text()))
+        let log = tempLog(sb)
+        let outcome = WorktreeRemoval.run(plan, busyDirs: [], trash: { path in
+            let intent = try XCTUnwrap(WorktreeTrashLog.load(log).first)
+            XCTAssertEqual(intent.path, path)
+            XCTAssertEqual(intent.identity, WorktreeDirectoryID.read(path))
+            XCTAssertNil(intent.trashPath)
+            _ = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
+            XCTAssertTrue(WTCases.listEntry(sb, wt).contains("locked"))
+            return try WTCases.trasher(sb)(path)
+        }, trashLog: log)
         XCTAssertEqual(outcome.problems, [])
         XCTAssertEqual(outcome.trashed, 1)
         let inTrash = try XCTUnwrap(WTCases.trashed(sb, "w"))
         XCTAssertEqual(WTCases.text(inTrash + "/Sources/Work.swift"), "let unsaved = 1\n", "the work is in the Trash")
-        XCTAssertFalse(wtExists(inTrash + "/node_modules"), "the dependencies were emptied, not trashed")
+        XCTAssertTrue(wtExists(inTrash + "/node_modules/pkg/index.js"))
         XCTAssertTrue(wtExists(inTrash + "/package.json"))
     }
 
     /// Emptying through the plan keeps the copy, its code and its changes.
     func testEmptyPlanKeepsTheCopy() throws {
         let sb = try WTSandbox()
-        try sb.write("package.json", "{\"name\":\"app\"}\n")
-        try sb.write("package-lock.json", "{}\n")
+        try sb.write(".git/info/exclude", ".build/\n")
+        try sb.write("Package.swift", "// swift")
         try sb.commit("node project")
         let wt = sb.base + "/w"
         try sb.addWorktree(wt, branch: "w")
-        try WTCases.npmInstall(sb, in: wt)
+        try WTCases.buildCache(sb, in: wt)
         try sb.write("README.md", "# edited\n", in: wt)
         var inventory = WorktreeInventory()
         inventory.add(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []), busyKnown: true)
@@ -224,7 +236,7 @@ final class CleanupTests: XCTestCase {
         let outcome = WorktreeRemoval.run(plan, busyDirs: [], trashLog: tempLog(sb))
         XCTAssertEqual(outcome.problems, [])
         XCTAssertEqual(outcome.emptied, [row.id])
-        XCTAssertFalse(wtExists(wt + "/node_modules"))
+        XCTAssertFalse(wtExists(wt + "/.build"))
         XCTAssertEqual(WTCases.text(wt + "/README.md"), "# edited\n")
         XCTAssertTrue(try sb.worktreePaths().contains(wtReal(wt)))
     }
@@ -377,8 +389,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(small.canEmpty, "under 50 MB the option is hidden")
         XCTAssertEqual(WorktreeText.options(small).map(\.action), [.none, .delete])
         XCTAssertEqual(WorktreeText.options(cache).map(\.label),
-                       ["Nada", "Vaciar dependencias y cachés (≈ \(diskBytes(80_000_000)))", "Mover copia a la Papelera (≈ \(diskBytes(80_000_000)))"],
-                       "the Trash frees only the dependencies and caches now")
+                       ["Nada", "Vaciar dependencias y cachés (≈ \(diskBytes(80_000_000)))", "Mover copia a la Papelera"],
+                       "the physical copy remains in Trash")
         XCTAssertEqual(WorktreeText.options(idle).last?.label, "Borrar copia (≈ \(diskBytes(1024)))")
     }
 
@@ -388,7 +400,7 @@ final class CleanupTests: XCTestCase {
         let emp = row("emp", verdict: .clean, regenerable: ["node_modules", ".next"], emptyBytes: 90_000_000)
         let tr = row("tr", verdict: .unique, regenerable: ["node_modules"], emptyBytes: 90_000_000)
         let plan = WorktreePlan.make([del, emp, tr], actions: [del.id: .delete, emp.id: .empty, tr.id: .delete])
-        XCTAssertEqual(plan.roots, ["/x/del", "/x/emp/.next", "/x/emp/node_modules", "/x/tr/node_modules"])
+        XCTAssertEqual(plan.roots, ["/x/del", "/x/emp/.next", "/x/emp/node_modules"])
         var calls: [[String]] = []
         let total = plan.estimatedBytes { roots in calls.append(roots); return 777 }
         XCTAssertEqual(total, 777)
@@ -539,7 +551,7 @@ final class CleanupTests: XCTestCase {
     // Busy: every path lsof reports (working folders and open files), once each; sockets and pipes are not paths.
     func testLsofOutputGivesOpenPaths() {
         let out = "p123\nfcwd\nn/Users/me/wt\nf12\nn/Users/me/wt/node_modules/.vite/deps.lock\nf13\nnlocalhost:3000->x\nf14\nn/tmp/x (deleted)\nf15\nn/Users/me/wt\n"
-        XCTAssertEqual(Cleanup.parseLsof(Data(out.utf8)), ["/Users/me/wt", "/Users/me/wt/node_modules/.vite/deps.lock", "/tmp/x"])
+        XCTAssertEqual(Cleanup.busyPaths(from: (0, Data(out.utf8), "")), ["/Users/me/wt", "/Users/me/wt/node_modules/.vite/deps.lock", "/tmp/x"])
     }
 
     func testLsofRejectsWarningsTruncationFailuresAndTimeouts() {
@@ -547,6 +559,9 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(Cleanup.busyPaths(from: (0, complete, "")), ["/tmp/fixture"])
         XCTAssertNil(Cleanup.busyPaths(from: (0, Data(complete.dropLast()), "")))
         XCTAssertNil(Cleanup.busyPaths(from: (0, complete, "Output may be incomplete")))
+        XCTAssertNil(Cleanup.busyPaths(from: (0, complete, ""), required: [123], expectedDescriptors: [123: [4]]),
+                     "the process cwd is visible but an open file is missing")
+        XCTAssertEqual(Cleanup.busyPaths(from: (0, complete, ""), required: [123], scanPIDs: [123]), [])
         XCTAssertNil(Cleanup.busyPaths(from: (1, complete, "")))
         XCTAssertNil(Cleanup.busyPaths(from: (-1, complete, "timed out")))
     }
@@ -576,6 +591,9 @@ final class CleanupTests: XCTestCase {
         var inv = WorktreeInventory()
         inv.add(WorktreeRepoScan(repoRoot: "/x/repo", mainBranch: "main", roots: [], prunable: [e]), busyKnown: true)
         XCTAssertEqual(inv.orphans.first?.inTrash, true)
+        let model = CleanupModel()
+        model.orphans = inv.orphans
+        XCTAssertTrue(model.hasTrashedCopies, "a Git lock must also trigger the permanent-deletion warning")
         XCTAssertEqual(WorktreeText.prunableReason("in the Trash"), "Cala la movió a la Papelera")
         let gone = WorktreeTrashRecord(path: "/x/w", repo: "/x/repo", trashPath: "/nonexistent-" + UUID().uuidString, date: Date())
         XCTAssertEqual(WorktreeTrashLog.inTrash("/x/w", records: [gone]), false)
@@ -583,38 +601,25 @@ final class CleanupTests: XCTestCase {
     }
 
     // HIGH 2: names lsof escapes are decoded (ñ, é, a backslash, a space), and Cala's own processes are left out.
-    func testLsofNamesAreDecodedAndOwnProcessesSkipped() throws {
+    func testLsofRetainsDescendantPathsAndRequiresEveryLivePID() {
         let out = "p10\nR1\nfcwd\nn/Users/me/Se\\xc3\\xb1al proyecto/Dise\\xc3\\xb1o \\xc3\\xa9 x\\\\y\n"
             + "p20\nR10\nfcwd\nn/Users/me/child\np30\nR20\nf3\nn/Users/me/grandchild\np40\nR1\nf4\nn/Users/me/Señal raw/a.txt\n"
-        XCTAssertEqual(Cleanup.parseLsof(Data(out.utf8)),
+        XCTAssertEqual(Cleanup.busyPaths(from: (0, Data(out.utf8), "")),
                        ["/Users/me/Señal proyecto/Diseño é x\\y", "/Users/me/child", "/Users/me/grandchild", "/Users/me/Señal raw/a.txt"])
-        XCTAssertEqual(Cleanup.parseLsof(Data(out.utf8), excludingDescendantsOf: 10), ["/Users/me/Señal raw/a.txt"],
-                       "the process, its children and their children are left out")
-
-        // The real lsof, on a folder with accents and a space, held by a process this test starts.
-        let sb = try WTSandbox(withRepo: false)
-        let dir = sb.base + "/Señal proyecto/Diseño é x"
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        let sleeper = Process()
-        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        sleeper.arguments = ["30"]
-        sleeper.currentDirectoryURL = URL(fileURLWithPath: dir)
-        try sleeper.run()
-        defer { sleeper.terminate(); sleeper.waitUntilExit() }
-        let anyone = try XCTUnwrap(Cleanup.busyPaths(excludingDescendantsOf: nil))
-        XCTAssertTrue(anyone.contains(wtReal(dir)), "lsof's path matches the folder, got \(anyone.filter { $0.contains("Se") })")
-        let others = try XCTUnwrap(Cleanup.busyPaths())
-        XCTAssertFalse(others.contains(wtReal(dir)), "a process Cala started does not make a copy busy")
+        XCTAssertEqual(Cleanup.busyPaths(from: (0, Data(out.utf8), ""), scanPIDs: [10]),
+                       ["/Users/me/child", "/Users/me/grandchild", "/Users/me/Señal raw/a.txt"])
+        XCTAssertNil(Cleanup.busyPaths(from: (0, Data(out.utf8), ""), required: [10, 20, 30, 40, 50]),
+                     "a silent omission of another user's PID blocks cleanup")
     }
 
     // MEDIUM 7: the list of open files is read again before each copy.
     func testBusyIsCheckedAgainBeforeEachCopy() throws {
         let sb = try WTSandbox()
-        try sb.write("package.json", "{\"name\":\"app\"}\n")
-        try sb.write("package-lock.json", "{}\n")
+        try sb.write(".git/info/exclude", ".build/\n")
+        try sb.write("Package.swift", "// swift")
         try sb.commit("node project")
         let one = sb.base + "/one", two = sb.base + "/two"
-        for (p, b) in [(one, "one"), (two, "two")] { try sb.addWorktree(p, branch: b); try WTCases.npmInstall(sb, in: p) }
+        for (p, b) in [(one, "one"), (two, "two")] { try sb.addWorktree(p, branch: b); try WTCases.buildCache(sb, in: p) }
         var inventory = WorktreeInventory()
         inventory.add(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []), busyKnown: true)
         let rows = inventory.rows.sorted { $0.id < $1.id }.map { r -> WorktreeRow in var r = r; r.emptyBytes = 60_000_000; return r }
@@ -623,13 +628,13 @@ final class CleanupTests: XCTestCase {
         var calls = 0
         let outcome = WorktreeRemoval.run(plan, busy: {
             calls += 1
-            return calls == 1 ? [] : [wtReal(two) + "/node_modules/pkg/index.js"]   // a program opened it meanwhile
+            return calls == 1 ? [] : [wtReal(two) + "/.build/debug/app.o"]   // a program opened it meanwhile
         }, trashLog: URL(fileURLWithPath: sb.base + "/log.json"))
         XCTAssertEqual(calls, 2)
         XCTAssertEqual(outcome.emptied, [rows[0].id])
         XCTAssertEqual(outcome.problems.count, 1, "\(outcome.problems)")
-        XCTAssertTrue(wtExists(two + "/node_modules/pkg/index.js"), "the copy in use is untouched")
-        XCTAssertFalse(wtExists(one + "/node_modules"))
+        XCTAssertTrue(wtExists(two + "/.build/debug/app.o"), "the copy in use is untouched")
+        XCTAssertFalse(wtExists(one + "/.build"))
     }
 
     // Low: the trashed-copies file is changed by one writer at a time.
@@ -653,5 +658,24 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(CleanupModel.pruneLines(plain).contains { $0.hasPrefix("Si la sacaste") })
         XCTAssertEqual(WorktreeText.core("w: node_modules: could not be emptied completely; the copy was not moved to the Trash (Operation not permitted)"),
                        "w: node_modules: no se pudo vaciar del todo; la copia no se movió a la Papelera (Operation not permitted)")
+    }
+}
+
+extension CleanupTests {
+    func testUnreadableTrashJournalStopsMoveAndKeepsExistingRecord() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/copy"
+        let log = tempLog(sb)
+        try Data("broken journal".utf8).write(to: log)
+        try sb.addWorktree(wt, branch: "copy")
+        try sb.write("draft", "keep", in: wt)
+        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, wt))
+        let outcome = WorktreeRemoval.run(.init(trash: [row]), busyDirs: [], trash: { _ in
+            XCTFail("move must wait for a durable record"); return nil
+        }, trashLog: log)
+        XCTAssertEqual(outcome.trashed, 0)
+        XCTAssertFalse(outcome.problems.isEmpty)
+        XCTAssertEqual(WTCases.text(wt + "/draft"), "keep")
+        XCTAssertEqual(try String(contentsOf: log), "broken journal")
+        XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
     }
 }

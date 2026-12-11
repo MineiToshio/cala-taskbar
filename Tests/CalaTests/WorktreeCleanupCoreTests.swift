@@ -73,8 +73,8 @@ final class WTSandbox {
         try write(".gitignore", "node_modules/\n.work-copies/\n.env.local\n*.local.*\n")
         try write("README.md", "# Fixture\n")
         try write("Sources/App.swift", "func a() -> Int { 1 }\n")
-        try write(".claude/launch.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
-        try write("e2e/server-env.json", "{\"PORT\":\"3000\"}\n")
+        try write("config/service.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
+        try write("tests/settings.json", "{\"PORT\":\"3000\"}\n")
         try write("config/ports.env", "PORT=3000\nDEBUG_PORT=9229\n")
         try commit("base")
     }
@@ -323,8 +323,8 @@ enum WTCases {
                "the trashed worktree stays registered (its folder is in the Trash), the rest are gone, got \(registered)")
     }
 
-    // 4. Only disposable changes: lane config, identical to a committed copy, generated. Plus a near-miss that stays unique.
-    static func case4Disposable() throws {
+    // 4. Config edits and unverified files require Trash, including when a parent branch holds the same blob.
+    static func case4ConfigRequiresTrash() throws {
         let sb = try WTSandbox()
         let p = sb.base + "/p"
         let c = p + "/.work-copies/build/wt/c"
@@ -334,8 +334,8 @@ enum WTCases {
         try sb.commit("parent notes", in: p)
         try sb.addWorktree(c, branch: "lane")
         try sb.addWorktree(d, branch: "lane-d")
-        try sb.write(".claude/launch.json", "{\n  \"port\": 3101,\n  \"name\": \"web\"\n}\n", in: d)
-        try sb.write("e2e/server-env.json", "{\"PORT\":\"3101\"}\n", in: d)
+        try sb.write("config/service.json", "{\n  \"port\": 3101,\n  \"name\": \"web\"\n}\n", in: d)
+        try sb.write("tests/settings.json", "{\"PORT\":\"3101\"}\n", in: d)
         try sb.write("config/ports.env", "PORT=3101\nDEBUG_PORT=9330\n", in: c)
         try sb.write("notes/spec.md", "# Spec\nshared notes\n", in: c)   // identical to the parent branch's committed copy
         try sb.write("node_modules/pkg/index.js", "module.exports = 1\n", in: c)
@@ -346,19 +346,17 @@ enum WTCases {
         guard let parent = find(result, p), let lane = find(result, c), let laneD = find(result, d) else {
             expect(false, "p, c or d missing from the scan"); return
         }
-        expect(lane.verdict == .disposable, "only disposable changes, \(describe(lane))")
-        expect(lane.verdict.removable && !lane.verdict.hasUniqueWork, "disposable is removable")
-        expect(!lane.changes.contains { $0.kind == .unique }, "nothing unique expected, \(describe(lane))")
-        let launch = change(laneD, ".claude/launch.json")
+        expect(lane.verdict == .unique && !lane.verdict.removable, "modified settings must go to Trash")
+        let launch = change(laneD, "config/service.json")
         expect(launch?.kind == .unique, "launch.json edits are work, \(describe(laneD))")
         expect(launch?.added == 1 && launch?.removed == 1, "launch.json is a one-line change, got \(String(describing: launch))")
-        expect(change(laneD, "e2e/server-env.json")?.kind == .unique, "server-env.json edits are work, \(describe(laneD))")
-        expect(change(lane, "config/ports.env")?.kind == .laneConfig, "a digits-only diff is lane config, \(describe(lane))")
+        expect(change(laneD, "tests/settings.json")?.kind == .unique, "server-env.json edits are work, \(describe(laneD))")
+        expect(change(lane, "config/ports.env")?.kind == .unique, "a port change is work, \(describe(lane))")
         let spec = change(lane, "notes/spec.md")
         expect(spec?.kind == .identicalToCommitted, "same blob as the parent branch, \(describe(lane))")
         expect(spec?.matchedRef?.contains("parent") == true, "matchedRef should name the parent branch, got \(String(describing: spec?.matchedRef))")
-        expect(lane.changes.contains { $0.path.hasPrefix("node_modules") && $0.kind == .generated }, "node_modules is generated, \(describe(lane))")
-        expect(change(lane, ".DS_Store")?.kind == .generated, ".DS_Store is generated, \(describe(lane))")
+        expect(lane.changes.contains { $0.path.hasPrefix("node_modules") && $0.kind == .unique }, "package contents are not verified, \(describe(lane))")
+        expect(change(lane, ".DS_Store")?.kind == .unique, "untracked files stay with the copy, \(describe(lane))")
 
         expect(laneD.verdict == .unique, "same path with different content is unique, \(describe(laneD))")
         expect(change(laneD, "notes/spec.md")?.kind == .unique, "spec.md differs from every ref, \(describe(laneD))")
@@ -371,11 +369,12 @@ enum WTCases {
         expect(refusedGroup != nil, "the group has unique work: refuse")
         expect([p, c, d].allSatisfy(wtExists), "nothing deleted when refused")
 
-        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, busyDirs: [])
-        expect(removedLane == nil, "a disposable worktree is removed without confirmation, got \(String(describing: removedLane))")
+        expect(WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, busyDirs: []) != nil, "no permanent deletion")
+        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
+        expect(removedLane == nil, "the confirmed copy goes to Trash, got \(String(describing: removedLane))")
         expect(!wtExists(c), "c is gone")
         let backup = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups/work/"])
-        expect(!backup.isEmpty, "forced removal must first publish a snapshot")
+        expect(!backup.isEmpty, "moving to Trash publishes a snapshot")
         let ports = try sb.git(["show", backup + ":config/ports.env"])
         expect(ports.contains("3101"), "the snapshot contains the exact port change")
         expect(wtExists(p) && wtExists(d), "the parent and the sibling are untouched")
@@ -700,15 +699,15 @@ extension WTCases {
         try sb.addWorktree(u, branch: "u")
         try sb.addWorktree(l, branch: "l")
         try sb.write("notes.txt", "abc\n", in: u)
-        try sb.write(".claude/launch.json", "{\n  \"port\": 3101,\n  \"name\": \"web\"\n}\n", in: l)
+        try sb.write("config/service.json", "{\n  \"port\": 3101,\n  \"name\": \"web\"\n}\n", in: l)
         let first = scan(sb)
         guard let un = find(first, u), let ln = find(first, l) else { expect(false, "missing"); return }
         expect(un.verdict == .unique && ln.verdict == .unique, "\(describe(un)) \(describe(ln))")
         try sb.write("notes.txt", "xyz\n", in: u)   // same size
-        try sb.write(".claude/launch.json", "{\n  \"port\": 3102,\n  \"name\": \"web\"\n}\n", in: l)
+        try sb.write("config/service.json", "{\n  \"port\": 3102,\n  \"name\": \"web\"\n}\n", in: l)
         expect(WorktreeCleanupCore.remove(un, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) != nil, "same-size edit: refuse")
         expect(WorktreeCleanupCore.remove(ln, repoRoot: sb.repo, busyDirs: []) != nil, "lane config changed: refuse")
-        expect(text(u + "/notes.txt") == "xyz\n" && wtExists(l + "/.claude/launch.json"), "nothing deleted")
+        expect(text(u + "/notes.txt") == "xyz\n" && wtExists(l + "/config/service.json"), "nothing deleted")
     }
 
     // 3. skip-worktree and assume-unchanged hide edits from git status: they are unique.
@@ -751,8 +750,8 @@ extension WTCases {
         expect(change(node, "tools/build/prod.local.json")?.kind == .unique, "a file below a folder named build is not generated, \(describe(node))")
         expect(change(node, "build/out.o")?.kind == .unique, "build/ holds signed apps and disk images: never generated, \(describe(node))")
         expect(change(node, ".site/index.html")?.kind == .unique, ".site is not generated, \(describe(node))")
-        expect(change(node, "app.tsbuildinfo")?.kind == .generated, describe(node))
-        expect(change(node, "next-env.d.ts")?.kind == .generated, describe(node))
+        expect(change(node, "app.tsbuildinfo")?.kind == .unique, describe(node))
+        expect(change(node, "next-env.d.ts")?.kind == .unique, describe(node))
         expect(change(node, ".wrangler/state/v3/x")?.kind == .unique, ".wrangler keeps a local database: never generated, \(describe(node))")
         expect(node.changes.contains { $0.path.hasPrefix("logs/dist") && $0.kind == .unique }, describe(node))
         expect(node.verdict == .unique, describe(node))
@@ -901,7 +900,7 @@ extension WTCases {
         guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
         expect(change(node, "analysis/out")?.kind == .unique, "an ignored file named out is unique, \(describe(node))")
         expect(change(node, "target")?.kind == .unique, "an ignored file named target is unique, \(describe(node))")
-        expect(change(node, "coverage/")?.kind == .generated, "the ignored coverage/ folder is generated, \(describe(node))")
+        expect(change(node, "coverage/")?.kind == .unique, "the ignored coverage/ folder is generated, \(describe(node))")
         expect(node.verdict == .unique, describe(node))
     }
 
@@ -913,10 +912,9 @@ extension WTCases {
         try sb.addWorktree(par, branch: "par")
         try sb.addWorktree(kid, branch: "kid")
         try sb.addWorktree(clean, branch: "clean")
-        try sb.write("config/ports.env", "PORT=3105\nDEBUG_PORT=9229\n", in: kid)
         let result = scan(sb)
         guard let parent = find(result, par), let lone = find(result, clean) else { expect(false, "missing"); return }
-        expect(parent.groupVerdict == .disposable && lone.verdict == .cleanMerged, "\(describe(parent)) \(describe(lone))")
+        expect(parent.groupVerdict == .cleanMerged && lone.verdict == .cleanMerged, "\(describe(parent)) \(describe(lone))")
         WorktreeCleanupCore.beforeRemoveHook = { p in
             if wtReal(p) == wtReal(par) { try? Data("SECRET=1\n".utf8).write(to: URL(fileURLWithPath: par + "/.env.local")) }
             if wtReal(p) == wtReal(clean) { try? Data("SECRET=2\n".utf8).write(to: URL(fileURLWithPath: clean + "/.env.local")) }
@@ -1084,7 +1082,7 @@ extension WTCases {
         guard let nv = find(result, v), let nn = find(result, n), let ng = find(result, g) else { expect(false, "missing"); return }
         expect(nv.verdict == .foreignNested(vdep), "an ignored .env in .venv/src blocks, \(describe(nv))")
         expect(nn.verdict == .foreignNested(ndep), "an ignored hand-made file in node_modules/<pkg> blocks, \(describe(nn))")
-        expect(ng.verdict == .disposable, "build output inside the dependency does not block, \(describe(ng))")
+        expect(ng.verdict == .unique, "build output inside the dependency does not block, \(describe(ng))")
         expect(WorktreeCleanupCore.remove(nv, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) != nil, "refuse")
         expect(wtExists(vdep + "/.env"), "the .env survives")
     }
@@ -1110,7 +1108,7 @@ extension WTCases {
         let result = scan(sb)
         guard let nt = find(result, t), let no = find(result, ok) else { expect(false, "missing"); return }
         expect(nt.verdict == .foreignNested(tdep), "a commit only a local tag keeps blocks, \(describe(nt))")
-        expect(no.verdict == .disposable, "a tag on a pushed commit does not block, \(describe(no))")
+        expect(no.verdict == .unique, "a tag on a pushed commit does not block, \(describe(no))")
     }
 
     // R4-3. Checkouts nested in node_modules (node_modules/a/node_modules/b, scoped @x/y at any depth, pnpm's
@@ -1159,7 +1157,7 @@ extension WTCases {
         expect(na.verdict == .foreignNested(adep), "node_modules/a/node_modules/b with an edit blocks, \(describe(na))")
         expect(nb.verdict == .foreignNested(bdep), "a nested scoped package with an unpushed commit blocks, \(describe(nb))")
         expect(nc.verdict == .foreignNested(cdep), "a pnpm store checkout with an edit blocks, \(describe(nc))")
-        expect(nd.verdict == .disposable, "a clean nested checkout passes and symlinks are not followed, \(describe(nd))")
+        expect(nd.verdict == .unique, "a clean nested checkout passes and symlinks are not followed, \(describe(nd))")
         if case .error = ne.verdict {} else { expect(false, "deeper than the limit blocks, \(describe(ne))") }
     }
 }
@@ -1216,7 +1214,7 @@ extension WTCases {
 
         let result = scan(sb)
         guard let nok = find(result, ok), let nenv = find(result, env) else { expect(false, "missing"); return }
-        expect(nok.verdict == .disposable, "tool metadata does not block, \(describe(nok))")
+        expect(nok.verdict == .unique, "tool metadata does not block, \(describe(nok))")
         expect(nenv.verdict == .foreignNested(envdep), "a hand-made .env still blocks, \(describe(nenv))")
     }
 
@@ -1280,6 +1278,11 @@ extension WTCases {
             try setModified(nm + "/.package-lock.json", secondsAgo: 3600)
         }
     }
+    static func buildCache(_ sb: WTSandbox, in wt: String) throws {
+        try sb.write(".build/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55", in: wt)
+        try sb.write(".build/debug/app.o", "output", in: wt)
+    }
+
     static func regenerableKinds(_ node: WorktreeNode) -> [String] { node.regenerable.map(\.kind).sorted() }
     static func adminDir(_ sb: WTSandbox, _ wt: String) throws -> String {
         wtReal(try sb.git(["rev-parse", "--path-format=absolute", "--git-dir"], in: wt))
@@ -1308,9 +1311,6 @@ extension WTCases {
     // C2. A file in a package folder of node_modules newer than the install marker is a hand edit: unique, and the
     // folder is not emptied. Files written after the install in dot folders (.cache) are tool output.
     static func cc2NodeModulesHandEditIsWork() throws {
-        let saved = WorktreeCleanupCore.installSlack
-        WorktreeCleanupCore.installSlack = 0   // the edits below come right after the install
-        defer { WorktreeCleanupCore.installSlack = saved }
         let sb = try WTSandbox()
         try sb.write("package.json", "{\"name\":\"app\"}\n")
         try sb.write("package-lock.json", "{}\n")
@@ -1326,13 +1326,9 @@ extension WTCases {
         let result = scan(sb)
         guard let nc = find(result, clean), let ne = find(result, edited), let nk = find(result, cache), let nn = find(result, nomark)
         else { expect(false, "missing"); return }
-        expect(change(nc, "node_modules/")?.kind == .generated && nc.verdict == .disposable, "an untouched install regenerates, \(describe(nc))")
-        expect(regenerableKinds(nc) == ["node_modules"], "and can be emptied, got \(nc.regenerable)")
-        expect(change(ne, "node_modules/")?.kind == .unique && ne.verdict == .unique, "a hand edit is work, \(describe(ne))")
-        expect(ne.regenerable.isEmpty, "an edited node_modules is never emptied, got \(ne.regenerable)")
-        expect(change(nk, "node_modules/")?.kind == .generated && nk.verdict == .disposable, "tool caches are not edits, \(describe(nk))")
-        expect(change(nn, "node_modules/")?.kind == .generated, "without a marker nothing can be compared, \(describe(nn))")
-        expect(nn.regenerable.isEmpty, "and without a marker it is not emptied, got \(nn.regenerable)")
+        for node in [nc, ne, nk, nn] {
+            expect(node.verdict == .unique && node.regenerable.isEmpty, "npm package bytes are unverified")
+        }
         expect(WorktreeCleanupCore.remove(ne, repoRoot: sb.repo, busyDirs: []) != nil && wtExists(edited + "/node_modules/pkg/index.js"),
                "the hand edit is never deleted")
     }
@@ -1391,7 +1387,7 @@ extension WTCases {
 
     static let allKinds = [".angular", ".next", ".nox", ".nuxt", ".output", ".parcel-cache", ".pytest_cache", ".ruff_cache",
                            ".mypy_cache", ".svelte-kit", ".tox", ".turbo/cache", ".vercel/output", "Rust target", "Swift .build",
-                           "__pycache__", "node_modules"].sorted()
+                           "__pycache__"].sorted()
 
     // D1. Every ecosystem is found and emptied; the copy, its code, its changes and the Vercel project link stay.
     // Symlinks inside are removed, not followed. The staging folder is gone afterwards.
@@ -1410,9 +1406,7 @@ extension WTCases {
         guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
         expect(node.verdict == .unique, "the copy has unsaved work, \(describe(node))")
         expect(regenerableKinds(node) == allKinds, "every ecosystem is found, got \(regenerableKinds(node))")
-        let node_modules = node.regenerable.first { $0.kind == "node_modules" }
-        expect(node_modules?.marker == wt + "/node_modules/.package-lock.json", "the install marker is known, got \(String(describing: node_modules))")
-
+        expect(wtExists(wt + "/node_modules/pkg/index.js"), "unverified dependency remains")
         let result = WorktreeCleanupCore.emptyRegenerable(node, repoRoot: sb.repo, busyDirs: [])
         expect(result.problems.isEmpty, "no problems, got \(result.problems)")
         expect(result.emptied.count == allKinds.count, "every folder emptied, got \(result.emptied)")
@@ -1474,34 +1468,34 @@ extension WTCases {
     // swapped for a symlink since the scan: nothing is deleted.
     static func cc5EmptyingChecksAgain() throws {
         let sb = try WTSandbox()
-        try sb.write("package.json", "{\"name\":\"app\"}\n")
-        try sb.write("package-lock.json", "{}\n")
+        try sb.write(".git/info/exclude", ".build/\n")
+        try sb.write("Package.swift", "// swift")
         try sb.commit("node project")
         let locked = sb.base + "/locked", busy = sb.base + "/busy", gone = sb.base + "/gone", swap = sb.base + "/swap"
         for (p, b) in [(locked, "locked"), (busy, "busy"), (gone, "gone"), (swap, "swap")] {
             try sb.addWorktree(p, branch: b)
-            try npmInstall(sb, in: p)
+            try buildCache(sb, in: p)
         }
         try sb.write("elsewhere/keep.txt", "keep\n", in: sb.base)
         let result = scan(sb)
         guard let nl = find(result, locked), let nb = find(result, busy), let ng = find(result, gone), let ns = find(result, swap)
         else { expect(false, "missing"); return }
-        for n in [nl, nb, ng, ns] { expect(regenerableKinds(n) == ["node_modules"], "fixture: \(n.name) can be emptied") }
+        for n in [nl, nb, ng, ns] { expect(regenerableKinds(n) == ["Swift .build"], "fixture: \(n.name) can be emptied") }
 
         try sb.git(["worktree", "lock", "--reason", "agent running", locked])
         let rl = WorktreeCleanupCore.emptyRegenerable(nl, repoRoot: sb.repo, busyDirs: [])
-        expect(rl.emptied.isEmpty && !rl.problems.isEmpty && wtExists(locked + "/node_modules/pkg/index.js"), "locked: untouched, got \(rl)")
+        expect(rl.emptied.isEmpty && !rl.problems.isEmpty && wtExists(locked + "/.build/debug/app.o"), "locked: untouched, got \(rl)")
         let lockedNode = find(scan(sb), locked)
         expect(lockedNode?.lockReason == "agent running", "the lock reason is read, got \(String(describing: lockedNode?.lockReason))")
 
-        let rb = WorktreeCleanupCore.emptyRegenerable(nb, repoRoot: sb.repo, busyDirs: [busy + "/node_modules/pkg/index.js"])
-        expect(rb.emptied.isEmpty && wtExists(busy + "/node_modules/pkg/index.js"), "a file open inside: untouched, got \(rb)")
+        let rb = WorktreeCleanupCore.emptyRegenerable(nb, repoRoot: sb.repo, busyDirs: [busy + "/.build/debug/app.o"])
+        expect(rb.emptied.isEmpty && wtExists(busy + "/.build/debug/app.o"), "a file open inside: untouched, got \(rb)")
         let rn = WorktreeCleanupCore.emptyRegenerable(nb, repoRoot: sb.repo, busyDirs: nil)
-        expect(rn.emptied.isEmpty && wtExists(busy + "/node_modules"), "open files unknown: untouched, got \(rn)")
+        expect(rn.emptied.isEmpty && wtExists(busy + "/.build"), "open files unknown: untouched, got \(rn)")
 
-        try FileManager.default.removeItem(atPath: gone + "/node_modules/.package-lock.json")
+        try FileManager.default.removeItem(atPath: gone + "/.build/CACHEDIR.TAG")
         let rg = WorktreeCleanupCore.emptyRegenerable(ng, repoRoot: sb.repo, busyDirs: [])
-        expect(rg.emptied.isEmpty && !rg.problems.isEmpty && wtExists(gone + "/node_modules/pkg/index.js"), "marker gone: untouched, got \(rg)")
+        expect(rg.emptied.isEmpty && !rg.problems.isEmpty && wtExists(gone + "/.build/debug/app.o"), "marker gone: untouched, got \(rg)")
 
         WorktreeCleanupCore.beforeEmptyHook = { path in
             guard path.hasPrefix(wtReal(swap)) else { return }
@@ -1514,25 +1508,24 @@ extension WTCases {
         expect(text(sb.base + "/elsewhere/keep.txt") == "keep\n", "its target is untouched")
     }
 
-    // D4. Leftovers of an interrupted emptying are deleted before the next scan; a folder that cannot be moved aside
-    // (no staging folder) loses its install marker first, then is deleted in place.
+    // An unregistered staging entry and a folder that cannot be staged both stay intact.
     static func cc6StagingLeftoversAndFallback() throws {
         let sb = try WTSandbox()
-        try sb.write("package.json", "{\"name\":\"app\"}\n")
-        try sb.write("package-lock.json", "{}\n")
+        try sb.write(".git/info/exclude", ".build/\n")
+        try sb.write("Package.swift", "// swift")
         try sb.commit("node project")
         let wt = sb.base + "/w"
         try sb.addWorktree(wt, branch: "w")
-        try npmInstall(sb, in: wt)
+        try buildCache(sb, in: wt)
         let staging = try adminDir(sb, wt) + "/" + WorktreeCleanupCore.stagingName
-        try sb.write("left/node_modules/pkg/index.js", "half deleted\n", in: staging)
+        try sb.write("left/.build/debug/app.o", "half deleted\n", in: staging)
         guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
-        expect(wtExists(staging + "/left/node_modules/pkg/index.js"), "the scan preserves unregistered contents")
+        expect(wtExists(staging + "/left/.build/debug/app.o"), "the scan preserves unregistered contents")
 
         guard let dir = node.regenerable.first else { expect(false, "fixture: node_modules can be emptied"); return }
-        expect(WorktreeCleanupCore.discard(dir, worktree: node.path, stagingRoot: nil) == nil, "deleted in place")
-        expect(!wtExists(wt + "/node_modules"), "node_modules is gone")
-        expect(text(wt + "/package.json") != nil, "the project stays")
+        expect(WorktreeCleanupCore.discard(dir, worktree: node.path, stagingRoot: nil) != nil, "refused without private staging")
+        expect(wtExists(wt + "/.build"), "the unstaged folder stays")
+        expect(text(wt + "/Package.swift") != nil, "the project stays")
     }
 
     // F1. Busy also means a file open inside (not only a working folder); activity is the newest of the last commit,
@@ -1655,11 +1648,8 @@ extension WTCases {
     // M3. node_modules hand edits are seen by the status change time too (cp -p, touch -t), inside pnpm's .pnpm store
     // and in .pnpm_patches; a status change from a hard link another project made is not an edit.
     static func cc10NodeModulesCtimeAndPnpm() throws {
-        let saved = WorktreeCleanupCore.installSlack
-        WorktreeCleanupCore.installSlack = 0
-        defer { WorktreeCleanupCore.installSlack = saved }
         let sb = try WTSandbox()
-        try sb.write("package.json", "{\"name\":\"app\"}\n")
+        try sb.write("package.json", "{}")
         try sb.write("pnpm-lock.yaml", "lockfileVersion: 9\n")
         try sb.commit("pnpm project")
         func pnpmInstall(_ wt: String) throws {
@@ -1681,9 +1671,7 @@ extension WTCases {
         let result = scan(sb)
         for n in names {
             guard let node = find(result, sb.base + "/" + n) else { expect(false, "missing \(n)"); continue }
-            let edited = ["backdated", "store", "patches"].contains(n)
-            expect(change(node, "node_modules/")?.kind == (edited ? .unique : .generated), "\(n): \(describe(node))")
-            expect(node.regenerable.isEmpty == edited, "\(n): emptied only when not edited, got \(node.regenerable)")
+            expect(change(node, "node_modules/")?.kind == .unique && node.regenerable.isEmpty, "unverified install: " + n)
         }
     }
 
@@ -1703,8 +1691,8 @@ extension WTCases {
         guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
         expect(regenerableKinds(node) == [".turbo/cache"], "only the cache is emptied, got \(node.regenerable)")
         expect(change(node, ".turbo/config.json")?.kind == .unique, "the config is work, \(describe(node))")
-        expect(change(node, ".turbo/turbo-build.log")?.kind == .generated, "logs regenerate, \(describe(node))")
-        expect(change(node, ".turbo/cache/")?.kind == .generated && change(node, ".turbo/runs/")?.kind == .generated, describe(node))
+        expect(change(node, ".turbo/turbo-build.log")?.kind == .unique, "unverified logs stay, \(describe(node))")
+        expect(change(node, ".turbo/cache/")?.kind == .generated && change(node, ".turbo/runs/")?.kind == .unique, describe(node))
         let r = WorktreeCleanupCore.emptyRegenerable(node, repoRoot: sb.repo, busyDirs: [])
         expect(r.problems.isEmpty && !wtExists(wt + "/.turbo/cache"), "the cache is emptied, got \(r)")
         expect(text(wt + "/.turbo/config.json") == "{\"teamId\":\"team_x\"}\n", "the config stays")
@@ -1767,16 +1755,16 @@ extension WTCases {
         let staging = try adminDir(sb, wt) + "/" + WorktreeCleanupCore.stagingName
         try sb.write("output/locked.bin", "cannot go\n", in: wt)
         let path = wt + "/output"
-        let item = WorktreeRegenerableDir(path: path, kind: "test", identity: WorktreeDirectoryID.read(path))
+        let item = WorktreeRegenerableDir(path: path, kind: "test", inventory: WorktreeCleanupCore.treeInventory(path), identity: WorktreeDirectoryID.read(path))
         let staged = try WorktreeCleanupCore.stage(item, worktree: wt, stagingRoot: staging).get()
         guard case .moved(_, let name, _) = staged else { expect(false, "expected a registered move"); return }
         let locked = staging + "/" + name + "/locked.bin"
         expect(chflags(locked, UInt32(UF_IMMUTABLE)) == 0, "fixture: immutable file")
-        defer { _ = chflags(locked, 0) }
+        defer { _ = chflags(locked, 0); _ = chflags(path + "/locked.bin", 0) }
         let result = scan(sb, busy: [])
-        expect(result.stagingLeft.count == 1 && result.stagingLeft[0].hasPrefix(staging), "reported, got \(result.stagingLeft)")
+        expect(result.stagingLeft.count == 1, "reported, got \(result.stagingLeft)")
         _ = chflags(locked, 0)
-        expect(scan(sb, busy: []).stagingLeft.isEmpty && !wtExists(locked), "registered item deleted on next scan")
+        expect(scan(sb, busy: []).stagingLeft.isEmpty && wtExists(path + "/locked.bin"), "changed staged directory was returned intact")
     }
 }
 
@@ -1816,8 +1804,8 @@ extension WTCases {
     }
 
     static func npmProject(_ sb: WTSandbox, _ name: String) throws -> String {
-        try sb.write("package.json", "{\"name\":\"app\"}\n")
-        try sb.write("package-lock.json", "{}\n")
+        try sb.write("package.json", "{}")
+        try sb.write("package-lock.json", "{}")
         try sb.commit("node project")
         let wt = sb.base + "/" + name
         try sb.addWorktree(wt, branch: name)
@@ -1826,8 +1814,7 @@ extension WTCases {
         return wt
     }
 
-    // Emptying before the Trash is not ignored: a dependency folder left half deleted inside the copy stops the move
-    // (the copy stays where it was, unlocked, with the reason)…
+    // A broken staging location cannot cause a partial dependency deletion during a move to Trash.
     static func cc17HalfDeletedFolderStopsTheTrash() throws {
         let sb = try WTSandbox()
         let wt = try npmProject(sb, "half")
@@ -1836,15 +1823,14 @@ extension WTCases {
         expect(chflags(stuck, UInt32(UF_IMMUTABLE)) == 0, "fixture: immutable file")
         defer { _ = chflags(stuck, 0) }
         guard let node = find(scan(sb), wt) else { expect(false, "missing"); return }
-        expect(regenerableKinds(node) == ["node_modules"], "fixture: node_modules can be emptied")
-        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
-        expect(message?.contains("node_modules: could not be emptied completely; the copy was not moved to the Trash") == true,
-               "refused with the reason, got \(String(describing: message))")
-        expect(trashed(sb, "half") == nil && text(wt + "/Sources/Work.swift") == "let unsaved = 1\n", "the copy stays in place")
-        expect(!listEntry(sb, wt).contains("locked"), "and is not left locked")
+        expect(node.regenerable.isEmpty, "packages have no content proof")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) == nil, "moved whole")
+        guard let dest = trashed(sb, "half") else { expect(false, "missing copy"); return }
+        expect(text(dest + "/node_modules/pkg/index.js") != nil, "immutable package preserved")
+        _ = chflags(dest + "/node_modules/pkg/index.js", 0)
     }
 
-    // …while a folder already out of the copy that could not be deleted is reported and the copy still goes.
+    // Dependencies, including immutable package files, move with the checkout.
     static func cc18StagingLeftoverIsReportedAndTheCopyGoes() throws {
         let sb = try WTSandbox()
         let wt = try npmProject(sb, "left")
@@ -1855,11 +1841,10 @@ extension WTCases {
         var warnings: [String] = []
         let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [], warnings: { warnings.append($0) })
         expect(message == nil, "moved to the Trash, got \(String(describing: message))")
-        expect(warnings.count == 1 && warnings[0].contains("node_modules: moved out of the copy but could not be deleted"),
-               "the leftover is reported, got \(warnings)")
-        guard let inTrash = trashed(sb, "left") else { expect(false, "not in the Trash"); return }
-        expect(!wtExists(inTrash + "/node_modules") && text(inTrash + "/Sources/Work.swift") == "let unsaved = 1\n",
-               "the copy went without its dependencies")
+        expect(warnings.isEmpty, "the copy was never partially emptied")
+        guard let inTrash = trashed(sb, "left") else { expect(false, "not in Trash"); return }
+        expect(wtExists(inTrash + "/node_modules/pkg/index.js") && wtExists(inTrash + "/Sources/Work.swift"), "whole copy preserved")
+        _ = chflags(inTrash + "/node_modules/pkg/index.js", 0)
     }
 }
 
@@ -1878,7 +1863,7 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testCase1CleanAndMergedIsRemovable() throws { try WTCases.case1CleanMerged() }
     func testCase2DetachedOnAncestorOfMainIsCleanMerged() throws { try WTCases.case2DetachedOnAncestor() }
     func testCase3NestedWorktreesGroupVerdictOrderAndRemoval() throws { try WTCases.case3Nested() }
-    func testCase4OnlyLaneConfigIdenticalAndGeneratedIsDisposable() throws { try WTCases.case4Disposable() }
+    func testModifiedConfigAndUnverifiedFilesRequireTrash() throws { try WTCases.case4ConfigRequiresTrash() }
     func testCase5UniqueWorkIsNeverDeletedOnlyTrashed() throws { try WTCases.case5UniqueAndTrash() }
     func testCase6LockedWorktreeIsNeverRemoved() throws { try WTCases.case6Locked() }
     func testCase7PruneOnlyGivenSafeEntriesAndSkipsUnmountedVolumes() throws { try WTCases.case7Prunable() }
@@ -1927,7 +1912,7 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testEmptiesEveryEcosystemAndKeepsTheWork() throws { try WTCases.cc3EmptiesEveryEcosystem() }
     func testSkipsWhatIsNotSafeToEmpty() throws { try WTCases.cc4SkipsWhatIsNotSafe() }
     func testEmptyingChecksAgainRightBeforeActing() throws { try WTCases.cc5EmptyingChecksAgain() }
-    func testStagingLeftoversAreCleanedAndFallbackDeletesInPlace() throws { try WTCases.cc6StagingLeftoversAndFallback() }
+    func testUnregisteredStagingAndUnstagedFoldersAreKept() throws { try WTCases.cc6StagingLeftoversAndFallback() }
     func testOpenFilesMakeItBusyAndActivityIsRead() throws { try WTCases.cc7OpenFilesAndActivity() }
 
     // Second review.
@@ -1942,8 +1927,8 @@ final class WorktreeCleanupCoreTests: XCTestCase {
 
     // Third review.
     func testOnlyTheCopyItselfLiftsCalasTrashLock() throws { try WTCases.cc16OnlyTheCopyItselfLiftsTheLock() }
-    func testHalfDeletedFolderStopsTheMoveToTheTrash() throws { try WTCases.cc17HalfDeletedFolderStopsTheTrash() }
-    func testStagingLeftoverIsReportedAndTheCopyStillGoes() throws { try WTCases.cc18StagingLeftoverIsReportedAndTheCopyGoes() }
+    func testUnavailableStagingStillTrashesTheWholeCopy() throws { try WTCases.cc17HalfDeletedFolderStopsTheTrash() }
+    func testTrashDoesNotLeaveDependenciesInStaging() throws { try WTCases.cc18StagingLeftoverIsReportedAndTheCopyGoes() }
 }
 
 extension WorktreeCleanupCoreTests {
@@ -2051,17 +2036,17 @@ extension WorktreeCleanupCoreTests {
 
     func testMainProjectFindsRegenerableNotWorktreeHolders() throws {
         let sb = try WTSandbox()
-        try sb.write(".gitignore", "node_modules/\n.work-copies/\nignored/\n")
-        try sb.write("package.json", "{}")
-        try sb.write("package-lock.json", "{}")
+        try sb.write(".gitignore", ".build/\n.work-copies/\nignored/\n")
+        try sb.write(".git/info/exclude", ".build/\n")
+        try sb.write("Package.swift", "// swift")
         try sb.commit("install")
         try sb.addWorktree(sb.repo + "/.work-copies/child", branch: "child")
-        try WTCases.npmInstall(sb, in: sb.repo)
+        try WTCases.buildCache(sb, in: sb.repo)
         try sb.write("ignored/notes", "keep")
         try sb.write("draft/notes", "keep")
         let scan = WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo)
         XCTAssertNil(scan.error)
-        XCTAssertEqual(scan.regenerable.map(\.path), [sb.repo + "/node_modules"])
+        XCTAssertEqual(scan.regenerable.map(\.path), [sb.repo + "/.build"])
         XCTAssertEqual(scan.otherIgnoredDirs, [sb.repo + "/ignored"])
         XCTAssertEqual(scan.untrackedDirs, [sb.repo + "/draft"])
         XCTAssertNotNil(scan.lastActivity)
@@ -2070,13 +2055,13 @@ extension WorktreeCleanupCoreTests {
 
     func testMainEmptyRefusesChangedAndBusyAndPreservesCode() throws {
         let sb = try WTSandbox()
-        try sb.write("package.json", "{}")
-        try sb.write("package-lock.json", "{}")
+        try sb.write(".git/info/exclude", ".build/\n")
+        try sb.write("Package.swift", "// swift")
         try sb.commit("install")
-        try WTCases.npmInstall(sb, in: sb.repo)
+        try WTCases.buildCache(sb, in: sb.repo)
         let planned = WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo).regenerable
         let dir = try XCTUnwrap(planned.first)
-        for paths: [String]? in [nil, [dir.path + "/pkg/index.js"]] {
+        for paths: [String]? in [nil, [dir.path + "/debug/app.o"]] {
             let result = WorktreeCleanupCore.emptyMainProject(repoRoot: sb.repo, planned: planned, busyDirs: paths)
             XCTAssertEqual(result.emptied, [])
             XCTAssertFalse(result.problems.isEmpty)
@@ -2084,11 +2069,12 @@ extension WorktreeCleanupCoreTests {
         try sb.write("Sources/App.swift", "unsaved edit")
         try sb.write("draft", "untracked")
         try sb.write(".env.local", "ignored secret")
-        try FileManager.default.removeItem(atPath: try XCTUnwrap(dir.marker))
+        try FileManager.default.removeItem(atPath: dir.path + "/CACHEDIR.TAG")
         XCTAssertEqual(WorktreeCleanupCore.emptyMainProject(repoRoot: sb.repo, planned: planned, busyDirs: []).emptied, [])
-        XCTAssertTrue(wtExists(dir.path + "/pkg/index.js"))
-        try WTCases.npmInstall(sb, in: sb.repo)
-        let result = WorktreeCleanupCore.emptyMainProject(repoRoot: sb.repo, planned: planned, busyDirs: [sb.repo + "/Sources/App.swift"])
+        XCTAssertTrue(wtExists(dir.path + "/debug/app.o"))
+        try WTCases.buildCache(sb, in: sb.repo)
+        let renewed = WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo).regenerable
+        let result = WorktreeCleanupCore.emptyMainProject(repoRoot: sb.repo, planned: renewed, busyDirs: [sb.repo + "/Sources/App.swift"])
         XCTAssertEqual(result.emptied, [dir.path], "\(result.problems)")
         XCTAssertFalse(wtExists(dir.path))
         for (path, value) in [("Sources/App.swift", "unsaved edit"), ("draft", "untracked"), (".env.local", "ignored secret")] {
@@ -2109,7 +2095,7 @@ extension WorktreeCleanupCoreTests {
 extension WorktreeCleanupCoreTests {
     func testSubstantiveLaneConfigurationsAreWork() throws {
         let sb = try WTSandbox()
-        for (i, file) in [".claude/launch.json", "e2e/server-env.json"].enumerated() {
+        for (i, file) in ["config/service.json", "tests/settings.json"].enumerated() {
             let wt = sb.base + "/config-\(i)"
             try sb.addWorktree(wt, branch: "config-\(i)")
             try sb.write(file, #"{"command":"run my new server"}"#, in: wt)
@@ -2126,7 +2112,7 @@ extension WorktreeCleanupCoreTests {
         try sb.addWorktree(wt, branch: "ports")
         try sb.write("config/ports.env", "PORT=3101\nDEBUG_PORT=9330\n", in: wt)
         let node = try WTCases.node(sb, wt)
-        XCTAssertTrue(WorktreeCleanupCore.needsForce(node))
+        XCTAssertEqual(node.verdict, .unique)
         try sb.git(["update-ref", "refs/cala-backups", "HEAD"])
         XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: []))
         XCTAssertTrue(wtExists(wt + "/config/ports.env"))
@@ -2137,7 +2123,7 @@ extension WorktreeCleanupCoreTests {
         let root = try XCTUnwrap(WorktreeCleanupCore.stagingRoot(worktree: sb.repo))
         let cache = sb.repo + "/output"
         try sb.write("output/file", "cache")
-        let item = WorktreeRegenerableDir(path: cache, kind: "test", identity: WorktreeDirectoryID.read(cache))
+        let item = WorktreeRegenerableDir(path: cache, kind: "test", inventory: WorktreeCleanupCore.treeInventory(cache), identity: WorktreeDirectoryID.read(cache))
         let staged = try WorktreeCleanupCore.stage(item, worktree: sb.repo, stagingRoot: root).get()
         guard case .moved(_, let name, _) = staged else { return XCTFail("expected staged folder") }
         let moved = root + "/" + name
@@ -2189,7 +2175,7 @@ extension WorktreeCleanupCoreTests {
         try sb.commit("npm")
         try WTCases.npmInstall(sb, in: sb.repo)
         let planned = WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo).regenerable
-        XCTAssertEqual(planned.count, 1)
+        XCTAssertTrue(planned.isEmpty)
         for name in ["hotfix.patch", ".my-patch", "unlisted/code", "@scope/unlisted/code"] {
             let path = "node_modules/" + name
             try sb.write(path, "only copy")
@@ -2247,5 +2233,129 @@ extension WorktreeCleanupCoreTests {
         for _ in 0..<100 where kill(pid, 0) == 0 { usleep(10_000) }
         XCTAssertEqual(kill(pid, 0), -1)
         XCTAssertEqual(errno, ESRCH)
+    }
+}
+
+extension WorktreeCleanupCoreTests {
+    func testIgnoredSwiftPMSchemeSurvivesInThePhysicalCopy() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/scheme"
+        try sb.write(".git/info/exclude", ".swiftpm/\n")
+        try sb.addWorktree(wt, branch: "scheme")
+        let file = ".swiftpm/xcode/xcshareddata/xcschemes/Custom.xcscheme"
+        try sb.write(file, "<Scheme/>", in: wt)
+        let node = try WTCases.node(sb, wt)
+        XCTAssertTrue(node.regenerable.isEmpty)
+        XCTAssertEqual(node.verdict, .unique)
+        XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: []))
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: []))
+        let dest = try XCTUnwrap(WTCases.trashed(sb, "scheme"))
+        XCTAssertEqual(WTCases.text(dest + "/" + file), "<Scheme/>")
+    }
+
+    func testSaveAfterSnapshotOfPortChangeGoesToTrashWithItsCache() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/config"
+        try sb.write(".git/info/exclude", ".build/\n")
+        try sb.write("Package.swift", "// package")
+        try sb.commit("package")
+        try sb.addWorktree(wt, branch: "config")
+        try WTCases.buildCache(sb, in: wt)
+        try sb.write("config/ports.env", "PORT=3400\nDEBUG_PORT=9229\n", in: wt)
+        let node = try WTCases.node(sb, wt)
+        XCTAssertEqual(node.verdict, .unique)
+        XCTAssertEqual(node.regenerable.count, 1)
+        let move = WTCases.trasher(sb)
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { source in
+            try sb.write("config/ports.env", "PORT=3500\n", in: source)
+            return try move(source)
+        }, busyDirs: []))
+        let dest = try XCTUnwrap(WTCases.trashed(sb, "config"))
+        XCTAssertEqual(WTCases.text(dest + "/config/ports.env"), "PORT=3500\n")
+        XCTAssertEqual(WTCases.text(dest + "/.build/debug/app.o"), "output")
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertTrue(try sb.git(["show", ref + ":config/ports.env"]).contains("3400"))
+    }
+
+    func testPackagePatchPredatingInstallMarkerCannotBeEmptied() throws {
+        let sb = try WTSandbox()
+        let wt = try WTCases.npmProject(sb, "patch")
+        try sb.write("node_modules/pkg/index.js", "local patch", in: wt)
+        try sb.write("node_modules/.package-lock.json", #"{"packages":{"node_modules/pkg":{}}}"#, in: wt)
+        let node = try WTCases.node(sb, wt)
+        XCTAssertTrue(node.regenerable.isEmpty)
+        XCTAssertEqual(WTCases.change(node, "node_modules/")?.kind, .unique)
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: []))
+        let dest = try XCTUnwrap(WTCases.trashed(sb, "patch"))
+        XCTAssertEqual(WTCases.text(dest + "/node_modules/pkg/index.js"), "local patch")
+    }
+
+    func testLinkedArchivesBlockDiscoveryEmptyingAndRemovalOfEnclosingGroup() throws {
+        let sb = try WTSandbox(), parent = sb.base + "/outer"
+        try sb.write("next.config.js", "module.exports = {}")
+        try sb.write(".git/info/exclude", ".next/\nLibrary/\n")
+        try sb.commit("next")
+        try sb.addWorktree(parent, branch: "outer")
+        let child = parent + "/Library/Developer/Xcode/Archives/nested"
+        try sb.addWorktree(child, branch: "archive")
+        try sb.write(".next/app", "archive data", in: child)
+        let group = try WTCases.node(sb, parent)
+        let copy = try XCTUnwrap(group.children.first)
+        for node in [group, copy] {
+            XCTAssertFalse(node.groupVerdict.allowsEmptying)
+            XCTAssertFalse(node.groupVerdict.removable)
+            XCTAssertFalse(WorktreeCleanupCore.emptyRegenerable(node, repoRoot: sb.repo, busyDirs: []).problems.isEmpty)
+            XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: []))
+        }
+        XCTAssertEqual(WTCases.text(child + "/.next/app"), "archive data")
+
+        let enclosing = sb.base + "/enclosing"
+        try sb.addWorktree(enclosing, branch: "enclosing")
+        try sb.write("Library/Developer/Xcode/Archives/build.xcarchive/Info.plist", "signed archive", in: enclosing)
+        let enclosingNode = try WTCases.node(sb, enclosing)
+        XCTAssertFalse(enclosingNode.verdict.allowsEmptying)
+        XCTAssertFalse(enclosingNode.verdict.hasUniqueWork, "the entire enclosing folder must also be blocked from Trash")
+        XCTAssertNotNil(WorktreeCleanupCore.remove(enclosingNode, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: []))
+    }
+
+    func testStagedFolderRestoredIfNewWorkAppearsInSameInode() throws {
+        let sb = try WTSandbox()
+        try sb.write("next.config.js", "module.exports = {}")
+        try sb.write(".git/info/exclude", ".next/\n")
+        try sb.commit("next")
+        for file in ["checkout/.git", "notes"] {
+            try sb.write(".next/cache/output", "built")
+            let item = try XCTUnwrap(WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo).regenerable.first)
+            let root = try XCTUnwrap(WorktreeCleanupCore.stagingRoot(worktree: sb.repo))
+            let stage = try WorktreeCleanupCore.stage(item, worktree: sb.repo, stagingRoot: root).get()
+            guard case .moved(_, let name, _) = stage else { return XCTFail("expected staged folder") }
+            try sb.write(file, "new work", in: root + "/" + name)
+            XCTAssertNotNil(WorktreeCleanupCore.finish(stage))
+            XCTAssertEqual(WorktreeDirectoryID.read(item.path), item.identity)
+            XCTAssertEqual(WTCases.text(item.path + "/" + file), "new work")
+            try FileManager.default.removeItem(atPath: item.path)
+        }
+    }
+
+    func testMatchingCommittedConfigUsesTheSameClassificationAtEveryPath() throws {
+        let sb = try WTSandbox(), parent = sb.base + "/parent"
+        let configs = [".claude/launch.json", "e2e/server-env.json", "settings/alternate.json"]
+        try sb.addWorktree(parent, branch: "parent")
+        for path in configs { try sb.write(path, #"{"port":3101}"#, in: parent) }
+        try sb.commit("configuration on parent branch", in: parent)
+        let child = parent + "/.work-copies/child"
+        try sb.addWorktree(child, branch: "child")
+        for path in configs { try sb.write(path, #"{"port":3101}"#, in: child) }
+        let node = try WTCases.node(sb, child)
+        for path in configs { XCTAssertEqual(WTCases.change(node, path)?.kind, .identicalToCommitted, path) }
+        XCTAssertEqual(node.verdict, .unique)
+    }
+
+    func testRecreatedCleanCheckoutAtApprovedPathIsRetained() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/copy"
+        try sb.addWorktree(wt, branch: "copy")
+        let old = try WTCases.node(sb, wt)
+        try FileManager.default.moveItem(atPath: wt, toPath: wt + "-original")
+        try FileManager.default.copyItem(atPath: wt + "-original", toPath: wt)
+        XCTAssertNotNil(WorktreeCleanupCore.remove(old, repoRoot: sb.repo, busyDirs: []))
+        XCTAssertTrue(wtExists(wt + "/.git"))
     }
 }

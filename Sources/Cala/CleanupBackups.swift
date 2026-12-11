@@ -145,6 +145,7 @@ enum CleanupBackups {
 
     static func putBack(_ r: WorktreeTrashRecord, fileExists: (String) -> Bool) -> String? {
         let problem = "No se pudo devolver la copia. Comprueba la Papelera y su carpeta original."
+        let r = WorktreeTrashLog.reconciled(r)
         guard let source = r.trashPath, source.hasPrefix("/"), r.path.hasPrefix("/"),
               !source.utf8.contains(0), !r.path.utf8.contains(0), fileExists(source),
               let identity = WorktreeDirectoryID.read(source), r.identity == nil || identity == r.identity,

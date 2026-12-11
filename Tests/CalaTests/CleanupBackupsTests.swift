@@ -141,3 +141,19 @@ extension CleanupBackupsTests {
         XCTAssertTrue(wtExists(source + "/personal"))
     }
 }
+
+extension CleanupBackupsTests {
+    func testInterruptedTrashMoveReconcilesToTheOriginalDirectory() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/original"
+        let log = URL(fileURLWithPath: sb.base + "/records")
+        try sb.addWorktree(wt, branch: "original")
+        try sb.git(["worktree", "lock", "--reason", WorktreeCleanupCore.trashLockReason, wt])
+        let intent = try WorktreeTrashLog.begin(path: wt, repo: sb.repo, log: log)
+        XCTAssertEqual(intent.identity, WorktreeDirectoryID.read(wt))
+        let dest = try WTCases.trasher(sb)(wt)
+        let recovered = try XCTUnwrap(WorktreeTrashLog.load(log).first)
+        XCTAssertEqual(recovered.trashPath, dest)
+        XCTAssertNil(CleanupBackups.putBack(recovered, fileExists: wtExists))
+        XCTAssertEqual(WorktreeDirectoryID.read(wt), intent.identity)
+    }
+}

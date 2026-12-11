@@ -124,7 +124,9 @@ struct WorktreeInventory: Equatable {
     static func liveTrashRecords(_ records: [WorktreeTrashRecord], scannedRepos: Set<String>, orphans: [WorktreeOrphanEntry],
                                  scanStarted: Date = .distantFuture) -> [WorktreeTrashRecord] {
         let listed = Set(orphans.map(\.entry.path))
-        return records.filter { !scannedRepos.contains($0.repo) || listed.contains($0.path) || $0.date >= scanStarted }
+        return records.filter {
+            !scannedRepos.contains($0.repo) || listed.contains($0.path) || $0.date >= scanStarted || WorktreeTrashLog.inTrash($0)
+        }
     }
 }
 
@@ -170,7 +172,7 @@ struct WorktreeDetail: Equatable {
     var hiddenChanges: Int
 
     static func make(_ node: WorktreeNode, mainBranch: String, limit: Int = 40) -> WorktreeDetail {
-        let order: [WorktreeChangeKind] = [.unique, .laneConfig, .identicalToCommitted, .generated]
+        let order: [WorktreeChangeKind] = [.unique, .identicalToCommitted, .generated]
         let sorted = node.changes.sorted { a, b in
             let ia = order.firstIndex(of: a.kind) ?? 0, ib = order.firstIndex(of: b.kind) ?? 0
             return ia != ib ? ia < ib : a.path < b.path
@@ -178,7 +180,7 @@ struct WorktreeDetail: Equatable {
         let changes = sorted.prefix(limit).map { c in
             Change(path: c.path, label: WorktreeText.kind(c), lines: WorktreeText.lines(c), unique: c.kind == .unique)
         }
-        let unique = node.changes.filter { $0.kind == .unique }
+        let unique = node.changes.filter { $0.kind != .generated }
         let total = unique.isEmpty ? nil : calendarText(
             "Unsaved: \(unique.count) file\(unique.count == 1 ? "" : "s") · +\(unique.reduce(0) { $0 + $1.added }) −\(unique.reduce(0) { $0 + $1.removed }) lines",
             "Sin guardar: \(unique.count) archivo\(unique.count == 1 ? "" : "s") · +\(unique.reduce(0) { $0 + $1.added }) −\(unique.reduce(0) { $0 + $1.removed }) líneas")
@@ -241,9 +243,7 @@ enum WorktreeText {
         }
         if row.canDelete {
             if row.goesToTrash {
-                // Only its dependencies and caches are freed now; the rest still takes space in the Trash.
-                out.append((.delete, calendarText("Move copy to the Trash", "Mover copia a la Papelera")
-                            + (row.regenerable.isEmpty ? "" : size(row.emptyBytes))))
+                out.append((.delete, calendarText("Move copy to the Trash", "Mover copia a la Papelera")))
             } else {
                 out.append((.delete, calendarText("Delete copy", "Borrar copia") + size(row.deleteBytes)))
             }
@@ -342,7 +342,6 @@ enum WorktreeText {
 
     static func kind(_ c: WorktreeFileChange) -> String {
         switch c.kind {
-        case .laneConfig: return calendarText("port settings", "ajuste de puertos")
         case .identicalToCommitted: return calendarText("same as in \(c.matchedRef ?? "a commit")", "igual que en \(c.matchedRef ?? "un commit")")
         case .generated: return calendarText("regenerates", "se regenera")
         case .unique: return calendarText("unsaved work", "sin guardar")
@@ -371,7 +370,7 @@ enum WorktreeText {
     static func loss(_ node: WorktreeNode) -> WorktreeLoss {
         var l = WorktreeLoss()
         for n in [node] + WorktreeCleanupCore.descendants(node) {
-            let unique = n.changes.filter { $0.kind == .unique }
+            let unique = n.changes.filter { $0.kind != .generated }
             l.files += unique.count
             l.added += unique.reduce(0) { $0 + $1.added }
             l.removed += unique.reduce(0) { $0 + $1.removed }
@@ -409,14 +408,8 @@ enum WorktreeText {
             return branch(node, mainBranch: mainBranch) + " · " + calendarText("Its branch is not in \(mainBranch) or on the remote (it is kept)",
                                                                                  "Su rama no está en \(mainBranch) ni en el remoto (se conserva)")
         case .disposable:
-            var counts: [String] = []
-            let lane = node.changes.filter { $0.kind == .laneConfig }.count
-            let same = node.changes.filter { $0.kind == .identicalToCommitted }.count
-            let gen = node.changes.filter { $0.kind == .generated }.count
-            if lane > 0 { counts.append(calendarText("\(lane) port setting\(lane == 1 ? "" : "s")", "\(lane) ajuste\(lane == 1 ? "" : "s") de puertos")) }
-            if same > 0 { counts.append(calendarText("\(same) same as a commit", "\(same) igual\(same == 1 ? "" : "es") que en un commit")) }
-            if gen > 0 { counts.append(calendarText("\(gen) that regenerate\(gen == 1 ? "s" : "")", "\(gen) que se regenera\(gen == 1 ? "" : "n")")) }
-            return counts.joined(separator: " · ")
+            let count = node.changes.count
+            return calendarText("\(count) generated items", "\(count) elementos regenerables")
         }
     }
 
@@ -431,7 +424,7 @@ enum WorktreeText {
 struct WorktreePlan: Equatable {
     /// Copies deleted with git (nothing would be lost).
     var delete: [WorktreeRow] = []
-    /// Copies with unsaved work: their dependencies and caches are emptied, then the folder goes to the Trash.
+    /// Copies with unsaved work: the whole folder goes to the Trash.
     var trash: [WorktreeRow] = []
     /// Copies whose dependency and cache folders are emptied; the copy, its code and its changes stay.
     var empty: [WorktreeRow] = []
@@ -454,9 +447,9 @@ struct WorktreePlan: Equatable {
     var orders: [[String]] { (delete + trash).map { WorktreeCleanupCore.removalOrder($0.node) } }
 
     /// What is freed now, without counting anything twice: each deleted copy, and the dependency and cache folders
-    /// of copies emptied or moved to the Trash (a copy in the Trash still takes its space until the Trash is emptied).
+    /// of copies explicitly emptied. A copy moved to the Trash still takes its space.
     var roots: [String] {
-        WorktreeSizing.union(delete.map(\.id) + (empty + trash).flatMap { $0.regenerable.map(\.path) })
+        WorktreeSizing.union(delete.map(\.id) + empty.flatMap { $0.regenerable.map(\.path) })
     }
 
     func estimatedBytes(_ estimate: ([String]) -> Int64 = WorktreeSizing.estimate) -> Int64 {
@@ -489,7 +482,7 @@ struct WorktreePlan: Equatable {
         if !trash.isEmpty {
             out.append(calendarText("Moved to the Trash (you can get them back from the Trash):",
                                     "Van a la Papelera (puedes recuperarlas desde la Papelera):"))
-            out += trash.map { r in item(r, r.regenerable.isEmpty ? nil : r.emptyBytes) + " — " + WorktreeText.state(r.node, mainBranch: r.mainBranch) }
+            out += trash.map { r in item(r, nil) + " — " + WorktreeText.state(r.node, mainBranch: r.mainBranch) }
         }
         if !others.isEmpty {
             out.append(calendarText("Also emptied:", "También se vacía:"))
@@ -501,17 +494,15 @@ struct WorktreePlan: Equatable {
     /// Notes after the list.
     func notes(trashAutoEmpties: () -> Bool = { CleanupBackups.trashAutoEmpties() }) -> [String] {
         var lines: [String] = []
-        if !empty.isEmpty || trash.contains(where: { !$0.regenerable.isEmpty }) {
+        if !empty.isEmpty {
             lines.append(CleanupText.dependenciesReinstall.text())
         }
         if !trash.isEmpty {
             if trashAutoEmpties() { lines.append(CleanupText.autoEmptyTrash) }
             for row in trash {
                 for node in row.nodes where node.verdict.hasUniqueWork {
-                    let omitted = node.changes.filter { change in
-                        let path = node.path + "/" + change.path
-                        return (change.status == "!!" || (change.status == "??" && change.bytes > CleanupLimits.snapshotMaxFile))
-                            && !node.regenerable.contains { CleanupDiscoveryPaths.contains(path, in: $0.path) }
+                    let omitted = node.changes.filter {
+                        $0.status == "!!" || ($0.status == "??" && $0.bytes > CleanupLimits.snapshotMaxFile)
                     }
                     if !omitted.isEmpty {
                         lines.append(CleanupText.onlyInTrash.text() + " · " + row.repoName + " / " + node.name)
@@ -578,9 +569,28 @@ enum WorktreeRemoval {
             guard let busyDirs = current() else { continue }
             var count = 0
             let recording: (String) throws -> String? = { path in
-                let dest = try trash(path)
+                var intent = try WorktreeTrashLog.begin(path: path, repo: row.repoRoot, log: trashLog)
+                guard let offered = row.nodes.first(where: { $0.path == path })?.identity,
+                      intent.identity == offered, WorktreeDirectoryID.read(path) == offered else {
+                    throw WorktreeCleanupError(message: "La copia cambió.")
+                }
+                let dest: String?
+                do { dest = try trash(path) }
+                catch {
+                    if WorktreeDirectoryID.read(path) == offered {
+                        try WorktreeTrashLog.update(trashLog) { $0.removeAll { $0.path == path && $0.identity == offered } }
+                    }
+                    throw error
+                }
                 count += 1
-                try? WorktreeTrashLog.add(WorktreeTrashRecord(path: path, repo: row.repoRoot, trashPath: dest, date: Date()), to: trashLog)
+                intent.trashPath = dest
+                let moved = WorktreeTrashLog.reconciled(intent)
+                do {
+                    try WorktreeTrashLog.update(trashLog) { records in
+                        if let i = records.lastIndex(where: { $0.path == path && $0.identity == offered }) { records[i] = moved }
+                        else { records.append(moved) }
+                    }
+                } catch { out.problems.append(error.localizedDescription) }
                 return dest
             }
             let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: recording, busyDirs: busyDirs,
@@ -624,57 +634,84 @@ enum Cleanup {
         }
     }
 
-    /// Working folders and open files of this user's running processes (one `lsof` call), except Cala's own and those
-    /// of the processes it started (git during a scan, lsof itself). nil when they could not be read: then every
-    /// worktree counts as in use (`WorktreeInventory.assumeBusy`), so nothing is offered on a guess. lsof runs with a
-    /// UTF-8 locale; whatever it still escapes (`\xNN`, `\\`) is decoded by `parseLsof`.
-    static func busyPaths(excludingDescendantsOf root: pid_t? = getpid()) -> [String]? {
+    /// Check coverage against the kernel process list. An unprivileged lsof can silently omit
+    /// other users, even with exit status zero. Its own cwd is outside any checkout.
+    static func busyPaths() -> [String]? {
         var env = ProcessInfo.processInfo.environment
         env["LC_ALL"] = "en_US.UTF-8"
-        let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-u", String(getuid()), "-FpRn"],
-                                            cwd: nil, env: env, timeout: 20)
-        return busyPaths(from: result, excludingDescendantsOf: root)
+        var scanPIDs = Set<pid_t>()
+        let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-nP", "-Fpftn"], cwd: "/", env: env,
+                                            timeout: 20, onSpawn: { scanPIDs.insert($0) })
+        let estimate = proc_listallpids(nil, 0)
+        guard estimate > 0 else { return nil }
+        var pids = [pid_t](repeating: 0, count: Int(estimate) + 64)
+        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard count > 0, count < pids.count, pids.prefix(Int(count)).contains(1) else { return nil }
+        // An exited process cannot still hold an open file. EPERM is a live process.
+        let required = Set(pids.prefix(Int(count)).filter { $0 > 0 && (kill($0, 0) == 0 || errno != ESRCH) })
+        var expected: [pid_t: Set<Int32>] = [:]
+        for pid in required {
+            guard let descriptors = vnodeDescriptors(pid) else { return nil }
+            expected[pid] = descriptors
+        }
+        return busyPaths(from: result, required: required, scanPIDs: scanPIDs, expectedDescriptors: expected)
     }
 
-    static func busyPaths(from result: (status: Int32, out: Data, err: String), excludingDescendantsOf root: pid_t? = nil) -> [String]? {
+    /// A cwd alone does not establish permission to inspect another account's open files.
+    private static func vnodeDescriptors(_ pid: pid_t) -> Set<Int32>? {
+        let estimate = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard estimate > 0 else { return nil }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(estimate) / stride + 16)
+        let used = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+        guard used > 0, Int(used) < fds.count * stride, Int(used) % stride == 0 else { return nil }
+        return Set(fds.prefix(Int(used) / stride).filter { $0.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) }.map(\.proc_fd))
+    }
+
+    static func busyPaths(from result: (status: Int32, out: Data, err: String), required: Set<pid_t> = [], scanPIDs: Set<pid_t> = [],
+                          expectedDescriptors: [pid_t: Set<Int32>] = [:]) -> [String]? {
         guard result.status == 0, result.err.isEmpty,
               result.out.first == UInt8(ascii: "p"), result.out.last == UInt8(ascii: "\n") else { return nil }
-        return parseLsof(result.out, excludingDescendantsOf: root)
-    }
-
-    /// The paths of `lsof -FpRn` output ("n/…" lines), once each, decoded. Sockets, pipes and the like are not paths.
-    /// `root`: that process and every process below it (by the "R" parent field) are left out.
-    static func parseLsof(_ data: Data, excludingDescendantsOf root: pid_t? = nil) -> [String] {
-        var parent: [pid_t: pid_t] = [:]
-        var byPid: [(pid: pid_t, path: String)] = []
-        var pid: pid_t = 0
-        for line in data.split(separator: UInt8(ascii: "\n")) {
-            guard let field = line.first else { continue }
-            let value = line.dropFirst()
-            switch field {
-            case UInt8(ascii: "p"): pid = pid_t(String(decoding: value, as: UTF8.self)) ?? 0
-            case UInt8(ascii: "R"): parent[pid] = pid_t(String(decoding: value, as: UTF8.self)) ?? 0
-            case UInt8(ascii: "n") where value.first == UInt8(ascii: "/"):
+        var cwd = false, pid: pid_t?, covered = Set<pid_t>(), paths = Set<String>(), ordered: [String] = []
+        var needsPath = false, descriptor: Int32?
+        var missing = expectedDescriptors
+        for field in result.out.split(separator: UInt8(ascii: "\n")) {
+            let value = field.dropFirst()
+            if field.first == UInt8(ascii: "p") || field.first == UInt8(ascii: "f") {
+                guard !needsPath else { return nil }
+            }
+            switch field.first {
+            case UInt8(ascii: "p"):
+                pid = pid_t(String(decoding: value, as: UTF8.self))
+                guard let pid, pid > 0 else { return nil }
+                cwd = false
+                descriptor = nil
+            case UInt8(ascii: "f"):
+                descriptor = Int32(String(decoding: value, as: UTF8.self))
+                cwd = value.elementsEqual("cwd".utf8)
+                if value.elementsEqual("err".utf8) { return nil }
+            case UInt8(ascii: "t"):
+                needsPath = ["REG", "DIR", "LINK"].contains(String(decoding: value, as: UTF8.self))
+            case UInt8(ascii: "n"):
+                guard let pid else { return nil }
+                guard value.first == UInt8(ascii: "/") else {
+                    let reason = String(decoding: value, as: UTF8.self).lowercased()
+                    if needsPath || cwd || reason.contains("permission denied") || reason.contains("operation not permitted") { return nil }
+                    continue
+                }
+                needsPath = false
+                if let descriptor { missing[pid]?.remove(descriptor) }
+                if cwd { covered.insert(pid) }
+                if scanPIDs.contains(pid) { continue }
                 var path = decodeLsofName(value)
                 if path.hasSuffix(" (deleted)") { path = String(path.dropLast(10)) }
-                byPid.append((pid, path))
+                if paths.insert(path).inserted { ordered.append(path) }
             default: break
             }
         }
-        var excluded = Set<pid_t>()
-        if let root {
-            excluded.insert(root)
-            var grew = true
-            while grew {
-                grew = false
-                for (child, p) in parent where !excluded.contains(child) && excluded.contains(p) { excluded.insert(child); grew = true }
-            }
-        }
-        var seen = Set<String>(), out: [String] = []
-        for (p, path) in byPid where !excluded.contains(p) {
-            if seen.insert(path).inserted { out.append(path) }
-        }
-        return out
+        guard !needsPath, required.subtracting(scanPIDs).isSubset(of: covered),
+              missing.allSatisfy({ scanPIDs.contains($0.key) || $0.value.isEmpty }) else { return nil }
+        return ordered
     }
 
     /// lsof writes bytes it does not print as `\xNN` and a backslash as `\\` (also `\n`, `\t`, `\r`, `\b`, `\f`).
@@ -753,6 +790,7 @@ final class CleanupModel: ObservableObject {
     @Published private(set) var rows: [CleanupRow] = []
     @Published private(set) var backups: [CalaBackup] = []
     @Published private(set) var trashedCopies: [WorktreeTrashRecord] = []
+    var hasTrashedCopies: Bool { !trashedCopies.isEmpty || orphans.contains { $0.entry.trashLocked && $0.inTrash } }
     @Published private(set) var diskLevel: SystemLevel?
     @Published private(set) var scanningWorktrees = false
     @Published private var scanningRows = false
@@ -1004,7 +1042,7 @@ final class CleanupModel: ObservableObject {
         let records = WorktreeTrashLog.load(logURL)
         let paths = CleanupDiscoveryPaths(home: home)
         let backups = CleanupBackups.list(repos: repos, trashLog: logURL) { paths.directory($0) != nil }
-        return (backups, records.filter { WorktreeTrashLog.inTrash($0.path, records: records) == true }.sorted { $0.date > $1.date })
+        return (backups, records.filter(WorktreeTrashLog.inTrash).sorted { $0.date > $1.date })
     }
 
     private static func scanRepos(_ repos: [String], ctx: CleanupContext, engine: CleanupEngine,
@@ -1029,8 +1067,12 @@ final class CleanupModel: ObservableObject {
         group.wait()
         guard !ctx.isCancelled() else { return (.init(), false) }
         let scanned = Set(repos).subtracting(found.problems.map(\.repoRoot))
-        try? WorktreeTrashLog.update(logURL) {
-            $0 = WorktreeInventory.liveTrashRecords($0, scannedRepos: scanned, orphans: found.orphans, scanStarted: started)
+        do {
+            try WorktreeTrashLog.update(logURL) {
+                $0 = WorktreeInventory.liveTrashRecords($0.map(WorktreeTrashLog.reconciled), scannedRepos: scanned, orphans: found.orphans, scanStarted: started)
+            }
+        } catch {
+            found.problems.append(.init(repoRoot: logURL.path, message: error.localizedDescription))
         }
         let measurements = found.rows.flatMap { row in
             [worktreeMeasureRow("delete:" + row.id, roots: [row.id]),
@@ -1316,7 +1358,7 @@ final class CleanupModel: ObservableObject {
         lines += plan.confirmationLines(others: others)
         if trash {
             lines.append(tx("Everything in the Trash is deleted for good.", "Todo lo que hay en la Papelera se borra para siempre."))
-            if !trashedCopies.isEmpty { lines.append(CleanupText.savedCopiesInTrash.text()) }
+            if hasTrashedCopies { lines.append(CleanupText.savedCopiesInTrash.text()) }
         }
         guard confirm(title, lines, CleanupText.title.text()) else { return }
 
@@ -1599,7 +1641,7 @@ struct CleanupView: View {
                         .font(.system(size: 11)).foregroundStyle(StatusColor.color(.attention))
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !model.trashedCopies.isEmpty {
+                if model.hasTrashedCopies {
                     Text(CleanupText.savedCopiesInTrash.text())
                         .font(.system(size: 11)).foregroundStyle(StatusColor.color(.attention))
                         .fixedSize(horizontal: false, vertical: true)

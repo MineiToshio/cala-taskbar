@@ -14,6 +14,7 @@ extension WorktreeCleanupCore {
     static func scanMainProject(repoRoot: String) -> MainProjectScan {
         let root = realPath(repoRoot)
         var result = MainProjectScan(repoRoot: root, regenerable: [], otherIgnoredDirs: [], untrackedDirs: [])
+        guard !overlapsArchives(root) else { result.error = "Xcode Archives"; return result }
         do {
             func read(_ args: [String]) throws -> String {
                 let r = WorktreeGit.runData(args, cwd: root)
@@ -45,9 +46,7 @@ extension WorktreeCleanupCore {
                 if xy == "!!" { ignored.append(rel) }
                 if xy == "??" { untracked.append(root + "/" + rel) }
             }
-            result.regenerable = regenerableDirs(wt: root, ignored: ignored, tracked: tracked, childRels: children) {
-                inspectTree(root + "/" + $0, nodeModules: true)
-            }
+            result.regenerable = regenerableDirs(wt: root, ignored: ignored, tracked: tracked, childRels: children)
             let safe = Set(result.regenerable.map(\.path))
             result.otherIgnoredDirs = ignored.map { root + "/" + $0 }.filter { !safe.contains($0) }.sorted()
             result.untrackedDirs = untracked.sorted()
