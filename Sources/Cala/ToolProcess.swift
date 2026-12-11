@@ -334,12 +334,13 @@ enum ToolProcess: ToolRunning {
         guard spawnError == 0 else { return Self.launchError(spawnError) }
         output.fileHandleForWriting.closeFile()
         errors.fileHandleForWriting.closeFile()
-        return Self.collect(pid, stdout: stdout, stderr: stderr, deadline: deadline, isCancelled: isCancelled)
+        return Self.collect(pid, stdout: stdout, stderr: stderr, stdoutLimit: c.stdoutLimit,
+                            deadline: deadline, isCancelled: isCancelled)
     }
 
-    private static func collect(_ pid: pid_t, stdout: Int32, stderr: Int32, deadline: TimeInterval,
+    private static func collect(_ pid: pid_t, stdout: Int32, stderr: Int32, stdoutLimit: Int, deadline: TimeInterval,
                                 isCancelled: () -> Bool) -> ToolOutput {
-        var output = Capture(headLimit: 256 * 1024), errors = Capture(headLimit: 0)
+        var output = Capture(headLimit: min(max(0, stdoutLimit), 16 * 1024 * 1024)), errors = Capture(headLimit: 0)
         var buffer = [UInt8](repeating: 0, count: 8192)
         var graceDeadline: TimeInterval?
         var timedOut = false

@@ -272,6 +272,57 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertLessThanOrEqual(count.peak, 4)
     }
 
+    func testProgressiveScanPublishesRowsBeforeSlowDiscoveryAndMeasurementFinish() {
+        let releaseDiscovery = DispatchSemaphore(value: 0), releaseSize = DispatchSemaphore(value: 0)
+        let fast = expectation(description: "fast offer measured while later work is blocked")
+        let slow = expectation(description: "slow offer measured")
+        let fastRow = row(.toolCaches, "fast"), slowRow = row(.toolCaches, "slow")
+        let first = StubSource(id: .toolCaches, find: { _ in [fastRow, slowRow] }, size: { row, _ in
+            if row.id == slowRow.id { XCTAssertEqual(releaseSize.wait(timeout: .now() + 5), .success) }
+            return .init(bytes: 12, kind: .exact)
+        })
+        let later = StubSource(id: .projects, find: { _ in
+            XCTAssertEqual(releaseDiscovery.wait(timeout: .now() + 5), .success)
+            return []
+        })
+        let engine = CleanupEngine(sources: [first, later]), ctx = context()
+        let finished = expectation(description: "scan finished")
+        DispatchQueue.global().async {
+            engine.scanProgressively(ctx, include: { _ in true }, onBatch: { category, rows in
+                if category == .toolCaches { XCTAssertTrue(rows.allSatisfy(\.isMeasuring)) }
+            }, onRow: { row in
+                XCTAssertFalse(row.isMeasuring)
+                (row.id == fastRow.id ? fast : slow).fulfill()
+            })
+            finished.fulfill()
+        }
+        wait(for: [fast], timeout: 4)
+        releaseDiscovery.signal()
+        releaseSize.signal()
+        wait(for: [slow, finished], timeout: 4)
+    }
+
+    func testProgressiveScanShowsCachedSizeAndRefreshesIt() {
+        let count = Counter()
+        let offer = row(.toolCaches, "cache")
+        let source = StubSource(id: .toolCaches, find: { _ in [offer] }, size: { _, _ in
+            count.start()
+            count.end()
+            return .init(bytes: Int64(count.calls), kind: .exact)
+        })
+        let engine = CleanupEngine(sources: [source]), ctx = context()
+        for pass in 1...2 {
+            engine.scanProgressively(ctx, include: { _ in true }, onBatch: { _, previews in
+                XCTAssertEqual(previews.first?.isMeasuring, true)
+                XCTAssertEqual(previews.first?.estimate?.bytes, pass == 1 ? nil : 1)
+            }, onRow: { row in
+                XCTAssertEqual(row.estimate?.bytes, Int64(pass))
+                XCTAssertFalse(row.isMeasuring)
+            })
+        }
+        XCTAssertEqual(count.calls, 2)
+    }
+
     func testCacheHitAvoidsSecondMeasure() {
         let count = Counter()
         let engine = CleanupEngine(sources: [StubSource(id: .docker, size: { _, _ in

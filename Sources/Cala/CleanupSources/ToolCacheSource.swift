@@ -55,7 +55,9 @@ struct ToolCacheSource: CleanupSource {
                 return .init(rowID: row.id, done: false, problems: [tx("Could not verify the approved pnpm store.", "No se pudo verificar el almacén de pnpm aprobado.")])
             }
         }
-        guard let current = checkBusyPaths(in: rediscovered, ctx).first, !ctx.isCancelled() else {
+        var verification = ctx
+        verification.deferChecks = false
+        guard let current = checkBusyPaths(in: rediscovered, verification).first, !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false, problems: [tx("The cache is no longer available.", "La caché ya no está disponible.")])
         }
         guard current.isSelectable, row.identities == current.identities, current.safety == row.safety, current.paths == row.paths,

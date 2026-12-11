@@ -14,35 +14,40 @@ struct ProjectSpaceSource: CleanupSource {
         let rows = parallelMap(ctx.projects, ctx.isCancelled) { project -> CleanupRow? in
             let root = project.repoRoot
             guard paths.directory(root)?.path == root, ctx.sameVolumeAsHome(root) else { return nil }
+            if let opened = project.lastOpened, !isOld(opened, now: ctx.now) { return nil }
             guard let activity = lastActivity(project), isOld(activity, now: ctx.now) else { return nil }
-            let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, isCancelled: ctx.isCancelled)
+            let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: !ctx.deferChecks, isCancelled: ctx.isCancelled)
             guard let lastUsed = lastDependencyActivity(dirs.map(\.path), since: activity), isOld(lastUsed, now: ctx.now) else { return nil }
             var identities: [String: CleanupFS.Identity] = [:]
             let approved = dirs.filter { dir in
                 guard eligible(dir.path, in: root, paths: paths, claimed: claimed, ctx: ctx),
                       let identity = CleanupFS.Identity.read(dir.path), identity.type == S_IFDIR,
-                      WorktreeDirectoryID.read(dir.path) == dir.identity,
-                      let busy = ctx.busyPaths(for: dir.path), !inUse(dir.path, busy: busy) else { return false }
+                      WorktreeDirectoryID.read(dir.path) == dir.identity else { return false }
+                if !ctx.deferChecks {
+                    guard let busy = ctx.busyPaths(for: dir.path), !inUse(dir.path, busy: busy) else { return false }
+                }
                 identities[dir.path] = identity
                 return true
             }
             let roots = approved.map(\.path)
             guard !roots.isEmpty, !ctx.isCancelled() else { return nil }
-            let bytes = CleanupMeasure.exact(roots, excluding: [], isCancelled: ctx.isCancelled)
-            guard bytes > 0, !ctx.isCancelled() else { return nil }
             let title = URL(fileURLWithPath: root).lastPathComponent
-            return .init(id: "projects:" + root, source: .projects, title: title,
-                         detail: tx("These downloads can be restored from the Trash.", "Puedes recuperar estas descargas de la Papelera."),
-                         paths: roots, measureRoots: roots, safety: .safe, recognized: true, autoMarkable: false,
-                         projectName: title, lastUsed: lastUsed,
-                         estimate: .init(bytes: bytes, kind: .exact), operation: .moveToTrash(roots),
-                         revealPath: root, identities: identities, dependencyFolders: approved)
+            var row = CleanupRow(id: "projects:" + root, source: .projects, title: title,
+                                 detail: tx("These downloads can be restored from the Trash.", "Puedes recuperar estas descargas de la Papelera."),
+                                 paths: roots, measureRoots: roots, safety: .safe, recognized: true, autoMarkable: false,
+                                 projectName: title, lastUsed: lastUsed, operation: .moveToTrash(roots),
+                                 revealPath: root, identities: identities, dependencyFolders: approved)
+            if !ctx.deferChecks {
+                row.estimate = CacheSourceSupport.measure(row, ctx)
+                guard (row.estimate?.bytes ?? 0) > 0 else { return nil }
+            }
+            return row
         }
         return ctx.isCancelled() ? [] : rows
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
-        ctx.isCancelled() ? nil : row.estimate
+        row.estimate ?? CacheSourceSupport.measure(row, ctx)
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
@@ -65,9 +70,11 @@ struct ProjectSpaceSource: CleanupSource {
         var problems: [String] = []
         var trashedBytes: Int64 = 0
         var recoveryLocations: [String] = []
-        for dir in row.dependencyFolders {
-            let path = dir.path
-            guard fresh.contains(dir), let approved = row.identities[path],
+        for offered in row.dependencyFolders {
+            let path = offered.path
+            guard let dir = fresh.first(where: { $0.path == path && $0.identity == offered.identity }),
+                  offered.trashInventory == nil || offered == dir,
+                  let approved = row.identities[path],
                   CleanupFS.Identity.read(path) == approved,
                   eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx),
                   let busy = ctx.busyPaths(for: path), !inUse(path, busy: busy),
@@ -179,7 +186,7 @@ struct ProjectSpaceSource: CleanupSource {
 
     private func parallelMap<Input, Output>(_ inputs: [Input], _ isCancelled: () -> Bool,
                                             _ transform: (Input) -> Output?) -> [Output] {
-        let workers = min(inputs.count, CleanupLimits.parallelMeasures)
+        let workers = min(inputs.count, CleanupLimits.progressiveWorkers)
         guard workers > 0 else { return [] }
         let lock = NSLock()
         var results = Array<Output?>(repeating: nil, count: inputs.count)

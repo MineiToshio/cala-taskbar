@@ -29,12 +29,13 @@ enum ProjectDiscovery {
         var git: ([String], String) -> String?
         var isLocal: (URL) -> Bool = CleanupDiscoveryPaths.isLocal
         var read: (URL, Int) -> Data? = readPrefix
+        var parallelGit = false
 
         static var live: Self {
             .init(gitAvailable: WorktreeGit.available, git: { arguments, directory in
                 let result = WorktreeGit.run(arguments, cwd: directory, timeout: 10)
                 return result.status == 0 ? result.out : nil
-            })
+            }, parallelGit: true)
         }
     }
 
@@ -112,21 +113,19 @@ enum ProjectDiscovery {
         }
 
         let order = byPath.values.sorted(by: mostRecentFirst)
-        var mainByCheckout: [String: String] = [:]
-        var attemptedCheckouts = Set<String>()
+        let checkouts = lookup(order.map(\.repoRoot), parallel: services.parallelGit, isCancelled: isCancelled) { candidate in
+            guard let top = services.git(["rev-parse", "--show-toplevel"], candidate) else { return nil }
+            return paths.directory(removingFinalNewline(top), allowSymlinks: true)?.path
+        }
+        let mainByCheckout = lookup(Array(Set(checkouts.values)).sorted(), parallel: services.parallelGit, isCancelled: isCancelled) { checkout in
+            guard let list = services.git(["worktree", "list", "--porcelain", "-z"], checkout),
+                  let main = mainCheckout(list) else { return nil }
+            return paths.directory(main, allowSymlinks: true)?.path
+        }
         var projects: [String: DiscoveredProject] = [:]
         for candidate in order {
             guard !isCancelled() else { return [] }
-            guard let top = services.git(["rev-parse", "--show-toplevel"], candidate.repoRoot),
-                  let checkout = paths.directory(removingFinalNewline(top), allowSymlinks: true)?.path,
-                  !isCancelled() else { continue }
-            if attemptedCheckouts.insert(checkout).inserted,
-               let list = services.git(["worktree", "list", "--porcelain", "-z"], checkout),
-               let main = mainCheckout(list),
-               let canonical = paths.directory(main, allowSymlinks: true)?.path {
-                mainByCheckout[checkout] = canonical
-            }
-            guard let main = mainByCheckout[checkout] else { continue }
+            guard let checkout = checkouts[candidate.repoRoot], let main = mainByCheckout[checkout] else { continue }
             if var existing = projects[main] {
                 existing.origins.formUnion(candidate.origins)
                 if let date = candidate.lastOpened, existing.lastOpened.map({ $0 < date }) ?? true {
@@ -138,6 +137,22 @@ enum ProjectDiscovery {
             }
         }
         return isCancelled() ? [] : projects.values.sorted(by: mostRecentFirst)
+    }
+
+    private static func lookup(_ keys: [String], parallel: Bool, isCancelled: () -> Bool,
+                               read: (String) -> String?) -> [String: String] {
+        let workers = min(keys.count, parallel ? CleanupLimits.progressiveWorkers : 1)
+        guard workers > 0 else { return [:] }
+        let lock = NSLock()
+        var results: [String: String] = [:]
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            for index in stride(from: worker, to: keys.count, by: workers) {
+                guard !isCancelled() else { return }
+                let key = keys[index]
+                if let result = read(key) { lock.withLock { results[key] = result } }
+            }
+        }
+        return results
     }
 
     private static func mostRecentFirst(_ lhs: DiscoveredProject, _ rhs: DiscoveredProject) -> Bool {

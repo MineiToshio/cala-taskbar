@@ -35,6 +35,7 @@ struct XcodeSource: CleanupSource {
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
         var current = ctx
+        current.deferChecks = false
         current.runningApps = ctx.refreshRunningApps()
         if let reason = row.appBlockReason(current.runningApps) {
             return .init(rowID: row.id, done: false, problems: [reason])

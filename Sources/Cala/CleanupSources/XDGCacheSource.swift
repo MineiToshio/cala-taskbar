@@ -150,6 +150,7 @@ enum CacheSourceSupport {
     }
 
     static func checkUsage(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
+        guard !ctx.deferChecks else { return rows }
         return rows.map { offer in
             guard offer.isSelectable else { return offer }
             var row = offer

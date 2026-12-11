@@ -30,6 +30,7 @@ struct ToolCommand: Equatable, Hashable {
     var arguments: [String]
     var timeout: TimeInterval
     var extraEnvironment: [String: String] = [:]
+    var stdoutLimit = 256 * 1024
 }
 
 /// Describes the requested action so it can be revalidated before execution.
@@ -72,6 +73,8 @@ struct CleanupRow: Identifiable, Equatable {
     var conversationFilter: AgentConversationFilter? = nil
     /// Nil while measurement is pending.
     var estimate: CleanupEstimate? = nil
+    /// A cached estimate may be displayed until the current scan finishes measuring.
+    var isMeasuring = false
     var operation: CleanupOperation
     var revealPath: String? = nil
 
@@ -123,6 +126,7 @@ enum CleanupLimits {
     static let bigFolderMinimum: Int64 = 200_000_000
     static let snapshotMaxFile: Int64 = 100_000_000
     static let parallelMeasures = 4
+    static let progressiveWorkers = 8
 }
 
 /// Identifies a running app without depending on the app framework.
@@ -152,7 +156,9 @@ struct CleanupContext {
     private let resourceUsage: (String) -> [String]?
     func busyPaths(for resource: String) -> [String]? { resourceUsage(resource) }
     let refreshProjects: () -> [DiscoveredProject]
-    let projects: [DiscoveredProject]
+    private let loadProjects: () -> [DiscoveredProject]
+    var projects: [DiscoveredProject] { loadProjects() }
+    var deferChecks = false
     var now: Date
     var isCancelled: () -> Bool
     var approvedEntries: [String: CleanupFS.Identity]?
@@ -168,7 +174,8 @@ struct CleanupContext {
          sameVolumeAsHome: @escaping (String) -> Bool, claimed: [String] = [],
          refreshRunningApps: (() -> [RunningAppInfo])? = nil,
          resourceUsage: ((String) -> [String]?)? = nil,
-         refreshProjects: (() -> [DiscoveredProject])? = nil) {
+         refreshProjects: (() -> [DiscoveredProject])? = nil,
+         loadProjects: (() -> [DiscoveredProject])? = nil) {
         self.home = home
         self.environment = environment
         self.tools = tools
@@ -177,7 +184,7 @@ struct CleanupContext {
         self.ownBundleID = ownBundleID
         self.resourceUsage = resourceUsage ?? { _ in busyPaths() }
         self.refreshProjects = refreshProjects ?? { projects }
-        self.projects = projects
+        self.loadProjects = loadProjects ?? { projects }
         self.now = now
         self.isCancelled = isCancelled
         self.sameVolumeAsHome = sameVolumeAsHome
@@ -211,4 +218,33 @@ protocol CleanupSource {
 
     /// Rediscovers the offer and checks current safeguards before acting.
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult
+}
+
+/// Opt-in phase accounting for the read-only cleanup benchmark.
+enum CleanupTiming {
+    private static let enabled = ProcessInfo.processInfo.environment["CALA_CLEANUP_TIMING"] == "1"
+    private static let lock = NSLock()
+    private static var phases: [String: (count: Int, seconds: TimeInterval)] = [:]
+
+    static func measure<T>(_ phase: String, _ body: () -> T) -> T {
+        guard enabled else { return body() }
+        let start = ProcessInfo.processInfo.systemUptime
+        defer {
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            lock.withLock {
+                let previous = phases[phase, default: (0, 0)]
+                phases[phase] = (previous.count + 1, previous.seconds + elapsed)
+            }
+        }
+        return body()
+    }
+
+    static func drain() -> [String] {
+        lock.withLock {
+            defer { phases.removeAll() }
+            return phases.keys.sorted().compactMap { key in
+                phases[key].map { String(format: "%@ %.3fs (%d calls)", key, $0.seconds, $0.count) }
+            }
+        }
+    }
 }

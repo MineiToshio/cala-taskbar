@@ -30,6 +30,11 @@ enum CleanupFS {
     /// makes the entire root informational, including when a mount or checkout is encountered.
     static func cacheInventory(_ path: String, _ ctx: CleanupContext,
                                accepts: (String, Identity) -> Bool) -> [String: Identity]? {
+        CleanupTiming.measure("inventory pinning") { readCacheInventory(path, ctx, accepts: accepts) }
+    }
+
+    private static func readCacheInventory(_ path: String, _ ctx: CleanupContext,
+                                           accepts: (String, Identity) -> Bool) -> [String: Identity]? {
         guard allowedPath(path, home: ctx.home) != nil, ctx.sameVolumeAsHome(path) else { return nil }
         let fd = openDirectory(path)
         guard fd >= 0 else { return nil }

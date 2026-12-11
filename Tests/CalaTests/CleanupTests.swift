@@ -37,6 +37,32 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(wtExists(path))
     }
 
+    func testButtonEnablesWithMeasuredCheckedRowWhileAnotherRowIsPending() {
+        let model = CleanupModel()
+        let measured = CleanupRow(id: "xcode:derived-data", source: .xcode, title: "Xcode", detail: "",
+                                  safety: .safe, recognized: true, autoMarkable: true,
+                                  estimate: .init(bytes: 200_000_000, kind: .exact), operation: .emptyContents(roots: ["/test"], keep: []))
+        var pending = CleanupRow(id: "toolCaches:go-build", source: .toolCaches, title: "Go", detail: "",
+                                 safety: .safe, recognized: true, autoMarkable: true,
+                                 estimate: .init(bytes: 300_000_000, kind: .exact), isMeasuring: true, operation: .commands([]))
+        XCTAssertEqual(model.review.cards.map(\.place), CleanupReview.Place.allCases)
+        XCTAssertTrue(model.review.cards.allSatisfy(\.updating))
+        model.rows = [pending]
+        model.restoreChoices()
+        XCTAssertFalse(model.canRemove)
+        model.rows = [measured, pending]
+        model.restoreChoices()
+        XCTAssertTrue(model.calculating)
+        XCTAssertTrue(model.canRemove)
+        XCTAssertEqual(model.selectedRows.map(\.id), [measured.id])
+        XCTAssertEqual(model.summary.freed, 200_000_000)
+        pending.isMeasuring = false
+        model.rows[1] = pending
+        model.restoreChoices()
+        XCTAssertEqual(model.selectedRows.map(\.id), [measured.id, pending.id])
+        XCTAssertEqual(model.summary.freed, 500_000_000)
+    }
+
     // MARK: Worktree rows on the new classifier (real `git init` repositories in a temporary folder)
 
     override func tearDown() {

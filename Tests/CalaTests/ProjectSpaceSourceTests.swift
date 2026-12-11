@@ -86,6 +86,24 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
     }
 
+    func testDeferredChecksStillRejectBusyOrChangedDependency() throws {
+        let checkout = try project("checkout")
+        let path = checkout.repoRoot + "/node_modules"
+        var busy: [String] = [path]
+        let source = ProjectSpaceSource()
+        var ctx = fixture.context(projects: [checkout], busy: { busy })
+        ctx.deferChecks = true
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        XCTAssertNil(row.dependencyFolders.first?.trashInventory)
+        XCTAssertNil(row.estimate)
+        XCTAssertGreaterThan(source.measure(row, ctx)?.bytes ?? 0, 0)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        busy = []
+        try fixture.write(Data([42]), at: "checkout/node_modules/unique/.git/config")
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path + "/unique/.git/config"))
+    }
+
     func testPerformMovesWholeDirectoryToFixtureTrash() throws {
         let checkout = try project("checkout")
         let path = checkout.repoRoot + "/node_modules"

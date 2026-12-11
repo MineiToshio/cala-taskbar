@@ -191,7 +191,9 @@ enum WorktreeGit {
                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"] { env[key] = nil }
         env["GIT_TERMINAL_PROMPT"] = "0"; env["GIT_OPTIONAL_LOCKS"] = "0"; env["LC_ALL"] = "C"
         for (k, v) in extraEnv { env[k] = v }
-        return runProcess("/usr/bin/git", args, cwd: cwd, env: env, timeout: timeout, input: input, files: files)
+        return CleanupTiming.measure(args.starts(with: ["worktree", "list"]) ? "git worktree list" : "git other") {
+            runProcess("/usr/bin/git", args, cwd: cwd, env: env, timeout: timeout, input: input, files: files)
+        }
     }
 
     static let snapshotFDBase: Int32 = 3
@@ -347,15 +349,17 @@ enum WorktreeCleanupCore {
 
     /// `busyDirs`: folders and files in use (working folders and open files of running processes); nil when they
     /// could not be listed. Registered staging entries are reported for inspection.
-    static func scan(repoRoot: String, busyDirs: [String]?) -> WorktreeRepoScan {
-        scan(repoRoot: repoRoot, busyDirs: busyDirs, only: nil)
+    static func scan(repoRoot: String, busyDirs: [String]?, readOnly: Bool = false,
+                     pinInventory: Bool = true, listing: [WorktreeListEntry]? = nil) -> WorktreeRepoScan {
+        scan(repoRoot: repoRoot, busyDirs: busyDirs, only: nil, readOnly: readOnly, pinInventory: pinInventory, listing: listing)
     }
 
     /// `only`: scan just that worktree and its inner worktrees (removal and emptying check the current state of the
     /// group they touch, not the whole repository). Prunable entries are only listed by a full scan.
-    private static func scan(repoRoot: String, busyDirs: [String]?, only: String?, retiredContainers: [String: WorktreeDirectoryID] = [:]) -> WorktreeRepoScan {
+    private static func scan(repoRoot: String, busyDirs: [String]?, only: String?, retiredContainers: [String: WorktreeDirectoryID] = [:], readOnly: Bool = false,
+                             pinInventory: Bool = true, listing: [WorktreeListEntry]? = nil) -> WorktreeRepoScan {
         var ctx: RepoContext
-        switch RepoContext.load(repoRoot) {
+        switch RepoContext.load(repoRoot, listing: listing) {
         case .failure(let e): return WorktreeRepoScan(repoRoot: realPath(repoRoot), mainBranch: "main", roots: [], prunable: [], error: e.message)
         case .success(let c): ctx = c
         }
@@ -368,7 +372,7 @@ enum WorktreeCleanupCore {
             // A copy put back from the Trash is in its place again: Cala's lock has done its job. Only that copy: a
             // folder or a symlink someone put at the same path does not count.
             let restored = ctx.entries.dropFirst().filter { $0.locked && $0.lockReason == trashLockReason && !overlapsArchives($0.path) && isRestoredCopy($0, ctx: ctx) }
-            if !restored.isEmpty {
+            if !readOnly && !restored.isEmpty {
                 for e in restored {
                     moveLock.withLock {
                         if !movingToTrash.contains(e.path), isRestoredCopy(e, ctx: ctx) {
@@ -403,7 +407,7 @@ enum WorktreeCleanupCore {
         func build(_ e: WorktreeListEntry, parentBranch: String?) -> WorktreeNode {
             let kids = live.filter { parents[$0.path] == e.path }.sorted { $0.path < $1.path }
                 .map { build($0, parentBranch: e.branch) }
-            return evaluate(e, children: kids, parentBranch: parentBranch, ctx: ctx, busyDirs: busy, retiredContainers: retiredContainers)
+            return evaluate(e, children: kids, parentBranch: parentBranch, ctx: ctx, busyDirs: busy, retiredContainers: retiredContainers, pinInventory: pinInventory)
         }
         let tops: [WorktreeListEntry]
         if let only {
@@ -450,7 +454,8 @@ enum WorktreeCleanupCore {
     }
 
     private static func evaluate(_ e: WorktreeListEntry, children: [WorktreeNode], parentBranch: String?,
-                                 ctx: RepoContext, busyDirs: [String]?, retiredContainers: [String: WorktreeDirectoryID]) -> WorktreeNode {
+                                 ctx: RepoContext, busyDirs: [String]?, retiredContainers: [String: WorktreeDirectoryID],
+                                 pinInventory: Bool) -> WorktreeNode {
         var node = WorktreeNode(path: e.path, branch: e.branch, head: e.head, locked: e.locked, detached: e.detached,
                                 children: children)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -479,7 +484,7 @@ enum WorktreeCleanupCore {
         if !present {
             problem = "folder is missing"
         } else {
-            switch changes(in: e.path, head: e.head, childPaths: children.map(\.path), parentBranch: parentBranch, ctx: ctx, retiredContainers: retiredContainers) {
+            switch changes(in: e.path, head: e.head, childPaths: children.map(\.path), parentBranch: parentBranch, ctx: ctx, retiredContainers: retiredContainers, classificationOnly: !pinInventory) {
             case .success(let c): node.changes = c.changes; node.regenerable = c.regenerable
             case .failure(let err): problem = err.message
             }
@@ -499,9 +504,9 @@ enum WorktreeCleanupCore {
                 if problem == nil { problem = "folder tree too deep to check (\(relative(p, to: e.path) ?? p))" }
             }
         }
-        if !isUnborn(e.head) {
+        if !isUnborn(e.head), pinInventory || node.changes.isEmpty {
             node.inMain = ctx.isInMain(e.head)
-            node.onRemote = ctx.onRemote(e.head)
+            if pinInventory { node.onRemote = ctx.onRemote(e.head) }
             // Commits only this worktree keeps: its detached HEAD and what only its HEAD reflog remembers.
             if present, let log = ctx.reflog(worktree: e.path),
                let o = ctx.orphans(head: e.head, detached: e.branch == nil, reflog: log) {
@@ -526,7 +531,7 @@ enum WorktreeCleanupCore {
         else if !node.changes.isEmpty { node.verdict = .disposable }
         else { node.verdict = node.inMain ? .cleanMerged : .clean }
         node.groupVerdict = children.reduce(node.verdict) { WorktreeVerdict.worst($0, $1.groupVerdict) }
-        if children.isEmpty, removalBlocker(node.verdict) == nil {
+        if pinInventory, children.isEmpty, removalBlocker(node.verdict) == nil {
             node.trashInventory = trashInventory(e.path, linkedWorktree: true)
         }
         return node
@@ -549,7 +554,8 @@ enum WorktreeCleanupCore {
     static let hiddenStatus = "S"
 
     static func changes(in wt: String, head: String, childPaths: [String], parentBranch: String?,
-                                ctx: RepoContext, retiredContainers: [String: WorktreeDirectoryID] = [:]) -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir]), WorktreeCleanupError> {
+                                ctx: RepoContext, retiredContainers: [String: WorktreeDirectoryID] = [:],
+                                classificationOnly: Bool = false) -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir]), WorktreeCleanupError> {
         guard canInspectStatus(wt) else {
             return .failure(.init(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git.")))
         }
@@ -573,6 +579,10 @@ enum WorktreeCleanupCore {
             let status = xy.trimmingCharacters(in: .whitespaces)
             if insideChild(path) || isEmptyContainer(path, status: status, root: wt, approved: retiredContainers) { continue }
             let isDir = path.hasSuffix("/")
+            if classificationOnly {
+                raw.append(RawEntry(path: path, status: status, isDir: isDir, xy: xy))
+                continue
+            }
             if status == "!!" && isDir && !holdsChild(path) { ignoredDirs.append(String(path.dropLast())) }
             if status == "!!" && isDir && (holdsChild(path) || !isGenerated(path, status: status, isDir: true)) {
                 raw += expandIgnoredDir(wt: wt, rel: String(path.dropLast()), childRels: childRels)
@@ -581,6 +591,10 @@ enum WorktreeCleanupCore {
             }
         }
 
+        if classificationOnly && !raw.isEmpty {
+            return .success((raw.map { WorktreeFileChange(path: $0.path, status: $0.status, kind: .unique, matchedRef: nil,
+                                                          added: 0, removed: 0, bytes: 0) }, []))
+        }
         // Every tracked path (for the markers emptying needs), and the tracked files hidden from git status by
         // skip-worktree or assume-unchanged: unique when they differ from HEAD.
         let ls = WorktreeGit.run(["ls-files", "-v", "-z"], cwd: wt, timeout: 300)
@@ -1349,6 +1363,13 @@ enum WorktreeCleanupCore {
 
     static func trashInventory(_ dir: String, linkedWorktree: Bool = false,
                                isCancelled: () -> Bool = { false }) -> TrashInventory? {
+        CleanupTiming.measure("inventory pinning") {
+            readTrashInventory(dir, linkedWorktree: linkedWorktree, isCancelled: isCancelled)
+        }
+    }
+
+    private static func readTrashInventory(_ dir: String, linkedWorktree: Bool,
+                                           isCancelled: () -> Bool) -> TrashInventory? {
         var root = stat()
         guard lstat(dir, &root) == 0, let id = WorktreeDirectoryID(root), realPath(dir) == dir else { return nil }
         let rootVersion = fileVersion(root)
@@ -1450,7 +1471,7 @@ enum WorktreeCleanupCore {
     ]
 
     /// Classifies folders for reversible moves to Trash, only in the main checkout.
-    static func regenerableDirs(wt: String, only target: String? = nil, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
+    static func regenerableDirs(wt: String, only target: String? = nil, pinInventory: Bool = true, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
         guard !isCancelled(), !overlapsArchives(wt), isRealDirectory(wt), realPath(wt) == wt else { return [] }
         let top = WorktreeGit.run(["rev-parse", "--show-toplevel"], cwd: wt)
         guard top.status == 0, top.out == wt + "\n", !isCancelled() else { return [] }
@@ -1535,8 +1556,9 @@ enum WorktreeCleanupCore {
             let path = wt + "/" + rel
             guard let markers = candidates[rel], markers.isSubset(of: clean),
                   !result.contains(where: { relative(path, to: $0.path) != nil }),
-                  let identity = WorktreeDirectoryID.read(path),
-                  let inventory = trashInventory(path, isCancelled: isCancelled),
+                  let identity = WorktreeDirectoryID.read(path) else { continue }
+            let inventory = pinInventory ? trashInventory(path, isCancelled: isCancelled) : nil
+            guard !pinInventory || inventory != nil,
                   realDirectoryChain(wt: wt, rel: rel), WorktreeDirectoryID.read(path) == identity else { continue }
             result.append(.init(path: path, kind: (rel as NSString).lastPathComponent, identity: identity, trashInventory: inventory))
         }
@@ -2052,13 +2074,21 @@ struct RepoContext {
     /// Commits recorded in branch reflogs: they outlive any worktree, so they are not lost with one.
     let branchReflogCommits: Set<String>
 
-    static func load(_ repoRoot: String) -> Result<RepoContext, WorktreeCleanupError> {
-        let root = WorktreeCleanupCore.realPath(repoRoot)
+    static func list(_ root: String) -> Result<[WorktreeListEntry], WorktreeCleanupError> {
         var list = WorktreeGit.run(["worktree", "list", "--porcelain", "-z"], cwd: root)
         var z = true
         if list.status != 0 { list = WorktreeGit.run(["worktree", "list", "--porcelain"], cwd: root); z = false }
         guard list.status == 0 else { return .failure(WorktreeCleanupError(message: firstErr(list.err, "git worktree list failed"))) }
-        let entries = parseList(list.out, nulSeparated: z)
+        return .success(parseList(list.out, nulSeparated: z))
+    }
+
+    static func load(_ repoRoot: String, listing: [WorktreeListEntry]? = nil) -> Result<RepoContext, WorktreeCleanupError> {
+        let root = WorktreeCleanupCore.realPath(repoRoot)
+        let entries: [WorktreeListEntry]
+        switch listing.map({ Result.success($0) }) ?? list(root) {
+        case .success(let listed): entries = listed
+        case .failure(let error): return .failure(error)
+        }
         guard let main = entries.first else { return .failure(WorktreeCleanupError(message: "no worktrees listed")) }
         let cd = WorktreeGit.run(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd: root)
         guard cd.status == 0, cd.out.hasPrefix("/"), cd.out.hasSuffix("\n") else {

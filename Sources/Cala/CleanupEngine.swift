@@ -120,7 +120,13 @@ final class CleanupEngine {
     private static let priority = Dictionary(uniqueKeysWithValues: CleanupSourceID.allCases.enumerated().map { ($1, $0) })
     private let sources: [CleanupSource]
     private let cache: CleanupMeasurementCache
-    private let measureSlots = DispatchSemaphore(value: CleanupLimits.parallelMeasures)
+    private let measureSlots = DispatchSemaphore(value: CleanupLimits.progressiveWorkers)
+    private let measurementQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = CleanupLimits.progressiveWorkers
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
     private let performLock = NSLock()
     var selectionEstimator: CleanupSelectionEstimator { cache.selectionEstimator }
 
@@ -132,7 +138,8 @@ final class CleanupEngine {
     func invalidateMeasurements() { cache.invalidate() }
 
     /// Emits cumulative rows in discovery order and passes earlier claims to subsequent sources.
-    func discoverAll(_ ctx: CleanupContext, onRows: ([CleanupRow]) -> Void) {
+    func discoverAll(_ ctx: CleanupContext, onBatch: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
+                     onRows: ([CleanupRow]) -> Void) {
         let pass = cache.startGeneration().current
         var context = ctx
         context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
@@ -152,6 +159,7 @@ final class CleanupEngine {
             } else {
                 candidates = matches
             }
+            var batch: [CleanupRow] = []
             for source in candidates {
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
                 var added = source.discover(context).filter { row in
@@ -184,11 +192,56 @@ final class CleanupEngine {
                     }
                 }
                 rows.append(contentsOf: added)
+                batch.append(contentsOf: added)
                 guard cache.isCurrent(pass) else { return }
                 cache.deliver(pass) { onRows(rows) }
             }
+            if !candidates.isEmpty { cache.deliver(pass) { onBatch?(category, batch) } }
         }
         if !context.isCancelled(), rows.isEmpty { cache.deliver(pass) { onRows([]) } }
+    }
+
+    /// Queues each discovery batch immediately. Cached sizes are visible while fresh work is queued.
+    func scanProgressively(_ ctx: CleanupContext, include: @escaping (CleanupRow) -> Bool,
+                           onBatch: @escaping (CleanupSourceID, [CleanupRow]) -> Void,
+                           onRow: @escaping (CleanupRow) -> Void) {
+        let pending = DispatchGroup()
+        discoverAll(ctx, onBatch: { category, rows in
+            let offers = rows.filter(include)
+            onBatch(category, offers.map { self.preview($0, ctx) })
+            for row in offers where row.estimate == nil {
+                pending.enter()
+                self.enqueueMeasurement(row, ctx) { measured in
+                    if let measured { onRow(measured) }
+                    pending.leave()
+                }
+            }
+        }) { _ in }
+        pending.wait()
+    }
+
+    func preview(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
+        guard row.estimate == nil else { return row }
+        var preview = row
+        preview.estimate = cache.estimate(for: measurementKey(row, ctx))
+        preview.isMeasuring = true
+        return preview
+    }
+
+    func enqueueMeasurement(_ row: CleanupRow, _ ctx: CleanupContext, onDone: @escaping (CleanupRow?) -> Void) {
+        let pass = row.discovery?.generation ?? cache.beginPass()
+        measurementQueue.addOperation {
+            var measured = row
+            measured.estimate = self.measure(row, ctx, during: pass, refresh: true)
+            measured.isMeasuring = false
+            var delivered = false
+            self.cache.deliver(pass) {
+                guard !ctx.isCancelled() else { return }
+                delivered = true
+                onDone(measured)
+            }
+            if !delivered { onDone(nil) }
+        }
     }
 
     /// Reports completed estimates through serialized callbacks on the measurement workers.
@@ -216,20 +269,26 @@ final class CleanupEngine {
         }
     }
 
-    private func measure(_ row: CleanupRow, _ ctx: CleanupContext, during pass: UUID) -> CleanupEstimate? {
-        if let estimate = row.estimate { return estimate }
-        let key = String(reflecting: [[ctx.home, row.id], row.paths.sorted(), row.measureRoots.sorted(),
-                                     row.measureExcluding.sorted()])
-        if let estimate = cache.estimate(for: key) { return estimate }
+    private func measurementKey(_ row: CleanupRow, _ ctx: CleanupContext) -> String {
+        String(reflecting: [[ctx.home, row.id], row.paths.sorted(), row.measureRoots.sorted(),
+                            row.measureExcluding.sorted()])
+    }
+
+    private func measure(_ row: CleanupRow, _ ctx: CleanupContext, during pass: UUID,
+                         refresh: Bool = false) -> CleanupEstimate? {
+        if let estimate = row.estimate, !row.isMeasuring { return estimate }
+        let key = measurementKey(row, ctx)
+        if !refresh, let estimate = cache.estimate(for: key) { return estimate }
         guard let source = source(for: row.source) else { return nil }
 
         measureSlots.wait()
         defer { measureSlots.signal() }
         guard !ctx.isCancelled(), cache.isCurrent(pass) else { return nil }
-        if let estimate = cache.estimate(for: key) { return estimate }
+        if !refresh, let estimate = cache.estimate(for: key) { return estimate }
         var context = self.context(for: row, in: ctx)
         context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
-        guard let estimate = source.measure(row, context), !ctx.isCancelled() else { return nil }
+        guard let estimate = CleanupTiming.measure("folder size", { source.measure(row, context) }),
+              !context.isCancelled() else { return nil }
         cache.store(estimate, for: key, during: pass)
         return estimate
     }
@@ -267,7 +326,7 @@ final class CleanupEngine {
             if ctx.isCancelled() {
                 return skipped(tx("The operation was canceled.", "Se canceló la operación."))
             }
-            guard row.isSelectable, row.operation != .none, let source = source(for: row.source) else {
+            guard !row.isMeasuring, row.isSelectable, row.operation != .none, let source = source(for: row.source) else {
                 return skipped(row.blockedReason ?? tx("The action is unavailable.", "La acción no está disponible."))
             }
             if let discovery = row.discovery, discovery.home != ctx.home || discovery.generation != approvedPass {
@@ -278,6 +337,7 @@ final class CleanupEngine {
                 return skipped(tx("The Xcode archives were kept.", "Se conservaron los archivos de Xcode."))
             }
             var context = self.context(for: row, in: ctx)
+            context.deferChecks = false
             context.runningApps = ctx.refreshRunningApps()
             if let reason = row.appBlockReason(context.runningApps) {
                 var execution = skipped(reason)
