@@ -136,4 +136,31 @@ final class DiskEstimateTests: XCTestCase {
         XCTAssertEqual(DiskEstimate.reclaimable(roots: [base.path + "/does-not-exist"]), 0)
         XCTAssertEqual(DiskEstimate.reclaimable(roots: []), 0)
     }
+
+    func testExcludingSkipsSubtree() throws {
+        let root = try dir("selection")
+        let kept = try dir("selection/keep")
+        let nested = try dir("selection/keep/nested")
+        let removable = root + "/remove.bin"
+        try writeFile(removable, size: fileSize)
+        try writeFile(nested + "/kept.bin", size: 3 * fileSize)
+
+        let excluding = DiskEstimate.reclaimable(roots: [root, nested], excluding: [kept + "/"],
+                                                 isCancelled: { false })
+        assertNear(excluding, allocated(removable))
+        XCTAssertGreaterThan(DiskEstimate.reclaimable(roots: [root]), excluding + Int64(fileSize))
+    }
+
+    func testCancellationStopsWalk() throws {
+        let root = try dir("cancel")
+        for n in 0..<16 { try writeFile(root + "/\(n)", size: 4096) }
+        XCTAssertGreaterThan(DiskEstimate.reclaimable(roots: [root]), 0)
+        var checks = 0
+        let estimate = DiskEstimate.reclaimable(roots: [root], excluding: []) {
+            checks += 1
+            return checks == 5
+        }
+        XCTAssertEqual(estimate, 0)
+        XCTAssertEqual(checks, 5)
+    }
 }

@@ -16,9 +16,24 @@ import Foundation
 enum DiskEstimate {
     /// Bytes freed if every path in `roots` (files or directories) were deleted together.
     static func reclaimable(roots: [String]) -> Int64 {
+        reclaimable(roots: roots, excluding: [], isCancelled: { false })
+    }
+
+    /// Skips excluded paths and returns zero when the walk is cancelled.
+    static func reclaimable(roots: [String], excluding: [String], isCancelled: () -> Bool) -> Int64 {
+        let excluded = Set(excluding.map(pathKey))
         var walker = Walker()
-        for root in roots { walker.walk(root) }
-        return walker.finish()
+        for root in roots {
+            guard !isCancelled() else { return 0 }
+            let key = pathKey(root)
+            guard !excluded.contains(where: { $0 == "/" || key == $0 || key.hasPrefix($0 + "/") }) else { continue }
+            guard walker.walk(root, excluding: excluded, isCancelled: isCancelled) else { return 0 }
+        }
+        return walker.finish(isCancelled: isCancelled)
+    }
+
+    private static func pathKey(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
     }
 
     // MARK: - Implementation
@@ -54,14 +69,19 @@ enum DiskEstimate {
         var clones: [UInt64: CloneTally] = [:]
         var total: Int64 = 0
 
-        mutating func walk(_ root: String) {
-            guard let cRoot = strdup(root) else { return }
+        mutating func walk(_ root: String, excluding: Set<String>, isCancelled: () -> Bool) -> Bool {
+            guard let cRoot = strdup(root) else { return true }
             defer { free(cRoot) }
             var argv: [UnsafeMutablePointer<CChar>?] = [cRoot, nil]
-            guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return }
+            guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return true }
             defer { fts_close(fts) }
             while let entry = fts_read(fts) {
+                guard !isCancelled() else { return false }
                 let info = Int32(entry.pointee.fts_info)
+                if !excluding.isEmpty, excluding.contains(DiskEstimate.pathKey(String(cString: entry.pointee.fts_path))) {
+                    if info == FTS_D { fts_set(fts, entry, FTS_SKIP) }
+                    continue
+                }
                 switch info {
                 case FTS_DP, FTS_DNR, FTS_ERR, FTS_NS, FTS_NSOK, FTS_DC:
                     // Post-order visit, unreadable, or cycle: nothing (more) to count.
@@ -80,6 +100,7 @@ enum DiskEstimate {
                     countOther(st)
                 }
             }
+            return true
         }
 
         private mutating func countOther(_ st: stat) {
@@ -92,7 +113,7 @@ enum DiskEstimate {
             let allocated = Int64(st.st_blocks) * 512
             if st.st_nlink > 1 {
                 var tally = links[key] ?? LinkTally(nlink: Int(st.st_nlink), paths: [], path: path, allocated: allocated)
-                tally.paths.insert(path)
+                tally.paths.insert(DiskEstimate.pathKey(path))
                 links[key] = tally
                 return
             }
@@ -120,11 +141,14 @@ enum DiskEstimate {
             total += max(0, attrs.privateSize)
         }
 
-        mutating func finish() -> Int64 {
+        mutating func finish(isCancelled: () -> Bool) -> Int64 {
+            guard !isCancelled() else { return 0 }
             for tally in links.values where tally.paths.count >= tally.nlink {
+                guard !isCancelled() else { return 0 }
                 countFile(path: tally.path, allocated: tally.allocated)
             }
             for tally in clones.values where tally.found >= Int(tally.refCount) {
+                guard !isCancelled() else { return 0 }
                 total += tally.allocated
             }
             return total

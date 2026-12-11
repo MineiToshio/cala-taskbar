@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Captures bounded process output, exit status, and launch or timeout state.
@@ -11,16 +12,12 @@ struct ToolOutput: Equatable {
 
 /// Runs a tool with explicit environment, working directory, and cancellation.
 protocol ToolRunning {
-    /// Runs the command with literal arguments and returns its bounded output.
     func run(_ c: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput
 }
 
 /// Resolves tools without invoking shell lookup or developer-tools installation prompts.
 protocol ToolLocating {
-    /// Returns the absolute path of an executable, if available.
     func executable(_ name: String) -> String?
-
-    /// Indicates whether developer tool shims can be used.
     var developerToolsInstalled: Bool { get }
 }
 
@@ -29,37 +26,337 @@ struct LoginEnvironment: Equatable {
     var path: [String]
     var variables: [String: String]
 
-    /// Reads the login environment with a three-second timeout and falls back to typical directories.
+    private static let marker = Data("__CALA_ENV__\0".utf8)
+    private static let keys = [
+        "PATH", "XDG_CACHE_HOME", "CARGO_HOME", "GRADLE_USER_HOME", "HF_HOME", "HF_HUB_CACHE",
+        "TORCH_HOME", "OLLAMA_MODELS", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANDROID_HOME",
+        "ANDROID_SDK_ROOT", "PNPM_HOME"
+    ]
+    private static let script = #"""
+        builtin printf '__CALA_ENV__\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0__CALA_ENV_END__' "$PATH" "$XDG_CACHE_HOME" "$CARGO_HOME" "$GRADLE_USER_HOME" "$HF_HOME" "$HF_HUB_CACHE" "$TORCH_HOME" "$OLLAMA_MODELS" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$ANDROID_HOME" "$ANDROID_SDK_ROOT" "$PNPM_HOME"
+        """#
+
+    private final class CacheEntry {
+        let environment: LoginEnvironment
+        let expires = ProcessInfo.processInfo.systemUptime + CleanupLimits.rescanAfter
+        init(_ environment: LoginEnvironment) { self.environment = environment }
+    }
+    private static let cache = NSCache<NSString, CacheEntry>()
+    private static let loadLock = NSLock()
+
+    /// Reads the login environment once per refresh interval, with a three-second command timeout.
     static func load(home: String, runner: ToolRunning) -> LoginEnvironment {
-        .init(path: [], variables: [:])
+        loadLock.lock()
+        defer { loadLock.unlock() }
+        let key = home as NSString
+        if let existing = cache.object(forKey: key), existing.expires > ProcessInfo.processInfo.systemUptime {
+            return existing.environment
+        }
+        let environment = read(home: home, runner: runner)
+        cache.setObject(CacheEntry(environment), forKey: key)
+        return environment
     }
 
-    /// Parses marked environment output while ignoring login banners.
-    static func parse(_ data: Data) -> [String: String]? { nil }
+    private static func read(home: String, runner: ToolRunning) -> LoginEnvironment {
+        let typical = ToolLocator.typicalDirectories(home: home)
+        let fallback = Self(path: typical, variables: [:])
+        let shell = accountShellName()
+        guard shell != "fish", let cwd = ToolProcess.makeWorkingDirectory() else { return fallback }
+        defer { try? FileManager.default.removeItem(atPath: cwd) }
+        let command = ToolCommand(executable: shell == "bash" ? "/bin/bash" : "/bin/zsh",
+                                  arguments: ["-lc", script], timeout: 3)
+        var base = ProcessInfo.processInfo.environment
+        base["HOME"] = home
+        let output = runner.run(command, environment: base, cwd: cwd, isCancelled: { false })
+        guard !output.launchFailed, !output.timedOut, output.status == 0,
+              var values = parse(Data(output.stdout.utf8)) else { return fallback }
+        let loginPath = (values.removeValue(forKey: "PATH") ?? "").split(separator: ":").map(String.init)
+        return Self(path: ToolLocator.absoluteDirectories(loginPath + typical), variables: values)
+    }
 
-    /// Combines the login values and base environment for tool commands.
-    func processEnvironment(base: [String: String]) -> [String: String] { [:] }
+    private static func accountShellName() -> String? {
+        var record = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        let size = max(4096, sysconf(_SC_GETPW_R_SIZE_MAX))
+        var buffer = [CChar](repeating: 0, count: size)
+        return buffer.withUnsafeMutableBufferPointer {
+            guard getpwuid_r(getuid(), &record, $0.baseAddress!, $0.count, &result) == 0,
+                  result != nil, let shell = record.pw_shell else { return nil }
+            return (String(cString: shell) as NSString).lastPathComponent
+        }
+    }
+
+    /// Reads a complete NUL-delimited frame, ignoring other shell output.
+    static func parse(_ data: Data) -> [String: String]? {
+        var from = data.startIndex
+        while let opening = data.range(of: marker, in: from..<data.endIndex) {
+            from = opening.upperBound
+            var fields: [String: String] = [:]
+            var cursor = from
+            for key in keys {
+                guard let end = data[cursor...].firstIndex(of: 0),
+                      let value = String(data: data[cursor..<end], encoding: .utf8) else { break }
+                fields[key] = value
+                cursor = data.index(after: end)
+            }
+            if fields.count == keys.count, data[cursor...].starts(with: "__CALA_ENV_END__".utf8) {
+                return fields.filter { $0.key == "PATH" || !$0.value.isEmpty }
+            }
+        }
+        return nil
+    }
+
+    func processEnvironment(base: [String: String]) -> [String: String] {
+        var result = base.merging(variables) { _, login in login }
+        let directories = ToolLocator.absoluteDirectories(path)
+        if !directories.isEmpty { result["PATH"] = directories.joined(separator: ":") }
+        return result
+    }
 }
 
 /// Searches login PATH order and then typical tool directories relative to the supplied home.
 struct ToolLocator: ToolLocating {
     let developerToolsInstalled: Bool
+    private let directories: [String]
 
-    /// Configures search paths and whether developer tool shims are eligible.
     init(environment: LoginEnvironment, home: String, developerToolsInstalled: Bool) {
         self.developerToolsInstalled = developerToolsInstalled
+        directories = Self.absoluteDirectories(environment.path + Self.typicalDirectories(home: home))
     }
 
-    /// Resolves a tool to an absolute path while skipping unavailable shims.
-    func executable(_ name: String) -> String? { nil }
+    func executable(_ name: String) -> String? {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.utf8.contains(0) else {
+            return nil
+        }
+        for directory in directories {
+            let path = directory + "/" + name
+            var info = stat()
+            guard stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, access(path, X_OK) == 0 else { continue }
+            if !developerToolsInstalled {
+                guard let resolved = realpath(path, nil) else { continue }
+                defer { free(resolved) }
+                guard directory.lowercased() != "/usr/bin",
+                      !String(cString: resolved).lowercased().hasPrefix("/usr/bin/") else { continue }
+            }
+            return path
+        }
+        return nil
+    }
+
+    fileprivate static func absoluteDirectories(_ paths: [String]) -> [String] {
+        var seen = Set<String>()
+        return paths.compactMap { path in
+            guard path.hasPrefix("/"), !path.utf8.contains(0), !path.contains(":"),
+                  !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+            let directory = "/" + path.split(separator: "/").joined(separator: "/")
+            return seen.insert(directory).inserted ? directory : nil
+        }
+    }
+
+    static let homebrewPrefixes = (arm: "/opt/homebrew", intel: "/usr/local")
+
+    fileprivate static func typicalDirectories(home: String) -> [String] {
+        let nodeVersions = home + "/.nvm/versions/node"
+        let versions = (try? FileManager.default.contentsOfDirectory(atPath: nodeVersions)) ?? []
+        let node = versions.filter { name in
+            guard name.range(of: #"^v[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil else {
+                return false
+            }
+            return FileManager.default.isExecutableFile(atPath: nodeVersions + "/" + name + "/bin/node")
+        }.max { $0.compare($1, options: .numeric) == .orderedAscending }
+
+        let (armBrew, intelBrew) = homebrewPrefixes
+        var directories = [armBrew + "/bin", armBrew + "/sbin", intelBrew + "/bin", intelBrew + "/go/bin"]
+        directories += [".local/bin", ".cargo/bin", ".bun/bin", ".volta/bin", "Library/pnpm",
+                        ".local/share/pnpm"].map { home + "/" + $0 }
+        if let node { directories.append(nodeVersions + "/" + node + "/bin") }
+        directories += [".local/share/mise/shims", ".asdf/shims", ".docker/bin", ".orbstack/bin",
+                        ".rd/bin"].map { home + "/" + $0 }
+        directories += ["/Applications/Docker.app/Contents/Resources/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        return absoluteDirectories(directories)
+    }
 }
 
 /// Runs commands in a process group with bounded output and group-wide cancellation.
 enum ToolProcess: ToolRunning {
     case live
 
-    /// Launches without shell interpretation and stops the process group on timeout or cancellation.
+    /// Makes an empty private cwd. The caller removes the returned directory after the command.
+    static func makeWorkingDirectory() -> String? {
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cala-tools-\(getuid())", isDirectory: true).path
+        guard mkdir(parent, 0o700) == 0 || errno == EEXIST else { return nil }
+        var info = stat()
+        guard lstat(parent, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == getuid(), (info.st_mode & 0o777) == 0o700 else { return nil }
+        var template = (parent + "/run-XXXXXX").utf8CString
+        return template.withUnsafeMutableBufferPointer {
+            mkdtemp($0.baseAddress!).map { String(cString: $0) }
+        }
+    }
+
+    /// Executes literal arguments and retains only the bounded head and/or tail of each stream.
     func run(_ c: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput {
-        .init(status: -1, stdout: "", stderr: "", timedOut: false, launchFailed: true)
+        let env = environment.merging(c.extraEnvironment) { _, extra in extra }
+        let argvStrings = [c.executable] + c.arguments
+        let envStrings = env.map { "\($0.key)=\($0.value)" }
+        guard c.executable.hasPrefix("/"), cwd.hasPrefix("/"), !cwd.utf8.contains(0),
+              c.timeout.isFinite, c.timeout >= 0,
+              !argvStrings.contains(where: { $0.utf8.contains(0) }),
+              !envStrings.contains(where: { $0.utf8.contains(0) }),
+              !env.keys.contains(where: { $0.isEmpty || $0.contains("=") }) else {
+            return Self.launchError(EINVAL)
+        }
+        if isCancelled() { return .init(status: 128 + SIGTERM, stdout: "", stderr: "", timedOut: false, launchFailed: false) }
+
+        let output = Pipe(), errors = Pipe()
+        let stdout = output.fileHandleForReading.fileDescriptor
+        let stderr = errors.fileHandleForReading.fileDescriptor
+        for fd in [stdout, stderr] {
+            guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return Self.launchError(errno) }
+        }
+
+        var actions: posix_spawn_file_actions_t?
+        let actionError = posix_spawn_file_actions_init(&actions)
+        guard actionError == 0 else { return Self.launchError(actionError) }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        var attributes: posix_spawnattr_t?
+        let attributeError = posix_spawnattr_init(&attributes)
+        guard attributeError == 0 else { return Self.launchError(attributeError) }
+        defer { posix_spawnattr_destroy(&attributes) }
+
+        let chdirError: Int32
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            chdirError = posix_spawn_file_actions_addchdir(&actions, cwd)
+        } else {
+            chdirError = posix_spawn_file_actions_addchdir_np(&actions, cwd)
+        }
+        #else
+        chdirError = posix_spawn_file_actions_addchdir_np(&actions, cwd)
+        #endif
+        let configuration = [
+            chdirError,
+            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0),
+            posix_spawn_file_actions_adddup2(&actions, output.fileHandleForWriting.fileDescriptor, STDOUT_FILENO),
+            posix_spawn_file_actions_adddup2(&actions, errors.fileHandleForWriting.fileDescriptor, STDERR_FILENO),
+            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)),
+            posix_spawnattr_setpgroup(&attributes, 0)
+        ]
+        if let error = configuration.first(where: { $0 != 0 }) { return Self.launchError(error) }
+
+        var argv = argvStrings.map { strdup($0) } + [nil]
+        var envp = envStrings.map { strdup($0) } + [nil]
+        defer {
+            argv.forEach { free($0) }
+            envp.forEach { free($0) }
+        }
+        guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { return Self.launchError(ENOMEM) }
+
+        var pid: pid_t = 0
+        let deadline = ProcessInfo.processInfo.systemUptime + c.timeout
+        let spawnError = posix_spawn(&pid, c.executable, &actions, &attributes, &argv, &envp)
+        guard spawnError == 0 else { return Self.launchError(spawnError) }
+        output.fileHandleForWriting.closeFile()
+        errors.fileHandleForWriting.closeFile()
+        return Self.collect(pid, stdout: stdout, stderr: stderr, deadline: deadline, isCancelled: isCancelled)
+    }
+
+    private static func collect(_ pid: pid_t, stdout: Int32, stderr: Int32, deadline: TimeInterval,
+                                isCancelled: () -> Bool) -> ToolOutput {
+        var output = Capture(headLimit: 256 * 1024), errors = Capture(headLimit: 0)
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var graceDeadline: TimeInterval?
+        var timedOut = false
+
+        while true {
+            output.drain(stdout, buffer: &buffer)
+            errors.drain(stderr, buffer: &buffer)
+            let now = ProcessInfo.processInfo.systemUptime
+            if let graceDeadline {
+                if now >= graceDeadline {
+                    kill(-pid, SIGKILL)
+                    reapInBackground(pid)
+                    return .init(status: 128 + SIGKILL, stdout: output.text, stderr: errors.text,
+                                 timedOut: timedOut, launchFailed: false)
+                }
+            } else {
+                // Check for completion without releasing the process-group ID while a signal may still be needed.
+                if output.finished, errors.finished {
+                    var info = siginfo_t()
+                    let checked = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+                    if checked == 0, info.si_pid == pid {
+                        var status: Int32 = 0
+                        var waited: pid_t
+                        repeat { waited = waitpid(pid, &status, 0) } while waited == -1 && errno == EINTR
+                        let signal = status & 0x7f
+                        let code = waited == pid ? (signal == 0 ? (status >> 8) & 0xff : 128 + signal) : -1
+                        return .init(status: code, stdout: output.text, stderr: errors.text,
+                                     timedOut: false, launchFailed: false)
+                    }
+                    if checked != 0, errno != EINTR {
+                        return .init(status: -1, stdout: output.text, stderr: errors.text,
+                                     timedOut: false, launchFailed: false)
+                    }
+                }
+
+                let cancelled = isCancelled()
+                if cancelled || now >= deadline {
+                    timedOut = !cancelled
+                    kill(-pid, SIGTERM)
+                    graceDeadline = now + 2
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+
+    private static func reapInBackground(_ pid: pid_t) {
+        DispatchQueue.global(qos: .utility).async {
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+        }
+    }
+
+    private static func launchError(_ code: Int32) -> ToolOutput {
+        .init(status: -1, stdout: "", stderr: String(cString: strerror(code)), timedOut: false, launchFailed: true)
+    }
+
+    private struct Capture {
+        let headLimit: Int
+        private let tailLimit = 64 * 1024
+        private var head = Data()
+        private var tail = Data()
+        private var truncated = false
+        private(set) var finished = false
+
+        var text: String {
+            var data = head
+            if truncated, headLimit > 0 { data.append(contentsOf: "\n…\n".utf8) }
+            data.append(tail)
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        mutating func drain(_ fd: Int32, buffer: inout [UInt8]) {
+            guard !finished else { return }
+            // Bound work per pass so a writer cannot prevent deadline or cancellation checks.
+            for _ in 0..<32 {
+                let count = Darwin.read(fd, &buffer, buffer.count)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else {
+                    finished = count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)
+                    return
+                }
+                let prefix = min(count, headLimit - head.count)
+                head.append(contentsOf: buffer[..<prefix])
+                let overflow = max(0, tail.count + count - prefix - tailLimit)
+                if overflow > 0 {
+                    tail.removeFirst(overflow)
+                    truncated = true
+                }
+                tail.append(contentsOf: buffer[prefix..<count])
+            }
+        }
     }
 }
