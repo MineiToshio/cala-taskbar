@@ -1,0 +1,446 @@
+import Foundation
+import XCTest
+@testable import Cala
+
+final class ToolCacheSourceTests: XCTestCase {
+    private var home: URL!
+    private var runner: FakeRunner!
+    private var source: ToolCacheSource!
+
+    override func setUpWithError() throws {
+        home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("cala-tool-cache-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        runner = FakeRunner()
+        source = ToolCacheSource(isAcceptableRoot: Self.fixtureRoot)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: home)
+    }
+
+    func testNoToolsNoRows() throws {
+        try directory(".cargo/registry/cache")
+        try directory("Library/Caches/CocoaPods")
+
+        XCTAssertTrue(source.discover(context()).isEmpty)
+        XCTAssertTrue(runner.calls.isEmpty)
+    }
+
+    func testNpmUsesReportedCacheAndOfficialCommand() throws {
+        let cache = try directory("custom/npm/_cacache")
+        runner.respond("npm", ["config", "get", "cache"], [.success(home.path + "/custom/npm\n")])
+        runner.respond("npm", ["cache", "clean", "--force"], [.success()])
+        let ctx = context(["npm"])
+
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertEqual(row.paths, [cache])
+        XCTAssertEqual(row.measureRoots, [cache])
+        XCTAssertEqual(source.measure(row, ctx)?.kind, .exact)
+        XCTAssertTrue(row.isRecommended)
+        assertCommand(row, "npm", ["cache", "clean", "--force"], timeout: 120)
+        XCTAssertEqual(source.perform(row, ctx), CleanupRunResult(rowID: row.id, done: true))
+        XCTAssertEqual(runner.calls.map(\.command.arguments), [
+            ["config", "get", "cache"], ["config", "get", "cache"], ["cache", "clean", "--force"]
+        ])
+        XCTAssertEqual(runner.calls.map(\.command.timeout), [10, 10, 120])
+        for call in runner.calls {
+            XCTAssertEqual(call.command.extraEnvironment, Self.fixedEnvironment)
+            XCTAssertEqual(call.environment["HOME"], home.path)
+            XCTAssertTrue(Self.fixedEnvironment.allSatisfy { call.environment[$0.key] == $0.value })
+            XCTAssertTrue(call.cwdWasEmpty)
+            XCTAssertEqual(call.cwdPermissions, 0o700)
+            XCTAssertNotEqual(call.cwd, home.path)
+        }
+    }
+
+    func testNpxBusyHashKept() throws {
+        let busyHash = try directory("npm/_npx/a13d/node_modules/pkg")
+        let otherHash = try directory("npm/_npx/f24e/node_modules/pkg")
+        let root = home.path + "/npm/_npx"
+        runner.respond("npm", ["config", "get", "cache"], [.success(home.path + "/npm\n")])
+        var busy = [busyHash, root + "-other/unrelated"]
+        var emptied: [String] = []
+        var kept: [String] = []
+        source = ToolCacheSource(isAcceptableRoot: Self.fixtureRoot, emptyContents: { roots, keep, _ in
+            emptied = roots
+            kept = keep
+            return []
+        })
+        let ctx = context(["npm", "npx"], busy: { busy })
+
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertEqual(row.id, "toolCaches:npx")
+        XCTAssertEqual(row.measureExcluding, [root + "/a13d"])
+        XCTAssertEqual(row.operation, .emptyContents(roots: [root], keep: [root + "/a13d"]))
+        XCTAssertTrue(row.isRecommended)
+
+        busy = [otherHash]
+        XCTAssertTrue(source.perform(row, ctx).done)
+        XCTAssertEqual(emptied, [root])
+        XCTAssertEqual(kept, [root + "/f24e"])
+    }
+
+    func testToolReportingHomeRootOrAncestorIsRejected() throws {
+        try directory("_cacache")
+        for path in [home.path, home.deletingLastPathComponent().path, "/", "~", home.path + "/.."] {
+            runner.respond("npm", ["config", "get", "cache"], [.success(path + "\n")])
+            XCTAssertTrue(source.discover(context(["npm"])).isEmpty, path)
+        }
+    }
+
+    func testTimedOutQueryHidesRowAndReturns() throws {
+        try directory("npm/_cacache")
+        let uvPath = try directory("uv")
+        let ctx = context(["npm", "uv"])
+        runner.respond("npm", ["config", "get", "cache"], [
+            .init(status: 0, stdout: home.path + "/npm", stderr: "", timedOut: true, launchFailed: false)
+        ])
+        runner.respond("uv", ["cache", "dir"], [.success(uvPath + "\n")])
+
+        XCTAssertEqual(source.discover(ctx).map(\.id), ["toolCaches:uv"])
+        XCTAssertEqual(runner.calls.first { $0.command.executable == FakeLocator.path("npm") }?.command.timeout, 10)
+    }
+
+    func testPipCacheDisabledHidden() throws {
+        let path = try directory("pip")
+        let message = "ERROR: pip cache commands can not function since cache is disabled."
+        runner.respond("pip3", ["cache", "dir"], [
+            .failure(message), .init(status: 0, stdout: path, stderr: message, timedOut: false, launchFailed: false)
+        ])
+        runner.respond("pip", ["cache", "dir"], [.success(path)])
+        let ctx = context(["pip3", "pip"])
+
+        XCTAssertTrue(source.discover(ctx).isEmpty)
+        XCTAssertTrue(source.discover(ctx).isEmpty)
+        XCTAssertEqual(runner.calls.map(\.command.executable), [FakeLocator.path("pip3"), FakeLocator.path("pip3")])
+    }
+
+    func testYarnClassicVsBerry() throws {
+        let classic = try directory("yarn-classic")
+        let berry = try directory("yarn-berry")
+        let ctx = context(["yarn"])
+        runner.respond("yarn", ["--version"], [.success("1.22.22\n"), .success("4.5.1\n")])
+        runner.respond("yarn", ["cache", "dir"], [.success(classic + "\n")])
+        runner.respond("yarn", ["config", "get", "cacheFolder"], [.success(berry + "\n")])
+
+        let classicRow = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertEqual(classicRow.paths, [classic])
+        assertCommand(classicRow, "yarn", ["cache", "clean"], timeout: 300)
+        XCTAssertEqual(source.measure(classicRow, ctx)?.kind, .upTo)
+        let berryRow = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertEqual(berryRow.paths, [berry])
+        assertCommand(berryRow, "yarn", ["cache", "clean", "--mirror"], timeout: 300)
+        XCTAssertEqual(source.measure(berryRow, ctx)?.kind, .upTo)
+        XCTAssertEqual(runner.calls.map(\.command.arguments), [
+            ["--version"], ["cache", "dir"], ["--version"], ["config", "get", "cacheFolder"]
+        ])
+    }
+
+    func testBrewDryRunParsed() throws {
+        let path = try directory("brew")
+        runner.respond("brew", ["--cache"], [.success(path + "\n")])
+        runner.respond("brew", ["cleanup", "-n", "-s"], [
+            .success("Would remove: object\n==> This operation would free approximately 512KB of disk space.\n"),
+            .success("==> This operation would free approximately 1.25 MB of disk space.\n"),
+            .init(status: 0, stdout: "", stderr: "This operation would free approximately 2.5GB of disk space.", timedOut: false, launchFailed: false),
+            .failure("unavailable")
+        ])
+        let ctx = context(["brew"])
+
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertEqual(row.paths, [path])
+        assertCommand(row, "brew", ["cleanup", "-s"], timeout: 900)
+        for bytes: Int64 in [524_288, 1_310_720, 2_684_354_560] {
+            XCTAssertEqual(source.measure(row, ctx), .init(bytes: bytes, kind: .reported))
+        }
+        XCTAssertEqual(source.measure(row, ctx)?.kind, .upTo)
+        XCTAssertEqual(runner.calls.map(\.command.timeout), [10, 60, 60, 60, 60])
+    }
+
+    func testGoModcacheNotRecommended() throws {
+        let build = try directory("go-build")
+        let modules = try directory("go modules")
+        runner.respond("go", ["env", "GOCACHE", "GOMODCACHE"], [.success("\(build)\n\(modules)\n")])
+        let ctx = context(["go"])
+        let rows = source.discover(ctx)
+
+        let buildRow = try XCTUnwrap(rows.first { $0.id == "toolCaches:go-build" })
+        let modRow = try XCTUnwrap(rows.first { $0.id == "toolCaches:go-mod" })
+        XCTAssertEqual(buildRow.paths, [build])
+        XCTAssertEqual(modRow.paths, [modules])
+        XCTAssertTrue(buildRow.isRecommended)
+        XCTAssertEqual(modRow.safety, .safe)
+        XCTAssertTrue(modRow.isSelectable)
+        XCTAssertFalse(modRow.isRecommended)
+        assertCommand(buildRow, "go", ["clean", "-cache"], timeout: 300)
+        assertCommand(modRow, "go", ["clean", "-modcache"], timeout: 300)
+        XCTAssertEqual(source.measure(modRow, ctx)?.kind, .exact)
+        XCTAssertEqual(runner.calls.count, 1)
+    }
+
+    func testMavenReviewNeverAuto() throws {
+        let path = try directory("maven & cache")
+        try directory(".m2/repository")
+        try writeSettings("${user.home}/maven &amp; cache")
+
+        let row = try XCTUnwrap(source.discover(context()).only)
+        XCTAssertEqual(row.paths, [path])
+        XCTAssertEqual(row.operation, .emptyContents(roots: [path], keep: []))
+        XCTAssertEqual(row.safety, .review)
+        XCTAssertTrue(row.isSelectable)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertTrue(row.warning?.contains("mvn install") == true)
+        XCTAssertTrue(runner.calls.isEmpty)
+    }
+
+    func testGradleBusyBlocks() throws {
+        let path = try directory("gradle home/caches")
+        var busy = [path + "-other/daemon.lock"]
+        let ctx = context(variables: ["GRADLE_USER_HOME": home.path + "/gradle home"], busy: { busy })
+        let initial = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertTrue(initial.isRecommended)
+        XCTAssertEqual(initial.operation, .emptyContents(roots: [path], keep: []))
+
+        busy = [path + "/daemon.lock"]
+        let active = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertFalse(active.isSelectable)
+        XCTAssertNotNil(active.blockedReason)
+        XCTAssertFalse(source.perform(initial, ctx).done)
+        XCTAssertTrue(runner.calls.isEmpty)
+    }
+
+    func testCargoOnlyRegistryCacheAndSrc() throws {
+        let cache = try directory("cargo home/registry/cache")
+        let src = try directory("cargo home/registry/src")
+        let cargoHome = home.appendingPathComponent("cargo home")
+        try directory("cargo home/bin")
+        try directory("cargo home/registry/index")
+        try Data("test fixture".utf8).write(to: cargoHome.appendingPathComponent("credentials.toml"))
+        try Data("test fixture".utf8).write(to: cargoHome.appendingPathComponent("config.toml"))
+
+        let row = try XCTUnwrap(source.discover(context(["cargo"], variables: ["CARGO_HOME": cargoHome.path])).only)
+        XCTAssertEqual(row.paths, [cache, src])
+        XCTAssertEqual(row.measureRoots, [cache, src])
+        XCTAssertEqual(row.operation, .emptyContents(roots: [cache, src], keep: []))
+        XCTAssertTrue(row.isRecommended)
+        XCTAssertTrue(runner.calls.isEmpty)
+    }
+
+    func testCachePathWithSpacesAndNFDAccents() throws {
+        let path = try directory("Cache café con espacios".decomposedStringWithCanonicalMapping)
+        runner.respond("bun", ["pm", "cache"], [.success(path + "\n")])
+
+        let row = try XCTUnwrap(source.discover(context(["bun"])).only)
+        XCTAssertEqual(Array(row.paths[0].utf8), Array(path.utf8))
+        assertCommand(row, "bun", ["pm", "cache", "rm"], timeout: 120)
+    }
+
+    func testZeroBytesNotSelectable() throws {
+        let path = try directory("empty")
+        runner.respond("brew", ["--cache"], [.success(path)])
+        runner.respond("brew", ["cleanup", "-n", "-s"], [.success("This operation would free approximately 0B.")])
+        let ctx = context(["brew"])
+
+        var row = try XCTUnwrap(source.discover(ctx).only)
+        row.estimate = try XCTUnwrap(source.measure(row, ctx))
+        XCTAssertEqual(row.estimate, .init(bytes: 0, kind: .reported))
+        XCTAssertFalse(row.isSelectable)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertEqual(runner.calls.count, 2)
+    }
+
+    func testOtherVolumeIsShowOnly() throws {
+        let path = try directory("npm/_cacache")
+        let npmRoot = home.path + "/npm"
+        runner.respond("npm", ["config", "get", "cache"], [.success(npmRoot)])
+        let ctx = context(["npm"], sameVolume: { $0 != npmRoot })
+
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertEqual(row.paths, [path])
+        XCTAssertEqual(row.safety, .showOnly)
+        XCTAssertEqual(row.operation, .none)
+        XCTAssertFalse(row.isSelectable)
+        XCTAssertFalse(row.autoMarkable)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertEqual(runner.calls.count, 1)
+    }
+
+    func testUsrBinPip3IgnoredWithoutDeveloperTools() throws {
+        let path = try directory("pip")
+        runner.respond("pip", ["cache", "dir"], [.success(path)])
+        let shim = ["pip3": "/usr/bin/pip3"]
+        let ctx = context(overrides: shim)
+
+        XCTAssertTrue(source.discover(ctx).isEmpty)
+        XCTAssertTrue(runner.calls.isEmpty)
+        let row = try XCTUnwrap(source.discover(context(["pip"], overrides: shim)).only)
+        XCTAssertEqual(runner.calls.map(\.command.executable), [FakeLocator.path("pip")])
+        assertCommand(row, "pip", ["cache", "purge"], timeout: 120)
+    }
+
+    func testPerformRediscoversAndRefusesChangedRow() throws {
+        try directory("old/_cacache")
+        try directory("new/_cacache")
+        runner.respond("npm", ["config", "get", "cache"], [.success(home.path + "/old"), .success(home.path + "/new")])
+        let ctx = context(["npm"])
+
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertFalse(result.problems.isEmpty)
+        XCTAssertEqual(runner.calls.map(\.command.arguments), [["config", "get", "cache"], ["config", "get", "cache"]])
+    }
+
+    func testPnpmUVAndCocoaPodsOperations() throws {
+        let pnpm = try directory("pnpm/store")
+        let uv = try directory("uv")
+        let pods = try directory("Library/Caches/CocoaPods")
+        runner.respond("pnpm", ["store", "path"], [.success(pnpm)])
+        runner.respond("uv", ["cache", "dir"], [.success(uv)])
+        let ctx = context(["pnpm", "uv", "pod"])
+
+        let rows = source.discover(ctx)
+        XCTAssertEqual(rows.map(\.paths), [[pnpm], [uv], [pods]])
+        assertCommand(rows[0], "pnpm", ["store", "prune"], timeout: 600)
+        assertCommand(rows[1], "uv", ["cache", "prune"], timeout: 300)
+        assertCommand(rows[2], "pod", ["cache", "clean", "--all"], timeout: 120)
+        XCTAssertEqual(rows.map { source.measure($0, ctx)?.kind }, [.upTo, .upTo, .exact])
+        XCTAssertTrue(rows.allSatisfy(\.isRecommended))
+    }
+
+    func testMavenCannotEmptyItsSettingsDirectory() throws {
+        try writeSettings("${user.home}/.m2")
+        XCTAssertTrue(source.discover(context()).isEmpty)
+    }
+
+    func testUnknownBusyPathsBlockDirectActions() throws {
+        try directory(".cargo/registry/cache")
+        let ctx = context(["cargo"], busy: { nil })
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertNotNil(row.blockedReason)
+        XCTAssertFalse(row.isSelectable)
+        XCTAssertFalse(source.perform(row, ctx).done)
+    }
+
+    func testFailedCleanupReportsFirstStderrLine() throws {
+        let path = try directory("bun")
+        runner.respond("bun", ["pm", "cache"], [.success(path)])
+        runner.respond("bun", ["pm", "cache", "rm"], [.failure("Cache is locked\nAdditional detail\n")])
+        let ctx = context(["bun"])
+        let row = try XCTUnwrap(source.discover(ctx).only)
+
+        XCTAssertEqual(source.perform(row, ctx), .init(rowID: row.id, done: false, problems: ["bun: Cache is locked"]))
+    }
+
+    private func context(
+        _ tools: [String] = [], overrides: [String: String] = [:], variables: [String: String] = [:],
+        busy: @escaping () -> [String]? = { [] }, sameVolume: @escaping (String) -> Bool = { _ in true }
+    ) -> CleanupContext {
+        .init(home: home.path, environment: .init(path: [], variables: variables),
+              tools: FakeLocator(tools: tools, overrides: overrides), runner: runner, runningApps: [], ownBundleID: nil,
+              busyPaths: busy, projects: [], now: Date(), isCancelled: { false }, sameVolumeAsHome: sameVolume)
+    }
+
+    @discardableResult
+    private func directory(_ relative: String) throws -> String {
+        let url = home.appendingPathComponent(relative, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url.path
+    }
+
+    private func writeSettings(_ repository: String) throws {
+        try directory(".m2")
+        let xml = """
+        <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+          <localRepository>\(repository)</localRepository>
+        </settings>
+        """
+        try Data(xml.utf8).write(to: home.appendingPathComponent(".m2/settings.xml"))
+    }
+
+    private static func fixtureRoot(_ path: String, _ home: String) -> Bool {
+        // Wave 0 stubs reject every root. Model only the filesystem in the test fixture.
+        guard path.hasPrefix(home + "/"), let attributes = try? FileManager.default.attributesOfItem(atPath: path) else { return false }
+        return attributes[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    private func assertCommand(
+        _ row: CleanupRow, _ tool: String, _ arguments: [String], timeout: TimeInterval,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(row.operation, .commands([.init(executable: FakeLocator.path(tool), arguments: arguments,
+                                                       timeout: timeout, extraEnvironment: Self.fixedEnvironment)]), file: file, line: line)
+    }
+
+    private static let fixedEnvironment = [
+        "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1", "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+        "COREPACK_ENABLE_NETWORK": "0", "npm_config_update_notifier": "false", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "PIP_NO_INPUT": "1", "NO_COLOR": "1", "TERM": "dumb", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"
+    ]
+}
+
+private struct FakeLocator: ToolLocating {
+    let tools: [String]
+    let overrides: [String: String]
+    let developerToolsInstalled = false
+
+    static func path(_ name: String) -> String { "/fake-tools/\(name)" }
+
+    func executable(_ name: String) -> String? {
+        overrides[name] ?? (tools.contains(name) ? Self.path(name) : nil)
+    }
+}
+
+private final class FakeRunner: ToolRunning {
+    struct Call {
+        let command: ToolCommand
+        let environment: [String: String]
+        let cwd: String
+        let cwdWasEmpty: Bool
+        let cwdPermissions: Int?
+    }
+
+    private struct Key: Hashable {
+        let executable: String
+        let arguments: [String]
+    }
+
+    private let lock = NSLock()
+    private var responses: [Key: [ToolOutput]] = [:]
+    private var history: [Call] = []
+
+    var calls: [Call] { lock.withLock { history } }
+
+    func respond(_ tool: String, _ arguments: [String], _ outputs: [ToolOutput]) {
+        lock.withLock { responses[Key(executable: FakeLocator.path(tool), arguments: arguments)] = outputs }
+    }
+
+    func run(_ command: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput {
+        let files = try? FileManager.default.contentsOfDirectory(atPath: cwd)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: cwd)
+        return lock.withLock {
+            history.append(.init(command: command, environment: environment, cwd: cwd, cwdWasEmpty: files?.isEmpty == true,
+                                 cwdPermissions: attributes?[.posixPermissions] as? Int))
+            let key = Key(executable: command.executable, arguments: command.arguments)
+            guard let output = responses[key]?.first else { return .failure("Unexpected command") }
+            if let count = responses[key]?.count, count > 1 { responses[key]?.removeFirst() }
+            return output
+        }
+    }
+}
+
+private extension ToolOutput {
+    static func success(_ stdout: String = "") -> ToolOutput {
+        .init(status: 0, stdout: stdout, stderr: "", timedOut: false, launchFailed: false)
+    }
+
+    static func failure(_ stderr: String) -> ToolOutput {
+        .init(status: 1, stdout: "", stderr: stderr, timedOut: false, launchFailed: false)
+    }
+}
+
+private extension Array {
+    var only: Element? { count == 1 ? first : nil }
+}
