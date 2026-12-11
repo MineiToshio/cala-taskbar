@@ -114,6 +114,28 @@ struct WorktreeRegenerableDir: Equatable {
     /// The install marker (node_modules) deleted first when the folder cannot be moved aside before deleting it, so a
     /// half-deleted folder is never taken for a complete install.
     var marker: String? = nil
+    var identity: WorktreeDirectoryID?
+}
+
+/// Include birth time so a stale registration also rejects a recycled inode.
+struct WorktreeDirectoryID: Equatable, Codable {
+    let device: dev_t
+    let inode: ino_t
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+
+    init?(_ st: stat) {
+        guard st.st_mode & S_IFMT == S_IFDIR else { return nil }
+        device = st.st_dev
+        inode = st.st_ino
+        birthSeconds = st.st_birthtimespec.tv_sec
+        birthNanoseconds = st.st_birthtimespec.tv_nsec
+    }
+
+    static func read(_ path: String) -> Self? {
+        var st = stat()
+        return lstat(path, &st) == 0 ? Self(st) : nil
+    }
 }
 
 struct WorktreePrunable: Equatable {
@@ -149,14 +171,7 @@ struct WorktreeCleanupError: LocalizedError {
 
 enum WorktreeGit {
     /// `/usr/bin/git` is a shim that pops up the "install developer tools" dialog when they are missing.
-    static let available: Bool = {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["-p"]
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
-    }()
+    static let available = runProcess("/usr/bin/xcode-select", ["-p"], cwd: nil, env: nil, timeout: 3).status == 0
 
     static func run(_ args: [String], cwd: String?, timeout: TimeInterval = 120,
                     input: Data? = nil, extraEnv: [String: String] = [:]) -> (status: Int32, out: String, err: String) {
@@ -166,53 +181,118 @@ enum WorktreeGit {
 
     /// `extraEnv` is set after the inherited GIT_* variables are cleared (a temporary GIT_INDEX_FILE, say).
     static func runData(_ args: [String], cwd: String?, timeout: TimeInterval = 120,
-                        input: Data? = nil, extraEnv: [String: String] = [:]) -> (status: Int32, out: Data, err: String) {
+                        input: Data? = nil, extraEnv: [String: String] = [:], files: [Int32] = []) -> (status: Int32, out: Data, err: String) {
         guard available else { return (-1, Data(), "git not available") }
         var env = ProcessInfo.processInfo.environment
         for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"] { env[key] = nil }
         env["GIT_TERMINAL_PROMPT"] = "0"; env["GIT_OPTIONAL_LOCKS"] = "0"; env["LC_ALL"] = "C"
         for (k, v) in extraEnv { env[k] = v }
-        return runProcess("/usr/bin/git", args, cwd: cwd, env: env, timeout: timeout, input: input)
+        return runProcess("/usr/bin/git", args, cwd: cwd, env: env, timeout: timeout, input: input, files: files)
     }
 
+    static let snapshotFDBase: Int32 = 3
+
     static func runProcess(_ exe: String, _ args: [String], cwd: String?, env: [String: String]?,
-                           timeout: TimeInterval, input: Data? = nil) -> (status: Int32, out: Data, err: String) {
-        let p = Process(), o = Pipe(), e = Pipe()
-        p.executableURL = URL(fileURLWithPath: exe)
-        p.arguments = args
-        if let env { p.environment = env }
-        if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
-        p.standardOutput = o; p.standardError = e
-        let inPipe = input.map { _ in Pipe() }
-        p.standardInput = inPipe ?? FileHandle.nullDevice
-        do { try p.run() } catch { return (-1, Data(), "could not run \(exe): \(error.localizedDescription)") }
-        var outData = Data(), errData = Data()
-        let group = DispatchGroup()
-        group.enter(); DispatchQueue.global().async { outData = o.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        group.enter(); DispatchQueue.global().async { errData = e.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        if let input, let inPipe {
-            DispatchQueue.global().async {
-                try? inPipe.fileHandleForWriting.write(contentsOf: input)
-                try? inPipe.fileHandleForWriting.close()
+                           timeout: TimeInterval, input: Data? = nil, files: [Int32] = []) -> (status: Int32, out: Data, err: String) {
+        func failure(_ message: String) -> (Int32, Data, String) { (-1, Data(), message) }
+        let arguments = [exe] + args
+        let environment = (env ?? ProcessInfo.processInfo.environment).map { "\($0.key)=\($0.value)" }
+        guard timeout.isFinite, timeout >= 0, !(arguments + environment + [cwd ?? ""]).contains(where: { $0.utf8.contains(0) })
+        else { return failure("invalid process arguments") }
+        let output = Pipe(), errors = Pipe()
+        let streams = [output, errors]
+        let reads = streams.map { $0.fileHandleForReading.fileDescriptor }
+        for fd in reads where fcntl(fd, F_SETFL, O_NONBLOCK) == -1 { return failure(String(cString: strerror(errno))) }
+
+        var actions: posix_spawn_file_actions_t?, attr: posix_spawnattr_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return failure("spawn actions failed") }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        guard posix_spawnattr_init(&attr) == 0 else { return failure("spawn attributes failed") }
+        defer { posix_spawnattr_destroy(&attr) }
+        // An anonymous file cannot block the caller if Git stops consuming stdin.
+        let source = input == nil ? nil : tmpfile()
+        defer { if let source { fclose(source) } }
+        if let input {
+            guard let source, input.withUnsafeBytes({ fwrite($0.baseAddress, 1, $0.count, source) }) == input.count,
+                  fflush(source) == 0, fseek(source, 0, SEEK_SET) == 0,
+                  posix_spawn_file_actions_adddup2(&actions, fileno(source), STDIN_FILENO) == 0 else { return failure("could not prepare stdin") }
+        } else if posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0 {
+            return failure("could not prepare stdin")
+        }
+        if let cwd {
+            let code: Int32
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) { code = posix_spawn_file_actions_addchdir(&actions, cwd) }
+            else { code = posix_spawn_file_actions_addchdir_np(&actions, cwd) }
+            #else
+            code = posix_spawn_file_actions_addchdir_np(&actions, cwd)
+            #endif
+            guard code == 0 else { return failure(String(cString: strerror(code))) }
+        }
+        guard posix_spawn_file_actions_adddup2(&actions, output.fileHandleForWriting.fileDescriptor, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&actions, errors.fileHandleForWriting.fileDescriptor, STDERR_FILENO) == 0,
+              posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
+              posix_spawnattr_setpgroup(&attr, 0) == 0 else { return failure("could not configure process group") }
+        // Snapshot input files live above the range reserved for the child's /dev/fd arguments.
+        // dup2 grants the child access only to the exact open inodes inspected by the caller.
+        for (i, fd) in files.enumerated() {
+            guard fd >= snapshotFDBase + Int32(files.count),
+                  posix_spawn_file_actions_adddup2(&actions, fd, snapshotFDBase + Int32(i)) == 0 else {
+                return failure("could not pass snapshot file")
             }
         }
-        var timedOut = false
-        let killer = DispatchWorkItem { if p.isRunning { timedOut = true; p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-        p.waitUntilExit(); group.wait(); killer.cancel()
-        var err = String(decoding: errData, as: UTF8.self)
-        if timedOut { err = "timed out. " + err }
-        let status = p.terminationReason == .exit ? p.terminationStatus : max(1, p.terminationStatus)
-        return (status, outData, err)
+        var argv = arguments.map { strdup($0) } + [nil], envp = environment.map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
+        guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { return failure("out of memory") }
+        var pid: pid_t = 0
+        let clock = ProcessInfo.processInfo
+        let deadline = clock.systemUptime + timeout
+        let code = posix_spawn(&pid, exe, &actions, &attr, &argv, &envp)
+        guard code == 0 else { return failure(String(cString: strerror(code))) }
+        for stream in streams { stream.fileHandleForWriting.closeFile() }
+        var fds = reads.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
+        var data = [Data(), Data()], buffer = [UInt8](repeating: 0, count: 65536)
+        var problem = "timed out"
+        while clock.systemUptime < deadline {
+            var failed = false
+            for i in fds.indices where fds[i].fd >= 0 {
+                // Bound each pass even if one pipe is continuously writable.
+                let n = read(fds[i].fd, &buffer, buffer.count)
+                if n > 0 {
+                    guard data[i].count + n <= 64 * 1024 * 1024 else { failed = true; problem = "excessive Git output"; break }
+                    data[i].append(contentsOf: buffer[..<n])
+                } else if n == 0 { fds[i].fd = -1 }
+                else if errno != EAGAIN && errno != EINTR { failed = true; problem = "failed to read Git output"; break }
+            }
+            if failed { break }
+            if fds.allSatisfy({ $0.fd < 0 }) {
+                var status: Int32 = 0
+                let child = waitpid(pid, &status, WNOHANG)
+                if child == pid {
+                    let signal = status & 0x7f
+                    return (signal == 0 ? (status >> 8) & 0xff : 128 + signal, data[0], String(decoding: data[1], as: UTF8.self))
+                }
+                if child < 0 && errno != EINTR { return failure("could not wait for process") }
+                usleep(1000)
+            } else { _ = poll(&fds, nfds_t(fds.count), 10) }
+        }
+        // Keep the leader unreaped until the group has been signalled, even if a descendant owns the last pipe.
+        kill(-pid, SIGTERM)
+        usleep(50_000)
+        kill(-pid, SIGKILL)
+        let leader = pid
+        DispatchQueue.global(qos: .utility).async {
+            var status: Int32 = 0
+            while waitpid(leader, &status, 0) < 0 && errno == EINTR {}
+        }
+        return failure(problem)
     }
 }
 
 // MARK: - Core
 
 enum WorktreeCleanupCore {
-    /// Lane configuration: files each parallel lane rewrites (ports, server env). Losing them loses nothing.
-    static let laneConfigPaths: [String] = [".claude/launch.json", "e2e/server-env.json"]
     /// Reason of the lock Cala puts on a copy it moves to the Trash. Only a lock with exactly this reason is ever
     /// lifted by Cala: when the folder is back in its place, or when the user cleans the entry after emptying the Trash.
     static let trashLockReason = "Cala: en la Papelera"
@@ -252,7 +332,7 @@ enum WorktreeCleanupCore {
     // MARK: Scan
 
     /// `busyDirs`: folders and files in use (working folders and open files of running processes); nil when they
-    /// could not be listed. A full scan first deletes what an interrupted emptying left in Cala's staging folders.
+    /// could not be listed. Recovery of registered staging entries requires a known usage list.
     static func scan(repoRoot: String, busyDirs: [String]?) -> WorktreeRepoScan {
         scan(repoRoot: repoRoot, busyDirs: busyDirs, only: nil)
     }
@@ -267,7 +347,7 @@ enum WorktreeCleanupCore {
         }
         var stagingLeft: [String] = []
         if only == nil {
-            stagingLeft = clearStaging(commonDir: ctx.commonDir)
+            stagingLeft = clearStaging(commonDir: ctx.commonDir, busyDirs: busyDirs)
             // A copy put back from the Trash is in its place again: Cala's lock has done its job. Only that copy: a
             // folder or a symlink someone put at the same path does not count.
             let restored = ctx.entries.dropFirst().filter { $0.locked && $0.lockReason == trashLockReason && isRestoredCopy($0, ctx: ctx) }
@@ -460,6 +540,20 @@ enum WorktreeCleanupCore {
             guard !known.contains(path), !insideChild(path), pathExists(wt + "/" + path) else { continue }
             hiddenCandidates.append(path)
         }
+        // A clean filter can hide local edits entirely from status (for example notebook outputs).
+        if !tracked.isEmpty {
+            let attrs = WorktreeGit.run(["check-attr", "-z", "--stdin", "filter"], cwd: wt,
+                                        input: Data(tracked.map { $0 + "\0" }.joined().utf8))
+            let fields = attrs.out.split(separator: "\0", omittingEmptySubsequences: false)
+            guard attrs.status == 0, fields.count == tracked.count * 3 + 1 else {
+                return .failure(.init(message: "No se pudieron revisar los filtros de Git."))
+            }
+            for i in stride(from: 0, to: fields.count - 1, by: 3) where fields[i + 2] != "unspecified" && fields[i + 2] != "unset" {
+                let path = String(fields[i])
+                if !known.contains(path) && !insideChild(path) && pathExists(wt + "/" + path) { hiddenCandidates.append(path) }
+            }
+        }
+        hiddenCandidates = Array(Set(hiddenCandidates))
         raw += hiddenChanges(wt: wt, head: head, candidates: hiddenCandidates).map { RawEntry(path: $0, status: hiddenStatus, isDir: false) }
 
         // node_modules folders, inspected once each: an edit by hand after the install is work, not output.
@@ -493,8 +587,8 @@ enum WorktreeCleanupCore {
                 if let nm = nodeModulesRoot(r.path), nodeModulesInfo(nm).handEdited { kinds[i] = (.unique, nil); continue }
                 kinds[i] = (.generated, nil); continue
             }
+            if r.path == ".claude/launch.json" || r.path == "e2e/server-env.json" { kinds[i] = (.unique, nil); continue }
             if r.status == hiddenStatus || r.status.contains("U") { kinds[i] = (.unique, nil); continue }
-            if laneConfigPaths.contains(r.path) { kinds[i] = (.laneConfig, nil); continue }
             if r.isDir { kinds[i] = (.unique, nil); continue }
             if isLaneCandidate(r), isDigitOnlyDiff(wt: wt, path: r.path) { kinds[i] = (.laneConfig, nil) }
         }
@@ -586,7 +680,7 @@ enum WorktreeCleanupCore {
         var st = stat()
         guard lstat(path, &st) == 0 else { return "absent" }
         let t = st.st_mtimespec
-        return "\(st.st_mode & S_IFMT):\(st.st_size):\(t.tv_sec).\(t.tv_nsec):\(hash ?? "-")"
+        return "\(st.st_dev):\(st.st_ino):\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec):\(st.st_mode):\(st.st_size):\(t.tv_sec).\(t.tv_nsec):\(hash ?? "-")"
     }
 
     /// Parses `git status --porcelain=v1 -z`: "XY path\0" and, for renames and copies, "XY new\0old\0".
@@ -742,7 +836,7 @@ enum WorktreeCleanupCore {
             }
         }
         guard !regular.isEmpty else { return result }
-        let r = WorktreeGit.run(["hash-object", "--stdin-paths"], cwd: wt, timeout: 600,
+        let r = WorktreeGit.run(["hash-object", "--no-filters", "--stdin-paths"], cwd: wt, timeout: 600,
                                 input: Data((regular.joined(separator: "\n") + "\n").utf8))
         guard r.status == 0 else { return result }
         let lines = r.out.split(separator: "\n").map(String.init)
@@ -907,12 +1001,11 @@ enum WorktreeCleanupCore {
         return nil
     }
 
-    /// Keeps orphan commits alive under `refs/cala-backups/` (not branches): `<name>-<head8>` for the HEAD and
-    /// `<name>-reflog-<sha8>` for commits only the HEAD reflog remembered.
+    /// Keep the detached HEAD and reflog-only tips under separate, create-only backup namespaces.
     static func keepOrphans(name: String, head: String, tips: [String], repo: String) -> Result<[String], WorktreeCleanupError> {
         var refs: [String] = []
         for tip in tips where !tip.isEmpty {
-            let ref = "refs/cala-backups/" + refSafe(name) + (tip == head ? "-" : "-reflog-") + String(tip.prefix(8))
+            let ref = "refs/cala-backups/" + (tip == head ? "orphan/" : "reflog/") + refSafe(name) + "-" + String(tip.prefix(8))
             let r = keepOrphanRef(ref, commit: tip, repo: repo)
             guard r.status == 0 else { return .failure(WorktreeCleanupError(message: gitMessage(r.err, or: "git update-ref failed"))) }
             refs.append(ref)
@@ -956,6 +1049,7 @@ enum WorktreeCleanupCore {
         }
         let changed = node.name + ": the worktree changed since it was checked; scan again"
         guard current.head == node.head, current.branch == node.branch,
+              ([current] + descendants(current)).flatMap(\.regenerable).allSatisfy(([node] + descendants(node)).flatMap(\.regenerable).contains),
               Set(descendants(current).map(\.path)) == Set(descendants(node).map { realPath($0.path) }) else { return changed }
         // The stricter of the verdict the caller saw and the re-scan decides.
         for v in [node.groupVerdict, current.groupVerdict] {
@@ -974,19 +1068,21 @@ enum WorktreeCleanupCore {
             if let e = again.error { return name + ": " + e }
             guard let was = nodes[p], let now = find(p, in: again.roots) else { return name + ": not in the worktree list anymore; scan again" }
             let changedHere = name + ": the worktree changed since it was checked; scan again"
-            guard now.head == was.head, now.branch == was.branch, now.children.isEmpty else { return changedHere }
+            guard now.head == was.head, now.branch == was.branch, now.children.isEmpty,
+                  now.regenerable.allSatisfy(was.regenerable.contains) else { return changedHere }
             if let why = removalBlocker(now.verdict, trashing: trash != nil) { return name + ": " + why }
             guard lossSignature(now, withDescendants: false).isSubset(of: lossSignature(was, withDescendants: false)) else { return changedHere }
             if now.verdict.hasUniqueWork, let trash {
                 // What git alone keeps is saved in refs first, then the entry is locked so no prune or gc drops its
                 // admin folder (index, HEAD, reflog) while the copy is in the Trash.
-                switch protectForTrash(now, repo: fresh.repoRoot) {
-                case .failure(let error): return name + ": " + error.message
-                case .success(let omitted):
-                    for path in omitted {
-                        warnings?(name + ": Archivo de más de 100 MB omitido de la instantánea: " + path)
-                    }
+                if now.orphanCommits > 0, case .failure(let error) = keepOrphans(name: name, head: now.head, tips: now.orphanTips, repo: fresh.repoRoot) {
+                    return name + ": " + error.message
                 }
+                let saved: SavedWork
+                do { saved = try saveWork(now) } catch { return name + ": " + error.localizedDescription }
+                for path in saved.raw.omitted { warnings?(name + ": Archivo de más de 100 MB omitido de la instantánea: " + path) }
+                let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, p], cwd: fresh.repoRoot)
+                guard lock.status == 0 else { return name + ": " + gitMessage(lock.err, or: "could not lock the worktree") }
                 // Only what regenerates is deleted; the rest of the folder, work included, goes to the Trash. A folder
                 // left half deleted inside the copy stops it (the copy stays, unlocked, with the reason); anything
                 // else that went wrong is reported and the copy still goes.
@@ -999,14 +1095,29 @@ enum WorktreeCleanupCore {
                 for (dir, problem) in problems.sorted(by: { $0.key < $1.key }) {
                     warnings?(name + ": " + (dir as NSString).lastPathComponent + ": " + problem.message)
                 }
-                do { _ = try trash(p) } catch {
+                do {
+                    beforeSnapshotVerification?(p)
+                    try validate(saved, node: now)
+                    _ = try trash(p)
+                } catch {
                     _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
                     return name + ": " + tagFile + error.localizedDescription
                 }
                 continue
             }
             let force = needsForce(now)
-            let r = WorktreeGit.run(["worktree", "remove"] + (force ? ["--force"] : []) + [p], cwd: fresh.repoRoot, timeout: 600)
+            if force {
+                do {
+                    let saved = try saveWork(now)
+                    guard saved.raw.omitted.isEmpty else { return changedHere }
+                    beforeSnapshotVerification?(p)
+                    let checked = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: p)
+                    guard let last = find(p, in: checked.roots), last.verdict.removable, last.children.isEmpty,
+                          last.branch == now.branch, last.regenerable.allSatisfy(now.regenerable.contains), lossSignature(last) == lossSignature(now) else { return changedHere }
+                    try validate(saved, node: now)
+                } catch { return name + ": " + error.localizedDescription }
+            }
+            let r = WorktreeGit.run(["-c", "core.hooksPath=/dev/null", "worktree", "remove"] + (force ? ["--force"] : []) + [p], cwd: fresh.repoRoot, timeout: 600)
             if r.status != 0 {
                 return (p as NSString).lastPathComponent + ": " + gitMessage(r.err, or: "git worktree remove failed")
             }
@@ -1032,9 +1143,113 @@ enum WorktreeCleanupCore {
         return created
     }
 
-    /// Builds both trees in a private directory. A second parent preserves staged content that differs
-    /// from the working copy. The index, HEAD, checkout and user's stash are never written.
+    /// The raw index records are compared again at the last possible point before moving or deleting a copy.
+    private struct RawTree: Equatable {
+        var records = Data()
+        var omitted: [String] = []
+    }
+    private struct SavedWork {
+        let raw: RawTree
+        let index: String
+        let indexState: String
+        let ref: String
+        let commit: String
+    }
+
+    private static let snapshotChanged = WorktreeCleanupError(message: "Los archivos cambiaron durante la instantánea. Vuelve a analizar.")
+    static var beforeSnapshotVerification: ((String) -> Void)?
+
+    /// Hash the original regular-file bytes and symlink payloads. No clean filter, line-ending conversion,
+    /// textconv or working-tree encoding is applied. Never feed paths through a line-oriented protocol.
+    private static func rawTree(_ node: WorktreeNode, store: Bool) throws -> RawTree {
+        func readGit(_ args: [String], input: Data? = nil, files: [Int32] = []) throws -> String {
+            let r = WorktreeGit.runData(args, cwd: node.path, input: input, files: files)
+            guard r.status == 0, readWarning(r.err) == nil, let text = String(data: r.out, encoding: .utf8)
+            else { throw WorktreeCleanupError(message: gitMessage(r.err, or: snapshotChanged.message)) }
+            return text
+        }
+        var raw = RawTree()
+        let batchLimit = 32
+        var regular: [(path: String, mode: String, fd: Int32)] = []
+        defer { regular.forEach { close($0.fd) } }
+        var records: [(String, String, String)] = []
+        let hash = ["hash-object", "--no-filters"] + (store ? ["-w"] : [])
+        func flush() throws {
+            guard !regular.isEmpty else { return }
+            let files = regular.indices.map { "/dev/fd/" + String(WorktreeGit.snapshotFDBase + Int32($0)) }
+            let ids = try readGit(hash + ["--"] + files, files: regular.map(\.fd)).split(separator: "\n")
+            guard ids.count == regular.count else { throw snapshotChanged }
+            for (file, id) in zip(regular, ids) { records.append((file.path, file.mode, String(id))) }
+            regular.forEach { close($0.fd) }
+            regular.removeAll(keepingCapacity: true)
+        }
+        func visit(_ path: String, tracked: Bool, sparseEntry: (String, String)? = nil) throws {
+            let components = path.split(separator: "/").map(String.init)
+            guard let name = components.last, !components.contains("..") else { throw snapshotChanged }
+            let parent = openNoFollow(node.path, components.dropLast())
+            defer { if parent >= 0 { close(parent) } }
+            var st = stat()
+            guard parent >= 0, fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                guard tracked, errno == ENOENT else { throw snapshotChanged }
+                if let (mode, oid) = sparseEntry { records.append((path, mode, oid)) }
+                return
+            }
+            switch st.st_mode & S_IFMT {
+            case S_IFREG:
+                if !tracked && st.st_size > 100_000_000 { raw.omitted.append(path); return }
+                let fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { throw snapshotChanged }
+                defer { close(fd) }
+                var opened = stat()
+                guard fstat(fd, &opened) == 0, opened.st_mode == st.st_mode, opened.st_dev == st.st_dev,
+                      opened.st_ino == st.st_ino else { throw snapshotChanged }
+                let stable = fcntl(fd, F_DUPFD_CLOEXEC, WorktreeGit.snapshotFDBase + Int32(batchLimit))
+                guard stable >= 0 else { throw snapshotChanged }
+                regular.append((path, st.st_mode & 0o100 == 0 ? "100644" : "100755", stable))
+                if regular.count == batchLimit { try flush() }
+            case S_IFLNK:
+                var bytes = [UInt8](repeating: 0, count: Int(PATH_MAX))
+                let n = readlinkat(parent, name, &bytes, bytes.count)
+                guard n > 0, n < bytes.count else { throw snapshotChanged }
+                let id = try readGit(hash + ["--stdin"], input: Data(bytes[..<n])).trimmingCharacters(in: .newlines)
+                records.append((path, "120000", id))
+            default:
+                throw WorktreeCleanupError(message: "No se pudo guardar el archivo: " + path)
+            }
+        }
+        for line in try readGit(["ls-files", "-v", "--stage", "-z"]).split(separator: "\0") {
+            guard let tab = line.firstIndex(of: "\t") else { throw snapshotChanged }
+            let fields = line[..<tab].split(separator: " ")
+            guard fields.count == 4, fields[3] == "0" else { throw snapshotChanged }
+            try visit(String(line[line.index(after: tab)...]), tracked: true,
+                      sparseEntry: fields[0].uppercased() == "S" ? (String(fields[1]), String(fields[2])) : nil)
+        }
+        for path in try readGit(["ls-files", "--others", "--exclude-standard", "-z"]).split(separator: "\0") {
+            try visit(String(path), tracked: false)
+        }
+        try flush()
+        for (path, mode, id) in records.sorted(by: { $0.0.utf8.lexicographicallyPrecedes($1.0.utf8) }) {
+            raw.records.append(contentsOf: "\(mode) \(id)\t\(path)\0".utf8)
+        }
+        return raw
+    }
+
+    private static func validate(_ saved: SavedWork, node: WorktreeNode) throws {
+        let head = WorktreeGit.run(["rev-parse", "--verify", "HEAD"], cwd: node.path)
+        let ref = WorktreeGit.run(["show-ref", "--verify", "--hash", saved.ref], cwd: node.path)
+        guard (isUnborn(node.head) ? head.status != 0 : head.out == node.head + "\n"),
+              ref.status == 0, ref.out == saved.commit + "\n",
+              try rawTree(node, store: false) == saved.raw,
+              fingerprint(saved.index, hash: nil) == saved.indexState else { throw snapshotChanged }
+    }
+
     static func snapshot(_ node: WorktreeNode, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> [String] {
+        let saved = try saveWork(node, temporaryDirectory: temporaryDirectory)
+        try validate(saved, node: node)
+        return saved.raw.omitted
+    }
+
+    private static func saveWork(_ node: WorktreeNode, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> SavedWork {
         let fm = FileManager.default
         let tmp = temporaryDirectory.appendingPathComponent("cala-index-" + UUID().uuidString)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -1078,39 +1293,18 @@ enum WorktreeCleanupCore {
         }
 
         let staged = try git(["write-tree"])
-        // Git normally trusts these flags even when a file was edited. Clear them only in our index.
-        let entries = try git(["ls-files", "-v", "-z"]).split(separator: "\0")
-        for (flag, paths) in [
-            ("--no-assume-unchanged", entries.filter { $0.first?.isLowercase == true }),
-            ("--no-skip-worktree", entries.filter { $0.first?.uppercased() == "S" && pathExists(node.path + "/" + String($0.dropFirst(2))) })
-        ] where !paths.isEmpty {
-            let input = paths.map { String($0.dropFirst(2)) + "\0" }.joined()
-            _ = try git(["update-index", flag, "-z", "--stdin"], input: Data(input.utf8))
-        }
-
-        var omitted: [String] = [], included: [String] = []
-        var specs = ".\0"
-        for record in try git(["ls-files", "--others", "--exclude-standard", "-z"]).split(separator: "\0") {
-            let path = String(record)
-            var st = stat()
-            guard lstat(node.path + "/" + path, &st) == 0, [S_IFREG, S_IFLNK].contains(st.st_mode & S_IFMT) else {
-                throw WorktreeCleanupError(message: "No se pudo guardar el archivo: " + path)
-            }
-            if st.st_mode & S_IFMT == S_IFREG && st.st_size > 100_000_000 {
-                omitted.append(path)
-                specs += ":(top,exclude,literal)" + path + "\0"
-            } else {
-                included.append(path)
-            }
-        }
-        let pathspec = tmp.appendingPathComponent("pathspec")
-        try Data(specs.utf8).write(to: pathspec)
-        _ = try git(["add", "-A", "--pathspec-from-file=" + pathspec.path, "--pathspec-file-nul"])
+        let raw = try rawTree(node, store: true)
+        _ = try git(["read-tree", "--empty"])
+        _ = try git(["update-index", "-z", "--index-info"], input: raw.records)
         let tree = try git(["write-tree"])
-        let saved = Set(try git(["ls-tree", "-rz", "--name-only", tree]).split(separator: "\0").map(String.init))
-        guard included.allSatisfy(saved.contains), omitted.allSatisfy({ !saved.contains($0) }) else {
-            throw WorktreeCleanupError(message: "La instantánea no coincide con los archivos de la copia.")
+        var stored = Data()
+        for record in try git(["ls-tree", "-rz", tree]).split(separator: "\0") {
+            guard let tab = record.firstIndex(of: "\t") else { throw snapshotChanged }
+            let fields = record[..<tab].split(separator: " ")
+            guard fields.count == 3 else { throw snapshotChanged }
+            stored.append(contentsOf: (fields[0] + " " + fields[2] + record[tab...] + "\0").utf8)
         }
+        guard stored == raw.records else { throw snapshotChanged }
         if staged != tree {
             let base = unborn ? try git(["mktree"], input: Data()) : try git(["rev-parse", node.head + "^{tree}"])
             if staged != base {
@@ -1122,24 +1316,10 @@ enum WorktreeCleanupCore {
         guard fingerprint(original, hash: nil) == indexBefore else {
             throw WorktreeCleanupError(message: "El índice de Git cambió durante la instantánea.")
         }
-        let ref = "refs/cala-backups/" + refSafe(node.name) + "-work-" + sha.prefix(8)
+        let ref = "refs/cala-backups/work/" + refSafe(node.name) + "-" + sha.prefix(8)
         let r = WorktreeGit.run(["update-ref", "--no-deref", ref, sha, ""], cwd: node.path)
         guard r.status == 0 else { throw WorktreeCleanupError(message: gitMessage(r.err, or: "No se pudo guardar la instantánea.")) }
-        return omitted
-    }
-
-    static func protectForTrash(_ node: WorktreeNode, repo: String) -> Result<[String], WorktreeCleanupError> {
-        if node.orphanCommits > 0, case .failure(let e) = keepOrphans(name: node.name, head: node.head, tips: node.orphanTips, repo: repo) {
-            return .failure(e)
-        }
-        do {
-            let omitted = try snapshot(node)
-            let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, node.path], cwd: repo, timeout: 30)
-            guard lock.status == 0 else { return .failure(.init(message: gitMessage(lock.err, or: "could not lock the worktree"))) }
-            return .success(omitted)
-        } catch {
-            return .failure(.init(message: error.localizedDescription))
-        }
+        return SavedWork(raw: raw, index: original, indexState: indexBefore, ref: ref, commit: sha)
     }
 
     /// `--force` only when the worktree has changes git would refuse to drop: anything but ignored ("!!") generated
@@ -1179,6 +1359,7 @@ enum WorktreeCleanupCore {
     /// What a walk of a folder found: a git checkout inside, a folder it could not read and, for `node_modules`, its
     /// install marker and whether a package file was changed after the install.
     struct TreeInfo: Equatable {
+        var identity: WorktreeDirectoryID?
         var hasGit = false
         var unreadable = false
         var marker: String? = nil
@@ -1194,12 +1375,20 @@ enum WorktreeCleanupCore {
     /// a later reinstall cannot be told from the install. Without a marker nothing can be compared, so nothing counts
     /// as edited (and the folder is not emptied).
     static func inspectTree(_ dir: String, nodeModules: Bool) -> TreeInfo {
-        var info = TreeInfo()
+        var info = TreeInfo(identity: WorktreeDirectoryID.read(dir))
         var markerTime: TimeInterval?
         if nodeModules, let m = nodeModulesMarkers.map({ dir + "/" + $0 }).first(where: isRegularFile) {
             info.marker = m
             var st = stat()
             if lstat(m, &st) == 0 { markerTime = max(seconds(st.st_mtimespec), seconds(st.st_ctimespec)) }
+        }
+        // npm records the installed package roots (including scoped packages and workspace links).
+        var npmPackages = Set<String>()
+        if let marker = info.marker, marker.hasSuffix("/.package-lock.json"), fileSize(marker) <= 32_000_000,
+           let data = FileManager.default.contents(atPath: marker),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let packages = json["packages"] as? [String: Any] {
+            npmPackages = Set(packages.keys)
         }
         walk(dir, noStat: markerTime == nil) { path, ftsInfo, st in
             if info.hasGit && (markerTime == nil || info.handEdited) { return false }
@@ -1207,6 +1396,25 @@ enum WorktreeCleanupCore {
             guard path != dir, let rel = relative(path, to: dir) else { return true }
             let comps = rel.split(separator: "/")
             if comps.last == ".git" { info.hasGit = true; return false }
+            if nodeModules, let top = comps.first {
+                let scoped = top.hasPrefix("@")
+                let isPackageRoot = comps.count == (scoped ? 2 : 1)
+                if comps.count == 1 && nodeModulesMarkers.contains(rel) {
+                    if !isRegularFile(path) { info.handEdited = true }
+                } else if comps.count == 1 && top.hasPrefix(".") {
+                    let cacheDirs = [".bin", ".cache", ".vite", ".pnpm", ".pnpm_patches"]
+                    if ftsInfo != FTS_D || !cacheDirs.contains(rel) || rel == ".pnpm_patches" { info.handEdited = true }
+                } else if isPackageRoot && !top.hasPrefix(".") {
+                    if ftsInfo != FTS_D && ftsInfo != FTS_SL { info.handEdited = true }
+                    if let marker = info.marker {
+                        let pnpmLink = marker.hasSuffix("/.modules.yaml") && ftsInfo == FTS_SL &&
+                            realPath(path).hasPrefix(dir + "/.pnpm/")
+                        if !npmPackages.contains("node_modules/" + rel) && !pnpmLink { info.handEdited = true }
+                    }
+                } else if scoped && comps.count == 1 && ftsInfo != FTS_D {
+                    info.handEdited = true
+                }
+            }
             if ftsInfo == FTS_D { return true }
             if let markerTime, !info.handEdited, ftsInfo == FTS_F, let st, path != info.marker, isPackageFile(comps) {
                 let limit = markerTime + installSlack
@@ -1216,6 +1424,7 @@ enum WorktreeCleanupCore {
             }
             return false
         }
+        if info.identity != WorktreeDirectoryID.read(dir) { info.unreadable = true }
         return info
     }
 
@@ -1310,12 +1519,11 @@ enum WorktreeCleanupCore {
             guard !tracked.contains(where: { $0 == target || $0.hasPrefix(target + "/") }),
                   !childRels.contains(where: { $0 == target || $0.hasPrefix(target + "/") || target.hasPrefix($0 + "/") })
             else { continue }
-            if name != "node_modules" {
-                let info = inspectTree(wt + "/" + target, nodeModules: false)
-                guard !info.hasGit, !info.unreadable else { continue }
-            }
+            let info = name == "node_modules" ? nodeModules(rel) : inspectTree(wt + "/" + target, nodeModules: false)
+            guard let identity = info.identity, identity == WorktreeDirectoryID.read(wt + "/" + target),
+                  !info.hasGit, !info.unreadable else { continue }
             guard !out.contains(where: { $0.path == wt + "/" + target }) else { continue }
-            out.append(WorktreeRegenerableDir(path: wt + "/" + target, kind: kind, marker: marker))
+            out.append(WorktreeRegenerableDir(path: wt + "/" + target, kind: kind, marker: marker, identity: identity))
         }
         return out
     }
@@ -1363,20 +1571,42 @@ enum WorktreeCleanupCore {
         return dir + "/" + stagingName
     }
 
-    /// Deletes what an emptying left in the staging folders (Cala quit or failed halfway). Returns the ones that could
-    /// not be deleted, with the reason.
-    @discardableResult
-    static func clearStaging(commonDir: String) -> [String] {
+    private struct StagingRecord: Codable {
+        let identity: WorktreeDirectoryID
+        let original: String
+    }
+
+    private static func registration(_ name: String) -> String { "com.cala.emptying." + name }
+
+    /// The private staging directory may predate Cala. Only UUID entries registered on this particular
+    /// directory, with the inspected identity and no open path, are eligible for crash recovery.
+    static func clearStaging(commonDir: String, busyDirs: [String]?) -> [String] {
+        guard let busyDirs else { return [] }
+        let busy = busyDirs.map(realPath)
         let base = commonDir + "/worktrees"
-        var left: [String] = []
         let linked = isRealDirectory(base) ? (try? FileManager.default.contentsOfDirectory(atPath: base)) ?? [] : []
+        var left: [String] = []
         for components in [[]] + linked.map({ ["worktrees", $0] }) {
-            let admin = ([commonDir] + components).joined(separator: "/")
-            guard isRealDirectory(admin + "/" + stagingName) else { continue }
-            let fd = openNoFollow(commonDir, components[...])
-            guard fd >= 0 else { left.append(admin + "/" + stagingName + ": " + errnoText()); continue }
+            let parts = components + [stagingName]
+            let root = ([commonDir] + parts).joined(separator: "/")
+            let fd = openNoFollow(commonDir, parts[...])
+            guard fd >= 0 else { continue }
             defer { close(fd) }
-            if let e = removeTree(at: fd, stagingName) { left.append(admin + "/" + stagingName + ": " + e) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: root)) ?? [] where UUID(uuidString: name) != nil {
+                let key = registration(name)
+                var bytes = [UInt8](repeating: 0, count: 8192)
+                let length = fgetxattr(fd, key, &bytes, bytes.count, 0, 0)
+                guard length > 0, let record = try? JSONDecoder().decode(StagingRecord.self, from: Data(bytes[..<length])) else { continue }
+                let path = root + "/" + name
+                if busy.contains(where: { $0 == path || $0.hasPrefix(path + "/") || $0 == record.original || $0.hasPrefix(record.original + "/") }) {
+                    left.append(path + ": in use")
+                    continue
+                }
+                if let problem = removeTree(at: fd, name, expected: record.identity) {
+                    left.append(path + ": " + problem)
+                } else { _ = fremovexattr(fd, key, 0) }
+            }
         }
         return left
     }
@@ -1387,7 +1617,7 @@ enum WorktreeCleanupCore {
     /// A folder taken out of the worktree, or one that has to be deleted where it is.
     enum Staged {
         /// Renamed into the staging folder under this name.
-        case moved(stagingRoot: String, name: String)
+        case moved(stagingRoot: String, name: String, identity: WorktreeDirectoryID)
         /// Could not be moved (another disk): its install marker is already gone, the folder is deleted in place.
         case inPlace(WorktreeRegenerableDir, worktree: String)
     }
@@ -1405,21 +1635,42 @@ enum WorktreeCleanupCore {
         guard parent >= 0 else { return .failure(changed) }
         defer { close(parent) }
         var st = stat(), parentInfo = stat()
-        guard fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
+        guard let expected = dir.identity, fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0, WorktreeDirectoryID(st) == expected,
               fstat(parent, &parentInfo) == 0, st.st_dev == parentInfo.st_dev else { return .failure(changed) }
+        func stillDisposable(at path: String) -> Bool {
+            guard dir.kind == "node_modules" else { return true }
+            let info = inspectTree(path, nodeModules: true)
+            return info.identity == expected && info.marker != nil && !info.hasGit && !info.handEdited && !info.unreadable
+        }
         if let stagingRoot {
             _ = mkdir(stagingRoot, 0o700)
             let target = open(stagingRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if target >= 0 {
                 defer { close(target) }
+                guard flock(target, LOCK_EX | LOCK_NB) == 0 else { return .failure(changed) }
                 let staged = UUID().uuidString
-                if renameat(parent, name, target, staged) == 0 { return .success(.moved(stagingRoot: stagingRoot, name: staged)) }
+                let key = registration(staged)
+                guard let record = try? JSONEncoder().encode(StagingRecord(identity: expected, original: dir.path))
+                else { return .failure(.init(message: "No se pudo registrar la carpeta para el vaciado.")) }
+                if renameatx_np(parent, name, target, staged, UInt32(RENAME_EXCL)) == 0 {
+                    guard fstatat(target, staged, &st, AT_SYMLINK_NOFOLLOW) == 0, WorktreeDirectoryID(st) == expected,
+                          stillDisposable(at: stagingRoot + "/" + staged),
+                          record.withUnsafeBytes({ fsetxattr(target, key, $0.baseAddress, $0.count, 0, XATTR_CREATE) }) == 0 else {
+                        if renameatx_np(target, staged, parent, name, UInt32(RENAME_EXCL)) != 0 {
+                            return .failure(.init(message: "La carpeta cambió. Se conservó en " + stagingRoot + "/" + staged))
+                        }
+                        return .failure(changed)
+                    }
+                    return .success(.moved(stagingRoot: stagingRoot, name: staged, identity: expected))
+                }
             }
         }
+        guard stillDisposable(at: dir.path) else { return .failure(changed) }
         if let marker = dir.marker, (marker as NSString).deletingLastPathComponent == dir.path {
             let inside = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard inside >= 0 else { return .failure(changed) }
             defer { close(inside) }
+            guard fstat(inside, &st) == 0, WorktreeDirectoryID(st) == expected else { return .failure(changed) }
             if unlinkat(inside, (marker as NSString).lastPathComponent, 0) != 0 && errno != ENOENT {
                 return .failure(WorktreeCleanupError(message: tagFile + errnoText()))
             }
@@ -1432,11 +1683,13 @@ enum WorktreeCleanupCore {
     static func finish(_ staged: Staged) -> String? {
         let leftover = "moved out of the copy but could not be deleted; Cala tries again on the next scan"
         switch staged {
-        case .moved(let root, let name):
+        case .moved(let root, let name, let expected):
             let fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { return leftover + " (" + errnoText() + ")" }
             defer { close(fd) }
-            return removeTree(at: fd, name).map { leftover + " (" + $0 + ")" }
+            if let error = removeTree(at: fd, name, expected: expected) { return leftover + " (" + error + ")" }
+            _ = fremovexattr(fd, registration(name), 0)
+            return nil
         case .inPlace(let dir, let worktree):
             let changed = "the folder changed since it was checked"
             guard let rel = relative(dir.path, to: worktree) else { return changed }
@@ -1445,7 +1698,7 @@ enum WorktreeCleanupCore {
             let parent = openNoFollow(worktree, comps.dropLast())
             guard parent >= 0 else { return changed }
             defer { close(parent) }
-            return removeTree(at: parent, name).map { tagFile + $0 }
+            return removeTree(at: parent, name, expected: dir.identity).map { tagFile + $0 }
         }
     }
 
@@ -1503,7 +1756,7 @@ enum WorktreeCleanupCore {
         var byOwner: [String: [WorktreeRegenerableDir]] = [:]
         for planned in ([node] + descendants(node)).flatMap(\.regenerable) {
             let rel = (planned.path as NSString).lastPathComponent
-            guard let dir = now[realPath(planned.path)] ?? now[planned.path], dir.kind == planned.kind,
+            guard let dir = now[realPath(planned.path)] ?? now[planned.path], dir == planned,
                   let owner = group.filter({ dir.path.hasPrefix($0.path + "/") }).max(by: { $0.path.count < $1.path.count }) else {
                 problems.append(node.name + ": " + rel + ": the folder changed since it was checked"); continue
             }
@@ -1541,20 +1794,22 @@ enum WorktreeCleanupCore {
 
     /// Deletes `name` inside the folder `parent` and everything below it through file descriptors: a symlink is
     /// removed, never followed, and a folder swapped for a symlink midway cannot be opened. nil = gone.
-    static func removeTree(at parent: Int32, _ name: String) -> String? {
-        name.withCString { removeTree(at: parent, cName: $0) }
+    static func removeTree(at parent: Int32, _ name: String, expected: WorktreeDirectoryID? = nil) -> String? {
+        name.withCString { removeTree(at: parent, cName: $0, expected: expected) }
     }
 
-    private static func removeTree(at parent: Int32, cName: UnsafePointer<CChar>) -> String? {
+    private static func removeTree(at parent: Int32, cName: UnsafePointer<CChar>, expected: WorktreeDirectoryID? = nil) -> String? {
         var st = stat()
         guard fstatat(parent, cName, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT ? nil : errnoText() }
+        if let expected, WorktreeDirectoryID(st) != expected { return "the folder changed since it was checked" }
         guard (st.st_mode & S_IFMT) == S_IFDIR else {
             return unlinkat(parent, cName, 0) == 0 || errno == ENOENT ? nil : errnoText()
         }
         let fd = openat(parent, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return errnoText() }
         var parentInfo = stat(), childInfo = stat()
-        guard fstat(parent, &parentInfo) == 0, fstat(fd, &childInfo) == 0, parentInfo.st_dev == childInfo.st_dev else {
+        guard fstat(parent, &parentInfo) == 0, fstat(fd, &childInfo) == 0, parentInfo.st_dev == childInfo.st_dev,
+              WorktreeDirectoryID(st) == WorktreeDirectoryID(childInfo) else {
             close(fd)
             return "No se pudo comprobar que la carpeta esté en el mismo volumen."
         }
@@ -1571,7 +1826,8 @@ enum WorktreeCleanupCore {
             let e = n.withUnsafeBufferPointer { removeTree(at: fd, cName: $0.baseAddress!) }
             if first == nil { first = e }
         }
-        closedir(dir)
+        defer { closedir(dir) }
+        guard fstatat(parent, cName, &st, AT_SYMLINK_NOFOLLOW) == 0, WorktreeDirectoryID(st) == WorktreeDirectoryID(childInfo) else { return "the folder changed since it was checked" }
         if unlinkat(parent, cName, AT_REMOVEDIR) != 0 && errno != ENOENT { return first ?? errnoText() }
         return first
     }
@@ -1982,6 +2238,15 @@ struct WorktreeTrashRecord: Codable, Equatable {
     /// Where the folder went inside the Trash; nil when macOS did not say.
     var trashPath: String?
     var date: Date
+    var identity: WorktreeDirectoryID?
+
+    init(path: String, repo: String, trashPath: String? = nil, date: Date) {
+        self.path = path
+        self.repo = repo
+        self.trashPath = trashPath
+        self.date = date
+        self.identity = trashPath.flatMap(WorktreeDirectoryID.read)
+    }
 }
 
 enum WorktreeTrashLog {

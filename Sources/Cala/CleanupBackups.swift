@@ -41,7 +41,7 @@ enum CleanupBackups {
             for line in result.out.split(separator: "\n") {
                 let fields = line.components(separatedBy: "\0")
                 guard fields.count == 4, fields[3] == "commit", let seconds = TimeInterval(fields[2]),
-                      let (name, kind) = parseRef(fields[0], sha: fields[1]) else { continue }
+                      let (name, kind) = parseRef(fields[0], sha: fields[1], repo: repo) else { continue }
                 backups.append(CalaBackup(repoRoot: repo, ref: fields[0], sha: fields[1], name: name, kind: kind,
                                           date: Date(timeIntervalSince1970: seconds)))
             }
@@ -49,13 +49,27 @@ enum CleanupBackups {
         return backups.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
     }
 
-    private static func parseRef(_ ref: String, sha: String) -> (String, CalaBackup.Kind)? {
+    private static func parseRef(_ ref: String, sha: String, repo: String) -> (String, CalaBackup.Kind)? {
         let namespace = "refs/cala-backups/", suffix = "-" + sha.prefix(8)
         guard [40, 64].contains(sha.count), sha.allSatisfy(\.isHexDigit),
               ref.hasPrefix(namespace), ref.hasSuffix(suffix) else { return nil }
         var name = String(ref.dropFirst(namespace.count).dropLast(suffix.count))
+        let parts = name.components(separatedBy: "/")
+        if parts.count == 2 {
+            let types: [String: CalaBackup.Kind] = ["orphan": .orphan, "reflog": .reflog, "work": .work]
+            guard let kind = types[parts[0]], !parts[1].isEmpty else { return nil }
+            return (parts[1], kind)
+        }
         var kind = CalaBackup.Kind.orphan
         for (tag, type) in [("-work", CalaBackup.Kind.work), ("-changes", .legacyChanges), ("-reflog", .reflog)] where name.hasSuffix(tag) {
+            if type == .legacyChanges {
+                // stash create writes W(H,I), with an index commit I whose only parent is H.
+                let w = WorktreeGit.run(["show", "-s", "--format=%P", sha], cwd: repo)
+                let parents = w.out.split(whereSeparator: \.isWhitespace)
+                guard w.status == 0, parents.count == 2 else { break }
+                let index = WorktreeGit.run(["show", "-s", "--format=%P%n%s", String(parents[1])], cwd: repo)
+                guard index.status == 0, index.out.hasPrefix(String(parents[0]) + "\nindex on ") else { break }
+            }
             name = String(name.dropLast(tag.count))
             kind = type
             break
@@ -66,7 +80,7 @@ enum CleanupBackups {
 
     /// Git creates the branch atomically. Only a name collision retries with the next suffix.
     static func restoreAsBranch(_ b: CalaBackup) -> Result<String, WorktreeCleanupError> {
-        guard let (name, kind) = parseRef(b.ref, sha: b.sha) else { return .failure(.init(message: "Referencia de copia inválida.")) }
+        guard let (name, kind) = parseRef(b.ref, sha: b.sha, repo: b.repoRoot) else { return .failure(.init(message: "Referencia de copia inválida.")) }
         let current = WorktreeGit.run(["show-ref", "--verify", "--hash", b.ref], cwd: b.repoRoot)
         guard current.status == 0, current.out == b.sha + "\n" else {
             return .failure(.init(message: "La copia guardada cambió. Vuelve a analizar."))
@@ -91,34 +105,64 @@ enum CleanupBackups {
         }
     }
 
+    static var beforePublish: ((String) -> Void)?
+
     static func restoreWorktree(_ b: CalaBackup, at path: String) -> Result<String, WorktreeCleanupError> {
-        // git accepts an existing empty directory. Reserve a new one before creating any branch.
-        guard path.hasPrefix("/"), !path.utf8.contains(0), mkdir(path, 0o700) == 0 else {
-            return .failure(.init(message: "Se necesita una ruta nueva para recuperar la copia."))
-        }
-        switch restoreAsBranch(b) {
-        case .failure(let error):
-            _ = rmdir(path)
-            return .failure(error)
-        case .success(let branch):
-            let r = WorktreeGit.run(["worktree", "add", "--", path, branch], cwd: b.repoRoot)
+        let failure = WorktreeCleanupError(message: "Se necesita una ruta nueva para recuperar la copia.")
+        let parent = (path as NSString).deletingLastPathComponent
+        guard path.hasPrefix("/"), !path.utf8.contains(0), !WorktreeCleanupCore.pathExists(path),
+              WorktreeCleanupCore.isRealDirectory(parent) else { return .failure(failure) }
+        var template = (parent + "/.cala-restore-XXXXXX").utf8CString
+        guard let temp = template.withUnsafeMutableBufferPointer({ mkdtemp($0.baseAddress!).map { String(cString: $0) } })
+        else { return .failure(failure) }
+        defer { _ = rmdir(temp) }
+        let checkout = temp + "/checkout"
+        do {
+            let branch = try restoreAsBranch(b).get()
+            let r = WorktreeGit.run(["-c", "worktree.useRelativePaths=false", "-c", "core.hooksPath=/dev/null",
+                                     "worktree", "add", "--", checkout, branch], cwd: b.repoRoot)
             guard r.status == 0 else {
-                _ = rmdir(path)
                 return .failure(.init(message: "La rama " + branch + " está guardada. " + WorktreeCleanupCore.gitMessage(r.err, or: "No se pudo abrir la copia.")))
             }
+            // Resolve the backlink while the checkout is private. Updating only the known admin file
+            // after publication avoids reopening (or writing into) a replacement at the chosen path.
+            let admin = WorktreeGit.run(["rev-parse", "--absolute-git-dir"], cwd: checkout)
+            guard admin.status == 0, admin.out.hasPrefix("/"), admin.out.hasSuffix("\n") else {
+                return .failure(.init(message: "Se conservó la copia en " + checkout))
+            }
+            let backlink = URL(fileURLWithPath: String(admin.out.dropLast())).appendingPathComponent("gitdir")
+            beforePublish?(path)
+            guard renamex_np(checkout, path, UInt32(RENAME_EXCL)) == 0 else {
+                let cleanup = WorktreeGit.run(["worktree", "remove", "--", checkout], cwd: b.repoRoot)
+                if cleanup.status != 0 { return .failure(.init(message: "Se conservó la copia en " + checkout)) }
+                return .failure(.init(message: "El destino está ocupado. La rama " + branch + " está guardada."))
+            }
+            do { try Data((WorktreeCleanupCore.realPath(parent) + "/" + (path as NSString).lastPathComponent + "/.git\n").utf8).write(to: backlink, options: .atomic) }
+            catch { return .failure(.init(message: "Se recuperó la copia en " + path + ", pero no se pudo actualizar su registro Git.")) }
             return .success(path)
-        }
+        } catch { return .failure(.init(message: error.localizedDescription)) }
     }
 
     static func putBack(_ r: WorktreeTrashRecord, fileExists: (String) -> Bool) -> String? {
+        let problem = "No se pudo devolver la copia. Comprueba la Papelera y su carpeta original."
         guard let source = r.trashPath, source.hasPrefix("/"), r.path.hasPrefix("/"),
-              !source.utf8.contains(0), !r.path.utf8.contains(0),
-              fileExists(source), WorktreeCleanupCore.isRealDirectory(source),
-              !fileExists(r.path), fileExists((r.path as NSString).deletingLastPathComponent) else {
-            return "No se pudo devolver la copia. Comprueba la Papelera y su carpeta original."
-        }
-        guard renamex_np(source, r.path, UInt32(RENAME_EXCL)) == 0 else {
-            return "No se pudo devolver la copia: " + String(cString: strerror(errno))
+              !source.utf8.contains(0), !r.path.utf8.contains(0), fileExists(source),
+              let identity = WorktreeDirectoryID.read(source), r.identity == nil || identity == r.identity,
+              !fileExists(r.path), fileExists((r.path as NSString).deletingLastPathComponent),
+              case .success(let ctx) = RepoContext.load(r.repo),
+              let entry = ctx.entries.dropFirst().first(where: { $0.path == WorktreeCleanupCore.realPath(r.path) }),
+              entry.locked, entry.lockReason == WorktreeCleanupCore.trashLockReason,
+              let admin = ctx.adminDir(for: r.path), WorktreeCleanupCore.isRegularFile(source + "/.git"),
+              WorktreeCleanupCore.fileSize(source + "/.git") < 65_536,
+              let link = try? String(contentsOfFile: source + "/.git", encoding: .utf8), link.hasPrefix("gitdir: ")
+        else { return problem }
+        let pointer = String(link.dropFirst(8)).trimmingCharacters(in: .newlines)
+        let resolved = pointer.hasPrefix("/") ? pointer : r.path + "/" + pointer
+        guard WorktreeCleanupCore.realPath(resolved) == WorktreeCleanupCore.realPath(admin),
+              renamex_np(source, r.path, UInt32(RENAME_EXCL)) == 0 else { return problem }
+        guard WorktreeDirectoryID.read(r.path) == identity else {
+            _ = renamex_np(r.path, source, UInt32(RENAME_EXCL))
+            return problem
         }
         return nil
     }

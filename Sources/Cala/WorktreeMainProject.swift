@@ -68,7 +68,7 @@ extension WorktreeCleanupCore {
             beforeEmptyHook?(dir.path)
             let current = scanMainProject(repoRoot: root)
             if let error = current.error { problems.append(error); break }
-            guard let fresh = current.regenerable.first(where: { $0.path == dir.path && $0.kind == dir.kind }) else {
+            guard let fresh = current.regenerable.first(where: { $0 == dir }) else {
                 problems.append("La carpeta cambió desde que se revisó: " + dir.path)
                 continue
             }
