@@ -1,138 +1,275 @@
+import Darwin
+import SQLite3
 import XCTest
 @testable import Cala
 
 final class AgentHistorySourceTests: XCTestCase {
     private var fixture: CleanupShardFixture!
+    private let source = AgentHistorySource()
+    private var tools: Tools!
+    private let day: Double = 86400
 
     override func setUpWithError() throws {
         fixture = try CleanupShardFixture()
+        tools = Tools()
     }
 
-    override func tearDownWithError() throws {
-        try fixture.remove()
-    }
+    override func tearDownWithError() throws { try fixture.remove() }
 
-    func testEditingNestedCompanionKeepsTheWholeConversationAtExecution() throws {
-        let prefix = ".claude/projects/project/session"
-        let old = -CleanupLimits.oldConversations - 10
-        _ = try transcript(prefix, age: old)
-        _ = try transcript(prefix + "/subagents/work", age: old)
-        for dir in [prefix + "/subagents", prefix] { try fixture.date(dir, fixture.now.addingTimeInterval(old)) }
-        let source = AgentHistorySource()
-        let ctx = fixture.context()
-        let row = try XCTUnwrap(source.oldConversationsAction(ctx))
-        try fixture.date(prefix + "/subagents/work.jsonl", fixture.now)
-        XCTAssertNil(source.oldConversationsAction(ctx))
-        XCTAssertFalse(source.perform(row, ctx).done)
-    }
+    private final class Tools: ToolRunning, ToolLocating {
+        let developerToolsInstalled = false
+        var available = true
+        var supportsDelete = true
+        var calls = [ToolCommand]()
+        var homes = [String?]()
 
-    func testOldConversationsOnlyOlderThan180dAndNotBusy() throws {
-        let cut = -CleanupLimits.oldConversations
-        let old = try transcript(".claude/projects/project/old", age: cut - 1)
-        let companion = try fixture.directory(".claude/projects/project/old")
-        let closed = try transcript(".codex/sessions/2030/02/20/closed", age: cut - 1)
-        let archived = try transcript(".codex/archived_sessions/archive", age: cut - 1)
-        let busyTranscript = try transcript(".codex/sessions/2030/02/20/open", age: cut - 1)
-        _ = try transcript(".claude/projects/project/running", age: cut - 1)
-        let busyFolder = try fixture.directory(".claude/projects/project/running")
-        _ = try transcript(".claude/projects/project/boundary", age: cut)
-        _ = try transcript(".claude/projects/project/recent", age: cut + 1)
-        _ = try transcript(".claude/projects/project/old/subagents/nested-agent", age: cut - 1)
-        _ = try transcript("Library/Application Support/Independent Editor/User/workspaceStorage/editor", age: cut - 1)
-        let source = AgentHistorySource()
-        let ctx = fixture.context(busy: { [busyFolder + "/open", busyTranscript] })
-        let row = try XCTUnwrap(source.oldConversationsAction(ctx))
-        XCTAssertEqual(row.operation, .none)
-        XCTAssertEqual(Set(row.paths), [old, companion, closed, archived])
-        XCTAssertFalse(row.isSelectable)
-        XCTAssertFalse(source.perform(row, ctx).done)
-    }
+        func executable(_ name: String) -> String? { available && name == "codex" ? "/fake/codex" : nil }
 
-    func testCompanionWithUnverifiableTreeKeepsTranscriptAtOriginalPath() throws {
-        let name = ".claude/projects/project/old"
-        let age = -CleanupLimits.oldConversations - 10
-        let transcript = try transcript(name, age: age)
-        let folder = try fixture.directory(name)
-        try fixture.date(name, fixture.now.addingTimeInterval(age))
-        let source = AgentHistorySource(), ctx = fixture.context()
-        let row = try XCTUnwrap(source.oldConversationsAction(ctx))
-        try fixture.write(Data("gitdir: elsewhere".utf8), at: name + "/.git")
-        try fixture.date(name + "/.git", fixture.now.addingTimeInterval(age))
-        try fixture.date(name, fixture.now.addingTimeInterval(age))
-        XCTAssertFalse(source.perform(row, ctx).done)
-        for path in [transcript, folder] { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
-    }
-
-    func testHistoryNeverRecommended() throws {
-        let claude = try fixture.directory("custom-claude/projects")
-        let codex = try fixture.directory("custom-codex/sessions")
-        let archive = try fixture.directory("custom-codex/archived_sessions")
-        let workspaces = try fixture.directory("Library/Application Support/Independent Editor/User/workspaceStorage")
-        let global = try fixture.directory("Library/Application Support/Independent Editor/User/globalStorage")
-        _ = try transcript("custom-claude/projects/project/old", age: -CleanupLimits.oldConversations - 1)
-        let source = AgentHistorySource()
-        let ctx = fixture.context(environment: ["CLAUDE_CONFIG_DIR": "~/custom-claude", "CODEX_HOME": "~/custom-codex"])
-        let rows = source.discover(ctx)
-        XCTAssertEqual(rows.map(\.measureRoots), [[claude], [codex, archive], [workspaces, global]])
-        for row in rows {
-            XCTAssertEqual(row.safety, .showOnly)
-            XCTAssertEqual(row.operation, .none)
-            XCTAssertFalse(row.isRecommended)
-            XCTAssertFalse(row.isSelectable)
-            XCTAssertFalse(source.perform(row, ctx).done)
+        func run(_ command: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput {
+            calls.append(command)
+            if command.executable == "/usr/bin/sqlite3" {
+                guard command.arguments.contains("-readonly") else {
+                    XCTFail("All index reads must be read-only")
+                    return .init(status: 1, stdout: "", stderr: "", timedOut: false, launchFailed: false)
+                }
+                return ToolProcess.live.run(command, environment: environment, cwd: cwd, isCancelled: isCancelled)
+            }
+            XCTAssertEqual(command.executable, "/fake/codex")
+            homes.append(environment["CODEX_HOME"])
+            let help = command.arguments == ["delete", "--help"]
+            if !help {
+                XCTAssertEqual(Array(command.arguments.prefix(2)), ["delete", "--force"])
+                XCTAssertNotNil(UUID(uuidString: command.arguments.last ?? ""))
+            }
+            return .init(status: 0, stdout: help && supportsDelete ? "Usage: codex delete [OPTIONS] <SESSION>\n --force" : "",
+                         stderr: "", timedOut: false, launchFailed: false)
         }
-        XCTAssertNotNil(source.oldConversationsAction(ctx))
+
+        var deletes: [ToolCommand] { calls.filter { $0.arguments.starts(with: ["delete", "--force"]) } }
     }
 
-    func testPerformRechecksConversationsAndIgnoresNewlyEligiblePaths() throws {
-        let cut = -CleanupLimits.oldConversations
-        let selected = try transcript(".claude/projects/project/selected", age: cut - 1)
-        let stays = try transcript(".claude/projects/project/stays", age: cut - 1)
-        let newlyOld = try transcript(".claude/projects/project/newly-old", age: cut + 1)
-        let source = AgentHistorySource()
-        let row = try XCTUnwrap(source.oldConversationsAction(fixture.context()))
-        try fixture.date(".claude/projects/project/newly-old.jsonl", fixture.now.addingTimeInterval(cut - 1))
-        let ctx = fixture.context(busy: { [selected] })
-        let result = source.perform(row, ctx)
+    private func context(runningApps: [RunningAppInfo] = [], busy: @escaping () -> [String]? = { [] }) -> CleanupContext {
+        .init(home: fixture.home, environment: .init(path: [], variables: [:]), tools: tools, runner: tools,
+              runningApps: runningApps, ownBundleID: nil, busyPaths: busy, projects: [], now: fixture.now,
+              isCancelled: { false }, sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: self.fixture.home) })
+    }
+
+    private func row(_ filter: AgentConversationFilter, _ rows: [CleanupRow]) throws -> CleanupRow {
+        try XCTUnwrap(rows.first { $0.conversationFilter == filter })
+    }
+
+    private func stamp(_ days: Double) -> String {
+        ISO8601DateFormatter().string(from: fixture.now.addingTimeInterval(-days * day))
+    }
+
+    private func message(_ days: Double, extra: String = "") -> String {
+        "{\"type\":\"user\",\"timestamp\":\"\(stamp(days))\",\"content\":\"\(extra)\"}\n"
+    }
+
+    private func uuid() -> String { UUID().uuidString.lowercased() }
+    private func transcript(_ id: String) -> String { ".claude/projects/project/" + id + ".jsonl" }
+    private func archived(_ id: String, value: Bool) throws {
+        try fixture.json(["cliSessionId": id, "isArchived": value, "lastActivityAt": fixture.now.timeIntervalSince1970 * 1000],
+                         at: "Library/Application Support/Claude/claude-code-sessions/account/org/local_" + id + ".json")
+    }
+
+    @discardableResult private func write(_ relative: String, _ text: String, mtimeDays: Double = 2) throws -> String {
+        try fixture.write(Data(text.utf8), at: relative)
+        try fixture.date(relative, fixture.now.addingTimeInterval(-mtimeDays * day))
+        return fixture.home + "/" + relative
+    }
+
+    private func allocated(_ path: String) throws -> Int64 {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+        return Int64(info.st_blocks) * 512
+    }
+
+    func testFourFiltersUseLastMessageAndAllocatedBytesIncludingCompanion() throws {
+        let old = uuid(), week = uuid(), recent = uuid()
+        let bookkeeping = "{\"type\":\"file-history-snapshot\",\"timestamp\":\"\(stamp(1))\"}\n"
+        let oldPath = try write(transcript(old), message(100) + message(40, extra: String(repeating: "x", count: 20_000)) + bookkeeping)
+        let weekPath = try write(transcript(week), message(90) + message(8), mtimeDays: 80)
+        let recentPath = try write(transcript(recent), message(90) + message(3), mtimeDays: 80)
+        let sibling = ".claude/projects/project/" + old
+        let companion = try write(sibling + "/subagents/agent-1.jsonl", message(99))
+        let folder = fixture.home + "/" + sibling
+        try archived(old, value: true)
+        let rows = source.discover(context())
+        XCTAssertEqual(rows.compactMap(\.conversationFilter), AgentConversationFilter.allCases)
+        XCTAssertFalse(rows.contains(where: \.isRecommended))
+        let oldRow = try row(.olderThan30Days, rows)
+        XCTAssertEqual(Set(oldRow.paths), [oldPath, folder])
+        XCTAssertEqual(Set(try row(.olderThan7Days, rows).paths), [oldPath, folder, weekPath])
+        XCTAssertEqual(Set(try row(.archivedOnly, rows).paths), [oldPath, folder])
+        XCTAssertEqual(Set(try row(.allExceptOpen, rows).paths), [oldPath, folder, weekPath, recentPath])
+        let expected = try [oldPath, folder, folder + "/subagents", companion].map(allocated).reduce(0, +)
+        XCTAssertEqual(source.measure(oldRow, context())?.bytes, expected)
+        XCTAssertEqual(oldRow.conversationTrashBytes, expected)
+        XCTAssertEqual(oldRow.conversationPermanentBytes, 0)
+        XCTAssertTrue(source.perform(oldRow, context()).done)
+        for name in [old, old + ".jsonl", old + "/subagents/agent-1.jsonl"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/" + name))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: weekPath))
+    }
+
+    func testLivePidDesktopAndRecentWritesAreExcludedEvenWhenArchivedOrOld() throws {
+        let live = uuid(), desktop = uuid(), writing = uuid(), helper = uuid(), closed = uuid()
+        for id in [live, desktop, helper, closed] { try write(transcript(id), message(45)) }
+        try write(transcript(writing), message(100), mtimeDays: 10 / 1440)
+        try write(".claude/projects/project/" + helper + "/tool-results/result.txt", "active", mtimeDays: 0)
+        try fixture.json(["pid": getpid(), "sessionId": live], at: ".claude/sessions/\(getpid()).json")
+        try archived(live, value: true)
+        try archived(desktop, value: false)
+        let rows = source.discover(context())
+        XCTAssertEqual(try row(.allExceptOpen, rows).paths, [fixture.home + "/" + transcript(closed)])
+        XCTAssertTrue(try row(.archivedOnly, rows).paths.isEmpty)
+    }
+
+    func testMemorySettingsSymlinksAndForeignStoresStayOutsideSelections() throws {
+        let valid = uuid(), badSibling = uuid(), linked = uuid()
+        let kept = try write(transcript(valid), message(60))
+        for path in [".claude/projects/project/memory/" + uuid() + ".jsonl", ".claude/projects/project/CLAUDE.md",
+                     ".claude/settings.json", ".claude/projects/project/auth.json", ".codex/auth.json",
+                     ".codex/memory/rollout-" + uuid() + ".jsonl", "Documents/" + uuid() + ".jsonl"] {
+            try write(path, message(80))
+        }
+        try FileManager.default.createSymbolicLink(atPath: fixture.home + "/" + transcript(linked), withDestinationPath: kept)
+        try write(transcript(badSibling), message(60))
+        let dir = try fixture.directory(".claude/projects/project/" + badSibling)
+        try FileManager.default.createSymbolicLink(atPath: dir + "/result", withDestinationPath: kept)
+        let protected = uuid()
+        try write(transcript(protected), message(60))
+        try write(".claude/projects/project/" + protected + "/memory/notes.md", "keep")
+        XCTAssertEqual(try row(.allExceptOpen, source.discover(context())).paths, [kept])
+    }
+
+    func testPerformSkipsChangedAndNewlyOpenItemsAndNeverAddsANewSession() throws {
+        let good = uuid(), changed = uuid(), live = uuid(), nested = uuid(), added = uuid()
+        for id in [good, changed, live, nested] { try write(transcript(id), message(60)) }
+        let child = ".claude/projects/project/" + nested + "/tool-results/a"
+        try write(child, "first")
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        try write(transcript(changed), message(3), mtimeDays: 50)
+        try archived(live, value: false)
+        try write(child, "replaced data", mtimeDays: 50)
+        try write(transcript(added), message(80))
+        let result = source.perform(selection, context())
         XCTAssertFalse(result.done)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: stays))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: newlyOld))
+        XCTAssertFalse(result.problems.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/" + transcript(good)))
+        for id in [changed, live, nested, added] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/" + transcript(id)))
+        }
     }
 
-    func testUnknownBusyStatusOrCompanionChangesRefuseAction() throws {
-        let transcript = try transcript(".claude/projects/project/old", age: -CleanupLimits.oldConversations - 1)
-        let source = AgentHistorySource()
-        let row = try XCTUnwrap(source.oldConversationsAction(fixture.context()))
-        XCTAssertEqual(row.paths, [transcript])
-        let unknown = fixture.context(busy: { nil })
-        XCTAssertNil(source.oldConversationsAction(unknown))
-        XCTAssertFalse(source.perform(row, unknown).done)
-        _ = try fixture.directory(".claude/projects/project/old")
-        XCTAssertFalse(source.perform(row, fixture.context()).done)
+    func testCodexReadsStateReadOnlyAndOnlyRunsVerifiedDeleteForTheApprovedUUID() throws {
+        let indexed = uuid(), ordinary = uuid(), claude = uuid(), open = uuid()
+        let indexPath = try write(".codex/sessions/2029/01/01/rollout-" + indexed + ".jsonl", message(2))
+        let oldPath = try write(".codex/sessions/2029/01/01/rollout-" + ordinary + ".jsonl", message(12))
+        try write(".codex/sessions/rollout-" + open + ".jsonl", message(80))
+        try write(".codex/thread-writer-locks/" + open + ".lock", "")
+        let claudePath = try write(transcript(claude), message(40))
+        let dbPath = fixture.home + "/.codex/state_5.sqlite"
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let epoch = Int(fixture.now.addingTimeInterval(-45 * day).timeIntervalSince1970)
+        let sql = """
+        CREATE TABLE threads(id TEXT PRIMARY KEY, updated_at INTEGER, archived INTEGER, rollout_path TEXT);
+        INSERT INTO threads VALUES ('\(indexed)', \(epoch), 1, '\(indexPath)');
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let original = try Data(contentsOf: URL(fileURLWithPath: dbPath))
+        let rows = source.discover(context())
+        let mixed = try row(.olderThan30Days, rows)
+        XCTAssertEqual(Set(mixed.paths), [indexPath, claudePath])
+        XCTAssertEqual(mixed.conversationPermanentBytes, try allocated(indexPath))
+        XCTAssertEqual(mixed.conversationTrashBytes, try allocated(claudePath))
+        XCTAssertEqual(Set(try row(.olderThan7Days, rows).paths), [indexPath, oldPath, claudePath])
+        let selection = try row(.archivedOnly, rows)
+        XCTAssertEqual(selection.paths, [indexPath])
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(source.perform(selection, context()).done)
+        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", indexed]])
+        XCTAssertTrue(tools.homes.allSatisfy { $0 == fixture.home + "/.codex" })
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dbPath)), original)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexPath))
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE threads SET updated_at=updated_at+60", nil, nil, nil), SQLITE_OK)
+        XCTAssertFalse(source.perform(selection, context()).done)
+        XCTAssertEqual(tools.deletes.count, 1)
     }
 
-    func testNewlyBusyCompanionAbortsEntireTrashOperation() throws {
-        let name = ".claude/projects/project/old"
-        let old = -CleanupLimits.oldConversations - 1
-        let transcript = try transcript(name, age: old)
-        let nested = try self.transcript(name + "/subagents/session", age: old)
-        for dir in [name, name + "/subagents"] { try fixture.date(dir, fixture.now.addingTimeInterval(old)) }
-        let source = AgentHistorySource()
-        let row = try XCTUnwrap(source.oldConversationsAction(fixture.context()))
-        var reads = 0
-        let ctx = fixture.context(busy: {
-            reads += 1
-            return reads == 1 ? [] : [nested]
+    func testCompressedRolloutUsesLastDecodedTimestampAndCompressedAllocatedSize() throws {
+        let id = uuid()
+        let file = ".codex/archived_sessions/rollout-" + id + ".jsonl.zst"
+        let body = Data((message(85) + message(10)).utf8)
+        let header = body.count << 3 | 1
+        var frame = Data([0x28, 0xb5, 0x2f, 0xfd, 0, 0x38, UInt8(truncatingIfNeeded: header), UInt8(header >> 8), 0])
+        frame.append(body)
+        try fixture.write(frame, at: file)
+        try fixture.date(file, fixture.now.addingTimeInterval(-50 * day))
+        let rows = source.discover(context())
+        let path = fixture.home + "/" + file
+        XCTAssertTrue(try row(.olderThan30Days, rows).paths.isEmpty)
+        XCTAssertEqual(try row(.olderThan7Days, rows).paths, [path])
+        XCTAssertEqual(try row(.archivedOnly, rows).conversationPermanentBytes, try allocated(path))
+        let selection = try row(.allExceptOpen, rows)
+        try write(".codex/thread-writer-locks/" + id + ".lock", "")
+        XCTAssertFalse(source.perform(selection, context()).done)
+        XCTAssertTrue(tools.deletes.isEmpty)
+    }
+
+    func testSessionOpenedDuringBusyCheckStaysOutOfTrash() throws {
+        let id = uuid()
+        let path = try write(transcript(id), message(50))
+        let selected = try row(.olderThan30Days, source.discover(context()))
+        let ctx = context(busy: {
+            do { try self.fixture.json(["pid": getpid(), "sessionId": id], at: ".claude/sessions/\(getpid()).json") }
+            catch { XCTFail("Could not open test session") }
+            return []
         })
-        XCTAssertFalse(source.perform(row, ctx).done)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: transcript))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: nested))
+        XCTAssertFalse(source.perform(selected, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
     }
 
-    private func transcript(_ relative: String, age: TimeInterval) throws -> String {
-        let file = relative + ".jsonl"
-        try fixture.write(Data("{}\n".utf8), at: file)
-        try fixture.date(file, fixture.now.addingTimeInterval(age))
-        return fixture.home + "/" + file
+    func testRecentCodexThreadInRunningAppAndDuplicateUUIDAreExcluded() throws {
+        let recent = uuid(), duplicated = uuid(), unique = uuid()
+        try write(".codex/sessions/rollout-" + recent + ".jsonl", message(0.5))
+        try write(".codex/sessions/rollout-" + duplicated + ".jsonl", message(60))
+        try write(".codex/archived_sessions/rollout-" + duplicated + ".jsonl", message(60))
+        let kept = try write(".codex/sessions/rollout-" + unique + ".jsonl", message(60))
+        let app = RunningAppInfo(bundleID: "com.openai.codex", name: "Codex", executableName: "Codex")
+        XCTAssertEqual(try row(.allExceptOpen, source.discover(context(runningApps: [app]))).paths, [kept])
+    }
+
+    func testEngineKeepsEveryOverlappingFilterSelectable() throws {
+        let id = uuid()
+        // Random printable data also occupies the minimum offer size on compressed volumes.
+        let content = (0..<37000).map { _ in UUID().uuidString }.joined()
+        try write(transcript(id), message(60, extra: content))
+        try archived(id, value: true)
+        let engine = CleanupEngine(sources: [source])
+        var rows = [CleanupRow]()
+        engine.discoverAll(context()) { rows = $0 }
+        XCTAssertEqual(rows.compactMap(\.conversationFilter), AgentConversationFilter.allCases)
+        XCTAssertTrue(rows.allSatisfy { $0.isSelectable && $0.operation != .none })
+    }
+
+    func testMissingOrUnsupportedCodexIsNeverOffered() throws {
+        let path = try write(".codex/sessions/rollout-" + uuid() + ".jsonl", message(60))
+        tools.available = false
+        XCTAssertTrue(source.discover(context()).allSatisfy { $0.paths.isEmpty && !$0.isSelectable })
+        XCTAssertTrue(tools.calls.isEmpty)
+        tools.available = true
+        tools.supportsDelete = false
+        XCTAssertTrue(source.discover(context()).allSatisfy { $0.paths.isEmpty })
+        tools.supportsDelete = true
+        let approved = try row(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(approved.paths, [path])
+        tools.available = false
+        XCTAssertFalse(source.perform(approved, context()).done)
+        XCTAssertTrue(tools.deletes.isEmpty)
     }
 }
