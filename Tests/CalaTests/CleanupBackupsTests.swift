@@ -4,6 +4,7 @@ import XCTest
 
 final class CleanupBackupsTests: XCTestCase {
     override func tearDown() {
+        CleanupBackups.beforePublish = nil
         WTSandbox.cleanupAll()
         super.tearDown()
     }
@@ -23,7 +24,9 @@ final class CleanupBackupsTests: XCTestCase {
         let sb = try WTSandbox()
         let log = URL(fileURLWithPath: sb.base + "/records")
         try WorktreeTrashLog.add(.init(path: sb.base + "/gone", repo: sb.repo, date: Date()), to: log)
-        for suffix in ["", "-changes", "-reflog", "-work"] { _ = try installRef("my-copy" + suffix, in: sb) }
+        try sb.write("README.md", "stashed")
+        _ = try installRef("my-copy-changes", in: sb, commit: sb.git(["stash", "create"]))
+        for suffix in ["", "-reflog", "-work"] { _ = try installRef("my-copy" + suffix, in: sb) }
         try sb.git(["update-ref", "refs/cala-backups/unknown", "HEAD"])
         let refs = CleanupBackups.list(repos: [], trashLog: log)
         XCTAssertEqual(Set(refs.map(\.kind)), [.orphan, .reflog, .work, .legacyChanges])
@@ -74,7 +77,11 @@ final class CleanupBackupsTests: XCTestCase {
     func testPutBackRefusesExistingPath() throws {
         let sb = try WTSandbox()
         let trash = sb.base + "/trash/item", dest = sb.base + "/back"
-        try sb.write("file", "only copy", in: trash)
+        try sb.addWorktree(dest, branch: "trashed")
+        try sb.write("file", "only copy", in: dest)
+        try sb.git(["worktree", "lock", "--reason", WorktreeCleanupCore.trashLockReason, dest])
+        try FileManager.default.createDirectory(atPath: sb.base + "/trash", withIntermediateDirectories: true)
+        try FileManager.default.moveItem(atPath: dest, toPath: trash)
         let record = WorktreeTrashRecord(path: dest, repo: sb.repo, trashPath: trash, date: Date())
         try FileManager.default.createDirectory(atPath: dest, withIntermediateDirectories: false)
         XCTAssertNotNil(CleanupBackups.putBack(record, fileExists: wtExists))
@@ -92,5 +99,45 @@ final class CleanupBackupsTests: XCTestCase {
         XCTAssertFalse(CleanupBackups.trashAutoEmpties { false })
         XCTAssertFalse(CleanupBackups.trashAutoEmpties { nil })
         XCTAssertFalse(CleanupBackups.trashAutoEmpties { "false" })
+    }
+}
+
+extension CleanupBackupsTests {
+    func testLegacyOrphanNamedChangesRestoresItsExactCommit() throws {
+        let sb = try WTSandbox()
+        let ref = try installRef("topic-changes", in: sb)
+        let backup = try XCTUnwrap(list(sb).first { $0.ref == ref })
+        XCTAssertEqual(backup.kind, .orphan)
+        XCTAssertEqual(backup.name, "topic-changes")
+        let branch = try CleanupBackups.restoreAsBranch(backup).get()
+        XCTAssertEqual(try sb.git(["rev-parse", branch]), backup.sha)
+        let typed = try WorktreeCleanupCore.keepOrphans(name: "topic-changes", head: backup.sha, tips: [backup.sha], repo: sb.repo).get()
+        XCTAssertTrue(try XCTUnwrap(typed.first).hasPrefix("refs/cala-backups/orphan/"))
+    }
+
+    func testDestinationAppearingBeforePublicationRemainsEmpty() throws {
+        let sb = try WTSandbox()
+        _ = try installRef("work/copy", in: sb)
+        let backup = try XCTUnwrap(list(sb).first)
+        let path = sb.base + "/restore"
+        CleanupBackups.beforePublish = { dest in XCTAssertEqual(mkdir(dest, 0o700), 0) }
+        XCTAssertThrowsError(try CleanupBackups.restoreWorktree(backup, at: path).get())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: path), [])
+        XCTAssertFalse(try sb.worktreePaths().contains(path))
+    }
+
+    func testPutBackRejectsReusedTrashNameEvenWithCopiedGitFile() throws {
+        let sb = try WTSandbox()
+        let dest = sb.base + "/original", source = sb.base + "/in-trash"
+        try sb.addWorktree(dest, branch: "copy")
+        try sb.git(["worktree", "lock", "--reason", WorktreeCleanupCore.trashLockReason, dest])
+        try FileManager.default.moveItem(atPath: dest, toPath: source)
+        let record = WorktreeTrashRecord(path: dest, repo: sb.repo, trashPath: source, date: Date())
+        try FileManager.default.moveItem(atPath: source, toPath: source + "-real")
+        try sb.write("personal", "foreign", in: source)
+        try FileManager.default.copyItem(atPath: source + "-real/.git", toPath: source + "/.git")
+        XCTAssertNotNil(CleanupBackups.putBack(record, fileExists: wtExists))
+        XCTAssertFalse(wtExists(dest))
+        XCTAssertTrue(wtExists(source + "/personal"))
     }
 }
