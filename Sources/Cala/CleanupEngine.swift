@@ -28,8 +28,14 @@ extension CleanupRow {
     }
 
     var selectedPermanentBytes: Int64 {
-        let items = conversationItems ?? [self]
-        return items.filter { !$0.movesToTrash }.reduce(0) { $0 + ($1.estimate?.bytes ?? 0) }
+        permanentBytes { _ in true }
+    }
+
+    func permanentBytes(where includes: (CleanupEstimateKind) -> Bool) -> Int64 {
+        (conversationItems ?? [self]).reduce(0) { total, item in
+            guard !item.movesToTrash, let estimate = item.estimate, includes(estimate.kind) else { return total }
+            return total + estimate.bytes
+        }
     }
 }
 
@@ -147,6 +153,7 @@ final class CleanupEngine {
         var claimed = Set(ctx.claimed)
         var rowIDs = Set<String>()
         var actionableRoots = ctx.claimed
+        var canonicalPaths: [String: String] = [:]
 
         for category in CleanupSourceID.allCases where category != .worktrees {
             guard !context.isCancelled(), cache.isCurrent(pass) else { return }
@@ -173,7 +180,7 @@ final class CleanupEngine {
                 let previousRoots = actionableRoots
                 for index in added.indices {
                     added[index].discovery = discovery
-                    guard added[index].isSelectable else { continue }
+                    guard added[index].isEligible else { continue }
                     let roots = added[index].measureRoots
                     // The picker offers alternative views of the same conversations.
                     // Only other sources may block an alternative's paths.
@@ -185,6 +192,17 @@ final class CleanupEngine {
                     } else {
                         actionableRoots += roots
                     }
+                }
+                for index in added.indices {
+                    var roots: [String] = []
+                    var seen = Set<String>()
+                    for path in CleanupRules.operationRoots(added[index]) {
+                        guard !context.isCancelled() else { return }
+                        let canonical = canonicalPaths[path] ?? WorktreeCleanupCore.realPath(path)
+                        canonicalPaths[path] = canonical
+                        if seen.insert(canonical).inserted { roots.append(canonical) }
+                    }
+                    added[index].canonicalSelectionRoots = roots
                 }
                 for row in added {
                     for path in row.paths + row.measureRoots where claimed.insert(path).inserted {
@@ -233,6 +251,11 @@ final class CleanupEngine {
         measurementQueue.addOperation {
             var measured = row
             measured.estimate = self.measure(row, ctx, during: pass, refresh: true)
+            if measured.estimate != nil, let source = self.source(for: row.source) {
+                var context = self.context(for: row, in: ctx)
+                context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
+                measured = source.prepareMeasured(measured, context)
+            }
             measured.isMeasuring = false
             var delivered = false
             self.cache.deliver(pass) {
@@ -415,6 +438,14 @@ final class CleanupSelectionEstimator {
         self.discovery = discovery
     }
 
+    func cancel() {
+        lock.withLock {
+            generation += 1
+            pending?.cancel()
+            pending = nil
+        }
+    }
+
     func request(exactRoots: [String], additive: Int64, done: @escaping (Int64) -> Void) {
         request(exactRows: [], additionalRoots: exactRoots, additive: additive, done: done)
     }
@@ -422,11 +453,6 @@ final class CleanupSelectionEstimator {
     /// Additional roots (for example worktrees) are fully selected.
     func request(exactRows: [CleanupRow], additionalRoots: [String] = [], additive: Int64,
                  done: @escaping (Int64) -> Void) {
-        var selection = additionalRoots.map { Root(path: $0, excluding: []) }
-        for row in exactRows {
-            selection += row.measureRoots.map { Root(path: $0, excluding: row.measureExcluding) }
-        }
-        let roots = Self.canonical(selection)
         lock.lock()
         defer { lock.unlock() }
         if let discovery, exactRows.contains(where: { row in
@@ -437,6 +463,12 @@ final class CleanupSelectionEstimator {
         pending?.cancel()
         let task = DispatchWorkItem { [weak self] in
             guard let self, self.isCurrent(request) else { return }
+            var selection = additionalRoots.map { Root(path: $0, excluding: []) }
+            for row in exactRows {
+                selection += row.measureRoots.map { Root(path: $0, excluding: row.measureExcluding) }
+            }
+            let roots = Self.canonical(selection)
+            guard self.isCurrent(request) else { return }
             let exact = DiskEstimate.cancellationState.withValue({ !self.isCurrent(request) }) {
                 self.cached(roots) ?? (roots.isEmpty ? 0 : self.measure(roots))
             }

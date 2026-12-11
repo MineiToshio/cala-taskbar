@@ -63,6 +63,129 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(model.summary.freed, 500_000_000)
     }
 
+    func testUncheckedGroupStaysOffAsRowsFinishAndMixedShowsIndividualChoices() {
+        for group in CleanupOfferGroup.allCases {
+            let id: (Int) -> String
+            let source: (Int) -> CleanupSourceID
+            switch group {
+            case .browsers: id = { "browsers:\($0)" }; source = { _ in .browsers }
+            case .builds: id = { $0 == 0 ? "xcode:derived-data" : "toolCaches:go-build" }; source = { $0 == 0 ? .xcode : .toolCaches }
+            case .downloads: id = { "toolCaches:download-\($0)" }; source = { _ in .toolCaches }
+            case .projects: id = { "projects:\($0)" }; source = { _ in .projects }
+            }
+            let model = CleanupModel()
+            let rows = (0...1).map { index in
+                CleanupRow(id: id(index), source: source(index), title: "", detail: "",
+                           safety: .safe, recognized: true, autoMarkable: true, projectName: "Project",
+                           estimate: .init(bytes: 200_000_000, kind: .exact), isMeasuring: index == 1,
+                           operation: group == .projects ? .moveToTrash(["/fixture/\(index)"]) : .commands([]))
+            }
+            model.rows = rows
+            model.restoreChoices()
+            model.setGroupSelected(group, true)
+            XCTAssertEqual(model.groupSelection(group), .on)
+            model.setGroupSelected(group, false)
+            model.rows[1].isMeasuring = false
+            model.restoreChoices()
+            XCTAssertEqual(model.groupSelection(group), .off)
+            XCTAssertTrue(model.selectedRows.isEmpty)
+
+            model.setSelected(rows[1].id, true)
+            model.restoreChoices()
+            XCTAssertEqual(model.groupSelection(group), .mixed)
+            XCTAssertEqual(model.selectedRows.map(\.id), [rows[1].id])
+            model.setGroupSelected(group, false)
+            XCTAssertEqual(model.groupSelection(group), .off)
+            XCTAssertTrue(model.selectedRows.isEmpty)
+        }
+    }
+
+    func testPendingJointTotalIsProvisionalAndUpperBoundsStaySeparate() {
+        let model = CleanupModel()
+        model.rows = [
+            .init(id: "xcode:one", source: .xcode, title: "A", detail: "", measureRoots: ["/fixture/a"],
+                  safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: 200_000_000, kind: .exact),
+                  operation: .emptyContents(roots: ["/fixture/a"], keep: [])),
+            .init(id: "xcode:two", source: .xcode, title: "B", detail: "", measureRoots: ["/fixture/b"],
+                  safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: 300_000_000, kind: .exact),
+                  operation: .emptyContents(roots: ["/fixture/b"], keep: [])),
+            .init(id: "docker:cache", source: .docker, title: "Docker", detail: "",
+                  safety: .review, recognized: true, autoMarkable: false, estimate: .init(bytes: 400_000_000, kind: .upTo),
+                  operation: .commands([]))
+        ]
+        model.restoreChoices()
+        model.setGroupSelected(.downloads, true)
+        XCTAssertTrue(model.summary.isProvisional)
+        XCTAssertEqual(model.summary.freed, 300_000_000)
+        XCTAssertEqual(model.summary.estimatedFreed, 400_000_000)
+        XCTAssertEqual(model.summary.progressTitle, "Puedes liberar al menos \(diskBytes(300_000_000))")
+        XCTAssertEqual(model.summary.confirmation, "¿Liberar espacio?")
+        let lines = CleanupModel.confirmationLines(model.selectedRows, worktrees: [], total: model.summary)
+        XCTAssertTrue(lines.contains { $0.contains("mínimo provisional") })
+        XCTAssertTrue(lines.contains { $0.contains(diskBytes(400_000_000)) })
+        model.closeWindow()
+    }
+
+    func testClosingWindowCancelsJointMeasurementAndPreventsScan() {
+        let started = expectation(description: "joint measurement started")
+        let cancelled = expectation(description: "joint measurement cancelled")
+        let estimator = CleanupSelectionEstimator { _ in
+            started.fulfill()
+            let deadline = Date().addingTimeInterval(3)
+            while DiskEstimate.cancellation?() == false && Date() < deadline { Thread.sleep(forTimeInterval: 0.001) }
+            if DiskEstimate.cancellation?() == true { cancelled.fulfill() }
+            return 42
+        }
+        let model = CleanupModel(selectionEstimator: estimator)
+        model.beginWindowSession()
+        model.rows = ["/fixture/one", "/fixture/two"].map { path in
+            .init(id: "xcode:" + path, source: .xcode, title: "", detail: "", measureRoots: [path],
+                  safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: 200_000_000, kind: .exact),
+                  operation: .emptyContents(roots: [path], keep: []))
+        }
+        model.restoreChoices()
+        wait(for: [started], timeout: 3)
+        model.closeWindow()
+        model.scan(force: true)
+        wait(for: [cancelled], timeout: 3)
+        XCTAssertFalse(model.scanning)
+        XCTAssertFalse(model.reviewing)
+        XCTAssertEqual(model.selectionBytes, 0)
+    }
+
+    func testCleanupCompletionDoesNotRescanAClosedWindow() throws {
+        let sb = try WTSandbox(), path = sb.base + "/finished"
+        try sb.addWorktree(path, branch: "finished")
+        let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 1024)
+        let model = CleanupModel()
+        model.beginWindowSession()
+        model.worktrees = [copy]
+        model.setAction(copy.id, .delete)
+
+        let release = DispatchSemaphore(value: 0)
+        let completed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in model.result != nil }, object: nil)
+        model.removeSelected(confirm: { _, _, _ in true }, runWorktrees: { plan in
+            XCTAssertEqual(plan.trash.map(\.id), [path])
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            return .init()
+        })
+        XCTAssertTrue(model.working)
+        model.closeWindow()
+        release.signal()
+        wait(for: [completed], timeout: 5)
+        XCTAssertFalse(model.working)
+        XCTAssertFalse(model.scanning)
+        XCTAssertTrue(wtExists(path))
+    }
+
+    func testSpotlightCardDistinguishesFailureFromAnEmptySearch() {
+        XCTAssertNil(CleanupReview.largeFileCard(.failed).sizeText)
+        XCTAssertEqual(CleanupReview.largeFileCard(.failed).largeFileSearch, .failed)
+        XCTAssertEqual(CleanupReview.largeFileCard(.empty).bytes, 0)
+        XCTAssertEqual(CleanupReview.largeFileCard(.matches).largeFileSearch, .matches)
+        XCTAssertNil(CleanupReview.largeFileCard(.matches).bytes)
+    }
+
     // MARK: Worktree rows on the new classifier (real `git init` repositories in a temporary folder)
 
     override func tearDown() {
@@ -294,9 +417,11 @@ final class CleanupTests: XCTestCase {
             estimate: .init(bytes: 300_000_000, kind: .reported), operation: .moveToTrash(["/one/node_modules"]))
         model.rows = [permanent, project]
         model.setSelected([permanent, project], true)
-        XCTAssertEqual(model.summary, .init(freed: 500_000_000, trashed: 300_000_000, hasPermanent: true, hasTrash: true))
+        XCTAssertEqual(model.summary, .init(freed: 0, trashed: 300_000_000, hasPermanent: true, hasTrash: true,
+                                           estimatedFreed: 500_000_000))
         let lines = CleanupModel.confirmationLines(model.selectedRows, worktrees: [], total: model.summary)
         XCTAssertEqual(lines, [
+            "Espacio adicional estimado de \(diskBytes(500_000_000))",
             "Se borrarán descargas guardadas por tus herramientas. Esos archivos se volverán a crear cuando hagan falta.",
             "Van a la Papelera: Descargas de tus proyectos (\(diskBytes(300_000_000)))."
         ])
@@ -423,6 +548,42 @@ final class CleanupTests: XCTestCase {
         XCTAssertNil(model.actions[path])
         XCTAssertEqual(model.conversationFilter, .olderThan30Days)
         XCTAssertTrue(model.selected.isEmpty)
+    }
+
+    func testProgressiveWorktreePinsBeforeSelectionAndKeepsLateEmptyDirectory() throws {
+        let sb = try WTSandbox()
+        let path = sb.repo + "/.claude/worktrees/finished"
+        try sb.addWorktree(path, branch: "finished")
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        let engine = CleanupEngine(sources: [WorktreeMeasurementSource()])
+        let log = URL(fileURLWithPath: sb.base + "/progressive-trash.json")
+        var sawPreview = false
+        let result = CleanupModel.scanRepos(ctx, engine: engine, logURL: log, readOnly: true) { _, rows in
+            for row in rows {
+                if row.checkingState { sawPreview = true }
+                if row.finishedForCleanup {
+                    XCTAssertNotNil(row.node.trashInventory)
+                    XCTAssertFalse(row.measuringSize)
+                    XCTAssertFalse(row.checkingState)
+                }
+            }
+        }
+        XCTAssertTrue(sawPreview)
+        let row = try XCTUnwrap(result.rows.first)
+        XCTAssertTrue(row.finishedForCleanup)
+        XCTAssertEqual(row.id, path)
+        let late = path + "/Sources/late-empty-directory"
+        try FileManager.default.createDirectory(atPath: late, withIntermediateDirectories: false)
+        XCTAssertEqual(try sb.git(["status", "--porcelain"], in: path), "")
+        let outcome = WorktreeRemoval.run(.init(trash: [row]), usage: { _ in [] }, trash: { _ in
+            XCTFail("A worktree whose inventory changed must stay in place")
+            return nil
+        }, trashLog: log, finishedOnly: true)
+        XCTAssertTrue(outcome.removed.isEmpty)
+        XCTAssertFalse(outcome.problems.isEmpty)
+        XCTAssertTrue(wtExists(late))
     }
 
     func testWorktreeThatStopsBeingFinishedIsKept() throws {

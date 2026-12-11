@@ -96,11 +96,14 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let row = try XCTUnwrap(source.discover(ctx).first)
         XCTAssertNil(row.dependencyFolders.first?.trashInventory)
         XCTAssertNil(row.estimate)
-        XCTAssertGreaterThan(source.measure(row, ctx)?.bytes ?? 0, 0)
-        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertFalse(row.isSelectable)
+        let approved = try progressiveOffer(source, ctx)
+        XCTAssertGreaterThan(approved.estimate?.bytes ?? 0, 0)
+        XCTAssertNotNil(approved.dependencyFolders.first?.trashInventory)
+        XCTAssertFalse(source.perform(approved, ctx).done)
         busy = []
         try fixture.write(Data([42]), at: "checkout/node_modules/unique/.git/config")
-        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertFalse(source.perform(approved, ctx).done)
         XCTAssertTrue(FileManager.default.fileExists(atPath: path + "/unique/.git/config"))
     }
 
@@ -208,16 +211,36 @@ final class ProjectSpaceSourceTests: XCTestCase {
     }
 
     func testRejectsNestedPatchAddedAfterOffer() throws {
-        let checkout = try project("checkout")
-        try fixture.write(Data([2]), at: "checkout/node_modules/pkg/index.js")
-        let ctx = fixture.context(projects: [checkout])
-        let source = ProjectSpaceSource()
-        let approved = try XCTUnwrap(source.discover(ctx).first)
-        try fixture.write(Data([42]), at: "checkout/node_modules/pkg/local.patch")
-        let result = source.perform(approved, ctx)
-        XCTAssertFalse(result.done)
-        XCTAssertEqual(result.trashedBytes, 0)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/pkg/local.patch"))
+        for deferred in [false, true] {
+            let name = deferred ? "progressive" : "eager"
+            let checkout = try project(name)
+            try fixture.write(Data([2]), at: name + "/node_modules/pkg/index.js")
+            var ctx = fixture.context(projects: [checkout])
+            ctx.deferChecks = deferred
+            let source = ProjectSpaceSource()
+            let approved = try deferred ? progressiveOffer(source, ctx) : XCTUnwrap(source.discover(ctx).first)
+            XCTAssertTrue(approved.isSelectable)
+            XCTAssertNotNil(approved.dependencyFolders.first?.trashInventory)
+            let relativePatch = name + "/node_modules/pkg/local.patch"
+            try fixture.write(Data([42]), at: relativePatch)
+            let result = source.perform(approved, ctx)
+            XCTAssertFalse(result.done)
+            XCTAssertEqual(result.trashedBytes, 0)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/" + relativePatch))
+        }
+    }
+
+    private func progressiveOffer(_ source: ProjectSpaceSource, _ ctx: CleanupContext) throws -> CleanupRow {
+        let engine = CleanupEngine(sources: [source])
+        var available: CleanupRow?
+        engine.scanProgressively(ctx, include: { _ in true }, onBatch: { _, previews in
+            XCTAssertEqual(previews.count, 1)
+            XCTAssertTrue(previews.allSatisfy { $0.isMeasuring && !$0.isSelectable })
+        }, onRow: { row in
+            XCTAssertFalse(row.isMeasuring)
+            available = row
+        })
+        return try XCTUnwrap(available)
     }
 
     func testRestoresDependencyChangedAfterTrashMove() throws {

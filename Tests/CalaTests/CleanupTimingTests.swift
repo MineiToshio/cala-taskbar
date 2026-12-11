@@ -32,7 +32,12 @@ final class CleanupTimingTests: XCTestCase {
                 print("Conversation items by filter: \(rows.map { $0.conversationItems?.count ?? 0 })")
             }
             timed("\(source.id.rawValue) measure (\(rows.count) rows)") {
-                engine.measureAll(rows, contextWithClaims) { _, _ in }
+                let pending = DispatchGroup()
+                for row in rows {
+                    pending.enter()
+                    engine.enqueueMeasurement(row, contextWithClaims) { _ in pending.leave() }
+                }
+                pending.wait()
             }
             contextWithClaims.claimed += rows.flatMap { $0.paths + $0.measureRoots }
         }

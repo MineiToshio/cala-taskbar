@@ -32,7 +32,6 @@ struct WorktreeRow: Identifiable, Equatable {
     var deleteBytes: Int64?
     var checkingState = false
     var measuringSize = false
-    var needsInventory = false
     /// Estimated bytes freed by emptying its dependency and cache folders.
     var emptyBytes: Int64?
     var repoName: String { (repoRoot as NSString).lastPathComponent }
@@ -64,7 +63,21 @@ struct WorktreeRow: Identifiable, Equatable {
 
     /// The app only offers merged, unchanged leaf worktrees with verified activity.
     var finishedForCleanup: Bool {
-        verdict == .cleanMerged && node.children.isEmpty && node.identity != nil && (node.trashInventory != nil || needsInventory) && lastActivity != nil
+        isFinishedCandidate && node.trashInventory != nil
+    }
+
+    private var isFinishedCandidate: Bool {
+        verdict == .cleanMerged && node.children.isEmpty && node.identity != nil && lastActivity != nil
+    }
+
+    func pinInventory(isCancelled: () -> Bool) -> WorktreeRow {
+        var row = self
+        if isFinishedCandidate, let identity = node.identity, WorktreeDirectoryID.read(id) == identity,
+           let inventory = WorktreeCleanupCore.trashInventory(id, linkedWorktree: true, isCancelled: isCancelled),
+           WorktreeDirectoryID.read(id) == identity {
+            row.node.trashInventory = inventory
+        }
+        return row
     }
 
     func preselectedForCleanup(now: Date = Date()) -> Bool {
@@ -74,6 +87,7 @@ struct WorktreeRow: Identifiable, Equatable {
     var cleanupState: String {
         if verdict == .busy || verdict == .locked { return tx("In use", "En uso ahora") }
         if finishedForCleanup { return tx("Finished", "Terminado") }
+        if isFinishedCandidate { return tx("Could not verify", "No se pudo verificar") }
         return tx("Unsaved changes", "Cambios sin guardar")
     }
 
@@ -270,13 +284,6 @@ enum WorktreeRemoval {
             let path = row.id
             guard let busyDirs = usage(path) else { out.problems.append(unavailable); continue }
             if finishedOnly && !row.finishedForCleanup { continue }
-            var node = row.node
-            if finishedOnly && row.needsInventory {
-                guard let identity = node.identity, WorktreeDirectoryID.read(path) == identity,
-                      let inventory = WorktreeCleanupCore.trashInventory(path, linkedWorktree: true),
-                      WorktreeDirectoryID.read(path) == identity else { out.problems.append(unavailable); continue }
-                node.trashInventory = inventory
-            }
             var intent: WorktreeTrashRecord?
             var destination: String?
             var bytes: Int64 = 0
@@ -297,7 +304,7 @@ enum WorktreeRemoval {
                     throw WorktreeCleanupError(message: tx("The copy changed.", "La copia cambió."))
                 }
             }
-            let problem = WorktreeCleanupCore.remove(node, repoRoot: row.repoRoot, trash: {
+            let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: {
                 destination = try trash($0)
                 return destination
             }, busyDirs: busyDirs, finishedOnly: finishedOnly, beforeMove: prepare,
@@ -418,7 +425,11 @@ struct WorktreeMeasurementSource: CleanupSource {
     }
 }
 
-enum CleanupOfferGroup: CaseIterable {
+enum CleanupGroupSelection: Equatable {
+    case off, mixed, on
+}
+
+enum CleanupOfferGroup: CaseIterable, Hashable {
     case browsers, builds, downloads, projects
 
     static let minimumBytes: Int64 = 100_000_000
@@ -502,15 +513,26 @@ struct CleanupSummary: Equatable {
     var trashed: Int64
     var hasPermanent: Bool
     var hasTrash: Bool
+    var estimatedFreed: Int64 = 0
+    var isProvisional = false
 
     var title: String {
+        if isProvisional { return progressTitle }
+        if freed == 0, estimatedFreed > 0 { return tx("Estimated space to free up", "Espacio estimado por liberar") }
         let size = diskBytes(freed)
         return tx("You can free up \(size)", "Puedes liberar \(size)")
     }
 
     var progressTitle: String {
+        if freed == 0, estimatedFreed > 0 { return tx("Estimated space to free up", "Espacio estimado por liberar") }
         let size = diskBytes(freed)
         return tx("You can free up at least \(size)", "Puedes liberar al menos \(size)")
+    }
+
+    var estimateLine: String? {
+        guard estimatedFreed > 0 else { return nil }
+        let size = diskBytes(estimatedFreed)
+        return tx("Additional estimated space of \(size)", "Espacio adicional estimado de \(size)")
     }
 
     var trashLine: String? {
@@ -521,12 +543,14 @@ struct CleanupSummary: Equatable {
 
     var button: String {
         if !hasPermanent && hasTrash { return CleanupWindowText.move }
+        if isProvisional || (freed == 0 && estimatedFreed > 0) { return confirmationButton }
         let size = diskBytes(freed)
         return tx("Free up \(size)", "Liberar \(size)")
     }
 
     var confirmation: String {
         if !hasPermanent && hasTrash { return tx("Move to Trash?", "¿Mover a la Papelera?") }
+        if isProvisional || estimatedFreed > 0 { return tx("Free up space?", "¿Liberar espacio?") }
         let size = diskBytes(freed)
         return tx("Free up \(size)?", "¿Liberar \(size)?")
     }
@@ -623,17 +647,16 @@ final class CleanupModel: ObservableObject {
     private var lastScan: TimeInterval?
     private var selectionRequest = UUID()
     private var previousSelection: [CleanupRow] = []
+    private var isWindowOpen = false
     private var isWindowActive = false
     private var isConfirming = false
     private var observers: [NSObjectProtocol] = []
+    private var uncheckedGroups = Set<CleanupOfferGroup>()
     private var sourceChoices: [String: (row: CleanupRow, checked: Bool)] = [:]
     private var worktreeChoices: [String: (identity: WorktreeDirectoryID, checked: Bool)] = [:]
     private var checkedConversation = false
     private var approvedConversations: [CleanupRow]?
-    private lazy var engine = CleanupEngine(
-        sources: [AppCacheSource(), XcodeSource(), ToolCacheSource(), DockerCleanupSource(),
-                  ProjectSpaceSource(), AgentHistorySource()]
-    )
+    private let engine: CleanupEngine
 
     private let worktreeEngine = CleanupEngine(sources: [WorktreeMeasurementSource()])
 
@@ -642,7 +665,10 @@ final class CleanupModel: ObservableObject {
     var calculating: Bool { scanning || reviewing || discoveringConversations || estimatingSelection }
     var canRemove: Bool { !working && !isConfirming && (!worktreePlan.isEmpty || !selectedRows.isEmpty) }
 
-    init() {
+    init(selectionEstimator: CleanupSelectionEstimator = .init()) {
+        engine = CleanupEngine(sources: [AppCacheSource(), XcodeSource(), ToolCacheSource(), DockerCleanupSource(),
+                                         ProjectSpaceSource(), AgentHistorySource()],
+                               cache: .init(selectionEstimator: selectionEstimator))
         let nc = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -677,7 +703,7 @@ final class CleanupModel: ObservableObject {
         guard apps != runningApps else { return }
         let affected = rows.filter { $0.appBlockReason(apps) != $0.appBlockReason(runningApps) }
         runningApps = apps
-        guard !affected.isEmpty else { return }
+        guard isWindowOpen, !affected.isEmpty else { return }
         // Block newly open apps immediately. A rescan verifies still-closed browsers before reselecting.
         selected.subtract(affected.filter { $0.appBlockReason(apps) != nil }.map(\.id))
         refreshSelectionSize()
@@ -691,13 +717,17 @@ final class CleanupModel: ObservableObject {
     }
 
     func canSelect(_ row: CleanupRow) -> Bool {
-        isAvailable(row) && !CleanupRules.withoutOverlaps([row], excluding: worktreePlan.affectedRoots).isEmpty
+        canSelect(row, excluding: worktreePlan.affectedRoots)
+    }
+
+    private func canSelect(_ row: CleanupRow, excluding roots: [String]) -> Bool {
+        isAvailable(row) && !CleanupRules.preparedSelectionRoots(row).contains { CacheSourceSupport.overlaps($0, any: roots) }
     }
 
     func offers(_ group: CleanupOfferGroup) -> [CleanupRow] {
         let visible = rows.filter { row in
             group.includes(row) && (row.isMeasuring || (row.estimate?.bytes ?? 0) > 0)
-                && (group == .browsers || (row.isSelectable && appBlockReason(row) == nil))
+                && (group == .browsers || ((row.isMeasuring || row.isSelectable) && appBlockReason(row) == nil))
         }
         let total = visible.reduce(0) { $0 + ($1.estimate?.bytes ?? 0) }
         return total >= CleanupOfferGroup.minimumBytes || visible.contains(where: \.isMeasuring) ? visible : []
@@ -729,6 +759,21 @@ final class CleanupModel: ObservableObject {
            canSelect(conversation) { updated.insert(conversation.id) }
         else { checkedConversation = false }
         selected = updated
+    }
+
+    func groupSelection(_ group: CleanupOfferGroup) -> CleanupGroupSelection {
+        let roots = worktreePlan.affectedRoots
+        let available = offers(group).filter { canSelect($0, excluding: roots) }
+        let checked = available.filter { selected.contains($0.id) }.count
+        if checked == 0 { return .off }
+        return checked == available.count ? .on : .mixed
+    }
+
+    func setGroupSelected(_ group: CleanupOfferGroup, _ on: Bool) {
+        if on { uncheckedGroups.remove(group) } else { uncheckedGroups.insert(group) }
+        sourceChoices = sourceChoices.filter { !group.includes($0.value.row) }
+        selected.subtract(rows.filter(group.includes).map(\.id))
+        if on { setSelected(offers(group), true) }
     }
 
     func setSelected(_ id: String, _ on: Bool) {
@@ -788,7 +833,7 @@ final class CleanupModel: ObservableObject {
     }
 
     func scan(force: Bool = false) {
-        guard !working, !isConfirming, !scanning || force else { return }
+        guard isWindowOpen, !working, !isConfirming, !scanning || force else { return }
         cancelScan()
         scanningRows = true
         scanningWorktrees = true
@@ -819,6 +864,7 @@ final class CleanupModel: ObservableObject {
         let engine = self.engine
         let worktreeEngine = self.worktreeEngine
         DispatchQueue.global(qos: .userInitiated).async {
+            guard !token.isCancelled else { return }
             let disk = DiskInfo.read()
             DispatchQueue.main.async {
                 if self.scanToken === token { self.disk = disk }
@@ -873,7 +919,20 @@ final class CleanupModel: ObservableObject {
         }
     }
 
+    func closeWindow() {
+        isWindowOpen = false
+        isWindowActive = false
+        cancelScan()
+        selected = []
+        actions = [:]
+    }
+
     func cancelScan() {
+        engine.selectionEstimator.cancel()
+        selectionRequest = UUID()
+        estimatingSelection = false
+        previousSelection = []
+        selectionBytes = 0
         scanToken?.cancel()
         reviewToken?.cancel()
         scanToken = nil
@@ -894,6 +953,7 @@ final class CleanupModel: ObservableObject {
             return card
         }
         DispatchQueue.global(qos: .userInitiated).async {
+            guard !token.isCancelled else { return }
             let review = CleanupReview.scan(home: FileManager.default.homeDirectoryForCurrentUser, token: token) { cards in
                 DispatchQueue.main.async {
                     guard self.reviewToken === token else { return }
@@ -914,8 +974,10 @@ final class CleanupModel: ObservableObject {
     }
 
     func beginWindowSession() {
+        isWindowOpen = true
         if !working { cancelScan() }
         sourceChoices.removeAll()
+        uncheckedGroups.removeAll()
         worktreeChoices.removeAll()
         approvedConversations = nil
         checkedConversation = false
@@ -934,12 +996,13 @@ final class CleanupModel: ObservableObject {
             guard checked ?? row.preselectedForCleanup() else { return nil }
             return (row.id, .delete)
         })
+        let roots = worktreePlan.affectedRoots
         let offers = CleanupOfferGroup.allCases.flatMap { group in
             self.offers(group).filter { row in
-                guard self.canSelect(row) else { return false }
+                guard self.canSelect(row, excluding: roots) else { return false }
                 if let choice = sourceChoices[row.id], choice.row.identities == row.identities,
                    choice.row.operation == row.operation, choice.row.dependencyFolders == row.dependencyFolders { return choice.checked }
-                return group.startsChecked
+                return group.startsChecked && !self.uncheckedGroups.contains(group)
             }
         }
         selected = Set(offers.map(\.id))
@@ -950,6 +1013,7 @@ final class CleanupModel: ObservableObject {
     static func scanRepos(_ ctx: CleanupContext, engine: CleanupEngine, logURL: URL, readOnly: Bool = false,
                           onRows: @escaping (String, [WorktreeRow]) -> Void = { _, _ in })
         -> (rows: [WorktreeRow], backups: [CalaBackup], trashed: [WorktreeTrashRecord]) {
+        guard !ctx.isCancelled() else { return ([], [], []) }
         let started = Date()
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let repos = ctx.projects.map(\.repoRoot).filter { paths.directory($0) != nil }
@@ -992,10 +1056,14 @@ final class CleanupModel: ObservableObject {
                 let hasTrashRecords = trashed.contains { $0.repo == repo }
                 let hasLockedCopies = listing.dropFirst().contains { $0.locked }
                 guard (!previews.isEmpty || hasTrashRecords || hasLockedCopies), !ctx.isCancelled() else { return }
-                for row in previews {
+                var sizeReady: [String: DispatchGroup] = [:]
+                for row in previews where sizeReady[row.id] == nil {
+                    let ready = DispatchGroup()
+                    sizeReady[row.id] = ready
+                    ready.enter()
                     measurements.enter()
                     engine.enqueueMeasurement(Self.worktreeMeasurement(row.id), ctx) { measured in
-                        defer { measurements.leave() }
+                        defer { ready.leave(); measurements.leave() }
                         lock.withLock {
                             guard !ctx.isCancelled(), let index = displayed[repo]?.firstIndex(where: { $0.id == row.id }) else { return }
                             displayed[repo]?[index].deleteBytes = measured?.estimate?.bytes
@@ -1011,7 +1079,7 @@ final class CleanupModel: ObservableObject {
                 let copies = inventory.rows.flatMap { $0.nodes }.compactMap { node -> WorktreeRow? in
                     guard !ctx.isCancelled(), previews.contains(where: { $0.id == node.path }) else { return nil }
                     return WorktreeRow(repoRoot: repo, mainBranch: scan.mainBranch, node: node,
-                                       agentManaged: true, needsInventory: true)
+                                       agentManaged: true)
                 }
                 lock.withLock {
                     found.problems += inventory.problems
@@ -1031,9 +1099,16 @@ final class CleanupModel: ObservableObject {
                 for row in copies where row.verdict.severity < WorktreeVerdict.busy.severity && !ctx.isCancelled() {
                     let usage = ctx.busyPaths(for: row.id)
                     let idle = usage.map { !CacheSourceSupport.overlaps(row.id, any: $0) } ?? false
+                    var checked = row
+                    if !idle {
+                        checked.node = WorktreeInventory.assumeBusy(row.node)
+                    } else if row.verdict == .cleanMerged {
+                        sizeReady[row.id]?.wait()
+                        if !ctx.isCancelled() { checked = row.pinInventory(isCancelled: ctx.isCancelled) }
+                    }
                     lock.withLock {
                         guard !ctx.isCancelled(), let index = displayed[repo]?.firstIndex(where: { $0.id == row.id }) else { return }
-                        if !idle { displayed[repo]?[index].node = WorktreeInventory.assumeBusy(row.node) }
+                        displayed[repo]?[index].node = checked.node
                         displayed[repo]?[index].checkingState = false
                         onRows(repo, displayed[repo] ?? [])
                     }
@@ -1065,8 +1140,12 @@ final class CleanupModel: ObservableObject {
     }
 
     var selectedRows: [CleanupRow] {
-        CleanupRules.withoutOverlaps(rows.filter { selected.contains($0.id) && canSelect($0) &&
-            ($0.conversationFilter == nil || $0.conversationFilter == conversationFilter) })
+        guard !selected.isEmpty else { return [] }
+        let roots = worktreePlan.affectedRoots
+        let visible = CleanupOfferGroup.allCases.flatMap { offers($0) } + [conversation].compactMap { $0 }
+        return CleanupRules.withoutPreparedOverlaps(visible.filter {
+            selected.contains($0.id) && canSelect($0, excluding: roots)
+        })
     }
 
     var summary: CleanupSummary {
@@ -1075,7 +1154,9 @@ final class CleanupModel: ObservableObject {
         return .init(freed: selectionBytes, trashed: offers.reduce(0) { $0 + $1.selectedTrashBytes }
                      + copies.reduce(0) { $0 + ($1.deleteBytes ?? 0) },
                      hasPermanent: offers.contains(where: \.hasPermanentItems),
-                     hasTrash: offers.contains(where: \.hasTrashItems) || !copies.isEmpty)
+                     hasTrash: offers.contains(where: \.hasTrashItems) || !copies.isEmpty,
+                     estimatedFreed: offers.reduce(0) { $0 + $1.permanentBytes { $0 != .exact } },
+                     isProvisional: estimatingSelection)
     }
 
     private func refreshSelectionSize() {
@@ -1084,8 +1165,8 @@ final class CleanupModel: ObservableObject {
         let selectionOnlyGrew = previousSelection.allSatisfy { permanent.contains($0) }
         previousSelection = permanent
         let exact = permanent.filter { $0.conversationItems == nil && $0.estimate?.kind == .exact && !$0.measureRoots.isEmpty }
-        let additive = permanent.filter { $0.conversationItems != nil || $0.estimate?.kind != .exact || $0.measureRoots.isEmpty }
-            .reduce(Int64(0)) { $0 + $1.selectedPermanentBytes }
+        let additive = permanent.filter { $0.conversationItems != nil || $0.measureRoots.isEmpty }
+            .reduce(Int64(0)) { $0 + $1.permanentBytes { $0 == .exact } }
         let request = UUID()
         selectionRequest = request
         // Both files can refer to the same allocated blocks. The largest single exact
@@ -1093,7 +1174,10 @@ final class CleanupModel: ObservableObject {
         let lowerBound = additive + (exact.map(\.selectedPermanentBytes).max() ?? 0)
         selectionBytes = selectionOnlyGrew ? max(selectionBytes, lowerBound) : lowerBound
         estimatingSelection = exact.count > 1
-        guard estimatingSelection else { return }
+        guard estimatingSelection else {
+            engine.selectionEstimator.cancel()
+            return
+        }
         engine.selectionEstimator.request(exactRows: exact, additive: additive) { [weak self] in
             guard let self, self.selectionRequest == request else { return }
             self.selectionBytes = $0
@@ -1162,6 +1246,14 @@ final class CleanupModel: ObservableObject {
 
     static func confirmationLines(_ offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary) -> [String] {
         var lines: [String] = []
+        if total.isProvisional {
+            let size = diskBytes(total.freed)
+            lines.append(tx("The combined size is still being calculated. The provisional minimum is \(size).",
+                            "El tamaño conjunto todavía se está calculando. El mínimo provisional es de \(size)."))
+        } else if total.estimatedFreed > 0 && total.freed > 0 {
+            lines.append(total.title)
+        }
+        if let estimate = total.estimateLine { lines.append(estimate) }
         let permanent = offers.filter(\.hasPermanentItems)
         let trash = offers.filter(\.hasTrashItems)
         var regenerable: [String] = []
@@ -1245,14 +1337,20 @@ final class CleanupModel: ObservableObject {
                 if let finished { finished(); return }
                 let disk = DiskService.shared
                 disk.invalidateMeasurements()
-                disk.refresh(extra: ConfigStore.shared.config.diskFolders)
-                self.scan(force: true)
+                if self.isWindowOpen {
+                    disk.refresh(extra: ConfigStore.shared.config.diskFolders)
+                    self.scan(force: true)
+                }
             }
         }
     }
 }
 
 struct CleanupReview {
+    enum LargeFileSearch: Equatable {
+        case failed, empty, matches
+    }
+
     enum Place: String, CaseIterable {
         case downloads, movies, desktop, trash, largeFiles
 
@@ -1286,6 +1384,7 @@ struct CleanupReview {
         var partial = false
         var denied = false
         var updating = false
+        var largeFileSearch: LargeFileSearch? = nil
 
         var sizeText: String? {
             bytes.map {
@@ -1370,7 +1469,7 @@ struct CleanupReview {
 
     private static func measure(_ place: Place, home: URL, token: ModuleCancellation) -> Card {
         if place == .largeFiles {
-            return Card(place: place, bytes: hasLargeFiles(home: home) ? nil : 0)
+            return largeFileCard(CleanupTiming.measure("Spotlight") { queryLargeFiles(home: home) })
         }
         let path = place.url(home: home).path
         guard let size = CleanupTiming.measure("review " + place.rawValue, { allocatedSize(path, token: token) }) else {
@@ -1430,15 +1529,16 @@ struct CleanupReview {
         return token.isCancelled ? nil : result
     }
 
-    private static func hasLargeFiles(home: URL) -> Bool {
-        CleanupTiming.measure("Spotlight") { queryLargeFiles(home: home) }
+    static func largeFileCard(_ result: LargeFileSearch) -> Card {
+        Card(place: .largeFiles, bytes: result == .empty ? 0 : nil, largeFileSearch: result)
     }
 
-    private static func queryLargeFiles(home: URL) -> Bool {
-        guard let query = MDQueryCreate(nil, largeFilesQuery as CFString, nil, nil) else { return false }
+    private static func queryLargeFiles(home: URL) -> LargeFileSearch {
+        guard let query = MDQueryCreate(nil, largeFilesQuery as CFString, nil, nil) else { return .failed }
         MDQuerySetSearchScope(query, [home.path] as CFArray, 0)
         MDQuerySetMaxCount(query, 1)
-        return MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) && MDQueryGetResultCount(query) > 0
+        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return .failed }
+        return MDQueryGetResultCount(query) > 0 ? .matches : .empty
     }
 
     static func searchPropertyList(query: String, scope: URL) -> [String: Any] {
@@ -1518,8 +1618,45 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { CleanupModel.shared.focus(false) }
 
     func windowWillClose(_ notification: Notification) {
-        CleanupModel.shared.focus(false)
-        if !CleanupModel.shared.working { CleanupModel.shared.cancelScan() }
+        CleanupModel.shared.closeWindow()
+    }
+}
+
+private struct CleanupGroupCheckbox: NSViewRepresentable {
+    let title: String
+    let selection: CleanupGroupSelection
+    let enabled: Bool
+    var hidesTitle = false
+    let change: () -> Void
+
+    final class Coordinator: NSObject {
+        var change: () -> Void = {}
+        @objc func clicked() { change() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(checkboxWithTitle: "", target: context.coordinator, action: #selector(Coordinator.clicked))
+        button.allowsMixedState = true
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.change = change
+        button.title = hidesTitle ? "" : title
+        button.setAccessibilityLabel(title)
+        button.isEnabled = enabled
+        switch selection {
+        case .off: button.state = .off
+        case .mixed: button.state = .mixed
+        case .on: button.state = .on
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? {
+        let size = nsView.intrinsicContentSize
+        return CGSize(width: min(size.width, proposal.width ?? size.width), height: size.height)
     }
 }
 
@@ -1564,6 +1701,7 @@ struct CleanupView: View {
                 : (model.calculating ? model.summary.progressTitle : model.summary.title))
                 .font(.system(size: 27, weight: .semibold))
             if !model.working && model.calculating { hint(CleanupWindowText.calculating) }
+            if let line = model.summary.estimateLine { hint(line) }
             if let line = model.summary.trashLine { hint(line) }
             if let disk = model.disk {
                 let available = diskBytes(disk.available), total = diskBytes(disk.total)
@@ -1588,7 +1726,7 @@ struct CleanupView: View {
         if !browsers.isEmpty {
             section(tx("Safe to delete", "Se puede borrar")) {
                 VStack(alignment: .leading, spacing: 3) {
-                    groupRow(CleanupWindowText.browserTitle(browsers), browsers.filter { model.appBlockReason($0) == nil },
+                    groupRow(.browsers, CleanupWindowText.browserTitle(browsers), browsers.filter { model.appBlockReason($0) == nil },
                              detail: browsers[0].detail)
                     ForEach(browsers.filter { model.appBlockReason($0) != nil && $0.estimate != nil }) { row in
                         let size = diskBytes(row.estimate?.bytes ?? 0)
@@ -1673,16 +1811,16 @@ struct CleanupView: View {
         if !build.isEmpty || !download.isEmpty || !projects.isEmpty {
             section(tx("For development", "De programación")) {
                 if !build.isEmpty {
-                    groupRow(CleanupWindowText.buildTitle(build), build,
+                    groupRow(.builds, CleanupWindowText.buildTitle(build), build,
                              detail: tx("They are recreated when needed.", "Se vuelven a crear cuando hagan falta."))
                 }
                 if !download.isEmpty {
-                    groupRow(CleanupWindowText.downloads, download,
+                    groupRow(.downloads, CleanupWindowText.downloads, download,
                              detail: tx("They download again when needed.", "Se vuelven a bajar cuando hagan falta."))
                 }
                 if !projects.isEmpty {
                     HStack(alignment: .top, spacing: 4) {
-                        groupToggle(projects)
+                        groupToggle(.projects, title: CleanupWindowText.projects, offers: projects, hidesTitle: true)
                         DisclosureGroup {
                             VStack(alignment: .leading, spacing: 6) {
                                 ForEach(projects.sorted {
@@ -1703,7 +1841,9 @@ struct CleanupView: View {
                             .padding(.top, 4)
                         } label: {
                             HStack {
-                                Button(CleanupWindowText.projects(count: projects.count)) { model.setSelected(projects, !allChecked(projects)) }
+                                Button(CleanupWindowText.projects(count: projects.count)) {
+                                    model.setGroupSelected(.projects, model.groupSelection(.projects) == .off)
+                                }
                                     .buttonStyle(.plain)
                                     .disabled(!projects.contains(where: model.canSelect))
                                 Spacer()
@@ -1728,6 +1868,8 @@ struct CleanupView: View {
                             Spacer(minLength: 4)
                             if card.denied {
                                 hint(tx("No permission", "Sin permiso"))
+                            } else if card.largeFileSearch == .failed {
+                                hint(tx("Search unavailable", "Búsqueda no disponible"))
                             } else if let size = card.sizeText {
                                 hint(size)
                             }
@@ -1813,7 +1955,7 @@ struct CleanupView: View {
             Text(uppercase ? title.uppercased() : title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 5, content: content)
-                .disabled(model.working || model.scanning)
+                .disabled(model.working)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1840,15 +1982,12 @@ struct CleanupView: View {
         Toggle(title, isOn: checked).toggleStyle(.checkbox)
     }
 
-    private func allChecked(_ offers: [CleanupRow]) -> Bool {
-        let selectable = offers.filter(model.canSelect)
-        return !selectable.isEmpty && selectable.allSatisfy { model.selected.contains($0.id) }
-    }
-
-    private func groupToggle(_ offers: [CleanupRow]) -> some View {
-        check(CleanupWindowText.projects, checked: .init(get: { allChecked(offers) }, set: { model.setSelected(offers, $0) }))
-            .labelsHidden()
-            .disabled(!offers.contains(where: model.canSelect))
+    private func groupToggle(_ group: CleanupOfferGroup, title: String, offers: [CleanupRow],
+                             hidesTitle: Bool = false) -> some View {
+        CleanupGroupCheckbox(title: title, selection: model.groupSelection(group),
+                             enabled: !model.working && offers.contains(where: model.canSelect), hidesTitle: hidesTitle) {
+            model.setGroupSelected(group, model.groupSelection(group) == .off)
+        }
     }
 
     private func groupSize(_ offers: [CleanupRow]) -> Int64? {
@@ -1856,14 +1995,13 @@ struct CleanupView: View {
         return sizes.isEmpty ? nil : sizes.reduce(0, +)
     }
 
-    private func groupRow(_ title: String, _ offers: [CleanupRow], detail: String) -> some View {
+    private func groupRow(_ group: CleanupOfferGroup, _ title: String, _ offers: [CleanupRow], detail: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 if offers.isEmpty {
                     Text(title).foregroundStyle(.secondary)
                 } else {
-                    check(title, checked: .init(get: { allChecked(offers) }, set: { model.setSelected(offers, $0) }))
-                        .disabled(!offers.contains(where: model.canSelect))
+                    groupToggle(group, title: title, offers: offers)
                 }
                 Spacer()
                 if !offers.isEmpty { size(groupSize(offers), updating: offers.contains(where: \.isMeasuring)) }

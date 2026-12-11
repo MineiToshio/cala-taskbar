@@ -50,6 +50,29 @@ struct ProjectSpaceSource: CleanupSource {
         row.estimate ?? CacheSourceSupport.measure(row, ctx)
     }
 
+    func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
+        guard row.estimate != nil, row.dependencyFolders.contains(where: { $0.trashInventory == nil }) else { return row }
+        var checked = row
+        checked.dependencyFolders = row.dependencyFolders.compactMap { offered in
+            guard !ctx.isCancelled(), WorktreeDirectoryID.read(offered.path) == offered.identity,
+                  let inventory = WorktreeCleanupCore.trashInventory(offered.path, isCancelled: ctx.isCancelled),
+                  WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
+            var pinned = offered
+            pinned.trashInventory = inventory
+            return pinned
+        }
+        let roots = checked.dependencyFolders.map(\.path)
+        if roots != row.measureRoots {
+            checked.paths = roots
+            checked.measureRoots = roots
+            checked.canonicalSelectionRoots = roots
+            checked.identities = checked.identities.filter { roots.contains($0.key) }
+            checked.operation = roots.isEmpty ? .none : .moveToTrash(roots)
+            checked.estimate = roots.isEmpty ? nil : CacheSourceSupport.measure(checked, ctx)
+        }
+        return checked
+    }
+
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
         let unavailable = CleanupRunResult(rowID: row.id, done: false,
                                            problems: [tx("The project folder is no longer available.", "La carpeta del proyecto ya no está disponible.")])
@@ -72,8 +95,7 @@ struct ProjectSpaceSource: CleanupSource {
         var recoveryLocations: [String] = []
         for offered in row.dependencyFolders {
             let path = offered.path
-            guard let dir = fresh.first(where: { $0.path == path && $0.identity == offered.identity }),
-                  offered.trashInventory == nil || offered == dir,
+            guard offered.trashInventory != nil, fresh.contains(offered),
                   let approved = row.identities[path],
                   CleanupFS.Identity.read(path) == approved,
                   eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx),
@@ -83,11 +105,11 @@ struct ProjectSpaceSource: CleanupSource {
                 continue
             }
             let bytes = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
-            guard WorktreeCleanupCore.regenerableDirs(wt: root, only: path, isCancelled: ctx.isCancelled).first == dir else {
+            guard WorktreeCleanupCore.regenerableDirs(wt: root, only: path, isCancelled: ctx.isCancelled).first == offered else {
                 problems.append(path + ": " + tx("The folder changed before it could be moved.", "La carpeta cambió antes de poder moverla."))
                 continue
             }
-            if let problem = moveToTrash(dir, approved: approved, ctx: ctx, recoveryLocations: &recoveryLocations) { problems.append(path + ": " + problem) }
+            if let problem = moveToTrash(offered, approved: approved, ctx: ctx, recoveryLocations: &recoveryLocations) { problems.append(path + ": " + problem) }
             else { trashedBytes += bytes }
         }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems,

@@ -85,13 +85,19 @@ struct CleanupRow: Identifiable, Equatable {
         let claimed: [String]
     }
     var discovery: Discovery? = nil
+    /// Canonical overlap keys resolved by discovery before publication.
+    var canonicalSelectionRoots: [String]? = nil
     var identities: [String: CleanupFS.Identity] = [:]
     var dependencyFolders: [WorktreeRegenerableDir] = []
     /// Frozen, individually revalidated actions behind a conversation filter.
     var conversationItems: [CleanupRow]? = nil
 
-    /// Allows unblocked actions while measuring or when they meet the minimum size.
     var isSelectable: Bool {
+        isEligible && !dependencyFolders.contains { $0.trashInventory == nil }
+    }
+
+    /// Tracks eligibility even while an offer's inventory is being prepared.
+    var isEligible: Bool {
         // Grouped offers and conversation filters can contribute any positive size.
         let grouped: Set<CleanupSourceID> = [.browsers, .toolCaches, .xcode, .docker, .projects, .agentHistory]
         let minimum = grouped.contains(source) ? 1 : CleanupLimits.minimumOffer
@@ -216,8 +222,15 @@ protocol CleanupSource {
     /// Estimates reclaimable space for the row, or returns nil if unavailable.
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate?
 
+    /// Completes any offer-specific checks after size measurement on a worker.
+    func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow
+
     /// Rediscovers the offer and checks current safeguards before acting.
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult
+}
+
+extension CleanupSource {
+    func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow { row }
 }
 
 /// Opt-in phase accounting for the read-only cleanup benchmark.

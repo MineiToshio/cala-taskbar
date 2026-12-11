@@ -272,6 +272,24 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertLessThanOrEqual(count.peak, 4)
     }
 
+    func testDiscoveryPublishesCanonicalPathsForSelectionWithoutResolvingAgain() throws {
+        let original = try directory("original")
+        let other = try directory("other")
+        let alias = home + "/alias"
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: original)
+        let offer = row(.toolCaches, "alias", paths: [alias])
+        let source = StubSource(id: .toolCaches, find: { _ in [offer] })
+        var found: [CleanupRow] = []
+        let engine = CleanupEngine(sources: [source])
+        engine.discoverAll(context()) { found = $0 }
+        XCTAssertEqual(found.first?.canonicalSelectionRoots, [WorktreeCleanupCore.realPath(original)])
+
+        try FileManager.default.removeItem(atPath: alias)
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: other)
+        XCTAssertTrue(CleanupRules.withoutPreparedOverlaps(found, excluding: [WorktreeCleanupCore.realPath(original)]).isEmpty)
+        XCTAssertEqual(CleanupRules.withoutPreparedOverlaps(found, excluding: [WorktreeCleanupCore.realPath(other)]).count, 1)
+    }
+
     func testProgressiveScanPublishesRowsBeforeSlowDiscoveryAndMeasurementFinish() {
         let releaseDiscovery = DispatchSemaphore(value: 0), releaseSize = DispatchSemaphore(value: 0)
         let fast = expectation(description: "fast offer measured while later work is blocked")

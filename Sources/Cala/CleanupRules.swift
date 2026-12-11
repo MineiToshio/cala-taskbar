@@ -3,21 +3,36 @@ import Foundation
 /// Defines pure rules for refreshing scans and choosing compatible cleanup actions.
 enum CleanupRules {
     static func selectionRoots(_ row: CleanupRow) -> [String] {
-        let roots: [String]
+        row.canonicalSelectionRoots ?? operationRoots(row).map(WorktreeCleanupCore.realPath)
+    }
+
+    /// Live offers have already been resolved. Synthetic rows can supply paths directly.
+    static func preparedSelectionRoots(_ row: CleanupRow) -> [String] {
+        row.canonicalSelectionRoots ?? operationRoots(row)
+    }
+
+    static func operationRoots(_ row: CleanupRow) -> [String] {
         switch row.operation {
-        case let .emptyContents(paths, _), let .removeItems(paths), let .moveToTrash(paths):
-            roots = paths
-        case let .projectRegenerable(_, dirs): roots = dirs.map(\.path)
-        case .commands: roots = row.measureRoots + row.paths
-        case .none: roots = []
+        case let .emptyContents(paths, _), let .removeItems(paths), let .moveToTrash(paths): return paths
+        case let .projectRegenerable(_, dirs): return dirs.map(\.path)
+        case .commands: return row.measureRoots + row.paths
+        case .none: return []
         }
-        return roots.map(WorktreeCleanupCore.realPath)
     }
 
     static func withoutOverlaps(_ rows: [CleanupRow], excluding roots: [String] = []) -> [CleanupRow] {
-        var occupied = roots.map(WorktreeCleanupCore.realPath)
+        withoutOverlaps(rows, excluding: roots.map(WorktreeCleanupCore.realPath), rootsForRow: selectionRoots)
+    }
+
+    static func withoutPreparedOverlaps(_ rows: [CleanupRow], excluding roots: [String] = []) -> [CleanupRow] {
+        withoutOverlaps(rows, excluding: roots, rootsForRow: preparedSelectionRoots)
+    }
+
+    private static func withoutOverlaps(_ rows: [CleanupRow], excluding roots: [String],
+                                        rootsForRow: (CleanupRow) -> [String]) -> [CleanupRow] {
+        var occupied = roots
         return rows.filter { row in
-            let candidates = selectionRoots(row)
+            let candidates = rootsForRow(row)
             guard !candidates.contains(where: { CacheSourceSupport.overlaps($0, any: occupied) }) else { return false }
             occupied += candidates
             return true
