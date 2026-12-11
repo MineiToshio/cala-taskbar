@@ -16,7 +16,13 @@ final class CleanupMeasurementCache {
 
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
-    private var revision = 0
+    private var revision = UUID()
+
+    let selectionEstimator: CleanupSelectionEstimator
+
+    init(selectionEstimator: CleanupSelectionEstimator = .init()) {
+        self.selectionEstimator = selectionEstimator
+    }
 
     func value(_ key: String) -> Int64? { estimate(for: key)?.bytes }
 
@@ -24,19 +30,30 @@ final class CleanupMeasurementCache {
         store(.init(bytes: v, kind: .exact), for: key)
     }
 
-    func invalidate() {
+    func invalidate() { _ = startGeneration() }
+
+    fileprivate func startGeneration() -> (previous: UUID, current: UUID) {
         lock.lock()
         defer { lock.unlock() }
         entries.removeAll()
-        revision += 1
+        let previous = revision
+        revision = UUID()
+        selectionEstimator.invalidate(discovery: revision)
+        return (previous, revision)
     }
 
-    fileprivate func beginPass() -> Int {
+    fileprivate func beginPass() -> UUID {
         lock.lock()
         defer { lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         entries = entries.filter { $0.value.expires > now }
         return revision
+    }
+
+    fileprivate func isCurrent(_ pass: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pass == revision
     }
 
     fileprivate func estimate(for key: String) -> CleanupEstimate? {
@@ -49,7 +66,7 @@ final class CleanupMeasurementCache {
         return entry.estimate
     }
 
-    fileprivate func store(_ estimate: CleanupEstimate, for key: String, during pass: Int? = nil) {
+    fileprivate func store(_ estimate: CleanupEstimate, for key: String, during pass: UUID? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard pass == nil || pass == revision else { return }
@@ -64,8 +81,7 @@ final class CleanupEngine {
     private let cache: CleanupMeasurementCache
     private let measureSlots = DispatchSemaphore(value: CleanupLimits.parallelMeasures)
     private let performLock = NSLock()
-    private let claimsLock = NSLock()
-    private var lastClaims: (home: String, byRow: [String: [String]])?
+    var selectionEstimator: CleanupSelectionEstimator { cache.selectionEstimator }
 
     init(sources: [CleanupSource], cache: CleanupMeasurementCache = .init()) {
         self.sources = sources
@@ -74,14 +90,14 @@ final class CleanupEngine {
 
     /// Emits cumulative rows in discovery order and passes earlier claims to subsequent sources.
     func discoverAll(_ ctx: CleanupContext, onRows: ([CleanupRow]) -> Void) {
+        let pass = cache.startGeneration().current
         var context = ctx
         var rows: [CleanupRow] = []
         var claimed = Set(ctx.claimed)
         var rowIDs = Set<String>()
-        var claimsByRow: [String: [String]] = [:]
 
         for category in CleanupSourceID.allCases {
-            guard !context.isCancelled() else { return }
+            guard !context.isCancelled(), cache.isCurrent(pass) else { return }
             let matches = sources.filter { $0.id == category }
             // AppCacheSource owns both categories. Take browsers at their earlier place in the
             // order, then discover the aggregate app row with the full set of earlier claims.
@@ -92,28 +108,27 @@ final class CleanupEngine {
                 candidates = matches
             }
             for source in candidates {
-                guard !context.isCancelled() else { return }
-                let added = source.discover(context).filter { row in
+                guard !context.isCancelled(), cache.isCurrent(pass) else { return }
+                var added = source.discover(context).filter { row in
                     if category == .browsers && source.id == .appCaches && row.source != .browsers { return false }
                     if category == .appCaches && row.source == .browsers { return false }
                     return rowIDs.insert(row.id).inserted
                 }
-                guard !context.isCancelled() else { return }
+                guard !context.isCancelled(), cache.isCurrent(pass) else { return }
                 guard !added.isEmpty else { continue }
-                for row in added { claimsByRow[row.id] = context.claimed }
+                let discovery = CleanupRow.Discovery(generation: pass, home: ctx.home, claimed: context.claimed)
+                for index in added.indices { added[index].discovery = discovery }
                 for row in added {
                     for path in row.paths + row.measureRoots where claimed.insert(path).inserted {
                         context.claimed.append(path)
                     }
                 }
                 rows.append(contentsOf: added)
+                guard cache.isCurrent(pass) else { return }
                 onRows(rows)
             }
         }
-        claimsLock.lock()
-        lastClaims = (ctx.home, claimsByRow)
-        claimsLock.unlock()
-        if rows.isEmpty { onRows([]) }
+        if cache.isCurrent(pass), rows.isEmpty { onRows([]) }
     }
 
     /// Reports completed estimates through serialized callbacks on the measurement workers.
@@ -133,16 +148,17 @@ final class CleanupEngine {
         }
 
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
-            while !ctx.isCancelled(), let row = nextRow() {
+            while !ctx.isCancelled(), cache.isCurrent(pass), let row = nextRow() {
+                if let discovery = row.discovery, discovery.generation != pass || discovery.home != ctx.home { continue }
                 let estimate = measure(row, ctx, during: pass)
                 lock.lock()
-                if !ctx.isCancelled() { onRow(row.id, estimate) }
+                if !ctx.isCancelled(), cache.isCurrent(pass) { onRow(row.id, estimate) }
                 lock.unlock()
             }
         }
     }
 
-    private func measure(_ row: CleanupRow, _ ctx: CleanupContext, during pass: Int) -> CleanupEstimate? {
+    private func measure(_ row: CleanupRow, _ ctx: CleanupContext, during pass: UUID) -> CleanupEstimate? {
         if let estimate = row.estimate { return estimate }
         let key = String(reflecting: [[ctx.home, row.id], row.paths.sorted(), row.measureRoots.sorted(),
                                      row.measureExcluding.sorted()])
@@ -151,23 +167,21 @@ final class CleanupEngine {
 
         measureSlots.wait()
         defer { measureSlots.signal() }
-        guard !ctx.isCancelled() else { return nil }
+        guard !ctx.isCancelled(), cache.isCurrent(pass) else { return nil }
         if let estimate = cache.estimate(for: key) { return estimate }
-        guard let estimate = source.measure(row, ctx), !ctx.isCancelled() else { return nil }
+        let context = self.context(for: row, in: ctx)
+        guard let estimate = source.measure(row, context), !ctx.isCancelled() else { return nil }
         cache.store(estimate, for: key, during: pass)
         return estimate
     }
 
     func perform(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRunResult] {
-        guard !rows.isEmpty else { return [] }
         performLock.lock()
+        let approvedPass = cache.startGeneration().previous
         defer {
             cache.invalidate()
             performLock.unlock()
         }
-        claimsLock.lock()
-        let claims = lastClaims?.home == ctx.home ? lastClaims?.byRow : nil
-        claimsLock.unlock()
         return rows.enumerated().sorted {
             let left = Self.executionOrder($0.element)
             let right = Self.executionOrder($1.element)
@@ -179,11 +193,24 @@ final class CleanupEngine {
             guard row.isSelectable, row.operation != .none, let source = source(for: row.source) else {
                 return .init(rowID: row.id, done: false, problems: [row.blockedReason ?? "La acción no está disponible."])
             }
-            var context = ctx
-            var seen = Set(ctx.claimed)
-            for path in claims?[row.id] ?? [] where seen.insert(path).inserted { context.claimed.append(path) }
+            if let discovery = row.discovery, discovery.home != ctx.home || discovery.generation != approvedPass {
+                return .init(rowID: row.id, done: false, problems: ["La selección cambió. Vuelve a buscarla."])
+            }
+            if case let .projectRegenerable(_, dirs) = row.operation,
+               dirs.contains(where: { CleanupFS.overlapsArchives($0.path, home: ctx.home) }) {
+                return .init(rowID: row.id, done: false, problems: ["Se conservaron los archivos de Xcode."])
+            }
+            var context = self.context(for: row, in: ctx)
+            context.runningApps = ctx.refreshRunningApps()
             return source.perform(row, context)
         }
+    }
+
+    private func context(for row: CleanupRow, in ctx: CleanupContext) -> CleanupContext {
+        var context = ctx
+        var seen = Set(ctx.claimed)
+        for path in row.discovery?.claimed ?? [] where seen.insert(path).inserted { context.claimed.append(path) }
+        return context
     }
 
     private static func executionOrder(_ row: CleanupRow) -> (Int, Int) {
@@ -212,47 +239,60 @@ final class CleanupEngine {
     }
 }
 
-/// Debounces selection changes by 200 ms and memoizes measurements by sorted root key.
+/// Debounces changes and measures selected paths together, preserving each offer's exclusions.
 final class CleanupSelectionEstimator {
-    private let measure: ([String]) -> Int64
+    private typealias Root = DiskEstimate.Root
+    private let measure: ([Root]) -> Int64
     private let queue = DispatchQueue(label: "cala.cleanup.selection", qos: .userInitiated)
     private let lock = NSLock()
     private var pending: DispatchWorkItem?
     private var generation = 0
-    private var memo: [[String]: Int64] = [:] // Accessed only on queue.
+    private var memo: [[Root]: Int64] = [:]
+    private var discovery: UUID?
 
-    init(measure: @escaping ([String]) -> Int64) {
-        self.measure = measure
+    init(measure: @escaping ([String]) -> Int64 = DiskEstimate.reclaimable(roots:)) {
+        self.measure = { roots in
+            if roots.allSatisfy({ $0.excluding.isEmpty }) { return measure(roots.map(\.path)) }
+            return DiskEstimate.reclaimable(selection: roots, isCancelled: { false })
+        }
     }
 
-    /// Measures the union of exact roots and delivers the current total on the main queue.
-    func request(exactRoots: [String], additive: Int64, done: @escaping (Int64) -> Void) {
-        let unique = Set(exactRoots.map { path -> String in
-            var root = path
-            while root.count > 1, root.hasSuffix("/") { root.removeLast() }
-            return root
-        })
-        let roots = unique.filter { root in
-            !unique.contains { other in
-                other != root && root.hasPrefix(other == "/" ? "/" : other + "/")
-            }
-        }.sorted()
+    fileprivate func invalidate(discovery: UUID) {
         lock.lock()
         defer { lock.unlock() }
+        generation += 1
+        pending?.cancel()
+        memo.removeAll()
+        self.discovery = discovery
+    }
+
+    func request(exactRoots: [String], additive: Int64, done: @escaping (Int64) -> Void) {
+        request(exactRows: [], additionalRoots: exactRoots, additive: additive, done: done)
+    }
+
+    /// Additional roots (for example worktrees) are fully selected.
+    func request(exactRows: [CleanupRow], additionalRoots: [String] = [], additive: Int64,
+                 done: @escaping (Int64) -> Void) {
+        var selection = additionalRoots.map { Root(path: $0, excluding: []) }
+        for row in exactRows {
+            selection += row.measureRoots.map { Root(path: $0, excluding: row.measureExcluding) }
+        }
+        let roots = Self.canonical(selection)
+        lock.lock()
+        defer { lock.unlock() }
+        if let discovery, exactRows.contains(where: { row in
+            row.discovery.map { $0.generation != discovery } ?? false
+        }) { return }
         generation += 1
         let request = generation
         pending?.cancel()
         let task = DispatchWorkItem { [weak self] in
             guard let self, self.isCurrent(request) else { return }
-            let exact: Int64
-            if roots.isEmpty {
-                exact = 0
-            } else if let saved = self.memo[roots] {
-                exact = saved
-            } else {
-                exact = self.measure(roots)
-                self.memo[roots] = exact
-            }
+            let exact = self.cached(roots) ?? (roots.isEmpty ? 0 : self.measure(roots))
+            self.lock.lock()
+            if self.generation == request { self.memo[roots] = exact }
+            self.lock.unlock()
+
             let (total, overflow) = max(0, exact).addingReportingOverflow(max(0, additive))
             DispatchQueue.main.async { [weak self] in
                 guard self?.isCurrent(request) == true else { return }
@@ -261,6 +301,33 @@ final class CleanupSelectionEstimator {
         }
         pending = task
         queue.asyncAfter(deadline: .now() + .milliseconds(200), execute: task)
+    }
+
+    private static func canonical(_ roots: [Root]) -> [Root] {
+        func key(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
+        func contains(_ parent: String, _ path: String) -> Bool {
+            parent == path || path.hasPrefix(parent == "/" ? "/" : parent + "/")
+        }
+        let unique = Set(roots.compactMap { root -> Root? in
+            let path = key(root.path)
+            let exclusions = Set(root.excluding.map(key))
+            guard !exclusions.contains(where: { contains($0, path) }) else { return nil }
+            return Root(path: path, excluding: exclusions.filter { contains(path, $0) }.sorted())
+        })
+        // Only unrestricted ancestors subsume a nested selection. A second offer may deliberately
+        // include a subtree that the first offer keeps. The disk walker deduplicates shared inodes.
+        let unrestricted = unique.filter { $0.excluding.isEmpty }
+        return unique.filter { root in
+            !unrestricted.contains { $0 != root && contains($0.path, root.path) }
+        }.sorted { a, b in
+            a.path == b.path ? a.excluding.lexicographicallyPrecedes(b.excluding) : a.path < b.path
+        }
+    }
+
+    private func cached(_ roots: [Root]) -> Int64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return memo[roots]
     }
 
     private func isCurrent(_ request: Int) -> Bool {

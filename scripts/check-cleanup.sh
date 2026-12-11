@@ -7,6 +7,7 @@ sources=(
     "$core"/Cleanup{Source,FS,Engine,Rules,Backups}.swift
     "$core"/{ToolProcess,DiskEstimate,ProjectDiscovery,WorktreeMainProject}.swift
     "$core"/CleanupSources/*.swift
+    "$core"/{CalendarText,Formatting,ProjectsCore,ProjectsTokenCore,ProjectIconCore}.swift
     "$core"/WorktreeCleanupCore.swift
     Checks/Cleanup/main.swift
 )

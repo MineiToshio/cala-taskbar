@@ -21,13 +21,22 @@ enum DiskEstimate {
 
     /// Skips excluded paths and returns zero when the walk is cancelled.
     static func reclaimable(roots: [String], excluding: [String], isCancelled: () -> Bool) -> Int64 {
-        let excluded = Set(excluding.map(pathKey))
+        reclaimable(selection: roots.map { Root(path: $0, excluding: excluding) }, isCancelled: isCancelled)
+    }
+
+    struct Root: Hashable {
+        let path: String
+        let excluding: [String]
+    }
+
+    static func reclaimable(selection: [Root], isCancelled: () -> Bool) -> Int64 {
         var walker = Walker()
-        for root in roots {
+        for root in selection {
+            let excluded = Set(root.excluding.map(pathKey))
             guard !isCancelled() else { return 0 }
-            let key = pathKey(root)
+            let key = pathKey(root.path)
             guard !excluded.contains(where: { $0 == "/" || key == $0 || key.hasPrefix($0 + "/") }) else { continue }
-            guard walker.walk(root, excluding: excluded, isCancelled: isCancelled) else { return 0 }
+            guard walker.walk(root.path, excluding: excluded, isCancelled: isCancelled) else { return 0 }
         }
         return walker.finish(isCancelled: isCancelled)
     }
@@ -63,10 +72,37 @@ enum DiskEstimate {
         var allocated: Int64
     }
 
+    /// Clone identifiers are unique only within a device.
+    struct CloneFamilies {
+        private struct Key: Hashable {
+            let device: dev_t
+            let cloneID: UInt64
+        }
+        private var tallies: [Key: CloneTally] = [:]
+
+        mutating func record(device: dev_t, cloneID: UInt64, refCount: UInt32, allocated: Int64) {
+            let key = Key(device: device, cloneID: cloneID)
+            var tally = tallies[key] ?? CloneTally(refCount: refCount, found: 0, allocated: allocated)
+            tally.found += 1
+            tally.refCount = max(tally.refCount, refCount)
+            tally.allocated = max(tally.allocated, allocated)
+            tallies[key] = tally
+        }
+
+        func reclaimable(isCancelled: () -> Bool) -> Int64 {
+            var bytes: Int64 = 0
+            for tally in tallies.values {
+                if isCancelled() { return 0 }
+                if tally.found == Int(tally.refCount) { bytes += tally.allocated }
+            }
+            return bytes
+        }
+    }
+
     private struct Walker {
         var seen = Set<InodeKey>()
         var links: [InodeKey: LinkTally] = [:]
-        var clones: [UInt64: CloneTally] = [:]
+        var clones = CloneFamilies()
         var total: Int64 = 0
 
         mutating func walk(_ root: String, excluding: Set<String>, isCancelled: () -> Bool) -> Bool {
@@ -118,10 +154,10 @@ enum DiskEstimate {
                 return
             }
             guard seen.insert(key).inserted else { return }
-            countFile(path: path, allocated: allocated)
+            countFile(path: path, device: st.st_dev, allocated: allocated)
         }
 
-        private mutating func countFile(path: String, allocated: Int64) {
+        private mutating func countFile(path: String, device: dev_t, allocated: Int64) {
             guard allocated > 0, let attrs = DiskEstimate.cloneAttrs(path) else {
                 total += allocated
                 return
@@ -131,11 +167,7 @@ enum DiskEstimate {
                 return
             }
             if attrs.extFlags & UInt64(EF_SHARES_ALL_BLOCKS) != 0, attrs.cloneID != 0, attrs.refCount > 1 {
-                var tally = clones[attrs.cloneID] ?? CloneTally(refCount: attrs.refCount, found: 0, allocated: allocated)
-                tally.found += 1
-                tally.refCount = max(tally.refCount, attrs.refCount)
-                tally.allocated = max(tally.allocated, allocated)
-                clones[attrs.cloneID] = tally
+                clones.record(device: device, cloneID: attrs.cloneID, refCount: attrs.refCount, allocated: allocated)
                 return
             }
             total += max(0, attrs.privateSize)
@@ -143,14 +175,12 @@ enum DiskEstimate {
 
         mutating func finish(isCancelled: () -> Bool) -> Int64 {
             guard !isCancelled() else { return 0 }
-            for tally in links.values where tally.paths.count >= tally.nlink {
+            for (key, tally) in links where tally.paths.count >= tally.nlink {
                 guard !isCancelled() else { return 0 }
-                countFile(path: tally.path, allocated: tally.allocated)
+                countFile(path: tally.path, device: key.dev, allocated: tally.allocated)
             }
-            for tally in clones.values where tally.found >= Int(tally.refCount) {
-                guard !isCancelled() else { return 0 }
-                total += tally.allocated
-            }
+            total += clones.reclaimable(isCancelled: isCancelled)
+            if isCancelled() { return 0 }
             return total
         }
     }
