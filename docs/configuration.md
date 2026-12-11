@@ -29,7 +29,7 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 | `mailLoadsRemoteImages` | bool | `true` | Load remote images in emails (the sender can tell the message was opened) |
 | `diskEnabled` | bool | `true` | Legacy visibility fallback for Disk when no explicit placement is saved |
 | `diskFolders` | array of paths | `[]` | Extra folders measured in the storage panel (`~` allowed) |
-| `cleanupProjectFolders` | array of paths | `[]` | Extra project folders to search in Free Up Space. Add them with **Search for projects in another folder…** in the Free Up Space footer |
+| `cleanupProjectFolders` | array of paths | `[]` | Extra project folders to search in Free Up Space. Add them with **Search for projects in another folder…** in the Cala menu |
 | `weatherUnit` | string | `"celsius"` | Set `"fahrenheit"` to display °F |
 | `weatherLocationMode` | string | `"automatic"` | Uses the Mac’s approximate location while Weather is enabled. `"manual"` uses a chosen city. An older config with only a saved city starts in manual mode |
 | `weatherCity` | object | unset | Manually selected city with its name and coordinates rounded to two decimals |

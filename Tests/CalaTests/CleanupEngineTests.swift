@@ -92,6 +92,51 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertFalse(exists(file))
     }
 
+    func testMeasuredExecutionIgnoresExternalChangesAndCountsReportedWork() throws {
+        for trash in [false, true] {
+            let path = try write(trash ? "approved-trash" : "approved-delete")
+            let moved = try directory("other-process") + "/" + URL(fileURLWithPath: path).lastPathComponent
+            XCTAssertGreaterThan(CleanupMeasure.exact([path], excluding: [], isCancelled: { false }), 0)
+            let source = StubSource(id: .projects, act: { row, _ in
+                do { try FileManager.default.moveItem(atPath: path, toPath: moved) }
+                catch { XCTFail("Could not simulate the external move: \(error)") }
+                return .init(rowID: row.id, done: false, problems: ["changed"])
+            })
+            var offer = row(.projects, "approved", paths: [path])
+            if trash { offer.operation = .moveToTrash([path]) }
+            let outcome = try XCTUnwrap(CleanupEngine(sources: [source]).performMeasured([offer], context()).first)
+            XCTAssertFalse(outcome.result.done)
+            XCTAssertEqual(outcome.freed, 0)
+            XCTAssertEqual(outcome.trashed, 0)
+            XCTAssertTrue(exists(moved))
+        }
+
+        let partiallyCompleted = StubSource(id: .projects, act: { row, _ in
+            .init(rowID: row.id, done: false, problems: ["one item skipped"], freedBytes: 512, trashedBytes: 1024)
+        })
+        let result = try XCTUnwrap(CleanupEngine(sources: [partiallyCompleted])
+            .performMeasured([row(.projects, "partial")], context()).first)
+        XCTAssertEqual(result.freed, 512)
+        XCTAssertEqual(result.trashed, 1024)
+    }
+
+    func testEmptyContentsMeasuresOnlySuccessfulUnlinksAndKeepsExternalHardLinks() throws {
+        let root = try directory("cache")
+        let removed = try write("cache/removed")
+        let kept = try write("cache/kept")
+        let other = try write("external-link")
+        try FileManager.default.linkItem(atPath: other, toPath: root + "/linked")
+        let expected = CleanupMeasure.exact([removed], excluding: [], isCancelled: { false })
+        XCTAssertGreaterThan(expected, 0)
+        let result = CleanupFS.emptyContentsMeasured(roots: [root], keep: [kept], context: context())
+        XCTAssertTrue(result.problems.isEmpty)
+        XCTAssertEqual(result.bytes, expected)
+        XCTAssertFalse(exists(removed))
+        XCTAssertFalse(exists(root + "/linked"))
+        XCTAssertTrue(exists(kept))
+        XCTAssertTrue(exists(other))
+    }
+
     func testMoveToTrashPreservesExistingNames() throws {
         let existing = try write(".Trash/saved")
         let candidate = try write("history/saved")

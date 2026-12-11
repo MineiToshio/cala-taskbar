@@ -5,7 +5,7 @@ import XCTest
 
 final class AgentHistorySourceTests: XCTestCase {
     private var fixture: CleanupShardFixture!
-    private let source = AgentHistorySource()
+    private var source: AgentHistorySource { AgentHistorySource(codexCLIIsRunning: { self.tools.cliIsRunning() }) }
     private var tools: Tools!
     private let day: Double = 86400
 
@@ -20,6 +20,9 @@ final class AgentHistorySourceTests: XCTestCase {
         let developerToolsInstalled = false
         var available = true
         var supportsDelete = true
+        var failIndexQuery = false
+        var cliIsRunning: () -> Bool = { false }
+        var deletePaths: [String: String] = [:]
         var calls = [ToolCommand]()
         var homes = [String?]()
 
@@ -32,6 +35,9 @@ final class AgentHistorySourceTests: XCTestCase {
                     XCTFail("All index reads must be read-only")
                     return .init(status: 1, stdout: "", stderr: "", timedOut: false, launchFailed: false)
                 }
+                if failIndexQuery, command.arguments.contains("-json") {
+                    return .init(status: 1, stdout: "", stderr: "failed query", timedOut: false, launchFailed: false)
+                }
                 return ToolProcess.live.run(command, environment: environment, cwd: cwd, isCancelled: isCancelled)
             }
             XCTAssertEqual(command.executable, "/fake/codex")
@@ -40,6 +46,10 @@ final class AgentHistorySourceTests: XCTestCase {
             if !help {
                 XCTAssertEqual(Array(command.arguments.prefix(2)), ["delete", "--force"])
                 XCTAssertNotNil(UUID(uuidString: command.arguments.last ?? ""))
+                if let id = command.arguments.last, let path = deletePaths[id] {
+                    do { try FileManager.default.removeItem(atPath: path) }
+                    catch { XCTFail("Could not remove test fixture: \(error)") }
+                }
             }
             return .init(status: 0, stdout: help && supportsDelete ? "Usage: codex delete [OPTIONS] <SESSION>\n --force" : "",
                          stderr: "", timedOut: false, launchFailed: false)
@@ -49,10 +59,13 @@ final class AgentHistorySourceTests: XCTestCase {
     }
 
     private func context(runningApps: [RunningAppInfo] = [], busy: @escaping () -> [String]? = { [] },
-                         variables: [String: String] = [:]) -> CleanupContext {
+                         variables: [String: String] = [:],
+                         refreshApps: (() -> [RunningAppInfo])? = nil,
+                         resourceUsage: ((String) -> [String]?)? = nil) -> CleanupContext {
         .init(home: fixture.home, environment: .init(path: [], variables: variables), tools: tools, runner: tools,
               runningApps: runningApps, ownBundleID: nil, busyPaths: busy, projects: [], now: fixture.now,
-              isCancelled: { false }, sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: self.fixture.home) })
+              isCancelled: { false }, sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: self.fixture.home) },
+              refreshRunningApps: refreshApps, resourceUsage: resourceUsage)
     }
 
     private func row(_ filter: AgentConversationFilter, _ rows: [CleanupRow]) throws -> CleanupRow {
@@ -69,8 +82,9 @@ final class AgentHistorySourceTests: XCTestCase {
 
     private func uuid() -> String { UUID().uuidString.lowercased() }
     private func transcript(_ id: String) -> String { ".claude/projects/project/" + id + ".jsonl" }
-    private func archived(_ id: String, value: Bool) throws {
-        try fixture.json(["cliSessionId": id, "isArchived": value, "lastActivityAt": fixture.now.timeIntervalSince1970 * 1000],
+    private func archived(_ id: String, value: Bool, activityDays: Double = 50) throws {
+        let activity = fixture.now.addingTimeInterval(-activityDays * day).timeIntervalSince1970 * 1000
+        try fixture.json(["cliSessionId": id, "isArchived": value, "lastActivityAt": activity],
                          at: "Library/Application Support/Claude/claude-code-sessions/account/org/local_" + id + ".json")
     }
 
@@ -181,54 +195,127 @@ final class AgentHistorySourceTests: XCTestCase {
         }
     }
 
-    func testCodexReadsStateReadOnlyAndOnlyRunsVerifiedDeleteForTheApprovedUUID() throws {
-        let indexed = uuid(), ordinary = uuid(), claude = uuid(), open = uuid()
-        let indexPath = try write(".codex/sessions/2029/01/01/rollout-" + indexed + ".jsonl", message(2))
-        let oldPath = try write(".codex/sessions/2029/01/01/rollout-" + ordinary + ".jsonl", message(12))
-        try write(".codex/sessions/rollout-" + open + ".jsonl", message(80))
-        try write(".codex/thread-writer-locks/" + open + ".lock", "")
-        let claudePath = try write(transcript(claude), message(40))
-        let dbPath = fixture.home + "/.codex/state_5.sqlite"
-        var db: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
-        defer { sqlite3_close(db) }
-        let epoch = Int(fixture.now.addingTimeInterval(-45 * day).timeIntervalSince1970)
-        let sql = """
-        CREATE TABLE threads(id TEXT PRIMARY KEY, updated_at INTEGER, archived INTEGER, rollout_path TEXT);
-        INSERT INTO threads VALUES ('\(indexed)', \(epoch), 1, '\(indexPath)');
+    private func rollout(_ id: String, days: Double, internalID: String? = nil) -> String {
         """
-        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
-        let original = try Data(contentsOf: URL(fileURLWithPath: dbPath))
-        let rows = source.discover(context())
-        let mixed = try row(.olderThan30Days, rows)
-        XCTAssertEqual(Set(mixed.paths), [indexPath, claudePath])
-        XCTAssertEqual(mixed.conversationPermanentBytes, try allocated(indexPath))
-        XCTAssertEqual(mixed.conversationTrashBytes, try allocated(claudePath))
-        XCTAssertEqual(Set(try row(.olderThan7Days, rows).paths), [indexPath, oldPath, claudePath])
-        let selection = try row(.archivedOnly, rows)
-        XCTAssertEqual(selection.paths, [indexPath])
-        XCTAssertTrue(tools.deletes.isEmpty)
-        XCTAssertTrue(source.perform(selection, context()).done)
-        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", indexed]])
-        XCTAssertTrue(tools.homes.allSatisfy { $0 == fixture.home + "/.codex" })
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dbPath)), original)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: indexPath))
-        XCTAssertEqual(sqlite3_exec(db, "UPDATE threads SET updated_at=updated_at+60", nil, nil, nil), SQLITE_OK)
-        XCTAssertFalse(source.perform(selection, context()).done)
-        XCTAssertEqual(tools.deletes.count, 1)
+        {"type":"session_meta","payload":{"id":"\(internalID ?? id)"}}
+        {"type":"response_item","payload":{"type":"message","role":"user"},"timestamp":"\(stamp(days))"}
+        """ + "\n"
     }
 
-    func testCompressedRolloutUsesLastDecodedTimestampAndCompressedAllocatedSize() throws {
+    @discardableResult private func index(_ entries: [(String, String, Double, Bool)], folder: String = ".codex",
+                       children: [(String, String)] = []) throws -> String {
+        let dbPath = fixture.home + "/" + folder + "/state_5.sqlite"
+        let rows = entries.map { id, path, days, archived in
+            let epoch = Int(fixture.now.addingTimeInterval(-days * day).timeIntervalSince1970)
+            return "INSERT INTO threads VALUES ('\(id)', \(epoch), \(archived ? 1 : 0), '\(path)');"
+        }
+        let edges = children.map { parent, child in
+            "INSERT INTO thread_spawn_edges VALUES ('\(parent)', '\(child)');"
+        }
+        try sql("""
+            CREATE TABLE threads(id TEXT PRIMARY KEY, updated_at INTEGER, archived INTEGER, rollout_path TEXT);
+            CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY);
+            """ + (rows + edges).joined(separator: "\n"), dbPath)
+        return dbPath
+    }
+
+    private func sql(_ query: String, _ path: String) throws {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open(path, &db) == SQLITE_OK, sqlite3_exec(db, query, nil, nil, nil) == SQLITE_OK else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    func testCodexVerifiesIndexReadOnlyAndUsesNewestMessageOrIndexUpdate() throws {
+        let recentMessage = uuid(), recentIndex = uuid(), old = uuid(), claude = uuid()
+        let recentPath = try write(".codex/sessions/rollout-" + recentMessage + ".jsonl", rollout(recentMessage, days: 2))
+        let recentlyIndexedPath = try write(".codex/sessions/rollout-" + recentIndex + ".jsonl", rollout(recentIndex, days: 55))
+        let oldPath = try write(".codex/sessions/rollout-" + old + ".jsonl", rollout(old, days: 50))
+        let claudePath = try write(transcript(claude), message(40))
+        let dbPath = try index([(recentMessage, recentPath, 45, false), (recentIndex, recentlyIndexedPath, 12, false),
+                                (old, oldPath, 45, true)])
+        let original = try Data(contentsOf: URL(fileURLWithPath: dbPath))
+        let rows = source.discover(context())
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dbPath)), original)
+        let mixed = try row(.olderThan30Days, rows)
+        XCTAssertEqual(Set(mixed.paths), [oldPath, claudePath])
+        XCTAssertEqual(mixed.conversationPermanentBytes, try allocated(oldPath))
+        XCTAssertEqual(mixed.conversationTrashBytes, try allocated(claudePath))
+        XCTAssertEqual(Set(try row(.olderThan7Days, rows).paths), [oldPath, recentlyIndexedPath, claudePath])
+        XCTAssertEqual(Set(try row(.allExceptOpen, rows).paths), [recentPath, recentlyIndexedPath, oldPath, claudePath])
+        let selection = try row(.archivedOnly, rows)
+        XCTAssertEqual(selection.paths, [oldPath])
+        XCTAssertTrue(tools.deletes.isEmpty)
+        try sql("UPDATE threads SET updated_at=updated_at+60", dbPath)
+        XCTAssertFalse(source.perform(selection, context()).done)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        try sql("UPDATE threads SET updated_at=updated_at-60", dbPath)
+        let beforeDelete = try Data(contentsOf: URL(fileURLWithPath: dbPath))
+        tools.deletePaths[old] = oldPath
+        let expected = try allocated(oldPath)
+        let result = source.perform(selection, context())
+        XCTAssertTrue(result.done)
+        XCTAssertEqual(result.freedBytes, expected)
+        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", old]])
+        XCTAssertTrue(tools.homes.allSatisfy { $0 == fixture.home + "/.codex" })
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dbPath)), beforeDelete)
+    }
+
+    func testMissingFailedOrMismatchedIndexAndRenamedRolloutsAreExcluded() throws {
+        let valid = uuid(), unindexed = uuid(), renamed = uuid(), mismatch = uuid(), shared = uuid(), alias = uuid()
+        let validPath = try write(".codex/sessions/rollout-" + valid + ".jsonl", rollout(valid, days: 80))
+        try write(".codex/sessions/rollout-" + unindexed + ".jsonl", rollout(unindexed, days: 80))
+        let renamedPath = try write(".codex/sessions/rollout-" + renamed + ".jsonl", rollout(unindexed, days: 80))
+        let mismatchPath = try write(".codex/sessions/rollout-" + mismatch + ".jsonl", rollout(mismatch, days: 80))
+        let sharedPath = try write(".codex/sessions/rollout-" + shared + ".jsonl", rollout(shared, days: 80))
+        XCTAssertTrue(try row(.allExceptOpen, source.discover(context())).paths.isEmpty)
+        let rows = try index([(valid, validPath, 45, false), (renamed, renamedPath, 45, false),
+                              (mismatch, mismatchPath + ".wrong", 45, false),
+                              (shared, sharedPath, 45, false), (alias, sharedPath, 45, false)])
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(selection.paths, [validPath])
+        tools.failIndexQuery = true
+        XCTAssertTrue(try row(.allExceptOpen, source.discover(context())).paths.isEmpty)
+        XCTAssertFalse(source.perform(selection, context()).done)
+        tools.failIndexQuery = false
+        let duplicatePath = try write(".codex/archived_sessions/rollout-" + valid + ".jsonl", rollout(valid, days: 80))
+        XCTAssertFalse(source.perform(selection, context()).done)
+        try FileManager.default.removeItem(atPath: duplicatePath)
+        try sql("UPDATE threads SET rollout_path='\(duplicatePath)' WHERE id='\(valid)'", rows)
+        XCTAssertFalse(source.perform(selection, context()).done)
+        XCTAssertTrue(tools.deletes.isEmpty)
+    }
+
+    func testHardLinkedRolloutsAreExcludedAndNoOpCodexReportsZero() throws {
+        let id = uuid(), linked = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        let linkedPath = try write(".codex/sessions/rollout-" + linked + ".jsonl", rollout(linked, days: 60))
+        try FileManager.default.linkItem(atPath: linkedPath, toPath: fixture.home + "/outside-rollout.jsonl")
+        try index([(id, path, 45, false), (linked, linkedPath, 45, false)])
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(selection.paths, [path])
+        let result = source.perform(selection, context())
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.freedBytes, 0)
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", id]])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: linkedPath))
+    }
+
+    func testCompressedRolloutUsesLastMessageEvenWhenIndexIsOlder() throws {
         let id = uuid()
         let file = ".codex/archived_sessions/rollout-" + id + ".jsonl.zst"
-        let body = Data((message(85) + message(10)).utf8)
+        let body = Data((rollout(id, days: 10) + "{\"type\":\"event_msg\",\"timestamp\":\"\(stamp(1))\",\"payload\":{\"type\":\"token_count\"}}\n").utf8)
         let header = body.count << 3 | 1
         var frame = Data([0x28, 0xb5, 0x2f, 0xfd, 0, 0x38, UInt8(truncatingIfNeeded: header), UInt8(header >> 8), 0])
         frame.append(body)
         try fixture.write(frame, at: file)
         try fixture.date(file, fixture.now.addingTimeInterval(-50 * day))
-        let rows = source.discover(context())
         let path = fixture.home + "/" + file
+        try index([(id, path, 85, true)])
+        let rows = source.discover(context())
         XCTAssertTrue(try row(.olderThan30Days, rows).paths.isEmpty)
         XCTAssertEqual(try row(.olderThan7Days, rows).paths, [path])
         XCTAssertEqual(try row(.archivedOnly, rows).conversationPermanentBytes, try allocated(path))
@@ -236,6 +323,42 @@ final class AgentHistorySourceTests: XCTestCase {
         try write(".codex/thread-writer-locks/" + id + ".lock", "")
         XCTAssertFalse(source.perform(selection, context()).done)
         XCTAssertTrue(tools.deletes.isEmpty)
+    }
+
+    func testClaudeUsesMostRecentSubagentAndDesktopActivityAndRechecksAtExecution() throws {
+        let youngChild = uuid(), desktop = uuid(), changed = uuid()
+        let youngPath = try write(transcript(youngChild), message(70))
+        let desktopPath = try write(transcript(desktop), message(70))
+        let changedPath = try write(transcript(changed), message(70))
+        let youngFolder = ".claude/projects/project/" + youngChild
+        let changedFolder = ".claude/projects/project/" + changed
+        try write(youngFolder + "/subagents/agent-1.jsonl", message(2), mtimeDays: 50)
+        try write(changedFolder + "/subagents/agent-1.jsonl", message(60), mtimeDays: 50)
+        try archived(desktop, value: true, activityDays: 3)
+        let rows = source.discover(context())
+        let old = try row(.olderThan30Days, rows)
+        XCTAssertEqual(Set(old.paths), [changedPath, fixture.home + "/" + changedFolder])
+        XCTAssertEqual(try row(.archivedOnly, rows).paths, [desktopPath])
+        XCTAssertTrue(try row(.allExceptOpen, rows).paths.contains(youngPath))
+        try archived(changed, value: true, activityDays: 2)
+        XCTAssertFalse(source.perform(old, context()).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: changedPath))
+    }
+
+    func testCodexUsesSubagentTranscriptWhenSelectingParent() throws {
+        let parent = uuid(), child = uuid(), unrelated = uuid()
+        let parentPath = try write(".codex/sessions/rollout-" + parent + ".jsonl", rollout(parent, days: 80))
+        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 2))
+        let unrelatedPath = try write(".codex/sessions/rollout-" + unrelated + ".jsonl", rollout(unrelated, days: 80))
+        try index([(parent, parentPath, 55, false), (child, childPath, 60, false), (unrelated, unrelatedPath, 50, false)],
+                  children: [(parent, child)])
+        let rows = source.discover(context())
+        XCTAssertEqual(try row(.olderThan30Days, rows).paths, [unrelatedPath])
+        let all = try row(.allExceptOpen, rows)
+        XCTAssertEqual(Set(all.paths), [parentPath, childPath, unrelatedPath])
+        XCTAssertEqual(all.conversationItems?.count, 2)
+        try write(".codex/thread-writer-locks/" + child + ".lock", "")
+        XCTAssertEqual(try row(.allExceptOpen, source.discover(context())).paths, [unrelatedPath])
     }
 
     func testSessionOpenedDuringBusyCheckStaysOutOfTrash() throws {
@@ -266,14 +389,46 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: child))
     }
 
-    func testRecentCodexThreadInRunningAppAndDuplicateUUIDAreExcluded() throws {
-        let recent = uuid(), duplicated = uuid(), unique = uuid()
-        try write(".codex/sessions/rollout-" + recent + ".jsonl", message(0.5))
-        try write(".codex/sessions/rollout-" + duplicated + ".jsonl", message(60))
-        try write(".codex/archived_sessions/rollout-" + duplicated + ".jsonl", message(60))
-        let kept = try write(".codex/sessions/rollout-" + unique + ".jsonl", message(60))
+    func testUnverifiableConversationUsageOnlyKeepsThatConversation() throws {
+        let unavailable = try write(transcript(uuid()), message(50))
+        let movable = try write(transcript(uuid()), message(50))
+        let selected = try row(.olderThan30Days, source.discover(context()))
+        let result = source.perform(selected, context(resourceUsage: { $0 == unavailable ? nil : [] }))
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(result.trashedBytes, try allocated(unavailable))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unavailable))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: movable))
+    }
+
+    func testRunningCodexAppSkipsOnlyCodexWithLocalizedResultNote() throws {
+        let id = uuid(), claude = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        let claudePath = try write(transcript(claude), message(60))
+        try index([(id, path, 45, false)])
+        let selection = try row(.allExceptOpen, source.discover(context()))
         let app = RunningAppInfo(bundleID: "com.openai.codex", name: "Codex", executableName: "Codex")
-        XCTAssertEqual(try row(.allExceptOpen, source.discover(context(runningApps: [app]))).paths, [kept])
+        let result = source.perform(selection, context(refreshApps: { [app] }))
+        XCTAssertEqual(result.problems, [AgentHistorySource.codexOpenNote])
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(result.codexSkippedItems, 1)
+        XCTAssertEqual(result.freedBytes, 0)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: claudePath))
+    }
+
+    func testCodexCLIStartingDuringRecheckPreventsDelete() throws {
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        try index([(id, path, 45, false)])
+        let selection = try row(.allExceptOpen, source.discover(context()))
+        XCTAssertEqual(selection.paths, [path])
+        var checks = 0
+        tools.cliIsRunning = { checks += 1; return checks >= 2 }
+        let result = source.perform(selection, context())
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(result.problems, [AgentHistorySource.codexOpenNote])
+        XCTAssertTrue(tools.deletes.isEmpty)
     }
 
     func testEngineKeepsEveryOverlappingFilterSelectable() throws {
@@ -290,7 +445,9 @@ final class AgentHistorySourceTests: XCTestCase {
     }
 
     func testMissingOrUnsupportedCodexIsNeverOffered() throws {
-        let path = try write(".codex/sessions/rollout-" + uuid() + ".jsonl", message(60))
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        try index([(id, path, 45, false)])
         tools.available = false
         XCTAssertTrue(source.discover(context()).allSatisfy { $0.paths.isEmpty && !$0.isSelectable })
         XCTAssertTrue(tools.calls.isEmpty)
@@ -307,7 +464,9 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testConfiguredStoresReplaceDefaultsAndAreNeverPreselected() throws {
         let claude = try write("custom-claude/projects/repo/" + uuid() + ".jsonl", message(60))
-        let codex = try write("custom-codex/sessions/rollout-" + uuid() + ".jsonl", message(60))
+        let id = uuid()
+        let codex = try write("custom-codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        try index([(id, codex, 45, false)], folder: "custom-codex")
         try write(transcript(uuid()), message(60))
         try write(".codex/sessions/rollout-" + uuid() + ".jsonl", message(60))
         let ctx = context(variables: ["CLAUDE_CONFIG_DIR": "~/custom-claude", "CODEX_HOME": "~/custom-codex"])

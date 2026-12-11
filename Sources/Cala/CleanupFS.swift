@@ -99,11 +99,23 @@ enum CleanupFS {
 
     /// Empties validated roots, preserving each root and entries that are kept or in use.
     static func emptyContents(roots: [String], keep: [String], context: CleanupContext) -> [String] {
+        emptyContentsMeasured(roots: roots, keep: keep, context: context).problems
+    }
+
+    static func emptyContentsMeasured(roots: [String], keep: [String], context: CleanupContext,
+                                      verifyRoot: (String) -> Bool = { _ in true })
+        -> (problems: [String], bytes: Int64) {
+        var bytes: Int64 = 0
+        let problems = empty(roots: roots, keep: keep, context: context, verifyRoot: verifyRoot) { bytes += $0 }
+        return (problems, bytes)
+    }
+
+    private static func empty(roots: [String], keep: [String], context: CleanupContext,
+                              verifyRoot: (String) -> Bool,
+                              record: @escaping (Int64) -> Void) -> [String] {
         guard !roots.isEmpty else { return [] }
         guard !context.isCancelled() else { return [cancelled] }
-        guard let busy = context.busyPaths() else { return [busyUnavailable] }
         guard let device = homeDevice(context.home) else { return [homeUnavailable] }
-        let busyPaths = busy.compactMap(absolutePath).map(pathKey)
         var problems: [String] = []
         for root in roots {
             if context.isCancelled() { return problems + [cancelled] }
@@ -111,8 +123,14 @@ enum CleanupFS {
                 problems.append(problem(root, tx("The folder cannot be emptied safely.", "La carpeta no se puede vaciar de forma segura.")))
                 continue
             }
+            guard let busy = context.busyPaths(for: path) else {
+                problems.append(problem(path, busyUnavailable))
+                continue
+            }
+            let busyPaths = busy.compactMap(absolutePath).map(pathKey)
             let rootKey = pathKey(path)
-            guard !busyPaths.contains(rootKey) else {
+            let scopedBusy = busyPaths.filter { contains(rootKey, $0) }
+            guard !scopedBusy.contains(rootKey), context.approvedEntries == nil || scopedBusy.isEmpty else {
                 problems.append(problem(root, tx("The folder is in use.", "La carpeta está en uso.")))
                 continue
             }
@@ -132,13 +150,16 @@ enum CleanupFS {
                 problems.append(problem(root, protectedTree))
                 continue
             }
+            guard verifyRoot(root) else {
+                problems.append(problem(root, tx("The folder changed or is in use.", "La carpeta cambió o está en uso.")))
+                continue
+            }
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
             if kept.contains(where: { contains($0, rootKey) }) { continue }
             let walk = Removal(
                 approved: context.approvedEntries, device: device, home: context.home,
                 keep: kept.filter { contains(rootKey, $0) },
-                busy: busyPaths.filter { contains(rootKey, $0) },
-                isCancelled: context.isCancelled
+                busy: scopedBusy, isCancelled: context.isCancelled, record: record
             )
             if let issue = walk.empty(fd, path: path) { problems.append(issue) }
         }
@@ -230,9 +251,7 @@ enum CleanupFS {
                                     action: (Int32, String, String, dev_t) -> String?) -> [String] {
         guard !paths.isEmpty else { return [] }
         guard !context.isCancelled() else { return [cancelled] }
-        guard let busy = context.busyPaths() else { return [busyUnavailable] }
         guard let device = homeDevice(context.home) else { return [homeUnavailable] }
-        let busyPaths = busy.compactMap(absolutePath).map(pathKey)
 
         var problems: [String] = []
         for requested in paths {
@@ -241,6 +260,11 @@ enum CleanupFS {
                 problems.append(problem(requested, tx("The item cannot be changed safely.", "El elemento no se puede modificar de forma segura.")))
                 continue
             }
+            guard let busy = context.busyPaths(for: path) else {
+                problems.append(problem(path, busyUnavailable))
+                continue
+            }
+            let busyPaths = busy.compactMap(absolutePath).map(pathKey)
             let key = pathKey(path)
             guard !busyPaths.contains(where: { contains(key, $0) }) else {
                 problems.append(problem(path, tx("The item is in use.", "El elemento está en uso.")))
@@ -424,6 +448,14 @@ enum CleanupFS {
         let keep: [String]
         let busy: [String]
         let isCancelled: () -> Bool
+        var record: ((Int64) -> Void)?
+
+        private func reclaimableBytes(at path: String, info: stat) -> Int64 {
+            let identity = Identity(info)
+            guard record != nil, info.st_nlink == 1, Identity.read(path) == identity else { return 0 }
+            let bytes = DiskEstimate.reclaimable(roots: [path], excluding: [], isCancelled: isCancelled)
+            return Identity.read(path) == identity ? bytes : 0
+        }
 
         func empty(_ fd: Int32, path: String) -> String? {
             guard outsideCheckout(fd, home: home) else { return problem(path, protectedTree) }
@@ -474,10 +506,16 @@ enum CleanupFS {
             if (info.st_mode & S_IFMT) != S_IFDIR {
                 if keepDescendant { return nil }
                 guard outsideCheckout(parent, home: home) else { return problem(path, protectedTree) }
-                guard entry(at: parent, name: name).map(Identity.init) == Identity(info) else { return problem(path, tx("The item changed.", "El elemento cambió.")) }
+                let bytes = reclaimableBytes(at: path, info: info)
+                guard !isCancelled(), entry(at: parent, name: name).map(Identity.init) == Identity(info) else {
+                    return problem(path, tx("The item changed.", "El elemento cambió."))
+                }
                 // unlinkat removes the directory entry itself, including a symbolic link.
-                return unlinkat(parent, name, 0) == 0 || errno == ENOENT
-                    ? nil : problem(path, tx("Could not delete the item.", "No se pudo borrar el elemento."))
+                if unlinkat(parent, name, 0) == 0 {
+                    record?(bytes)
+                    return nil
+                }
+                return errno == ENOENT ? nil : problem(path, tx("Could not delete the item.", "No se pudo borrar el elemento."))
             }
 
             let fd = openat(parent, name, directoryFlags)
@@ -494,7 +532,11 @@ enum CleanupFS {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
             guard outsideCheckout(fd, home: home) else { return problem(path, protectedTree) }
-            return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? nil : problem(path, tx("Could not delete the folder.", "No se pudo borrar la carpeta."))
+            guard unlinkat(parent, name, AT_REMOVEDIR) == 0 else {
+                return problem(path, tx("Could not delete the folder.", "No se pudo borrar la carpeta."))
+            }
+            record?(Int64(current.st_blocks) * 512)
+            return nil
         }
     }
 }

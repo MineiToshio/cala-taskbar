@@ -13,8 +13,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
     }
 
     func testEveryProjectWithDependenciesGetsAnUncheckedTrashRow() throws {
+        let lastUsed = fixture.now.addingTimeInterval(-31 * 86_400)
         let projects = try ["one", "two", "three"].map { name in
-            try project(name, lastOpened: fixture.now)
+            try project(name, lastOpened: lastUsed)
         }
         let source = ProjectSpaceSource()
         let ctx = fixture.context(projects: projects)
@@ -27,7 +28,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
             XCTAssertEqual(row.source, .projects)
             XCTAssertEqual(row.operation, .moveToTrash(dependencies))
             XCTAssertEqual(row.measureRoots, dependencies)
-            XCTAssertEqual(row.lastUsed, fixture.now)
+            XCTAssertEqual(row.lastUsed, lastUsed)
             XCTAssertTrue(row.isSelectable)
             XCTAssertFalse(row.isRecommended)
             let size = try XCTUnwrap(source.measure(row, ctx))
@@ -75,9 +76,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let source = ProjectSpaceSource()
         for busy: [String]? in [[path + "/payload"], nil] {
             let ctx = fixture.context(projects: [checkout], busy: { busy })
-            let row = try XCTUnwrap(source.discover(ctx).first)
-            XCTAssertNotNil(row.blockedReason)
-            XCTAssertFalse(row.isSelectable)
+            XCTAssertTrue(source.discover(ctx).isEmpty)
         }
         let ctx = fixture.context(projects: [checkout], sameVolume: { $0 != path })
         XCTAssertTrue(source.discover(ctx).isEmpty)
@@ -95,6 +94,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let row = try XCTUnwrap(source.discover(ctx).first)
         let result = source.perform(row, ctx)
         XCTAssertTrue(result.done, result.problems.joined(separator: "\n"))
+        XCTAssertEqual(result.trashedBytes, row.estimate?.bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/package.json"))
         let trashed = try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/.Trash")
@@ -125,17 +125,106 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/.Trash"))
     }
 
-    func testLastUsedIncludesGitCommitAndFolderModification() throws {
+    func testRequiresKnownActivityOlderThanThirtyDaysAndRechecksBeforeMoving() throws {
         let checkout = try project("checkout")
         let old = Date(timeIntervalSince1970: 1_000_000_000)
         try fixture.date("checkout", old)
         try fixture.date("checkout/node_modules", old)
         let source = ProjectSpaceSource()
         let ctx = fixture.context(projects: [checkout])
-        let first = try XCTUnwrap(source.discover(ctx).first?.lastUsed)
-        XCTAssertGreaterThan(first, old)
+        let approved = try XCTUnwrap(source.discover(ctx).first)
+        XCTAssertGreaterThan(try XCTUnwrap(approved.lastUsed), old)
+        var justOpened = checkout
+        justOpened.lastOpened = fixture.now.addingTimeInterval(-30 * 86_400)
+        XCTAssertTrue(source.discover(fixture.context(projects: [justOpened])).isEmpty)
+        XCTAssertFalse(source.perform(approved, fixture.context(projects: [justOpened])).done)
+        XCTAssertFalse(source.perform(approved, fixture.context()).done)
         try fixture.date("checkout/node_modules", fixture.now)
-        XCTAssertEqual(source.discover(ctx).first?.lastUsed, fixture.now)
+        XCTAssertTrue(source.discover(ctx).isEmpty)
+        XCTAssertFalse(source.perform(approved, ctx).done)
+    }
+
+    func testRejectsNestedPatchAddedAfterOffer() throws {
+        let checkout = try project("checkout")
+        try fixture.write(Data([2]), at: "checkout/node_modules/pkg/index.js")
+        let ctx = fixture.context(projects: [checkout])
+        let source = ProjectSpaceSource()
+        let approved = try XCTUnwrap(source.discover(ctx).first)
+        try fixture.write(Data([42]), at: "checkout/node_modules/pkg/local.patch")
+        let result = source.perform(approved, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.trashedBytes, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/pkg/local.patch"))
+    }
+
+    func testRestoresDependencyChangedAfterTrashMove() throws {
+        let checkout = try project("checkout")
+        let ctx = fixture.context(projects: [checkout])
+        let source = ProjectSpaceSource(afterTrashMove: { moved in
+            do { try Data([42]).write(to: URL(fileURLWithPath: moved + "/new.patch")) }
+            catch { XCTFail("Could not write test patch: \(error)") }
+        })
+        let approved = try XCTUnwrap(source.discover(ctx).first)
+        let result = source.perform(approved, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.trashedBytes, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/new.patch"))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/.Trash").isEmpty)
+    }
+
+    func testBlockedRollbackReportsTrashLocationAndZeroBytes() throws {
+        let checkout = try project("checkout")
+        let ctx = fixture.context(projects: [checkout])
+        let directory = checkout.repoRoot + "/node_modules"
+        let source = ProjectSpaceSource(afterTrashMove: { moved in
+            do {
+                try Data([42]).write(to: URL(fileURLWithPath: moved + "/patch"))
+                try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: false)
+            } catch { XCTFail("Could not create the concurrent edit: \(error)") }
+        })
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.trashedBytes, 0)
+        let location = try XCTUnwrap(result.recoveryLocations.first)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: location + "/patch")), Data([42]))
+        let summary = CleanupResult(freed: 0, trashed: 0, openBrowsers: [], skipped: 0, recoveryLocations: [location])
+        XCTAssertTrue(summary.notes.contains { $0.contains(location) })
+    }
+
+    func testRechecksCleanLockAfterCheckingUse() throws {
+        let checkout = try project("checkout")
+        var armed = false
+        let source = ProjectSpaceSource()
+        let ctx = fixture.context(projects: [checkout], busy: {
+            if armed {
+                do { try self.git(["rm", "package-lock.json"], in: checkout.repoRoot) }
+                catch { XCTFail("Could not stage the lock removal: \(error)") }
+            }
+            return []
+        })
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        armed = true
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.trashedBytes, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/payload"))
+    }
+
+    func testUncertainUseSkipsOnlyAffectedDependency() throws {
+        let blocked = try project("blocked"), safe = try project("safe")
+        let source = ProjectSpaceSource()
+        let base = fixture.context(projects: [blocked, safe])
+        let ctx = CleanupContext(home: base.home, environment: base.environment, tools: base.tools, runner: base.runner,
+                                 runningApps: [], ownBundleID: nil, projects: base.projects, now: base.now,
+                                 isCancelled: base.isCancelled, sameVolumeAsHome: base.sameVolumeAsHome,
+                                 resourceUsage: { $0.hasPrefix(blocked.repoRoot + "/") ? nil : [] })
+        XCTAssertEqual(source.discover(ctx).compactMap(\.projectName), ["safe"])
+        let rows = source.discover(base)
+        let blockedRow = try XCTUnwrap(rows.first(where: { $0.projectName == "blocked" }))
+        let safeRow = try XCTUnwrap(rows.first(where: { $0.projectName == "safe" }))
+        XCTAssertFalse(source.perform(blockedRow, ctx).done)
+        XCTAssertTrue(source.perform(safeRow, ctx).done)
     }
 
     private func project(_ name: String, ignore: Bool = true, folder: Bool = true, lastOpened: Date? = nil) throws -> DiscoveredProject {
@@ -144,6 +233,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try git(["config", "core.excludesFile", "/dev/null"], in: root)
         try git(["config", "core.hooksPath", "/dev/null"], in: root)
         try fixture.write(Data("{}".utf8), at: name + "/package.json")
+        try fixture.write(Data("{}".utf8), at: name + "/package-lock.json")
         try fixture.write(Data((ignore ? "node_modules/\n" : "").utf8), at: name + "/.gitignore")
         try git(["add", "."], in: root)
         try git(["-c", "user.name=Cala Tests", "-c", "user.email=tests@example.invalid", "-c", "commit.gpgsign=false",

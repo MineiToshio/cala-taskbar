@@ -72,6 +72,8 @@ struct ToolCacheSource: CleanupSource {
                 return .init(rowID: row.id, done: false, problems: ["\(current.title): \(error)"])
             }
         }
+        // These commands do not consistently report reclaimed bytes. A directory size
+        // change during the command could also include changes by a different process.
         return .init(rowID: row.id, done: true)
     }
 

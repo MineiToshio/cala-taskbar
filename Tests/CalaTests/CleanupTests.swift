@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 @testable import Cala
 
 final class CleanupTests: XCTestCase {
@@ -115,6 +116,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(plan.trash.map(\.id), [row.id])
         XCTAssertTrue(plan.roots.isEmpty)
         let log = tempLog(sb)
+        let expectedBytes = DiskEstimate.reclaimable(roots: [wt])
         let outcome = WorktreeRemoval.run(plan, busyDirs: [], trash: { path in
             let intent = try XCTUnwrap(WorktreeTrashLog.load(log).first)
             XCTAssertEqual(intent.path, path)
@@ -126,6 +128,7 @@ final class CleanupTests: XCTestCase {
         }, trashLog: log)
         XCTAssertEqual(outcome.problems, [])
         XCTAssertEqual(outcome.trashed, 1)
+        XCTAssertEqual(outcome.trashedBytes, expectedBytes)
         let inTrash = try XCTUnwrap(WTCases.trashed(sb, "w"))
         XCTAssertEqual(WTCases.text(inTrash + "/Sources/Work.swift"), "let unsaved = 1\n", "the work is in the Trash")
         XCTAssertTrue(wtExists(inTrash + "/node_modules/pkg/index.js"))
@@ -181,7 +184,7 @@ final class CleanupTests: XCTestCase {
         let outcome = WorktreeRemoval.run(WorktreePlan(trash: [parent]), busyDirs: nil, trash: WTCases.trasher(f.sb), trashLog: tempLog(f.sb))
         XCTAssertEqual(outcome.removed, [])
         XCTAssertEqual(outcome.trashed, 0)
-        XCTAssertEqual(outcome.problems, ["Cala no pudo comprobar qué carpetas están en uso, así que no se borró nada. Vuelve a intentarlo."])
+        XCTAssertEqual(outcome.problems, ["El worktree está en uso o no está disponible."])
         XCTAssertEqual(CleanupText.worktreeProblem("b: could not check which folders are in use"),
                        "b: no se pudo comprobar qué carpetas están en uso; no se borró nada")
         XCTAssertTrue([f.parent, f.a, f.b].allSatisfy(wtExists))
@@ -345,18 +348,55 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(lines.count, 2)
     }
 
-    func testFinishedWorktreeStartsCheckedOnlyAfter24Hours() throws {
+    func testPrecheckRequiresRegisteredAgentWorktreeMergedInLocalMain() throws {
         let sb = try WTSandbox()
-        let path = sb.base + "/finished"
-        try sb.addWorktree(path, branch: "finished")
-        let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
-        let node = try XCTUnwrap(WTCases.find(scan, path))
-        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: scan.mainBranch, node: node)
+        let managed = sb.repo + "/.claude/worktrees"
+        let agent = managed + "/finished"
+        let manual = sb.base + "/manual"
+        try sb.addWorktree(agent, branch: "agent")
+        try sb.addWorktree(manual, branch: "manual")
+        try FileManager.default.createDirectory(atPath: managed + "/unregistered", withIntermediateDirectories: true)
+        var inventory = WorktreeInventory()
+        inventory.add(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []), busyKnown: true)
+        let fixture = try CacheSourceFixture()
+        let rows = inventory.agentCopies(codexHome: fixture.home, context: fixture.context())
+        XCTAssertEqual(rows.map(\.id), [agent])
+        let row = try XCTUnwrap(rows.first)
         let date = try XCTUnwrap(row.lastActivity)
-        XCTAssertTrue(row.finishedForCleanup)
+        XCTAssertTrue(row.node.inMain)
+        XCTAssertNotEqual(row.node.onRemote, true)
         XCTAssertEqual(row.cleanupState, "Terminado")
         XCTAssertFalse(row.preselectedForCleanup(now: date + 86_399))
         XCTAssertTrue(row.preselectedForCleanup(now: date + 86_400))
+        let manualRow = try XCTUnwrap(inventory.rows.first { $0.id == manual })
+        XCTAssertFalse(manualRow.preselectedForCleanup(now: .distantFuture))
+    }
+
+    func testChoicesFollowIdentityAndResetOnNewWindow() throws {
+        let sb = try WTSandbox()
+        let path = sb.base + "/copy"
+        try sb.addWorktree(path, branch: "first")
+        let model = CleanupModel()
+        let first = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), agentManaged: true)
+        model.worktrees = [first]
+        model.setAction(path, .delete)
+        model.restoreChoices()
+        XCTAssertEqual(model.actions[path], .delete)
+        try sb.git(["worktree", "remove", path])
+        try sb.addWorktree(path, branch: "second")
+        let second = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), agentManaged: true)
+        XCTAssertNotEqual(first.node.identity, second.node.identity)
+        model.worktrees = [second]
+        model.restoreChoices()
+        XCTAssertNil(model.actions[path])
+        model.setAction(path, .delete)
+        model.chooseConversation(.allExceptOpen)
+        model.beginWindowSession()
+        model.worktrees = [second]
+        model.restoreChoices()
+        XCTAssertNil(model.actions[path])
+        XCTAssertEqual(model.conversationFilter, .olderThan30Days)
+        XCTAssertTrue(model.selected.isEmpty)
     }
 
     func testWorktreeThatStopsBeingFinishedIsKept() throws {
@@ -419,21 +459,28 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(WorktreeRow.isAgentCopy("/project/worktrees/task", repo: "/project", codexHome: "/codex"))
     }
 
-    func testLsofOutputGivesOpenPaths() {
-        let out = "p123\nfcwd\nn/Users/me/wt\nf12\nn/Users/me/wt/node_modules/.vite/deps.lock\nf13\nnlocalhost:3000->x\nf14\nn/tmp/x (deleted)\nf15\nn/Users/me/wt\n"
-        XCTAssertEqual(Cleanup.busyPaths(from: (0, Data(out.utf8), "")), ["/Users/me/wt", "/Users/me/wt/node_modules/.vite/deps.lock", "/tmp/x"])
+    func testBusyCheckIsScopedToEachResource() throws {
+        let fixture = try CacheSourceFixture()
+        let idle = try fixture.directory("idle")
+        let busy = try fixture.directory("in use")
+        let file = try fixture.file("in use/á")
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
+        defer { try? handle.close() }
+        XCTAssertEqual(Cleanup.busyPaths(for: busy), [busy])
+        XCTAssertEqual(Cleanup.busyPaths(for: file), [file])
+        XCTAssertNil(Cleanup.busyPaths(for: fixture.home + "/missing"))
+        XCTAssertEqual(Cleanup.busyPaths(for: idle), [])
     }
 
-    func testLsofRejectsWarningsTruncationFailuresAndTimeouts() {
-        let complete = Data("p123\nR1\nfcwd\nn/tmp/fixture\n".utf8)
-        XCTAssertEqual(Cleanup.busyPaths(from: (0, complete, "")), ["/tmp/fixture"])
-        XCTAssertNil(Cleanup.busyPaths(from: (0, Data(complete.dropLast()), "")))
-        XCTAssertNil(Cleanup.busyPaths(from: (0, complete, "Output may be incomplete")))
-        XCTAssertNil(Cleanup.busyPaths(from: (0, complete, ""), required: [123], expectedDescriptors: [123: [4]]),
-                     "the process cwd is visible but an open file is missing")
-        XCTAssertEqual(Cleanup.busyPaths(from: (0, complete, ""), required: [123], scanPIDs: [123]), [])
-        XCTAssertNil(Cleanup.busyPaths(from: (1, complete, "")))
-        XCTAssertNil(Cleanup.busyPaths(from: (-1, complete, "timed out")))
+    func testConfigurationPointsToProjectSearchInCalaMenu() throws {
+        appLanguageOverride = "en"
+        let menu = NSMenu()
+        CleanupWindowController.shared.addMenuItems(to: menu)
+        let title = CleanupWindowText.searchProjects
+        XCTAssertNotNil(menu.item(withTitle: title))
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let guide = try String(contentsOf: repo.appendingPathComponent("docs/configuration.md"))
+        XCTAssertTrue(guide.contains("**" + title + "** in the Cala menu"))
     }
 
     func testRunningAppsSnapshotReadsOnMainFromACleanupWorker() {
@@ -464,18 +511,6 @@ final class CleanupTests: XCTestCase {
         let gone = WorktreeTrashRecord(path: "/x/w", repo: "/x/repo", trashPath: "/nonexistent-" + UUID().uuidString, date: Date())
         XCTAssertEqual(WorktreeTrashLog.inTrash("/x/w", records: [gone]), false)
         XCTAssertNil(WorktreeTrashLog.inTrash("/x/other", records: [gone]))
-    }
-
-    // HIGH 2: names lsof escapes are decoded (ñ, é, a backslash, a space), and Cala's own processes are left out.
-    func testLsofRetainsDescendantPathsAndRequiresEveryLivePID() {
-        let out = "p10\nR1\nfcwd\nn/Users/me/Se\\xc3\\xb1al proyecto/Dise\\xc3\\xb1o \\xc3\\xa9 x\\\\y\n"
-            + "p20\nR10\nfcwd\nn/Users/me/child\np30\nR20\nf3\nn/Users/me/grandchild\np40\nR1\nf4\nn/Users/me/Señal raw/a.txt\n"
-        XCTAssertEqual(Cleanup.busyPaths(from: (0, Data(out.utf8), "")),
-                       ["/Users/me/Señal proyecto/Diseño é x\\y", "/Users/me/child", "/Users/me/grandchild", "/Users/me/Señal raw/a.txt"])
-        XCTAssertEqual(Cleanup.busyPaths(from: (0, Data(out.utf8), ""), scanPIDs: [10]),
-                       ["/Users/me/child", "/Users/me/grandchild", "/Users/me/Señal raw/a.txt"])
-        XCTAssertNil(Cleanup.busyPaths(from: (0, Data(out.utf8), ""), required: [10, 20, 30, 40, 50]),
-                     "a silent omission of another user's PID blocks cleanup")
     }
 
     // MEDIUM 7: the list of open files is read again before each copy.

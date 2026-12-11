@@ -2044,9 +2044,13 @@ extension WorktreeCleanupCoreTests {
         try sb.write("package.json", "{}\n")
         try sb.write("package-lock.json", "{}\n")
         try sb.write("apps/client/package.json", "{}\n")
+        try sb.write("apps/client/package-lock.json", "{}\n")
         try sb.write("Cargo.toml", "[package]\n")
+        try sb.write("Cargo.lock", "# lock\n")
         try sb.write("pyproject.toml", "[project]\n")
+        try sb.write("uv.lock", "# lock\n")
         try sb.write("Gemfile", "source 'https://example.invalid'\n")
+        try sb.write("Gemfile.lock", "# lock\n")
         try sb.commit("manifests")
         for directory in ["node_modules", "apps/client/.next", "target", ".venv", "build", "vendor/bundle"] {
             try sb.write(directory + "/data", "download\n")
@@ -2069,10 +2073,33 @@ extension WorktreeCleanupCoreTests {
     func testTrashClassifierPreservesForcedTrackedFilesUnderIgnoredFolder() throws {
         let sb = try WTSandbox()
         try sb.write("package.json", "{}\n")
+        try sb.write("package-lock.json", "{}\n")
         try sb.write("node_modules/local", "tracked\n")
         try sb.git(["add", "-f", "node_modules/local"])
         try sb.commit("track a file under the ignore rule")
         XCTAssertTrue(WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false }).isEmpty)
+    }
+
+    func testTrashClassifierRequiresLockInHeadIndexAndDiskAndRejectsInternalLinks() throws {
+        let sb = try WTSandbox()
+        try sb.write("package.json", "{}\n")
+        try sb.commit("unlocked manifest")
+        try sb.write("node_modules/pkg/index.js", "package\n")
+        func folders() -> [WorktreeRegenerableDir] {
+            WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false })
+        }
+        XCTAssertTrue(folders().isEmpty)
+        try sb.write("package-lock.json", "{}\n")
+        try sb.git(["add", "package-lock.json"])
+        XCTAssertTrue(folders().isEmpty)
+        try sb.commit("save lock")
+        XCTAssertEqual(folders().count, 1)
+        try sb.git(["rm", "package-lock.json"])
+        XCTAssertTrue(folders().isEmpty)
+        try sb.git(["restore", "--source=HEAD", "--staged", "--worktree", "package-lock.json"])
+        let link = sb.repo + "/node_modules/link"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "pkg")
+        XCTAssertTrue(folders().isEmpty)
     }
 
     func testMainEmptyRefusesChangedAndBusyAndPreservesCode() throws {
@@ -2273,7 +2300,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(WTCases.text(dest + "/" + file), "<Scheme/>")
     }
 
-    func testSaveAfterSnapshotOfPortChangeGoesToTrashWithItsCache() throws {
+    func testSaveAfterSnapshotOfPortChangeReturnsFromTrashWithItsCache() throws {
         let sb = try WTSandbox(), wt = sb.base + "/config"
         try sb.write(".git/info/exclude", ".build/\n")
         try sb.write("Package.swift", "// package")
@@ -2285,13 +2312,13 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(node.verdict, .unique)
         XCTAssertTrue(node.regenerable.isEmpty)
         let move = WTCases.trasher(sb)
-        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { source in
+        XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { source in
             try sb.write("config/ports.env", "PORT=3500\n", in: source)
             return try move(source)
         }, busyDirs: []))
-        let dest = try XCTUnwrap(WTCases.trashed(sb, "config"))
-        XCTAssertEqual(WTCases.text(dest + "/config/ports.env"), "PORT=3500\n")
-        XCTAssertEqual(WTCases.text(dest + "/.build/debug/app.o"), "output")
+        XCTAssertNil(WTCases.trashed(sb, "config"))
+        XCTAssertEqual(WTCases.text(wt + "/config/ports.env"), "PORT=3500\n")
+        XCTAssertEqual(WTCases.text(wt + "/.build/debug/app.o"), "output")
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
         XCTAssertTrue(try sb.git(["show", ref + ":config/ports.env"]).contains("3400"))
     }
@@ -2383,20 +2410,84 @@ extension WorktreeCleanupCoreTests {
 }
 
 extension WorktreeCleanupCoreTests {
-    func testLateIgnoredFileTravelsWithPreviouslyCleanLeaf() throws {
+    func testLateIgnoredFileBlocksPreviouslyCleanLeafBeforeMoving() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/clean"
+        try sb.write(".git/info/exclude", ".env\n")
+        try sb.addWorktree(wt, branch: "clean")
+        let node = try WTCases.node(sb, wt)
+        let result = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { _ in
+            XCTFail("Unexpected Trash move")
+            return nil
+        }, busyDirs: [], beforeMove: {
+            try sb.write(".env", "saved at the last moment", in: wt)
+        })
+        XCTAssertNotNil(result)
+        XCTAssertEqual(WTCases.text(wt + "/.env"), "saved at the last moment")
+        XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
+    }
+
+    func testLateIgnoredFileRollsBackWorktreeAfterMoving() throws {
         let sb = try WTSandbox(), wt = sb.base + "/clean"
         try sb.write(".git/info/exclude", ".env\n")
         try sb.addWorktree(wt, branch: "clean")
         let node = try WTCases.node(sb, wt)
         XCTAssertTrue(node.verdict.removable)
         let move = WTCases.trasher(sb)
-        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { path in
-            try sb.write(".env", "saved at the last moment", in: path)
-            return try move(path)
+        XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { path in
+            let destination = try XCTUnwrap(move(path))
+            try sb.write(".env", "saved at the last moment", in: destination)
+            return destination
         }, busyDirs: []))
-        let place = try XCTUnwrap(WTCases.trashed(sb, "clean"))
-        XCTAssertEqual(WTCases.text(place + "/.env"), "saved at the last moment")
+        XCTAssertNil(WTCases.trashed(sb, "clean"))
+        XCTAssertEqual(WTCases.text(wt + "/.env"), "saved at the last moment")
+        XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
         XCTAssertFalse(WTCases.calaRefs(sb).isEmpty)
+    }
+
+    func testWorktreeTrashInventoryRejectsCommittedSymlinks() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/clean"
+        try FileManager.default.createSymbolicLink(atPath: sb.repo + "/link", withDestinationPath: "README.md")
+        try sb.commit("save link")
+        try sb.addWorktree(wt, branch: "clean")
+        let node = try WTCases.node(sb, wt)
+        XCTAssertEqual(node.verdict, .cleanMerged)
+        XCTAssertNil(node.trashInventory)
+        XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { _ in
+            XCTFail("Unexpected Trash move")
+            return nil
+        }, busyDirs: []))
+    }
+
+    func testWorktreeRollsBackReplacementDirectoryMovedDuringRename() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/clean"
+        try sb.addWorktree(wt, branch: "clean")
+        let node = try WTCases.node(sb, wt)
+        let moved = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { source in
+            try FileManager.default.moveItem(atPath: source, toPath: source + "-original")
+            try sb.write("replacement", "keep", in: source)
+            return try WTCases.trasher(sb)(source)
+        }, busyDirs: [])
+        XCTAssertNotNil(moved)
+        XCTAssertNil(WTCases.trashed(sb, "clean"))
+        XCTAssertEqual(WTCases.text(wt + "/replacement"), "keep")
+        XCTAssertEqual(WorktreeDirectoryID.read(wt + "-original"), node.identity)
+    }
+
+    func testWorktreeRollbackPreservesConcurrentOccupantOfOriginalPath() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/clean"
+        try sb.addWorktree(wt, branch: "clean")
+        let node = try WTCases.node(sb, wt)
+        let moved = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { source in
+            let place = try XCTUnwrap(WTCases.trasher(sb)(source))
+            try sb.write("changed", "keep in trash", in: place)
+            try sb.write("occupant", "keep at source", in: source)
+            return place
+        }, busyDirs: [])
+        let place = try XCTUnwrap(WTCases.trashed(sb, "clean"))
+        XCTAssertTrue(try XCTUnwrap(moved).contains(place))
+        XCTAssertEqual(WTCases.text(wt + "/occupant"), "keep at source")
+        XCTAssertEqual(WTCases.text(place + "/changed"), "keep in trash")
+        XCTAssertEqual(WorktreeDirectoryID.read(place), node.identity)
     }
 
     func testFinishRefusesBusyStagingLock() throws {

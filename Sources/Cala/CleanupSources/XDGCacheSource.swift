@@ -2,8 +2,6 @@ import Foundation
 
 /// Shared discovery and execution safeguards for cache sources.
 enum CacheSourceSupport {
-    typealias EmptyContents = ([String], [String], CleanupContext) -> [String]
-
     static var otherVolume: String {
         calendarText("This cache is on another volume.", "Esta caché está en otro volumen.")
     }
@@ -84,7 +82,7 @@ enum CacheSourceSupport {
         let pattern = layouts[layout.lowercased()].flatMap { try? NSRegularExpression(pattern: "^(?:" + $0 + ")$") }
         return CleanupFS.cacheInventory(root, ctx) { relative, entry in
             guard entry.type == S_IFDIR || entry.type == S_IFREG || entry.type == S_IFLNK else { return false }
-            if layout == "browser" || layout == "xcode" { return true } // The caller selects individual cache leaves.
+            if layout == "xcode" { return true } // The caller selects individual cache leaves.
             let components = relative.split(separator: "/")
             let name = String(components[0])
             guard let pattern else { return false }
@@ -152,18 +150,27 @@ enum CacheSourceSupport {
     }
 
     static func checkUsage(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
-        guard rows.contains(where: { $0.isSelectable }) else { return rows }
-        let busy = ctx.busyPaths()
         return rows.map { offer in
             guard offer.isSelectable else { return offer }
             var row = offer
-            if let busy {
-                if busy.contains(where: { path in row.measureRoots.contains { contains(path, in: $0) } }) {
-                    row.blockedReason = calendarText("The folder is in use.", "La carpeta está en uso.")
+            var firstProblem: String?
+            let available = row.measureRoots.filter { root in
+                let problem: String
+                if let busy = ctx.busyPaths(for: root) {
+                    guard busy.contains(where: { contains($0, in: root) }) else { return true }
+                    problem = calendarText("The folder is in use.", "La carpeta está en uso.")
+                } else {
+                    problem = calendarText("Could not verify which files are in use.", "No se pudo verificar qué archivos están en uso.")
                 }
-            } else {
-                row.blockedReason = calendarText("Could not verify which files are in use.", "No se pudo verificar qué archivos están en uso.")
+                if firstProblem == nil { firstProblem = problem }
+                return false
             }
+            guard available != row.measureRoots else { return row }
+            if !available.isEmpty, case let .emptyContents(_, keep) = row.operation {
+                row.paths = available
+                row.measureRoots = available
+                row.operation = .emptyContents(roots: available, keep: keep)
+            } else { row.blockedReason = firstProblem }
             return row
         }
     }
@@ -175,7 +182,7 @@ enum CacheSourceSupport {
     }
 
     static func perform(_ row: CleanupRow, fresh rows: [CleanupRow], ctx: CleanupContext,
-                        emptyContents: EmptyContents) -> CleanupRunResult {
+                        verifyRoot: (String) -> Bool = { _ in true }) -> CleanupRunResult {
         let fresh = rows.first { $0.id == row.id && $0.source == row.source }
         guard row.isSelectable, let fresh, fresh.isSelectable, !ctx.isCancelled(),
               case let .emptyContents(offered, _) = row.operation,
@@ -195,8 +202,9 @@ enum CacheSourceSupport {
         guard !roots.isEmpty else { return .init(rowID: row.id, done: false, problems: [changed]) }
         var context = ctx
         context.approvedEntries = row.identities
-        var problems = emptyContents(roots, keep, context)
+        let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context, verifyRoot: verifyRoot)
+        var problems = removal.problems
         if roots.count < offered.count { problems.append(changed) }
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
+        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes)
     }
 }

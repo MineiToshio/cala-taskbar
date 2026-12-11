@@ -43,6 +43,6 @@ struct XcodeSource: CleanupSource {
         if let reason = row.appBlockReason(ctx.refreshRunningApps()) {
             return .init(rowID: row.id, done: false, problems: [reason])
         }
-        return CacheSourceSupport.perform(row, fresh: fresh, ctx: current, emptyContents: CleanupFS.emptyContents)
+        return CacheSourceSupport.perform(row, fresh: fresh, ctx: current)
     }
 }

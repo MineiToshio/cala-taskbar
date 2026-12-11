@@ -83,6 +83,7 @@ struct CleanupRow: Identifiable, Equatable {
     }
     var discovery: Discovery? = nil
     var identities: [String: CleanupFS.Identity] = [:]
+    var dependencyFolders: [WorktreeRegenerableDir] = []
     /// Frozen, individually revalidated actions behind a conversation filter.
     var conversationItems: [CleanupRow]? = nil
 
@@ -148,7 +149,9 @@ struct CleanupContext {
     var runningApps: [RunningAppInfo]
     let ownBundleID: String?
     /// Nil means the busy paths could not be determined and direct deletion is disallowed.
-    let busyPaths: () -> [String]?
+    private let resourceUsage: (String) -> [String]?
+    func busyPaths(for resource: String) -> [String]? { resourceUsage(resource) }
+    let refreshProjects: () -> [DiscoveredProject]
     let projects: [DiscoveredProject]
     var now: Date
     var isCancelled: () -> Bool
@@ -160,17 +163,20 @@ struct CleanupContext {
     let refreshRunningApps: () -> [RunningAppInfo]
 
     init(home: String, environment: LoginEnvironment, tools: ToolLocating, runner: ToolRunning,
-         runningApps: [RunningAppInfo], ownBundleID: String?, busyPaths: @escaping () -> [String]?,
+         runningApps: [RunningAppInfo], ownBundleID: String?, busyPaths: @escaping () -> [String]? = { nil },
          projects: [DiscoveredProject], now: Date, isCancelled: @escaping () -> Bool,
          sameVolumeAsHome: @escaping (String) -> Bool, claimed: [String] = [],
-         refreshRunningApps: (() -> [RunningAppInfo])? = nil) {
+         refreshRunningApps: (() -> [RunningAppInfo])? = nil,
+         resourceUsage: ((String) -> [String]?)? = nil,
+         refreshProjects: (() -> [DiscoveredProject])? = nil) {
         self.home = home
         self.environment = environment
         self.tools = tools
         self.runner = runner
         self.runningApps = runningApps
         self.ownBundleID = ownBundleID
-        self.busyPaths = busyPaths
+        self.resourceUsage = resourceUsage ?? { _ in busyPaths() }
+        self.refreshProjects = refreshProjects ?? { projects }
         self.projects = projects
         self.now = now
         self.isCancelled = isCancelled
@@ -188,6 +194,8 @@ struct CleanupRunResult: Equatable {
     var freedBytes: Int64? = nil
     var trashedBytes: Int64? = nil
     var skippedItems: Int? = nil
+    var codexSkippedItems: Int = 0
+    var recoveryLocations: [String] = []
 }
 
 /// Discovers, measures, and executes cleanup offers for one source.

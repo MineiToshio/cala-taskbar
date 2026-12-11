@@ -285,29 +285,9 @@ final class CleanupEngine {
                 return execution
             }
             guard measureOutcome else { return .init(result: source.perform(row, context)) }
-            if row.conversationFilter != nil {
-                let result = source.perform(row, context)
-                return .init(result: result, freed: result.freedBytes ?? 0, trashed: result.trashedBytes ?? 0)
-            }
-            func currentBytes() -> Int64 {
-                let roots = row.measureRoots.filter { path in
-                    guard context.sameVolumeAsHome(path) else { return false }
-                    let current = CleanupFS.Identity.read(path)
-                    return current != nil && (row.identities[path].map { $0 == current } ?? true)
-                }
-                return CleanupMeasure.exact(roots, excluding: row.measureExcluding, isCancelled: context.isCancelled)
-            }
-            let before = currentBytes()
             let result = source.perform(row, context)
-            // Count changes within the approved paths, independently of unrelated disk activity.
-            // Rejected actions that performed no work contribute nothing.
-            let changed = max(0, before - currentBytes())
-            var execution = Execution(result: result)
-            if row.movesToTrash {
-                execution.trashed = changed
-            } else {
-                execution.freed = result.freedBytes ?? changed
-            }
+            // The source reports only the bytes from operations it actually completed.
+            var execution = Execution(result: result, freed: result.freedBytes ?? 0, trashed: result.trashedBytes ?? 0)
             if !result.done, row.source == .browsers, row.appBlockReason(ctx.refreshRunningApps()) != nil {
                 execution.openBrowser = row.title
             }

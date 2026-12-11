@@ -38,19 +38,20 @@ final class CacheSourceFixture {
     }
 
     @discardableResult
-    func file(_ relative: String) throws -> String {
+    func file(_ relative: String, data: Data = Data([1])) throws -> String {
         let url = URL(fileURLWithPath: home + "/" + relative)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data([1]).write(to: url)
+        try data.write(to: url)
         return url.path
     }
 
     func context(variables: [String: String] = [:], runningApps: [RunningAppInfo] = [], ownBundleID: String? = nil,
                  busyPaths: @escaping () -> [String]? = { [] }, sameVolumeAsHome: @escaping (String) -> Bool = { _ in true },
-                 claimed: [String] = []) -> CleanupContext {
+                 claimed: [String] = [], resourceUsage: ((String) -> [String]?)? = nil) -> CleanupContext {
         .init(home: home, environment: .init(path: [], variables: variables), tools: NoTools(), runner: NoTools(),
               runningApps: runningApps, ownBundleID: ownBundleID, busyPaths: busyPaths, projects: [],
-              now: Date(), isCancelled: { false }, sameVolumeAsHome: sameVolumeAsHome, claimed: claimed)
+              now: Date(), isCancelled: { false }, sameVolumeAsHome: sameVolumeAsHome, claimed: claimed,
+              resourceUsage: resourceUsage)
     }
 
     // Exercises the source's deletion plan independently of the shared filesystem shard.

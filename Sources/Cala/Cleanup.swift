@@ -28,6 +28,7 @@ struct WorktreeRow: Identifiable, Equatable {
     let mainBranch: String
     var node: WorktreeNode
     /// Size of the physical copy, including nested worktrees.
+    var agentManaged = false
     var deleteBytes: Int64?
     /// Estimated bytes freed by emptying its dependency and cache folders.
     var emptyBytes: Int64?
@@ -60,11 +61,11 @@ struct WorktreeRow: Identifiable, Equatable {
 
     /// The app only offers merged, unchanged leaf worktrees with verified activity.
     var finishedForCleanup: Bool {
-        verdict == .cleanMerged && node.children.isEmpty && node.identity != nil && lastActivity != nil
+        verdict == .cleanMerged && node.children.isEmpty && node.identity != nil && node.trashInventory != nil && lastActivity != nil
     }
 
     func preselectedForCleanup(now: Date = Date()) -> Bool {
-        finishedForCleanup && !isActive(now: now)
+        agentManaged && finishedForCleanup && !isActive(now: now)
     }
 
     var cleanupState: String {
@@ -126,6 +127,22 @@ struct WorktreeInventory: Equatable {
                 "Folders kept after an interrupted cleanup: ",
                 "Carpetas conservadas tras una limpieza interrumpida: ")
                 + scan.stagingLeft.joined(separator: "; ")))
+        }
+    }
+
+    /// Rows originate in git's registered linked checkouts. Confirm the managed
+    /// location and query each candidate separately, including when a sibling is inaccessible.
+    func agentCopies(codexHome: String, context: CleanupContext) -> [WorktreeRow] {
+        rows.flatMap { row in
+            row.nodes.compactMap { node -> WorktreeRow? in
+                guard !context.isCancelled(),
+                      WorktreeRow.isAgentCopy(node.path, repo: row.repoRoot, codexHome: codexHome),
+                      context.sameVolumeAsHome(node.path) else { return nil }
+                let usage = context.busyPaths(for: node.path)
+                let idle = usage.map { paths in !paths.contains { CacheSourceSupport.contains($0, in: node.path) } } ?? false
+                return WorktreeRow(repoRoot: row.repoRoot, mainBranch: row.mainBranch,
+                                   node: idle ? node : Self.assumeBusy(node), agentManaged: true)
+            }
         }
     }
 
@@ -215,6 +232,8 @@ enum WorktreeRemoval {
         var emptied: [String] = []
         /// Copies moved to the Trash.
         var trashed = 0
+        var trashedBytes: Int64 = 0
+        var recoveryLocations: [String] = []
         var problems: [String] = []
     }
 
@@ -236,59 +255,65 @@ enum WorktreeRemoval {
     /// `busy` is asked again before each copy: a program opened while earlier copies were handled still counts.
     static func run(_ plan: WorktreePlan, busy: @escaping () -> [String]?, trash: @escaping (String) throws -> String? = moveToTrash,
                     trashLog: URL = trashLogURL, finishedOnly: Bool = false) -> Outcome {
+        run(plan, usage: { _ in busy() }, trash: trash, trashLog: trashLog, finishedOnly: finishedOnly)
+    }
+
+    static func run(_ plan: WorktreePlan, usage: @escaping (String) -> [String]?,
+                    trash: @escaping (String) throws -> String? = moveToTrash,
+                    trashLog: URL = trashLogURL, finishedOnly: Bool = false) -> Outcome {
         var out = Outcome()
-        let unknown = calendarText("Cala could not check which folders are in use, so nothing was deleted. Try again.",
-                                   "Cala no pudo comprobar qué carpetas están en uso, así que no se borró nada. Vuelve a intentarlo.")
-        // Without the list of open files nothing can be proven idle: nothing is touched.
-        var warned = false
-        func current() -> [String]? {
-            let b = busy()
-            if b == nil && !warned { out.problems.append(unknown); warned = true }
-            return b
-        }
+        let unavailable = tx("The worktree is in use or unavailable.", "El worktree está en uso o no está disponible.")
         for row in plan.trash {
-            guard let busyDirs = current() else { continue }
+            let path = row.id
+            guard let busyDirs = usage(path) else { out.problems.append(unavailable); continue }
             if finishedOnly && !row.finishedForCleanup { continue }
-            var count = 0
-            let recording: (String) throws -> String? = { path in
+            var intent: WorktreeTrashRecord?
+            var destination: String?
+            var bytes: Int64 = 0
+            let prepare = {
+                bytes = DiskEstimate.reclaimable(roots: [path])
                 if finishedOnly {
-                    guard let latest = busy(), !latest.contains(where: { CacheSourceSupport.contains($0, in: path) }),
+                    guard let latest = usage(path), !latest.contains(where: { CacheSourceSupport.contains($0, in: path) }),
                           CleanupFS.sameVolumeAsHome(path, home: FileManager.default.homeDirectoryForCurrentUser.path) else {
-                        throw WorktreeCleanupError(message: tx("The worktree is in use or unavailable.", "El worktree está en uso o no está disponible."))
+                        throw WorktreeCleanupError(message: unavailable)
                     }
                 }
-                var intent = try WorktreeTrashLog.begin(path: path, repo: row.repoRoot, log: trashLog)
-                guard let offered = row.nodes.first(where: { $0.path == path })?.identity,
-                      intent.identity == offered, WorktreeDirectoryID.read(path) == offered else {
+                guard let identity = row.node.identity, WorktreeDirectoryID.read(path) == identity else {
                     throw WorktreeCleanupError(message: tx("The copy changed.", "La copia cambió."))
                 }
-                let dest: String?
-                do { dest = try trash(path) }
-                catch {
-                    if WorktreeDirectoryID.read(path) == offered {
-                        try WorktreeTrashLog.update(trashLog) { $0.removeAll { $0.path == path && $0.identity == offered } }
-                    }
-                    throw error
+                let record = try WorktreeTrashLog.begin(path: path, repo: row.repoRoot, log: trashLog)
+                intent = record
+                guard record.identity == identity else {
+                    throw WorktreeCleanupError(message: tx("The copy changed.", "La copia cambió."))
                 }
-                count += 1
-                intent.trashPath = dest
-                let moved = WorktreeTrashLog.reconciled(intent)
+            }
+            let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: {
+                destination = try trash($0)
+                return destination
+            }, busyDirs: busyDirs, finishedOnly: finishedOnly, beforeMove: prepare,
+               warnings: { out.problems.append(CleanupText.worktreeProblem($0)) })
+            if var record = intent {
+                record.trashPath = destination
                 do {
                     try WorktreeTrashLog.update(trashLog) { records in
-                        if let i = records.lastIndex(where: { $0.path == path && $0.identity == offered }) { records[i] = moved }
-                        else { records.append(moved) }
+                        records.removeAll { $0.path == path && $0.identity == record.identity }
+                        if WorktreeDirectoryID.read(path) != record.identity {
+                            records.append(WorktreeTrashLog.reconciled(record))
+                        }
                     }
                 } catch { out.problems.append(tx("Could not update Cala’s Trash record.", "No se pudo actualizar el registro de la Papelera de Cala.")) }
-                return dest
             }
-            let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: recording, busyDirs: busyDirs,
-                                                     finishedOnly: finishedOnly,
-                                                     warnings: { out.problems.append(CleanupText.worktreeProblem($0)) })
-            out.trashed += count
-            if let problem { out.problems.append(CleanupText.worktreeProblem(problem)) } else { out.removed.append(row.id) }
+            if let problem {
+                if let destination, FileManager.default.fileExists(atPath: destination) { out.recoveryLocations.append(destination) }
+                out.problems.append(CleanupText.worktreeProblem(problem))
+            } else {
+                out.removed.append(path)
+                out.trashed += 1
+                out.trashedBytes += bytes
+            }
         }
         for row in plan.empty {
-            guard let busyDirs = current() else { continue }
+            guard let busyDirs = usage(row.id) else { out.problems.append(unavailable); continue }
             let r = WorktreeCleanupCore.emptyRegenerable(row.node, repoRoot: row.repoRoot, busyDirs: busyDirs)
             out.problems += r.problems.map(CleanupText.worktreeProblem)
             if !r.emptied.isEmpty { out.emptied.append(row.id) }
@@ -323,110 +348,41 @@ enum Cleanup {
         }
     }
 
-    /// Check coverage against the kernel process list. An unprivileged lsof can silently omit
-    /// other users, even with exit status zero. Its own cwd is outside any checkout.
-    static func busyPaths() -> [String]? {
-        var env = ProcessInfo.processInfo.environment
-        env["LC_ALL"] = "en_US.UTF-8"
-        var scanPIDs = Set<pid_t>()
-        let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-nP", "-Fpftn"], cwd: "/", env: env,
-                                            timeout: 20, onSpawn: { scanPIDs.insert($0) })
-        let estimate = proc_listallpids(nil, 0)
-        guard estimate > 0 else { return nil }
-        var pids = [pid_t](repeating: 0, count: Int(estimate) + 64)
-        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        guard count > 0, count < pids.count, pids.prefix(Int(count)).contains(1) else { return nil }
-        // An exited process cannot still hold an open file. EPERM is a live process.
-        let required = Set(pids.prefix(Int(count)).filter { $0 > 0 && (kill($0, 0) == 0 || errno != ESRCH) })
-        var expected: [pid_t: Set<Int32>] = [:]
-        for pid in required {
-            guard let descriptors = vnodeDescriptors(pid) else { return nil }
-            expected[pid] = descriptors
+    /// Query only the selected inode or directory tree. The probe descriptor must
+    /// appear in lsof's answer before an otherwise empty result can establish disuse.
+    static func busyPaths(for path: String) -> [String]? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return nil }
+        let arguments: [String]
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR: arguments = ["+D", path]
+        case S_IFREG: arguments = [path]
+        default: return nil
         }
-        return busyPaths(from: result, required: required, scanPIDs: scanPIDs, expectedDescriptors: expected)
-    }
-
-    /// A cwd alone does not establish permission to inspect another account's open files.
-    private static func vnodeDescriptors(_ pid: pid_t) -> Set<Int32>? {
-        let estimate = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard estimate > 0 else { return nil }
-        let stride = MemoryLayout<proc_fdinfo>.stride
-        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(estimate) / stride + 16)
-        let used = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
-        guard used > 0, Int(used) < fds.count * stride, Int(used) % stride == 0 else { return nil }
-        return Set(fds.prefix(Int(used) / stride).filter { $0.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) }.map(\.proc_fd))
-    }
-
-    static func busyPaths(from result: (status: Int32, out: Data, err: String), required: Set<pid_t> = [], scanPIDs: Set<pid_t> = [],
-                          expectedDescriptors: [pid_t: Set<Int32>] = [:]) -> [String]? {
-        guard result.status == 0, result.err.isEmpty,
-              result.out.first == UInt8(ascii: "p"), result.out.last == UInt8(ascii: "\n") else { return nil }
-        var cwd = false, pid: pid_t?, covered = Set<pid_t>(), paths = Set<String>(), ordered: [String] = []
-        var needsPath = false, descriptor: Int32?
-        var missing = expectedDescriptors
-        for field in result.out.split(separator: UInt8(ascii: "\n")) {
-            let value = field.dropFirst()
-            if field.first == UInt8(ascii: "p") || field.first == UInt8(ascii: "f") {
-                guard !needsPath else { return nil }
-            }
+        let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-nP", "-Fpf"] + arguments, cwd: "/",
+                                            env: ["LC_ALL": "C", "PATH": "/usr/bin:/bin"], timeout: 20)
+        guard result.status == 0, result.err.isEmpty, result.out.last == 10,
+              let fields = String(data: result.out, encoding: .utf8) else { return nil }
+        var process: pid_t?
+        var sawProbe = false
+        var inUse = false
+        for field in fields.split(separator: "\n") {
             switch field.first {
-            case UInt8(ascii: "p"):
-                pid = pid_t(String(decoding: value, as: UTF8.self))
-                guard let pid, pid > 0 else { return nil }
-                cwd = false
-                descriptor = nil
-            case UInt8(ascii: "f"):
-                descriptor = Int32(String(decoding: value, as: UTF8.self))
-                cwd = value.elementsEqual("cwd".utf8)
-                if value.elementsEqual("err".utf8) { return nil }
-            case UInt8(ascii: "t"):
-                needsPath = ["REG", "DIR", "LINK"].contains(String(decoding: value, as: UTF8.self))
-            case UInt8(ascii: "n"):
-                guard let pid else { return nil }
-                guard value.first == UInt8(ascii: "/") else {
-                    let reason = String(decoding: value, as: UTF8.self).lowercased()
-                    if needsPath || cwd || reason.contains("permission denied") || reason.contains("operation not permitted") { return nil }
-                    continue
-                }
-                needsPath = false
-                if let descriptor { missing[pid]?.remove(descriptor) }
-                if cwd { covered.insert(pid) }
-                if scanPIDs.contains(pid) { continue }
-                var path = decodeLsofName(value)
-                if path.hasSuffix(" (deleted)") { path = String(path.dropLast(10)) }
-                if paths.insert(path).inserted { ordered.append(path) }
-            default: break
-            }
-        }
-        guard !needsPath, required.subtracting(scanPIDs).isSubset(of: covered),
-              missing.allSatisfy({ scanPIDs.contains($0.key) || $0.value.isEmpty }) else { return nil }
-        return ordered
-    }
-
-    /// lsof writes bytes it does not print as `\xNN` and a backslash as `\\` (also `\n`, `\t`, `\r`, `\b`, `\f`).
-    static func decodeLsofName(_ raw: Data.SubSequence) -> String {
-        let b = Array(raw)
-        var out: [UInt8] = []
-        out.reserveCapacity(b.count)
-        func hex(_ c: UInt8) -> UInt8? {
-            switch c {
-            case 48...57: return c - 48
-            case 65...70: return c - 55
-            case 97...102: return c - 87
+            case "p":
+                guard let id = pid_t(field.dropFirst()), id > 0 else { return nil }
+                process = id
+            case "f":
+                guard let process, field.count > 1 else { return nil }
+                if process == getpid(), Int32(field.dropFirst()) == fd { sawProbe = true }
+                else { inUse = true }
             default: return nil
             }
         }
-        var i = 0
-        while i < b.count {
-            if b[i] == 92, i + 1 < b.count {
-                let n = b[i + 1]
-                if n == 120, i + 3 < b.count, let h = hex(b[i + 2]), let l = hex(b[i + 3]) { out.append(h << 4 | l); i += 4; continue }
-                let simple: [UInt8: UInt8] = [92: 92, 110: 10, 116: 9, 114: 13, 98: 8, 102: 12]
-                if let c = simple[n] { out.append(c); i += 2; continue }
-            }
-            out.append(b[i]); i += 1
-        }
-        return String(decoding: out, as: UTF8.self)
+        guard sawProbe, CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
+        return inUse ? [path] : []
     }
 
 }
@@ -512,6 +468,11 @@ enum CleanupWindowText {
         }
     }
 
+    static func projects(count: Int) -> String {
+        if count == 1 { return tx("Downloads from 1 project unused for a month", "Descargas de 1 proyecto sin usar hace un mes") }
+        return tx("Downloads from \(count) projects unused for a month", "Descargas de \(count) proyectos sin usar hace un mes")
+    }
+
     static func projectAge(_ date: Date) -> String {
         if Date().timeIntervalSince(date) < 86_400 {
             return tx("Opened today", "Abierto hoy")
@@ -562,6 +523,8 @@ struct CleanupResult: Identifiable {
     var trashed: Int64
     var openBrowsers: [String]
     var skipped: Int
+    var codexWasOpen = false
+    var recoveryLocations: [String] = []
     var title: String {
         let size = diskBytes(freed)
         return tx("Done. You freed up \(size).", "Listo. Liberaste \(size).")
@@ -575,6 +538,10 @@ struct CleanupResult: Identifiable {
         lines += openBrowsers.map {
             tx("\($0) was open and was left for next time.", "\($0) estaba abierto y se dejó para la próxima vez.")
         }
+        lines += recoveryLocations.map { path in
+            tx("The folder could not be put back. Look for it at \(path)", "No se pudo devolver la carpeta. Búscala en \(path)")
+        }
+        if codexWasOpen { lines.append(AgentHistorySource.codexOpenNote) }
         if skipped == 1 {
             lines.append(tx("1 item changed or could not be cleaned up and was skipped.", "1 elemento cambió o no se pudo quitar y se dejó intacto."))
         } else if skipped > 1 {
@@ -617,9 +584,10 @@ final class CleanupModel: ObservableObject {
     private var isWindowActive = false
     private var isConfirming = false
     private var observers: [NSObjectProtocol] = []
-    private var sourceChoices: [String: Bool] = [:]
-    private var worktreeChoices: [String: Bool] = [:]
+    private var sourceChoices: [String: (row: CleanupRow, checked: Bool)] = [:]
+    private var worktreeChoices: [String: (identity: WorktreeDirectoryID, checked: Bool)] = [:]
     private var checkedConversation = false
+    private var approvedConversations: [CleanupRow]?
     private lazy var engine = CleanupEngine(
         sources: [AppCacheSource(), XcodeSource(), ToolCacheSource(), DockerCleanupSource(),
                   ProjectSpaceSource(), AgentHistorySource(), WorktreeMeasurementSource()]
@@ -698,17 +666,21 @@ final class CleanupModel: ObservableObject {
 
     func chooseConversation(_ filter: AgentConversationFilter) {
         conversationFilter = filter
+        approvedConversations = conversation?.conversationItems
         applyConversationSelection()
     }
 
     func checkConversation(_ checked: Bool) {
         checkedConversation = checked
+        approvedConversations = checked ? conversation?.conversationItems : nil
         applyConversationSelection()
     }
 
     private func applyConversationSelection() {
         var updated = selected.subtracting(rows.filter { $0.conversationFilter != nil }.map(\.id))
-        if checkedConversation, let conversation, canSelect(conversation) { updated.insert(conversation.id) }
+        if checkedConversation, let conversation, approvedConversations == conversation.conversationItems,
+           canSelect(conversation) { updated.insert(conversation.id) }
+        else { checkedConversation = false }
         selected = updated
     }
 
@@ -720,15 +692,15 @@ final class CleanupModel: ObservableObject {
     func setSelected(_ offers: [CleanupRow], _ on: Bool) {
         var updated = selected
         for row in offers where canSelect(row) {
-            sourceChoices[row.id] = on
+            sourceChoices[row.id] = (row, on)
             if on { updated.insert(row.id) } else { updated.remove(row.id) }
         }
         selected = updated
     }
 
     func setAction(_ id: String, _ action: WorktreeAction) {
-        guard let row = worktrees.first(where: { $0.id == id }), row.finishedForCleanup, action != .empty else { return }
-        worktreeChoices[id] = action == .delete
+        guard let row = worktrees.first(where: { $0.id == id }), row.finishedForCleanup, let identity = row.node.identity, action != .empty else { return }
+        worktreeChoices[id] = (identity, action == .delete)
         actions[id] = action == .delete ? .delete : nil
     }
 
@@ -752,10 +724,11 @@ final class CleanupModel: ObservableObject {
         return .init(home: home, environment: environment,
                      tools: ToolLocator(environment: environment, home: home, developerToolsInstalled: WorktreeGit.available),
                      runner: runner, runningApps: apps, ownBundleID: ownBundleID,
-                     busyPaths: { Cleanup.busyPaths() }, projects: projects, now: Date(),
+                     projects: projects, now: Date(),
                      isCancelled: { token.isCancelled },
                      sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: home) },
-                     refreshRunningApps: { runningAppsOnMain() })
+                     refreshRunningApps: { runningAppsOnMain() }, resourceUsage: Cleanup.busyPaths(for:),
+                     refreshProjects: { ProjectDiscovery.discover(inputs, isCancelled: { token.isCancelled }) })
     }
 
     func scan(force: Bool = false) {
@@ -851,12 +824,39 @@ final class CleanupModel: ObservableObject {
         scanContext = context
         scanToken = nil
         runningApps = Self.currentApps()
+        restoreChoices()
+    }
+
+    func beginWindowSession() {
+        if !working { cancelScan() }
+        sourceChoices.removeAll()
+        worktreeChoices.removeAll()
+        approvedConversations = nil
+        checkedConversation = false
+        conversationFilter = .olderThan30Days
+        selected = []
+        actions = [:]
+        worktrees = []
+        rows = []
+        result = nil
+        showRecovery = false
+    }
+
+    func restoreChoices() {
         actions = Dictionary(uniqueKeysWithValues: worktrees.compactMap { row in
-            guard row.finishedForCleanup, worktreeChoices[row.id] ?? row.preselectedForCleanup() else { return nil }
+            guard row.finishedForCleanup else { return nil }
+            let choice = worktreeChoices[row.id]
+            let checked = choice?.identity == row.node.identity ? choice?.checked : nil
+            guard checked ?? row.preselectedForCleanup() else { return nil }
             return (row.id, .delete)
         })
         let offers = CleanupOfferGroup.allCases.flatMap { group in
-            self.offers(group).filter { self.canSelect($0) && (self.sourceChoices[$0.id] ?? group.startsChecked) }
+            self.offers(group).filter { row in
+                guard self.canSelect(row) else { return false }
+                if let choice = sourceChoices[row.id], choice.row.identities == row.identities,
+                   choice.row.operation == row.operation, choice.row.dependencyFolders == row.dependencyFolders { return choice.checked }
+                return group.startsChecked
+            }
         }
         selected = Set(offers.map(\.id))
         applyConversationSelection()
@@ -868,7 +868,6 @@ final class CleanupModel: ObservableObject {
         let started = Date()
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let repos = ctx.projects.map(\.repoRoot).filter { paths.directory($0) != nil }
-        let busy = repos.isEmpty ? [] : ctx.busyPaths()
         let trashed = WorktreeTrashLog.load(logURL)
         let group = DispatchGroup(), limit = DispatchSemaphore(value: CleanupLimits.parallelMeasures), lock = NSLock()
         var found = WorktreeInventory()
@@ -878,8 +877,8 @@ final class CleanupModel: ObservableObject {
             group.enter()
             DispatchQueue.global(qos: .utility).async {
                 defer { limit.signal(); group.leave() }
-                let scan = WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: busy)
-                lock.withLock { found.add(scan, busyKnown: busy != nil, trashed: trashed) }
+                let scan = WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: [])
+                lock.withLock { found.add(scan, busyKnown: true, trashed: trashed) }
             }
         }
         group.wait()
@@ -890,11 +889,7 @@ final class CleanupModel: ObservableObject {
                                                     orphans: found.orphans, scanStarted: started)
         }
         let codexHome = ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex"
-        let copies = found.rows.flatMap { row in
-            row.nodes.map { WorktreeRow(repoRoot: row.repoRoot, mainBranch: row.mainBranch, node: $0) }
-        }.filter {
-            WorktreeRow.isAgentCopy($0.id, repo: $0.repoRoot, codexHome: codexHome) && ctx.sameVolumeAsHome($0.id)
-        }
+        let copies = found.agentCopies(codexHome: codexHome, context: ctx)
         let measurements = copies.map { row in
             CleanupRow(id: row.id, source: .worktrees, title: "", detail: "", measureRoots: [row.id],
                        safety: .showOnly, recognized: true, autoMarkable: false, operation: .none)
@@ -1034,7 +1029,7 @@ final class CleanupModel: ObservableObject {
     func removeSelected(
         confirm: (String, [String], String) -> Bool = CleanupModel.confirm,
         runWorktrees: @escaping (WorktreePlan) -> WorktreeRemoval.Outcome = {
-            WorktreeRemoval.run($0, busy: { Cleanup.busyPaths() }, finishedOnly: true)
+            WorktreeRemoval.run($0, usage: Cleanup.busyPaths(for:), finishedOnly: true)
         },
         finished: (() -> Void)? = nil
     ) {
@@ -1063,17 +1058,19 @@ final class CleanupModel: ObservableObject {
             }
             let removed = Set(outcome.removed)
             let copied = plan.trash.filter { removed.contains($0.id) }
-            let trashed = copied.reduce(0) { $0 + ($1.deleteBytes ?? 0) } + executions.reduce(0) { $0 + $1.trashed }
+            let trashed = outcome.trashedBytes + executions.reduce(0) { $0 + $1.trashed }
             let freed = executions.reduce(0) { $0 + $1.freed }
             let browsers = Array(Set(openBrowsers + executions.compactMap(\.openBrowser))).sorted()
+            let locations = outcome.recoveryLocations + executions.flatMap { $0.result.recoveryLocations }
             let skipped = executions.filter { !$0.result.done && $0.openBrowser == nil }
-                .reduce(plan.trash.count - copied.count) { $0 + ($1.result.skippedItems ?? 1) }
+                .reduce(plan.trash.count - copied.count) { $0 + max(0, ($1.result.skippedItems ?? 1) - $1.result.codexSkippedItems) }
             DispatchQueue.main.async {
                 self.working = false
                 self.selected = []
                 self.actions = [:]
                 self.checkedConversation = false
-                self.result = .init(freed: freed, trashed: trashed, openBrowsers: browsers, skipped: skipped)
+                self.result = .init(freed: freed, trashed: trashed, openBrowsers: browsers, skipped: max(0, skipped - locations.count),
+                                    codexWasOpen: executions.contains { $0.result.codexSkippedItems > 0 }, recoveryLocations: locations)
                 if let finished { finished(); return }
                 let disk = DiskService.shared
                 disk.invalidateMeasurements()
@@ -1325,6 +1322,7 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        if window?.isVisible != true { CleanupModel.shared.beginWindowSession() }
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 620),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1525,7 +1523,7 @@ struct CleanupView: View {
                             .padding(.top, 4)
                         } label: {
                             HStack {
-                                Button(CleanupWindowText.projects) { model.setSelected(projects, !allChecked(projects)) }
+                                Button(CleanupWindowText.projects(count: projects.count)) { model.setSelected(projects, !allChecked(projects)) }
                                     .buttonStyle(.plain)
                                 Spacer()
                                 size(sum(projects))
