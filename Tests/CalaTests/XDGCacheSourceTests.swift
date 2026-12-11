@@ -1,0 +1,217 @@
+import Darwin
+import XCTest
+@testable import Cala
+
+final class XDGCacheSourceTests: XCTestCase {
+    func testOneRowPerSubfolderWithReadableNames() throws {
+        let fixture = try CacheSourceFixture()
+        let poetry = try fixture.directory(".cache/pypoetry")
+        let playwright = try fixture.directory(".cache/ms-playwright")
+        _ = try fixture.file(".cache/index")
+
+        let rows = XDGCacheSource().discover(fixture.context())
+
+        XCTAssertEqual(rows.map(\.paths), [[playwright], [poetry]])
+        XCTAssertEqual(rows.map(\.title), ["Playwright", "Poetry"])
+        XCTAssertTrue(rows.allSatisfy(\.isRecommended))
+    }
+
+    func testUnknownShownNeverAuto() throws {
+        let fixture = try CacheSourceFixture()
+        let unknown = try fixture.directory(".cache/custom data")
+        let row = try XCTUnwrap(XDGCacheSource().discover(fixture.context()).first)
+
+        XCTAssertEqual(row.paths, [unknown])
+        XCTAssertEqual(row.detail, calendarText("Cala doesn't recognize this folder.", "Cala no reconoce esta carpeta."))
+        XCTAssertEqual(row.safety, .review)
+        XCTAssertFalse(row.recognized)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertTrue(row.isSelectable)
+    }
+
+    func testAIModelsWarnAndNeverAuto() throws {
+        let fixture = try CacheSourceFixture()
+        for key in ["huggingface/hub", "torch", "whisper", "clip", "lm-studio/models"] {
+            _ = try fixture.directory(".cache/" + key)
+        }
+        let rows = XDGCacheSource().discover(fixture.context())
+
+        XCTAssertEqual(Set(rows.map(\.title)), ["Hugging Face", "PyTorch", "Whisper", "CLIP", "LM Studio"])
+        for row in rows {
+            XCTAssertEqual(row.source, .aiModels)
+            XCTAssertEqual(row.warning, calendarText("Downloading them again may take a while.", "Volver a descargarlos puede tardar."))
+            XCTAssertEqual(row.safety, .review)
+            XCTAssertTrue(row.recognized)
+            XCTAssertFalse(row.isRecommended)
+        }
+    }
+
+    func testHuggingFaceKeepsToken() throws {
+        let fixture = try CacheSourceFixture()
+        let token = try fixture.file("hf/token")
+        let storedTokens = try fixture.file("hf/stored_tokens")
+        let unusedHub = try fixture.file("hf/hub/old-model")
+        let hubModel = try fixture.file("custom hub/model")
+        let hub = fixture.home + "/custom hub"
+        let xet = try fixture.directory("hf/xet")
+        let datasets = try fixture.directory("hf/datasets")
+        let ctx = fixture.context(variables: ["HF_HOME": fixture.home + "/hf", "HF_HUB_CACHE": hub])
+        let source = XDGCacheSource(emptyContents: fixture.emptyContents)
+        let row = try XCTUnwrap(source.discover(ctx).first)
+
+        XCTAssertEqual(row.operation, .emptyContents(roots: [hub, xet, datasets], keep: []))
+        XCTAssertTrue(source.perform(row, ctx).done)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hubModel))
+        for path in [token, storedTokens, unusedHub] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        }
+    }
+
+    func testLMStudioOnlyModels() throws {
+        let fixture = try CacheSourceFixture()
+        let model = try fixture.file(".cache/lm-studio/models/model")
+        let conversation = try fixture.file(".cache/lm-studio/conversations/chat")
+        let ctx = fixture.context()
+        let source = XDGCacheSource(emptyContents: fixture.emptyContents)
+        let rows = source.discover(ctx)
+
+        XCTAssertEqual(rows.map(\.paths), [[fixture.home + "/.cache/lm-studio/models"]])
+        XCTAssertTrue(source.perform(try XCTUnwrap(rows.first), ctx).done)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: model))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: conversation))
+    }
+
+    func testSymlinkSubfolderSkipped() throws {
+        let fixture = try CacheSourceFixture()
+        let target = try fixture.directory("target")
+        _ = try fixture.directory(".cache")
+        try FileManager.default.createSymbolicLink(atPath: fixture.home + "/.cache/pip", withDestinationPath: target)
+
+        XCTAssertTrue(XDGCacheSource().discover(fixture.context()).isEmpty)
+    }
+
+    func testClaimedSkipped() throws {
+        let fixture = try CacheSourceFixture()
+        let pip = try fixture.directory(".cache/pip")
+        let uv = try fixture.directory(".cache/uv")
+        let hub = try fixture.directory(".cache/huggingface/hub")
+        let xet = try fixture.directory(".cache/huggingface/xet")
+        let rows = XDGCacheSource().discover(fixture.context(claimed: [pip + "/wheels", hub]))
+
+        XCTAssertEqual(rows.map(\.paths), [[uv], [xet]])
+    }
+
+    func testXDGCacheHomeRespected() throws {
+        let fixture = try CacheSourceFixture()
+        let defaultCache = try fixture.directory(".cache/pip")
+        let customCache = try fixture.directory("custom cache/uv")
+        let torch = try fixture.directory("custom torch")
+        let source = XDGCacheSource()
+        let redirected = fixture.context(variables: ["XDG_CACHE_HOME": fixture.home + "/custom cache/", "TORCH_HOME": torch])
+
+        XCTAssertEqual(source.discover(redirected).map(\.paths), [[customCache], [torch]])
+        let link = fixture.home + "/linked cache"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: fixture.home + "/custom cache")
+        for invalid in ["relative", link] {
+            XCTAssertEqual(source.discover(fixture.context(variables: ["XDG_CACHE_HOME": invalid])).map(\.paths),
+                           [[defaultCache]])
+        }
+    }
+
+    func testOllamaShowOnly() throws {
+        let fixture = try CacheSourceFixture()
+        let defaultModels = try fixture.directory(".ollama/models")
+        let override = try fixture.directory(".cache/custom-models")
+        let source = XDGCacheSource()
+        for (variables, path) in [([:], defaultModels), (["OLLAMA_MODELS": override], override)] {
+            let ctx = fixture.context(variables: variables)
+            let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "aiModels:ollama" })
+
+            XCTAssertEqual(row.revealPath, path)
+            XCTAssertEqual(row.measureRoots, [path])
+            XCTAssertEqual(row.safety, .showOnly)
+            XCTAssertEqual(row.operation, CleanupOperation.none)
+            XCTAssertTrue(row.detail.contains("ollama rm"))
+            XCTAssertFalse(source.perform(row, ctx).done)
+        }
+        XCTAssertEqual(source.discover(fixture.context(variables: ["OLLAMA_MODELS": override])).map(\.paths), [[override]])
+    }
+
+    func testOtherVolumeIsShowOnly() throws {
+        let fixture = try CacheSourceFixture()
+        let pip = try fixture.directory(".cache/pip")
+        let ctx = fixture.context(sameVolumeAsHome: { $0 != pip })
+        let row = try XCTUnwrap(XDGCacheSource().discover(ctx).first)
+
+        XCTAssertEqual(row.measureRoots, [pip])
+        XCTAssertEqual(row.safety, .showOnly)
+        XCTAssertFalse(row.isSelectable)
+    }
+}
+
+final class CacheSourceFixture {
+    let home: String
+
+    init() throws {
+        // Foundation can keep the /var alias on macOS even after resolving a file URL.
+        let temporary = FileManager.default.temporaryDirectory
+        guard let root = temporary.withUnsafeFileSystemRepresentation({ realpath($0, nil) }) else {
+            throw POSIXError(.ENOENT)
+        }
+        defer { free(root) }
+        home = String(cString: root) + "/" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: false)
+    }
+
+    deinit { try? FileManager.default.removeItem(atPath: home) }
+
+    @discardableResult
+    func directory(_ relative: String) throws -> String {
+        let path = home + "/" + relative
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return path
+    }
+
+    @discardableResult
+    func file(_ relative: String) throws -> String {
+        let url = URL(fileURLWithPath: home + "/" + relative)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: url)
+        return url.path
+    }
+
+    func context(variables: [String: String] = [:], runningApps: [RunningAppInfo] = [], ownBundleID: String? = nil,
+                 busyPaths: @escaping () -> [String]? = { [] }, sameVolumeAsHome: @escaping (String) -> Bool = { _ in true },
+                 claimed: [String] = []) -> CleanupContext {
+        .init(home: home, environment: .init(path: [], variables: variables), tools: NoTools(), runner: NoTools(),
+              runningApps: runningApps, ownBundleID: ownBundleID, busyPaths: busyPaths, projects: [],
+              now: Date(), isCancelled: { false }, sameVolumeAsHome: sameVolumeAsHome, claimed: claimed)
+    }
+
+    // Exercises the source's deletion plan independently of the shared filesystem shard.
+    func emptyContents(_ roots: [String], _ keep: [String], _ ctx: CleanupContext) -> [String] {
+        XCTAssertEqual(ctx.home, home)
+        let fm = FileManager.default
+        do {
+            for root in roots {
+                guard root.hasPrefix(home + "/") else { return ["Path outside fixture"] }
+                for name in try fm.contentsOfDirectory(atPath: root) {
+                    let path = root + "/" + name
+                    if !keep.contains(path) { try fm.removeItem(atPath: path) }
+                }
+            }
+            return []
+        } catch {
+            return [error.localizedDescription]
+        }
+    }
+
+    private struct NoTools: ToolLocating, ToolRunning {
+        let developerToolsInstalled = false
+        func executable(_ name: String) -> String? { nil }
+        func run(_ c: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput {
+            XCTFail("Cache discovery or removal tried to run a tool")
+            return .init(status: -1, stdout: "", stderr: "", timedOut: false, launchFailed: true)
+        }
+    }
+}
