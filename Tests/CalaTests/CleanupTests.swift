@@ -51,7 +51,7 @@ final class CleanupTests: XCTestCase {
     /// Parent clean (merged) with a disposable and a unique inner worktree, plus a locked one.
     private func nestedFixture() throws -> (sb: WTSandbox, parent: String, a: String, b: String, locked: String) {
         let sb = try WTSandbox()
-        let parent = sb.base + "/parent", a = parent + "/.pandacorp/run/wt/a", b = parent + "/.pandacorp/run/wt/b"
+        let parent = sb.base + "/parent", a = parent + "/.work-copies/wt/a", b = parent + "/.work-copies/wt/b"
         let locked = sb.base + "/locked"
         try sb.addWorktree(parent, branch: "feat-parent")
         try sb.addWorktree(a, branch: "feat-a")

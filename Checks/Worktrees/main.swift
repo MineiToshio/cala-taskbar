@@ -72,7 +72,7 @@ final class WTSandbox {
         try git(["config", "user.name", "Cala Test"])
         try git(["config", "user.email", "test@example.com"])
         try git(["config", "commit.gpgsign", "false"])
-        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n")
+        try write(".gitignore", "node_modules/\n.work-copies/\n.env.local\n*.local.*\n")
         try write("README.md", "# Fixture\n")
         try write("Sources/App.swift", "func a() -> Int { 1 }\n")
         try write(".claude/launch.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
@@ -260,9 +260,9 @@ enum WTCases {
     static func case3Nested() throws {
         let sb = try WTSandbox()
         let p = sb.base + "/p"
-        let a = p + "/.pandacorp/run/build/wt/a"
-        let integration = p + "/.pandacorp/run/build/wt/integration"
-        let deep = a + "/.pandacorp/run/deep"
+        let a = p + "/.work-copies/build/wt/a"
+        let integration = p + "/.work-copies/build/wt/integration"
+        let deep = a + "/.work-copies/deep"
         try sb.addWorktree(p, branch: "parent")
         try sb.addWorktree(a, branch: "child-a")
         try sb.addWorktree(integration, branch: "child-integration")
@@ -282,7 +282,7 @@ enum WTCases {
         let grandchild = childA.children[0]
 
         expect(parent.verdict == .cleanMerged || parent.verdict == .clean,
-               "the parent itself is clean (its .pandacorp/run folder only holds the children), \(describe(parent))")
+               "the parent itself is clean (its .work-copies folder only holds the children), \(describe(parent))")
         expect(parent.groupVerdict == .unique, "group verdict is the worst of the family, \(describe(parent))")
         expect(childA.verdict == .unique, "a has unique code, \(describe(childA))")
         expect(childA.groupVerdict == .unique, "a group verdict is unique")
@@ -320,7 +320,7 @@ enum WTCases {
         expect(["main", "parent", "child-a", "child-integration", "grandchild"].allSatisfy(branches.contains),
                "branches must survive, got \(branches)")
         let registered = try sb.worktreePaths()
-        expect(registered == [sb.repo, wtReal(sb.base) + "/p/.pandacorp/run/build/wt/a"] || registered == [sb.repo, a],
+        expect(registered == [sb.repo, wtReal(sb.base) + "/p/.work-copies/build/wt/a"] || registered == [sb.repo, a],
                "the trashed worktree stays registered (its folder is in the Trash), the rest are gone, got \(registered)")
     }
 
@@ -328,8 +328,8 @@ enum WTCases {
     static func case4Disposable() throws {
         let sb = try WTSandbox()
         let p = sb.base + "/p"
-        let c = p + "/.pandacorp/run/build/wt/c"
-        let d = p + "/.pandacorp/run/build/wt/d"
+        let c = p + "/.work-copies/build/wt/c"
+        let d = p + "/.work-copies/build/wt/d"
         try sb.addWorktree(p, branch: "parent")
         try sb.write("notes/spec.md", "# Spec\nshared notes\n", in: p)
         try sb.commit("parent notes", in: p)
@@ -422,7 +422,7 @@ enum WTCases {
         let sb = try WTSandbox()
         let l = sb.base + "/l"
         let p = sb.base + "/holder"
-        let c = p + "/.pandacorp/run/wt/c"
+        let c = p + "/.work-copies/wt/c"
         try sb.addWorktree(l, branch: "locked-one")
         try sb.addWorktree(p, branch: "holder")
         try sb.addWorktree(c, branch: "locked-child")
@@ -514,6 +514,21 @@ let wtCases: [(String, () throws -> Void)] = [
     ("3 nested worktrees", WTCases.case3Nested),
     ("4 disposable config", WTCases.case4Disposable),
     ("5 unique work goes to the Trash", WTCases.case5UniqueAndTrash),
+    ("snapshot keeps new work and leaves ignored work in the copy", {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/local"
+        try sb.addWorktree(wt, branch: "local")
+        try sb.write("new file.txt", "draft", in: wt)
+        try sb.write(".work-copies/notes", "personal", in: wt)
+        guard let node = WTCases.find(WTCases.scan(sb), wt) else { expect(false, "missing worktree"); return }
+        expect(node.changes.contains { $0.path == ".work-copies/notes" && $0.kind == .unique }, "unknown ignored work is unique")
+        let result = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: [])
+        expect(result == nil, "snapshot failed: \(String(describing: result))")
+        let ref = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups/"])
+        let draft = try sb.git(["show", ref + ":new file.txt"])
+        expect(draft == "draft", "untracked content is recoverable")
+        expect(wtRun("/usr/bin/git", ["cat-file", "-e", ref + ":.work-copies/notes"], cwd: sb.repo).status != 0, "ignored data stays private")
+    }),
     ("6 locked", WTCases.case6Locked),
     ("7 prunable", WTCases.case7Prunable),
 ]
