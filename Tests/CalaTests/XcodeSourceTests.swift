@@ -45,7 +45,9 @@ final class XcodeSourceTests: XCTestCase {
         let opened = fixture.context(apps: [app])
         let blocked = try XCTUnwrap(source.discover(opened).first)
         XCTAssertEqual(blocked.requiresClosedApps, ["com.apple.dt.Xcode"])
-        XCTAssertFalse(blocked.isSelectable)
+        XCTAssertNil(blocked.blockedReason)
+        XCTAssertNotNil(blocked.appBlockReason(opened.runningApps))
+        XCTAssertNil(blocked.appBlockReason([]))
         XCTAssertFalse(source.perform(row, opened).done)
     }
 

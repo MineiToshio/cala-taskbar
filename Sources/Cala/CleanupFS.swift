@@ -108,24 +108,24 @@ enum CleanupFS {
         for root in roots {
             if context.isCancelled() { return problems + [cancelled] }
             guard let path = allowedPath(root, home: context.home), context.sameVolumeAsHome(path) else {
-                problems.append(problem(root, "La carpeta no se puede vaciar de forma segura."))
+                problems.append(problem(root, tx("The folder cannot be emptied safely.", "La carpeta no se puede vaciar de forma segura.")))
                 continue
             }
             let rootKey = pathKey(path)
             guard !busyPaths.contains(rootKey) else {
-                problems.append(problem(root, "La carpeta está en uso."))
+                problems.append(problem(root, tx("The folder is in use.", "La carpeta está en uso.")))
                 continue
             }
             let fd = openDirectory(path)
             guard fd >= 0 else {
-                problems.append(problem(root, "La carpeta no está disponible o cambió."))
+                problems.append(problem(root, tx("The folder changed or is unavailable.", "La carpeta no está disponible o cambió.")))
                 continue
             }
             defer { close(fd) }
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_dev == device,
                   context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true else {
-                problems.append(problem(root, "La carpeta está en otro volumen."))
+                problems.append(problem(root, tx("The folder is on another volume.", "La carpeta está en otro volumen.")))
                 continue
             }
             guard outsideCheckout(fd, home: context.home), treeWithoutCheckout(fd, isCancelled: context.isCancelled) else {
@@ -181,10 +181,10 @@ enum CleanupFS {
             guard trash.st_dev == device, let info = entry(at: parent, name: name),
                   context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true,
                   !members.contains(where: { pathKey($0.name) == pathKey(name) }) else {
-                return problem(path, "No se pudo verificar el grupo.")
+                return problem(path, tx("Could not verify the group.", "No se pudo verificar el grupo."))
             }
             let saved = dup(parent)
-            guard saved >= 0 else { return problem(path, "No se pudo abrir la carpeta.") }
+            guard saved >= 0 else { return problem(path, tx("Could not open the folder.", "No se pudo abrir la carpeta.")) }
             members.append(Member(parent: saved, name: name, path: path, identity: Identity(info)))
             return nil
         }
@@ -211,11 +211,11 @@ enum CleanupFS {
             guard !context.isCancelled(), outsideCheckout(member.parent, home: home),
                   entry(at: member.parent, name: member.name).map(Identity.init) == member.identity,
                   renameatx_np(member.parent, member.name, destination, member.name, UInt32(RENAME_EXCL)) == 0 else {
-                var problems = [problem(member.path, "No se pudo mover el grupo a la Papelera.")]
+                var problems = [problem(member.path, tx("Could not move the group to the Trash.", "No se pudo mover el grupo a la Papelera."))]
                 for previous in moved.reversed() {
                     guard entry(at: destination, name: previous.name).map(Identity.init) == previous.identity,
                           renameatx_np(destination, previous.name, previous.parent, previous.name, UInt32(RENAME_EXCL)) == 0 else {
-                        problems.append(problem(previous.path, "El elemento permanece en la Papelera."))
+                        problems.append(problem(previous.path, tx("The item remains in the Trash.", "El elemento permanece en la Papelera.")))
                         continue
                     }
                 }
@@ -238,18 +238,18 @@ enum CleanupFS {
         for requested in paths {
             if context.isCancelled() { return problems + [cancelled] }
             guard let path = allowedPath(requested, home: context.home), context.sameVolumeAsHome(path) else {
-                problems.append(problem(requested, "El elemento no se puede modificar de forma segura."))
+                problems.append(problem(requested, tx("The item cannot be changed safely.", "El elemento no se puede modificar de forma segura.")))
                 continue
             }
             let key = pathKey(path)
             guard !busyPaths.contains(where: { contains(key, $0) }) else {
-                problems.append(problem(path, "El elemento está en uso."))
+                problems.append(problem(path, tx("The item is in use.", "El elemento está en uso.")))
                 continue
             }
             let issue = withParent(of: path) { parent, name -> String? in
                 guard let info = entry(at: parent, name: name), (info.st_mode & S_IFMT) != S_IFLNK,
                       info.st_dev == device else {
-                    return problem(path, "El elemento no está disponible o cambió.")
+                    return problem(path, tx("The item changed or is unavailable.", "El elemento no está disponible o cambió."))
                 }
                 guard outsideCheckout(parent, home: context.home), pathKey(name) != ".git" else {
                     return problem(path, protectedTree)
@@ -265,20 +265,20 @@ enum CleanupFS {
                     }
                 }
                 guard let current = entry(at: parent, name: name), sameEntry(info, current),
-                      !context.isCancelled() else { return problem(path, "El elemento cambió o se canceló la operación.") }
+                      !context.isCancelled() else { return problem(path, tx("The item changed or the operation was canceled.", "El elemento cambió o se canceló la operación.")) }
                 guard outsideCheckout(parent, home: context.home) else { return problem(path, protectedTree) }
                 return action(parent, name, path, device)
-            } ?? problem(path, "La carpeta que contiene el elemento no está disponible o cambió.")
+            } ?? problem(path, tx("The folder containing the item changed or is unavailable.", "La carpeta que contiene el elemento no está disponible o cambió."))
             if let issue { problems.append(issue) }
         }
         return problems
     }
 
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-    private static let busyUnavailable = "No se pudo comprobar qué archivos están en uso."
-    private static let protectedTree = "La carpeta contiene trabajo de Git o no se pudo comprobar su contenido."
-    private static let homeUnavailable = "No se pudo verificar la carpeta de inicio."
-    private static let cancelled = "Se canceló la operación."
+    private static var busyUnavailable: String { tx("Could not check which files are in use.", "No se pudo comprobar qué archivos están en uso.") }
+    private static var protectedTree: String { tx("The folder contains Git work or its contents could not be checked.", "La carpeta contiene trabajo de Git o no se pudo comprobar su contenido.") }
+    private static var homeUnavailable: String { tx("Could not verify the home folder.", "No se pudo verificar la carpeta de inicio.") }
+    private static var cancelled: String { tx("The operation was canceled.", "Se canceló la operación.") }
 
     private static func problem(_ path: String, _ reason: String) -> String { "\(path): \(reason)" }
 
@@ -428,10 +428,10 @@ enum CleanupFS {
         func empty(_ fd: Int32, path: String) -> String? {
             guard outsideCheckout(fd, home: home) else { return problem(path, protectedTree) }
             let listingFD = openat(fd, ".", directoryFlags)
-            guard listingFD >= 0 else { return problem(path, "No se pudo leer la carpeta.") }
+            guard listingFD >= 0 else { return problem(path, tx("Could not read the folder.", "No se pudo leer la carpeta.")) }
             guard let directory = fdopendir(listingFD) else {
                 close(listingFD)
-                return problem(path, "No se pudo leer la carpeta.")
+                return problem(path, tx("Could not read the folder.", "No se pudo leer la carpeta."))
             }
             defer { closedir(directory) }
             var names: [String] = []
@@ -440,14 +440,14 @@ enum CleanupFS {
                 if isCancelled() { return cancelled }
                 errno = 0
                 guard let item = readdir(directory) else {
-                    if errno != 0 { return problem(path, "No se pudo leer la carpeta completa.") }
+                    if errno != 0 { return problem(path, tx("Could not read the entire folder.", "No se pudo leer la carpeta completa.")) }
                     break
                 }
                 let name = withUnsafeBytes(of: item.pointee.d_name) {
                     String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
                 }
                 guard let name else {
-                    firstProblem = problem(path, "No se pudo leer un nombre de archivo.")
+                    firstProblem = problem(path, tx("Could not read a file name.", "No se pudo leer un nombre de archivo."))
                     continue
                 }
                 if name != ".", name != ".." { names.append(name) }
@@ -468,33 +468,33 @@ enum CleanupFS {
             let keepDescendant = keep.contains { contains(key, $0) }
 
             guard let info = entry(at: parent, name: name) else {
-                return errno == ENOENT ? nil : problem(path, "No se pudo verificar el elemento.")
+                return errno == ENOENT ? nil : problem(path, tx("Could not verify the item.", "No se pudo verificar el elemento."))
             }
-            guard info.st_dev == device, approved.map({ $0[path] == Identity(info) }) ?? true else { return problem(path, "El elemento cambió.") }
+            guard info.st_dev == device, approved.map({ $0[path] == Identity(info) }) ?? true else { return problem(path, tx("The item changed.", "El elemento cambió.")) }
             if (info.st_mode & S_IFMT) != S_IFDIR {
                 if keepDescendant { return nil }
                 guard outsideCheckout(parent, home: home) else { return problem(path, protectedTree) }
-                guard entry(at: parent, name: name).map(Identity.init) == Identity(info) else { return problem(path, "El elemento cambió.") }
+                guard entry(at: parent, name: name).map(Identity.init) == Identity(info) else { return problem(path, tx("The item changed.", "El elemento cambió.")) }
                 // unlinkat removes the directory entry itself, including a symbolic link.
                 return unlinkat(parent, name, 0) == 0 || errno == ENOENT
-                    ? nil : problem(path, "No se pudo borrar el elemento.")
+                    ? nil : problem(path, tx("Could not delete the item.", "No se pudo borrar el elemento."))
             }
 
             let fd = openat(parent, name, directoryFlags)
-            guard fd >= 0 else { return problem(path, "La carpeta no está disponible o cambió.") }
+            guard fd >= 0 else { return problem(path, tx("The folder changed or is unavailable.", "La carpeta no está disponible o cambió.")) }
             defer { close(fd) }
             var opened = stat()
             guard fstat(fd, &opened) == 0, sameEntry(info, opened) else {
-                return problem(path, "La carpeta cambió.")
+                return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
             if let issue = empty(fd, path: path) { return issue }
             if keepDescendant { return nil }
             if isCancelled() { return cancelled }
             guard let current = entry(at: parent, name: name), sameEntry(opened, current) else {
-                return problem(path, "La carpeta cambió.")
+                return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
             guard outsideCheckout(fd, home: home) else { return problem(path, protectedTree) }
-            return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? nil : problem(path, "No se pudo borrar la carpeta.")
+            return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? nil : problem(path, tx("Could not delete the folder.", "No se pudo borrar la carpeta."))
         }
     }
 }

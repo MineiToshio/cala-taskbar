@@ -2,6 +2,28 @@ import Foundation
 
 /// Defines pure rules for refreshing scans and choosing compatible cleanup actions.
 enum CleanupRules {
+    static func selectionRoots(_ row: CleanupRow) -> [String] {
+        let roots: [String]
+        switch row.operation {
+        case let .emptyContents(paths, _), let .removeItems(paths), let .moveToTrash(paths):
+            roots = paths
+        case let .projectRegenerable(_, dirs): roots = dirs.map(\.path)
+        case .commands: roots = row.measureRoots + row.paths
+        case .none: roots = []
+        }
+        return roots.map(WorktreeCleanupCore.realPath)
+    }
+
+    static func withoutOverlaps(_ rows: [CleanupRow], excluding roots: [String] = []) -> [CleanupRow] {
+        var occupied = roots.map(WorktreeCleanupCore.realPath)
+        return rows.filter { row in
+            let candidates = selectionRoots(row)
+            guard !candidates.contains(where: { CacheSourceSupport.overlaps($0, any: occupied) }) else { return false }
+            occupied += candidates
+            return true
+        }
+    }
+
     /// Requests a scan when forced, missing, or at least ten minutes old.
     static func worktreesStale(lastScan: Date?, now: Date, force: Bool) -> Bool {
         force || (lastScan.map { now.timeIntervalSince($0) >= CleanupLimits.rescanAfter } ?? true)
@@ -22,14 +44,6 @@ enum CleanupRules {
         rows: [CleanupRow],
         worktrees: [(id: String, removable: Bool, canEmpty: Bool, active: Bool, goesToTrash: Bool)]
     ) -> (rows: Set<String>, actions: [String: WorktreeAction]) {
-        let rowIDs = rows.lazy.filter { row in
-            guard row.isRecommended, row.source != .appCaches else { return false }
-            switch row.operation {
-            case .none, .moveToTrash: return false
-            case .emptyContents, .removeItems, .commands, .projectRegenerable: return true
-            }
-        }.map(\.id)
-
         var actions: [String: WorktreeAction] = [:]
         for copy in worktrees where !copy.active && !copy.goesToTrash {
             if copy.removable {
@@ -38,14 +52,25 @@ enum CleanupRules {
                 actions[copy.id] = .empty
             }
         }
-        return (Set(rowIDs), actions)
+        return (recommendedRows(rows), actions)
+    }
+
+    static func recommendedRows(_ rows: [CleanupRow], excluding roots: [String] = []) -> Set<String> {
+        let eligible = rows.filter { row in
+            guard row.isRecommended, row.source != .appCaches else { return false }
+            switch row.operation {
+            case .none, .moveToTrash: return false
+            case .emptyContents, .removeItems, .commands, .projectRegenerable: return true
+            }
+        }
+        return Set(withoutOverlaps(eligible, excluding: roots).map(\.id))
     }
 }
 
 /// Provides localized cleanup titles, notices, disk warnings, and a completion message with measured and estimated space.
 
 enum CleanupText: CaseIterable {
-    case title, reviewAndFreeSpace, markRecommended, agentCopies, projectFolders, addFolder
+    case title, reviewAndFreeSpace, markRecommended, agentCopies, projectFolders, addFolder, removeFolder
     case tools, appsAndBrowsers, docker, xcodeAndroid, xdgCache, aiModels, agentHistory
     case biggestItems, savedWork, restore, putBack, showInFinder, removeRecord
     case trash, emptyTrash, trashConflictNotice, autoEmptyTrashNotice, savedCopiesInTrash
@@ -65,6 +90,7 @@ enum CleanupText: CaseIterable {
         case .agentCopies: return ("Agent worktrees", "Copias de agentes")
         case .projectFolders: return ("Project folders", "Carpetas de proyectos")
         case .addFolder: return ("Add folder…", "Añadir carpeta…")
+        case .removeFolder: return ("Remove", "Quitar")
         case .tools: return ("Tools", "Herramientas")
         case .appsAndBrowsers: return ("Apps and browsers", "Apps y navegadores")
         case .docker: return ("Docker", "Docker")
@@ -147,6 +173,70 @@ enum CleanupText: CaseIterable {
     func text(lang: String? = appLanguage) -> String {
         let pair = translations
         return calendarText(pair.english, pair.spanish, preferredLanguage: lang)
+    }
+
+    /// Translates status messages shared with the worktree checker.
+    static func worktreeProblem(_ message: String) -> String {
+        let tools: [(String, String, String)] = [
+            (WorktreeCleanupCore.tagGit, "Git could not complete the operation.", "Git no pudo completar la operación."),
+            (WorktreeCleanupCore.tagFile, "Could not complete the file operation.", "No se pudo completar la operación con archivos."),
+        ]
+        for (tag, en, es) in tools {
+            if let r = message.range(of: tag) {
+                return String(message[..<r.lowerBound]) + calendarText(en, es)
+            }
+        }
+        let phrases: [(String, String)] = [
+            ("the worktree changed since it was checked; scan again", "la copia cambió desde que se revisó; vuelve a analizar"),
+            ("not in the worktree list anymore; scan again", "git ya no la tiene en su lista; vuelve a analizar"),
+            ("has unsaved work; it can only go to the Trash", "tiene trabajo sin guardar; solo puede ir a la Papelera"),
+            ("could not check which folders are in use", "no se pudo comprobar qué carpetas están en uso; no se borró nada"),
+            ("the folder changed since it was checked", "la carpeta cambió desde que se revisó"),
+            ("could not keep the orphan commits", "no se pudieron guardar los commits sin rama"),
+            ("could not save the changes", "no se pudieron guardar los cambios"),
+            ("could not lock the worktree", "no se pudo proteger la copia"),
+            ("could not unlock the worktree", "no se pudo quitar la protección de la copia"),
+            ("could not be emptied completely; the copy was not moved to the Trash",
+             "no se pudo vaciar del todo; la copia no se movió a la Papelera"),
+            ("moved out of the copy but could not be deleted; Cala tries again on the next scan",
+             "se sacó de la copia pero no se pudo borrar; Cala lo intentará en el próximo análisis"),
+            ("refusing to remove the main worktree", "la copia principal del proyecto no se quita"),
+            ("not in the worktree list anymore", "git ya no la tiene en su lista"),
+            ("another repository inside", "otro proyecto dentro"),
+            ("on a disk that is not connected", "en un disco que no está conectado"),
+            ("admin folder does not match", "la carpeta de git no coincide"),
+            ("could not check commits", "no se pudieron comprobar los commits"),
+            ("could not read a folder", "no se pudo leer una carpeta"),
+            ("folder tree too deep to check", "árbol de carpetas demasiado profundo para revisarlo"),
+            ("git worktree remove failed", "falló git worktree remove"),
+            ("cannot be emptied", "no se puede vaciar"),
+            ("not prunable anymore", "su carpeta volvió a aparecer"),
+            ("folder is missing", "falta la carpeta"),
+            ("no worktrees listed", "git no lista ninguna copia"),
+            ("git not available", "git no está disponible"),
+            ("folder exists", "la carpeta existe"),
+            ("not scanned", "sin revisar"),
+            ("in use", "en uso"),
+            ("locked", "protegida"),
+            ("no HEAD", "sin HEAD"),
+            ("Xcode Archives", "Archivos de Xcode"),
+            ("git status failed", "no se pudo leer el estado de Git"),
+            ("git ls-files failed", "no se pudieron listar los archivos de Git"),
+            ("git update-ref failed", "no se pudo actualizar la referencia de Git"),
+            ("git worktree list failed", "no se pudieron listar las copias de Git"),
+            ("git rev-parse failed", "no se pudo consultar el repositorio de Git"),
+        ]
+        // The phrase is the whole message or what follows "<worktree>: ", optionally with " (detail)" after it.
+        for (en, es) in phrases {
+            let tr = calendarText(en, es)
+            if message == en { return tr }
+            if message.hasPrefix(en + " (") { return tr + String(message.dropFirst(en.count)) }
+            if message.hasSuffix(": " + en) { return String(message.dropLast(en.count)) + tr }
+            if let r = message.range(of: ": " + en + " (") {
+                return String(message[..<r.lowerBound]) + ": " + tr + " (" + String(message[r.upperBound...])
+            }
+        }
+        return message
     }
 
     static var trashConflict: String { CleanupText.trashConflictNotice.text() }

@@ -521,14 +521,19 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(source.perform(row, ctx).done)
     }
 
-    func testFailedCleanupReportsFirstStderrLine() throws {
+    func testFailedCleanupReportsAnErrorInTheAppLanguage() throws {
         let path = try directory("bun")
         runner.respond("bun", ["pm", "cache"], [.success(path)])
         runner.respond("bun", ["pm", "cache", "rm"], [.failure("Cache is locked\nAdditional detail\n")])
         let ctx = context(["bun"])
         let row = try XCTUnwrap(source.discover(ctx).only)
 
-        XCTAssertEqual(source.perform(row, ctx), .init(rowID: row.id, done: false, problems: ["bun: Cache is locked"]))
+        let previous = appLanguageOverride
+        defer { appLanguageOverride = previous }
+        appLanguageOverride = "es"
+        XCTAssertEqual(source.perform(row, ctx), .init(rowID: row.id, done: false, problems: ["bun: No se pudo liberar espacio."]))
+        appLanguageOverride = "en"
+        XCTAssertEqual(source.perform(row, ctx), .init(rowID: row.id, done: false, problems: ["bun: Could not free up space."]))
         let cleanup = try XCTUnwrap(runner.calls.last)
         XCTAssertEqual(cleanup.environment["BUN_INSTALL_CACHE_DIR"], path)
         XCTAssertEqual(cleanup.environment["TMPDIR"], cleanup.cwd)

@@ -34,7 +34,7 @@ struct DockerCleanupSource: CleanupSource {
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
         var result = CleanupRunResult(rowID: row.id, done: false,
-                                      problems: ["Docker: la opción ya no está disponible."])
+                                      problems: [tx("Docker: this option is no longer available.", "Docker: la opción ya no está disponible.")])
         guard row.source == id, row.isSelectable,
               let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               var session = CleanupDeveloperToolSession(ctx),
@@ -87,26 +87,26 @@ struct DockerCleanupSource: CleanupSource {
         guard local.succeeded(usage) else { return [] }
 
         let totals = Self.parseDF(usage.stdout)
-        let detail = "El espacio del Mac puede tardar en volver. Depende de la máquina virtual."
+        let detail = tx("It may take a while for the virtual machine to return space to your Mac.", "El espacio del Mac puede tardar en volver. Depende de la máquina virtual.")
         var rows: [CleanupRow] = []
         if let images = totals["Images"], images >= CleanupLimits.minimumOffer {
-            rows.append(.init(id: "docker:images", source: id, title: "Imágenes de Docker sin usar",
-                              detail: detail, warning: "Tendrás que volver a construir las imágenes locales que no estén en un registro.",
+            rows.append(.init(id: "docker:images", source: id, title: tx("Unused Docker images", "Imágenes de Docker sin usar"),
+                              detail: detail, warning: tx("You'll need to rebuild local images that aren't in a registry.", "Tendrás que volver a construir las imágenes locales que no estén en un registro."),
                               safety: .review, recognized: true, autoMarkable: false,
                               estimate: .init(bytes: images, kind: .upTo),
                               operation: .commands([.init(executable: docker, arguments: ["image", "prune", "-a", "-f"],
                                                            timeout: 120, extraEnvironment: endpoint)])))
         }
         if let cache = totals["Build Cache"], cache >= CleanupLimits.minimumOffer {
-            rows.append(.init(id: "docker:build-cache", source: id, title: "Caché de compilación de Docker",
+            rows.append(.init(id: "docker:build-cache", source: id, title: tx("Docker build cache", "Caché de compilación de Docker"),
                               detail: detail, safety: .safe, recognized: true, autoMarkable: true,
                               estimate: .init(bytes: cache, kind: .upTo),
                               operation: .commands([.init(executable: docker, arguments: ["builder", "prune", "-f"],
                                                            timeout: 120, extraEnvironment: endpoint)])))
         }
         if let volumes = totals["Local Volumes"] {
-            rows.append(.init(id: "docker:volumes", source: id, title: "Volúmenes de Docker",
-                              detail: "Los volúmenes conservan los datos de Docker. \(detail)",
+            rows.append(.init(id: "docker:volumes", source: id, title: tx("Docker volumes", "Volúmenes de Docker"),
+                              detail: tx("Volumes store Docker data. \(detail)", "Los volúmenes conservan los datos de Docker. \(detail)"),
                               safety: .showOnly, recognized: true, autoMarkable: false,
                               estimate: .init(bytes: volumes, kind: .reported), operation: .none))
         }
@@ -279,9 +279,8 @@ struct CleanupDeveloperToolSession {
     }
 
     func problem(_ output: ToolOutput, tool: String) -> String {
-        if let first = output.stderr.split(whereSeparator: \.isNewline).first { return "\(tool): \(first)" }
-        if context.isCancelled() { return "\(tool): se canceló la operación." }
-        if output.timedOut { return "\(tool): se agotó el tiempo de espera." }
-        return "\(tool): no se pudo completar la operación."
+        if context.isCancelled() { return tx("\(tool): the operation was canceled.", "\(tool): se canceló la operación.") }
+        if output.timedOut { return tx("\(tool): the operation timed out.", "\(tool): se agotó el tiempo de espera.") }
+        return tx("\(tool): could not complete the operation.", "\(tool): no se pudo completar la operación.")
     }
 }

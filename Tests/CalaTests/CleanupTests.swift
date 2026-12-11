@@ -286,16 +286,19 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(WorktreeText.lines(text), "+3 −1")
     }
 
-    // Fix 12: git and file system messages keep their words; only a translated label goes in front.
-    func testFix12ToolMessagesAreLabelledNotReworded() {
+    func testToolFailuresUseTheAppLanguage() {
         XCTAssertEqual(WorktreeText.core("wt: [git] fatal: 'wt' is a locked working tree, in use"),
-                       "wt: Error de git: fatal: 'wt' is a locked working tree, in use")
-        XCTAssertEqual(WorktreeText.core("[file] You don’t have permission."), "Error de archivo: You don’t have permission.")
+                       "wt: Git no pudo completar la operación.")
+        XCTAssertEqual(WorktreeText.core("[file] You don’t have permission."),
+                       "No se pudo completar la operación con archivos.")
         XCTAssertEqual(WorktreeText.core("could not read a folder (secret)"), "no se pudo leer una carpeta (secret)")
         XCTAssertEqual(WorktreeText.core("wt: another repository inside (/x/locked)"), "wt: otro proyecto dentro (/x/locked)")
         XCTAssertEqual(WorktreeText.core("wt: has unsaved work; it can only go to the Trash"), "wt: tiene trabajo sin guardar; solo puede ir a la Papelera")
         XCTAssertEqual(WorktreeText.prunableReason("gitdir file points to non-existent location"), "Su carpeta ya no existe")
-        XCTAssertEqual(WorktreeText.prunableReason("something new"), "something new")
+        XCTAssertEqual(WorktreeText.prunableReason("something new"), "Git marcó esta copia para quitarla.")
+        appLanguageOverride = "en"
+        XCTAssertEqual(WorktreeText.core("wt: [git] No se pudo abrir la carpeta."),
+                       "wt: Git could not complete the operation.")
     }
 
     private func row(_ name: String, verdict: WorktreeVerdict, branch: String = "b", activity: Date? = nil,
@@ -354,7 +357,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(WorktreeText.core("wt: locked"), "wt: protegida")
         XCTAssertEqual(WorktreeText.core("wt: the worktree changed since it was checked; scan again"),
                        "wt: la copia cambió desde que se revisó; vuelve a analizar")
-        XCTAssertEqual(WorktreeText.core("[git] fatal: bad object"), "Error de git: fatal: bad object")
+        XCTAssertEqual(WorktreeText.core("[git] fatal: bad object"), "Git no pudo completar la operación.")
         var broken = WorktreeNode(path: "/x/w", branch: "w", head: "abc", locked: false, detached: false)
         broken.verdict = .error("folder is missing"); broken.groupVerdict = broken.verdict
         XCTAssertEqual(WorktreeText.state(broken, mainBranch: "main"), "No se pudo revisar · no se toca: falta la carpeta")

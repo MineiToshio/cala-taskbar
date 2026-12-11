@@ -81,15 +81,15 @@ struct ToolCacheSource: CleanupSource {
                   store.operation == row.operation, case let .commands(commands) = store.operation,
                   let command = commands.first, let path = store.paths.first,
                   queriedRoot(command.executable, ["store", "path"] + Self.pnpmStoreOption(path), ctx)?.path == path else {
-                return .init(rowID: row.id, done: false, problems: ["No se pudo verificar el almacén de pnpm aprobado."])
+                return .init(rowID: row.id, done: false, problems: [tx("Could not verify the approved pnpm store.", "No se pudo verificar el almacén de pnpm aprobado.")])
             }
         }
         guard let current = checkBusyPaths(in: rediscovered, ctx).first, !ctx.isCancelled() else {
-            return .init(rowID: row.id, done: false, problems: ["La caché ya no está disponible."])
+            return .init(rowID: row.id, done: false, problems: [tx("The cache is no longer available.", "La caché ya no está disponible.")])
         }
         guard current.isSelectable, row.identities == current.identities, current.safety == row.safety, current.paths == row.paths,
               Self.sameAction(row.operation, current.operation) else {
-            return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? "La caché cambió. Vuelve a buscarla."])
+            return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? tx("The cache changed. Scan again.", "La caché cambió. Vuelve a buscarla.")])
         }
 
         switch current.operation {
@@ -105,8 +105,8 @@ struct ToolCacheSource: CleanupSource {
                 guard !ctx.isCancelled() else { return .init(rowID: row.id, done: false) }
                 let output = run(command, ctx)
                 if !Self.succeeded(output) {
-                    let error = output.stderr.split(whereSeparator: \.isNewline).first.map(String.init)
-                        ?? (output.timedOut ? "Se agotó el tiempo de espera." : "No se pudo liberar espacio.")
+                    let error = output.timedOut ? tx("The operation timed out.", "Se agotó el tiempo de espera.")
+                        : tx("Could not free up space.", "No se pudo liberar espacio.")
                     return .init(rowID: row.id, done: false, problems: ["\(current.title): \(error)"])
                 }
             }
@@ -152,8 +152,8 @@ struct ToolCacheSource: CleanupSource {
 
         var title: String {
             switch self {
-            case .goBuild: return "Compilaciones de Go"
-            case .goMod: return "Módulos de Go"
+            case .goBuild: return tx("Go build cache", "Compilaciones de Go")
+            case .goMod: return tx("Go modules", "Módulos de Go")
             case .cargo: return "Cargo"
             case .gradle: return "Gradle"
             case .maven: return "Maven"
@@ -315,7 +315,7 @@ struct ToolCacheSource: CleanupSource {
               !ctx.projects.contains(where: { Self.contains($0.repoRoot, cache.path) || Self.contains(cache.path, $0.repoRoot) }),
               let files = MavenArtifact.inventory(cache.path, ctx) else {
             var info = row(.maven, [cache], operation: .none, safety: .showOnly, autoMarkable: false)
-            info.detail = "No se pudo verificar que esta carpeta contenga solo un repositorio de Maven."
+            info.detail = tx("Could not verify that this folder contains only a Maven repository.", "No se pudo verificar que esta carpeta contenga solo un repositorio de Maven.")
             info.recognized = false
             if !acceptable {
                 let fd = WorktreeCleanupCore.openNoFollow("/", path.split(separator: "/").map(String.init)[...])
@@ -329,7 +329,7 @@ struct ToolCacheSource: CleanupSource {
         var offer = row(.maven, [cache], operation: .removeItems(paths), safety: .review, autoMarkable: false)
         offer.identities = Dictionary(uniqueKeysWithValues: files.map { ($0.path, CleanupFS.Identity($0.info)) })
         offer.measureRoots = paths
-        offer.warning = "Puede eliminar paquetes que instalaste localmente con mvn install."
+        offer.warning = tx("This may remove packages you installed locally with mvn install.", "Puede eliminar paquetes que instalaste localmente con mvn install.")
         return (offer, files)
     }
 
@@ -337,11 +337,11 @@ struct ToolCacheSource: CleanupSource {
         guard let busy = ctx.busyPaths(), let current = mavenOffer(ctx), current.row.isSelectable,
               current.row.identities == approved.identities, current.row.safety == approved.safety, current.row.paths == approved.paths, current.row.operation == approved.operation,
               let root = current.row.paths.first, !busy.contains(where: { Self.contains(root, $0) }) else {
-            return .init(rowID: approved.id, done: false, problems: ["El repositorio de Maven cambió o está en uso."])
+            return .init(rowID: approved.id, done: false, problems: [tx("The Maven repository changed or is in use.", "El repositorio de Maven cambió o está en uso.")])
         }
         for file in current.files {
             guard !ctx.isCancelled(), file.removeIfUnchanged(home: ctx.home) else {
-                return .init(rowID: approved.id, done: false, problems: ["No se pudo borrar el archivo de Maven: " + file.path])
+                return .init(rowID: approved.id, done: false, problems: [tx("Could not delete the Maven file: ", "No se pudo borrar el archivo de Maven: ") + file.path])
             }
         }
         return .init(rowID: approved.id, done: true)
@@ -377,11 +377,11 @@ struct ToolCacheSource: CleanupSource {
     ) -> CleanupRow {
         let paths = roots.map(\.path)
         let local = roots.allSatisfy(\.sameVolume)
-        let detail = cache == .maven ? "Repositorio local de paquetes." : "Archivos que la herramienta puede volver a generar o descargar."
+        let detail = cache == .maven ? tx("Local package repository.", "Repositorio local de paquetes.") : tx("Files the tool can regenerate or download again.", "Archivos que la herramienta puede volver a generar o descargar.")
         return .init(id: cache.rowID, source: id, title: cache.title, detail: detail,
                      paths: paths, measureRoots: paths, safety: local ? safety : .showOnly,
                      recognized: true, autoMarkable: local && autoMarkable,
-                     blockedReason: local ? nil : "La caché está en otro volumen.",
+                     blockedReason: local ? nil : tx("The cache is on another volume.", "La caché está en otro volumen."),
                      operation: local ? operation : .none, revealPath: paths.first)
     }
 
@@ -399,18 +399,18 @@ struct ToolCacheSource: CleanupSource {
             guard needsUsageCheck(row), let root = row.paths.first else { return row }
             var row = row
             guard let busy else {
-                row.blockedReason = "No se pudo comprobar si la caché está en uso."
+                row.blockedReason = tx("Could not check whether the cache is in use.", "No se pudo comprobar si la caché está en uso.")
                 return row
             }
             if row.id != Cache.npx.rowID, busy.contains(where: { path in row.paths.contains { Self.contains($0, path) } }) {
-                row.blockedReason = "La caché está en uso."
+                row.blockedReason = tx("The cache is in use.", "La caché está en uso.")
             } else if row.id == Cache.npx.rowID {
                 let active = busy.filter { Self.contains(root, $0) }
                 if active.contains(where: { Self.contains($0, root) }) {
-                    row.blockedReason = "npx está usando la caché."
+                    row.blockedReason = tx("npx is using the cache.", "npx está usando la caché.")
                 } else if !active.isEmpty {
                     guard let children = try? FileManager.default.contentsOfDirectory(atPath: root) else {
-                        row.blockedReason = "No se pudo comprobar qué carpetas de npx están en uso."
+                        row.blockedReason = tx("Could not check which npx folders are in use.", "No se pudo comprobar qué carpetas de npx están en uso.")
                         return row
                     }
                     let rootDepth = root.split(separator: "/").count

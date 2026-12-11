@@ -62,6 +62,7 @@ struct CleanupRow: Identifiable, Equatable {
     var recognized: Bool
     var autoMarkable: Bool
     var requiresClosedApps: [String] = []
+    var cacheOwner: String? = nil
     /// A visible reason why the offer cannot be selected.
     var blockedReason: String? = nil
     var lastUsed: Date? = nil
@@ -86,6 +87,20 @@ struct CleanupRow: Identifiable, Equatable {
 
     /// Includes only selectable, recognized safe rows that opt into automatic selection.
     var isRecommended: Bool { autoMarkable && recognized && safety == .safe && isSelectable }
+
+    func appBlockReason(_ apps: [RunningAppInfo]) -> String? {
+        if let owner = cacheOwner, let app = apps.first(where: { $0.ownsCache(named: owner) }) {
+            return CleanupText.closeApp(app.name ?? app.executableName ?? owner)
+        }
+        let ids = requiresClosedApps.map { $0.lowercased() }
+        guard let app = apps.first(where: { app in
+            guard let id = app.bundleID?.lowercased() else { return false }
+            return ids.contains(id) || (ids.contains("org.mozilla.firefox") && id.hasPrefix("org.mozilla.firefox"))
+        }) else { return nil }
+        let name = app.name ?? title.components(separatedBy: " — ")[0]
+        if source == .xcode { return tx("Close Xcode to free up this space.", "Cierra Xcode para liberar este espacio.") }
+        return CleanupText.closeApp(name)
+    }
 }
 
 /// Defines the shared size, age, count, and concurrency limits for cleanup.
@@ -106,6 +121,13 @@ struct RunningAppInfo: Hashable {
     let bundleID: String?
     let name: String?
     let executableName: String?
+
+    func ownsCache(named folder: String) -> Bool {
+        let key = folder.lowercased()
+        if key == name?.lowercased() || key == executableName?.lowercased() { return true }
+        guard let id = bundleID?.lowercased(), !id.isEmpty else { return false }
+        return key == id || key.hasPrefix(id + ".")
+    }
 }
 
 /// Supplies the home, tools, and state used to discover, measure, and revalidate offers.

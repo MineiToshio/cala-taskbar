@@ -39,7 +39,7 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertTrue(AppCacheSource().discover(ctx).isEmpty)
     }
 
-    func testAppleOwnAndRunningSkipped() throws {
+    func testAppleAndOwnCachesAreSkippedAndRunningAppsAreBlocked() throws {
         let fixture = try CacheSourceFixture()
         for name in ["COM.APPLE.Test", "org.example.Cala", "ORG.EXAMPLE.CALA.mail", "org.example.Open", "org.example.OPEN.helper"] {
             _ = try fixture.directory("Library/Caches/" + name)
@@ -47,7 +47,10 @@ final class AppCacheSourceTests: XCTestCase {
         let closed = try fixture.directory("Library/Caches/org.example.Closed")
         let ctx = fixture.context(runningApps: [.init(bundleID: "org.example.open", name: nil, executableName: nil)],
                                   ownBundleID: "org.example.cala")
-        let row = try XCTUnwrap(AppCacheSource().discover(ctx).first)
+        let rows = AppCacheSource().discover(ctx)
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertEqual(rows.filter { $0.appBlockReason(ctx.runningApps) != nil }.count, 2)
+        let row = try XCTUnwrap(rows.first { $0.paths == [closed] })
 
         XCTAssertEqual(row.paths, [closed])
         XCTAssertEqual(row.measureRoots, [closed])
@@ -64,7 +67,9 @@ final class AppCacheSourceTests: XCTestCase {
         let closed = try fixture.directory("Library/Caches/Closed Editor")
         let ctx = fixture.context(runningApps: [.init(bundleID: nil, name: "Open Editor", executableName: "editorhelper")])
 
-        XCTAssertEqual(AppCacheSource().discover(ctx).map(\.paths), [[closed]])
+        let rows = AppCacheSource().discover(ctx)
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertEqual(rows.filter { $0.appBlockReason(ctx.runningApps) == nil }.map(\.paths), [[closed]])
     }
 
     func testClaimedExcluded() throws {
@@ -100,7 +105,7 @@ final class AppCacheSourceTests: XCTestCase {
         let source = AppCacheSource(), approved = try XCTUnwrap(source.discover(f.context()).first)
         for id in ["org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly", "org.mozilla.firefox.Custom"] {
             let ctx = f.context(runningApps: [.init(bundleID: id, name: nil, executableName: nil)])
-            XCTAssertFalse(try XCTUnwrap(source.discover(ctx).first).isSelectable, id)
+            XCTAssertNotNil(approved.appBlockReason(ctx.runningApps), id)
             XCTAssertFalse(source.perform(approved, ctx).done)
         }
     }
@@ -118,11 +123,29 @@ final class AppCacheSourceTests: XCTestCase {
         let running = try XCTUnwrap(rows.first)
         XCTAssertEqual(running.source, .browsers)
         XCTAssertEqual(running.requiresClosedApps, ["com.google.Chrome"])
-        XCTAssertFalse(running.isSelectable)
-        XCTAssertFalse(running.isRecommended)
-        XCTAssertNotNil(running.blockedReason)
+        XCTAssertNil(running.blockedReason)
+        XCTAssertNotNil(running.appBlockReason(ctx.runningApps))
+        XCTAssertNil(running.appBlockReason([]))
+        XCTAssertTrue(running.isSelectable)
         XCTAssertFalse(source.perform(closed, ctx).done)
         XCTAssertTrue(FileManager.default.fileExists(atPath: content))
+    }
+
+    func testRecognizedAppCacheUsesLiveOwnerStateAndChecksBusyPathsBeforeDeleting() throws {
+        let fixture = try CacheSourceFixture()
+        let hash = String(repeating: "a", count: 64)
+        let content = try fixture.file("Library/Caches/pip/http-v2/" + hash)
+        let app = RunningAppInfo(bundleID: nil, name: "Pip", executableName: nil)
+        let opened = fixture.context(runningApps: [app], busyPaths: { [content] })
+        let source = AppCacheSource(emptyContents: fixture.emptyContents)
+        let row = try XCTUnwrap(source.discover(opened).first)
+        XCTAssertTrue(row.isSelectable)
+        XCTAssertNil(row.blockedReason)
+        XCTAssertNotNil(row.appBlockReason([app]))
+        XCTAssertNil(row.appBlockReason([]))
+        XCTAssertFalse(source.perform(row, opened).done)
+        XCTAssertFalse(source.perform(row, fixture.context(busyPaths: { [content] })).done)
+        XCTAssertTrue(source.perform(row, fixture.context()).done)
     }
 
     func testBrowserCatalogIncludesOnlyCacheLeaves() throws {

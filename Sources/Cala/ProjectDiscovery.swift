@@ -82,6 +82,7 @@ enum ProjectDiscovery {
         }
 
         candidates += editorCandidates(paths: paths, services: services, isCancelled: isCancelled)
+        candidates += jetBrainsCandidates(paths: paths, services: services, isCancelled: isCancelled)
 
         for (origin, roots) in [(ProjectOrigin.servers, i.serverPaths), (.diskFolders, i.diskFolders), (.userFolders, i.userFolders)] {
             for root in roots {
@@ -303,6 +304,40 @@ enum ProjectDiscovery {
             if let value = record[key] { collect(value) }
         }
         return paths
+    }
+
+    private static func jetBrainsCandidates(paths: CleanupDiscoveryPaths, services: Services,
+                                            isCancelled: () -> Bool) -> [Candidate] {
+        let root = paths.home + "/Library/Application Support/JetBrains"
+        let limit = 2_000_000
+        var candidates: [Candidate] = []
+        for ide in paths.children(root) {
+            guard !isCancelled() else { return [] }
+            let recent = ide.appendingPathComponent("options/recentProjects.xml")
+            guard let file = metadataFile(recent, paths: paths),
+                  let data = services.read(file, limit), data.count < limit,
+                  let xml = String(data: data, encoding: .utf8), !xml.contains("<!DOCTYPE"),
+                  let document = try? XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever]) else { continue }
+            let manager = "/application/component[@name='RecentProjectsManager']"
+            let modern = (try? document.nodes(forXPath: manager + "/option[@name='additionalInfo']/map/entry")) ?? []
+            let legacy = (try? document.nodes(forXPath: manager + "/option[@name='recentPaths']/list/option")) ?? []
+            // The file's modification date applies to the list as a whole, not to individual projects.
+            for (nodes, attribute) in [(modern, "key"), (legacy, "value")] {
+                for case let entry as XMLElement in nodes {
+                    guard !isCancelled() else { return [] }
+                    guard let raw = entry.attribute(forName: attribute)?.stringValue else { continue }
+                    let macro = "$USER_HOME$"
+                    let expanded = raw.hasPrefix(macro + "/") ? paths.home + raw.dropFirst(macro.count) : raw
+                    guard expanded.hasPrefix("/") else { continue }
+                    let path = expanded.hasSuffix(".ipr") ? (expanded as NSString).deletingLastPathComponent : expanded
+                    let info = (try? entry.nodes(forXPath: "value/RecentProjectMetaInfo"))?.first as? XMLElement
+                    let date = info?.attribute(forName: "activationTimestamp")?.stringValue
+                        .flatMap { Double($0) }.flatMap { $0.isFinite && $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil }
+                    candidates.append(Candidate(path: path, origin: .editor, date: date))
+                }
+            }
+        }
+        return candidates
     }
 
     private static func localFileURI(_ value: Any?) -> String? {

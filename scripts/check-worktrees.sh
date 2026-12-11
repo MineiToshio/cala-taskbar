@@ -12,5 +12,6 @@ fi
 # Real `git init` repositories in a temporary folder: no real worktree, no Cala, no network.
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-worktrees" "$core" Checks/Worktrees/main.swift
+swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-worktrees" \
+    "$core" Sources/Cala/CalendarText.swift Checks/Worktrees/main.swift
 "$out/cala-worktrees" "$@"

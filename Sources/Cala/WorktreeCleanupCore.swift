@@ -577,7 +577,7 @@ enum WorktreeCleanupCore {
                                         input: Data(tracked.map { $0 + "\0" }.joined().utf8))
             let fields = attrs.out.split(separator: "\0", omittingEmptySubsequences: false)
             guard attrs.status == 0, fields.count == tracked.count * 3 + 1 else {
-                return .failure(.init(message: "No se pudieron revisar los filtros de Git."))
+                return .failure(.init(message: tx("Could not check Git filters.", "No se pudieron revisar los filtros de Git.")))
             }
             for i in stride(from: 0, to: fields.count - 1, by: 3) where fields[i + 2] != "unspecified" && fields[i + 2] != "unset" {
                 let path = String(fields[i])
@@ -1056,8 +1056,11 @@ enum WorktreeCleanupCore {
                     return name + ": " + error.message
                 }
                 let saved: SavedWork
-                do { saved = try saveWork(now) } catch { return name + ": " + error.localizedDescription }
-                for path in saved.raw.omitted { warnings?(name + ": Archivo de más de 100 MB omitido de la instantánea: " + path) }
+                do { saved = try saveWork(now) } catch {
+                    let problem = (error as? WorktreeCleanupError)?.message ?? tagFile + error.localizedDescription
+                    return name + ": " + problem
+                }
+                for path in saved.raw.omitted { warnings?(name + ": " + tx("File larger than 100 MB left out of the snapshot: \(path)", "Archivo de más de 100 MB omitido de la instantánea: \(path)")) }
                 guard moveLock.withLock({ movingToTrash.insert(p).inserted }) else { return name + ": in use" }
                 defer { _ = moveLock.withLock { movingToTrash.remove(p) } }
                 let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, p], cwd: fresh.repoRoot)
@@ -1125,7 +1128,7 @@ enum WorktreeCleanupCore {
         let commit: String
     }
 
-    private static let snapshotChanged = WorktreeCleanupError(message: "Los archivos cambiaron durante la instantánea. Vuelve a analizar.")
+    private static var snapshotChanged: WorktreeCleanupError { WorktreeCleanupError(message: tx("Files changed while taking the snapshot. Scan again.", "Los archivos cambiaron durante la instantánea. Vuelve a analizar.")) }
     static var beforeSnapshotVerification: ((String) -> Void)?
 
     /// Hash the original regular-file bytes and symlink payloads. No clean filter, line-ending conversion,
@@ -1183,7 +1186,7 @@ enum WorktreeCleanupCore {
                 let id = try readGit(hash + ["--stdin"], input: Data(bytes[..<n])).trimmingCharacters(in: .newlines)
                 records.append((path, "120000", id))
             default:
-                throw WorktreeCleanupError(message: "No se pudo guardar el archivo: " + path)
+                throw WorktreeCleanupError(message: tx("Could not save the file: ", "No se pudo guardar el archivo: ") + path)
             }
         }
         for line in try readGit(["ls-files", "-v", "--stage", "-z"]).split(separator: "\0") {
@@ -1231,7 +1234,7 @@ enum WorktreeCleanupCore {
         func git(_ args: [String], input: Data? = nil) throws -> String {
             let r = WorktreeGit.runData(options + args, cwd: node.path, timeout: 300, input: input, extraEnv: env)
             guard r.status == 0, readWarning(r.err) == nil, let value = String(data: r.out, encoding: .utf8) else {
-                throw WorktreeCleanupError(message: gitMessage(r.err, or: "No se pudo guardar la instantánea."))
+                throw WorktreeCleanupError(message: gitMessage(r.err, or: tx("Could not save the snapshot.", "No se pudo guardar la instantánea.")))
             }
             return value.hasSuffix("\n") ? String(value.dropLast()) : value
         }
@@ -1239,7 +1242,7 @@ enum WorktreeCleanupCore {
         // Resolve the real index before setting GIT_INDEX_FILE, including for linked worktrees.
         let location = WorktreeGit.run(["rev-parse", "--path-format=absolute", "--git-path", "index"], cwd: node.path)
         guard location.status == 0, location.out.hasPrefix("/"), location.out.hasSuffix("\n") else {
-            throw WorktreeCleanupError(message: gitMessage(location.err, or: "No se pudo localizar el índice de Git."))
+            throw WorktreeCleanupError(message: gitMessage(location.err, or: tx("Could not locate the Git index.", "No se pudo localizar el índice de Git.")))
         }
         let original = String(location.out.dropLast())
         let unborn = isUnborn(node.head)
@@ -1247,10 +1250,10 @@ enum WorktreeCleanupCore {
         if unborn {
             let branch = try git(["symbolic-ref", "HEAD"])
             let missing = WorktreeGit.run(["show-ref", "--exists", branch], cwd: node.path)
-            guard missing.status == 2 else { throw WorktreeCleanupError(message: "No se pudo confirmar que la rama esté vacía.") }
+            guard missing.status == 2 else { throw WorktreeCleanupError(message: tx("Could not confirm that the branch is empty.", "No se pudo confirmar que la rama esté vacía.")) }
         } else {
             guard try git(["rev-parse", "--verify", "HEAD^{commit}"]) == node.head else {
-                throw WorktreeCleanupError(message: "La copia cambió desde que se revisó.")
+                throw WorktreeCleanupError(message: tx("The copy changed since it was checked.", "La copia cambió desde que se revisó."))
             }
             parents = ["-p", node.head]
         }
@@ -1258,7 +1261,7 @@ enum WorktreeCleanupCore {
         if isRegularFile(original) {
             try fm.copyItem(atPath: original, toPath: index.path)
         } else if !unborn || pathExists(original) || errno != ENOENT {
-            throw WorktreeCleanupError(message: "No se pudo leer el índice de Git.")
+            throw WorktreeCleanupError(message: tx("Could not read the Git index.", "No se pudo leer el índice de Git."))
         }
 
         let staged = try git(["write-tree"])
@@ -1277,17 +1280,17 @@ enum WorktreeCleanupCore {
         if staged != tree {
             let base = unborn ? try git(["mktree"], input: Data()) : try git(["rev-parse", node.head + "^{tree}"])
             if staged != base {
-                let savedIndex = try git(["commit-tree", staged] + parents + ["-m", "Cala: índice de " + node.name])
+                let savedIndex = try git(["commit-tree", staged] + parents + ["-m", tx("Cala: index for ", "Cala: índice de ") + node.name])
                 parents += ["-p", savedIndex]
             }
         }
-        let sha = try git(["commit-tree", tree] + parents + ["-m", "Cala: trabajo de " + node.name + " antes de la Papelera"])
+        let sha = try git(["commit-tree", tree] + parents + ["-m", tx("Cala: work from \(node.name) before moving to the Trash", "Cala: trabajo de \(node.name) antes de la Papelera")])
         guard fingerprint(original, hash: nil) == indexBefore else {
-            throw WorktreeCleanupError(message: "El índice de Git cambió durante la instantánea.")
+            throw WorktreeCleanupError(message: tx("The Git index changed while taking the snapshot.", "El índice de Git cambió durante la instantánea."))
         }
         let ref = "refs/cala-backups/work/" + refSafe(node.name) + "-" + sha.prefix(8)
         let r = WorktreeGit.run(["update-ref", "--no-deref", ref, sha, ""], cwd: node.path)
-        guard r.status == 0 else { throw WorktreeCleanupError(message: gitMessage(r.err, or: "No se pudo guardar la instantánea.")) }
+        guard r.status == 0 else { throw WorktreeCleanupError(message: gitMessage(r.err, or: tx("Could not save the snapshot.", "No se pudo guardar la instantánea."))) }
         return SavedWork(raw: raw, index: original, indexState: indexBefore, ref: ref, commit: sha)
     }
 
@@ -1517,12 +1520,12 @@ enum WorktreeCleanupCore {
                 let key = registration(staged)
                 guard let record = try? JSONEncoder().encode(StagingRecord(identity: expected, original: dir.path, inventory: inventory)),
                       record.withUnsafeBytes({ fsetxattr(target, key, $0.baseAddress, $0.count, 0, XATTR_CREATE) }) == 0
-                else { return .failure(.init(message: "No se pudo registrar la carpeta para el vaciado.")) }
+                else { return .failure(.init(message: tx("Could not register the folder for cleanup.", "No se pudo registrar la carpeta para el vaciado."))) }
                 if renameatx_np(parent, name, target, staged, UInt32(RENAME_EXCL)) == 0 {
                     guard fstatat(target, staged, &st, AT_SYMLINK_NOFOLLOW) == 0, WorktreeDirectoryID(st) == expected,
                           treeInventory(stagingRoot + "/" + staged) == inventory else {
                         if renameatx_np(target, staged, parent, name, UInt32(RENAME_EXCL)) != 0 {
-                            return .failure(.init(message: "La carpeta cambió. Se conservó en " + stagingRoot + "/" + staged))
+                            return .failure(.init(message: tx("The folder changed. It was kept at ", "La carpeta cambió. Se conservó en ") + stagingRoot + "/" + staged))
                         }
                         _ = fremovexattr(target, key, 0)
                         return .failure(changed)
@@ -1532,7 +1535,7 @@ enum WorktreeCleanupCore {
                 _ = fremovexattr(target, key, 0)
             }
         }
-        return .failure(.init(message: "No se pudo apartar la carpeta para comprobar su contenido."))
+        return .failure(.init(message: tx("Could not set aside the folder to check its contents.", "No se pudo apartar la carpeta para comprobar su contenido.")))
     }
 
     private static func finishRegistered(root: String, fd: Int32, name: String, record: StagingRecord) -> String? {
@@ -1549,7 +1552,7 @@ enum WorktreeCleanupCore {
                 _ = fremovexattr(fd, registration(name), 0)
                 return "the folder changed since it was checked"
             }
-            return "La carpeta cambió. Se conservó en " + path
+            return tx("The folder changed. It was kept at ", "La carpeta cambió. Se conservó en ") + path
         }
         if let error = removeTree(at: fd, name, expected: record.identity, inventory: checked.entries) { return error }
         _ = fremovexattr(fd, registration(name), 0)
@@ -1680,7 +1683,7 @@ enum WorktreeCleanupCore {
         guard fstat(parent, &parentInfo) == 0, fstat(fd, &childInfo) == 0, parentInfo.st_dev == childInfo.st_dev,
               WorktreeDirectoryID(st) == WorktreeDirectoryID(childInfo) else {
             close(fd)
-            return "No se pudo comprobar que la carpeta esté en el mismo volumen."
+            return tx("Could not check whether the folder is on the same volume.", "No se pudo comprobar que la carpeta esté en el mismo volumen.")
         }
         guard let dir = fdopendir(fd) else { let e = errnoText(); close(fd); return e }
         var names: [[CChar]] = []
@@ -1706,7 +1709,7 @@ enum WorktreeCleanupCore {
         return first
     }
 
-    private static func errnoText() -> String { String(cString: strerror(errno)) }
+    private static func errnoText() -> String { tagFile + String(cString: strerror(errno)) }
 
     // MARK: Activity
 
@@ -2169,7 +2172,7 @@ enum WorktreeTrashLog {
     static func begin(path: String, repo: String, log: URL) throws -> WorktreeTrashRecord {
         let source = URL(fileURLWithPath: path)
         var intent = WorktreeTrashRecord(path: path, repo: repo, date: Date())
-        guard let id = WorktreeDirectoryID.read(path) else { throw WorktreeCleanupError(message: "La copia cambió.") }
+        guard let id = WorktreeDirectoryID.read(path) else { throw WorktreeCleanupError(message: tx("The copy changed.", "La copia cambió.")) }
         intent.identity = id
         intent.bookmark = try source.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
         try update(log) { records in

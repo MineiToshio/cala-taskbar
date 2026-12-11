@@ -8,7 +8,6 @@ struct AppCacheSource: CleanupSource {
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         let cacheRoot = ctx.home + "/Library/Caches"
         let supportRoot = ctx.home + "/Library/Application Support"
-        let runningIDs = Set(ctx.runningApps.compactMap { $0.bundleID?.lowercased() })
         let protected = CacheSourceSupport.protectedDataPaths(ctx) + CacheSourceSupport.modelStoragePaths(ctx)
         var rows: [CleanupRow] = []
         for browser in CleanupBrowserCache.all where !ctx.isCancelled() {
@@ -16,12 +15,6 @@ struct AppCacheSource: CleanupSource {
                 !CacheSourceSupport.overlaps($0, any: ctx.claimed + protected)
             }
             guard !paths.isEmpty else { continue }
-            let running = browser.bundleIDs.contains { prefix in
-                runningIDs.contains { $0 == prefix.lowercased() || (browser.caches == "Firefox" && $0.hasPrefix("org.mozilla.firefox")) }
-            }
-            let blockedReason = running
-                ? calendarText("Close \(browser.name) before clearing its cache.", "Cierra \(browser.name) antes de vaciar su caché.")
-                : nil
             let cachePaths = paths.filter { !CacheSourceSupport.isConfigurationPath($0, ctx) }
             let informational = paths.filter { !cachePaths.contains($0) }
             if !informational.isEmpty {
@@ -38,7 +31,7 @@ struct AppCacheSource: CleanupSource {
                                                    "Imágenes, videos y archivos que ayudan a cargar las páginas más rápido."),
                               paths: cachePaths, measureRoots: cachePaths, safety: sameVolume ? .safe : .showOnly,
                               recognized: true, autoMarkable: sameVolume, requiresClosedApps: browser.bundleIDs,
-                              blockedReason: sameVolume ? blockedReason : CacheSourceSupport.otherVolume,
+                              blockedReason: sameVolume ? nil : CacheSourceSupport.otherVolume,
                               operation: sameVolume ? .emptyContents(roots: cachePaths, keep: []) : .none,
                               revealPath: cachePaths.first)
             rows.append(CacheSourceSupport.validated(offer, layout: "browser", ctx: ctx))
@@ -46,23 +39,20 @@ struct AppCacheSource: CleanupSource {
 
         // Reserve browser folders even when a running browser blocks its cache.
         let reserved = ctx.claimed + protected + CleanupBrowserCache.all.map { cacheRoot + "/" + $0.caches }
-        let runningNames = Set(ctx.runningApps.flatMap { [$0.name, $0.executableName].compactMap { $0?.lowercased() } })
         let ownID = ctx.ownBundleID?.lowercased()
+        let owner = RunningAppInfo(bundleID: ownID, name: nil, executableName: nil)
 
         for name in CacheSourceSupport.children(cacheRoot) where !ctx.isCancelled() {
             let key = name.lowercased()
             let path = cacheRoot + "/" + name
-            guard !key.hasPrefix("com.apple."), !Self.matches(key, bundleID: ownID),
+            guard !key.hasPrefix("com.apple."), !owner.ownsCache(named: key),
                   !CacheSourceSupport.overlaps(path, any: reserved),
                   CacheSourceSupport.isRealDirectory(path),
                   FileManager.default.isReadableFile(atPath: path) else { continue }
-            guard !runningNames.contains(key), !runningIDs.contains(where: { Self.matches(key, bundleID: $0) }) else {
-                continue
-            }
             var offer = CleanupRow(id: "appCaches:" + name, source: .appCaches, title: name,
                                    detail: calendarText("Cala doesn't recognize this folder.", "Cala no reconoce esta carpeta."),
                                    paths: [path], measureRoots: [path], safety: .showOnly, recognized: false,
-                                   autoMarkable: false, operation: .none, revealPath: path)
+                                   autoMarkable: false, cacheOwner: name, operation: .none, revealPath: path)
             if let tool = XDGCacheSource.cacheNames[key], ctx.sameVolumeAsHome(path) {
                 offer.title = tool
                 offer.safety = .review
@@ -73,7 +63,7 @@ struct AppCacheSource: CleanupSource {
             }
             rows.append(offer)
         }
-        return CacheSourceSupport.checkUsage(rows, ctx)
+        return rows
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -81,12 +71,12 @@ struct AppCacheSource: CleanupSource {
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
-        CacheSourceSupport.perform(row, fresh: discover(ctx), ctx: ctx, emptyContents: emptyContents)
-    }
-
-    private static func matches(_ name: String, bundleID: String?) -> Bool {
-        guard let bundleID, !bundleID.isEmpty else { return false }
-        return name == bundleID || name.hasPrefix(bundleID + ".")
+        if let reason = row.appBlockReason(ctx.runningApps) {
+            return .init(rowID: row.id, done: false, problems: [reason])
+        }
+        let fresh = discover(ctx).filter { $0.id == row.id }
+        return CacheSourceSupport.perform(row, fresh: CacheSourceSupport.checkUsage(fresh, ctx),
+                                          ctx: ctx, emptyContents: emptyContents)
     }
 }
 

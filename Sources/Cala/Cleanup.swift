@@ -213,7 +213,10 @@ enum WorktreeText {
         case .unique: return calendarText("Has unsaved work: ", "Tiene trabajo sin guardar: ") + lossText(group ? loss(node) : loss(own(node)))
         case .busy: return calendarText("In use now · left alone", "En uso ahora · no se toca")
         case .locked:
-            return calendarText("Protected · left alone", "Protegida · no se toca") + (cause.lockReason.map { " (" + $0 + ")" } ?? "")
+            let reason = cause.lockReason.map {
+                $0 == WorktreeCleanupCore.trashLockReason ? CleanupText.trash.text() : $0
+            }
+            return calendarText("Protected · left alone", "Protegida · no se toca") + (reason.map { " (" + $0 + ")" } ?? "")
         case .foreignNested: return calendarText("Has another project inside · left alone", "Tiene otro proyecto dentro · no se toca")
         case .error(let m): return calendarText("Could not be checked · left alone", "No se pudo revisar · no se toca") + ": " + core(m)
         }
@@ -253,64 +256,7 @@ enum WorktreeText {
 
     private static func size(_ bytes: Int64?) -> String { " (≈ " + (bytes.map(diskBytes) ?? "…") + ")" }
 
-    /// The core's own short English messages, in the app's language. Messages of git or the file system are
-    /// never reworded: they get a translated label in front and stay as they came.
-    static func core(_ message: String) -> String {
-        let tools: [(tag: String, en: String, es: String)] = [
-            (WorktreeCleanupCore.tagGit, "Git error: ", "Error de git: "),
-            (WorktreeCleanupCore.tagFile, "File error: ", "Error de archivo: "),
-        ]
-        for t in tools {
-            if let r = message.range(of: t.tag) {
-                return String(message[..<r.lowerBound]) + calendarText(t.en, t.es) + String(message[r.upperBound...])
-            }
-        }
-        let phrases: [(String, String)] = [
-            ("the worktree changed since it was checked; scan again", "la copia cambió desde que se revisó; vuelve a analizar"),
-            ("not in the worktree list anymore; scan again", "git ya no la tiene en su lista; vuelve a analizar"),
-            ("has unsaved work; it can only go to the Trash", "tiene trabajo sin guardar; solo puede ir a la Papelera"),
-            ("could not check which folders are in use", "no se pudo comprobar qué carpetas están en uso; no se borró nada"),
-            ("the folder changed since it was checked", "la carpeta cambió desde que se revisó"),
-            ("could not keep the orphan commits", "no se pudieron guardar los commits sin rama"),
-            ("could not save the changes", "no se pudieron guardar los cambios"),
-            ("could not lock the worktree", "no se pudo proteger la copia"),
-            ("could not unlock the worktree", "no se pudo quitar la protección de la copia"),
-            ("could not be emptied completely; the copy was not moved to the Trash",
-             "no se pudo vaciar del todo; la copia no se movió a la Papelera"),
-            ("moved out of the copy but could not be deleted; Cala tries again on the next scan",
-             "se sacó de la copia pero no se pudo borrar; Cala lo intentará en el próximo análisis"),
-            ("refusing to remove the main worktree", "la copia principal del proyecto no se quita"),
-            ("not in the worktree list anymore", "git ya no la tiene en su lista"),
-            ("another repository inside", "otro proyecto dentro"),
-            ("on a disk that is not connected", "en un disco que no está conectado"),
-            ("admin folder does not match", "la carpeta de git no coincide"),
-            ("could not check commits", "no se pudieron comprobar los commits"),
-            ("could not read a folder", "no se pudo leer una carpeta"),
-            ("folder tree too deep to check", "árbol de carpetas demasiado profundo para revisarlo"),
-            ("git worktree remove failed", "falló git worktree remove"),
-            ("cannot be emptied", "no se puede vaciar"),
-            ("not prunable anymore", "su carpeta volvió a aparecer"),
-            ("folder is missing", "falta la carpeta"),
-            ("no worktrees listed", "git no lista ninguna copia"),
-            ("git not available", "git no está disponible"),
-            ("folder exists", "la carpeta existe"),
-            ("not scanned", "sin revisar"),
-            ("in use", "en uso"),
-            ("locked", "protegida"),
-            ("no HEAD", "sin HEAD"),
-        ]
-        // The phrase is the whole message or what follows "<worktree>: ", optionally with " (detail)" after it.
-        for (en, es) in phrases {
-            let tr = calendarText(en, es)
-            if message == en { return tr }
-            if message.hasPrefix(en + " (") { return tr + String(message.dropFirst(en.count)) }
-            if message.hasSuffix(": " + en) { return String(message.dropLast(en.count)) + tr }
-            if let r = message.range(of: ": " + en + " (") {
-                return String(message[..<r.lowerBound]) + ": " + tr + " (" + String(message[r.upperBound...])
-            }
-        }
-        return calendarText("Error: ", "Error: ") + message
-    }
+    static func core(_ message: String) -> String { CleanupText.worktreeProblem(message) }
 
     /// git's reasons for a prunable entry (git runs in English inside Cala).
     static func prunableReason(_ reason: String) -> String {
@@ -325,7 +271,7 @@ enum WorktreeText {
             ("in the Trash", "Cala moved it to the Trash", "Cala la movió a la Papelera"),
         ]
         for (git, en, es) in known where reason.hasPrefix(git) { return calendarText(en, es) }
-        return reason
+        return tx("Git marked this copy for removal.", "Git marcó esta copia para quitarla.")
     }
 
     /// "+A −R" for unique text changes, the size for binaries and files over 8 MB.
@@ -452,6 +398,8 @@ struct WorktreePlan: Equatable {
         WorktreeSizing.union(delete.map(\.id) + empty.flatMap { $0.regenerable.map(\.path) })
     }
 
+    var affectedRoots: [String] { roots + trash.map(\.id) }
+
     func estimatedBytes(_ estimate: ([String]) -> Int64 = WorktreeSizing.estimate) -> Int64 {
         let r = roots
         return r.isEmpty ? 0 : estimate(r)
@@ -572,7 +520,7 @@ enum WorktreeRemoval {
                 var intent = try WorktreeTrashLog.begin(path: path, repo: row.repoRoot, log: trashLog)
                 guard let offered = row.nodes.first(where: { $0.path == path })?.identity,
                       intent.identity == offered, WorktreeDirectoryID.read(path) == offered else {
-                    throw WorktreeCleanupError(message: "La copia cambió.")
+                    throw WorktreeCleanupError(message: tx("The copy changed.", "La copia cambió."))
                 }
                 let dest: String?
                 do { dest = try trash(path) }
@@ -590,7 +538,7 @@ enum WorktreeRemoval {
                         if let i = records.lastIndex(where: { $0.path == path && $0.identity == offered }) { records[i] = moved }
                         else { records.append(moved) }
                     }
-                } catch { out.problems.append(error.localizedDescription) }
+                } catch { out.problems.append(tx("Could not update Cala’s Trash record.", "No se pudo actualizar el registro de la Papelera de Cala.")) }
                 return dest
             }
             let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, trash: recording, busyDirs: busyDirs,
@@ -799,7 +747,12 @@ final class CleanupModel: ObservableObject {
         didSet { if selected != oldValue { refreshSelectionSize() } }
     }
     @Published var actions: [String: WorktreeAction] = [:] {
-        didSet { if actions != oldValue { refreshSelectionSize() } }
+        didSet {
+            if actions != oldValue {
+                selected.formIntersection(Set(selectedRows.map(\.id)).union([Self.trashID]))
+                refreshSelectionSize()
+            }
+        }
     }
     @Published private(set) var selectionBytes: Int64? = 0
     @Published private(set) var recommendedBytes: Int64?
@@ -854,17 +807,18 @@ final class CleanupModel: ObservableObject {
         let apps = Self.currentApps()
         guard apps != runningApps else { return }
         runningApps = apps
-        selected.subtract(rows.filter { appIsOpen($0) }.map(\.id))
+        selected.subtract(rows.filter { appBlockReason($0) != nil }.map(\.id))
         refreshRecommendation()
     }
 
-    func appIsOpen(_ row: CleanupRow) -> Bool {
-        let ids = Set(row.requiresClosedApps.map { $0.lowercased() })
-        return runningApps.contains { $0.bundleID.map { ids.contains($0.lowercased()) } == true }
-    }
+    func appBlockReason(_ row: CleanupRow) -> String? { row.appBlockReason(runningApps) }
 
     func canSelect(_ row: CleanupRow) -> Bool {
-        row.isSelectable && row.operation != .none && row.estimate != nil && !appIsOpen(row)
+        isAvailable(row) && !CleanupRules.withoutOverlaps([row], excluding: worktreePlan.affectedRoots).isEmpty
+    }
+
+    private func isAvailable(_ row: CleanupRow) -> Bool {
+        row.isSelectable && row.operation != .none && row.estimate != nil && appBlockReason(row) == nil
     }
 
     private static func context(config: Config, serverPaths: [String], apps: [RunningAppInfo],
@@ -935,6 +889,10 @@ final class CleanupModel: ObservableObject {
             guard trashCheckboxEnabled else { return }
         } else {
             guard let row = rows.first(where: { $0.id == id }), canSelect(row) else { return }
+            let roots = CleanupRules.selectionRoots(row)
+            let compatible = CleanupRules.withoutOverlaps(selectedRows, excluding: roots)
+            selected = Set(compatible.map(\.id)).union(selected.intersection([Self.trashID])).union([id])
+            return
         }
         selected.insert(id)
     }
@@ -1072,7 +1030,7 @@ final class CleanupModel: ObservableObject {
                 $0 = WorktreeInventory.liveTrashRecords($0.map(WorktreeTrashLog.reconciled), scannedRepos: scanned, orphans: found.orphans, scanStarted: started)
             }
         } catch {
-            found.problems.append(.init(repoRoot: logURL.path, message: error.localizedDescription))
+            found.problems.append(.init(repoRoot: logURL.path, message: tx("Could not update Cala’s Trash record.", "No se pudo actualizar el registro de la Papelera de Cala.")))
         }
         let measurements = found.rows.flatMap { row in
             [worktreeMeasureRow("delete:" + row.id, roots: [row.id]),
@@ -1107,7 +1065,10 @@ final class CleanupModel: ObservableObject {
     }
 
     var worktreePlan: WorktreePlan { WorktreePlan.make(worktrees, actions: actions) }
-    var selectedRows: [CleanupRow] { rows.filter { selected.contains($0.id) && canSelect($0) } }
+    var selectedRows: [CleanupRow] {
+        CleanupRules.withoutOverlaps(rows.filter { selected.contains($0.id) && isAvailable($0) },
+                                    excluding: worktreePlan.affectedRoots)
+    }
 
     private func estimate(_ plan: WorktreePlan, rows: [CleanupRow], with estimator: CleanupSelectionEstimator,
                           done: @escaping (Int64) -> Void) {
@@ -1127,9 +1088,11 @@ final class CleanupModel: ObservableObject {
     }
 
     private func recommendation(now: Date = Date()) -> (rows: Set<String>, actions: [String: WorktreeAction]) {
-        CleanupRules.recommended(rows: rows.filter(canSelect), worktrees: worktrees.map {
+        let copies = CleanupRules.recommended(rows: [], worktrees: worktrees.map {
             ($0.id, $0.verdict.removable, $0.canEmpty, $0.isActive(now: now), $0.goesToTrash)
         })
+        let plan = WorktreePlan.make(worktrees, actions: copies.actions)
+        return (CleanupRules.recommendedRows(rows.filter(isAvailable), excluding: plan.affectedRoots), copies.actions)
     }
 
     private func refreshRecommendation() {
@@ -1172,6 +1135,7 @@ final class CleanupModel: ObservableObject {
     }
 
     func addFolder() {
+        guard canRescan else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -1180,6 +1144,14 @@ final class CleanupModel: ObservableObject {
         let store = ConfigStore.shared
         guard !store.config.cleanupProjectFolders.contains(path) else { return }
         store.config.cleanupProjectFolders.append(path)
+        scan(force: true)
+    }
+
+    var addedFolders: [String] { ConfigStore.shared.config.cleanupProjectFolders }
+
+    func removeFolder(_ path: String) {
+        guard canRescan, addedFolders.contains(path) else { return }
+        ConfigStore.shared.config.cleanupProjectFolders.removeAll { $0 == path }
         scan(force: true)
     }
 
@@ -1679,6 +1651,15 @@ struct CleanupView: View {
                 Button(CleanupText.addFolder.text()) { model.addFolder() }
                     .disabled(model.working || model.scanning || model.trashChecking)
             }
+            ForEach(model.addedFolders, id: \.self) { path in
+                HStack {
+                    Text((path as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(size: 11)).lineLimit(1).truncationMode(.middle).help(path)
+                    Spacer()
+                    Button(CleanupText.removeFolder.text()) { model.removeFolder(path) }
+                        .disabled(!model.canRescan)
+                }
+            }
             let projects = model.rows.filter { $0.source == .projects }
             if !projects.isEmpty { rowCard(projects) }
         }
@@ -1770,18 +1751,16 @@ struct CleanupView: View {
     }
 
     private func cleanupRow(_ row: CleanupRow) -> some View {
-        let blocked = model.appIsOpen(row)
-        let app = row.title.components(separatedBy: " — ").first ?? row.title
+        let reason = row.blockedReason ?? (row.operation == .none ? nil : model.appBlockReason(row))
         return HStack(spacing: 12) {
             if row.safety != .showOnly && row.operation != .none {
                 check(row.id, enabled: model.canSelect(row), label: row.title)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.title).font(.system(size: 13, weight: .medium))
-                let detail = blocked && row.source == .browsers ? CleanupText.closeApp(app) : row.detail
-                Text(detail).font(.system(size: 11)).foregroundStyle(blocked ? StatusColor.color(.attention) : Color.secondary)
+                Text(row.detail).font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if let reason = row.blockedReason, !blocked || row.source != .browsers {
+                if let reason {
                     Text(reason).font(.system(size: 11)).foregroundStyle(StatusColor.color(.attention))
                         .fixedSize(horizontal: false, vertical: true)
                 }

@@ -24,8 +24,11 @@ struct XcodeSource: CleanupSource {
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
         let unavailable = CleanupRunResult(rowID: row.id, done: false,
-                                           problems: ["Xcode: la opción ya no está disponible."])
+                                           problems: [tx("Xcode: this option is no longer available.", "Xcode: la opción ya no está disponible.")])
         guard row.source == id, row.isSelectable, !ctx.isCancelled() else { return unavailable }
+        if let reason = row.appBlockReason(ctx.runningApps) {
+            return .init(rowID: row.id, done: false, problems: [reason])
+        }
 
         if row.id == "xcode:unavailable-simulators" {
             guard xcodeFolder(ctx) != nil, let (tool, session) = simulatorSession(ctx),
@@ -40,7 +43,7 @@ struct XcodeSource: CleanupSource {
                 return .init(rowID: row.id, done: false, problems: [session.problem(output, tool: "simctl")])
             }
             let complete = paths.count == row.paths.count
-            return .init(rowID: row.id, done: complete, problems: complete ? [] : ["Se conservaron los simuladores que cambiaron."])
+            return .init(rowID: row.id, done: complete, problems: complete ? [] : [tx("Simulators that changed were kept.", "Se conservaron los simuladores que cambiaron.")])
         }
 
         guard let current = fileRows(ctx).first(where: { $0.id == row.id }),
@@ -81,19 +84,19 @@ struct XcodeSource: CleanupSource {
                 guard !ctx.isCancelled(), realDirectory(project) != nil, !shared.contains(project.lastPathComponent) else { continue }
                 roots += output.compactMap { realDirectory(project.appendingPathComponent($0)) }
             }
-            if let row = cacheRow(derived, roots: roots, key: "derived-data", title: "Datos de compilación de Xcode",
-                                  detail: "Xcode los genera cuando vuelves a compilar.", safety: .safe,
+            if let row = cacheRow(derived, roots: roots, key: "derived-data", title: tx("Xcode build data", "Datos de compilación de Xcode"),
+                                  detail: tx("Xcode regenerates this data when you build again.", "Xcode los genera cuando vuelves a compilar."), safety: .safe,
                                   isXcodeOpen: isXcodeOpen, busy: busy, ctx: ctx) { rows.append(row) }
         }
         if let archives = realDirectory(xcode.appendingPathComponent("Archives")) {
-            rows.append(informationRow(archives, key: "archives", title: "Archivos de Xcode",
-                                       detail: "Compilaciones archivadas para distribución. Puedes verlas en Finder."))
+            rows.append(informationRow(archives, key: "archives", title: tx("Xcode archives", "Archivos de Xcode"),
+                                       detail: tx("Builds archived for distribution. You can view them in Finder.", "Compilaciones archivadas para distribución. Puedes verlas en Finder.")))
         }
         for directory in support {
             if let row = cacheRow(directory, roots: [directory], key: "device-support:" + directory.lastPathComponent,
                                  title: directory.lastPathComponent,
-                                 detail: "Archivos de soporte para depurar en dispositivos.",
-                                 warning: "Xcode volverá a copiarlos desde el dispositivo. Puede tardar.",
+                                 detail: tx("Support files for debugging on devices.", "Archivos de soporte para depurar en dispositivos."),
+                                 warning: tx("Xcode will copy them from the device again. This may take a while.", "Xcode volverá a copiarlos desde el dispositivo. Puede tardar."),
                                  safety: .review, isXcodeOpen: isXcodeOpen, busy: busy, ctx: ctx) { rows.append(row) }
         }
         return rows
@@ -108,16 +111,17 @@ struct XcodeSource: CleanupSource {
         }.sorted()
         guard !eligible.isEmpty else { return nil }
         guard ctx.sameVolumeAsHome(path), eligible.allSatisfy(ctx.sameVolumeAsHome) else {
-            return informationRow(directory, key: key, title: title, detail: "Esta carpeta está en otro volumen.")
+            return informationRow(directory, key: key, title: title, detail: tx("This folder is on another volume.", "Esta carpeta está en otro volumen."))
         }
         let reason: String?
         if isXcodeOpen {
-            reason = "Cierra Xcode para liberar este espacio."
+            // The window tracks Xcode independently. The usage check runs again before cleanup.
+            reason = nil
         } else if let busy {
             let inUse = busy.contains { CacheSourceSupport.contains(WorktreeCleanupCore.realPath($0), in: path) }
-            reason = inUse ? "La carpeta está en uso." : nil
+            reason = inUse ? tx("The folder is in use.", "La carpeta está en uso.") : nil
         } else {
-            reason = "No se pudo comprobar si la carpeta está en uso."
+            reason = tx("Could not check whether the folder is in use.", "No se pudo comprobar si la carpeta está en uso.")
         }
         let offer = CleanupRow(id: "xcode:" + key, source: id, title: title, detail: detail, warning: warning,
                      paths: eligible, measureRoots: eligible, safety: safety, recognized: true,
@@ -163,9 +167,9 @@ struct XcodeSource: CleanupSource {
         }
         guard !roots.isEmpty else { return nil }
         let paths = roots.sorted()
-        return .init(id: "xcode:unavailable-simulators", source: id, title: "Simuladores no disponibles",
-                     detail: "Dispositivos virtuales cuyos runtimes ya no están disponibles.",
-                     warning: "Se eliminarán los datos de estos simuladores.",
+        return .init(id: "xcode:unavailable-simulators", source: id, title: tx("Unavailable simulators", "Simuladores no disponibles"),
+                     detail: tx("Virtual devices whose runtimes are no longer available.", "Dispositivos virtuales cuyos runtimes ya no están disponibles."),
+                     warning: tx("The data on these simulators will be deleted.", "Se eliminarán los datos de estos simuladores."),
                      paths: paths, measureRoots: paths, safety: .review, recognized: true, autoMarkable: false,
                      operation: .commands([deleteSimulators(tool, paths: paths)]))
     }
@@ -185,12 +189,12 @@ struct XcodeSource: CleanupSource {
             .compactMap { realDirectory(URL(fileURLWithPath: $0)) }
             .first { $0.path != "/" && $0.path != home.path && !home.path.hasPrefix($0.path + "/") }
         if let sdk {
-            rows.append(informationRow(sdk, key: "android-sdk", title: "SDK de Android",
-                                       detail: "Puedes administrar los paquetes del SDK desde Android Studio."))
+            rows.append(informationRow(sdk, key: "android-sdk", title: tx("Android SDK", "SDK de Android"),
+                                       detail: tx("You can manage SDK packages in Android Studio.", "Puedes administrar los paquetes del SDK desde Android Studio.")))
         }
         if let avd = homeDirectory(".android/avd", ctx), avd.path != sdk?.path {
-            rows.append(informationRow(avd, key: "android-avd", title: "Emuladores de Android",
-                                       detail: "Puedes administrar los dispositivos virtuales desde Android Studio."))
+            rows.append(informationRow(avd, key: "android-avd", title: tx("Android emulators", "Emuladores de Android"),
+                                       detail: tx("You can manage virtual devices in Android Studio.", "Puedes administrar los dispositivos virtuales desde Android Studio.")))
         }
         return rows
     }

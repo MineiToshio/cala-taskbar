@@ -57,7 +57,7 @@ struct ProjectSpaceSource: CleanupSource {
         let lastUsed = [project.scan.lastActivity, project.project.lastOpened].compactMap { $0 }.max()
         if let error = project.scan.error {
             return .init(id: "projects:" + root, source: .projects, title: title,
-                         detail: "No se pudo revisar la carpeta del proyecto.", warning: error,
+                         detail: tx("Could not check the project folder.", "No se pudo revisar la carpeta del proyecto."), warning: error,
                          paths: [root], safety: .showOnly, recognized: false, autoMarkable: false,
                          lastUsed: lastUsed, operation: .none, revealPath: root)
         }
@@ -70,17 +70,17 @@ struct ProjectSpaceSource: CleanupSource {
         let local = ctx.sameVolumeAsHome(root) && roots.allSatisfy(ctx.sameVolumeAsHome)
         let blocked: String?
         if !local {
-            blocked = "Estas carpetas están en otro volumen."
+            blocked = tx("These folders are on another volume.", "Estas carpetas están en otro volumen.")
         } else if let busy {
-            blocked = roots.contains { inUse($0, busy: busy) } ? "Hay carpetas en uso." : nil
+            blocked = roots.contains { inUse($0, busy: busy) } ? tx("Some folders are in use.", "Hay carpetas en uso.") : nil
         } else {
-            blocked = "No se pudo comprobar qué carpetas están en uso."
+            blocked = tx("Could not check which folders are in use.", "No se pudo comprobar qué carpetas están en uso.")
         }
         let quiet = project.scan.lastActivity != nil
             && lastUsed.map { ctx.now.timeIntervalSince($0) > CleanupLimits.projectQuiet } == true
         let kinds = Set(dirs.map(\.kind)).sorted().joined(separator: ", ")
         return .init(id: "projects:" + root, source: .projects, title: title,
-                     detail: "Puedes volver a generar estas carpetas al trabajar en el proyecto. " + kinds,
+                     detail: tx("These folders can be regenerated as you work on the project. ", "Puedes volver a generar estas carpetas al trabajar en el proyecto. ") + kinds,
                      paths: roots, measureRoots: roots, safety: local ? .safe : .showOnly, recognized: true,
                      autoMarkable: quiet && blocked == nil, blockedReason: blocked, lastUsed: lastUsed,
                      operation: local ? .projectRegenerable(repoRoot: root, dirs: dirs) : .none, revealPath: root)
@@ -112,7 +112,7 @@ struct ProjectSpaceSource: CleanupSource {
             guard count >= CleanupLimits.bigFolderMinimum else { return nil }
             return .init(id: "bigFolders:" + folder, source: .bigFolders,
                          title: URL(fileURLWithPath: folder).lastPathComponent,
-                         detail: "Carpeta del proyecto. Puedes revisarla en Finder.",
+                         detail: tx("Project folder. You can review it in Finder.", "Carpeta del proyecto. Puedes revisarla en Finder."),
                          paths: [folder], measureRoots: [folder], measureExcluding: excluding,
                          safety: .showOnly, recognized: false, autoMarkable: false,
                          estimate: .init(bytes: count, kind: .exact), operation: .none, revealPath: folder)
@@ -132,7 +132,7 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
-        let unavailable = CleanupRunResult(rowID: row.id, done: false, problems: ["La carpeta del proyecto ya no está disponible."])
+        let unavailable = CleanupRunResult(rowID: row.id, done: false, problems: [tx("The project folder is no longer available.", "La carpeta del proyecto ya no está disponible.")])
         guard !ctx.isCancelled(), row.source == .projects, row.isSelectable,
               case let .projectRegenerable(root, planned) = row.operation, !planned.isEmpty,
               row.id == "projects:" + root, ctx.projects.contains(where: { $0.repoRoot == root }),
@@ -142,7 +142,7 @@ struct ProjectSpaceSource: CleanupSource {
         let fresh = scan(root)
         guard fresh.repoRoot == root, fresh.error == nil, !ctx.isCancelled() else { return unavailable }
         guard let busy = ctx.busyPaths()?.map(WorktreeCleanupCore.realPath) else {
-            return .init(rowID: row.id, done: false, problems: ["No se pudo comprobar qué carpetas están en uso."])
+            return .init(rowID: row.id, done: false, problems: [tx("Could not check which folders are in use.", "No se pudo comprobar qué carpetas están en uso.")])
         }
 
         let claimed = (ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx)).map(WorktreeCleanupCore.realPath)
@@ -150,13 +150,13 @@ struct ProjectSpaceSource: CleanupSource {
         var problems: [String] = []
         for dir in planned {
             guard !inUse(dir.path, busy: busy) else {
-                problems.append(dir.path + " está en uso.")
+                problems.append(tx("\(dir.path) is in use.", "\(dir.path) está en uso."))
                 continue
             }
             guard fresh.regenerable.contains(dir),
                   safeDirectory(dir.path, in: root, paths: paths), ctx.sameVolumeAsHome(dir.path),
                   !claimed.contains(where: { overlaps(dir.path, $0) }) else {
-                problems.append(dir.path + " cambió desde la revisión.")
+                problems.append(tx("\(dir.path) changed since it was checked.", "\(dir.path) cambió desde la revisión."))
                 continue
             }
             if !allowed.contains(dir) { allowed.append(dir) }
@@ -165,7 +165,7 @@ struct ProjectSpaceSource: CleanupSource {
             let result = empty(root, allowed, busy)
             problems += result.problems
             if result.problems.isEmpty && !allowed.allSatisfy({ result.emptied.contains($0.path) }) {
-                problems.append("Algunas carpetas no se pudieron vaciar.")
+                problems.append(tx("Some folders could not be emptied.", "Algunas carpetas no se pudieron vaciar."))
             }
         }
         return .init(rowID: row.id, done: problems.isEmpty && !ctx.isCancelled(), problems: problems)

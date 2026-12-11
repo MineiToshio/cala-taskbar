@@ -215,17 +215,17 @@ final class CleanupEngine {
             return left == right ? $0.offset < $1.offset : left < right
         }.map { _, row in
             if ctx.isCancelled() {
-                return .init(rowID: row.id, done: false, problems: ["Se canceló la operación."])
+                return .init(rowID: row.id, done: false, problems: [tx("The operation was canceled.", "Se canceló la operación.")])
             }
             guard row.isSelectable, row.operation != .none, let source = source(for: row.source) else {
-                return .init(rowID: row.id, done: false, problems: [row.blockedReason ?? "La acción no está disponible."])
+                return .init(rowID: row.id, done: false, problems: [row.blockedReason ?? tx("The action is unavailable.", "La acción no está disponible.")])
             }
             if let discovery = row.discovery, discovery.home != ctx.home || discovery.generation != approvedPass {
-                return .init(rowID: row.id, done: false, problems: ["La selección cambió. Vuelve a buscarla."])
+                return .init(rowID: row.id, done: false, problems: [tx("The selection changed. Scan again.", "La selección cambió. Vuelve a buscarla.")])
             }
             if case let .projectRegenerable(_, dirs) = row.operation,
                dirs.contains(where: { CleanupFS.overlapsArchives($0.path, home: ctx.home) }) {
-                return .init(rowID: row.id, done: false, problems: ["Se conservaron los archivos de Xcode."])
+                return .init(rowID: row.id, done: false, problems: [tx("The Xcode archives were kept.", "Se conservaron los archivos de Xcode.")])
             }
             var context = self.context(for: row, in: ctx)
             context.runningApps = ctx.refreshRunningApps()

@@ -49,7 +49,7 @@ struct AgentHistorySource: CleanupSource {
 
     private func historyRow(_ id: String, title: String, roots: [URL]) -> CleanupRow {
         let folders = roots.map(\.path)
-        return .init(id: id, source: .agentHistory, title: title, detail: "Historial y datos locales.",
+        return .init(id: id, source: .agentHistory, title: title, detail: tx("History and local data.", "Historial y datos locales."),
                      paths: folders, measureRoots: folders, safety: .showOnly, recognized: true,
                      autoMarkable: false, operation: .none, revealPath: folders.first)
     }
@@ -80,8 +80,8 @@ struct AgentHistorySource: CleanupSource {
             identities[path] = identity
         }
         return .init(id: Self.trashActionID, source: .agentHistory,
-                     title: "Mover a la Papelera las conversaciones de hace más de 6 meses…",
-                     detail: "Incluye los archivos de las conversaciones y sus carpetas asociadas.",
+                     title: tx("Move conversations older than six months to the Trash…", "Mover a la Papelera las conversaciones de hace más de 6 meses…"),
+                     detail: tx("Includes conversation files and their associated folders.", "Incluye los archivos de las conversaciones y sus carpetas asociadas."),
                      paths: files, measureRoots: files, safety: .review, recognized: true,
                      autoMarkable: false, operation: .moveToTrash(files), identities: identities)
     }
@@ -113,7 +113,7 @@ struct AgentHistorySource: CleanupSource {
             problems += trash(conversation.files, moveContext)
         }
         if attempted != approved || ctx.isCancelled() {
-            problems.append("Se conservaron las conversaciones seleccionadas que cambiaron o están en uso.")
+            problems.append(tx("Selected conversations that changed or are in use were kept.", "Se conservaron las conversaciones seleccionadas que cambiaron o están en uso."))
         }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
     }

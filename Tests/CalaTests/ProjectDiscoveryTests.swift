@@ -50,6 +50,51 @@ final class ProjectDiscoveryTests: XCTestCase {
         XCTAssertEqual(Set(discover().map(\.repoRoot)), [associated, current, opened, backup])
     }
 
+    func testJetBrainsEnumeratesIDEVersionsAndReadsModernAndLegacyRecents() throws {
+        let modern = try repo("A & Café")
+        let older = try repo("Legacy")
+        let ignored = try repo("Unrelated")
+        let base = "Library/Application Support/JetBrains"
+        try fixture.write(Data("""
+            <application><component name="RecentProjectsManager">
+              <option name="additionalInfo"><map>
+                <entry key="$USER_HOME$/A &amp; Café"><value><RecentProjectMetaInfo activationTimestamp="1234000" /></value></entry>
+                <entry key="ssh://remote/somewhere" />
+              </map></option>
+              <option name="unrelated"><map><entry key="\(ignored)" /></map></option>
+            </component></application>
+            """.utf8), at: base + "/IndependentIDE2025.1/options/recentProjects.xml")
+        try fixture.write(Data("""
+            <application><component name="RecentProjectsManager">
+              <option name="recentPaths"><list><option value="\(older)" /></list></option>
+            </component></application>
+            """.utf8), at: base + "/AnotherIDE2030.2/options/recentProjects.xml")
+
+        XCTAssertEqual(discover(), [
+            .init(repoRoot: modern, origins: [.editor], lastOpened: Date(timeIntervalSince1970: 1234)),
+            .init(repoRoot: older, origins: [.editor], lastOpened: nil)
+        ])
+    }
+
+    func testJetBrainsSkipsSymlinkedMetadataAndDTD() throws {
+        let project = try repo("Nested")
+        let base = "Library/Application Support/JetBrains"
+        let metadata = "external.xml"
+        let recent = """
+            <application><component name="RecentProjectsManager">
+              <option name="recentPaths"><list><option value="\(project)" /></list></option>
+            </component></application>
+            """
+        try fixture.write(Data(recent.utf8), at: metadata)
+        let options = try fixture.directory(base + "/LinkedIDE/options")
+        try FileManager.default.createSymbolicLink(atPath: options + "/recentProjects.xml",
+                                                   withDestinationPath: fixture.home + "/" + metadata)
+        try fixture.write(Data(("<!DOCTYPE application>" + recent).utf8),
+                          at: base + "/DTDIDE/options/recentProjects.xml")
+        XCTAssertTrue(discover().isEmpty)
+        XCTAssertTrue(gitCalls.isEmpty)
+    }
+
     func testCwdFromClaudeAndCodexHeads() throws {
         let claude = try repo("claude project")
         let codex = try repo("codex project")

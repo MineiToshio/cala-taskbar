@@ -14,19 +14,19 @@ extension WorktreeCleanupCore {
     static func scanMainProject(repoRoot: String) -> MainProjectScan {
         let root = realPath(repoRoot)
         var result = MainProjectScan(repoRoot: root, regenerable: [], otherIgnoredDirs: [], untrackedDirs: [])
-        guard !overlapsArchives(root) else { result.error = "Xcode Archives"; return result }
+        guard !overlapsArchives(root) else { result.error = tx("Xcode archives", "Archivos de Xcode"); return result }
         do {
             func read(_ args: [String]) throws -> String {
                 let r = WorktreeGit.runData(args, cwd: root)
                 guard r.status == 0, readWarning(r.err) == nil, let value = String(data: r.out, encoding: .utf8) else {
-                    throw WorktreeCleanupError(message: gitMessage(r.err, or: "No se pudo revisar la copia principal."))
+                    throw WorktreeCleanupError(message: tx("Could not check the main checkout.", "No se pudo revisar la copia principal."))
                 }
                 return value
             }
             let entries = RepoContext.parseList(try read(["worktree", "list", "--porcelain", "-z"]), nulSeparated: true)
             guard let main = entries.first, main.path == root, !main.bare,
                   try read(["rev-parse", "--show-toplevel"]) == root + "\n" else {
-                throw WorktreeCleanupError(message: "La carpeta no es la copia principal.")
+                throw WorktreeCleanupError(message: tx("This folder is not the main checkout.", "La carpeta no es la copia principal."))
             }
             let children = entries.dropFirst().compactMap { relative($0.path, to: root) }
             let tracked = Set(try read(["ls-files", "-z"]).split(separator: "\0").map(String.init))
@@ -51,7 +51,7 @@ extension WorktreeCleanupCore {
             result.otherIgnoredDirs = ignored.map { root + "/" + $0 }.filter { !safe.contains($0) }.sorted()
             result.untrackedDirs = untracked.sorted()
         } catch {
-            result.error = error.localizedDescription
+            result.error = (error as? WorktreeCleanupError)?.message ?? tx("Could not read the project.", "No se pudo leer el proyecto.")
         }
         return result
     }
@@ -59,7 +59,7 @@ extension WorktreeCleanupCore {
     static func emptyMainProject(
         repoRoot: String, planned: [WorktreeRegenerableDir], busyDirs: [String]?
     ) -> (emptied: [String], problems: [String]) {
-        guard let busyDirs else { return ([], ["No se pudo comprobar qué carpetas están en uso."]) }
+        guard let busyDirs else { return ([], [tx("Could not check which folders are in use.", "No se pudo comprobar qué carpetas están en uso.")]) }
         let busy = Set(busyDirs + busyDirs.map(realPath))
         let root = realPath(repoRoot)
         var emptied: [String] = [], problems: [String] = []
@@ -68,18 +68,18 @@ extension WorktreeCleanupCore {
             let current = scanMainProject(repoRoot: root)
             if let error = current.error { problems.append(error); break }
             guard let fresh = current.regenerable.first(where: { $0 == dir }) else {
-                problems.append("La carpeta cambió desde que se revisó: " + dir.path)
+                problems.append(tx("The folder changed since it was checked: ", "La carpeta cambió desde que se revisó: ") + dir.path)
                 continue
             }
             guard !busy.contains(where: { $0 == dir.path || $0.hasPrefix(dir.path + "/") }) else {
-                problems.append("Carpeta en uso: " + dir.path)
+                problems.append(tx("Folder in use: ", "Carpeta en uso: ") + dir.path)
                 continue
             }
             guard let staging = stagingRoot(worktree: root) else {
-                problems.append("No se pudo preparar el vaciado de " + dir.path)
+                problems.append(tx("Could not prepare to empty ", "No se pudo preparar el vaciado de ") + dir.path)
                 continue
             }
-            if let error = discard(fresh, worktree: root, stagingRoot: staging) { problems.append(dir.path + ": " + error) }
+            if let error = discard(fresh, worktree: root, stagingRoot: staging) { problems.append(dir.path + ": " + CleanupText.worktreeProblem(error)) }
             else { emptied.append(dir.path) }
         }
         return (emptied, problems)

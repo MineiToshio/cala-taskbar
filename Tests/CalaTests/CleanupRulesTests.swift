@@ -73,20 +73,106 @@ final class CleanupRulesTests: XCTestCase {
         XCTAssertEqual(CleanupText.lowDisk(.critical, lang: "es"), "Queda muy poco espacio en disco.")
     }
 
-    func testSpanishTextsAreNeutral() {
-        let translations = CleanupText.allCases.map { $0.text(lang: "es") }
-            + CleanupSourceID.allCases.map { CleanupText.sectionTitle($0, lang: "es") }
-        let dynamicTexts = [
-            CleanupText.recommendedSummary("2 GB", lang: "es"),
-            CleanupText.appCacheDetail(apps: 2, openApps: 1, lang: "es"),
-            CleanupText.closeApp("Safari", lang: "es"),
-            CleanupText.toolCacheTitle("npm", lang: "es"),
-            CleanupText.doneMessage(freed: 0, estimated: 2_000_000, trashed: 1, lang: "es")
-        ]
-        for text in translations + dynamicTexts {
+    func testOverlappingOffersCannotBothBeRecommended() {
+        var parent = row("parent")
+        parent.operation = .emptyContents(roots: ["/cache/store"], keep: [])
+        var child = row("child")
+        child.operation = .commands([])
+        child.measureRoots = ["/cache/store/packages"]
+        child.estimate = .init(bytes: 3_000_000, kind: .upTo)
+        var sibling = row("sibling")
+        sibling.operation = .removeItems(["/cache/store-other"])
+        XCTAssertEqual(CleanupRules.recommendedRows([parent, child, sibling]), ["parent", "sibling"])
+        XCTAssertEqual(CleanupRules.recommendedRows([parent, child, sibling], excluding: ["/cache/store/packages"]), ["sibling"])
+    }
+
+    func testSpanishTextsAreNeutral() throws {
+        let translations = try cleanupCopy().flatMap(\.pairs).map(\.spanish)
+        for text in translations + renderedCleanupCopy(lang: "es") {
             XCTAssertFalse(text.isEmpty)
-            XCTAssertNil(text.range(of: #"áis|éis|vosotros|vuestr|\blimpiar\b"#,
+            XCTAssertNil(text.range(of: #"\b\w+(áis|éis|ís)\b|\b(vosotros|vosotras|vuestr[oa]s?|limpiar)\b"#,
                                     options: [.regularExpression, .caseInsensitive]), text)
+        }
+    }
+
+    func testEnglishDoesNotShowKnownSpanishCopy() throws {
+        let files = try cleanupCopy()
+        let pairs = files.flatMap(\.pairs)
+        let spanish = Set(pairs.filter { $0.english != $0.spanish }.map(\.spanish))
+        let previous = appLanguageOverride
+        defer { appLanguageOverride = previous }
+        appLanguageOverride = "en"
+        for pair in pairs where pair.english != pair.spanish {
+            XCTAssertEqual(tx(pair.english, pair.spanish), pair.english)
+            XCTAssertEqual(calendarText(pair.english, pair.spanish), pair.english)
+            XCTAssertFalse(spanish.contains(pair.english), pair.english)
+        }
+        for text in renderedCleanupCopy(lang: "en") {
+            XCTAssertFalse(spanish.contains(text), text)
+        }
+        for file in files {
+            let leaks = spanish.intersection(file.unpaired)
+            XCTAssertTrue(leaks.isEmpty, "\(file.name): \(leaks.sorted())")
+            for text in file.unpaired where text != WorktreeCleanupCore.trashLockReason {
+                XCTAssertNil(text.range(of: #"[áéíóúñ¿¡]|^(No se |Se pudo |Se conserv|Cierra |Puedes )"#,
+                                        options: [.regularExpression, .caseInsensitive]), "\(file.name): \(text)")
+            }
+        }
+    }
+
+    private func renderedCleanupCopy(lang: String) -> [String] {
+        let previous = appLanguageOverride
+        defer { appLanguageOverride = previous }
+        appLanguageOverride = lang
+        return CleanupText.allCases.map { $0.text() }
+            + CleanupSourceID.allCases.map { CleanupText.sectionTitle($0) }
+            + [
+                CleanupText.recommendedSummary("2 GB"),
+                CleanupText.appCacheDetail(apps: 2, openApps: 1),
+                CleanupText.closeApp("Safari"),
+                CleanupText.toolCacheTitle("npm"),
+                CleanupText.doneMessage(freed: 0, estimated: 2_000_000, trashed: 1),
+                CleanupModel.confirmationTitle(copies: true, rows: true, trash: true, total: 2_000_000),
+                CleanupModel.confirmationTitle(copies: false, rows: false, trash: true, total: nil)
+            ]
+    }
+
+    /// Also audits messages behind error paths that are hard to trigger with fixtures.
+    private func cleanupCopy() throws -> [(name: String, pairs: [(english: String, spanish: String)], unpaired: Set<String>)] {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/Cala")
+        let sources = try fm.contentsOfDirectory(atPath: root.appendingPathComponent("CleanupSources").path)
+            .filter { $0.hasSuffix(".swift") }.map { "CleanupSources/" + $0 }
+        let files = sources + [
+            "Cleanup.swift", "CleanupRules.swift", "CleanupSource.swift", "CleanupFS.swift",
+            "CleanupEngine.swift", "CleanupBackups.swift", "WorktreeMainProject.swift", "WorktreeCleanupCore.swift"
+        ]
+        // Matches a quoted Swift string, including interpolation with nested calls or quoted text.
+        let quoted = #""(?:[^"\\\n]|\\\((?:[^()"\n]|\([^()\n]*\)|"(?:[^"\\]|\\.)*")*\)|\\.)*""#
+        let literal = try NSRegularExpression(pattern: quoted)
+        let call = #"\b(?:tx|calendarText)\("#
+        let tuple = #"|^\s*\(|\breturn \("#
+        let firstOfThree = "(?:" + quoted + #"|WorktreeCleanupCore\.tag(?:Git|File))\s*,\s*(?="# + quoted + #"\s*,)"#
+        let tail = #"\s*(?:"# + firstOfThree + ")?(" + quoted + #")\s*,\s*("# + quoted + ")"
+        return try files.map { file in
+            let usesTranslationTuples = file == "Cleanup.swift" || file == "CleanupRules.swift"
+            let pair = try NSRegularExpression(pattern: "(?m)(?:" + call + (usesTranslationTuples ? tuple : "") + ")" + tail)
+            let raw = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+            let source = raw.split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+            let sourceRange = NSRange(source.startIndex..., in: source)
+            func value(_ range: NSRange) -> String {
+                let string = (source as NSString).substring(with: range)
+                return String(string.dropFirst().dropLast())
+            }
+            let matches = pair.matches(in: source, range: sourceRange)
+            let covered = Set(matches.flatMap { [$0.range(at: 1), $0.range(at: 2)] })
+            let unpaired = literal.matches(in: source, range: sourceRange)
+                .filter { !covered.contains($0.range) }.map { value($0.range) }
+            let translations = matches.map { (english: value($0.range(at: 1)), spanish: value($0.range(at: 2))) }
+            XCTAssertFalse(translations.isEmpty, file)
+            return (file, translations, Set(unpaired))
         }
     }
 

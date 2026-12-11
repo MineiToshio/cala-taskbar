@@ -80,16 +80,16 @@ enum CleanupBackups {
 
     /// Git creates the branch atomically. Only a name collision retries with the next suffix.
     static func restoreAsBranch(_ b: CalaBackup) -> Result<String, WorktreeCleanupError> {
-        guard let (name, kind) = parseRef(b.ref, sha: b.sha, repo: b.repoRoot) else { return .failure(.init(message: "Referencia de copia inválida.")) }
+        guard let (name, kind) = parseRef(b.ref, sha: b.sha, repo: b.repoRoot) else { return .failure(.init(message: tx("Invalid backup reference.", "Referencia de copia inválida."))) }
         let current = WorktreeGit.run(["show-ref", "--verify", "--hash", b.ref], cwd: b.repoRoot)
         guard current.status == 0, current.out == b.sha + "\n" else {
-            return .failure(.init(message: "La copia guardada cambió. Vuelve a analizar."))
+            return .failure(.init(message: tx("The saved copy changed. Scan again.", "La copia guardada cambió. Vuelve a analizar.")))
         }
         var commit = b.sha
         if kind == .legacyChanges {
-            let r = WorktreeGit.run(["commit-tree", b.sha + "^{tree}", "-p", b.sha + "^1", "-m", "Cala: trabajo de " + name],
+            let r = WorktreeGit.run(["commit-tree", b.sha + "^{tree}", "-p", b.sha + "^1", "-m", tx("Cala: work from \(name)", "Cala: trabajo de \(name)")],
                                     cwd: b.repoRoot, extraEnv: WorktreeCleanupCore.backupIdentity)
-            guard r.status == 0 else { return .failure(.init(message: WorktreeCleanupCore.gitMessage(r.err, or: "No se pudo recuperar la copia."))) }
+            guard r.status == 0 else { return .failure(.init(message: tx("Could not restore the copy.", "No se pudo recuperar la copia."))) }
             commit = r.out.trimmingCharacters(in: .newlines)
         }
         let base = "cala/restaurado-" + name + "-" + b.sha.prefix(8)
@@ -99,7 +99,7 @@ enum CleanupBackups {
             let r = WorktreeGit.run(["branch", "--no-track", "--", branch, commit], cwd: b.repoRoot)
             if r.status == 0 { return .success(branch) }
             guard WorktreeGit.run(["show-ref", "--verify", "--quiet", "refs/heads/" + branch], cwd: b.repoRoot).status == 0 else {
-                return .failure(.init(message: WorktreeCleanupCore.gitMessage(r.err, or: "No se pudo crear la rama.")))
+                return .failure(.init(message: tx("Could not create the branch.", "No se pudo crear la rama.")))
             }
             number += 1
         }
@@ -108,7 +108,7 @@ enum CleanupBackups {
     static var beforePublish: ((String) -> Void)?
 
     static func restoreWorktree(_ b: CalaBackup, at path: String) -> Result<String, WorktreeCleanupError> {
-        let failure = WorktreeCleanupError(message: "Se necesita una ruta nueva para recuperar la copia.")
+        let failure = WorktreeCleanupError(message: tx("Choose a new location to restore the copy.", "Se necesita una ruta nueva para recuperar la copia."))
         let parent = (path as NSString).deletingLastPathComponent
         guard path.hasPrefix("/"), !path.utf8.contains(0), !WorktreeCleanupCore.pathExists(path),
               WorktreeCleanupCore.isRealDirectory(parent) else { return .failure(failure) }
@@ -122,29 +122,29 @@ enum CleanupBackups {
             let r = WorktreeGit.run(["-c", "worktree.useRelativePaths=false", "-c", "core.hooksPath=/dev/null",
                                      "worktree", "add", "--", checkout, branch], cwd: b.repoRoot)
             guard r.status == 0 else {
-                return .failure(.init(message: "La rama " + branch + " está guardada. " + WorktreeCleanupCore.gitMessage(r.err, or: "No se pudo abrir la copia.")))
+                return .failure(.init(message: tx("Could not open the copy. Branch \(branch) was saved.", "No se pudo abrir la copia. La rama \(branch) está guardada.")))
             }
             // Resolve the backlink while the checkout is private. Updating only the known admin file
             // after publication avoids reopening (or writing into) a replacement at the chosen path.
             let admin = WorktreeGit.run(["rev-parse", "--absolute-git-dir"], cwd: checkout)
             guard admin.status == 0, admin.out.hasPrefix("/"), admin.out.hasSuffix("\n") else {
-                return .failure(.init(message: "Se conservó la copia en " + checkout))
+                return .failure(.init(message: tx("The copy was kept at \(checkout).", "Se conservó la copia en \(checkout).")))
             }
             let backlink = URL(fileURLWithPath: String(admin.out.dropLast())).appendingPathComponent("gitdir")
             beforePublish?(path)
             guard renamex_np(checkout, path, UInt32(RENAME_EXCL)) == 0 else {
                 let cleanup = WorktreeGit.run(["worktree", "remove", "--", checkout], cwd: b.repoRoot)
-                if cleanup.status != 0 { return .failure(.init(message: "Se conservó la copia en " + checkout)) }
-                return .failure(.init(message: "El destino está ocupado. La rama " + branch + " está guardada."))
+                if cleanup.status != 0 { return .failure(.init(message: tx("The copy was kept at \(checkout).", "Se conservó la copia en \(checkout)."))) }
+                return .failure(.init(message: tx("The destination is in use. Branch \(branch) was saved.", "El destino está ocupado. La rama \(branch) está guardada.")))
             }
             do { try Data((WorktreeCleanupCore.realPath(parent) + "/" + (path as NSString).lastPathComponent + "/.git\n").utf8).write(to: backlink, options: .atomic) }
-            catch { return .failure(.init(message: "Se recuperó la copia en " + path + ", pero no se pudo actualizar su registro Git.")) }
+            catch { return .failure(.init(message: tx("The copy was restored at \(path), but its Git record could not be updated.", "Se recuperó la copia en \(path), pero no se pudo actualizar su registro de Git."))) }
             return .success(path)
-        } catch { return .failure(.init(message: error.localizedDescription)) }
+        } catch { return .failure(.init(message: tx("Could not restore the checkout.", "No se pudo restaurar la copia."))) }
     }
 
     static func putBack(_ r: WorktreeTrashRecord, fileExists: (String) -> Bool) -> String? {
-        let problem = "No se pudo devolver la copia. Comprueba la Papelera y su carpeta original."
+        let problem = tx("Could not put the copy back. Check the Trash and its original folder.", "No se pudo devolver la copia. Comprueba la Papelera y su carpeta original.")
         let r = WorktreeTrashLog.reconciled(r)
         guard let source = r.trashPath, source.hasPrefix("/"), r.path.hasPrefix("/"),
               !source.utf8.contains(0), !r.path.utf8.contains(0), fileExists(source),
