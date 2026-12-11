@@ -101,7 +101,82 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: existing, encoding: .utf8), "sample")
         let names = try FileManager.default.contentsOfDirectory(atPath: home + "/.Trash")
         let added = try XCTUnwrap(names.first { $0 != "saved" })
-        XCTAssertEqual(try String(contentsOfFile: home + "/.Trash/" + added, encoding: .utf8), "new")
+        XCTAssertEqual(try String(contentsOfFile: home + "/.Trash/" + added + "/saved", encoding: .utf8), "new")
+    }
+
+    func testTrashGroupPrevalidatesAndRollsBackWithoutSplittingConversation() throws {
+        let file = try write("history/chat.jsonl")
+        let companion = try directory("history/chat")
+        XCTAssertFalse(CleanupFS.moveToTrash([file, companion + "/missing"], context: context()).isEmpty)
+        XCTAssertTrue(exists(file))
+        var ctx = context()
+        ctx.isCancelled = { !self.exists(file) }
+        XCTAssertFalse(CleanupFS.moveToTrash([file, companion], context: ctx).isEmpty)
+        XCTAssertTrue(exists(file))
+        XCTAssertTrue(exists(companion))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home + "/.Trash"), [])
+    }
+
+    func testMeasurementReceiverFinishesBeforeItsGenerationIsInvalidated() {
+        let cache = CleanupMeasurementCache()
+        let engine = CleanupEngine(sources: [StubSource(id: .docker)], cache: cache)
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        let invalidating = DispatchSemaphore(value: 0), invalidated = DispatchSemaphore(value: 0)
+        let ctx = context(), offer = row(.docker, "images")
+        DispatchQueue.global().async {
+            engine.measureAll([offer], ctx) { _, _ in
+                entered.signal()
+                _ = resume.wait(timeout: .now() + 3)
+            }
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 3), .success)
+        DispatchQueue.global().async {
+            invalidating.signal()
+            cache.invalidate()
+            invalidated.signal()
+        }
+        XCTAssertEqual(invalidating.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(invalidated.wait(timeout: .now() + 0.1), .timedOut)
+        resume.signal()
+        XCTAssertEqual(invalidated.wait(timeout: .now() + 3), .success)
+    }
+
+    func testReopeningKeepsMeasurementsButRejectsOldGeneration() {
+        let count = Counter()
+        let source = StubSource(id: .docker, find: { _ in [self.row(.docker, "images")] }, size: { _, _ in
+            count.start()
+            count.end()
+            return .init(bytes: 12, kind: .reported)
+        })
+        let engine = CleanupEngine(sources: [source]), ctx = context()
+        var previous: [CleanupRow] = []
+        for _ in 0..<2 {
+            var current: [CleanupRow] = []
+            engine.discoverAll(ctx) { current = $0 }
+            engine.measureAll(current, ctx) { _, value in XCTAssertEqual(value?.bytes, 12) }
+            engine.measureAll(previous, ctx) { _, _ in XCTFail("A stale result reached the receiver") }
+            previous = current
+        }
+        XCTAssertEqual(count.calls, 1)
+    }
+
+    func testSupersededSelectionCancelsActiveWalker() {
+        let entered = expectation(description: "first walker entered"), stopped = expectation(description: "first walker stopped")
+        let next = expectation(description: "current result")
+        let estimator = CleanupSelectionEstimator { roots in
+            if roots == ["/first"] {
+                entered.fulfill()
+                let deadline = Date().addingTimeInterval(2)
+                while DiskEstimate.cancellation?() == false && Date() < deadline { Thread.sleep(forTimeInterval: 0.001) }
+                XCTAssertEqual(DiskEstimate.cancellation?(), true)
+                stopped.fulfill()
+            }
+            return 12
+        }
+        estimator.request(exactRoots: ["/first"], additive: 0) { _ in XCTFail("Old selection published") }
+        wait(for: [entered], timeout: 3)
+        estimator.request(exactRoots: ["/second"], additive: 0) { _ in next.fulfill() }
+        wait(for: [stopped, next], timeout: 3)
     }
 
     func testClaimedPathsDedupeAppCaches() throws {
@@ -244,9 +319,10 @@ final class CleanupEngineTests: XCTestCase {
         }
         let file = try write("cache/output")
         _ = try write(".git")
-        XCTAssertFalse(CleanupFS.isAcceptableRoot(home + "/cache", home: home))
-        XCTAssertFalse(CleanupFS.removeItems([file], context: context()).isEmpty)
-        XCTAssertTrue(exists(file))
+        XCTAssertTrue(CleanupFS.isAcceptableRoot(home + "/cache", home: home))
+        XCTAssertTrue(CleanupFS.removeItems([file], context: context()).isEmpty)
+        XCTAssertFalse(exists(file))
+        XCTAssertFalse(CleanupFS.removeItems([home + "/.git"], context: context()).isEmpty)
     }
 
     func testArchivesProtectsAncestorsAndContentsOnly() throws {

@@ -14,9 +14,12 @@ import Foundation
 /// - Without the APFS attributes (other file systems) the allocated size is used.
 /// Symlinks are never followed; unreadable entries are skipped.
 enum DiskEstimate {
+    static let cancellationState = TaskLocal<(() -> Bool)?>(wrappedValue: nil)
+    static var cancellation: (() -> Bool)? { cancellationState.get() }
+
     /// Bytes freed if every path in `roots` (files or directories) were deleted together.
     static func reclaimable(roots: [String]) -> Int64 {
-        reclaimable(roots: roots, excluding: [], isCancelled: { false })
+        reclaimable(roots: roots, excluding: [], isCancelled: { cancellation?() ?? false })
     }
 
     /// Skips excluded paths and returns zero when the walk is cancelled.
@@ -59,9 +62,34 @@ enum DiskEstimate {
         var refCount: UInt32
     }
 
+    private struct DirectoryEntry: Hashable {
+        let parent: InodeKey
+        let name: Data
+
+        init?(_ path: String) {
+            let parentPath = (path as NSString).deletingLastPathComponent
+            var parentInfo = stat()
+            guard stat(parentPath, &parentInfo) == 0 else { return nil }
+            parent = InodeKey(dev: parentInfo.st_dev, ino: UInt64(parentInfo.st_ino))
+            // ATTR_CMN_NAME returns the stored spelling for this link, even if the caller used
+            // another case or Unicode spelling to reach it on a case-insensitive volume.
+            var attrs = attrlist()
+            attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+            attrs.commonattr = attrgroup_t(ATTR_CMN_NAME)
+            var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN) + 16)
+            let length = buffer.count
+            guard getattrlist(path, &attrs, &buffer, length, UInt32(FSOPT_NOFOLLOW)) == 0 else { return nil }
+            let ref = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: attrreference_t.self) }
+            let start = 4 + Int(ref.attr_dataoffset)
+            let end = start + Int(ref.attr_length)
+            guard start >= 12, end > start + 1, end <= length, buffer[end - 1] == 0 else { return nil }
+            name = Data(buffer[start..<(end - 1)])
+        }
+    }
+
     private struct LinkTally {
         var nlink: Int
-        var paths: Set<String>
+        var paths: Set<DirectoryEntry>
         var path: String
         var allocated: Int64
     }
@@ -149,7 +177,9 @@ enum DiskEstimate {
             let allocated = Int64(st.st_blocks) * 512
             if st.st_nlink > 1 {
                 var tally = links[key] ?? LinkTally(nlink: Int(st.st_nlink), paths: [], path: path, allocated: allocated)
-                tally.paths.insert(DiskEstimate.pathKey(path))
+                guard let entry = DirectoryEntry(path) else { return }
+                tally.paths.insert(entry)
+                tally.nlink = max(tally.nlink, Int(st.st_nlink))
                 links[key] = tally
                 return
             }

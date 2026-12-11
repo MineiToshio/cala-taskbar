@@ -77,6 +77,7 @@ struct CleanupRow: Identifiable, Equatable {
         let claimed: [String]
     }
     var discovery: Discovery? = nil
+    var identities: [String: CleanupFS.Identity] = [:]
 
     /// Allows unblocked actions while measuring or when they meet the minimum size.
     var isSelectable: Bool {
@@ -120,7 +121,8 @@ struct CleanupContext {
     let busyPaths: () -> [String]?
     let projects: [DiscoveredProject]
     var now: Date
-    let isCancelled: () -> Bool
+    var isCancelled: () -> Bool
+    var approvedEntries: [String: CleanupFS.Identity]?
     let sameVolumeAsHome: (String) -> Bool
     /// Paths already offered by earlier sources in the discovery order.
     var claimed: [String] = []

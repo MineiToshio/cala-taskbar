@@ -20,10 +20,10 @@ final class AppCacheSourceTests: XCTestCase {
         for row in source.discover(ctx) where row.isSelectable {
             XCTAssertTrue(source.perform(row, ctx).done)
         }
-        for path in [token, stored, conversation, offline, alternate, rootFile] {
+        for path in [token, stored, conversation, offline, alternate, rootFile, cache, ordinary] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: path), path)
         }
-        for path in [cache, ordinary, ordinaryPage] { XCTAssertFalse(FileManager.default.fileExists(atPath: path)) }
+        for path in [ordinaryPage] { XCTAssertFalse(FileManager.default.fileExists(atPath: path)) }
     }
 
     func testConfiguredCredentialHomeThroughAliasBlocksBrowserAndGenericAncestors() throws {
@@ -51,11 +51,10 @@ final class AppCacheSourceTests: XCTestCase {
 
         XCTAssertEqual(row.paths, [closed])
         XCTAssertEqual(row.measureRoots, [closed])
-        XCTAssertEqual(row.safety, .safe)
-        XCTAssertTrue(row.recognized)
+        XCTAssertEqual(row.safety, .showOnly)
+        XCTAssertFalse(row.recognized)
         XCTAssertFalse(row.isRecommended)
-        XCTAssertEqual(row.detail, calendarText("1 apps · 2 skipped because they are open.",
-                                                "1 apps · 2 omitidas porque están abiertas"))
+        XCTAssertEqual(row.operation, .none)
     }
 
     func testRunningMatchByNameCaseInsensitive() throws {
@@ -78,33 +77,32 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertEqual(AppCacheSource().discover(ctx).map(\.paths), [[toolData]])
     }
 
-    func testPerformRereadsRunningApps() throws {
-        let fixture = try CacheSourceFixture()
-        let opened = try fixture.file("Library/Caches/org.example.Opened/content")
-        let closed = try fixture.file("Library/Caches/org.example.Closed/content")
-        let source = AppCacheSource(emptyContents: fixture.emptyContents)
-        let row = try XCTUnwrap(source.discover(fixture.context()).first)
-        let newCache = try fixture.file("Library/Caches/org.example.New/content")
-        let fresh = fixture.context(runningApps: [.init(bundleID: "org.example.Opened", name: nil, executableName: nil)])
-
-        XCTAssertTrue(source.perform(row, fresh).done)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: opened))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: newCache))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: closed))
+    func testUnknownAppsAreSeparateAndPreserveHistoryAndEnvironments() throws {
+        let f = try CacheSourceFixture()
+        let names = ["JetBrains/IDE/LocalHistory/changes", "pypoetry/virtualenvs/project/bin/python",
+                     "CloudKit/records", "renamed-models/token", "ordinary/data"]
+        for name in names { try f.file("Library/Caches/" + name) }
+        let ctx = f.context(), source = AppCacheSource()
+        let rows = source.discover(ctx)
+        XCTAssertEqual(rows.count, names.count)
+        for row in rows {
+            XCTAssertFalse(row.recognized)
+            XCTAssertFalse(row.isSelectable)
+            XCTAssertEqual(row.paths.count, 1)
+            XCTAssertFalse(source.perform(row, ctx).done)
+        }
+        for name in names { XCTAssertTrue(FileManager.default.fileExists(atPath: f.home + "/Library/Caches/" + name)) }
     }
 
-    func testEmptiesContentsKeepsFolder() throws {
-        let fixture = try CacheSourceFixture()
-        let cache = try fixture.directory("Library/Caches/org.example.Closed")
-        let contents = try fixture.file("Library/Caches/org.example.Closed/child/content")
-        let source = AppCacheSource(emptyContents: fixture.emptyContents)
-        let ctx = fixture.context()
-        let row = try XCTUnwrap(source.discover(ctx).first)
-
-        XCTAssertEqual(row.operation, .emptyContents(roots: [cache], keep: []))
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache), [])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: contents))
+    func testFirefoxVariantsBlockSharedProfile() throws {
+        let f = try CacheSourceFixture()
+        try f.file("Library/Caches/Firefox/Profiles/shared/cache2/entry")
+        let source = AppCacheSource(), approved = try XCTUnwrap(source.discover(f.context()).first)
+        for id in ["org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly", "org.mozilla.firefox.Custom"] {
+            let ctx = f.context(runningApps: [.init(bundleID: id, name: nil, executableName: nil)])
+            XCTAssertFalse(try XCTUnwrap(source.discover(ctx).first).isSelectable, id)
+            XCTAssertFalse(source.perform(approved, ctx).done)
+        }
     }
 
     func testBrowserBlockedWhileRunning() throws {
@@ -160,16 +158,17 @@ final class AppCacheSourceTests: XCTestCase {
                 }
                 try fixture.directory(root + "/Without Preferences/Cache")
             }
-            expected["browsers:" + browser.id] = paths
+            expected["browsers:" + browser.id] = [paths[0]]
+            if paths.count > 1 { expected["browsers:support:" + browser.id] = Array(paths.dropFirst()) }
         }
         let rows = AppCacheSource().discover(fixture.context())
 
-        XCTAssertEqual(rows.count, catalog.count)
+        XCTAssertEqual(rows.count, expected.count)
         for row in rows {
             XCTAssertEqual(row.source, .browsers)
             XCTAssertEqual(row.paths, expected[row.id])
             XCTAssertEqual(row.measureRoots, row.paths)
-            XCTAssertEqual(row.operation, .emptyContents(roots: row.paths, keep: []))
+            XCTAssertEqual(row.operation, row.id.hasPrefix("browsers:support:") ? .none : .emptyContents(roots: row.paths, keep: []))
         }
     }
 

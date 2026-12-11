@@ -53,6 +53,21 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(Set(moved), Set(paths))
     }
 
+    func testCompanionWithUnverifiableTreeKeepsTranscriptAtOriginalPath() throws {
+        let name = ".claude/projects/project/old"
+        let age = -CleanupLimits.oldConversations - 10
+        let transcript = try transcript(name, age: age)
+        let folder = try fixture.directory(name)
+        try fixture.date(name, fixture.now.addingTimeInterval(age))
+        let source = AgentHistorySource(), ctx = fixture.context()
+        let row = try XCTUnwrap(source.oldConversationsAction(ctx))
+        try fixture.write(Data("gitdir: elsewhere".utf8), at: name + "/.git")
+        try fixture.date(name + "/.git", fixture.now.addingTimeInterval(age))
+        try fixture.date(name, fixture.now.addingTimeInterval(age))
+        XCTAssertFalse(source.perform(row, ctx).done)
+        for path in [transcript, folder] { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
+    }
+
     func testHistoryNeverRecommended() throws {
         let claude = try fixture.directory("custom-claude/projects")
         let codex = try fixture.directory("custom-codex/sessions")

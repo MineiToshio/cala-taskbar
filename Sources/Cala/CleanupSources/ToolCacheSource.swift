@@ -27,7 +27,25 @@ struct ToolCacheSource: CleanupSource {
         }
         queue.waitUntilAllOperationsAreFinished()
         guard !ctx.isCancelled() else { return [] }
-        return checkBusyPaths(in: results.orderedRows(), ctx)
+        var claimed = ctx.claimed
+        return checkBusyPaths(in: results.orderedRows().map { validated($0, ctx) }, ctx).map { offer in
+            var row = offer
+            if row.isSelectable {
+                if row.measureRoots.contains(where: { CacheSourceSupport.overlaps($0, any: claimed) }) {
+                    row.safety = .showOnly
+                    row.operation = .none
+                    row.autoMarkable = false
+                } else {
+                    claimed += row.measureRoots
+                }
+            }
+            return row
+        }
+    }
+
+    private func validated(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
+        guard let cache = Cache(rowID: row.id), cache != .maven else { return row }
+        return CacheSourceSupport.validated(row, layout: cache.rawValue, ctx: ctx)
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -56,7 +74,7 @@ struct ToolCacheSource: CleanupSource {
             return .init(rowID: row.id, done: false)
         }
         if cache == .maven { return performMaven(row, ctx) }
-        let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }
+        let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }.map { validated($0, ctx) }
         if cache == .pnpm {
             // Some versions append a version to --store-dir. Check the same executable and flags before lsof.
             guard let store = rediscovered.first, store.paths == row.paths,
@@ -69,7 +87,7 @@ struct ToolCacheSource: CleanupSource {
         guard let current = checkBusyPaths(in: rediscovered, ctx).first, !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false, problems: ["La caché ya no está disponible."])
         }
-        guard current.isSelectable, current.safety == row.safety, current.paths == row.paths,
+        guard current.isSelectable, row.identities == current.identities, current.safety == row.safety, current.paths == row.paths,
               Self.sameAction(row.operation, current.operation) else {
             return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? "La caché cambió. Vuelve a buscarla."])
         }
@@ -78,7 +96,9 @@ struct ToolCacheSource: CleanupSource {
         case let .emptyContents(roots, keep):
             guard case let .emptyContents(_, approvedKeep) = row.operation else { return .init(rowID: row.id, done: false) }
             let exclusions = Set(approvedKeep + keep + row.measureExcluding + current.measureExcluding)
-            let problems = emptyContents(roots, exclusions.sorted(), ctx)
+            var context = ctx
+            context.approvedEntries = row.identities
+            let problems = emptyContents(roots, exclusions.sorted(), context)
             return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
         case let .commands(commands):
             for command in commands {
@@ -290,7 +310,7 @@ struct ToolCacheSource: CleanupSource {
             .compactMap(Self.absolutePath)
         guard !protected.contains(where: { Self.contains(cache.path, $0) || Self.contains($0, cache.path) }) else { return nil }
         let archives = ctx.home + "/Library/Developer/Xcode/Archives"
-        let acceptable = isAcceptableRoot(cache.path, ctx.home)
+        let acceptable = isAcceptableRoot(cache.path, ctx.home) && !CacheSourceSupport.isConfigurationPath(cache.path, ctx)
         guard acceptable, cache.sameVolume, !Self.contains(cache.path, archives), !Self.contains(archives, cache.path),
               !ctx.projects.contains(where: { Self.contains($0.repoRoot, cache.path) || Self.contains(cache.path, $0.repoRoot) }),
               let files = MavenArtifact.inventory(cache.path, ctx) else {
@@ -307,6 +327,7 @@ struct ToolCacheSource: CleanupSource {
         }
         let paths = files.map(\.path)
         var offer = row(.maven, [cache], operation: .removeItems(paths), safety: .review, autoMarkable: false)
+        offer.identities = Dictionary(uniqueKeysWithValues: files.map { ($0.path, CleanupFS.Identity($0.info)) })
         offer.measureRoots = paths
         offer.warning = "Puede eliminar paquetes que instalaste localmente con mvn install."
         return (offer, files)
@@ -314,12 +335,12 @@ struct ToolCacheSource: CleanupSource {
 
     private func performMaven(_ approved: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
         guard let busy = ctx.busyPaths(), let current = mavenOffer(ctx), current.row.isSelectable,
-              current.row.safety == approved.safety, current.row.paths == approved.paths, current.row.operation == approved.operation,
+              current.row.identities == approved.identities, current.row.safety == approved.safety, current.row.paths == approved.paths, current.row.operation == approved.operation,
               let root = current.row.paths.first, !busy.contains(where: { Self.contains(root, $0) }) else {
             return .init(rowID: approved.id, done: false, problems: ["El repositorio de Maven cambió o está en uso."])
         }
         for file in current.files {
-            guard !ctx.isCancelled(), file.removeIfUnchanged() else {
+            guard !ctx.isCancelled(), file.removeIfUnchanged(home: ctx.home) else {
                 return .init(rowID: approved.id, done: false, problems: ["No se pudo borrar el archivo de Maven: " + file.path])
             }
         }
@@ -338,7 +359,13 @@ struct ToolCacheSource: CleanupSource {
         environment: [String: String] = [:]
     ) -> CleanupRow {
         let command = Self.command(executable, arguments, timeout: timeout, environment: environment)
-        return row(cache, [root], operation: .commands([command]), safety: .safe, autoMarkable: autoMarkable)
+        var offer = row(cache, [root], operation: .commands([command]), safety: cache == .brew ? .review : .safe,
+                        autoMarkable: autoMarkable && cache != .brew)
+        if cache == .brew {
+            offer.detail = calendarText("Removes cached downloads and old installed versions of packages.",
+                                        "Quita las descargas en caché y las versiones antiguas instaladas de los paquetes.")
+        }
+        return offer
     }
 
     private func directRow(_ cache: Cache, _ roots: [Root], safety: CleanupSafety = .safe) -> CleanupRow {
@@ -362,7 +389,7 @@ struct ToolCacheSource: CleanupSource {
         func needsUsageCheck(_ row: CleanupRow) -> Bool {
             switch row.operation {
             case .emptyContents, .removeItems: return true
-            case .commands: return row.id == Cache.pnpm.rowID
+            case .commands: return true
             default: return false
             }
         }
@@ -375,7 +402,7 @@ struct ToolCacheSource: CleanupSource {
                 row.blockedReason = "No se pudo comprobar si la caché está en uso."
                 return row
             }
-            if [Cache.gradle.rowID, Cache.pnpm.rowID, Cache.maven.rowID].contains(row.id), busy.contains(where: { Self.contains(root, $0) }) {
+            if row.id != Cache.npx.rowID, busy.contains(where: { path in row.paths.contains { Self.contains($0, path) } }) {
                 row.blockedReason = "La caché está en uso."
             } else if row.id == Cache.npx.rowID {
                 let active = busy.filter { Self.contains(root, $0) }
@@ -515,7 +542,7 @@ private struct MavenArtifact {
     static func inventory(_ root: String, _ ctx: CleanupContext) -> [MavenArtifact]? {
         let components = root.split(separator: "/").map(String.init)
         guard !components.contains(where: { $0.lowercased() == ".git" || $0.lowercased().hasSuffix(".xcarchive") }),
-              outsideCheckout(root) else { return nil }
+              outsideCheckout(root, home: ctx.home) else { return nil }
         let fd = WorktreeCleanupCore.openNoFollow("/", components[...])
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -525,10 +552,10 @@ private struct MavenArtifact {
         return files.sorted { $0.path < $1.path }
     }
 
-    private static func outsideCheckout(_ path: String) -> Bool {
+    private static func outsideCheckout(_ path: String, home: String) -> Bool {
         var directory = path
         var info = stat()
-        while !directory.isEmpty {
+        while !directory.isEmpty, directory != home {
             guard lstat(directory + "/.git", &info) == -1, errno == ENOENT else { return false }
             guard let slash = directory.lastIndex(of: "/") else { return false }
             directory = String(directory[..<slash])
@@ -556,7 +583,7 @@ private struct MavenArtifact {
             }
             guard let name else { return false }
             if name == "." || name == ".." { continue }
-            guard validComponent(name) else { return false }
+            guard validComponent(name), !CleanupFS.protectedCacheName(name) else { return false }
             var info = stat()
             guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == device else { return false }
             switch info.st_mode & S_IFMT {
@@ -605,17 +632,17 @@ private struct MavenArtifact {
         return stem == coordinate || (stem.hasPrefix(coordinate + "-") && stem.count > coordinate.count + 1)
     }
 
-    func removeIfUnchanged() -> Bool {
+    func removeIfUnchanged(home: String) -> Bool {
         let url = URL(fileURLWithPath: path)
         let parent = url.deletingLastPathComponent().path
-        guard Self.outsideCheckout(parent) else { return false }
+        guard Self.outsideCheckout(parent, home: home) else { return false }
         let fd = WorktreeCleanupCore.openNoFollow("/", parent.split(separator: "/").map(String.init)[...])
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var current = stat()
         let name = url.lastPathComponent
         guard fstatat(fd, name, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_mode & S_IFMT == S_IFREG,
-              current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+              CleanupFS.Identity(current) == CleanupFS.Identity(info),
               current.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
               current.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else { return false }
         // No recursive operation: even a last-instant directory replacement cannot have its contents removed.

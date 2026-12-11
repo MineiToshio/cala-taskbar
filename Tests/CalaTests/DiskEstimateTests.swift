@@ -117,6 +117,15 @@ final class DiskEstimateTests: XCTestCase {
         assertNear(DiskEstimate.reclaimable(roots: [r1, r1 + "/f.bin"]), 0)
     }
 
+    func testCaseAliasDoesNotPretendToSelectSurvivingHardLink() throws {
+        let root = try dir("links")
+        let file = root + "/Data.bin", alias = root + "/data.bin", other = root + "/other.bin"
+        try writeFile(file, size: fileSize)
+        XCTAssertEqual(link(file, other), 0)
+        XCTAssertEqual(DiskEstimate.reclaimable(roots: [file, alias]), 0)
+        XCTAssertEqual(DiskEstimate.reclaimable(roots: [file, other]), allocated(file))
+    }
+
     func testPartialCloneCountsPrivateSize() throws {
         let outside = try dir("src")
         let root = try dir("partial")

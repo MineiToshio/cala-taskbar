@@ -17,6 +17,7 @@ final class CleanupMeasurementCache {
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     private var revision = UUID()
+    private let delivery = NSRecursiveLock()
 
     let selectionEstimator: CleanupSelectionEstimator
     private let additionalEstimators: [CleanupSelectionEstimator]
@@ -33,12 +34,22 @@ final class CleanupMeasurementCache {
         store(.init(bytes: v, kind: .exact), for: key)
     }
 
-    func invalidate() { _ = startGeneration() }
+    func invalidate() { _ = startGeneration(clearMeasurements: true) }
 
-    fileprivate func startGeneration() -> (previous: UUID, current: UUID) {
+    /// Serialize the receiver's publication with invalidation. Callbacks run outside the
+    /// cache lock so reading a measurement or starting another pass remains possible.
+    fileprivate func deliver(_ pass: UUID, _ body: () -> Void) {
+        delivery.lock()
+        defer { delivery.unlock() }
+        if isCurrent(pass) { body() }
+    }
+
+    fileprivate func startGeneration(clearMeasurements: Bool = false) -> (previous: UUID, current: UUID) {
+        delivery.lock()
+        defer { delivery.unlock() }
         lock.lock()
         defer { lock.unlock() }
-        entries.removeAll()
+        if clearMeasurements { entries.removeAll() }
         let previous = revision
         revision = UUID()
         selectionEstimator.invalidate(discovery: revision)
@@ -96,9 +107,11 @@ final class CleanupEngine {
     func discoverAll(_ ctx: CleanupContext, onRows: ([CleanupRow]) -> Void) {
         let pass = cache.startGeneration().current
         var context = ctx
+        context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
         var rows: [CleanupRow] = []
         var claimed = Set(ctx.claimed)
         var rowIDs = Set<String>()
+        var actionableRoots = ctx.claimed
 
         for category in CleanupSourceID.allCases where category != .worktrees {
             guard !context.isCancelled(), cache.isCurrent(pass) else { return }
@@ -121,7 +134,18 @@ final class CleanupEngine {
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
                 guard !added.isEmpty else { continue }
                 let discovery = CleanupRow.Discovery(generation: pass, home: ctx.home, claimed: context.claimed)
-                for index in added.indices { added[index].discovery = discovery }
+                for index in added.indices {
+                    added[index].discovery = discovery
+                    guard added[index].isSelectable else { continue }
+                    let roots = added[index].measureRoots
+                    if roots.contains(where: { CacheSourceSupport.overlaps($0, any: actionableRoots) }) {
+                        added[index].safety = .showOnly
+                        added[index].autoMarkable = false
+                        added[index].operation = .none
+                    } else {
+                        actionableRoots += roots
+                    }
+                }
                 for row in added {
                     for path in row.paths + row.measureRoots where claimed.insert(path).inserted {
                         context.claimed.append(path)
@@ -129,10 +153,10 @@ final class CleanupEngine {
                 }
                 rows.append(contentsOf: added)
                 guard cache.isCurrent(pass) else { return }
-                onRows(rows)
+                cache.deliver(pass) { onRows(rows) }
             }
         }
-        if cache.isCurrent(pass), !context.isCancelled(), rows.isEmpty { onRows([]) }
+        if !context.isCancelled(), rows.isEmpty { cache.deliver(pass) { onRows([]) } }
     }
 
     /// Reports completed estimates through serialized callbacks on the measurement workers.
@@ -155,9 +179,7 @@ final class CleanupEngine {
             while !ctx.isCancelled(), cache.isCurrent(pass), let row = nextRow() {
                 if let discovery = row.discovery, discovery.generation != pass || discovery.home != ctx.home { continue }
                 let estimate = measure(row, ctx, during: pass)
-                lock.lock()
-                if !ctx.isCancelled(), cache.isCurrent(pass) { onRow(row.id, estimate) }
-                lock.unlock()
+                cache.deliver(pass) { if !ctx.isCancelled() { onRow(row.id, estimate) } }
             }
         }
     }
@@ -173,7 +195,8 @@ final class CleanupEngine {
         defer { measureSlots.signal() }
         guard !ctx.isCancelled(), cache.isCurrent(pass) else { return nil }
         if let estimate = cache.estimate(for: key) { return estimate }
-        let context = self.context(for: row, in: ctx)
+        var context = self.context(for: row, in: ctx)
+        context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
         guard let estimate = source.measure(row, context), !ctx.isCancelled() else { return nil }
         cache.store(estimate, for: key, during: pass)
         return estimate
@@ -181,7 +204,7 @@ final class CleanupEngine {
 
     func perform(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRunResult] {
         performLock.lock()
-        let approvedPass = cache.startGeneration().previous
+        let approvedPass = cache.startGeneration(clearMeasurements: true).previous
         defer {
             cache.invalidate()
             performLock.unlock()
@@ -257,7 +280,7 @@ final class CleanupSelectionEstimator {
     init(measure: @escaping ([String]) -> Int64 = DiskEstimate.reclaimable(roots:)) {
         self.measure = { roots in
             if roots.allSatisfy({ $0.excluding.isEmpty }) { return measure(roots.map(\.path)) }
-            return DiskEstimate.reclaimable(selection: roots, isCancelled: { false })
+            return DiskEstimate.reclaimable(selection: roots, isCancelled: { DiskEstimate.cancellation?() ?? false })
         }
     }
 
@@ -292,7 +315,9 @@ final class CleanupSelectionEstimator {
         pending?.cancel()
         let task = DispatchWorkItem { [weak self] in
             guard let self, self.isCurrent(request) else { return }
-            let exact = self.cached(roots) ?? (roots.isEmpty ? 0 : self.measure(roots))
+            let exact = DiskEstimate.cancellationState.withValue({ !self.isCurrent(request) }) {
+                self.cached(roots) ?? (roots.isEmpty ? 0 : self.measure(roots))
+            }
             self.lock.lock()
             if self.generation == request { self.memo[roots] = exact }
             self.lock.unlock()
