@@ -65,6 +65,7 @@ struct CleanupRow: Identifiable, Equatable {
     var cacheOwner: String? = nil
     /// A visible reason why the offer cannot be selected.
     var blockedReason: String? = nil
+    var projectName: String? = nil
     var lastUsed: Date? = nil
     /// Nil while measurement is pending.
     var estimate: CleanupEstimate? = nil

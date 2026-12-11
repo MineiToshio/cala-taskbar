@@ -2038,6 +2038,43 @@ extension WorktreeCleanupCoreTests {
         XCTAssertNotNil(WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo + "/.work-copies/child").error)
     }
 
+    func testTrashClassifierRequiresCleanMarkersAndRejectsNestedGit() throws {
+        let sb = try WTSandbox()
+        try sb.write(".gitignore", "node_modules/\napps/*/.next/\n/target/\n/.venv/\n/build/\n/vendor/bundle/\n")
+        try sb.write("package.json", "{}\n")
+        try sb.write("package-lock.json", "{}\n")
+        try sb.write("apps/client/package.json", "{}\n")
+        try sb.write("Cargo.toml", "[package]\n")
+        try sb.write("pyproject.toml", "[project]\n")
+        try sb.write("Gemfile", "source 'https://example.invalid'\n")
+        try sb.commit("manifests")
+        for directory in ["node_modules", "apps/client/.next", "target", ".venv", "build", "vendor/bundle"] {
+            try sb.write(directory + "/data", "download\n")
+        }
+        try sb.write("node_modules/package/.git", "gitdir: somewhere\n")
+        func folders() -> [String] {
+            WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false })
+                .compactMap { WorktreeCleanupCore.relative($0.path, to: sb.repo) }
+        }
+        XCTAssertEqual(folders(), ["apps/client/.next", "target", "vendor/bundle"])
+        try sb.write(".venv/pyvenv.cfg", "home = /example\n")
+        try FileManager.default.removeItem(atPath: sb.repo + "/node_modules/package/.git")
+        XCTAssertEqual(folders(), [".venv", "apps/client/.next", "node_modules", "target", "vendor/bundle"])
+        try sb.git(["update-index", "--assume-unchanged", "package-lock.json"])
+        try sb.write("package-lock.json", "{\"local\":true}\n")
+        XCTAssertEqual(folders(), [".venv", "apps/client/.next", "target", "vendor/bundle"])
+        XCTAssertTrue(WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo).regenerable.isEmpty)
+    }
+
+    func testTrashClassifierPreservesForcedTrackedFilesUnderIgnoredFolder() throws {
+        let sb = try WTSandbox()
+        try sb.write("package.json", "{}\n")
+        try sb.write("node_modules/local", "tracked\n")
+        try sb.git(["add", "-f", "node_modules/local"])
+        try sb.commit("track a file under the ignore rule")
+        XCTAssertTrue(WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false }).isEmpty)
+    }
+
     func testMainEmptyRefusesChangedAndBusyAndPreservesCode() throws {
         let sb = try WTSandbox()
         try sb.write(".git/info/exclude", ".build/\n")

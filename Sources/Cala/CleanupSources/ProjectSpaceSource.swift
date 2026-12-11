@@ -1,182 +1,137 @@
 import Foundation
 
-/// Offers regenerable data from main checkouts and shows the largest remaining folders.
+/// Offers one reversible cleanup action per project with verified dependency folders.
 struct ProjectSpaceSource: CleanupSource {
     let id: CleanupSourceID = .projects
-
-    private let scan: (String) -> MainProjectScan
-    private let empty: (String, [WorktreeRegenerableDir], [String]?) -> (emptied: [String], problems: [String])
-    private let bytes: ([String], [String], () -> Bool) -> Int64
-
-    init(scan: @escaping (String) -> MainProjectScan = WorktreeCleanupCore.scanMainProject,
-         empty: @escaping (String, [WorktreeRegenerableDir], [String]?) -> (emptied: [String], problems: [String]) = WorktreeCleanupCore.emptyMainProject,
-         measure: @escaping ([String], [String], () -> Bool) -> Int64 = CleanupMeasure.exact) {
-        self.scan = scan
-        self.empty = empty
-        bytes = measure
-    }
-
-    private struct ScannedProject {
-        let project: DiscoveredProject
-        let scan: MainProjectScan
-        let regenerable: [WorktreeRegenerableDir]
-    }
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard !ctx.projects.isEmpty, !ctx.isCancelled() else { return [] }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
-        let claimed = (ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx)).map(WorktreeCleanupCore.realPath)
+        let claimed = protectedPaths(ctx)
         let busy = ctx.busyPaths()?.map(WorktreeCleanupCore.realPath)
-        let projects = parallelMap(Array(ctx.projects.prefix(CleanupLimits.maxProjects)), ctx.isCancelled) { project -> ScannedProject? in
-            guard let directory = paths.directory(project.repoRoot), directory.path == project.repoRoot else { return nil }
-            var result = scan(project.repoRoot)
-            guard result.repoRoot == project.repoRoot else { return nil }
-            let regenerable = result.error == nil ? result.regenerable.filter {
-                safeDirectory($0.path, in: result.repoRoot, paths: paths)
-            } : []
-            let cutoff = ctx.now.addingTimeInterval(-CleanupLimits.projectQuiet)
-            if !regenerable.isEmpty, let activity = result.lastActivity, activity < cutoff,
-               (project.lastOpened ?? .distantPast) < cutoff {
-                let newest = CleanupDiscoveryPaths.newestModification(
-                    in: directory.path, cutoff: cutoff, excluding: Set(regenerable.map(\.path)), isCancelled: ctx.isCancelled
-                )
-                result.lastActivity = newest.map { max(activity, $0) }
+        let rows = parallelMap(ctx.projects, ctx.isCancelled) { project -> CleanupRow? in
+            let root = project.repoRoot
+            guard paths.directory(root)?.path == root, ctx.sameVolumeAsHome(root) else { return nil }
+            let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, isCancelled: ctx.isCancelled)
+            var identities: [String: CleanupFS.Identity] = [:]
+            let roots = dirs.compactMap { dir -> String? in
+                guard eligible(dir.path, in: root, paths: paths, claimed: claimed, ctx: ctx),
+                      let identity = CleanupFS.Identity.read(dir.path), identity.type == S_IFDIR,
+                      WorktreeDirectoryID.read(dir.path) == dir.identity else { return nil }
+                identities[dir.path] = identity
+                return dir.path
             }
-            return .init(project: project, scan: result, regenerable: regenerable)
-        }
-        guard !ctx.isCancelled() else { return [] }
-        let rows = projects.compactMap { projectRow($0, claimed: claimed, busy: busy, ctx: ctx) }
-        let big = largeFolders(projects, paths: paths, claimed: claimed, ctx: ctx)
-        return ctx.isCancelled() ? [] : rows + big
-    }
-
-    private func projectRow(_ project: ScannedProject, claimed: [String], busy: [String]?,
-                            ctx: CleanupContext) -> CleanupRow? {
-        let root = project.scan.repoRoot
-        let title = URL(fileURLWithPath: root).lastPathComponent
-        let lastUsed = [project.scan.lastActivity, project.project.lastOpened].compactMap { $0 }.max()
-        if let error = project.scan.error {
+            guard !roots.isEmpty, !ctx.isCancelled() else { return nil }
+            let bytes = CleanupMeasure.exact(roots, excluding: [], isCancelled: ctx.isCancelled)
+            guard bytes >= CleanupLimits.minimumOffer, !ctx.isCancelled() else { return nil }
+            let commit = WorktreeCleanupCore.recentActivity(wt: root, admin: nil).commit
+            let modified = ([root] + roots).compactMap { WorktreeCleanupCore.modificationTime($0) }
+                .max().map { Date(timeIntervalSince1970: $0) }
+            let lastUsed = [project.lastOpened, commit, modified].compactMap { $0 }.max()
+            let title = URL(fileURLWithPath: root).lastPathComponent
+            let blocked: String?
+            if let busy {
+                blocked = roots.contains { inUse($0, busy: busy) } ? tx("Some folders are in use.", "Hay carpetas en uso.") : nil
+            } else {
+                blocked = tx("Could not check which folders are in use.", "No se pudo comprobar qué carpetas están en uso.")
+            }
             return .init(id: "projects:" + root, source: .projects, title: title,
-                         detail: tx("Could not check the project folder.", "No se pudo revisar la carpeta del proyecto."), warning: error,
-                         paths: [root], safety: .showOnly, recognized: false, autoMarkable: false,
-                         lastUsed: lastUsed, operation: .none, revealPath: root)
+                         detail: tx("These downloads can be restored from the Trash.", "Puedes recuperar estas descargas de la Papelera."),
+                         paths: roots, measureRoots: roots, safety: .safe, recognized: true, autoMarkable: false,
+                         blockedReason: blocked, projectName: title, lastUsed: lastUsed,
+                         estimate: .init(bytes: bytes, kind: .exact), operation: .moveToTrash(roots),
+                         revealPath: root, identities: identities)
         }
-
-        let dirs = project.regenerable.filter { dir in
-            !claimed.contains { overlaps(dir.path, $0) }
-        }
-        guard !dirs.isEmpty else { return nil }
-        let roots = dirs.map(\.path)
-        let local = ctx.sameVolumeAsHome(root) && roots.allSatisfy(ctx.sameVolumeAsHome)
-        let blocked: String?
-        if !local {
-            blocked = tx("These folders are on another volume.", "Estas carpetas están en otro volumen.")
-        } else if let busy {
-            blocked = roots.contains { inUse($0, busy: busy) } ? tx("Some folders are in use.", "Hay carpetas en uso.") : nil
-        } else {
-            blocked = tx("Could not check which folders are in use.", "No se pudo comprobar qué carpetas están en uso.")
-        }
-        let quiet = project.scan.lastActivity != nil
-            && lastUsed.map { ctx.now.timeIntervalSince($0) > CleanupLimits.projectQuiet } == true
-        let kinds = Set(dirs.map(\.kind)).sorted().joined(separator: ", ")
-        return .init(id: "projects:" + root, source: .projects, title: title,
-                     detail: tx("These folders can be regenerated as you work on the project. ", "Puedes volver a generar estas carpetas al trabajar en el proyecto. ") + kinds,
-                     paths: roots, measureRoots: roots, safety: local ? .safe : .showOnly, recognized: true,
-                     autoMarkable: quiet && blocked == nil, blockedReason: blocked, lastUsed: lastUsed,
-                     operation: local ? .projectRegenerable(repoRoot: root, dirs: dirs) : .none, revealPath: root)
-    }
-
-    private func largeFolders(_ projects: [ScannedProject], paths: CleanupDiscoveryPaths, claimed: [String],
-                              ctx: CleanupContext) -> [CleanupRow] {
-        let excluded = claimed + projects.flatMap { $0.regenerable.map(\.path) }
-        var candidates = Set<String>()
-        for project in projects where project.scan.error == nil {
-            guard !ctx.isCancelled() else { return [] }
-            let root = project.scan.repoRoot
-            let shallowUntracked = project.scan.untrackedDirs.filter {
-                guard let relative = WorktreeCleanupCore.relative($0, to: root) else { return false }
-                return relative.split(separator: "/").count <= 3
-            }
-            for folder in project.scan.otherIgnoredDirs + shallowUntracked {
-                guard !ctx.isCancelled() else { return [] }
-                if safeDirectory(folder, in: root, paths: paths),
-                   !excluded.contains(where: { CleanupDiscoveryPaths.contains(folder, in: $0) }) {
-                    candidates.insert(folder)
-                }
-            }
-        }
-
-        let rows = parallelMap(candidates.sorted(), ctx.isCancelled) { folder -> CleanupRow? in
-            let excluding = excluded.filter { CleanupDiscoveryPaths.contains($0, in: folder) }
-            let count = bytes([folder], excluding, ctx.isCancelled)
-            guard count >= CleanupLimits.bigFolderMinimum else { return nil }
-            return .init(id: "bigFolders:" + folder, source: .bigFolders,
-                         title: URL(fileURLWithPath: folder).lastPathComponent,
-                         detail: tx("Project folder. You can review it in Finder.", "Carpeta del proyecto. Puedes revisarla en Finder."),
-                         paths: [folder], measureRoots: [folder], measureExcluding: excluding,
-                         safety: .showOnly, recognized: false, autoMarkable: false,
-                         estimate: .init(bytes: count, kind: .exact), operation: .none, revealPath: folder)
-        }
-        return Array(rows.sorted {
-            let left = $0.estimate?.bytes ?? 0
-            let right = $1.estimate?.bytes ?? 0
-            return left == right ? $0.id < $1.id : left > right
-        }.prefix(CleanupLimits.bigFolderCount))
+        return ctx.isCancelled() ? [] : rows
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
-        guard !ctx.isCancelled(), !row.measureRoots.isEmpty else { return nil }
-        if row.source == .bigFolders, let estimate = row.estimate { return estimate }
-        let measured = bytes(row.measureRoots, row.measureExcluding, ctx.isCancelled)
-        return ctx.isCancelled() ? nil : .init(bytes: measured, kind: .exact)
+        ctx.isCancelled() ? nil : row.estimate
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
-        let unavailable = CleanupRunResult(rowID: row.id, done: false, problems: [tx("The project folder is no longer available.", "La carpeta del proyecto ya no está disponible.")])
+        let unavailable = CleanupRunResult(rowID: row.id, done: false,
+                                           problems: [tx("The project folder is no longer available.", "La carpeta del proyecto ya no está disponible.")])
         guard !ctx.isCancelled(), row.source == .projects, row.isSelectable,
-              case let .projectRegenerable(root, planned) = row.operation, !planned.isEmpty,
-              row.id == "projects:" + root, ctx.projects.contains(where: { $0.repoRoot == root }),
-              ctx.sameVolumeAsHome(root) else { return unavailable }
+              case let .moveToTrash(planned) = row.operation, !planned.isEmpty,
+              let root = row.revealPath, row.id == "projects:" + root,
+              ctx.projects.contains(where: { $0.repoRoot == root }), ctx.sameVolumeAsHome(root) else { return unavailable }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         guard paths.directory(root)?.path == root else { return unavailable }
-        let fresh = scan(root)
-        guard fresh.repoRoot == root, fresh.error == nil, !ctx.isCancelled() else { return unavailable }
-        guard let busy = ctx.busyPaths()?.map(WorktreeCleanupCore.realPath) else {
-            return .init(rowID: row.id, done: false, problems: [tx("Could not check which folders are in use.", "No se pudo comprobar qué carpetas están en uso.")])
-        }
+        let fresh = WorktreeCleanupCore.regenerableDirs(wt: root, isCancelled: ctx.isCancelled)
+        guard !ctx.isCancelled() else { return unavailable }
 
-        let claimed = (ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx)).map(WorktreeCleanupCore.realPath)
-        var allowed: [WorktreeRegenerableDir] = []
+        let claimed = protectedPaths(ctx)
         var problems: [String] = []
-        for dir in planned {
-            guard !inUse(dir.path, busy: busy) else {
-                problems.append(tx("\(dir.path) is in use.", "\(dir.path) está en uso."))
+        for path in planned {
+            guard let dir = fresh.first(where: { $0.path == path }), let approved = row.identities[path],
+                  CleanupFS.Identity.read(path) == approved,
+                  eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx),
+                  let busy = ctx.busyPaths()?.map(WorktreeCleanupCore.realPath), !inUse(path, busy: busy),
+                  !ctx.isCancelled() else {
+                problems.append(path + ": " + tx("The folder is in use or could not be verified.", "La carpeta está en uso o no se pudo verificar."))
                 continue
             }
-            guard fresh.regenerable.contains(dir),
-                  safeDirectory(dir.path, in: root, paths: paths), ctx.sameVolumeAsHome(dir.path),
-                  !claimed.contains(where: { overlaps(dir.path, $0) }) else {
-                problems.append(tx("\(dir.path) changed since it was checked.", "\(dir.path) cambió desde la revisión."))
-                continue
-            }
-            if !allowed.contains(dir) { allowed.append(dir) }
+            if let problem = moveToTrash(dir, approved: approved, ctx: ctx) { problems.append(path + ": " + problem) }
         }
-        if !allowed.isEmpty, !ctx.isCancelled() {
-            let result = empty(root, allowed, busy)
-            problems += result.problems
-            if result.problems.isEmpty && !allowed.allSatisfy({ result.emptied.contains($0.path) }) {
-                problems.append(tx("Some folders could not be emptied.", "Algunas carpetas no se pudieron vaciar."))
-            }
-        }
-        return .init(rowID: row.id, done: problems.isEmpty && !ctx.isCancelled(), problems: problems)
+        return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
     }
 
-    private func safeDirectory(_ path: String, in root: String, paths: CleanupDiscoveryPaths) -> Bool {
+    /// The generic Trash action excludes Git checkouts. Here the project scan verifies the specific
+    /// ignored subtree, and an exclusive rename moves its directory entry without following links.
+    private func moveToTrash(_ dir: WorktreeRegenerableDir, approved: CleanupFS.Identity, ctx: CleanupContext) -> String? {
+        let unavailable = tx("Could not move the folder to the Trash.", "No se pudo mover la carpeta a la Papelera.")
+        let components = dir.path.split(separator: "/").map(String.init)
+        guard let name = components.last, let inventory = dir.inventory else { return unavailable }
+        let parent = WorktreeCleanupCore.openNoFollow("/", components.dropLast())
+        guard parent >= 0 else { return unavailable }
+        defer { close(parent) }
+        let home = WorktreeCleanupCore.realPath(ctx.home).split(separator: "/").map(String.init)
+        guard !home.isEmpty else { return unavailable }
+        let homeFD = WorktreeCleanupCore.openNoFollow("/", home[...])
+        guard homeFD >= 0 else { return unavailable }
+        defer { close(homeFD) }
+        guard mkdirat(homeFD, ".Trash", 0o700) == 0 || errno == EEXIST else { return unavailable }
+        let trash = openat(homeFD, ".Trash", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard trash >= 0 else { return unavailable }
+        defer { close(trash) }
+
+        var target = stat(), current = stat()
+        guard fstat(trash, &target) == 0, target.st_uid == getuid(), target.st_dev == approved.device,
+              fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0, CleanupFS.Identity(current) == approved,
+              WorktreeDirectoryID(current) == dir.identity, WorktreeDirectoryID.read(dir.path) == dir.identity,
+              !ctx.isCancelled() else { return unavailable }
+        var destination = name
+        if renameatx_np(parent, name, trash, destination, UInt32(RENAME_EXCL)) != 0 {
+            guard errno == EEXIST, fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  WorktreeDirectoryID(current) == dir.identity, !ctx.isCancelled() else { return unavailable }
+            destination += "-" + UUID().uuidString
+            guard renameatx_np(parent, name, trash, destination, UInt32(RENAME_EXCL)) == 0 else { return unavailable }
+        }
+        let trashed = WorktreeCleanupCore.realPath(ctx.home) + "/.Trash/" + destination
+        let kept = tx("The folder changed and was kept at ", "La carpeta cambió y se conservó en ") + trashed
+        guard fstatat(trash, destination, &current, AT_SYMLINK_NOFOLLOW) == 0 else { return kept }
+        let moved = CleanupFS.Identity(current)
+        if WorktreeDirectoryID(current) == dir.identity, WorktreeCleanupCore.treeInventory(trashed) == inventory {
+            return nil
+        }
+        if fstatat(trash, destination, &current, AT_SYMLINK_NOFOLLOW) == 0, CleanupFS.Identity(current) == moved,
+           renameatx_np(trash, destination, parent, name, UInt32(RENAME_EXCL)) == 0 {
+            return tx("The folder changed and was put back.", "La carpeta cambió y se devolvió a su lugar.")
+        }
+        return kept
+    }
+
+    private func protectedPaths(_ ctx: CleanupContext) -> [String] {
+        (ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx) + [ctx.home + "/.Trash"])
+            .map(WorktreeCleanupCore.realPath)
+    }
+
+    private func eligible(_ path: String, in root: String, paths: CleanupDiscoveryPaths,
+                          claimed: [String], ctx: CleanupContext) -> Bool {
         WorktreeCleanupCore.relative(path, to: root) != nil && paths.directory(path)?.path == path
-    }
-
-    private func overlaps(_ lhs: String, _ rhs: String) -> Bool {
-        CacheSourceSupport.overlaps(lhs, any: [rhs])
+            && ctx.sameVolumeAsHome(path) && !CleanupFS.overlapsArchives(path, home: ctx.home)
+            && !CacheSourceSupport.overlaps(path, any: claimed)
     }
 
     private func inUse(_ root: String, busy: [String]) -> Bool {

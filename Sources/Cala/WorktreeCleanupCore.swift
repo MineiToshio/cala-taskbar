@@ -1296,11 +1296,11 @@ enum WorktreeCleanupCore {
     /// Git hashes the sorted names and versions as raw bytes. Moving the root preserves this digest.
     static func treeInventory(_ dir: String) -> String? { inspectInventory(dir)?.digest }
 
-    private static func inspectInventory(_ dir: String) -> (digest: String, entries: [Data: String])? {
+    private static func inspectInventory(_ dir: String, isCancelled: () -> Bool = { false }) -> (digest: String, entries: [Data: String])? {
         guard let id = WorktreeDirectoryID.read(dir) else { return nil }
         var entries: [Data: String] = [:], valid = true
         walk(dir) { path, info, st in
-            guard valid, let st, st.st_dev == id.device, [FTS_D, FTS_F, FTS_SL, FTS_SLNONE].contains(info),
+            guard valid, !isCancelled(), let st, st.st_dev == id.device, [FTS_D, FTS_F, FTS_SL, FTS_SLNONE].contains(info),
                   (path as NSString).lastPathComponent.lowercased() != ".git",
                   !isArchivesDirectory(path) else { valid = false; return false }
             guard let rel = relative(path, to: dir) else { return true }
@@ -1320,9 +1320,118 @@ enum WorktreeCleanupCore {
         return (r.out.trimmingCharacters(in: .newlines), entries)
     }
 
-    /// A tracked tool configuration cannot prove the contents of an ignored folder are reproducible.
+    /// Permanent emptying requires proof of the contents, which a tracked manifest cannot provide.
     static func regenerableDirs(wt: String, ignored: [String], tracked: Set<String>, childRels: [String]) -> [WorktreeRegenerableDir] {
         []
+    }
+
+    private struct ProjectDependencyLayout {
+        let directories: [String]
+        let manifests: [String]
+        var locks: [String] = []
+    }
+
+    private static let projectDependencyLayouts: [ProjectDependencyLayout] = [
+        .init(directories: ["node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache"],
+              manifests: ["package.json"], locks: ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]),
+        .init(directories: ["Pods"], manifests: ["Podfile"], locks: ["Podfile.lock"]),
+        .init(directories: [".venv", "venv"], manifests: ["pyproject.toml", "requirements.txt", "Pipfile"],
+              locks: ["uv.lock", "poetry.lock", "Pipfile.lock"]),
+        .init(directories: ["target"], manifests: ["Cargo.toml"], locks: ["Cargo.lock"]),
+        .init(directories: ["build", ".dart_tool"], manifests: ["pubspec.yaml"], locks: ["pubspec.lock"]),
+        .init(directories: [".gradle"], manifests: ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"],
+              locks: ["gradle.lockfile"]),
+        .init(directories: ["vendor/bundle"], manifests: ["Gemfile"], locks: ["Gemfile.lock"]),
+    ]
+
+    /// Classifies folders for reversible moves to Trash, only in the main checkout.
+    static func regenerableDirs(wt: String, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
+        guard !isCancelled(), !overlapsArchives(wt), isRealDirectory(wt), realPath(wt) == wt else { return [] }
+        let top = WorktreeGit.run(["rev-parse", "--show-toplevel"], cwd: wt)
+        guard top.status == 0, top.out == wt + "\n", !isCancelled() else { return [] }
+        let list = WorktreeGit.run(["worktree", "list", "--porcelain", "-z"], cwd: wt)
+        let worktrees = RepoContext.parseList(list.out, nulSeparated: true)
+        guard list.status == 0, let main = worktrees.first, main.path == wt, !main.bare, !isCancelled() else { return [] }
+
+        let index = WorktreeGit.runData(["ls-files", "--stage", "-z"], cwd: wt)
+        guard index.status == 0, let records = String(data: index.out, encoding: .utf8), !isCancelled() else { return [] }
+        let manifestNames = Set(projectDependencyLayouts.flatMap { $0.manifests + $0.locks })
+        var tracked = Set<String>(), trackedParents = Set<String>()
+        var blobs: [String: (hash: String, executable: Bool)] = [:]
+        for record in records.split(separator: "\0") {
+            guard !isCancelled(), let tab = record.firstIndex(of: "\t") else { return [] }
+            let path = String(record[record.index(after: tab)...])
+            tracked.insert(path)
+            for separator in path.indices where path[separator] == "/" {
+                trackedParents.insert(String(path[..<separator]).lowercased())
+            }
+            guard manifestNames.contains((path as NSString).lastPathComponent) else { continue }
+            let fields = record[..<tab].split(separator: " ")
+            if fields.count == 3, fields[2] == "0", fields[0] == "100644" || fields[0] == "100755" {
+                blobs[path] = (String(fields[1]), fields[0] == "100755")
+            }
+        }
+
+        var candidates: [String: Set<String>] = [:]
+        for layout in projectDependencyLayouts {
+            for manifest in blobs.keys where layout.manifests.contains((manifest as NSString).lastPathComponent) {
+                guard !isCancelled() else { return [] }
+                let parent = (manifest as NSString).deletingLastPathComponent
+                let prefix = parent.isEmpty ? "" : parent + "/"
+                guard projectDependencyParent(parent, in: wt) else { continue }
+                let markers = (layout.manifests + layout.locks).map { prefix + $0 }.filter {
+                    tracked.contains($0) || pathExists(wt + "/" + $0)
+                }
+                guard markers.allSatisfy({ marker in
+                    var info = stat()
+                    return !marker.contains("\n") && lstat(wt + "/" + marker, &info) == 0
+                        && (info.st_mode & S_IFMT) == S_IFREG && blobs[marker]?.executable == ((info.st_mode & S_IXUSR) != 0)
+                }) else { continue }
+                for directory in layout.directories {
+                    let rel = prefix + directory
+                    let path = wt + "/" + rel
+                    guard candidates[rel] == nil, !trackedParents.contains(rel.lowercased()), !tracked.contains(rel),
+                          !worktrees.dropFirst().contains(where: { $0.path == path || relative(path, to: $0.path) != nil || relative($0.path, to: path) != nil }),
+                          realDirectoryChain(wt: wt, rel: rel), !overlapsArchives(path) else { continue }
+                    if directory == ".venv" || directory == "venv", !isRegularFile(path + "/pyvenv.cfg") { continue }
+                    candidates[rel] = Set(markers)
+                }
+            }
+        }
+        guard !candidates.isEmpty, !isCancelled() else { return [] }
+        let ignored = WorktreeGit.run(["check-ignore", "-z", "--stdin"], cwd: wt,
+                                      input: Data(candidates.keys.flatMap { ($0 + "/\0").utf8 }))
+        guard ignored.status == 0, ignored.err.isEmpty, !isCancelled() else { return [] }
+        let ignoredPaths = ignored.out.split(separator: "\0").map { String($0.dropLast()) }.sorted()
+        let markers = Set(ignoredPaths.flatMap { candidates[$0] ?? [] })
+        let staged = WorktreeGit.run(["-c", "core.fsmonitor=false", "diff", "--cached", "--name-only", "-z",
+                                     "--no-renames", "--ignore-submodules=all", "HEAD", "--"], cwd: wt)
+        guard staged.status == 0, staged.err.isEmpty, !isCancelled() else { return [] }
+        let stagedPaths = Set(staged.out.split(separator: "\0").map(String.init))
+        let hashes = worktreeHashes(wt: wt, paths: markers.sorted())
+        let clean = markers.filter { !stagedPaths.contains($0) && hashes[$0] == blobs[$0]?.hash }
+
+        var result: [WorktreeRegenerableDir] = []
+        for rel in ignoredPaths {
+            guard !isCancelled() else { return [] }
+            let path = wt + "/" + rel
+            guard let markers = candidates[rel], markers.isSubset(of: clean),
+                  !result.contains(where: { relative(path, to: $0.path) != nil }),
+                  let identity = WorktreeDirectoryID.read(path),
+                  let inventory = inspectInventory(path, isCancelled: isCancelled)?.digest,
+                  realDirectoryChain(wt: wt, rel: rel), WorktreeDirectoryID.read(path) == identity else { continue }
+            result.append(.init(path: path, kind: (rel as NSString).lastPathComponent, inventory: inventory, identity: identity))
+        }
+        return isCancelled() ? [] : result
+    }
+
+    private static func projectDependencyParent(_ relative: String, in root: String) -> Bool {
+        var path = root
+        for component in relative.split(separator: "/") {
+            path += "/" + component
+            guard isRealDirectory(path), !pathExists(path + "/.git") else { return false }
+        }
+        return true
     }
 
     /// Every folder from the worktree down to `rel` is a real folder, not a symlink.
