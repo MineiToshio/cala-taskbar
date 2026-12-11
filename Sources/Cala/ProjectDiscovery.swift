@@ -12,9 +12,7 @@ struct DiscoveredProject: Hashable {
     var lastOpened: Date?
 }
 
-/// Finds and deduplicates local main checkouts from agent, editor, and configured paths.
 enum ProjectDiscovery {
-    /// Supplies the home, agent directories, and configured candidate paths.
     struct Inputs {
         var home: String
         var claudeDir: String
@@ -24,6 +22,430 @@ enum ProjectDiscovery {
         var serverPaths: [String]
     }
 
+    /// Files are read only after their paths have passed the discovery checks.
+    struct Services {
+        var gitAvailable: Bool
+        var git: ([String], String) -> String?
+        var isLocal: (URL) -> Bool = CleanupDiscoveryPaths.isLocal
+        var read: (URL, Int) -> Data? = readPrefix
+
+        static var live: Self {
+            .init(gitAvailable: WorktreeGit.available, git: { arguments, directory in
+                let result = WorktreeGit.run(arguments, cwd: directory, timeout: 10)
+                return result.status == 0 ? result.out : nil
+            })
+        }
+    }
+
+    private struct Candidate {
+        let path: String
+        let origin: ProjectOrigin
+        var date: Date? = nil
+    }
+
+    private static let metadataLimit = 40_000_000
+    private static let transcriptPrefix = 65_536
+
     /// Resolves candidates to real local main checkouts and returns up to 150 of the most recent projects.
-    static func discover(_ i: Inputs, isCancelled: () -> Bool) -> [DiscoveredProject] { [] }
+    static func discover(_ i: Inputs, isCancelled: () -> Bool) -> [DiscoveredProject] {
+        guard !isCancelled() else { return [] }
+        return discover(i, services: .live, isCancelled: isCancelled)
+    }
+
+    static func discover(_ i: Inputs, services: Services, isCancelled: () -> Bool) -> [DiscoveredProject] {
+        guard services.gitAvailable, !isCancelled() else { return [] }
+        let paths = CleanupDiscoveryPaths(home: i.home, isLocal: services.isLocal)
+        let claude = paths.expandingHome(i.claudeDir)
+        let codex = paths.expandingHome(i.codexHome)
+        var candidates: [Candidate] = []
+
+        if let claude {
+            let directory = URL(fileURLWithPath: claude, isDirectory: true)
+            let configLocations = [directory.deletingLastPathComponent(), directory]
+            for location in configLocations {
+                if let (_, json) = readJSON(location.appendingPathComponent(".claude.json"), paths: paths, services: services),
+                   let projects = json as? [String: Any], let entries = projects["projects"] as? [String: Any] {
+                    candidates += entries.keys.map { Candidate(path: $0, origin: .claudeConfig) }
+                }
+            }
+            candidates += claudeHistory(claude + "/projects", paths: paths, services: services, isCancelled: isCancelled)
+        }
+
+        if !isCancelled(), let codex, let directory = paths.permittedPath(codex) {
+            if let url = metadataFile(URL(fileURLWithPath: directory + "/config.toml"), paths: paths),
+               let data = services.read(url, metadataLimit), data.count < metadataLimit,
+               let toml = String(data: data, encoding: .utf8) {
+                candidates += codexConfigPaths(toml).map { Candidate(path: $0, origin: .codexConfig) }
+            }
+            candidates += codexHistory(directory + "/sessions", paths: paths, services: services, isCancelled: isCancelled)
+        }
+
+        candidates += editorCandidates(paths: paths, services: services, isCancelled: isCancelled)
+
+        for (origin, roots) in [(ProjectOrigin.servers, i.serverPaths), (.diskFolders, i.diskFolders), (.userFolders, i.userFolders)] {
+            for root in roots {
+                guard !isCancelled() else { return [] }
+                guard let expanded = paths.expandingHome(root), let directory = paths.directory(expanded, allowSymlinks: true) else {
+                    continue
+                }
+                candidates += ProjectsCore.configuredCloneCandidates([directory.path]).map { Candidate(path: $0, origin: origin) }
+            }
+        }
+        return resolve(candidates, paths: paths, services: services, isCancelled: isCancelled)
+    }
+
+    private static func resolve(_ candidates: [Candidate], paths: CleanupDiscoveryPaths, services: Services,
+                                isCancelled: () -> Bool) -> [DiscoveredProject] {
+        var byPath: [String: DiscoveredProject] = [:]
+        for candidate in candidates {
+            guard !isCancelled() else { return [] }
+            guard let path = paths.directory(candidate.path, allowSymlinks: true)?.path else { continue }
+            if var existing = byPath[path] {
+                existing.origins.insert(candidate.origin)
+                existing.lastOpened = [existing.lastOpened, candidate.date].compactMap { $0 }.max()
+                byPath[path] = existing
+            } else {
+                byPath[path] = .init(repoRoot: path, origins: [candidate.origin], lastOpened: candidate.date)
+            }
+        }
+
+        // Visit recent candidates first. Once the cap is reached, further paths can still add origins
+        // to projects already found, but cannot displace a newer project.
+        let order = byPath.values.sorted(by: mostRecentFirst)
+        var mainByCheckout: [String: String] = [:]
+        var attemptedCheckouts = Set<String>()
+        var projects: [String: DiscoveredProject] = [:]
+        for candidate in order {
+            guard !isCancelled() else { return [] }
+            guard let top = services.git(["rev-parse", "--show-toplevel"], candidate.repoRoot),
+                  let checkout = paths.directory(removingFinalNewline(top), allowSymlinks: true)?.path,
+                  !isCancelled() else { continue }
+            if attemptedCheckouts.insert(checkout).inserted,
+               let list = services.git(["worktree", "list", "--porcelain", "-z"], checkout),
+               let main = mainCheckout(list),
+               let canonical = paths.directory(main, allowSymlinks: true)?.path {
+                mainByCheckout[checkout] = canonical
+            }
+            guard let main = mainByCheckout[checkout] else { continue }
+            if var existing = projects[main] {
+                existing.origins.formUnion(candidate.origins)
+                projects[main] = existing
+            } else if projects.count < CleanupLimits.maxProjects {
+                projects[main] = .init(repoRoot: main, origins: candidate.origins, lastOpened: candidate.lastOpened)
+            }
+        }
+        return isCancelled() ? [] : projects.values.sorted(by: mostRecentFirst)
+    }
+
+    private static func mostRecentFirst(_ lhs: DiscoveredProject, _ rhs: DiscoveredProject) -> Bool {
+        let left = lhs.lastOpened ?? .distantPast
+        let right = rhs.lastOpened ?? .distantPast
+        return left == right ? lhs.repoRoot < rhs.repoRoot : left > right
+    }
+
+    private static func mainCheckout(_ list: String) -> String? {
+        let fields = list.split(separator: "\0", omittingEmptySubsequences: false).prefix { !$0.isEmpty }
+        guard let first = fields.first, first.hasPrefix("worktree "), !fields.contains("bare") else { return nil }
+        return String(first.dropFirst("worktree ".count))
+    }
+
+    private static func removingFinalNewline(_ string: String) -> String {
+        string.hasSuffix("\n") ? String(string.dropLast()) : string
+    }
+
+    private static func codexConfigPaths(_ toml: String) -> [String] {
+        let pattern = #"(?m)^\h*\[projects\.(?:"((?:[^"\\\r\n]|\\.)*)"|'([^'\r\n]+)')\]\h*(?:#[^\r\n]*)?\r?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(in: toml, range: NSRange(toml.startIndex..., in: toml)).compactMap { match in
+            if let literal = Range(match.range(at: 2), in: toml) { return String(toml[literal]) }
+            guard let quoted = Range(match.range(at: 1), in: toml) else { return nil }
+            // TOML and JSON share the escapes used by normal filesystem paths.
+            let value = Data(("\"" + toml[quoted] + "\"").utf8)
+            return try? JSONDecoder().decode(String.self, from: value)
+        }
+    }
+
+    private static func claudeHistory(_ root: String, paths: CleanupDiscoveryPaths, services: Services,
+                                      isCancelled: () -> Bool) -> [Candidate] {
+        var result: [Candidate] = []
+        for project in paths.children(root) {
+            guard !isCancelled() else { return [] }
+            guard let directory = paths.directory(project.path) else { continue }
+            let newest = paths.children(directory.path).filter { $0.pathExtension == "jsonl" }
+                .compactMap { paths.datedFile($0.path) }.sorted(by: newestFileFirst).first
+            let path = newest.flatMap { transcriptCWD($0.url, claude: true, services: services) }
+                ?? decodeClaudeDirectory(directory.lastPathComponent, paths: paths, isCancelled: isCancelled)
+            if let path {
+                result.append(.init(path: path, origin: .claudeHistory, date: newest?.date ?? modificationDate(directory)))
+            }
+        }
+        return result
+    }
+
+    private static func codexHistory(_ root: String, paths: CleanupDiscoveryPaths, services: Services,
+                                     isCancelled: () -> Bool) -> [Candidate] {
+        guard let directory = paths.directory(root),
+              let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        else { return [] }
+        var rollouts: [(url: URL, date: Date)] = []
+        for case let file as URL in files {
+            guard !isCancelled() else { return [] }
+            if let info = try? file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+               info.isSymbolicLink == true || (info.isDirectory == true && paths.directory(file.path) == nil) {
+                files.skipDescendants()
+                continue
+            }
+            if file.lastPathComponent.hasPrefix("rollout-"), file.pathExtension == "jsonl",
+               let dated = paths.datedFile(file.path) {
+                rollouts.append(dated)
+            }
+        }
+        var candidates: [Candidate] = []
+        for rollout in rollouts.sorted(by: newestFileFirst).prefix(300) {
+            guard !isCancelled() else { return [] }
+            if let path = transcriptCWD(rollout.url, claude: false, services: services) {
+                candidates.append(.init(path: path, origin: .codexHistory, date: rollout.date))
+            }
+        }
+        return candidates
+    }
+
+    private static func transcriptCWD(_ file: URL, claude: Bool, services: Services) -> String? {
+        guard let data = services.read(file, transcriptPrefix) else { return nil }
+        let lines = data.split(separator: 10, omittingEmptySubsequences: false)
+        if claude {
+            for line in lines {
+                if let record = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                   let cwd = record["cwd"] as? String, cwd.hasPrefix("/") { return cwd }
+            }
+        } else if let first = lines.first,
+                  let record = (try? JSONSerialization.jsonObject(with: first)) as? [String: Any],
+                  record["type"] as? String == "session_meta",
+                  let payload = record["payload"] as? [String: Any] {
+            return payload["cwd"] as? String
+        }
+        return nil
+    }
+
+    /// The folder name loses separators and punctuation. Accept it only if one existing directory matches.
+    private static func decodeClaudeDirectory(_ name: String, paths: CleanupDiscoveryPaths,
+                                              isCancelled: () -> Bool) -> String? {
+        guard name.hasPrefix("-"), name.count > 1 else { return nil }
+        var pending: [(directory: String, rest: Substring)] = [("/", name.dropFirst())]
+        var matches = Set<String>()
+        var visited = 0
+        while let (directory, rest) = pending.popLast() {
+            guard !isCancelled(), visited < 512 else { return nil }
+            visited += 1
+            // Root is only used to match the first encoded component.
+            for child in paths.children(directory) {
+                let literal = child.lastPathComponent
+                let encoded = String(literal.unicodeScalars.map { scalar in
+                    CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : "-"
+                })
+                let possibleComponents = literal == encoded ? [literal] : [literal, encoded]
+                for component in possibleComponents where !component.isEmpty {
+                    guard rest == component || rest.hasPrefix(component + "-"),
+                          let folder = paths.directory(child.path, allowSymlinks: true) else { continue }
+                    if rest == component {
+                        matches.insert(folder.path)
+                        if matches.count > 1 { return nil }
+                    } else {
+                        pending.append((folder.path, rest.dropFirst(component.count + 1)))
+                    }
+                }
+            }
+        }
+        return matches.first
+    }
+
+    private static func editorCandidates(paths: CleanupDiscoveryPaths, services: Services,
+                                         isCancelled: () -> Bool) -> [Candidate] {
+        var result: [Candidate] = []
+        for editor in paths.editors() {
+            guard !isCancelled() else { return [] }
+            if let workspaces = editor.workspaces {
+                for folder in paths.children(workspaces.path) {
+                    guard !isCancelled() else { return [] }
+                    guard let directory = paths.directory(folder.path),
+                          let (_, json) = readJSON(directory.appendingPathComponent("workspace.json"), paths: paths, services: services),
+                          let record = json as? [String: Any], let path = localFileURI(record["folder"]) else { continue }
+                    result.append(.init(path: path, origin: .editor, date: modificationDate(directory)))
+                }
+            }
+            if let storage = editor.globalStorage,
+               let (url, json) = readJSON(storage.appendingPathComponent("storage.json"), paths: paths, services: services),
+               let record = json as? [String: Any] {
+                result += storagePaths(record).map { .init(path: $0, origin: .editor, date: modificationDate(url)) }
+            }
+        }
+        return result
+    }
+
+    private static func storagePaths(_ record: [String: Any]) -> Set<String> {
+        var paths = Set<String>()
+        if let associations = record["profileAssociations"] as? [String: Any],
+           let workspaces = associations["workspaces"] as? [String: Any] {
+            paths.formUnion(workspaces.keys.compactMap { localFileURI($0) })
+        }
+        func collect(_ value: Any, depth: Int = 0) {
+            guard depth < 12 else { return }
+            if let objects = value as? [Any] {
+                for object in objects { collect(object, depth: depth + 1) }
+            } else if let object = value as? [String: Any] {
+                for key in ["folder", "folderUri"] {
+                    if let path = localFileURI(object[key]) { paths.insert(path) }
+                }
+                for value in object.values { collect(value, depth: depth + 1) }
+            }
+        }
+        for key in ["windowsState", "backupWorkspaces"] {
+            if let value = record[key] { collect(value) }
+        }
+        return paths
+    }
+
+    private static func localFileURI(_ value: Any?) -> String? {
+        guard let string = value as? String, let uri = URLComponents(string: string),
+              uri.scheme?.lowercased() == "file", uri.host == nil || uri.host == "" || uri.host?.lowercased() == "localhost",
+              uri.user == nil, uri.password == nil, uri.port == nil, uri.query == nil, uri.fragment == nil,
+              uri.path.hasPrefix("/") else { return nil }
+        return uri.path
+    }
+
+    private static func readJSON(_ path: URL, paths: CleanupDiscoveryPaths, services: Services) -> (URL, Any)? {
+        guard let url = metadataFile(path, paths: paths), let data = services.read(url, metadataLimit),
+              data.count < metadataLimit, let value = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return (url, value)
+    }
+
+    private static func metadataFile(_ url: URL, paths: CleanupDiscoveryPaths) -> URL? {
+        guard let file = paths.regularFile(url.path),
+              let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+              size < metadataLimit else { return nil }
+        return file
+    }
+
+    private static func readPrefix(_ url: URL, limit: Int) -> Data? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        return try? file.read(upToCount: limit)
+    }
+
+    private static func newestFileFirst(_ a: (url: URL, date: Date), _ b: (url: URL, date: Date)) -> Bool {
+        a.date == b.date ? a.url.path < b.url.path : a.date > b.date
+    }
+
+    private static func modificationDate(_ url: URL) -> Date? {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+}
+
+/// Shared discovery rules for projects and agent/editor storage. Cleanup actions recheck paths separately.
+struct CleanupDiscoveryPaths {
+    struct EditorStorage {
+        let name: String
+        let workspaces: URL?
+        let globalStorage: URL?
+    }
+
+    let home: String
+    let isLocal: (URL) -> Bool
+    private let canonicalHome: String
+    private let protectedRoots: Set<String>
+
+    init(home: String, isLocal: @escaping (URL) -> Bool = CleanupDiscoveryPaths.isLocal) {
+        self.home = Self.normalizedPath(home)
+        self.isLocal = isLocal
+        canonicalHome = WorktreeCleanupCore.realPath(home)
+        let restricted = ["Library/Mobile Documents", "Library/Containers", "Library/Group Containers"]
+        protectedRoots = Set([self.home, canonicalHome].flatMap { base in
+            restricted.map { (base + "/" + $0).lowercased() }
+        })
+    }
+
+    static func isLocal(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true
+    }
+
+    func expandingHome(_ path: String) -> String? {
+        let value = path.trimmingCharacters(in: .whitespaces)
+        if value == "~" { return home }
+        if value.hasPrefix("~/") { return home + value.dropFirst() }
+        return value.hasPrefix("/") ? value : nil
+    }
+
+    func permittedPath(_ path: String, allowSymlinks: Bool = false) -> String? {
+        guard path.hasPrefix("/"), !path.contains("\0"), !protected(path) else { return nil }
+        let normalized = Self.normalizedPath(path)
+        guard !protected(normalized) else { return nil }
+        let real = WorktreeCleanupCore.realPath(path)
+        guard !protected(real) else { return nil }
+        if !allowSymlinks {
+            // The OS may spell the home directory itself through a filesystem alias.
+            let relativeHomePath = WorktreeCleanupCore.relative(normalized, to: home)
+            let expected = normalized == home ? canonicalHome : relativeHomePath.map { canonicalHome + "/" + $0 } ?? normalized
+            guard expected == real else { return nil }
+        }
+        let url = URL(fileURLWithPath: real)
+        guard isLocal(url), (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem != true else { return nil }
+        return real
+    }
+
+    private func protected(_ path: String) -> Bool {
+        let key = path.lowercased()
+        return protectedRoots.contains { Self.contains(key, in: $0) }
+    }
+
+    /// Compare against the original spelling without Foundation's rewriting of /private/var to /var.
+    private static func normalizedPath(_ path: String) -> String {
+        var parts: [Substring] = []
+        for part in path.split(separator: "/") where part != "." {
+            if part == ".." { _ = parts.popLast() }
+            else { parts.append(part) }
+        }
+        return "/" + parts.joined(separator: "/")
+    }
+
+    static func contains(_ path: String, in root: String) -> Bool {
+        path == root || WorktreeCleanupCore.relative(path, to: root) != nil
+    }
+
+    func directory(_ path: String, allowSymlinks: Bool = false) -> URL? {
+        guard let real = permittedPath(path, allowSymlinks: allowSymlinks),
+              allowSymlinks || !isSymlink(path), WorktreeCleanupCore.isDirectory(real) else { return nil }
+        return URL(fileURLWithPath: real, isDirectory: true)
+    }
+
+    func regularFile(_ path: String) -> URL? {
+        guard let real = permittedPath(path), !isSymlink(path), WorktreeCleanupCore.isRegularFile(real) else { return nil }
+        return URL(fileURLWithPath: real, isDirectory: false)
+    }
+
+    private func isSymlink(_ path: String) -> Bool {
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isSymbolicLinkKey])
+        return values?.isSymbolicLink == true
+    }
+
+    func datedFile(_ path: String) -> (url: URL, date: Date)? {
+        guard let url = regularFile(path),
+              let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return nil }
+        return (url, date)
+    }
+
+    func children(_ path: String) -> [URL] {
+        guard let directory = directory(path) else { return [] }
+        return (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+    }
+
+    /// Finds compatible storage layouts without requiring known editor names or bundle IDs.
+    func editors() -> [EditorStorage] {
+        children(home + "/Library/Application Support").compactMap { app in
+            let user = app.path + "/User"
+            let workspaces = directory(user + "/workspaceStorage")
+            let global = directory(user + "/globalStorage")
+            guard workspaces != nil || global != nil else { return nil }
+            return .init(name: app.lastPathComponent, workspaces: workspaces, globalStorage: global)
+        }.sorted { $0.name < $1.name }
+    }
 }
