@@ -319,9 +319,9 @@ final class CleanupEngineTests: XCTestCase {
         }
         let file = try write("cache/output")
         _ = try write(".git")
-        XCTAssertTrue(CleanupFS.isAcceptableRoot(home + "/cache", home: home))
-        XCTAssertTrue(CleanupFS.removeItems([file], context: context()).isEmpty)
-        XCTAssertFalse(exists(file))
+        XCTAssertFalse(CleanupFS.isAcceptableRoot(home + "/cache", home: home))
+        XCTAssertFalse(CleanupFS.removeItems([file], context: context()).isEmpty)
+        XCTAssertTrue(exists(file))
         XCTAssertFalse(CleanupFS.removeItems([home + "/.git"], context: context()).isEmpty)
     }
 

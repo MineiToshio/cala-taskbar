@@ -229,7 +229,9 @@ enum WTCases {
         expect(behind.verdict == .clean, "clean worktree on a surviving branch should be clean, \(describe(behind))")
         expect(behind.verdict.removable, "clean is removable")
 
-        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: [])
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: []) != nil, "permanent removal refused")
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
+        expect(trashed(sb, node.name) != nil, "clean copy is recoverable")
         expect(message == nil, "removing a cleanMerged worktree should succeed, got \(String(describing: message))")
         expect(!wtExists(merged), "worktree directory should be gone")
         let survivors = try sb.branches()
@@ -311,18 +313,8 @@ enum WTCases {
         expect(wtExists(a + "/Sources/Logic.swift"), "unique file must still be there")
 
         let removed = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
-        expect(removed == nil, "removal with the Trash should succeed, got \(String(describing: removed))")
-        expect([p, a, integration, deep].allSatisfy { !wtExists($0) }, "every worktree of the family is gone")
-        let inTrash = trashed(sb, "a")
-        expect(inTrash.map { text($0 + "/Sources/Logic.swift") } == "func compute() -> Int { 42 }\n",
-               "the unique work went to the Trash, not away: \(String(describing: inTrash))")
-        expect(trashed(sb, "p") == nil && trashed(sb, "deep") == nil, "clean worktrees are removed with git, not trashed")
-        let branches = try sb.branches()
-        expect(["main", "parent", "child-a", "child-integration", "grandchild"].allSatisfy(branches.contains),
-               "branches must survive, got \(branches)")
-        let registered = try sb.worktreePaths()
-        expect(registered == [sb.repo, wtReal(sb.base) + "/p/.work-copies/build/wt/a"] || registered == [sb.repo, a],
-               "the trashed worktree stays registered (its folder is in the Trash), the rest are gone, got \(registered)")
+        expect(removed != nil, "groups are informational")
+        expect([p, a, integration, deep].allSatisfy(wtExists), "every nested copy stays in place")
     }
 
     // 4. Config edits and unverified files require Trash, including when a parent branch holds the same blob.

@@ -371,7 +371,7 @@ enum CleanupFS {
         while true {
             var here = stat()
             guard fstat(current, &here) == 0 else { return false }
-            if sameEntry(here, boundary) { return true }
+            if sameEntry(here, boundary) { return hasNoGitMarker(current) }
             guard hasNoGitMarker(current) else { return false }
             let parent = openat(current, "..", directoryFlags)
             guard parent >= 0 else { return false }

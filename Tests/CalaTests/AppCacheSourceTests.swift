@@ -99,6 +99,15 @@ final class AppCacheSourceTests: XCTestCase {
         for name in names { XCTAssertTrue(FileManager.default.fileExists(atPath: f.home + "/Library/Caches/" + name)) }
     }
 
+    func testFirefoxWithUnknownUsageIsNotSelectable() throws {
+        let fixture = try CacheSourceFixture()
+        _ = try fixture.directory("Library/Caches/Firefox/Profiles/sample/cache2")
+        let ctx = fixture.context(busyPaths: { nil })
+        let row = try XCTUnwrap(AppCacheSource().discover(ctx).first)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertFalse(row.isSelectable)
+    }
+
     func testFirefoxVariantsBlockSharedProfile() throws {
         let f = try CacheSourceFixture()
         try f.file("Library/Caches/Firefox/Profiles/shared/cache2/entry")
@@ -139,13 +148,14 @@ final class AppCacheSourceTests: XCTestCase {
         let opened = fixture.context(runningApps: [app], busyPaths: { [content] })
         let source = AppCacheSource(emptyContents: fixture.emptyContents)
         let row = try XCTUnwrap(source.discover(opened).first)
-        XCTAssertTrue(row.isSelectable)
-        XCTAssertNil(row.blockedReason)
+        XCTAssertFalse(row.isSelectable)
+        XCTAssertNotNil(row.blockedReason)
         XCTAssertNotNil(row.appBlockReason([app]))
         XCTAssertNil(row.appBlockReason([]))
         XCTAssertFalse(source.perform(row, opened).done)
         XCTAssertFalse(source.perform(row, fixture.context(busyPaths: { [content] })).done)
-        XCTAssertTrue(source.perform(row, fixture.context()).done)
+        let closed = try XCTUnwrap(source.discover(fixture.context()).first)
+        XCTAssertTrue(source.perform(closed, fixture.context()).done)
     }
 
     func testBrowserCatalogIncludesOnlyCacheLeaves() throws {

@@ -1,20 +1,17 @@
 import Darwin
 import Foundation
 
-/// Reports local history sizes and supports a separate, explicit Trash action for old conversations.
+/// Reports local history sizes for inspection in Finder.
 struct AgentHistorySource: CleanupSource {
     let id: CleanupSourceID = .agentHistory
 
     private static let trashActionID = "agentHistory:oldConversations"
     private let claudeDirectory: String?
     private let codexDirectory: String?
-    private let trash: ([String], CleanupContext) -> [String]
 
-    init(claudeDirectory: String? = nil, codexDirectory: String? = nil,
-         trash: @escaping ([String], CleanupContext) -> [String] = CleanupFS.moveToTrash) {
+    init(claudeDirectory: String? = nil, codexDirectory: String? = nil) {
         self.claudeDirectory = claudeDirectory
         self.codexDirectory = codexDirectory
-        self.trash = trash
     }
 
     private struct HistoryRoots {
@@ -68,7 +65,7 @@ struct AgentHistorySource: CleanupSource {
         return ctx.isCancelled() ? nil : .init(bytes: measured, kind: .exact)
     }
 
-    /// Called by a dedicated history action. The rows for the general cleanup plan are informational.
+    /// Old conversations are informational, including any associated folders.
     func oldConversationsAction(_ ctx: CleanupContext) -> CleanupRow? {
         var files: [String] = []
         visitOldConversations(ctx) { files += $0.files }
@@ -80,42 +77,14 @@ struct AgentHistorySource: CleanupSource {
             identities[path] = identity
         }
         return .init(id: Self.trashActionID, source: .agentHistory,
-                     title: tx("Move conversations older than six months to the Trash…", "Mover a la Papelera las conversaciones de hace más de 6 meses…"),
+                     title: tx("Conversations older than six months", "Conversaciones de hace más de seis meses"),
                      detail: tx("Includes conversation files and their associated folders.", "Incluye los archivos de las conversaciones y sus carpetas asociadas."),
-                     paths: files, measureRoots: files, safety: .review, recognized: true,
-                     autoMarkable: false, operation: .moveToTrash(files), identities: identities)
+                     paths: files, measureRoots: files, safety: .showOnly, recognized: true,
+                     autoMarkable: false, operation: .none, identities: identities)
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
-        guard row.source == id, row.id == Self.trashActionID, row.safety == .review,
-              row.blockedReason == nil, case let .moveToTrash(planned) = row.operation,
-              !planned.isEmpty, !ctx.isCancelled() else { return .init(rowID: row.id, done: false) }
-        let approved = Set(planned)
-        let paths = CleanupDiscoveryPaths(home: ctx.home)
-        var attempted = Set<String>()
-        var problems: [String] = []
-        visitOldConversations(ctx) { conversation in
-            let companion = (conversation.transcript as NSString).deletingPathExtension
-            guard approved.contains(conversation.transcript),
-                  approved.contains(companion) == (conversation.companion != nil) else { return }
-            guard conversation.files.allSatisfy({ row.identities[$0] != nil && row.identities[$0] == CleanupFS.Identity.read($0) }),
-                  let busy = ctx.busyPaths(), !Self.inUse(conversation.files, busy: busy),
-                  oldGroup(at: conversation.transcript, paths: paths, ctx: ctx) == conversation, !ctx.isCancelled() else { return }
-            attempted.formUnion(conversation.files)
-            // Move each conversation as one group against its verified usage snapshot.
-            var moveContext = CleanupContext(
-                home: ctx.home, environment: ctx.environment, tools: ctx.tools, runner: ctx.runner,
-                runningApps: ctx.runningApps, ownBundleID: ctx.ownBundleID, busyPaths: { busy },
-                projects: ctx.projects, now: ctx.now, isCancelled: ctx.isCancelled,
-                sameVolumeAsHome: ctx.sameVolumeAsHome, claimed: ctx.claimed
-            )
-            moveContext.approvedEntries = row.identities
-            problems += trash(conversation.files, moveContext)
-        }
-        if attempted != approved || ctx.isCancelled() {
-            problems.append(tx("Selected conversations that changed or are in use were kept.", "Se conservaron las conversaciones seleccionadas que cambiaron o están en uso."))
-        }
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
+        .init(rowID: row.id, done: false)
     }
 
     private static func inUse(_ group: [String], busy: [String]) -> Bool {

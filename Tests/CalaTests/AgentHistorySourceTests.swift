@@ -18,7 +18,7 @@ final class AgentHistorySourceTests: XCTestCase {
         _ = try transcript(prefix, age: old)
         _ = try transcript(prefix + "/subagents/work", age: old)
         for dir in [prefix + "/subagents", prefix] { try fixture.date(dir, fixture.now.addingTimeInterval(old)) }
-        let source = AgentHistorySource(trash: { _, _ in XCTFail("Active group was moved"); return [] })
+        let source = AgentHistorySource()
         let ctx = fixture.context()
         let row = try XCTUnwrap(source.oldConversationsAction(ctx))
         try fixture.date(prefix + "/subagents/work.jsonl", fixture.now)
@@ -39,18 +39,13 @@ final class AgentHistorySourceTests: XCTestCase {
         _ = try transcript(".claude/projects/project/recent", age: cut + 1)
         _ = try transcript(".claude/projects/project/old/subagents/nested-agent", age: cut - 1)
         _ = try transcript("Library/Application Support/Independent Editor/User/workspaceStorage/editor", age: cut - 1)
-        var moved: [String] = []
-        let source = AgentHistorySource(trash: { paths, _ in
-            moved += paths
-            return []
-        })
+        let source = AgentHistorySource()
         let ctx = fixture.context(busy: { [busyFolder + "/open", busyTranscript] })
         let row = try XCTUnwrap(source.oldConversationsAction(ctx))
-        guard case let .moveToTrash(paths) = row.operation else { return XCTFail("Expected an explicit Trash action") }
-        XCTAssertEqual(Set(paths), [old, companion, closed, archived])
-        XCTAssertFalse(row.isRecommended)
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(Set(moved), Set(paths))
+        XCTAssertEqual(row.operation, .none)
+        XCTAssertEqual(Set(row.paths), [old, companion, closed, archived])
+        XCTAssertFalse(row.isSelectable)
+        XCTAssertFalse(source.perform(row, ctx).done)
     }
 
     func testCompanionWithUnverifiableTreeKeepsTranscriptAtOriginalPath() throws {
@@ -75,10 +70,7 @@ final class AgentHistorySourceTests: XCTestCase {
         let workspaces = try fixture.directory("Library/Application Support/Independent Editor/User/workspaceStorage")
         let global = try fixture.directory("Library/Application Support/Independent Editor/User/globalStorage")
         _ = try transcript("custom-claude/projects/project/old", age: -CleanupLimits.oldConversations - 1)
-        let source = AgentHistorySource(trash: { _, _ in
-            XCTFail("Informational rows must not move anything")
-            return []
-        })
+        let source = AgentHistorySource()
         let ctx = fixture.context(environment: ["CLAUDE_CONFIG_DIR": "~/custom-claude", "CODEX_HOME": "~/custom-codex"])
         let rows = source.discover(ctx)
         XCTAssertEqual(rows.map(\.measureRoots), [[claude], [codex, archive], [workspaces, global]])
@@ -97,26 +89,19 @@ final class AgentHistorySourceTests: XCTestCase {
         let selected = try transcript(".claude/projects/project/selected", age: cut - 1)
         let stays = try transcript(".claude/projects/project/stays", age: cut - 1)
         let newlyOld = try transcript(".claude/projects/project/newly-old", age: cut + 1)
-        var moved: [String] = []
-        let source = AgentHistorySource(trash: { paths, _ in
-            moved += paths
-            return []
-        })
+        let source = AgentHistorySource()
         let row = try XCTUnwrap(source.oldConversationsAction(fixture.context()))
         try fixture.date(".claude/projects/project/newly-old.jsonl", fixture.now.addingTimeInterval(cut - 1))
         let ctx = fixture.context(busy: { [selected] })
         let result = source.perform(row, ctx)
         XCTAssertFalse(result.done)
-        XCTAssertEqual(moved, [stays])
-        XCTAssertFalse(moved.contains(newlyOld))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stays))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newlyOld))
     }
 
     func testUnknownBusyStatusOrCompanionChangesRefuseAction() throws {
         let transcript = try transcript(".claude/projects/project/old", age: -CleanupLimits.oldConversations - 1)
-        let source = AgentHistorySource(trash: { _, _ in
-            XCTFail("No complete conversation was approved")
-            return []
-        })
+        let source = AgentHistorySource()
         let row = try XCTUnwrap(source.oldConversationsAction(fixture.context()))
         XCTAssertEqual(row.paths, [transcript])
         let unknown = fixture.context(busy: { nil })

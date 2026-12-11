@@ -1,13 +1,6 @@
 import Darwin
 import Foundation
 
-// Model types used by CleanupRules when the app's UI and system panels are not compiled.
-enum WorktreeAction: Equatable { case none, empty, delete }
-enum SystemLevel: Int, Comparable {
-    case normal, attention, critical
-    static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
-}
-
 // Standalone smoke checks. All filesystem actions use a temporary home and all tools are fake.
 func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
     guard condition() else { throw Failure(message: message) }
@@ -80,7 +73,7 @@ func runChecks() throws {
     try expect(cache.value("row") == nil, "cleanup must be able to invalidate measurements")
 
     try expect(CleanupText.title.text(lang: "es") == "Liberar espacio", "cleanup uses the shared language formatter")
-    try expect(!CleanupRules.emptyTrashAllowed(copiesGoingToTrash: 1), "copies must stay in the Trash")
+    try expect(DiskEstimate.fallbackAllocation(512, supportsCloning: nil) == 0, "unknown clone support must not promise space")
 
     let fields = ["/first:/second"] + Array(repeating: "", count: 13)
     let frame = Data(("banner\n__CALA_ENV__\0" + fields.joined(separator: "\0") + "\0__CALA_ENV_END__").utf8)

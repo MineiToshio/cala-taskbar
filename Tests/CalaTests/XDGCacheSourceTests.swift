@@ -12,7 +12,7 @@ final class XDGCacheSourceTests: XCTestCase {
         XCTAssertEqual(Set(rows.map(\.id)), ["xdgCache:pip", "aiModels:torch"])
         XCTAssertTrue(rows.allSatisfy { !$0.isSelectable && $0.operation == .none })
         for relative in ["pip/wheels/cache/token", "uv/archive-v0/stored_tokens", "pypoetry/virtualenvs/env/bin/python",
-                         "pre-commit/repo0123/.git/HEAD", "yarn/v6/package/private.key", "torch/notes.txt"] {
+                         "pre-commit/repo0123/.git/HEAD", "yarn/v6/personal/Informe.docx", "torch/notes.txt"] {
             try f.file(".cache/" + relative)
         }
         let candidates = XDGCacheSource().discover(f.context())
@@ -82,8 +82,8 @@ final class XDGCacheSourceTests: XCTestCase {
 
         XCTAssertEqual(rows.map(\.paths), [[playwright], [poetry]])
         XCTAssertEqual(rows.map(\.title), ["Playwright", "Poetry"])
-        XCTAssertTrue(rows.allSatisfy(\.isRecommended))
-        for row in rows { XCTAssertTrue(source.perform(row, ctx).done) }
+        XCTAssertTrue(rows.allSatisfy { !$0.isSelectable })
+        for row in rows { XCTAssertFalse(source.perform(row, ctx).done) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: index))
     }
 
@@ -110,8 +110,8 @@ final class XDGCacheSourceTests: XCTestCase {
         XCTAssertEqual(Set(rows.map(\.title)), ["Hugging Face", "PyTorch", "Whisper", "CLIP", "LM Studio"])
         for row in rows {
             XCTAssertEqual(row.source, .aiModels)
-            XCTAssertEqual(row.warning, calendarText("Downloading them again may take a while.", "Volver a descargarlos puede tardar."))
-            XCTAssertEqual(row.safety, .review)
+            XCTAssertEqual(row.operation, .none)
+            XCTAssertEqual(row.safety, .showOnly)
             XCTAssertTrue(row.recognized)
             XCTAssertFalse(row.isRecommended)
         }
@@ -130,9 +130,10 @@ final class XDGCacheSourceTests: XCTestCase {
         let source = XDGCacheSource(emptyContents: fixture.emptyContents)
         let row = try XCTUnwrap(source.discover(ctx).first)
 
-        XCTAssertEqual(row.operation, .emptyContents(roots: [hub, xet, datasets], keep: []))
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: hubModel))
+        XCTAssertEqual(row.measureRoots, [hub, xet, datasets])
+        XCTAssertEqual(row.operation, .none)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hubModel))
         for path in [token, storedTokens, unusedHub] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         }
@@ -147,8 +148,8 @@ final class XDGCacheSourceTests: XCTestCase {
         let rows = source.discover(ctx)
 
         XCTAssertEqual(rows.map(\.paths), [[fixture.home + "/.cache/lm-studio/models"]])
-        XCTAssertTrue(source.perform(try XCTUnwrap(rows.first), ctx).done)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: model))
+        XCTAssertFalse(source.perform(try XCTUnwrap(rows.first), ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: model))
         XCTAssertTrue(FileManager.default.fileExists(atPath: conversation))
     }
 

@@ -48,7 +48,7 @@ final class DockerCleanupSourceTests: XCTestCase {
         let fixture = try docker()
         let socket = fixture.home.path + "/.docker/run/docker.sock"
         let query = ["-nP", "-Fpuftn", "--", socket]
-        let approved = try XCTUnwrap(source.discover(fixture.context()).first)
+        let approved = try XCTUnwrap(source.discover(fixture.context()).first { $0.id == "docker:build-cache" })
         XCTAssertTrue(approved.isSelectable)
         var forwarded = source
         forwarded.socketListener = { _, _ in "/usr/bin/ssh" }
@@ -126,24 +126,25 @@ final class DockerCleanupSourceTests: XCTestCase {
 
         // Only the documented read-only accounting query may use the system namespace.
         let mutations = fixture.runner.calls.filter { $0.executable != "/usr/sbin/lsof" }.map(\.arguments).filter { ![inspect, info, df].contains($0) }
-        XCTAssertEqual(mutations, [["image", "prune", "-a", "-f"], ["builder", "prune", "-f"]])
+        XCTAssertEqual(mutations, [["builder", "prune", "-f"]])
         XCTAssertTrue(mutations.flatMap { $0 }.allSatisfy { !$0.contains("volume") && !$0.contains("container") && !$0.contains("system") })
         XCTAssertTrue(fixture.runner.calls.filter { $0.arguments != inspect && $0.executable != "/usr/sbin/lsof" }.allSatisfy {
             $0.extraEnvironment["DOCKER_HOST"] == "unix://" + WorktreeCleanupCore.realPath(fixture.home.path) + "/.docker/run/docker.sock"
         })
     }
 
-    func testImagesReviewBuildCacheSafe() throws {
+    func testImagesShowOnlyAndBuildCacheRequiresReview() throws {
         let fixture = try docker()
         let ctx = fixture.context()
         let rows = source.discover(ctx)
         let images = try XCTUnwrap(rows.first { $0.id == "docker:images" })
         let cache = try XCTUnwrap(rows.first { $0.id == "docker:build-cache" })
-        XCTAssertEqual(images.safety, .review)
+        XCTAssertEqual(images.safety, .showOnly)
         XCTAssertFalse(images.isRecommended)
-        XCTAssertNotNil(images.warning)
-        XCTAssertEqual(cache.safety, .safe)
-        XCTAssertTrue(cache.isRecommended)
+        XCTAssertEqual(images.operation, .none)
+        XCTAssertFalse(source.perform(images, ctx).done)
+        XCTAssertEqual(cache.safety, .review)
+        XCTAssertFalse(cache.isRecommended)
         XCTAssertEqual(source.measure(cache, ctx), .init(bytes: 600_500_000, kind: .upTo))
     }
 
@@ -159,7 +160,7 @@ final class DockerCleanupSourceTests: XCTestCase {
     func testPerformRefusesChangedSocket() throws {
         let fixture = try docker()
         let ctx = fixture.context()
-        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:build-cache" })
         fixture.runner.outputs[inspect] = .success(#""unix:///var/run/another.sock""#)
         XCTAssertFalse(source.perform(row, ctx).done)
         XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("prune") })

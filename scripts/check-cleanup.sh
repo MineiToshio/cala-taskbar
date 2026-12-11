@@ -10,6 +10,7 @@ sources=(
     "$core"/WorktreeCleanupCore.swift
     "$core"/{CalendarText,Formatting}.swift
     "$core"/{ProjectsCore,ProjectsTokenCore,VercelCore,VercelBilling,ProjectIconCore}.swift
+    Checks/Cleanup/ModelTypes.swift
     Checks/Cleanup/main.swift
 )
 for source in "${sources[@]}"; do

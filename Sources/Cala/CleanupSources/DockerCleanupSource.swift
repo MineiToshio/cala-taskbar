@@ -91,15 +91,13 @@ struct DockerCleanupSource: CleanupSource {
         var rows: [CleanupRow] = []
         if let images = totals["Images"], images >= CleanupLimits.minimumOffer {
             rows.append(.init(id: "docker:images", source: id, title: tx("Unused Docker images", "Imágenes de Docker sin usar"),
-                              detail: detail, warning: tx("You'll need to rebuild local images that aren't in a registry.", "Tendrás que volver a construir las imágenes locales que no estén en un registro."),
-                              safety: .review, recognized: true, autoMarkable: false,
-                              estimate: .init(bytes: images, kind: .upTo),
-                              operation: .commands([.init(executable: docker, arguments: ["image", "prune", "-a", "-f"],
-                                                           timeout: 120, extraEnvironment: endpoint)])))
+                              detail: tx("These may include locally built images.", "Pueden incluir imágenes compiladas localmente."),
+                              safety: .showOnly, recognized: true, autoMarkable: false,
+                              estimate: .init(bytes: images, kind: .upTo), operation: .none))
         }
         if let cache = totals["Build Cache"], cache >= CleanupLimits.minimumOffer {
             rows.append(.init(id: "docker:build-cache", source: id, title: tx("Docker build cache", "Caché de compilación de Docker"),
-                              detail: detail, safety: .safe, recognized: true, autoMarkable: true,
+                              detail: detail, safety: .review, recognized: true, autoMarkable: false,
                               estimate: .init(bytes: cache, kind: .upTo),
                               operation: .commands([.init(executable: docker, arguments: ["builder", "prune", "-f"],
                                                            timeout: 120, extraEnvironment: endpoint)])))

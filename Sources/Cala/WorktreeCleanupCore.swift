@@ -159,7 +159,7 @@ struct WorktreeRepoScan: Equatable {
     var prunable: [WorktreePrunable]
     /// Set when the repository itself could not be read (then roots and prunable are empty).
     var error: String? = nil
-    /// Staging folders of an interrupted emptying that could not be deleted (with the reason); retried on every scan.
+    /// Registered folders preserved after an interrupted cleanup.
     var stagingLeft: [String] = []
 }
 
@@ -344,7 +344,7 @@ enum WorktreeCleanupCore {
     // MARK: Scan
 
     /// `busyDirs`: folders and files in use (working folders and open files of running processes); nil when they
-    /// could not be listed. Recovery of registered staging entries requires a known usage list.
+    /// could not be listed. Registered staging entries are reported for inspection.
     static func scan(repoRoot: String, busyDirs: [String]?) -> WorktreeRepoScan {
         scan(repoRoot: repoRoot, busyDirs: busyDirs, only: nil)
     }
@@ -362,7 +362,7 @@ enum WorktreeCleanupCore {
         }
         var stagingLeft: [String] = []
         if only == nil {
-            stagingLeft = clearStaging(commonDir: ctx.commonDir, busyDirs: busyDirs)
+            stagingLeft = pendingStaging(commonDir: ctx.commonDir)
             // A copy put back from the Trash is in its place again: Cala's lock has done its job. Only that copy: a
             // folder or a symlink someone put at the same path does not count.
             let restored = ctx.entries.dropFirst().filter { $0.locked && $0.lockReason == trashLockReason && !overlapsArchives($0.path) && isRestoredCopy($0, ctx: ctx) }
@@ -437,10 +437,26 @@ enum WorktreeCleanupCore {
         return realPath(dir) == realPath(admin)
     }
 
+    static func permittedCopy(_ path: String, home: String) -> Bool {
+        guard let resolved = CleanupDiscoveryPaths(home: home).permittedPath(path) else { return false }
+        return CleanupFS.sameVolumeAsHome(resolved, home: home)
+    }
+
+    static func canInspectStatus(_ path: String) -> Bool {
+        let result = WorktreeGit.run(["config", "--get-regexp", #"^filter\..*\.(clean|process)$"#], cwd: path)
+        return result.status == 1 && result.out.isEmpty && result.err.isEmpty
+    }
+
     private static func evaluate(_ e: WorktreeListEntry, children: [WorktreeNode], parentBranch: String?,
                                  ctx: RepoContext, busyDirs: [String]?, retiredContainers: [String: WorktreeDirectoryID]) -> WorktreeNode {
         var node = WorktreeNode(path: e.path, branch: e.branch, head: e.head, locked: e.locked, detached: e.detached,
                                 children: children)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        guard permittedCopy(e.gitPath.isEmpty ? e.path : e.gitPath, home: home) else {
+            node.verdict = .error(tx("Copy outside permitted local storage.", "Copia fuera del almacenamiento local permitido."))
+            node.groupVerdict = node.verdict
+            return node
+        }
         node.identity = WorktreeDirectoryID.read(e.path)
         if overlapsArchives(e.path) {
             node.verdict = .error("Xcode Archives")
@@ -529,6 +545,9 @@ enum WorktreeCleanupCore {
 
     static func changes(in wt: String, head: String, childPaths: [String], parentBranch: String?,
                                 ctx: RepoContext, retiredContainers: [String: WorktreeDirectoryID] = [:]) -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir]), WorktreeCleanupError> {
+        guard canInspectStatus(wt) else {
+            return .failure(.init(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git.")))
+        }
         let st = WorktreeGit.run(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--ignore-submodules=none", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], cwd: wt)
         guard st.status == 0 else { return .failure(WorktreeCleanupError(message: gitMessage(st.err, or: "git status failed"))) }
         // git status exits 0 even when it could not read a folder: what it did not see cannot be judged.
@@ -939,6 +958,7 @@ enum WorktreeCleanupCore {
     /// every commit of its HEAD, branches, tags, stash and reflogs is on a remote-tracking branch. Otherwise it blocks like any other repository inside (an editable
     /// `pip install -e git+…` with a local fix, say).
     static func dependencyCheckout(_ dir: String) -> NestedSearch {
+        guard canInspectStatus(dir) else { return .unreadable(dir) }
         let st = WorktreeGit.run(["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"],
                                  cwd: dir, timeout: 120)
         guard st.status == 0, readWarning(st.err) == nil else { return .unreadable(dir) }
@@ -997,102 +1017,59 @@ enum WorktreeCleanupCore {
         return .success(refs)
     }
 
-    /// Hook for tests: runs right before each `git worktree remove` or move to the Trash, after the last check.
+    /// Test hook before rechecking the selected leaf copy.
     static var beforeRemoveHook: ((String) -> Void)?
 
-    /// Why a verdict stops removal, or nil. Unique work only passes when it goes to the Trash.
-    private static func removalBlocker(_ v: WorktreeVerdict, trashing: Bool) -> String? {
+    /// Why a verdict blocks an action on a checkout.
+    private static func removalBlocker(_ v: WorktreeVerdict) -> String? {
         switch v {
         case .locked: return "locked"
         case .busy: return "in use"
         case .error(let m): return m
         case .foreignNested(let p): return "another repository inside (\(p))"
-        case .unique where !trashing: return "has unsaved work; it can only go to the Trash"
         default: return nil
         }
     }
 
-    /// Removes the node and its inner worktrees (deepest first) after checking the current state of that group again.
-    /// Git removes only verified clean copies without forcing. Modified copies keep their full tree in the Trash.
+    /// Moves a verified leaf checkout intact, retaining its index and a separate snapshot.
     static func remove(_ node: WorktreeNode, repoRoot: String, trash: ((String) throws -> String?)? = nil,
                        busyDirs: [String]?, warnings: ((String) -> Void)? = nil) -> String? {
-        guard let busyDirs else { return node.name + ": " + "could not check which folders are in use" }
-        let fresh = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: node.path)
-        if let e = fresh.error { return node.name + ": " + e }
-        let path = realPath(node.path)
-        guard let current = find(path, in: fresh.roots) else {
-            return pathExists(node.path) ? node.name + ": not in the worktree list anymore; scan again" : nil
+        let name = node.name, p = node.path
+        guard let trash, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
+        guard let busyDirs else { return name + ": could not check which folders are in use" }
+        if let why = removalBlocker(node.verdict) { return name + ": " + why }
+        beforeRemoveHook?(p)
+        let fresh = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: p)
+        if let error = fresh.error { return name + ": " + error }
+        guard p != fresh.repoRoot, let now = find(p, in: fresh.roots), now.children.isEmpty,
+              now.identity != nil, now.identity == node.identity, now.head == node.head, now.branch == node.branch,
+              lossSignature(now).isSubset(of: lossSignature(node)) else {
+            return name + ": the worktree changed since it was checked; scan again"
         }
-        let changed = node.name + ": the worktree changed since it was checked; scan again"
-        guard current.identity != nil, current.identity == node.identity, current.head == node.head, current.branch == node.branch,
-              ([current] + descendants(current)).flatMap(\.regenerable).allSatisfy(([node] + descendants(node)).flatMap(\.regenerable).contains),
-              Set(descendants(current).map(\.path)) == Set(descendants(node).map { realPath($0.path) }) else { return changed }
-        // The stricter of the verdict the caller saw and the re-scan decides.
-        for v in [node.groupVerdict, current.groupVerdict] {
-            if let why = removalBlocker(v, trashing: trash != nil) { return node.name + ": " + why }
+        if let why = removalBlocker(now.verdict) { return name + ": " + why }
+        if now.orphanCommits > 0, case .failure(let error) = keepOrphans(name: name, head: now.head, tips: now.orphanTips, repo: fresh.repoRoot) {
+            return name + ": " + error.message
         }
-        // Nothing that is not generated may have appeared or changed (content, size or time) since the user saw it.
-        guard lossSignature(current).isSubset(of: lossSignature(node)) else { return changed }
-        let nodes = Dictionary(([node] + descendants(node)).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-        for p in removalOrder(current) {
-            let name = (p as NSString).lastPathComponent
-            guard p != fresh.repoRoot else { return node.name + ": refusing to remove the main worktree" }
-            beforeRemoveHook?(p)
-            // Checked again right before this one goes (its inner worktrees are already gone): anything that is not
-            // generated and appeared or changed meanwhile (a new .env.local, a lock, a repository...) stops here.
-            let retired = nodes[p]?.childContainers ?? [:]
-            let again = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: p, retiredContainers: retired)
-            if let e = again.error { return name + ": " + e }
-            guard let was = nodes[p], let now = find(p, in: again.roots) else { return name + ": not in the worktree list anymore; scan again" }
-            let changedHere = name + ": the worktree changed since it was checked; scan again"
-            guard now.identity != nil, now.identity == was.identity, now.head == was.head, now.branch == was.branch, now.children.isEmpty,
-                  now.regenerable.allSatisfy(was.regenerable.contains) else { return changedHere }
-            if let why = removalBlocker(now.verdict, trashing: trash != nil) { return name + ": " + why }
-            guard lossSignature(now, withDescendants: false).isSubset(of: lossSignature(was, withDescendants: false)) else { return changedHere }
-            if (was.verdict.hasUniqueWork || now.verdict.hasUniqueWork), let trash {
-                // What git alone keeps is saved in refs first, then the entry is locked so no prune or gc drops its
-                // admin folder (index, HEAD, reflog) while the copy is in the Trash.
-                if now.orphanCommits > 0, case .failure(let error) = keepOrphans(name: name, head: now.head, tips: now.orphanTips, repo: fresh.repoRoot) {
-                    return name + ": " + error.message
-                }
-                let saved: SavedWork
-                do { saved = try saveWork(now) } catch {
-                    let problem = (error as? WorktreeCleanupError)?.message ?? tagFile + error.localizedDescription
-                    return name + ": " + problem
-                }
-                for path in saved.raw.omitted { warnings?(name + ": " + tx("File larger than 100 MB left out of the snapshot: \(path)", "Archivo de más de 100 MB omitido de la instantánea: \(path)")) }
-                guard moveLock.withLock({ movingToTrash.insert(p).inserted }) else { return name + ": in use" }
-                defer { _ = moveLock.withLock { movingToTrash.remove(p) } }
-                let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, p], cwd: fresh.repoRoot)
-                guard lock.status == 0 else { return name + ": " + gitMessage(lock.err, or: "could not lock the worktree") }
-                do {
-                    beforeSnapshotVerification?(p)
-                    try validate(saved, node: now)
-                    guard WorktreeDirectoryID.read(p) == was.identity else { throw snapshotChanged }
-                    _ = try trash(p)
-                } catch {
-                    if WorktreeDirectoryID.read(p) == was.identity {
-                        _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
-                    }
-                    return name + ": " + tagFile + error.localizedDescription
-                }
-                continue
+        let saved: SavedWork
+        do { saved = try saveWork(now) } catch {
+            let problem = (error as? WorktreeCleanupError)?.message ?? tagFile + error.localizedDescription
+            return name + ": " + problem
+        }
+        for path in saved.raw.omitted { warnings?(name + ": " + tx("File larger than 100 MB left out of the snapshot: \(path)", "Archivo de más de 100 MB omitido de la instantánea: \(path)")) }
+        guard moveLock.withLock({ movingToTrash.insert(p).inserted }) else { return name + ": in use" }
+        defer { _ = moveLock.withLock { movingToTrash.remove(p) } }
+        let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, p], cwd: fresh.repoRoot)
+        guard lock.status == 0 else { return name + ": " + gitMessage(lock.err, or: "could not lock the worktree") }
+        do {
+            beforeSnapshotVerification?(p)
+            try validate(saved, node: now)
+            guard WorktreeDirectoryID.read(p) == node.identity else { throw snapshotChanged }
+            _ = try trash(p)
+        } catch {
+            if WorktreeDirectoryID.read(p) == node.identity {
+                _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
             }
-            guard now.verdict.removable, WorktreeDirectoryID.read(p) == was.identity else { return changedHere }
-            if !now.regenerable.isEmpty {
-                let problems = discardAll(now.regenerable, worktree: p, stagingRoot: stagingRoot(worktree: p))
-                if let problem = problems.sorted(by: { $0.key < $1.key }).first { return name + ": " + problem.value }
-            }
-            let status = WorktreeGit.run(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status",
-                                          "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
-                                          "--ignore-submodules=none"], cwd: p)
-            guard status.status == 0, status.err.isEmpty,
-                  parseStatus(status.out).allSatisfy({ isEmptyContainer($0.path, status: $0.status, root: p, approved: retired) }),
-                  WorktreeDirectoryID.read(p) == was.identity else { return changedHere }
-            let r = WorktreeGit.run(["-c", "core.hooksPath=/dev/null", "worktree", "remove", "--", p], cwd: fresh.repoRoot, timeout: 600)
-            if r.status != 0 {
-                return (p as NSString).lastPathComponent + ": " + gitMessage(r.err, or: "git worktree remove failed")
-            }
+            return name + ": " + tagFile + error.localizedDescription
         }
         return nil
     }
@@ -1311,9 +1288,6 @@ enum WorktreeCleanupCore {
 
     // MARK: Dependencies and caches
 
-    /// Files next to a Python cache that say the folder is a Python project.
-    static let pythonProjectFiles = ["pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini", "mypy.ini",
-                                     "ruff.toml", ".ruff.toml", "requirements.txt"]
     private static func fileVersion(_ st: stat) -> String {
         let m = st.st_mtimespec, c = st.st_ctimespec
         return "\(st.st_dev):\(st.st_ino):\(st.st_mode):\(st.st_size):\(m.tv_sec).\(m.tv_nsec):\(c.tv_sec).\(c.tv_nsec)"
@@ -1346,85 +1320,9 @@ enum WorktreeCleanupCore {
         return (r.out.trimmingCharacters(in: .newlines), entries)
     }
 
-    /// The tracked tool configuration establishes the cache kind. Package installs have no verified pristine bytes.
+    /// A tracked tool configuration cannot prove the contents of an ignored folder are reproducible.
     static func regenerableDirs(wt: String, ignored: [String], tracked: Set<String>, childRels: [String]) -> [WorktreeRegenerableDir] {
-        var out: [WorktreeRegenerableDir] = []
-        var pyDirsCache: Set<String>?
-        func pyDirs() -> Set<String> {
-            if let pyDirsCache { return pyDirsCache }
-            let dirs = Set(tracked.filter { $0.hasSuffix(".py") }.map { ($0 as NSString).deletingLastPathComponent })
-            pyDirsCache = dirs
-            return dirs
-        }
-        for rel in ignored.sorted() {
-            let parent = (rel as NSString).deletingLastPathComponent
-            let name = (rel as NSString).lastPathComponent
-            func at(_ file: String) -> String { parent.isEmpty ? file : parent + "/" + file }
-            func trackedHere(_ files: [String]) -> Bool { files.contains { tracked.contains(at($0)) } }
-            func configs(_ base: String, _ exts: [String]) -> [String] { exts.map { base + "." + $0 } }
-            let js = ["js", "mjs", "cjs", "ts", "mts"]
-            func tool(_ files: [String], deps: [String]) -> Bool {
-                trackedHere(files) || dependsOn(wt: wt, packageJSON: at("package.json"), tracked: tracked, any: deps)
-            }
-            var target = rel, kind = name
-            let ok: Bool
-            switch name {
-            case ".next": ok = tool(configs("next.config", js), deps: ["next"])
-            case ".nuxt": ok = tool(configs("nuxt.config", js), deps: ["nuxt"])
-            case ".output": ok = tool(configs("nuxt.config", js) + configs("nitro.config", js), deps: ["nuxt", "nitropack", "nitro"])
-            case ".svelte-kit": ok = tool(configs("svelte.config", js), deps: ["@sveltejs/kit"])
-            case ".angular": ok = tool(["angular.json"], deps: ["@angular/cli", "@angular/core"])
-            case ".turbo", "cache":
-                // Only Turborepo's cache: `.turbo/config.json` links the repository to a remote cache and stays.
-                let turbo = name == ".turbo" ? rel : parent
-                guard (turbo as NSString).lastPathComponent == ".turbo" else { continue }
-                target = turbo + "/cache"; kind = ".turbo/cache"
-                let root = (turbo as NSString).deletingLastPathComponent
-                let json = root.isEmpty ? "turbo.json" : root + "/turbo.json"
-                ok = tracked.contains(json) || dependsOn(wt: wt, packageJSON: root.isEmpty ? "package.json" : root + "/package.json",
-                                                        tracked: tracked, any: ["turbo"])
-            case ".parcel-cache": ok = tool([".parcelrc"], deps: ["parcel"])
-            case ".vercel", "output":
-                // `.vercel/` ignored whole (it also holds the project link, which stays) or `.vercel/output/` itself.
-                let vercel = name == ".vercel" ? rel : parent
-                guard (vercel as NSString).lastPathComponent == ".vercel" else { continue }
-                target = vercel + "/output"; kind = ".vercel/output"
-                let root = (vercel as NSString).deletingLastPathComponent
-                ok = tracked.contains(root.isEmpty ? "vercel.json" : root + "/vercel.json") || isRegularFile(wt + "/" + vercel + "/project.json")
-            case ".build":
-                kind = "Swift .build"
-                ok = trackedHere(["Package.swift"]) && isRegularFile(wt + "/" + rel + "/CACHEDIR.TAG")
-            case "target":
-                kind = "Rust target"
-                ok = trackedHere(["Cargo.toml"]) && isRegularFile(wt + "/" + rel + "/CACHEDIR.TAG")
-            case "__pycache__": ok = pyDirs().contains(parent)
-            case ".pytest_cache", ".mypy_cache", ".ruff_cache":
-                ok = isRegularFile(wt + "/" + rel + "/CACHEDIR.TAG") && (trackedHere(pythonProjectFiles) || pyDirs().contains(parent))
-            case ".tox": ok = trackedHere(["tox.ini", "pyproject.toml", "setup.cfg"])
-            case ".nox": ok = trackedHere(["noxfile.py"])
-            default: continue
-            }
-            guard ok, realDirectoryChain(wt: wt, rel: target) else { continue }
-            guard !tracked.contains(where: { $0 == target || $0.hasPrefix(target + "/") }),
-                  !childRels.contains(where: { $0 == target || $0.hasPrefix(target + "/") || target.hasPrefix($0 + "/") })
-            else { continue }
-            let path = wt + "/" + target
-            guard !overlapsArchives(path), let identity = WorktreeDirectoryID.read(path), let inventory = treeInventory(path),
-                  WorktreeDirectoryID.read(path) == identity, !out.contains(where: { $0.path == path }) else { continue }
-            out.append(WorktreeRegenerableDir(path: path, kind: kind, inventory: inventory, identity: identity))
-        }
-        return out
-    }
-
-    /// The tracked package.json lists one of `any` in its dependencies or devDependencies.
-    private static func dependsOn(wt: String, packageJSON: String, tracked: Set<String>, any names: [String]) -> Bool {
-        guard tracked.contains(packageJSON), fileSize(wt + "/" + packageJSON) < 4_000_000,
-              let data = FileManager.default.contents(atPath: wt + "/" + packageJSON),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        for key in ["dependencies", "devDependencies"] {
-            if let deps = obj[key] as? [String: Any], names.contains(where: { deps[$0] != nil }) { return true }
-        }
-        return false
+        []
     }
 
     /// Every folder from the worktree down to `rel` is a real folder, not a symlink.
@@ -1439,7 +1337,7 @@ enum WorktreeCleanupCore {
     }
 
     /// Folder for emptying inside a worktree's own git folder (`<common>/worktrees/<id>/cala-emptying`): on the same
-    /// disk as the main repository, outside every worktree, and cleaned before each scan. nil when it cannot be found.
+    /// disk as the main repository, outside every worktree. nil when it cannot be found.
     static let stagingName = "cala-emptying"
     static func stagingRoot(worktree: String) -> String? {
         let r = WorktreeGit.run(["rev-parse", "--path-format=absolute", "--git-dir"], cwd: worktree, timeout: 30)
@@ -1458,10 +1356,8 @@ enum WorktreeCleanupCore {
     private static func registration(_ name: String) -> String { "com.cala.emptying." + name }
 
     /// The private staging directory may predate Cala. Only UUID entries registered on this particular
-    /// directory, with the inspected identity and no open path, are eligible for crash recovery.
-    static func clearStaging(commonDir: String, busyDirs: [String]?) -> [String] {
-        guard let busyDirs else { return [] }
-        let busy = busyDirs.map(realPath)
+    /// directory are reported for manual inspection. Scanning never finishes an interrupted cleanup.
+    private static func pendingStaging(commonDir: String) -> [String] {
         let base = commonDir + "/worktrees"
         let linked = isRealDirectory(base) ? (try? FileManager.default.contentsOfDirectory(atPath: base)) ?? [] : []
         var left: [String] = []
@@ -1471,18 +1367,12 @@ enum WorktreeCleanupCore {
             let fd = openNoFollow(commonDir, parts[...])
             guard fd >= 0 else { continue }
             defer { close(fd) }
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
             for name in (try? FileManager.default.contentsOfDirectory(atPath: root)) ?? [] where UUID(uuidString: name) != nil {
                 let key = registration(name)
                 var bytes = [UInt8](repeating: 0, count: 8192)
                 let length = fgetxattr(fd, key, &bytes, bytes.count, 0, 0)
-                guard length > 0, let record = try? JSONDecoder().decode(StagingRecord.self, from: Data(bytes[..<length])) else { continue }
-                let path = root + "/" + name
-                if busy.contains(where: { $0 == path || $0.hasPrefix(path + "/") || $0 == record.original || $0.hasPrefix(record.original + "/") }) {
-                    left.append(path + ": in use")
-                    continue
-                }
-                if let problem = finishRegistered(root: root, fd: fd, name: name, record: record) { left.append(path + ": " + problem) }
+                guard length > 0, (try? JSONDecoder().decode(StagingRecord.self, from: Data(bytes[..<length]))) != nil else { continue }
+                left.append(root + "/" + name)
             }
         }
         return left
@@ -1566,7 +1456,7 @@ enum WorktreeCleanupCore {
             guard fd >= 0 else { return errnoText() }
             defer { close(fd) }
             var bytes = [UInt8](repeating: 0, count: 8192)
-            guard flock(fd, LOCK_EX) == 0 else { return errnoText() }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return errnoText() }
             let length = fgetxattr(fd, registration(name), &bytes, bytes.count, 0, 0)
             guard length > 0, let record = try? JSONDecoder().decode(StagingRecord.self, from: Data(bytes[..<length])),
                   record.identity == expected else { return "the folder changed since it was checked" }
@@ -1617,7 +1507,7 @@ enum WorktreeCleanupCore {
         guard current.identity != nil, current.identity == node.identity, current.head == node.head, current.branch == node.branch,
               Set(descendants(current).map(\.path)) == Set(descendants(node).map { realPath($0.path) }) else { return ([], [changed]) }
         for v in [node.groupVerdict, current.groupVerdict] where !v.allowsEmptying {
-            return ([], [node.name + ": " + (removalBlocker(v, trashing: true) ?? "cannot be emptied")])
+            return ([], [node.name + ": " + (removalBlocker(v) ?? "cannot be emptied")])
         }
         let group = [current] + descendants(current)
         let now = Dictionary(group.flatMap(\.regenerable).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })

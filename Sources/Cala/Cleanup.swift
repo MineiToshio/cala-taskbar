@@ -19,13 +19,13 @@ enum Git {
 // MARK: - Models
 
 /// A top-level linked worktree (an agent's working copy), with its inner worktrees, as the window shows it. Its
-/// verdict is the group's: the worst of the worktree and everything inside it, because deleting it deletes them all.
+/// verdict is the group's: the worst of the worktree and everything inside it, so the detail can explain which copy needs attention.
 struct WorktreeRow: Identifiable, Equatable {
     var id: String { node.path }
     let repoRoot: String
     let mainBranch: String
     var node: WorktreeNode
-    /// Estimated bytes freed by deleting the copy (inner worktrees live inside it, so they are included).
+    /// Size of the physical copy, including nested worktrees.
     var deleteBytes: Int64?
     /// Estimated bytes freed by emptying its dependency and cache folders.
     var emptyBytes: Int64?
@@ -42,12 +42,10 @@ struct WorktreeRow: Identifiable, Equatable {
     func isActive(now: Date = Date()) -> Bool {
         lastActivity.map { now.timeIntervalSince($0) < WorktreeSizing.activeWindow } ?? false
     }
-    /// The copy itself can go: deleted when nothing would be lost, moved to the Trash when it has unsaved work.
-    var canDelete: Bool { verdict.removable || verdict.hasUniqueWork }
-    var goesToTrash: Bool { verdict.hasUniqueWork }
+    var canDelete: Bool { node.children.isEmpty && (verdict.removable || verdict.hasUniqueWork) }
     /// Emptying is offered only when it frees at least `WorktreeSizing.emptyThreshold`.
     var canEmpty: Bool {
-        verdict.allowsEmptying && !regenerable.isEmpty && (emptyBytes ?? 0) >= WorktreeSizing.emptyThreshold
+        node.children.isEmpty && verdict.allowsEmptying && !regenerable.isEmpty && (emptyBytes ?? 0) >= WorktreeSizing.emptyThreshold
     }
 
     func allows(_ action: WorktreeAction) -> Bool {
@@ -74,7 +72,7 @@ struct WorktreeOrphanEntry: Identifiable, Equatable {
     let entry: WorktreePrunable
     /// Cala moved its folder to the Trash and it is still there: nothing is offered (the work can be put back).
     var inTrash = false
-    /// Cala moved it to the Trash and the Trash was emptied since: cleaning unlocks the entry and frees its branch.
+    /// The registered folder has since left the Trash.
     var leftTrash: Bool { entry.trashLocked && !inTrash }
     var repoName: String { (repoRoot as NSString).lastPathComponent }
 }
@@ -99,8 +97,8 @@ struct WorktreeInventory: Equatable {
         }
         if !scan.stagingLeft.isEmpty {
             problems.append(WorktreeRepoProblem(repoRoot: scan.repoRoot, message: calendarText(
-                "Some emptied folders could not be deleted yet; Cala tries again on the next scan: ",
-                "Algunas carpetas vaciadas aún no se pudieron borrar; Cala lo intentará en el próximo análisis: ")
+                "Folders kept after an interrupted cleanup: ",
+                "Carpetas conservadas tras una limpieza interrumpida: ")
                 + scan.stagingLeft.joined(separator: "; ")))
         }
     }
@@ -207,9 +205,9 @@ enum WorktreeText {
         let v = group ? node.groupVerdict : node.verdict
         let cause = group ? worst(node) : node
         switch v {
-        case .cleanMerged: return calendarText("Can be deleted · its work is already in \(mainBranch)", "Se puede borrar · su trabajo ya está en \(mainBranch)")
-        case .clean: return calendarText("Can be deleted · no changes (the branch is kept)", "Se puede borrar · no tiene cambios (la rama se conserva)")
-        case .disposable: return calendarText("Can be deleted · only files that regenerate", "Se puede borrar · solo tiene archivos que se regeneran")
+        case .cleanMerged: return calendarText("Work already in \(mainBranch)", "Trabajo guardado en \(mainBranch)")
+        case .clean: return calendarText("No changes (the branch is kept)", "Sin cambios (la rama se conserva)")
+        case .disposable: return calendarText("Verified changes", "Cambios verificados")
         case .unique: return calendarText("Has unsaved work: ", "Tiene trabajo sin guardar: ") + lossText(group ? loss(node) : loss(own(node)))
         case .busy: return calendarText("In use now · left alone", "En uso ahora · no se toca")
         case .locked:
@@ -245,11 +243,7 @@ enum WorktreeText {
             out.append((.empty, calendarText("Empty dependencies and caches", "Vaciar dependencias y cachés") + size(row.emptyBytes)))
         }
         if row.canDelete {
-            if row.goesToTrash {
-                out.append((.delete, calendarText("Move copy to the Trash", "Mover copia a la Papelera")))
-            } else {
-                out.append((.delete, calendarText("Delete copy", "Borrar copia") + size(row.deleteBytes)))
-            }
+            out.append((.delete, calendarText("Move copy to the Trash", "Mover copia a la Papelera")))
         }
         return out
     }
@@ -282,8 +276,8 @@ enum WorktreeText {
     }
 
     static func orphanNote(_ n: Int) -> String {
-        calendarText("\(n) commit\(n == 1 ? "" : "s") on no branch; kept in refs/cala-backups",
-                     "\(n) commit\(n == 1 ? "" : "s") sin rama; se guardarán en refs/cala-backups")
+        calendarText("\(n) commit\(n == 1 ? "" : "s") on no branch",
+                     "\(n) commit\(n == 1 ? "" : "s") sin rama")
     }
 
     static func kind(_ c: WorktreeFileChange) -> String {
@@ -368,9 +362,7 @@ enum WorktreeText {
 
 /// What the user chose, checked against the rules: blocked rows and actions a row does not allow never get in.
 struct WorktreePlan: Equatable {
-    /// Copies deleted with git (nothing would be lost).
-    var delete: [WorktreeRow] = []
-    /// Copies with unsaved work: the whole folder goes to the Trash.
+    /// Whole checkouts moved to the Trash.
     var trash: [WorktreeRow] = []
     /// Copies whose dependency and cache folders are emptied; the copy, its code and its changes stay.
     var empty: [WorktreeRow] = []
@@ -381,21 +373,19 @@ struct WorktreePlan: Equatable {
             let a = actions[r.id] ?? .none
             guard a != .none, r.allows(a) else { continue }
             if a == .empty { plan.empty.append(r) }
-            else if r.goesToTrash { plan.trash.append(r) }
-            else { plan.delete.append(r) }
+            else { plan.trash.append(r) }
         }
         return plan
     }
 
-    var isEmpty: Bool { delete.isEmpty && trash.isEmpty && empty.isEmpty }
-    var rows: [WorktreeRow] { delete + trash + empty }
+    var isEmpty: Bool { trash.isEmpty && empty.isEmpty }
+    var rows: [WorktreeRow] { trash + empty }
     /// Paths in the order they go, per copy: deepest inner worktree first, the copy itself last.
-    var orders: [[String]] { (delete + trash).map { WorktreeCleanupCore.removalOrder($0.node) } }
+    var orders: [[String]] { trash.map { WorktreeCleanupCore.removalOrder($0.node) } }
 
-    /// What is freed now, without counting anything twice: each deleted copy, and the dependency and cache folders
-    /// of copies explicitly emptied. A copy moved to the Trash still takes its space.
+    /// Only emptied folders free space immediately. A copy in the Trash still occupies its space.
     var roots: [String] {
-        WorktreeSizing.union(delete.map(\.id) + empty.flatMap { $0.regenerable.map(\.path) })
+        WorktreeSizing.union(empty.flatMap { $0.regenerable.map(\.path) })
     }
 
     var affectedRoots: [String] { roots + trash.map(\.id) }
@@ -417,11 +407,6 @@ struct WorktreePlan: Equatable {
             return Array(items.prefix(limit)) + [calendarText("• …and \(n) more", "• …y \(n) más")]
         }
         var out: [String] = []
-        if !delete.isEmpty {
-            out.append(calendarText("Deleted (their work is already saved; branches are kept):",
-                                    "Se borran (su trabajo ya está guardado; las ramas se conservan):"))
-            out += capped(delete.map { item($0, $0.deleteBytes) })
-        }
         if !empty.isEmpty {
             out.append(calendarText("Dependencies and caches emptied (code and changes are not touched):",
                                     "Se vacían dependencias y cachés (el código y los cambios no se tocan):"))
@@ -448,7 +433,7 @@ struct WorktreePlan: Equatable {
         if !trash.isEmpty {
             if trashAutoEmpties() { lines.append(CleanupText.autoEmptyTrash) }
             for row in trash {
-                for node in row.nodes where node.verdict.hasUniqueWork {
+                for node in row.nodes {
                     let omitted = node.changes.filter {
                         $0.status == "!!" || ($0.status == "??" && $0.bytes > CleanupLimits.snapshotMaxFile)
                     }
@@ -471,7 +456,7 @@ enum WorktreeRemoval {
     struct Outcome: Equatable {
         var removed: [String] = []
         var emptied: [String] = []
-        /// Copies (inner ones included) moved to the Trash.
+        /// Copies moved to the Trash.
         var trashed = 0
         var problems: [String] = []
     }
@@ -503,15 +488,6 @@ enum WorktreeRemoval {
             let b = busy()
             if b == nil && !warned { out.problems.append(unknown); warned = true }
             return b
-        }
-        for row in plan.delete {
-            guard let busyDirs = current() else { continue }
-            if let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, busyDirs: busyDirs,
-                                                        warnings: { out.problems.append(WorktreeText.core($0)) }) {
-                out.problems.append(WorktreeText.core(problem))
-            } else {
-                out.removed.append(row.id)
-            }
         }
         for row in plan.trash {
             guard let busyDirs = current() else { continue }
@@ -729,7 +705,6 @@ private struct WorktreeMeasurementSource: CleanupSource {
 
 final class CleanupModel: ObservableObject {
     static let shared = CleanupModel()
-    static let trashID = "__trash"
 
     @Published var worktrees: [WorktreeRow] = []
     @Published var repoProblems: [WorktreeRepoProblem] = []
@@ -738,7 +713,6 @@ final class CleanupModel: ObservableObject {
     @Published private(set) var rows: [CleanupRow] = []
     @Published private(set) var backups: [CalaBackup] = []
     @Published private(set) var trashedCopies: [WorktreeTrashRecord] = []
-    var hasTrashedCopies: Bool { !trashedCopies.isEmpty || orphans.contains { $0.entry.trashLocked && $0.inTrash } }
     @Published private(set) var diskLevel: SystemLevel?
     @Published private(set) var scanningWorktrees = false
     @Published private var scanningRows = false
@@ -749,21 +723,21 @@ final class CleanupModel: ObservableObject {
     @Published var actions: [String: WorktreeAction] = [:] {
         didSet {
             if actions != oldValue {
-                selected.formIntersection(Set(selectedRows.map(\.id)).union([Self.trashID]))
+                selected.formIntersection(Set(selectedRows.map(\.id)))
                 refreshSelectionSize()
             }
         }
     }
     @Published private(set) var selectionBytes: Int64? = 0
     @Published private(set) var recommendedBytes: Int64?
+    var hasRecommendations: Bool {
+        let suggested = recommendation()
+        return !suggested.actions.isEmpty || !suggested.rows.isEmpty
+    }
     @Published var message = ""
-    @Published private(set) var trashNotice: String?
-    @Published var trashCount: Int?
-    @Published var trashDenied = false
+    @Published private(set) var trashSize: String?
     @Published var trashChecking = false
     @Published private var runningApps: [RunningAppInfo] = []
-
-    var emptyTrash: (@escaping (Bool) -> Void) -> Void = TrashService.empty
 
     private var lastWorktreeScan: Date?
     private var scanToken: ModuleCancellation?
@@ -774,10 +748,9 @@ final class CleanupModel: ObservableObject {
         additionalEstimators: [recommendationEstimator]
     )
     private let worktreeScanQueue = DispatchQueue(label: "cala.cleanup.worktrees", qos: .utility)
-    private let history = AgentHistorySource()
     private lazy var engine = CleanupEngine(
         sources: [ToolCacheSource(), XcodeSource(), DockerCleanupSource(), XDGCacheSource(), AppCacheSource(),
-                  ProjectSpaceSource(), history, WorktreeMeasurementSource()],
+                  ProjectSpaceSource(), AgentHistorySource(), WorktreeMeasurementSource()],
         cache: measurementCache
     )
 
@@ -855,51 +828,27 @@ final class CleanupModel: ObservableObject {
 
     private func autoCheckTrash() {
         guard !trashChecking else { return }
-        trashCount = nil
-        trashDenied = false
         trashChecking = true
-        TrashService.permission { status in
-            switch status {
-            case .granted: self.countTrash()
-            case .denied: self.trashDenied = true; self.trashChecking = false
-            case .notAsked: self.trashChecking = false
+        trashSize = nil
+        DispatchQueue.global(qos: .utility).async {
+            let result = DiskService.size(of: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path)
+            DispatchQueue.main.async {
+                self.trashChecking = false
+                self.trashSize = result.partial && result.bytes == 0 ? nil : (result.partial ? "≥ " : "") + diskBytes(result.bytes)
             }
         }
     }
 
-    func checkTrash() {
-        guard !trashChecking, !working else { return }
-        trashChecking = true
-        countTrash()
-    }
-
-    private func countTrash() {
-        TrashService.count { n, denied in
-            self.trashCount = n; self.trashDenied = denied; self.trashChecking = false
-        }
-    }
-
-    var trashAllowed: Bool { CleanupRules.emptyTrashAllowed(copiesGoingToTrash: worktreePlan.trash.count) }
-    var trashCheckboxEnabled: Bool { trashAllowed && !trashChecking && (trashCount ?? 0) > 0 }
-    var trashSelected: Bool { trashCheckboxEnabled && selected.contains(Self.trashID) }
-
     func setSelected(_ id: String, _ on: Bool) {
         guard on else { selected.remove(id); return }
-        if id == Self.trashID {
-            guard trashCheckboxEnabled else { return }
-        } else {
-            guard let row = rows.first(where: { $0.id == id }), canSelect(row) else { return }
-            let roots = CleanupRules.selectionRoots(row)
-            let compatible = CleanupRules.withoutOverlaps(selectedRows, excluding: roots)
-            selected = Set(compatible.map(\.id)).union(selected.intersection([Self.trashID])).union([id])
-            return
-        }
-        selected.insert(id)
+        guard let row = rows.first(where: { $0.id == id }), canSelect(row) else { return }
+        let compatible = CleanupRules.withoutOverlaps(selectedRows, excluding: CleanupRules.selectionRoots(row))
+        selected = Set(compatible.map(\.id)).union([id])
     }
 
     func scan(force: Bool = false) {
         guard !working, !scanning, !force || canRescan else { return }
-        message = ""; trashNotice = nil; selected = []; actions = [:]
+        message = ""; selected = []; actions = [:]
         diskLevel = DiskInfo.read()?.level
         if force { measurementCache.invalidate() }
         scan(CleanupScanScope.onOpen(lastWorktreeScan: lastWorktreeScan, force: force))
@@ -991,7 +940,7 @@ final class CleanupModel: ObservableObject {
         scanToken = nil
         diskLevel = DiskInfo.read()?.level
         refreshRunning()
-        selected.formIntersection(Set(rows.filter(canSelect).map(\.id)).union([Self.trashID]))
+        selected.formIntersection(Set(rows.filter(canSelect).map(\.id)))
         refreshSelectionSize()
         refreshRecommendation()
     }
@@ -1089,7 +1038,7 @@ final class CleanupModel: ObservableObject {
 
     private func recommendation(now: Date = Date()) -> (rows: Set<String>, actions: [String: WorktreeAction]) {
         let copies = CleanupRules.recommended(rows: [], worktrees: worktrees.map {
-            ($0.id, $0.verdict.removable, $0.canEmpty, $0.isActive(now: now), $0.goesToTrash)
+            ($0.id, $0.canDelete && $0.verdict.removable, $0.canEmpty, $0.isActive(now: now))
         })
         let plan = WorktreePlan.make(worktrees, actions: copies.actions)
         return (CleanupRules.recommendedRows(rows.filter(isAvailable), excluding: plan.affectedRoots), copies.actions)
@@ -1108,23 +1057,16 @@ final class CleanupModel: ObservableObject {
         let suggested = recommendation()
         selected = suggested.rows
         actions = suggested.actions
-        trashNotice = nil
     }
 
     func setAction(_ id: String, _ action: WorktreeAction) {
         guard let row = worktrees.first(where: { $0.id == id }), row.allows(action) else { return }
         actions[id] = action == .none ? nil : action
-        if row.goesToTrash && action == .delete {
-            let decision = CleanupRules.onChooseTrashGoingCopy(emptyTrashSelected: selected.contains(Self.trashID))
-            if !decision.emptyTrash { selected.remove(Self.trashID) }
-            if let notice = decision.notice { trashNotice = notice }
-        }
-        if trashAllowed { trashNotice = nil }
     }
 
     func markDeletable(now: Date = Date()) {
         var a = actions
-        for r in worktrees where r.verdict.removable && !r.isActive(now: now) { a[r.id] = .delete }
+        for r in worktrees where r.canDelete && r.verdict.removable && !r.isActive(now: now) { a[r.id] = .delete }
         actions = a
     }
 
@@ -1153,51 +1095,6 @@ final class CleanupModel: ObservableObject {
         guard canRescan, addedFolders.contains(path) else { return }
         ConfigStore.shared.config.cleanupProjectFolders.removeAll { $0 == path }
         scan(force: true)
-    }
-
-    /// Asks first, then removes one orphan entry.
-    func confirmPrune(_ o: WorktreeOrphanEntry) {
-        guard !working, !scanning, !o.entry.onUnmountedVolume, !o.inTrash else { return }
-        let name = (o.entry.path as NSString).lastPathComponent
-        guard Self.confirm(tx("Remove the record for \(name)?", "¿Quitar el registro de \(name)?"),
-                           Self.pruneLines(o), button: CleanupText.removeRecord.text()) else { return }
-        prune([o])
-    }
-
-    /// The text of the confirmation for removing a worktree record.
-    static func pruneLines(_ o: WorktreeOrphanEntry) -> [String] {
-        var lines = [(o.entry.path as NSString).abbreviatingWithTildeInPath]
-        if o.leftTrash {
-            lines.append(calendarText("Cala moved this copy to the Trash and it is not there anymore. Only git's note about it is removed, which frees its branch.",
-                                      "Cala movió esta copia a la Papelera y ya no está allí. Solo se quita la nota que guarda git de ella, lo que libera su rama."))
-            lines.append(calendarText("If you took it out of the Trash, put it back in its original place first.",
-                                      "Si la sacaste de la Papelera, devuélvela primero a su lugar original."))
-        } else {
-            lines.append(calendarText("Only git's note about this copy is removed; its folder is already gone.",
-                                      "Solo se quita la nota que guarda git de esta copia; su carpeta ya no existe."))
-        }
-        if o.entry.orphanCommits > 0 { lines.append(WorktreeText.orphanNote(o.entry.orphanCommits) + ".") }
-        return lines
-    }
-
-    func prune(_ entries: [WorktreeOrphanEntry]) {
-        let entries = entries.filter { !$0.entry.onUnmountedVolume && !$0.inTrash }
-        guard !entries.isEmpty, !working, !scanning else { return }
-        working = true; message = ""
-        DispatchQueue.global(qos: .utility).async {
-            var problems: [String] = []
-            for (repo, items) in Dictionary(grouping: entries, by: \.repoRoot) {
-                let result = WorktreeCleanupCore.prune(items.map(\.entry), repoRoot: repo)
-                for (path, problem) in result {
-                    if let problem { problems.append((path as NSString).lastPathComponent + ": " + WorktreeText.core(problem)) }
-                }
-            }
-            DispatchQueue.main.async {
-                self.working = false
-                self.message = problems.isEmpty ? tx("Records removed.", "Registros quitados.") : problems.prefix(5).joined(separator: "\n")
-                self.scan(.worktrees, replacing: Set(entries.map(\.repoRoot)))
-            }
-        }
     }
 
     func restore(_ backup: CalaBackup) {
@@ -1230,52 +1127,11 @@ final class CleanupModel: ObservableObject {
         }
     }
 
-    func confirmOldConversations() {
-        guard !working, !scanning, let context = scanContext else { return }
-        working = true
-        message = ""
-        let engine = self.engine, history = self.history
-        DispatchQueue.global(qos: .utility).async {
-            let offer = history.oldConversationsAction(Self.datedContext(context))
-            DispatchQueue.main.async {
-                guard let offer else {
-                    self.working = false
-                    self.message = tx("No old conversations were found that Cala could move safely.",
-                                      "No se encontraron conversaciones antiguas que Cala pudiera mover de forma segura.")
-                    return
-                }
-                let count = offer.paths.count
-                var lines = [tx("\(count) files and folders from conversations older than six months will move to the Trash.",
-                                "\(count) archivos y carpetas de conversaciones de hace más de seis meses irán a la Papelera.")]
-                if CleanupBackups.trashAutoEmpties() { lines.append(CleanupText.autoEmptyTrash) }
-                lines += offer.paths.map { "• " + ($0 as NSString).abbreviatingWithTildeInPath }
-                let move = tx("Move to Trash", "Mover a la Papelera")
-                guard Self.confirm(CleanupText.oldConversations.text(), lines, button: move) else {
-                    self.working = false
-                    return
-                }
-                self.selected.remove(Self.trashID)
-                DispatchQueue.global(qos: .utility).async {
-                    let results = engine.perform([offer], Self.datedContext(context))
-                    DispatchQueue.main.async {
-                        self.working = false
-                        self.message = results.allSatisfy(\.done)
-                            ? tx("Old conversations moved to the Trash.", "Conversaciones antiguas movidas a la Papelera.")
-                            : results.flatMap(\.problems).joined(separator: "\n")
-                        self.scan([.sources, .trash])
-                    }
-                }
-            }
-        }
-    }
-
-    static func confirmationTitle(copies: Bool, rows: Bool, trash: Bool, total: Int64?) -> String {
-        if !copies && !rows { return tx("Empty the Trash?", "¿Vaciar la Papelera?") }
+    static func confirmationTitle(total: Int64?) -> String {
         if let total, total > 0 {
-            return tx("Free up ≈ \(diskBytes(total))\(trash ? " and empty the Trash" : "")?",
-                      "¿Liberar ≈ \(diskBytes(total))\(trash ? " y vaciar la Papelera" : "")?")
+            return tx("Free up ≈ \(diskBytes(total))?", "¿Liberar ≈ \(diskBytes(total))?")
         }
-        return tx("Free up space\(trash ? " and empty the Trash" : "")?", "¿Liberar espacio\(trash ? " y vaciar la Papelera" : "")?")
+        return tx("Free up space?", "¿Liberar espacio?")
     }
 
     static func confirm(_ title: String, _ lines: [String], button: String) -> Bool {
@@ -1316,26 +1172,19 @@ final class CleanupModel: ObservableObject {
         finished: (() -> Void)? = nil
     ) {
         let plan = worktreePlan, offers = selectedRows
-        let requestedTrash = selected.contains(Self.trashID) && !trashChecking && (trashCount ?? 0) > 0
-        let trash = requestedTrash && CleanupRules.emptyTrashAllowed(copiesGoingToTrash: plan.trash.count)
         guard !working, !scanning, let estimated = selectionBytes,
-              !plan.isEmpty || !offers.isEmpty || trash, offers.isEmpty || scanContext != nil else { return }
-        let title = Self.confirmationTitle(copies: !plan.isEmpty, rows: !offers.isEmpty, trash: trash, total: estimated)
-        var others = offers.map { row in
+              !plan.isEmpty || !offers.isEmpty, offers.isEmpty || scanContext != nil else { return }
+        let title = Self.confirmationTitle(total: estimated)
+        let others = offers.map { row in
             row.title + " (" + Self.estimateText(row.estimate) + ")" + (row.warning.map { " · " + $0 } ?? "")
         }
-        if trash { others.append(tx("Trash (\(trashCount ?? 0) items)", "Papelera (\(trashCount ?? 0) elementos)")) }
         var lines = plan.notes()
         if !lines.isEmpty { lines.append("") }
         lines += plan.confirmationLines(others: others)
-        if trash {
-            lines.append(tx("Everything in the Trash is deleted for good.", "Todo lo que hay en la Papelera se borra para siempre."))
-            if hasTrashedCopies { lines.append(CleanupText.savedCopiesInTrash.text()) }
-        }
         guard confirm(title, lines, CleanupText.title.text()) else { return }
 
         working = true; message = ""
-        let engine = self.engine, context = scanContext, emptyTrash = self.emptyTrash
+        let engine = self.engine, context = scanContext
         DispatchQueue.global(qos: .utility).async {
             let before = diskInfo()?.available
             let outcome = plan.isEmpty ? WorktreeRemoval.Outcome() : runWorktrees(plan)
@@ -1347,22 +1196,12 @@ final class CleanupModel: ObservableObject {
                     problems.append((titles[result.rowID] ?? result.rowID) + ": " + detail)
                 }
             }
-            let mayEmptyTrash = trash
-                && CleanupRules.emptyTrashAllowed(copiesGoingToTrash: plan.trash.count + outcome.trashed)
-            if mayEmptyTrash {
-                let sem = DispatchSemaphore(value: 0)
-                var ok = false
-                emptyTrash { ok = $0; sem.signal() }
-                sem.wait()
-                if !ok { problems.append(tx("Trash could not be emptied", "No se pudo vaciar la Papelera")) }
-            }
             let after = diskInfo()
             let freed = before.flatMap { initial in after.map { max(0, $0.available - initial) } } ?? 0
             DispatchQueue.main.async {
                 self.working = false
                 self.selected = []
                 self.actions = [:]
-                self.trashNotice = nil
                 self.worktrees.removeAll { outcome.removed.contains($0.id) }
                 self.diskLevel = after?.level
                 self.message = CleanupText.doneMessage(freed: freed, estimated: estimated, trashed: outcome.trashed)
@@ -1370,7 +1209,7 @@ final class CleanupModel: ObservableObject {
                 guard finished == nil else { finished?(); return }
                 let repos = Set(plan.rows.map(\.repoRoot))
                 var scope = CleanupScanScope.afterRemoval(sources: !offers.isEmpty || !repos.isEmpty,
-                                                          trash: mayEmptyTrash || outcome.trashed > 0)
+                                                          trash: outcome.trashed > 0)
                 if !repos.isEmpty { scope.insert(.worktrees) }
                 self.scan(scope, replacing: repos.isEmpty ? nil : repos)
                 let disk = DiskService.shared
@@ -1486,7 +1325,7 @@ struct CleanupView: View {
                 Button(reviewTitle) { model.removeSelected() }
                     .buttonStyle(.prominentPointer)
                     .disabled(model.working || model.scanning || model.selectionBytes == nil
-                              || (model.worktreePlan.isEmpty && model.selectedRows.isEmpty && !model.trashSelected))
+                              || (model.worktreePlan.isEmpty && model.selectedRows.isEmpty))
             }
             .padding(14)
         }
@@ -1505,6 +1344,7 @@ struct CleanupView: View {
                 Image(systemName: "sparkles").foregroundStyle(.secondary)
                 if let bytes = model.recommendedBytes {
                     Text(bytes > 0 ? CleanupText.recommendedSummary(diskBytes(bytes))
+                         : model.hasRecommendations ? tx("Verified copies can move to the Trash.", "Hay copias verificadas que puedes mover a la Papelera.")
                          : tx("No recommended items found.", "No se encontraron elementos recomendados."))
                         .font(.system(size: 13, weight: .medium))
                 } else {
@@ -1512,7 +1352,7 @@ struct CleanupView: View {
                 }
                 Spacer()
                 Button(CleanupText.markRecommended.text()) { model.markRecommended() }
-                    .disabled(model.working || model.scanning || (model.recommendedBytes ?? 0) == 0)
+                    .disabled(model.working || model.scanning || model.recommendedBytes == nil || !model.hasRecommendations)
             }
             .padding(16)
         }
@@ -1537,8 +1377,7 @@ struct CleanupView: View {
                     .font(.system(size: 11)).foregroundStyle(StatusColor.color(.attention)).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
-                Button(calendarText("Mark the ones that can be deleted", "Marcar las que se pueden borrar")) { model.markDeletable() }
-                Button(calendarText("Also mark dependencies and caches", "Marcar también dependencias y cachés")) { model.markEmptiable() }
+                Button(calendarText("Select verified copies", "Marcar copias verificadas")) { model.markDeletable() }
                 Spacer()
             }
             .disabled(model.working || model.scanning || model.worktrees.isEmpty)
@@ -1595,7 +1434,7 @@ struct CleanupView: View {
             } else if o.entry.onUnmountedVolume {
                 Text(calendarText("Volume not mounted", "Volumen no montado")).font(.system(size: 11)).foregroundStyle(.secondary)
             } else {
-                Button(CleanupText.removeRecord.text()) { model.confirmPrune(o) }.disabled(model.working || model.scanning)
+                Text(tx("View only", "Solo mostrar")).font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
@@ -1604,43 +1443,18 @@ struct CleanupView: View {
 
     private var trashRow: some View {
         HStack(spacing: 12) {
-            check(CleanupModel.trashID, enabled: model.trashCheckboxEnabled, label: CleanupText.emptyTrash.text())
-            VStack(alignment: .leading, spacing: 3) {
-                Text(CleanupText.emptyTrash.text()).font(.system(size: 13, weight: .medium))
-                Text(trashNote).font(.system(size: 11)).foregroundStyle(model.trashDenied ? StatusColor.color(.attention) : Color.secondary).fixedSize(horizontal: false, vertical: true)
-                if !model.trashAllowed {
-                    Text(model.trashNotice ?? CleanupText.trashConflict)
-                        .font(.system(size: 11)).foregroundStyle(StatusColor.color(.attention))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if model.hasTrashedCopies {
-                    Text(CleanupText.savedCopiesInTrash.text())
-                        .font(.system(size: 11)).foregroundStyle(StatusColor.color(.attention))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 8)
             if model.trashChecking {
-                ProgressView().controlSize(.small).scaleEffect(0.7)
-            } else if model.trashCount == nil && !model.trashDenied {
-                Button(calendarText("Allow and count", "Permitir y contar")) { model.checkTrash() }
-            } else if model.trashDenied {
-                Button(calendarText("Open Automation settings", "Abrir Automatización")) {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!)
-                }
-            } else if let n = model.trashCount {
-                Text(calendarText("\(n) items", "\(n) elementos")).font(.system(size: 12)).foregroundStyle(.secondary)
+                ProgressView().controlSize(.small)
+            } else {
+                Text(model.trashSize ?? tx("Size unavailable", "Tamaño no disponible"))
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(tx("Open Trash", "Abrir la Papelera")) {
+                NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash"))
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
-    }
-
-    private var trashNote: String {
-        if model.trashDenied { return calendarText("Cala needs permission to control Finder to count and empty the Trash.", "Cala necesita permiso para controlar Finder y poder contar y vaciar la Papelera.") }
-        if let n = model.trashCount {
-            return n == 0 ? calendarText("The Trash is empty.", "La Papelera está vacía.") : calendarText("Deletes everything in the Trash for good.", "Borra para siempre todo lo que hay en la Papelera.")
-        }
-        return calendarText("Cala counts the Trash through Finder. macOS asks once whether to allow it; after that it is counted on its own.", "Cala cuenta la Papelera a través de Finder. macOS pregunta una sola vez si lo permites; después se cuenta sola.")
     }
 
     private var projectSection: some View {
@@ -1651,6 +1465,8 @@ struct CleanupView: View {
                 Button(CleanupText.addFolder.text()) { model.addFolder() }
                     .disabled(model.working || model.scanning || model.trashChecking)
             }
+            Text(tx("If your project is missing, add its folder.", "Si tu proyecto no aparece, añade su carpeta."))
+                .font(.system(size: 11)).foregroundStyle(.secondary)
             ForEach(model.addedFolders, id: \.self) { path in
                 HStack {
                     Text((path as NSString).abbreviatingWithTildeInPath)
@@ -1686,10 +1502,6 @@ struct CleanupView: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionTitle(text: CleanupText.biggestItems.text())
                 rowCard(rows)
-                if rows.contains(where: { $0.source == .agentHistory }) {
-                    Button(CleanupText.oldConversations.text()) { model.confirmOldConversations() }
-                        .disabled(model.working || model.scanning)
-                }
             }
         }
     }
@@ -1815,13 +1627,18 @@ struct WorktreeGroupRow: View {
                 }
                 .layoutPriority(1)
                 Spacer(minLength: 8)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(calendarText("What to do", "Qué hacer")).font(.system(size: 10)).foregroundStyle(.secondary)
-                    Picker(calendarText("What to do", "Qué hacer"), selection: $action) {
-                        ForEach(Array(options.enumerated()), id: \.offset) { _, o in Text(o.label).tag(o.action) }
+                if !row.node.children.isEmpty {
+                    Text(tx("View only · contains child copies", "Solo mostrar · contiene copias hijas"))
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(calendarText("What to do", "Qué hacer")).font(.system(size: 10)).foregroundStyle(.secondary)
+                        Picker(calendarText("What to do", "Qué hacer"), selection: $action) {
+                            ForEach(Array(options.enumerated()), id: \.offset) { _, o in Text(o.label).tag(o.action) }
+                        }
+                        .labelsHidden().pickerStyle(.menu).frame(width: 270)
+                        .disabled(!enabled || options.count < 2)
                     }
-                    .labelsHidden().pickerStyle(.menu).frame(width: 270)
-                    .disabled(!enabled || options.count < 2)
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 10)

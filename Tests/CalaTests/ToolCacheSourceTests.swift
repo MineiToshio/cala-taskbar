@@ -62,33 +62,29 @@ final class ToolCacheSourceTests: XCTestCase {
         let otherHash = try directory("npm/_npx/f24e/node_modules/pkg")
         let root = home.path + "/npm/_npx"
         runner.respond("npm", ["config", "get", "cache"], [.success(home.path + "/npm\n")])
+        runner.respond("npm", ["cache", "npx", "ls", "--cache", home.path + "/npm"], [.success("a13d: first\nf24e: second\n")])
         var busy = [busyHash, root + "-other/unrelated"]
-        var emptied: [String] = []
-        var kept: [String] = []
-        source = ToolCacheSource(emptyContents: { roots, keep, _ in
-            emptied = roots
-            kept = keep
-            return []
-        })
         let ctx = context(["npm", "npx"], busy: { busy })
 
         let row = try XCTUnwrap(source.discover(ctx).only)
         XCTAssertEqual(row.id, "toolCaches:npx")
         XCTAssertEqual(row.measureExcluding, [root + "/a13d"])
-        XCTAssertEqual(row.operation, .emptyContents(roots: [root], keep: [root + "/a13d"]))
+        assertCommand(row, "npm", ["cache", "npx", "rm", "f24e", "--cache", home.path + "/npm"], timeout: 120)
         XCTAssertTrue(row.isRecommended)
 
         busy = [otherHash]
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(emptied, [root])
-        XCTAssertEqual(kept.sorted(), [root + "/a13d", root + "/f24e"])
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("rm") })
     }
 
     func testNpxOnlyDeletesHashesUnusedInBothScans() throws {
         let previouslyBusy = try writeFile("npm/_npx/aaa/package.json")
         let nowBusy = try writeFile("npm/_npx/bbb/package.json")
-        let unused = try writeFile("npm/_npx/ccc/package.json")
+        _ = try writeFile("npm/_npx/ccc/package.json")
+        let args = ["cache", "npx", "rm", "ccc", "--cache", home.path + "/npm"]
+        runner.respond("npm", args, [.success("")])
         runner.respond("npm", ["config", "get", "cache"], [.success(home.path + "/npm")])
+        runner.respond("npm", ["cache", "npx", "ls", "--cache", home.path + "/npm"], [.success("aaa: first\nbbb: second\nccc: third\n")])
         var busy = [previouslyBusy]
         let ctx = context(["npm", "npx"], busy: { busy })
         let row = try XCTUnwrap(source.discover(ctx).only)
@@ -96,7 +92,20 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertTrue(source.perform(row, ctx).done)
         XCTAssertEqual(FileManager.default.contents(atPath: previouslyBusy), Data("fixture".utf8))
         XCTAssertEqual(FileManager.default.contents(atPath: nowBusy), Data("fixture".utf8))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: unused))
+        XCTAssertEqual(runner.calls.filter { $0.command.arguments.contains("rm") }.map(\.command.arguments), [args])
+    }
+
+    func testUnverifiedNpxEntriesStayViewOnly() throws {
+        _ = try writeFile("npm/_npx/aaa/draft")
+        runner.respond("npm", ["config", "get", "cache"], [.success(home.path + "/npm")])
+        runner.respond("npm", ["cache", "npx", "ls", "--cache", home.path + "/npm"],
+                       [.failure("unsupported"), .success("aaa: (unknown)")])
+        let ctx = context(["npm", "npx"])
+        for _ in 0..<2 {
+            let row = try XCTUnwrap(source.discover(ctx).only)
+            XCTAssertEqual(row.operation, .none)
+            XCTAssertFalse(source.perform(row, ctx).done)
+        }
     }
 
     func testToolReportingHomeRootOrAncestorIsRejected() throws {
@@ -157,6 +166,17 @@ final class ToolCacheSourceTests: XCTestCase {
         ])
     }
 
+    func testYarnCommandRefusesPersonalFolderInsideVersionDirectory() throws {
+        let document = try writeFile("yarn/v6/personal/Report.docx")
+        runner.respond("yarn", ["--version"], [.success("1.22")])
+        runner.respond("yarn", ["cache", "dir"], [.success(home.path + "/yarn")])
+        let ctx = context(["yarn"])
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertEqual(row.operation, .none)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: document))
+    }
+
     func testBrewDryRunParsed() throws {
         let path = try directory("brew")
         runner.respond("brew", ["--cache"], [.success(path + "\n")])
@@ -170,13 +190,12 @@ final class ToolCacheSourceTests: XCTestCase {
 
         let row = try XCTUnwrap(source.discover(ctx).only)
         XCTAssertEqual(row.paths, [path])
-        assertCommand(row, "brew", ["cleanup", "-s"], timeout: 900, environment: [
-            "HOMEBREW_CACHE": path, "HOMEBREW_NO_AUTOREMOVE": "1"
-        ])
-        XCTAssertEqual(row.safety, .review)
+        XCTAssertEqual(row.operation, .none)
+        XCTAssertEqual(row.safety, .showOnly)
+        XCTAssertFalse(source.perform(row, ctx).done)
         XCTAssertFalse(row.isRecommended)
-        XCTAssertEqual(row.detail, calendarText("Removes cached downloads and old installed versions of packages.",
-                                                "Quita las descargas en caché y las versiones antiguas instaladas de los paquetes."))
+        XCTAssertEqual(row.detail, calendarText("Use brew cleanup if you want. It also removes older installed versions.",
+                                                "Usa brew cleanup si quieres; también quita versiones antiguas instaladas"))
         for bytes: Int64 in [524_288, 1_310_720, 2_684_354_560] {
             XCTAssertEqual(source.measure(row, ctx), .init(bytes: bytes, kind: .reported))
         }
@@ -192,8 +211,8 @@ final class ToolCacheSourceTests: XCTestCase {
         runner.respond("brew", ["cleanup", "-s"], [.success()])
         let row = try XCTUnwrap(source.discover(ctx).only)
         XCTAssertEqual(source.measure(row, ctx)?.kind, .reported)
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(runner.calls.map(\.command.timeout), [10, 60, 10, 900])
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertEqual(runner.calls.map(\.command.timeout), [10, 60])
         for call in runner.calls where call.command.arguments.first == "cleanup" {
             XCTAssertEqual(call.environment["HOMEBREW_CACHE"], path)
             XCTAssertEqual(call.environment["HOMEBREW_NO_AUTOREMOVE"], "1")
@@ -250,13 +269,13 @@ final class ToolCacheSourceTests: XCTestCase {
         var busy = [path + "-other/daemon.lock"]
         let ctx = context(variables: ["GRADLE_USER_HOME": home.path + "/gradle home"], busy: { busy })
         let initial = try XCTUnwrap(source.discover(ctx).only)
-        XCTAssertTrue(initial.isRecommended)
-        XCTAssertEqual(initial.operation, .emptyContents(roots: [path], keep: []))
+        XCTAssertFalse(initial.isRecommended)
+        XCTAssertEqual(initial.operation, .none)
 
         busy = [path + "/daemon.lock"]
         let active = try XCTUnwrap(source.discover(ctx).only)
         XCTAssertFalse(active.isSelectable)
-        XCTAssertNotNil(active.blockedReason)
+        XCTAssertEqual(active.safety, .showOnly)
         XCTAssertFalse(source.perform(initial, ctx).done)
         XCTAssertTrue(runner.calls.isEmpty)
     }
@@ -273,8 +292,8 @@ final class ToolCacheSourceTests: XCTestCase {
         let row = try XCTUnwrap(source.discover(context(["cargo"], variables: ["CARGO_HOME": cargoHome.path])).only)
         XCTAssertEqual(row.paths, [cache, src])
         XCTAssertEqual(row.measureRoots, [cache, src])
-        XCTAssertEqual(row.operation, .emptyContents(roots: [cache, src], keep: []))
-        XCTAssertTrue(row.isRecommended)
+        XCTAssertEqual(row.operation, .none)
+        XCTAssertFalse(row.isRecommended)
         XCTAssertTrue(runner.calls.isEmpty)
     }
 
@@ -385,6 +404,21 @@ final class ToolCacheSourceTests: XCTestCase {
         runner.respond("pnpm", ["store", "path", "--store-dir", base], [.success(store)])
         XCTAssertTrue(source.perform(row, ctx).done)
         XCTAssertEqual(runner.calls.last?.command.arguments, clean)
+    }
+
+    func testMavenChecksOwnershipAndHomeRepository() throws {
+        var info = stat()
+        info.st_uid = getuid()
+        XCTAssertTrue(MavenArtifact.owned(info))
+        info.st_uid = getuid() + 1
+        XCTAssertFalse(MavenArtifact.owned(info))
+        let jar = try writeFile(".m2/repository/org/name/1/name-1.jar")
+        let ctx = context()
+        let approved = try XCTUnwrap(source.discover(ctx).only)
+        try directory(".git")
+        XCTAssertFalse(source.discover(ctx).contains(where: \.isSelectable))
+        XCTAssertFalse(source.perform(approved, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: jar))
     }
 
     func testMavenRejectsCheckoutsArchivesAndUnrecognizedTrees() throws {
@@ -516,7 +550,7 @@ final class ToolCacheSourceTests: XCTestCase {
         try directory(".cargo/registry/cache")
         let ctx = context(["cargo"], busy: { nil })
         let row = try XCTUnwrap(source.discover(ctx).only)
-        XCTAssertNotNil(row.blockedReason)
+        XCTAssertEqual(row.operation, .none)
         XCTAssertFalse(row.isSelectable)
         XCTAssertFalse(source.perform(row, ctx).done)
     }

@@ -127,6 +127,10 @@ enum DiskEstimate {
         }
     }
 
+    static func fallbackAllocation(_ allocated: Int64, supportsCloning: Bool?) -> Int64 {
+        supportsCloning == false ? allocated : 0
+    }
+
     private struct Walker {
         var seen = Set<InodeKey>()
         var links: [InodeKey: LinkTally] = [:]
@@ -188,8 +192,10 @@ enum DiskEstimate {
         }
 
         private mutating func countFile(path: String, device: dev_t, allocated: Int64) {
-            guard allocated > 0, let attrs = DiskEstimate.cloneAttrs(path) else {
-                total += allocated
+            guard allocated > 0 else { return }
+            guard let attrs = DiskEstimate.cloneAttrs(path) else {
+                let volume = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeSupportsFileCloningKey])
+                total += DiskEstimate.fallbackAllocation(allocated, supportsCloning: volume?.volumeSupportsFileCloning)
                 return
             }
             if attrs.extFlags & UInt64(EF_MAY_SHARE_BLOCKS) == 0 {

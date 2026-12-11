@@ -63,7 +63,7 @@ struct AppCacheSource: CleanupSource {
             }
             rows.append(offer)
         }
-        return rows
+        return CacheSourceSupport.checkUsage(rows, ctx)
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -75,7 +75,7 @@ struct AppCacheSource: CleanupSource {
             return .init(rowID: row.id, done: false, problems: [reason])
         }
         let fresh = discover(ctx).filter { $0.id == row.id }
-        return CacheSourceSupport.perform(row, fresh: CacheSourceSupport.checkUsage(fresh, ctx),
+        return CacheSourceSupport.perform(row, fresh: fresh,
                                           ctx: ctx, emptyContents: emptyContents)
     }
 }

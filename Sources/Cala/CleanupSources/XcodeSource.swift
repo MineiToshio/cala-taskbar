@@ -30,22 +30,6 @@ struct XcodeSource: CleanupSource {
             return .init(rowID: row.id, done: false, problems: [reason])
         }
 
-        if row.id == "xcode:unavailable-simulators" {
-            guard xcodeFolder(ctx) != nil, let (tool, session) = simulatorSession(ctx),
-                  let current = simulatorRow(tool, session, ctx), current.isSelectable,
-                  case let .commands(approved) = row.operation, approved.count == 1,
-                  approved[0] == deleteSimulators(tool, paths: row.paths) else { return unavailable }
-            let availableForDeletion = Set(current.paths)
-            let paths = row.paths.filter(availableForDeletion.contains)
-            guard !paths.isEmpty else { return unavailable }
-            let output = session.run(deleteSimulators(tool, paths: paths))
-            guard session.succeeded(output) else {
-                return .init(rowID: row.id, done: false, problems: [session.problem(output, tool: "simctl")])
-            }
-            let complete = paths.count == row.paths.count
-            return .init(rowID: row.id, done: complete, problems: complete ? [] : [tx("Simulators that changed were kept.", "Se conservaron los simuladores que cambiaron.")])
-        }
-
         guard let current = fileRows(ctx).first(where: { $0.id == row.id }),
               current.isSelectable, current.operation == row.operation,
               case let .emptyContents(roots, keep) = current.operation,
@@ -93,11 +77,9 @@ struct XcodeSource: CleanupSource {
                                        detail: tx("Builds archived for distribution. You can view them in Finder.", "Compilaciones archivadas para distribución. Puedes verlas en Finder.")))
         }
         for directory in support {
-            if let row = cacheRow(directory, roots: [directory], key: "device-support:" + directory.lastPathComponent,
-                                 title: directory.lastPathComponent,
-                                 detail: tx("Support files for debugging on devices.", "Archivos de soporte para depurar en dispositivos."),
-                                 warning: tx("Xcode will copy them from the device again. This may take a while.", "Xcode volverá a copiarlos desde el dispositivo. Puede tardar."),
-                                 safety: .review, isXcodeOpen: isXcodeOpen, busy: busy, ctx: ctx) { rows.append(row) }
+            rows.append(informationRow(directory, key: "device-support:" + directory.lastPathComponent,
+                                       title: directory.lastPathComponent,
+                                       detail: tx("Device support folder.", "Carpeta de soporte de dispositivos.")))
         }
         return rows
     }
@@ -169,14 +151,8 @@ struct XcodeSource: CleanupSource {
         let paths = roots.sorted()
         return .init(id: "xcode:unavailable-simulators", source: id, title: tx("Unavailable simulators", "Simuladores no disponibles"),
                      detail: tx("Virtual devices whose runtimes are no longer available.", "Dispositivos virtuales cuyos runtimes ya no están disponibles."),
-                     warning: tx("The data on these simulators will be deleted.", "Se eliminarán los datos de estos simuladores."),
-                     paths: paths, measureRoots: paths, safety: .review, recognized: true, autoMarkable: false,
-                     operation: .commands([deleteSimulators(tool, paths: paths)]))
-    }
-
-    private func deleteSimulators(_ tool: String, paths: [String]) -> ToolCommand {
-        let ids = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
-        return .init(executable: tool, arguments: ["simctl", "delete"] + ids, timeout: 120)
+                     paths: paths, measureRoots: paths, safety: .showOnly, recognized: true, autoMarkable: false,
+                     operation: .none, revealPath: paths.first)
     }
 
     private func androidRows(_ ctx: CleanupContext) -> [CleanupRow] {

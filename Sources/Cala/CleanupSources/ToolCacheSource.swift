@@ -88,7 +88,7 @@ struct ToolCacheSource: CleanupSource {
             return .init(rowID: row.id, done: false, problems: [tx("The cache is no longer available.", "La caché ya no está disponible.")])
         }
         guard current.isSelectable, row.identities == current.identities, current.safety == row.safety, current.paths == row.paths,
-              Self.sameAction(row.operation, current.operation) else {
+              (cache == .npx || Self.sameAction(row.operation, current.operation)) else {
             return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? tx("The cache changed. Scan again.", "La caché cambió. Vuelve a buscarla.")])
         }
 
@@ -101,7 +101,12 @@ struct ToolCacheSource: CleanupSource {
             let problems = emptyContents(roots, exclusions.sorted(), context)
             return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
         case let .commands(commands):
-            for command in commands {
+            guard case let .commands(approved) = row.operation else { return .init(rowID: row.id, done: false) }
+            let eligible = commands.filter(approved.contains)
+            guard !eligible.isEmpty else {
+                return .init(rowID: row.id, done: false, problems: [tx("No approved cache entries are available.", "No hay entradas de caché aprobadas disponibles.")])
+            }
+            for command in eligible {
                 guard !ctx.isCancelled() else { return .init(rowID: row.id, done: false) }
                 let output = run(command, ctx)
                 if !Self.succeeded(output) {
@@ -218,7 +223,10 @@ struct ToolCacheSource: CleanupSource {
             return [commandRow(cache, root, tool, ["pm", "cache", "rm"], timeout: 120,
                                environment: ["BUN_INSTALL_CACHE_DIR": root.path])]
         case .brew:
-            return [commandRow(cache, root, tool, ["cleanup", "-s"], timeout: 900, environment: Self.brewEnvironment(root.path))]
+            var info = row(.brew, [root], operation: .none, safety: .showOnly, autoMarkable: false)
+            info.detail = tx("Use brew cleanup if you want. It also removes older installed versions.",
+                             "Usa brew cleanup si quieres; también quita versiones antiguas instaladas")
+            return [info]
         default:
             return []
         }
@@ -242,7 +250,20 @@ struct ToolCacheSource: CleanupSource {
             rows.append(commandRow(.npm, content, npm, ["cache", "clean", "--force", "--cache", cache.path], timeout: 120))
         }
         if executable("npx", ctx) != nil, let content = childRoot("_npx", of: cache, ctx) {
-            rows.append(directRow(.npx, [content]))
+            let keys = CacheSourceSupport.children(content.path)
+            let listing = query(npm, ["cache", "npx", "ls", "--cache", cache.path], ctx)
+            let listed = Set((listing?.stdout ?? "").split(whereSeparator: \.isNewline).compactMap { line -> String? in
+                guard let separator = line.range(of: ": "), !line[separator.upperBound...].hasPrefix("(") else { return nil }
+                return String(line[..<separator.lowerBound])
+            })
+            guard !keys.isEmpty, keys.allSatisfy({ $0.allSatisfy(\.isHexDigit) && listed.contains($0) }) else {
+                rows.append(row(.npx, [content], operation: .none, safety: .showOnly, autoMarkable: false))
+                return rows
+            }
+            let commands = keys.map {
+                Self.command(npm, ["cache", "npx", "rm", $0, "--cache", cache.path], timeout: 120, environment: [:])
+            }
+            rows.append(row(.npx, [content], operation: .commands(commands), safety: .safe, autoMarkable: true))
         }
         return rows
     }
@@ -359,13 +380,7 @@ struct ToolCacheSource: CleanupSource {
         environment: [String: String] = [:]
     ) -> CleanupRow {
         let command = Self.command(executable, arguments, timeout: timeout, environment: environment)
-        var offer = row(cache, [root], operation: .commands([command]), safety: cache == .brew ? .review : .safe,
-                        autoMarkable: autoMarkable && cache != .brew)
-        if cache == .brew {
-            offer.detail = calendarText("Removes cached downloads and old installed versions of packages.",
-                                        "Quita las descargas en caché y las versiones antiguas instaladas de los paquetes.")
-        }
-        return offer
+        return row(cache, [root], operation: .commands([command]), safety: .safe, autoMarkable: autoMarkable)
     }
 
     private func directRow(_ cache: Cache, _ roots: [Root], safety: CleanupSafety = .safe) -> CleanupRow {
@@ -419,7 +434,9 @@ struct ToolCacheSource: CleanupSource {
                     })
                     let keep = children.filter { busyChildren.contains($0.lowercased()) }.sorted().map { root + "/" + $0 }
                     row.measureExcluding = keep
-                    row.operation = .emptyContents(roots: [root], keep: keep)
+                    if case let .commands(commands) = row.operation {
+                        row.operation = .commands(commands.filter { !busyChildren.contains($0.arguments[3].lowercased()) })
+                    }
                 }
             }
             return row
@@ -535,7 +552,7 @@ struct ToolCacheSource: CleanupSource {
 
 /// A Maven repository is configurable and may actually be a checkout or a directory of user files.
 /// Only regular files matching group/artifact/version/artifact-version[-classifier].{jar,pom} are candidates.
-private struct MavenArtifact {
+struct MavenArtifact {
     let path: String
     let info: stat
 
@@ -548,15 +565,18 @@ private struct MavenArtifact {
         defer { close(fd) }
         var info = stat()
         var files: [MavenArtifact] = []
-        guard fstat(fd, &info) == 0, scan(fd, path: root, parts: [], device: info.st_dev, files: &files, ctx) else { return nil }
+        guard fstat(fd, &info) == 0, owned(info), scan(fd, path: root, parts: [], device: info.st_dev, files: &files, ctx) else { return nil }
         return files.sorted { $0.path < $1.path }
     }
+
+    static func owned(_ info: stat) -> Bool { info.st_uid == getuid() }
 
     private static func outsideCheckout(_ path: String, home: String) -> Bool {
         var directory = path
         var info = stat()
-        while !directory.isEmpty, directory != home {
+        while !directory.isEmpty {
             guard lstat(directory + "/.git", &info) == -1, errno == ENOENT else { return false }
+            if directory == home { return true }
             guard let slash = directory.lastIndex(of: "/") else { return false }
             directory = String(directory[..<slash])
         }
@@ -585,7 +605,7 @@ private struct MavenArtifact {
             if name == "." || name == ".." { continue }
             guard validComponent(name), !CleanupFS.protectedCacheName(name) else { return false }
             var info = stat()
-            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == device else { return false }
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, owned(info), info.st_dev == device else { return false }
             switch info.st_mode & S_IFMT {
             case S_IFDIR:
                 guard !name.lowercased().hasSuffix(".xcarchive") else { return false }
@@ -593,7 +613,7 @@ private struct MavenArtifact {
                 guard child >= 0 else { return false }
                 defer { close(child) }
                 var opened = stat()
-                guard fstat(child, &opened) == 0, opened.st_dev == device, opened.st_ino == info.st_ino,
+                guard fstat(child, &opened) == 0, owned(opened), opened.st_dev == device, opened.st_ino == info.st_ino,
                       scan(child, path: path + "/" + name, parts: parts + [name], device: device, files: &files, ctx)
                 else { return false }
             case S_IFREG: regular[name] = info
@@ -641,7 +661,7 @@ private struct MavenArtifact {
         defer { close(fd) }
         var current = stat()
         let name = url.lastPathComponent
-        guard fstatat(fd, name, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_mode & S_IFMT == S_IFREG,
+        guard fstatat(fd, name, &current, AT_SYMLINK_NOFOLLOW) == 0, Self.owned(current), current.st_mode & S_IFMT == S_IFREG,
               CleanupFS.Identity(current) == CleanupFS.Identity(info),
               current.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
               current.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else { return false }

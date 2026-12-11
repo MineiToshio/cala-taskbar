@@ -80,9 +80,8 @@ struct XDGCacheSource: CleanupSource {
             rows.append(row(key: model.key, source: .aiModels, title: model.title,
                             detail: isOllama
                                 ? calendarText("Use ollama rm to remove a model.", "Usa ollama rm para quitar un modelo.")
-                                : calendarText("Downloaded models and related cache files.", "Modelos descargados y archivos de caché asociados."),
-                            warning: isOllama ? nil : calendarText("Downloading them again may take a while.", "Volver a descargarlos puede tardar."),
-                            paths: paths, safety: isOllama ? .showOnly : .review, recognized: true, ctx: ctx))
+                                : calendarText("Model files and related data.", "Archivos de modelos y datos asociados."),
+                            paths: paths, safety: .showOnly, recognized: true, ctx: ctx))
             claimed += paths
         }
         return CacheSourceSupport.checkUsage(rows, ctx)
@@ -185,7 +184,12 @@ enum CacheSourceSupport {
         var row = offer
         var identities: [String: CleanupFS.Identity] = [:]
         for root in row.measureRoots {
-            let entries = isConfigurationPath(root, ctx) ? nil : inventory(root, layout: layout, ctx: ctx)
+            let verifiedLayout: Bool
+            switch row.operation {
+            case .commands: verifiedLayout = true
+            default: verifiedLayout = ["pip", "browser", "xcode"].contains(layout)
+            }
+            let entries = verifiedLayout && !isConfigurationPath(root, ctx) ? inventory(root, layout: layout, ctx: ctx) : nil
             let allowsLinks: Bool
             switch row.operation {
             case .commands: allowsLinks = false
@@ -228,6 +232,11 @@ enum CacheSourceSupport {
             guard let pattern else { return false }
             let range = NSRange(name.startIndex..., in: name)
             guard pattern.firstMatch(in: name, range: range)?.range == range else { return false }
+            if layout == "yarn", name.range(of: #"^v[0-9]+$"#, options: .regularExpression) != nil {
+                // Classic puts package entries inside the version directory.
+                if components.count == 1 { return entry.type == S_IFDIR }
+                return components[1].hasPrefix("npm-")
+            }
             if layout == "pip" {
                 if entry.type == S_IFDIR { return true }
                 let leaf = String(components.last!)

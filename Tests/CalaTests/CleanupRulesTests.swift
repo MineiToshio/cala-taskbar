@@ -12,22 +12,6 @@ final class CleanupRulesTests: XCTestCase {
         XCTAssertTrue(CleanupRules.worktreesStale(lastScan: now, now: now, force: true))
     }
 
-    func testChoosingTrashCopyUnticksEmptyTrashWithNotice() {
-        let selected = CleanupRules.onChooseTrashGoingCopy(emptyTrashSelected: true)
-        XCTAssertFalse(selected.emptyTrash)
-        XCTAssertEqual(selected.notice, CleanupText.trashConflict)
-
-        let unselected = CleanupRules.onChooseTrashGoingCopy(emptyTrashSelected: false)
-        XCTAssertFalse(unselected.emptyTrash)
-        XCTAssertNil(unselected.notice)
-    }
-
-    func testEmptyTrashDisallowedWithTrashCopies() {
-        XCTAssertTrue(CleanupRules.emptyTrashAllowed(copiesGoingToTrash: 0))
-        XCTAssertFalse(CleanupRules.emptyTrashAllowed(copiesGoingToTrash: 1))
-        XCTAssertFalse(CleanupRules.emptyTrashAllowed(copiesGoingToTrash: 3))
-    }
-
     func testRecommendedExcludesTrashCopiesTrashActiveReviewShowOnlyBlocked() {
         let result = CleanupRules.recommended(
             rows: [
@@ -44,11 +28,11 @@ final class CleanupRulesTests: XCTestCase {
                 row("pending", bytes: nil)
             ],
             worktrees: [
-                ("deletable", true, true, false, false),
-                ("emptiable", false, true, false, false),
-                ("active", true, true, true, false),
-                ("trash-copy", true, true, false, true),
-                ("protected", false, false, false, false)
+                ("deletable", true, true, false),
+                ("emptiable", false, true, false),
+                ("active", true, true, true),
+                ("unique-copy", false, false, false),
+                ("protected", false, false, false)
             ]
         )
         XCTAssertEqual(result.rows, ["safe", "pending"])
@@ -132,8 +116,8 @@ final class CleanupRulesTests: XCTestCase {
                 CleanupText.closeApp("Safari"),
                 CleanupText.toolCacheTitle("npm"),
                 CleanupText.doneMessage(freed: 0, estimated: 2_000_000, trashed: 1),
-                CleanupModel.confirmationTitle(copies: true, rows: true, trash: true, total: 2_000_000),
-                CleanupModel.confirmationTitle(copies: false, rows: false, trash: true, total: nil)
+                CleanupModel.confirmationTitle(total: 2_000_000),
+                CleanupModel.confirmationTitle(total: nil)
             ]
     }
 

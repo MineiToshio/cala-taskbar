@@ -152,6 +152,12 @@ final class DiskEstimateTests: XCTestCase {
         assertNear(DiskEstimate.reclaimable(roots: [root + "/to-file"]), 0)
     }
 
+    func testMissingCloneAttributesOnlyCountConfirmedNonCloningVolumes() {
+        XCTAssertEqual(DiskEstimate.fallbackAllocation(4096, supportsCloning: true), 0)
+        XCTAssertEqual(DiskEstimate.fallbackAllocation(4096, supportsCloning: nil), 0)
+        XCTAssertEqual(DiskEstimate.fallbackAllocation(4096, supportsCloning: false), 4096)
+    }
+
     func testMissingRootIsZero() {
         XCTAssertEqual(DiskEstimate.reclaimable(roots: [base.path + "/does-not-exist"]), 0)
         XCTAssertEqual(DiskEstimate.reclaimable(roots: []), 0)

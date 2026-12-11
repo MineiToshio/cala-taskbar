@@ -74,7 +74,7 @@ final class XcodeSourceTests: XCTestCase {
 
     func testDeviceSupportEnumeratedReview() throws {
         let fixture = try DeveloperCleanupFixture()
-        let folders = ["DeviceSupport", "New Platform DeviceSupport", "watchOS DeviceSupport"]
+        let folders = ["DeviceSupport", "LabDeviceSupport", "watchOS DeviceSupport"]
         for folder in folders {
             _ = try fixture.directory(xcode + "/" + folder)
         }
@@ -84,7 +84,7 @@ final class XcodeSourceTests: XCTestCase {
                                                    withDestinationURL: other)
         let rows = source.discover(fixture.context())
         XCTAssertEqual(Set(rows.map(\.title)), Set(folders))
-        XCTAssertTrue(rows.allSatisfy { $0.safety == .review && !$0.isRecommended && $0.warning != nil })
+        XCTAssertTrue(rows.allSatisfy { $0.safety == .showOnly && !$0.isSelectable && $0.operation == .none })
     }
 
     func testSimctlNotCalledWithoutDeveloperTools() throws {
@@ -107,10 +107,10 @@ final class XcodeSourceTests: XCTestCase {
             [first.path, second.path], excluding: [], isCancelled: { false }
         ), kind: .upTo))
         XCTAssertFalse(row.isRecommended)
-        XCTAssertEqual(row.safety, .review)
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [unavailable, unavailable, delete])
-        XCTAssertEqual(fixture.runner.calls.last?.timeout, 120)
+        XCTAssertEqual(row.safety, .showOnly)
+        XCTAssertEqual(row.operation, .none)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [unavailable])
     }
 
     func testSimulatorDeletionTargetsOnlyApprovedStillUnavailableDevice() throws {
@@ -123,8 +123,8 @@ final class XcodeSourceTests: XCTestCase {
         fixture.runner.outputs[unavailable] = .success(deviceList([firstID, secondID]))
         let approved = ["simctl", "delete", firstID]
         fixture.runner.outputs[approved] = .success("")
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [unavailable, unavailable, approved])
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [unavailable])
     }
 
     func testSimulatorThatBecameAvailableCannotBeDeleted() throws {

@@ -29,23 +29,12 @@ enum CleanupRules {
         force || (lastScan.map { now.timeIntervalSince($0) >= CleanupLimits.rescanAfter } ?? true)
     }
 
-    /// Allows emptying Trash only when no selected checkout is going there.
-    static func emptyTrashAllowed(copiesGoingToTrash: Int) -> Bool {
-        copiesGoingToTrash == 0
-    }
-
-    /// Clears a conflicting Trash selection and supplies a notice when needed.
-    static func onChooseTrashGoingCopy(emptyTrashSelected: Bool) -> (emptyTrash: Bool, notice: String?) {
-        (false, emptyTrashSelected ? CleanupText.trashConflict : nil)
-    }
-
-    /// Selects eligible rows and safe checkout actions, excluding active copies and moves to Trash.
     static func recommended(
         rows: [CleanupRow],
-        worktrees: [(id: String, removable: Bool, canEmpty: Bool, active: Bool, goesToTrash: Bool)]
+        worktrees: [(id: String, removable: Bool, canEmpty: Bool, active: Bool)]
     ) -> (rows: Set<String>, actions: [String: WorktreeAction]) {
         var actions: [String: WorktreeAction] = [:]
-        for copy in worktrees where !copy.active && !copy.goesToTrash {
+        for copy in worktrees where !copy.active {
             if copy.removable {
                 actions[copy.id] = .delete
             } else if copy.canEmpty {
@@ -72,13 +61,13 @@ enum CleanupRules {
 enum CleanupText: CaseIterable {
     case title, reviewAndFreeSpace, markRecommended, agentCopies, projectFolders, addFolder, removeFolder
     case tools, appsAndBrowsers, docker, xcodeAndroid, xdgCache, aiModels, agentHistory
-    case biggestItems, savedWork, restore, putBack, showInFinder, removeRecord
-    case trash, emptyTrash, trashConflictNotice, autoEmptyTrashNotice, savedCopiesInTrash
+    case biggestItems, savedWork, restore, putBack, showInFinder
+    case trash, autoEmptyTrashNotice, savedCopiesInTrash
     case dependenciesReinstall, onlyInTrash, localSnapshots, movedCopiesToTrash
     case diskAttention, diskCritical, unrecognizedFolder, modelRedownload, ollamaHint
     case dockerUnusedImages, dockerBuildCache, dockerVolumes, dockerImageWarning, dockerSpaceDelay
     case derivedData, archives, unavailableSimulators, deviceSupport, deviceSupportWarning
-    case androidSDK, androidEmulators, oldConversations, mavenLocalArtifacts, otherVolume, inUse
+    case androidSDK, androidEmulators, mavenLocalArtifacts, otherVolume, inUse
     case appCaches, regenerableFolders, largeFolderDetail, historyDetail, dockerVolumeDetail
     case goBuildCache, goModuleCache, cacheRegenerates, estimatePending
 
@@ -103,12 +92,7 @@ enum CleanupText: CaseIterable {
         case .restore: return ("Restore", "Restaurar")
         case .putBack: return ("Put back from Trash", "Devolver de la Papelera")
         case .showInFinder: return ("Show in Finder", "Mostrar en Finder")
-        case .removeRecord: return ("Remove record", "Quitar registro")
         case .trash: return ("Trash", "Papelera")
-        case .emptyTrash: return ("Empty the Trash", "Vaciar la Papelera")
-        case .trashConflictNotice:
-            return ("You can empty the Trash in a separate run after moving the copies there.",
-                    "No se puede vaciar en la misma limpieza en la que mandas copias a la Papelera. Vacíala después.")
         case .autoEmptyTrashNotice:
             return ("macOS automatically removes items from the Trash after 30 days.",
                     "macOS elimina automáticamente los elementos de la Papelera después de 30 días.")
@@ -148,9 +132,6 @@ enum CleanupText: CaseIterable {
                     "Volver a copiar estos archivos desde el dispositivo puede tardar.")
         case .androidSDK: return ("Android SDK", "SDK de Android")
         case .androidEmulators: return ("Android emulators", "Emuladores de Android")
-        case .oldConversations:
-            return ("Move conversations older than 6 months to the Trash…",
-                    "Mover a la Papelera las conversaciones de hace más de 6 meses…")
         case .mavenLocalArtifacts:
             return ("Local artifacts may need to be rebuilt with mvn install.",
                     "Puede que tengas que volver a compilar los artefactos locales con mvn install.")
@@ -239,7 +220,6 @@ enum CleanupText: CaseIterable {
         return message
     }
 
-    static var trashConflict: String { CleanupText.trashConflictNotice.text() }
     static var autoEmptyTrash: String { CleanupText.autoEmptyTrashNotice.text() }
 
     static func sectionTitle(_ source: CleanupSourceID, lang: String? = appLanguage) -> String {

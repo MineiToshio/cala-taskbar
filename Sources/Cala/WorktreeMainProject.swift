@@ -29,6 +29,9 @@ extension WorktreeCleanupCore {
                 throw WorktreeCleanupError(message: tx("This folder is not the main checkout.", "La carpeta no es la copia principal."))
             }
             let children = entries.dropFirst().compactMap { relative($0.path, to: root) }
+            guard canInspectStatus(root) else {
+                throw WorktreeCleanupError(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git."))
+            }
             let tracked = Set(try read(["ls-files", "-z"]).split(separator: "\0").map(String.init))
             let status = try read(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status",
                                    "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"])
