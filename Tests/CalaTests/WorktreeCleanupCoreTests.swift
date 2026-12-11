@@ -70,7 +70,7 @@ final class WTSandbox {
         try git(["config", "user.name", "Cala Test"])
         try git(["config", "user.email", "test@example.com"])
         try git(["config", "commit.gpgsign", "false"])
-        try write(".gitignore", "node_modules/\n.pandacorp/run/\n.env.local\n*.local.*\n")
+        try write(".gitignore", "node_modules/\n.work-copies/\n.env.local\n*.local.*\n")
         try write("README.md", "# Fixture\n")
         try write("Sources/App.swift", "func a() -> Int { 1 }\n")
         try write(".claude/launch.json", "{\n  \"port\": 3000,\n  \"name\": \"web\"\n}\n")
@@ -258,9 +258,9 @@ enum WTCases {
     static func case3Nested() throws {
         let sb = try WTSandbox()
         let p = sb.base + "/p"
-        let a = p + "/.pandacorp/run/build/wt/a"
-        let integration = p + "/.pandacorp/run/build/wt/integration"
-        let deep = a + "/.pandacorp/run/deep"
+        let a = p + "/.work-copies/build/wt/a"
+        let integration = p + "/.work-copies/build/wt/integration"
+        let deep = a + "/.work-copies/deep"
         try sb.addWorktree(p, branch: "parent")
         try sb.addWorktree(a, branch: "child-a")
         try sb.addWorktree(integration, branch: "child-integration")
@@ -280,7 +280,7 @@ enum WTCases {
         let grandchild = childA.children[0]
 
         expect(parent.verdict == .cleanMerged || parent.verdict == .clean,
-               "the parent itself is clean (its .pandacorp/run folder only holds the children), \(describe(parent))")
+               "the parent itself is clean (its .work-copies folder only holds the children), \(describe(parent))")
         expect(parent.groupVerdict == .unique, "group verdict is the worst of the family, \(describe(parent))")
         expect(childA.verdict == .unique, "a has unique code, \(describe(childA))")
         expect(childA.groupVerdict == .unique, "a group verdict is unique")
@@ -318,7 +318,7 @@ enum WTCases {
         expect(["main", "parent", "child-a", "child-integration", "grandchild"].allSatisfy(branches.contains),
                "branches must survive, got \(branches)")
         let registered = try sb.worktreePaths()
-        expect(registered == [sb.repo, wtReal(sb.base) + "/p/.pandacorp/run/build/wt/a"] || registered == [sb.repo, a],
+        expect(registered == [sb.repo, wtReal(sb.base) + "/p/.work-copies/build/wt/a"] || registered == [sb.repo, a],
                "the trashed worktree stays registered (its folder is in the Trash), the rest are gone, got \(registered)")
     }
 
@@ -326,8 +326,8 @@ enum WTCases {
     static func case4Disposable() throws {
         let sb = try WTSandbox()
         let p = sb.base + "/p"
-        let c = p + "/.pandacorp/run/build/wt/c"
-        let d = p + "/.pandacorp/run/build/wt/d"
+        let c = p + "/.work-copies/build/wt/c"
+        let d = p + "/.work-copies/build/wt/d"
         try sb.addWorktree(p, branch: "parent")
         try sb.write("notes/spec.md", "# Spec\nshared notes\n", in: p)
         try sb.commit("parent notes", in: p)
@@ -420,7 +420,7 @@ enum WTCases {
         let sb = try WTSandbox()
         let l = sb.base + "/l"
         let p = sb.base + "/holder"
-        let c = p + "/.pandacorp/run/wt/c"
+        let c = p + "/.work-copies/wt/c"
         try sb.addWorktree(l, branch: "locked-one")
         try sb.addWorktree(p, branch: "holder")
         try sb.addWorktree(c, branch: "locked-child")
@@ -608,7 +608,7 @@ extension WTCases {
         let sb = try WTSandbox()
         let b = sb.base + "/b"
         let p = sb.base + "/bp"
-        let c = p + "/.pandacorp/run/wt/c"
+        let c = p + "/.work-copies/wt/c"
         try sb.addWorktree(b, branch: "bb")
         try sb.addWorktree(p, branch: "bp")
         try sb.addWorktree(c, branch: "bc")
@@ -650,12 +650,12 @@ extension WTCases {
     static func r1ForeignInsideGenerated() throws {
         let sb = try WTSandbox()
         try sb.write(".git/info/exclude", "build/\n")
-        let p = sb.base + "/p", child = p + "/.pandacorp/run/wt/a"
+        let p = sb.base + "/p", child = p + "/.work-copies/wt/a"
         try sb.addWorktree(p, branch: "p")
         try sb.addWorktree(child, branch: "a")
         let other = sb.base + "/other"
         try initForeignRepo(sb, at: other)
-        let foreignWT = p + "/.pandacorp/run/foreign"
+        let foreignWT = p + "/.work-copies/foreign"
         try sb.git(["worktree", "add", "-q", "-b", "f", foreignWT], in: other)
         try sb.write("precious.txt", "uncommitted\n", in: foreignWT)
 
@@ -665,7 +665,7 @@ extension WTCases {
 
         let result = scan(sb)
         guard let parent = find(result, p), let lib = find(result, j) else { expect(false, "p or j missing"); return }
-        expect(parent.verdict == .foreignNested(foreignWT), "a foreign worktree in .pandacorp/run blocks, \(describe(parent))")
+        expect(parent.verdict == .foreignNested(foreignWT), "a foreign worktree in .work-copies blocks, \(describe(parent))")
         expect(lib.verdict == .foreignNested(j + "/build/lib"), "a repository inside build/ blocks, \(describe(lib))")
         expect(WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) != nil, "refuse")
         expect(WorktreeCleanupCore.remove(lib, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) != nil, "refuse")
@@ -904,7 +904,7 @@ extension WTCases {
     // inner worktree is being removed stops the parent (git without --force would drop an ignored file silently).
     static func r2_2EachPathIsCheckedRightBeforeRemoval() throws {
         let sb = try WTSandbox()
-        let par = sb.base + "/par", kid = par + "/.pandacorp/run/kid", clean = sb.base + "/clean"
+        let par = sb.base + "/par", kid = par + "/.work-copies/kid", clean = sb.base + "/clean"
         try sb.addWorktree(par, branch: "par")
         try sb.addWorktree(kid, branch: "kid")
         try sb.addWorktree(clean, branch: "clean")
@@ -961,7 +961,7 @@ extension WTCases {
         let other = sb.base + "/other"
         try initForeignRepo(sb, at: other)
         func family(_ x: String) throws -> (p: String, k: String, g: String) {
-            let p = sb.base + "/" + x, k = p + "/.pandacorp/run/k", g = k + "/.pandacorp/run/g"
+            let p = sb.base + "/" + x, k = p + "/.work-copies/k", g = k + "/.work-copies/g"
             try sb.addWorktree(p, branch: x)
             try sb.addWorktree(k, branch: x + "-k")
             try sb.addWorktree(g, branch: x + "-g")
@@ -969,10 +969,10 @@ extension WTCases {
         }
         let cases: [(String, Bool, ((p: String, k: String, g: String)) throws -> Void)] = [
             ("new unique file in a grandchild", true, { f in try sb.write("late.swift", "let work = 1\n", in: f.g) }),
-            ("new inner worktree", true, { f in try sb.addWorktree(f.p + "/.pandacorp/run/new", branch: "late-new") }),
+            ("new inner worktree", true, { f in try sb.addWorktree(f.p + "/.work-copies/new", branch: "late-new") }),
             ("new .env.local", true, { f in try sb.write(".env.local", "SECRET=1\n", in: f.k) }),
             ("lock after the scan", true, { f in try sb.git(["worktree", "lock", f.g]) }),
-            ("new foreign clone", true, { f in try sb.git(["clone", "-q", other, f.p + "/.pandacorp/run/clone"], in: sb.base) }),
+            ("new foreign clone", true, { f in try sb.git(["clone", "-q", other, f.p + "/.work-copies/clone"], in: sb.base) }),
             ("same-size edit", true, { f in try sb.write("notes.txt", "xyz\n", in: f.g) }),
         ]
         var families: [(String, (p: String, k: String, g: String))] = []
@@ -1589,7 +1589,7 @@ extension WTCases {
         expect(entry.contains("locked " + WorktreeCleanupCore.trashLockReason), "the entry is locked by Cala, got \(entry)")
         let refs = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups"]).split(separator: "\n").map(String.init)
         expect(refs.contains("refs/cala-backups/keep-" + String(head.prefix(8))), "the orphan commit is kept, got \(refs)")
-        guard let changes = refs.first(where: { $0.hasPrefix("refs/cala-backups/keep-changes-") }) else {
+        guard let changes = refs.first(where: { $0.hasPrefix("refs/cala-backups/keep-work-") }) else {
             expect(false, "the changes are kept in a ref, got \(refs)"); return
         }
         expect(gitOut(sb, ["show", changes + "^2:Sources/App.swift"]) == "func a() -> Int { 2 } // staged", "the staged version is kept")
@@ -1933,4 +1933,164 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testOnlyTheCopyItselfLiftsCalasTrashLock() throws { try WTCases.cc16OnlyTheCopyItselfLiftsTheLock() }
     func testHalfDeletedFolderStopsTheMoveToTheTrash() throws { try WTCases.cc17HalfDeletedFolderStopsTheTrash() }
     func testStagingLeftoverIsReportedAndTheCopyStillGoes() throws { try WTCases.cc18StagingLeftoverIsReportedAndTheCopyGoes() }
+}
+
+extension WorktreeCleanupCoreTests {
+    func testTrashSnapshotKeepsUntrackedFiles() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/draft"
+        try sb.addWorktree(wt, branch: "draft")
+        try sb.write("nuevo", "sin confirmar", in: wt)
+        try sb.write(".env.local", "private", in: wt)
+        try sb.git(["update-index", "--assume-unchanged", "README.md"], in: wt)
+        try sb.write("README.md", "hidden edit", in: wt)
+        try sb.git(["update-index", "--skip-worktree", "config/ports.env"], in: wt)
+        try sb.write("config/ports.env", "also hidden", in: wt)
+        let index = URL(fileURLWithPath: try WTCases.adminDir(sb, wt) + "/index")
+        let before = try Data(contentsOf: index)
+        let node = try WTCases.node(sb, wt)
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: []))
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":nuevo"]), "sin confirmar")
+        XCTAssertEqual(try sb.git(["show", ref + ":README.md"]), "hidden edit")
+        XCTAssertEqual(try sb.git(["show", ref + ":config/ports.env"]), "also hidden")
+        XCTAssertNotEqual(wtRun("/usr/bin/git", ["cat-file", "-e", ref + ":.env.local"], cwd: sb.repo).status, 0)
+        XCTAssertEqual(try Data(contentsOf: index), before)
+        XCTAssertEqual(try sb.git(["stash", "list"]), "")
+    }
+
+    func testSnapshotSkipsHugeUntrackedFile() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/large"
+        try sb.addWorktree(wt, branch: "large")
+        let huge = "new[1]*.data"
+        try sb.write(huge, "", in: wt)
+        XCTAssertEqual(truncate(wt + "/" + huge, CleanupLimits.snapshotMaxFile + 1), 0)
+        try sb.write("new1-small.data", "keep", in: wt)
+        let node = WorktreeNode(path: wt, branch: "large", head: try sb.head(in: wt), locked: false, detached: false)
+        XCTAssertEqual(try WorktreeCleanupCore.snapshot(node), [huge])
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":new1-small.data"]), "keep")
+        XCTAssertNotEqual(wtRun("/usr/bin/git", ["cat-file", "-e", ref + ":" + huge], cwd: sb.repo).status, 0)
+        XCTAssertEqual(WorktreeCleanupCore.fileSize(wt + "/" + huge), CleanupLimits.snapshotMaxFile + 1)
+    }
+
+    func testExistingBackupRefIsNeverOverwritten() throws {
+        let sb = try WTSandbox()
+        let first = try sb.head(in: sb.repo)
+        try sb.write("new", "another commit")
+        try sb.commit("new")
+        let second = try sb.head(in: sb.repo)
+        let ref = "refs/cala-backups/copy-" + first.prefix(8)
+        try sb.git(["update-ref", ref, second])
+        XCTAssertThrowsError(try WorktreeCleanupCore.keepOrphans(name: "copy", head: first, tips: [first], repo: sb.repo).get())
+        XCTAssertEqual(try sb.git(["rev-parse", ref]), second)
+    }
+
+    func testSnapshotUnbornHead() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/first"
+        try sb.addWorktree(wt, branch: "other")
+        try sb.git(["switch", "--orphan", "unborn"], in: wt)
+        try sb.write("first.txt", "first", in: wt)
+        let node = try WTCases.node(sb, wt)
+        XCTAssertEqual(node.verdict, .unique)
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: []))
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":first.txt"]), "first")
+        XCTAssertEqual(try sb.git(["rev-list", "--count", ref]), "1")
+    }
+
+    func testSnapshotNamesWithSpacesNFDNFCWithoutGitIdentity() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/una señal"
+        try sb.addWorktree(wt, branch: "accents")
+        try sb.git(["config", "--unset", "user.name"])
+        try sb.git(["config", "--unset", "user.email"])
+        try sb.git(["config", "user.useConfigOnly", "true"])
+        let paths = ["draft café.txt", "otra sen\u{0303}al\n[1]"]
+        for path in paths { try sb.write(path, "work", in: wt) }
+        let node = try WTCases.node(sb, wt)
+        _ = try WorktreeCleanupCore.snapshot(node)
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        let names = try sb.git(["ls-tree", "-r", "-z", "--name-only", ref]).split(separator: "\0").map(String.init)
+        XCTAssertTrue(paths.allSatisfy(names.contains))
+        XCTAssertEqual(try sb.git(["log", "-1", "--format=%an <%ae>", ref]), "Cala <cala@localhost>")
+    }
+
+    func testSnapshotFailureKeepsCopyUnlockedAndRemovesTempIndex() throws {
+        let sb = try WTSandbox()
+        let wt = sb.base + "/fail"
+        try sb.addWorktree(wt, branch: "fail")
+        try sb.write("only.txt", "must survive", in: wt)
+        try sb.git(["update-ref", "refs/cala-backups", "HEAD"]) // refuses every nested backup ref
+        let node = try WTCases.node(sb, wt)
+        let temp = URL(fileURLWithPath: sb.base + "/tmp")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try WorktreeCleanupCore.snapshot(node, temporaryDirectory: temp))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temp.path), [])
+        let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { _ in XCTFail("unexpected Trash move"); return nil }, busyDirs: [])
+        XCTAssertNotNil(problem)
+        XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
+        XCTAssertEqual(try String(contentsOfFile: wt + "/only.txt"), "must survive")
+        try sb.git(["update-ref", "-d", "refs/cala-backups"])
+        _ = try WorktreeCleanupCore.snapshot(node, temporaryDirectory: temp)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temp.path), [])
+    }
+
+    func testMainProjectFindsRegenerableNotWorktreeHolders() throws {
+        let sb = try WTSandbox()
+        try sb.write(".gitignore", "node_modules/\n.work-copies/\nignored/\n")
+        try sb.write("package.json", "{}")
+        try sb.write("package-lock.json", "{}")
+        try sb.commit("install")
+        try sb.addWorktree(sb.repo + "/.work-copies/child", branch: "child")
+        try WTCases.npmInstall(sb, in: sb.repo)
+        try sb.write("ignored/notes", "keep")
+        try sb.write("draft/notes", "keep")
+        let scan = WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo)
+        XCTAssertNil(scan.error)
+        XCTAssertEqual(scan.regenerable.map(\.path), [sb.repo + "/node_modules"])
+        XCTAssertEqual(scan.otherIgnoredDirs, [sb.repo + "/ignored"])
+        XCTAssertEqual(scan.untrackedDirs, [sb.repo + "/draft"])
+        XCTAssertNotNil(scan.lastActivity)
+        XCTAssertNotNil(WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo + "/.work-copies/child").error)
+    }
+
+    func testMainEmptyRefusesChangedAndBusyAndPreservesCode() throws {
+        let sb = try WTSandbox()
+        try sb.write("package.json", "{}")
+        try sb.write("package-lock.json", "{}")
+        try sb.commit("install")
+        try WTCases.npmInstall(sb, in: sb.repo)
+        let planned = WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo).regenerable
+        let dir = try XCTUnwrap(planned.first)
+        for paths: [String]? in [nil, [dir.path + "/pkg/index.js"]] {
+            let result = WorktreeCleanupCore.emptyMainProject(repoRoot: sb.repo, planned: planned, busyDirs: paths)
+            XCTAssertEqual(result.emptied, [])
+            XCTAssertFalse(result.problems.isEmpty)
+        }
+        try sb.write("Sources/App.swift", "unsaved edit")
+        try sb.write("draft", "untracked")
+        try sb.write(".env.local", "ignored secret")
+        try FileManager.default.removeItem(atPath: try XCTUnwrap(dir.marker))
+        XCTAssertEqual(WorktreeCleanupCore.emptyMainProject(repoRoot: sb.repo, planned: planned, busyDirs: []).emptied, [])
+        XCTAssertTrue(wtExists(dir.path + "/pkg/index.js"))
+        try WTCases.npmInstall(sb, in: sb.repo)
+        let result = WorktreeCleanupCore.emptyMainProject(repoRoot: sb.repo, planned: planned, busyDirs: [sb.repo + "/Sources/App.swift"])
+        XCTAssertEqual(result.emptied, [dir.path], "\(result.problems)")
+        XCTAssertFalse(wtExists(dir.path))
+        for (path, value) in [("Sources/App.swift", "unsaved edit"), ("draft", "untracked"), (".env.local", "ignored secret")] {
+            XCTAssertEqual(try String(contentsOfFile: sb.repo + "/" + path), value)
+        }
+    }
+
+    func testMainStagingCleared() throws {
+        let sb = try WTSandbox()
+        let staging = try XCTUnwrap(WorktreeCleanupCore.stagingRoot(worktree: sb.repo))
+        XCTAssertEqual(staging, sb.repo + "/.git/cala-emptying")
+        try sb.write("interrupted/file", "cache", in: staging)
+        XCTAssertEqual(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []).stagingLeft, [])
+        XCTAssertFalse(wtExists(staging))
+    }
 }
