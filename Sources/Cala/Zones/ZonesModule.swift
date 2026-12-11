@@ -7,6 +7,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     let id = ModuleID.zones
     private(set) var isRunning = false
     @Published private(set) var dragTapReady = false
+    @Published private(set) var dragTapPause: ZoneTapHealth.Degradation?
     @Published private(set) var layoutLoadFailed = false
     @Published private(set) var layoutSaveFailed = false
     /// Loaded in start() (the only place zones.json is read), released in stop(). The editor uses it.
@@ -74,7 +75,8 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private var spaceObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
     private var configObserver: AnyCancellable?
-    private var tapProblemLogged = false
+    private var tapHealth = ZoneTapHealth()
+    private var lastTapAction: ZoneTapHealth.Action = .none
     private static var tilingChecked = false
 
     init(store: ConfigStore, bar: BarModule) {
@@ -114,8 +116,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             onMoveCheck: { [weak mover] gen in mover?.checkMove(generation: gen) },
             onSync: { [weak self] in ZoneDragTap.performOnMainDuringDrag { self?.sync(run) } },
             onRelease: { [weak self] release in DispatchQueue.main.async { self?.release(release, run: run) } },
-            onPendingEnd: { [weak mover] gen in mover?.discardProbe(generation: gen) },
-            onDisabled: { [weak self] type in DispatchQueue.main.async { self?.tapDisabled(type, run: run) } })
+            onPendingEnd: { [weak mover] gen in mover?.discardProbe(generation: gen) })
         mover.attach(tap)
         tap.setActivation(ZoneActivation(config: config.config.zonesActivation))
         tap.setIgnoring(Self.editorOpen)
@@ -144,7 +145,6 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             }
         }
 
-        tapProblemLogged = false
         sessionObserver = SessionActivity.shared.observe { [weak self] active in
             if active { self?.resumeInput() } else { self?.suspendInput() }
         }
@@ -180,7 +180,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private func resumeInput() {
         guard retryTimer == nil else { return }
         ensureTap()
-        // Installs the tap once Accessibility is granted and repairs it if the port is invalidated.
+        // Watches permissions, the port and event delivery.
         retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
     }
 
@@ -188,58 +188,89 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         retryTimer?.invalidate()
         retryTimer = nil
         tap?.uninstall()
+        tapHealth = ZoneTapHealth()
+        lastTapAction = .none
+        if dragTapPause != nil { dragTapPause = nil }
         if dragTapReady { dragTapReady = false }
         endSession()
         toast.close()
     }
 
     private func ensureTap() {
-        guard isRunning, SessionActivity.shared.isOnConsole, let tap else { return }
-        defer {
-            if dragTapReady != tap.isInstalled { dragTapReady = tap.isInstalled }
+        let onConsole = SessionActivity.shared.isOnConsole
+        guard isRunning, onConsole, let tap else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let health = tap.takeHealthSample()
+        var sample = ZoneTapHealth.Sample(portValid: health.valid, tapEnabled: health.enabled,
+            onConsole: onConsole, axTrusted: AXIsProcessTrusted(), leftDowns: health.leftDowns,
+            receivedOtherMouseEvents: health.activity.receivedOtherMouseEvents)
+        var action = tapHealth.evaluate(sample, at: now)
+        if action == .reEnable {
+            switch tap.ensureEnabled() {
+            case .ok: break
+            case .reenabled: endSession()
+            case .broken:
+                sample.portValid = false
+                action = tapHealth.repair(at: now)
+            }
         }
-        let trusted = AXIsProcessTrusted()
-        if tap.isInstalled && !trusted {
-            // Accessibility was revoked: drop the tap rather than keep an active tap the system may stop serving.
+
+        let wasInstalled = tap.isInstalled
+        if wasInstalled && (!sample.axTrusted || (!sample.portValid && action != .none) || action == .reinstall) {
             tap.uninstall()
             endSession()
         }
-        if tap.isInstalled {
-            switch tap.ensureEnabled() {
-            case .ok:
-                return
-            case .reenabled:
-                // The gesture was cancelled with it: never leave a click-through overlay on screen.
-                endSession()
-                log("zones: tap found disabled, re-enabled")
-                return
-            case .broken:
-                tap.uninstall()
-                endSession()
-                log("zones: event tap stopped working, reinstalling")
+        let callbackReEnabled = health.activity.disabledByTimeout > 0 || health.activity.disabledByUserInput > 0
+        let observedAction: ZoneTapHealth.Action = action == .none && callbackReEnabled ? .reEnable : action
+        if observedAction != lastTapAction {
+            switch observedAction {
+            case .reEnable:
+                if callbackReEnabled {
+                    log("zones: tap re-enabled (timeout: \(health.activity.disabledByTimeout), user input: \(health.activity.disabledByUserInput))")
+                } else {
+                    log("zones: tap found disabled, re-enabled")
+                }
+            case .reinstall:
+                if wasInstalled || tapHealth.degradation != nil {
+                    let issue = sample.portValid && sample.tapEnabled ? "tap enabled but not receiving left clicks" : "tap unavailable"
+                    let otherEvents = sample.receivedOtherMouseEvents ? " (other mouse events received)" : ""
+                    log("zones: \(issue)\(otherEvents), reinstalling")
+                }
+            case .none, .degraded: break
             }
+            lastTapAction = observedAction
         }
-        guard trusted else {
-            if !tapProblemLogged { log("zones: no Accessibility, tap not installed") }
-            tapProblemLogged = true
-            return
+        if action == .reinstall {
+            refreshDragDisplays()
+            let installed = tap.install()
+            let baseline = installed ? tap.takeHealthSample(resetInterval: false).leftDowns : nil
+            tapHealth.recordReinstall(at: ProcessInfo.processInfo.systemUptime, baseline: baseline)
         }
-        refreshDragDisplays()
-        if tap.install() {
-            tapProblemLogged = false
-            log("zones: event tap active (mouse only, mask 0x\(String(ZoneDragTap.mask, radix: 16)))")
-        } else if !tapProblemLogged {
-            tapProblemLogged = true
-            log("zones: event tap could not be created")
+
+        if dragTapPause != tapHealth.degradation {
+            dragTapPause = tapHealth.degradation
+            if let dragTapPause { log("zones: mouse detection paused (\(dragTapPause.rawValue))") }
+        }
+        let ready = tap.isInstalled && dragTapPause == nil
+        if dragTapReady != ready {
+            dragTapReady = ready
+            if ready { log("zones: event tap active (mouse only, mask 0x\(String(ZoneDragTap.mask, radix: 16)))") }
         }
     }
 
-    private func tapDisabled(_ type: CGEventType, run: UUID) {
-        guard isRunning, SessionActivity.shared.isOnConsole, runID == run else { return }
-        log(type == .tapDisabledByTimeout ? "zones: tap disabled by timeout, re-enabled"
-                                          : "zones: tap disabled by user input, re-enabled")
-        // A new press or installation can overtake this queued notification.
-        sync(run)
+    var dragTapPauseMessage: String? {
+        switch dragTapPause {
+        case .permission:
+            return tx("Zones paused: allow Cala in Accessibility settings.",
+                      "Zonas en pausa: permite el acceso de Cala en Accesibilidad.")
+        case .creationFailed:
+            return tx("Zones paused: Cala couldn’t start mouse detection. Retrying…",
+                      "Zonas en pausa: Cala no pudo iniciar la detección del ratón. Reintentando…")
+        case .unresponsive:
+            return tx("Zones paused: macOS stopped sending mouse events. Retrying…",
+                      "Zonas en pausa: macOS dejó de enviar eventos del ratón. Reintentando…")
+        case nil: return nil
+        }
     }
 
     private func editorStateChanged() {
@@ -559,6 +590,11 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
     func zonesStatusMenuItems() -> [NSMenuItem] {
         var items: [NSMenuItem] = []
+        if let warning = dragTapPauseMessage {
+            let item = NSMenuItem(title: warning, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            items.append(item)
+        }
         let editor = BlockItem(tx("Zones editor…", "Editor de zonas…")) { Self.openEditorForPointerScreen() }
         editor.isEnabled = Self.openEditor != nil
         items.append(editor)

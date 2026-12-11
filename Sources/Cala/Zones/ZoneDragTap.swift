@@ -33,6 +33,13 @@ final class ZoneDragTap: @unchecked Sendable {
         case validating = "waiting for AppKit validation"
     }
 
+    struct Activity {
+        var leftDowns: UInt64 = 0
+        var receivedOtherMouseEvents = false
+        var disabledByTimeout: UInt64 = 0
+        var disabledByUserInput: UInt64 = 0
+    }
+
     private struct Displays {
         let cgFrames: [CGRect]
         let values: [Display]
@@ -49,9 +56,20 @@ final class ZoneDragTap: @unchecked Sendable {
         var probeSelection: String?
         var checkPending = false
         var syncPending = false
+        var activity = Activity()
         /// The installed port, read by the callback to re-enable itself.
         var port: CFMachPort?
         var firstGeneration: UInt64 = 0
+    }
+
+    private final class CallbackContext: @unchecked Sendable {
+        unowned let tap: ZoneDragTap
+        let installation: UInt64
+
+        init(tap: ZoneDragTap, installation: UInt64) {
+            self.tap = tap
+            self.installation = installation
+        }
     }
 
     private final class LoopBox: @unchecked Sendable { var loop: CFRunLoop? }
@@ -68,7 +86,6 @@ final class ZoneDragTap: @unchecked Sendable {
     private let onSync: () -> Void
     private let onRelease: (ZoneDragMachine.Release) -> Void
     private let onPendingEnd: (UInt64) -> Void
-    private let onDisabled: (CGEventType) -> Void
 
     // Only touched on the main thread.
     private var port: CFMachPort?
@@ -78,13 +95,12 @@ final class ZoneDragTap: @unchecked Sendable {
 
     init(onPress: @escaping (UInt64, CGPoint, CGWindowID, CGWindowID) -> Void, onMoveCheck: @escaping (UInt64) -> Void,
          onSync: @escaping () -> Void, onRelease: @escaping (ZoneDragMachine.Release) -> Void,
-         onPendingEnd: @escaping (UInt64) -> Void, onDisabled: @escaping (CGEventType) -> Void) {
+         onPendingEnd: @escaping (UInt64) -> Void) {
         self.onPress = onPress
         self.onMoveCheck = onMoveCheck
         self.onSync = onSync
         self.onRelease = onRelease
         self.onPendingEnd = onPendingEnd
-        self.onDisabled = onDisabled
     }
 
     var isInstalled: Bool { port != nil }
@@ -104,22 +120,23 @@ final class ZoneDragTap: @unchecked Sendable {
         precondition(Thread.isMainThread)
         guard SessionActivity.shared.isOnConsole else { return false }
         guard port == nil else { return true }
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let machine = state.withLockUnchecked { Self.fresh(from: $0.machine) }
+        let context = CallbackContext(tap: self, installation: machine.generation)
+        let refcon = Unmanaged.passUnretained(context).toOpaque()
         guard let port = CGEvent.tapCreate(tap: SessionEventTap.location, place: .headInsertEventTap, options: .defaultTap,
-                                           eventsOfInterest: Self.mask, callback: zoneTapCallback, userInfo: refcon)
+                                           eventsOfInterest: Self.mask, callback: Self.zoneTapCallback, userInfo: refcon)
         else { return false }
         guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else {
             CFMachPortInvalidate(port)
             return false
         }
         state.withLockUnchecked {
-            let machine = Self.fresh(from: $0.machine)
             $0 = State(machine: machine, displays: $0.displays, port: port, firstGeneration: machine.generation)
         }
         let ready = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
         let box = LoopBox()
-        // The thread keeps `self` alive until its run loop returns, so the callback's unretained refcon stays valid.
+        // The thread owns the callback context until the run loop exits.
         let thread = Thread { [self] in
             let loop = CFRunLoopGetCurrent()
             box.loop = loop
@@ -132,6 +149,7 @@ final class ZoneDragTap: @unchecked Sendable {
             ready.signal()
             // Returns once uninstall() stops it (or the invalidated port leaves it without sources).
             CFRunLoopRun()
+            withExtendedLifetime(context) {}
             withExtendedLifetime(self) {}
             finished.signal()
         }
@@ -171,14 +189,33 @@ final class ZoneDragTap: @unchecked Sendable {
         self.finished = nil
     }
 
-    enum Health { case ok, reenabled, broken }
+    func takeHealthSample(resetInterval: Bool = true)
+        -> (valid: Bool, enabled: Bool, leftDowns: ZoneTapHealth.LeftDownCounts, activity: Activity)
+    {
+        // Read the system counter first, immediately before the locked callback count. This order
+        // favors seeing a racing callback; the policy looks for misses across multiple samples.
+        let system = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+        let activity = state.withLockUnchecked { state in
+            let activity = state.activity
+            if resetInterval { state.activity = Activity(leftDowns: activity.leftDowns) }
+            return activity
+        }
+        let valid = port.map(CFMachPortIsValid) ?? false
+        let enabled = valid && port.map { CGEvent.tapIsEnabled(tap: $0) } == true
+        return (valid, enabled, .init(system: system, seen: activity.leftDowns), activity)
+    }
+
+    enum EnableResult { case ok, reenabled, broken }
 
     /// Re-enables a tap the system disabled (cancelling the gesture: the caller must hide the overlay);
     /// `broken` when it is gone for good (invalid port, permission revoked).
-    func ensureEnabled() -> Health {
+    func ensureEnabled() -> EnableResult {
         guard SessionActivity.shared.isOnConsole, let port, CFMachPortIsValid(port) else { return .broken }
         guard !CGEvent.tapIsEnabled(tap: port) else { return .ok }
-        cancel(resetButtons: true)
+        state.withLockUnchecked { state in
+            state.machine.cancel(resetButtons: true)
+            state.checkPending = false
+        }
         CGEvent.tapEnable(tap: port, enable: true)
         return CGEvent.tapIsEnabled(tap: port) ? .reenabled : .broken
     }
@@ -295,22 +332,35 @@ final class ZoneDragTap: @unchecked Sendable {
 
     // MARK: Tap thread
 
-    fileprivate func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+    private static let zoneTapCallback: CGEventTapCallBack = { _, type, event, refcon in
+        guard let refcon else { return Unmanaged.passUnretained(event) }
+        let context = Unmanaged<CallbackContext>.fromOpaque(refcon).takeUnretainedValue()
+        return context.tap.handle(type, event, installation: context.installation)
+    }
+
+    private func handle(_ type: CGEventType, _ event: CGEvent, installation: UInt64) -> Unmanaged<CGEvent>? {
         guard SessionActivity.shared.isOnConsole else { return Unmanaged.passUnretained(event) }
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            let recovered = state.withLockUnchecked { s in
-                guard let port = s.port, SessionActivity.shared.isOnConsole else { return false }
+            guard ZoneTapHealth.action(for: type) == .reEnable else { return Unmanaged.passUnretained(event) }
+            let sync = state.withLockUnchecked { s in
+                guard s.firstGeneration == installation, let port = s.port,
+                      SessionActivity.shared.isOnConsole else { return false }
+                if type == .tapDisabledByTimeout { s.activity.disabledByTimeout &+= 1 }
+                else { s.activity.disabledByUserInput &+= 1 }
                 s.machine.cancel(resetButtons: true)
                 s.checkPending = false
                 CGEvent.tapEnable(tap: port, enable: true)
-                return true
+                let sync = !s.syncPending
+                s.syncPending = true
+                return sync
             }
-            if recovered { onDisabled(type) }
+            if sync { onSync() }
         case .leftMouseDown:
             let flags = event.flags, p = event.location
             let gen = state.withLockUnchecked { s -> UInt64? in
-                guard s.port != nil else { return nil }
+                guard s.firstGeneration == installation, s.port != nil else { return nil }
+                s.activity.leftDowns &+= 1
                 s.checkPending = false
                 s.probeStatus = .noCandidate
                 s.probeSelection = nil
@@ -328,7 +378,8 @@ final class ZoneDragTap: @unchecked Sendable {
         case .leftMouseDragged:
             let flags = event.flags, p = event.location
             let (check, sync, gen) = state.withLockUnchecked { s -> (Bool, Bool, UInt64) in
-                guard s.port != nil else { return (false, false, s.machine.generation) }
+                guard s.firstGeneration == installation, s.port != nil else { return (false, false, s.machine.generation) }
+                s.activity.receivedOtherMouseEvents = true
                 let wasMode = s.machine.zonesMode
                 var check = s.machine.leftDragged(to: p, shift: flags.contains(.maskShift),
                                                   command: flags.contains(.maskCommand))
@@ -341,19 +392,22 @@ final class ZoneDragTap: @unchecked Sendable {
             if sync { onSync() }
         case .leftMouseUp:
             let flags = event.flags, p = event.location
-            let (generation, release) = state.withLockUnchecked { s -> (UInt64, ZoneDragMachine.Release?) in
-                guard s.port != nil else { return (s.machine.generation, nil) }
+            let result = state.withLockUnchecked { s -> (UInt64, ZoneDragMachine.Release?)? in
+                guard s.firstGeneration == installation, s.port != nil else { return nil }
+                s.activity.receivedOtherMouseEvents = true
                 s.checkPending = false
                 s.probeSelection = nil
                 let release = s.machine.leftUp(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
                 return (s.machine.generation, release)
             }
+            guard let (generation, release) = result else { break }
             if let release { onRelease(release) }
             else { onPendingEnd(generation) }
         case .rightMouseDown:
             let point = event.location
             let click = state.withLockUnchecked { s -> (display: Display?, rightToggle: Bool, zonesMode: Bool, sync: Bool)? in
-                guard s.port != nil else { return nil }
+                guard s.firstGeneration == installation, s.port != nil else { return nil }
+                s.activity.receivedOtherMouseEvents = true
                 guard s.machine.rightDown(at: point) else { return nil }
                 let display = s.displays.under(point)
                 let sync = !s.syncPending
@@ -372,7 +426,11 @@ final class ZoneDragTap: @unchecked Sendable {
                 return nil
             }
         case .rightMouseUp:
-            if state.withLockUnchecked({ $0.port != nil && $0.machine.rightUp() }) { return nil }
+            if state.withLockUnchecked({ s in
+                guard s.firstGeneration == installation, s.port != nil else { return false }
+                s.activity.receivedOtherMouseEvents = true
+                return s.machine.rightUp()
+            }) { return nil }
         default:
             break
         }
@@ -386,10 +444,4 @@ final class ZoneDragTap: @unchecked Sendable {
         machine.ignoring = old.ignoring
         return machine
     }
-}
-
-private func zoneTapCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent,
-                             _ refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
-    guard let refcon else { return Unmanaged.passUnretained(event) }
-    return Unmanaged<ZoneDragTap>.fromOpaque(refcon).takeUnretainedValue().handle(type, event)
 }

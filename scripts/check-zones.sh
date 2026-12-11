@@ -2,8 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-zones=(Sources/Cala/Zones/{ZoneModel,ZoneGeometry,ZonePicking,ZoneSnapping,ZoneTemplates,ZoneThumbnails,ZoneLinking,ZoneRestore,ZonesStore,ZoneDisplayKeys,ZoneDisplayPolicy,ZoneDragMachine,ZoneWindowSelection,ZoneStripModel}.swift)
-for file in "${zones[@]}" Sources/Cala/AppPaths.swift; do
+zones=(Sources/Cala/Zones/{ZoneModel,ZoneGeometry,ZonePicking,ZoneSnapping,ZoneTemplates,ZoneThumbnails,ZoneLinking,ZoneRestore,ZonesStore,ZoneDisplayKeys,ZoneDisplayPolicy,ZoneDragMachine,ZoneWindowSelection,ZoneTapHealth,ZoneStripModel}.swift)
+for file in "${zones[@]}" Sources/Cala/AppPaths.swift Checks/Zones/main.swift; do
     if /usr/bin/grep -E '^[[:space:]]*import ' "$file" | /usr/bin/grep -qvE '^import (Foundation|CoreGraphics)$'; then
         print -u2 "FAIL $file must only import Foundation or CoreGraphics"
         exit 1

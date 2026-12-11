@@ -169,17 +169,21 @@ struct ZoneDragCandidate {
 
     let original: Window
     private let pressPoint: CGPoint
+    private let throughOverlay: Bool
     private var movementStart: CGRect
+    private var movementStartPoint: CGPoint
     private(set) var sawSizeChange = false
     private let initialTabWindowIDs: Set<CGWindowID>?
     private var lastPoint: CGPoint
     private var nextCheck: TimeInterval = 0
     private var previous: [CGWindowID: CGRect] = [:]
 
-    init(original: Window, point: CGPoint, initialTabWindowIDs: Set<CGWindowID>? = nil) {
+    init(original: Window, point: CGPoint, throughOverlay: Bool = false, initialTabWindowIDs: Set<CGWindowID>? = nil) {
         self.original = original
         self.pressPoint = point
+        self.throughOverlay = throughOverlay
         self.movementStart = original.frame
+        self.movementStartPoint = point
         self.initialTabWindowIDs = initialTabWindowIDs
         self.lastPoint = point
     }
@@ -204,13 +208,18 @@ struct ZoneDragCandidate {
 
     mutating func originalMoved(to frame: CGRect, at point: CGPoint) -> Bool {
         let moved = ZoneWindowFit.isDragStart(from: movementStart, to: frame, press: pressPoint,
-                                              pressFrame: original.frame, cursor: point)
+                                              pressFrame: original.frame, cursor: point, pointerStart: movementStartPoint)
         if ZoneWindowFit.sizeChanged(from: movementStart, to: frame) {
             sawSizeChange = true
             // Compare later movement to the latest size, while letting small same-size moves accumulate.
             movementStart = frame
+            movementStartPoint = point
+            return moved
         }
-        return moved
+        return moved && (!throughOverlay || Self.followsPointer(windowX: frame.minX - movementStart.minX,
+                                                                windowY: frame.minY - movementStart.minY,
+                                                                pointerX: point.x - movementStartPoint.x,
+                                                                pointerY: point.y - movementStartPoint.y))
     }
 
     /// Take at most one full window-list sample every 40 ms, and only on cursor movement.
@@ -238,12 +247,24 @@ struct ZoneDragCandidate {
             guard let before = previous[id], ZoneWindowFit.isMove(from: before, to: frame) else { continue }
             let moveX = frame.minX - before.minX
             let moveY = frame.minY - before.minY
-            if moveX * dx + moveY * dy > 0, hypot(moveX - dx, moveY - dy) <= tolerance {
+            let follows = throughOverlay
+                ? Self.followsPointer(windowX: moveX, windowY: moveY, pointerX: dx, pointerY: dy)
+                : moveX * dx + moveY * dy > 0 && hypot(moveX - dx, moveY - dy) <= tolerance
+            if follows {
                 matches.append(window)
             }
         }
         previous = observed
         return matches.count == 1 ? matches.first : nil
+    }
+
+    private static func followsPointer(windowX: CGFloat, windowY: CGFloat, pointerX: CGFloat, pointerY: CGFloat) -> Bool {
+        let distance = hypot(pointerX, pointerY)
+        let dot = windowX * pointerX + windowY * pointerY
+        // Bound the angle between the two movements to 45 degrees, even within the 8 pt slack.
+        let cross = windowX * pointerY - windowY * pointerX
+        return distance >= 3 && dot > 0 && abs(cross) <= dot
+            && hypot(windowX - pointerX, windowY - pointerY) <= max(8, 0.25 * distance)
     }
 }
 
@@ -265,6 +286,7 @@ struct ZoneSpanAnchor {
 
 enum ZoneWindowFit {
     private static let titleBandHeight: CGFloat = 40
+    private static let restoredTitleBandHeight: CGFloat = 60
     private static let resizeEdge: CGFloat = 6
 
     /// A drag counts as a window MOVE when the origin moved at least 3 pt and the size did not change
@@ -279,16 +301,18 @@ enum ZoneWindowFit {
 
     /// macOS can restore a tiled window to its former size as its title bar moves with the pointer.
     static func isDragStart(from start: CGRect, to now: CGRect, press: CGPoint, pressFrame: CGRect,
-                            cursor: CGPoint) -> Bool {
-        guard originMoved(from: start, to: now) else { return false }
-        guard sizeChanged(from: start, to: now) else { return true }
+                            cursor: CGPoint, pointerStart: CGPoint? = nil) -> Bool {
+        guard sizeChanged(from: start, to: now) else { return originMoved(from: start, to: now) }
         let fromLeft = press.x - pressFrame.minX
         let fromRight = pressFrame.maxX - press.x
         let fromTop = press.y - pressFrame.minY
         let fromBottom = pressFrame.maxY - press.y
         guard pressFrame.contains(press), fromTop >= resizeEdge, fromTop < titleBandHeight,
               fromLeft >= resizeEdge, fromRight >= resizeEdge, fromBottom >= resizeEdge,
-              now.contains(cursor), cursor.y - now.minY < titleBandHeight else { return false }
+              now.contains(cursor), cursor.y - now.minY < restoredTitleBandHeight else { return false }
+
+        let pointerStart = pointerStart ?? press
+        guard hypot(cursor.x - pointerStart.x, cursor.y - pointerStart.y) >= 3 else { return false }
 
         // A fixed edge only indicates a resize when the press was near the opposite, moving edge.
         func grabbedHandle(from old: (min: CGFloat, max: CGFloat), to new: (min: CGFloat, max: CGFloat),

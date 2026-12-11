@@ -879,12 +879,33 @@ do {
     let leftRestored = CGRect(x: 0, y: 65, width: 600, height: 550)
     let rightRestored = leftRestored.offsetBy(dx: 840, dy: 0)
     let key = ZoneRestore.WindowKey(pid: 8, windowID: 10)
-    var left = ZoneDragCandidate(original: .init(key: key, frame: leftTile), point: CGPoint(x: 360, y: 45))
-    var right = ZoneDragCandidate(original: .init(key: key, frame: rightTile), point: CGPoint(x: 1080, y: 45))
-    expect("Drag candidate: untile from the left half confirms on the first sample",
-           left.originalMoved(to: leftRestored, at: CGPoint(x: 300, y: 85)))
-    expect("Drag candidate: untile from the right half confirms on the first sample",
-           right.originalMoved(to: rightRestored, at: CGPoint(x: 1140, y: 85)))
+    for throughOverlay in [false, true] {
+        var left = ZoneDragCandidate(original: .init(key: key, frame: leftTile), point: CGPoint(x: 360, y: 45),
+                                     throughOverlay: throughOverlay)
+        var right = ZoneDragCandidate(original: .init(key: key, frame: rightTile), point: CGPoint(x: 1080, y: 45),
+                                      throughOverlay: throughOverlay)
+        expect("Drag candidate: untile from the left half confirms on the first sample (overlay: \(throughOverlay))",
+               left.originalMoved(to: leftRestored, at: CGPoint(x: 300, y: 85)))
+        expect("Drag candidate: untile from the right half confirms on the first sample (overlay: \(throughOverlay))",
+               right.originalMoved(to: rightRestored, at: CGPoint(x: 1140, y: 85)))
+
+        let window = ZoneDragCandidate.Window(key: key, frame: leftTile)
+        let press = CGPoint(x: 360, y: 45)
+        let cursor = CGPoint(x: 300, y: 77)
+        var stationary = ZoneDragCandidate(original: window, point: press, throughOverlay: throughOverlay)
+        let stationaryRestore = CGRect(x: 0, y: 25, width: 600, height: 550)
+        expect("Drag candidate: an anchored restore keeps the pointer within the top 60 pt (overlay: \(throughOverlay))",
+               stationary.originalMoved(to: stationaryRestore, at: cursor))
+        let rightPress = CGPoint(x: 1080, y: 45)
+        var opposite = ZoneDragCandidate(original: .init(key: key, frame: rightTile), point: rightPress,
+                                         throughOverlay: throughOverlay)
+        let oppositeRestore = CGRect(x: rightTile.minX + 40, y: rightTile.minY + 10, width: 600, height: 550)
+        expect("Drag candidate: a right-tile restore confirms as its origin shifts against the pointer (overlay: \(throughOverlay))",
+               opposite.originalMoved(to: oppositeRestore, at: CGPoint(x: rightPress.x - 20, y: rightPress.y + 10)))
+        var belowTitle = ZoneDragCandidate(original: window, point: press, throughOverlay: throughOverlay)
+        expect("Drag candidate: restoration does not confirm below the top 60 pt (overlay: \(throughOverlay))",
+               !belowTitle.originalMoved(to: stationaryRestore, at: CGPoint(x: 300, y: 86)))
+    }
 }
 
 do {
@@ -912,11 +933,15 @@ do {
                                        dockPID: 7, displays: [display])
     }
     func pickedID(_ hit: ZoneWindowSelection.Hit, from field: Int? = nil) -> CGWindowID? {
-        if case .window(let picked, let eventField) = hit, eventField == field { return picked.key.windowID }
+        if case .window(let picked, let eventField, _) = hit, eventField == field { return picked.key.windowID }
         return nil
     }
-    func blocker(_ hit: ZoneWindowSelection.Hit) -> ZoneWindowSelection.Window? {
-        if case .blocked(let window) = hit { return window }
+    func blocker(_ hit: ZoneWindowSelection.Hit, from field: Int? = nil) -> ZoneWindowSelection.Window? {
+        if case .blocked(let window, let eventField) = hit, eventField == field { return window }
+        return nil
+    }
+    func skippedOverlay(_ hit: ZoneWindowSelection.Hit) -> ZoneWindowSelection.Overlay? {
+        if case .window(_, _, let overlay) = hit { return overlay }
         return nil
     }
     let normal = window(1)
@@ -926,7 +951,7 @@ do {
     let inspectorHit = hit([inspector, normal])
     expect("Window selection: a same-process inspector leaves its document as the candidate",
            pickedID(inspectorHit) == 1)
-    if case .window(let selected, _) = inspectorHit {
+    if case .window(let selected, _, _) = inspectorHit {
         var candidate = ZoneDragCandidate(original: selected, point: point)
         expect("Drag candidate: moving an inspector does not confirm its stationary document",
                !candidate.originalMoved(to: normal.bounds, at: CGPoint(x: 220, y: 945))
@@ -945,17 +970,201 @@ do {
            pickedID(hit([otherNormal, outside, normal], receiverID: 5, pointedID: 1), from: 91) == 1)
     expect("Window selection: a missing event receiver falls back to the window list",
            pickedID(hit([normal], receiverID: 99)) == 1)
-    expect("Window selection: menus block at layer 24 and layer 101",
-           blocker(hit([window(2, layer: 24), normal], receiverID: 2))?.layer == 24
-               && blocker(hit([window(2, layer: 101), normal]))?.layer == 101)
+    let menu = window(2, layer: 24, owner: "Menu")
+    expect("Window selection: field 92's interactive menu blocks even with a normal window in field 91",
+           blocker(hit([normal, menu], receiverID: 2, pointedID: 1), from: 92)?.id == 2)
+    expect("Window selection: field 91's geometry hint does not make a high layer the receiver",
+           pickedID(hit([menu, normal], pointedID: 2)) == 1
+               && skippedOverlay(hit([menu, normal], pointedID: 2)) == .init(ownerName: "Menu", layer: 24))
+    expect("Window selection: the normal receiver wins when field 91 points to a high layer",
+           pickedID(hit([menu, normal], receiverID: 1, pointedID: 2), from: 92) == 1)
+    let screenshotOverlay = window(6, layer: 1000, owner: "Shottr", bounds: display)
+    for layer in [25, 1500] {
+        let shareIndicator = window(7, layer: layer, owner: "Share indicator",
+                                    bounds: CGRect(x: 180, y: 940, width: 72, height: 18))
+        let overWindow = hit([shareIndicator, screenshotOverlay, normal, otherNormal])
+        expect("Window selection: a layer-\(layer) share indicator and full-display overlay leave the topmost normal window",
+               pickedID(overWindow) == 1 && skippedOverlay(overWindow) == .init(ownerName: "Share indicator", layer: layer))
+    }
+    let throughShottr = hit([screenshotOverlay, normal])
+    expect("Window selection: a full-display Shottr overlay is skipped and recorded",
+           pickedID(throughShottr) == 1 && skippedOverlay(throughShottr) == .init(ownerName: "Shottr", layer: 1000))
+    if case .empty = hit([screenshotOverlay, outside]) {
+        expect("Window selection: a high-layer window alone has no candidate", true)
+    } else {
+        expect("Window selection: a high-layer window alone has no candidate", false)
+    }
+    func confirmsThroughOverlay(windowX: CGFloat, windowY: CGFloat, pointerX: CGFloat, pointerY: CGFloat) -> Bool {
+        guard case .window(let selected, _, let overlay) = throughShottr else { return false }
+        var candidate = ZoneDragCandidate(original: selected, point: point, throughOverlay: overlay != nil)
+        return candidate.originalMoved(to: normal.bounds.offsetBy(dx: windowX, dy: windowY),
+                                       at: CGPoint(x: point.x + pointerX, y: point.y + pointerY))
+    }
+    expect("Drag candidate: clicking an overlay cannot confirm a stationary window behind it",
+           !confirmsThroughOverlay(windowX: 0, windowY: 0, pointerX: 30, pointerY: -5))
+    expect("Drag candidate: an opposite or sideways animation behind an overlay cannot confirm a drag",
+           !confirmsThroughOverlay(windowX: -5, windowY: 0, pointerX: 3, pointerY: 0)
+               && !confirmsThroughOverlay(windowX: 0, windowY: 4, pointerX: 3, pointerY: 0))
+    expect("Drag candidate: a window racing ahead of the pointer behind an overlay cannot confirm a drag",
+           !confirmsThroughOverlay(windowX: 40, windowY: 0, pointerX: 12, pointerY: 0))
+    expect("Drag candidate: a window that follows the pointer through an overlay confirms the drag",
+           confirmsThroughOverlay(windowX: 28, windowY: -4, pointerX: 32, pointerY: -5))
     expect("Window selection: transparent windows are skipped even at menu level",
-           pickedID(hit([window(2, layer: 101, alpha: 0), normal])) == 1)
+           pickedID(hit([window(2, layer: 101, alpha: 0), normal])) == 1
+               && skippedOverlay(hit([window(2, layer: 101, alpha: 0), normal])) == nil)
     expect("Window selection: the full-display Dock surface is skipped but the Dock bar blocks",
            pickedID(hit([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal])) == 1
                && blocker(hit([window(2, layer: 20, pid: 7, owner: "Dock"), normal]))?.ownerName == "Dock")
-    expect("Window selection: field 92 pointing to the Dock falls back to the window list",
-           pickedID(hit([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal], receiverID: 2)) == 1
-               && blocker(hit([window(2, layer: 20, pid: 7, owner: "Dock"), normal], receiverID: 2))?.ownerName == "Dock")
+    expect("Window selection: the full-display Dock receiver lets field 91 choose the normal window",
+           pickedID(hit([window(2, layer: 20, pid: 7, owner: "Dock", bounds: display), normal],
+                        receiverID: 2, pointedID: 1), from: 91) == 1)
+    expect("Window selection: the visible Dock receiver blocks despite a normal field 91 window",
+           blocker(hit([normal, window(2, layer: 20, pid: 7, owner: "Dock")],
+                       receiverID: 2, pointedID: 1), from: 92)?.ownerName == "Dock")
+}
+
+do {
+    let idle = ZoneTapHealth.Sample(portValid: true, tapEnabled: true, onConsole: true, axTrusted: true)
+    func clicks(_ system: UInt32, seen: UInt64 = 0, other: Bool = false) -> ZoneTapHealth.Sample {
+        var sample = idle
+        sample.leftDowns = .init(system: system, seen: seen)
+        sample.receivedOtherMouseEvents = other
+        return sample
+    }
+    var offConsole = clicks(3)
+    offConsole.onConsole = false
+    var untrusted = clicks(3)
+    untrusted.axTrusted = false
+    var disabled = idle
+    disabled.tapEnabled = false
+    var missing = disabled
+    missing.portValid = false
+    var policy = ZoneTapHealth()
+    expect("Tap health: timeout asks the callback to re-enable",
+           ZoneTapHealth.action(for: .tapDisabledByTimeout) == .reEnable)
+    expect("Tap health: user-input disable asks the callback to re-enable",
+           ZoneTapHealth.action(for: .tapDisabledByUserInput) == .reEnable)
+    expect("Tap health: the watchdog also re-enables a disabled, valid port",
+           policy.evaluate(disabled, at: 0) == .reEnable)
+    expect("Tap health: no clicks means no evidence of silence", policy.evaluate(idle, at: 3) == .none)
+    expect("Tap health: an off-console session does not repair the tap", policy.evaluate(offConsole, at: 6) == .none)
+    expect("Tap health: a fresh console sample starts a baseline", policy.evaluate(clicks(50, seen: 2), at: 9) == .none)
+    expect("Tap health: Accessibility revoked pauses input",
+           policy.evaluate(untrusted, at: 15) == .degraded(.permission))
+    expect("Tap health: Accessibility restored allows immediate installation",
+           policy.evaluate(missing, at: 18) == .reinstall)
+    policy.recordReinstall(at: 18, baseline: .init(system: 50, seen: 2))
+    expect("Tap health: installation baselines exclude old system and tap activity",
+           policy.evaluate(clicks(51, seen: 2), at: 21) == .none)
+    expect("Tap health: two sparse misses alone are below the threshold",
+           policy.evaluate(clicks(52, seen: 2), at: 24) == .none)
+    expect("Tap health: 1 + 1 + 1 missed left downs accumulate across polls",
+           policy.evaluate(clicks(53, seen: 2), at: 27) == .reinstall)
+
+    // Three successful port creations still fail to deliver left clicks, even while other events arrive.
+    var system: UInt32 = 53
+    for time in [27.0, 33.0, 39.0] {
+        policy.recordReinstall(at: time, baseline: .init(system: system))
+        system += 3
+        expect("Tap health: one sample of three misses after reinstall waits at \(time + 3)",
+               policy.evaluate(clicks(system, other: true), at: time + 3) == .none)
+        system += 3
+        let expected: ZoneTapHealth.Action = time == 39 ? .degraded(.unresponsive) : .reinstall
+        expect("Tap health: other events do not clear left-down silence or repair attempts at \(time + 6)",
+               policy.evaluate(clicks(system, other: true), at: time + 6) == expected)
+    }
+    expect("Tap health: backoff holds a tap still delivering only other events",
+           policy.evaluate(clicks(system, other: true), at: 74) == .degraded(.unresponsive))
+    expect("Tap health: backoff retries after 30 seconds without requiring clicks",
+           policy.evaluate(clicks(system), at: 75) == .reinstall)
+    policy.recordReinstall(at: 75, baseline: .init(system: system))
+    expect("Tap health: recreating the port during backoff needs proof of delivery",
+           policy.evaluate(clicks(system, other: true), at: 78) == .degraded(.unresponsive))
+    system += 4_000
+    expect("Tap health: a delivered left down clears degradation even when the system counter jumps",
+           policy.evaluate(clicks(system, seen: 1), at: 81) == .none && policy.degradation == nil)
+    expect("Tap health: left down delivery resets the previous attempts",
+           policy.evaluate(clicks(system + 2, seen: 1), at: 84) == .none
+               && policy.evaluate(clicks(system + 3, seen: 1), at: 87) == .reinstall)
+
+    var separated = ZoneTapHealth()
+    separated.recordReinstall(at: 0, baseline: .init(system: 200, seen: 10))
+    expect("Tap health: alternating samples of 1, 0, 1, 0, 1 misses trigger reinstall on the third miss",
+           separated.evaluate(clicks(201, seen: 10), at: 3) == .none
+               && separated.evaluate(clicks(201, seen: 10), at: 6) == .none
+               && separated.evaluate(clicks(202, seen: 10), at: 9) == .none
+               && separated.evaluate(clicks(202, seen: 10), at: 12) == .none
+               && separated.evaluate(clicks(203, seen: 10), at: 15) == .reinstall)
+    separated.recordReinstall(at: 15, baseline: .init(system: 203))
+    expect("Tap health: the final idle sample of 1, 0, 1, 0, 1, 0 needs no further reinstall",
+           separated.evaluate(clicks(203), at: 18) == .none)
+    expect("Tap health: a delivered left down clears both old misses and their start time",
+           separated.evaluate(clicks(206), at: 21) == .none
+               && separated.evaluate(clicks(207, seen: 1), at: 24) == .none
+               && separated.evaluate(clicks(210, seen: 1), at: 27) == .none
+               && separated.evaluate(clicks(210, seen: 1), at: 30) == .reinstall)
+
+    var burst = ZoneTapHealth()
+    burst.recordReinstall(at: 0, baseline: .init())
+    expect("Tap health: three misses in one sample can be confirmed by a later idle sample",
+           burst.evaluate(clicks(3), at: 3) == .none
+               && burst.evaluate(clicks(3), at: 5.9) == .none
+               && burst.evaluate(clicks(3), at: 6) == .reinstall)
+
+    var recovered = ZoneTapHealth()
+    recovered.recordReinstall(at: 0, baseline: .init(system: 100))
+    expect("Tap health: a left down seen during a system counter jump clears the pending reinstall",
+           recovered.evaluate(clicks(103), at: 3) == .none
+               && recovered.evaluate(clicks(4_000, seen: 1), at: 6) == .none
+               && recovered.degradation == nil
+               && recovered.evaluate(clicks(4_000, seen: 1), at: 9) == .none)
+
+    for discontinuity in [UInt32(5), 4_000] {
+        var reset = ZoneTapHealth()
+        reset.recordReinstall(at: 0, baseline: .init(system: 100))
+        expect("Tap health: a discontinuity to \(discontinuity) re-baselines without clearing older misses",
+               reset.evaluate(clicks(103), at: 3) == .none
+                   && reset.evaluate(clicks(discontinuity), at: 6) == .none
+                   && reset.evaluate(clicks(discontinuity), at: 9) == .reinstall)
+        reset.recordReinstall(at: 9, baseline: .init(system: 100))
+        expect("Tap health: a discontinuity to \(discontinuity) adds no new misses",
+               reset.evaluate(clicks(discontinuity), at: 12) == .none
+                   && reset.evaluate(clicks(discontinuity + 1), at: 15) == .none
+                   && reset.evaluate(clicks(discontinuity + 2), at: 18) == .none
+                   && reset.evaluate(clicks(discontinuity + 3), at: 21) == .reinstall)
+    }
+
+    var discontinuousPort = ZoneTapHealth()
+    discontinuousPort.recordReinstall(at: 0, baseline: .init(system: 100))
+    disabled.leftDowns = .init(system: 4_000)
+    expect("Tap health: a counter jump cannot prevent re-enabling a disabled port",
+           discontinuousPort.evaluate(disabled, at: 3) == .reEnable)
+    missing.leftDowns = .init(system: 5)
+    expect("Tap health: a counter decrease cannot prevent reinstalling an invalid port",
+           discontinuousPort.evaluate(missing, at: 6) == .reinstall)
+
+    var refused = ZoneTapHealth()
+    for time in [0.0, 3.0, 6.0] {
+        expect("Tap health: missing port attempts creation at \(time)", refused.evaluate(missing, at: time) == .reinstall)
+        refused.recordReinstall(at: time, baseline: nil)
+        expect("Tap health: a failed creation is visible immediately at \(time)", refused.degradation == .creationFailed)
+    }
+    expect("Tap health: three refused creations also back off",
+           refused.evaluate(missing, at: 33) == .degraded(.creationFailed))
+    expect("Tap health: a refused tap is retried after backoff", refused.evaluate(missing, at: 36) == .reinstall)
+
+    var spaced = ZoneTapHealth()
+    spaced.recordReinstall(at: 0, baseline: .init())
+    var spacedSystem: UInt32 = 0
+    for time in [6.0, 38.0, 70.0, 102.0] {
+        spacedSystem += 2
+        expect("Tap health: a first sparse sample waits at \(time - 3)",
+               spaced.evaluate(clicks(spacedSystem), at: time - 3) == .none)
+        spacedSystem += 1
+        expect("Tap health: attempts outside the rolling minute do not trigger backoff at \(time)",
+               spaced.evaluate(clicks(spacedSystem), at: time) == .reinstall)
+        spaced.recordReinstall(at: time, baseline: .init(system: spacedSystem))
+    }
 }
 
 do {

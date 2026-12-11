@@ -193,6 +193,7 @@ private struct ModuleStatus: View {
         if module == .zones, zones.layoutLoadFailed {
             return tx("Cala couldn’t load the zone layouts.", "Cala no pudo cargar las distribuciones de zonas.")
         }
+        if module == .zones, let warning = zones.dragTapPauseMessage { return warning }
         if module == .zones, zones.layoutSaveFailed {
             return tx("Cala couldn’t save the zone layouts.", "Cala no pudo guardar las distribuciones de zonas.")
         }

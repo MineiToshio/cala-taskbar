@@ -20,28 +20,49 @@ enum ZoneWindowSelection {
         }
     }
 
+    struct Overlay: Equatable {
+        let ownerName: String?
+        let layer: Int
+    }
+
     enum Hit {
-        case window(ZoneDragCandidate.Window, eventField: Int?)
-        case blocked(Window)
+        case window(ZoneDragCandidate.Window, eventField: Int?, skippedOverlay: Overlay?)
+        case blocked(Window, eventField: Int?)
         case empty
     }
 
-    /// Prefer the event's normal window, then walk the window list from front to back.
+    /// Respect the window receiving the click, then use the pointer hint or window list.
     static func windowUnder(_ point: CGPoint, in windows: [Window], receiverID: CGWindowID = 0,
                             pointedID: CGWindowID = 0, dockPID: pid_t?, displays: [CGRect]) -> Hit {
-        func preferred(_ id: CGWindowID) -> ZoneDragCandidate.Window? {
-            guard id != 0, let window = windows.first(where: { $0.id == id }),
-                  window.alpha != 0, window.bounds.contains(point), !window.isDock(dockPID) else { return nil }
+        func dockSurface(_ window: Window) -> Bool {
+            ZoneDragCandidate.isDockDisplaySurface(owner: window.pid, dockPID: dockPID,
+                                                   frame: window.bounds, displays: displays)
+        }
+        func eligible(_ window: Window) -> ZoneDragCandidate.Window? {
+            guard window.alpha != 0, window.bounds.contains(point), !window.isDock(dockPID) else { return nil }
             return window.normalWindow
         }
-        if let normal = preferred(receiverID) { return .window(normal, eventField: 92) }
-        if let normal = preferred(pointedID) { return .window(normal, eventField: 91) }
+        if receiverID != 0, let receiver = windows.first(where: { $0.id == receiverID }), !dockSurface(receiver) {
+            if receiver.isDock(dockPID) || (receiver.layer ?? 0) >= 24 {
+                return .blocked(receiver, eventField: 92)
+            }
+            if let normal = eligible(receiver) { return .window(normal, eventField: 92, skippedOverlay: nil) }
+        }
+        if pointedID != 0, let pointed = windows.first(where: { $0.id == pointedID }),
+           let normal = eligible(pointed) {
+            return .window(normal, eventField: 91, skippedOverlay: nil)
+        }
 
+        var skippedOverlay: Overlay?
         for window in windows where window.alpha != 0 && window.bounds.contains(point) {
-            if ZoneDragCandidate.isDockDisplaySurface(owner: window.pid, dockPID: dockPID,
-                                                      frame: window.bounds, displays: displays) { continue }
-            if window.isDock(dockPID) || (window.layer ?? 0) >= 24 { return .blocked(window) }
-            if let normal = window.normalWindow { return .window(normal, eventField: nil) }
+            if dockSurface(window) { continue }
+            if window.isDock(dockPID) { return .blocked(window, eventField: nil) }
+            if let layer = window.layer, layer >= 24 {
+                // Capture indicators and screenshot overlays may be click-through. Confirm by movement.
+                if skippedOverlay == nil { skippedOverlay = Overlay(ownerName: window.ownerName, layer: layer) }
+                continue
+            }
+            if let normal = window.normalWindow { return .window(normal, eventField: nil, skippedOverlay: skippedOverlay) }
         }
         return .empty
     }

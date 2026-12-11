@@ -73,18 +73,23 @@ final class ZoneWindowMover: @unchecked Sendable {
             candidate = nil
             let windows = Self.onScreenWindows()
             let window: ZoneDragCandidate.Window
+            let throughOverlay: Bool
             let hit = Self.windowUnder(point, in: windows, receiverID: receiverID, pointedID: pointedID)
             switch hit {
-            case .window(let hit, let field):
+            case .window(let hit, let field, let overlay):
                 window = hit
+                throughOverlay = overlay != nil
                 let source = field.map { "event field \($0)" }
                     ?? "window list (event fields 92=\(receiverID), 91=\(pointedID))"
-                tap?.noteProbe(.notMoved, generation: generation, selection: "candidate \(hit.key.windowID) from \(source)")
-            case .blocked(let blocker):
+                let through = overlay.map { "; through overlay \($0.ownerName ?? "unknown owner") layer \($0.layer)" } ?? ""
+                tap?.noteProbe(.notMoved, generation: generation,
+                               selection: "candidate \(hit.key.windowID) from \(source)\(through)")
+            case .blocked(let blocker, let field):
                 let owner = blocker.ownerName ?? "unknown owner"
                 let layer = blocker.layer.map(String.init) ?? "unknown"
+                let source = field.map { "event field \($0)" } ?? "window list"
                 tap?.noteProbe(.noCandidate, generation: generation,
-                               selection: "blocked by \(owner), layer \(layer), bounds \(blocker.bounds)")
+                               selection: "blocked by \(owner), layer \(layer), bounds \(blocker.bounds) from \(source)")
                 return
             case .empty:
                 return
@@ -95,6 +100,7 @@ final class ZoneWindowMover: @unchecked Sendable {
                 initialTabWindowIDs = Set(windows.compactMap { $0.pid == window.key.pid ? $0.id : nil })
             }
             candidate = (generation, ZoneDragCandidate(original: window, point: point,
+                                                       throughOverlay: throughOverlay,
                                                        initialTabWindowIDs: initialTabWindowIDs))
         }
     }
