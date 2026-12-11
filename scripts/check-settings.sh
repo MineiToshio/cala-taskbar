@@ -37,6 +37,7 @@ other_ui = {
     "WeatherService.swift": "weatherCity",
     "Model.swift": "pinned order",
     "ProjectsService.swift": "projectsPinned projectsSnoozed",
+    "Cleanup.swift": "cleanupProjectFolders",
     "Zones/ZoneEditor.swift": "zonesEditorGrid",
 }
 internal = {
@@ -70,8 +71,8 @@ hidden = keys_in(internal)
 all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
-if (len(direct), len(external), len(hidden), len(all_keys)) != (55, 6, 16, 77):
-    fail("expected 77 keys: 55 in Settings, 6 elsewhere in the UI, and 16 internal")
+if (len(direct), len(external), len(hidden), len(all_keys)) != (55, 7, 16, 78):
+    fail("expected 78 keys: 55 in Settings, 7 elsewhere in the UI, and 16 internal")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 
@@ -88,7 +89,7 @@ for file in settings:
         if re.search(rf"\bconfig\.{key}\b", source):
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
-print("PASS settings audit: 77/77 keys (55 Settings, 6 other UI, 16 internal)")
+print("PASS settings audit: 78/78 keys (55 Settings, 7 other UI, 16 internal)")
 details = (root / "Settings/SettingsDetails.swift").read_text()
 integrations = re.search(r"static let integrations: \[Self\] = \[([^]]+)\]", details)
 expected_integrations = {"mail", "tasks", "calendar", "usage", "github", "vercel", "sentry"}

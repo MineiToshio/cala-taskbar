@@ -3,20 +3,23 @@ import SwiftUI
 @testable import Cala
 
 final class CleanupTests: XCTestCase {
-    func testOpeningReusesWorktreesAfterFirstScanEvenIfItFoundNothing() {
-        XCTAssertEqual(CleanupScanScope.onOpen(hasScannedWorktrees: false, force: false), [.worktrees, .caches, .trash])
-        XCTAssertEqual(CleanupScanScope.onOpen(hasScannedWorktrees: true, force: false), [.caches, .trash])
+    func testRescanWorktreesAfter10Min() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: nil, now: now, force: false), [.worktrees, .sources, .trash])
+        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: now - 599, now: now, force: false), [.sources, .trash])
+        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: now - 600, now: now, force: false), [.worktrees, .sources, .trash])
     }
 
     func testExplicitRescanRefreshesEveryCategory() {
-        XCTAssertEqual(CleanupScanScope.onOpen(hasScannedWorktrees: true, force: true), [.worktrees, .caches, .trash])
+        let now = Date()
+        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: now, now: now, force: true), [.worktrees, .sources, .trash])
     }
 
     func testRemovalOnlyScansAffectedCachesAndTrash() {
-        XCTAssertEqual(CleanupScanScope.afterRemoval(caches: true, trash: false), [.caches])
-        XCTAssertEqual(CleanupScanScope.afterRemoval(caches: false, trash: true), [.trash])
-        XCTAssertEqual(CleanupScanScope.afterRemoval(caches: true, trash: true), [.caches, .trash])
-        XCTAssertEqual(CleanupScanScope.afterRemoval(caches: false, trash: false), [])
+        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: true, trash: false), [.sources])
+        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: false, trash: true), [.trash])
+        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: true, trash: true), [.sources, .trash])
+        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: false, trash: false), [])
     }
 
     func testTrashCheckBlocksRescanAndStaleTrashSelection() {
@@ -110,7 +113,7 @@ final class CleanupTests: XCTestCase {
         let lines = plan.confirmationLines()
         XCTAssertEqual(lines.first, "Van a la Papelera (puedes recuperarlas desde la Papelera):")
         XCTAssertTrue(lines.contains { $0.hasPrefix("• repo / parent") && $0.hasSuffix("— Tiene trabajo sin guardar: 2 archivos") }, "\(lines)")
-        XCTAssertEqual(plan.notes(), ["Una copia en la Papelera sigue ocupando espacio hasta que vacíes la Papelera.",
+        XCTAssertEqual(plan.notes(trashAutoEmpties: { false }), [CleanupText.movedCopiesToTrash.text(),
                                       "Mientras esté en la Papelera, su rama sigue reservada para ella; si la recuperas, vuelve a funcionar."])
 
         // Run: the unsaved copy goes to the Trash, the others are removed with git, and Cala remembers it.
@@ -190,7 +193,7 @@ final class CleanupTests: XCTestCase {
         let plan = WorktreePlan.make([row], actions: [row.id: .delete])
         XCTAssertEqual(plan.trash.map(\.id), [row.id])
         XCTAssertEqual(plan.roots, [wtReal(wt) + "/node_modules"], "a copy in the Trash frees only its dependencies now")
-        XCTAssertTrue(plan.notes().first?.hasPrefix("Las dependencias se reinstalan cuando tú o el agente volváis a ejecutar el proyecto") == true)
+        XCTAssertEqual(plan.notes().first, "Las dependencias se reinstalan la próxima vez que se ejecute el proyecto.")
         let outcome = WorktreeRemoval.run(plan, busyDirs: [], trash: WTCases.trasher(sb), trashLog: tempLog(sb))
         XCTAssertEqual(outcome.problems, [])
         XCTAssertEqual(outcome.trashed, 1)
@@ -400,18 +403,111 @@ final class CleanupTests: XCTestCase {
         model.worktrees = [del, emp, tr]
         model.actions = [del.id: .delete, emp.id: .empty]
         let deadline = Date().addingTimeInterval(5)
-        while model.worktreeSelectionBytes == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-        XCTAssertEqual(model.worktreeSelectionBytes, 3_000_000, "measured together through the injected estimate")
+        while model.selectionBytes == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertEqual(model.selectionBytes, 3_000_000, "measured together through the injected estimate")
+    }
+
+    func testTrashCheckboxDisabledWithTrashCopies() {
+        let copy = row("unique", verdict: .unique)
+        let model = CleanupModel()
+        model.worktrees = [copy]
+        model.trashCount = 2
+        model.setSelected(CleanupModel.trashID, true)
+        XCTAssertTrue(model.trashSelected)
+
+        model.setAction(copy.id, .delete)
+
+        XCTAssertFalse(model.trashCheckboxEnabled)
+        XCTAssertFalse(model.selected.contains(CleanupModel.trashID))
+        XCTAssertEqual(model.trashNotice, CleanupText.trashConflict)
+        model.setSelected(CleanupModel.trashID, true)
+        XCTAssertFalse(model.trashSelected)
+        model.setAction(copy.id, .none)
+        XCTAssertTrue(model.trashCheckboxEnabled)
+        XCTAssertNil(model.trashNotice)
+    }
+
+    func testRemoveSelectedNeverEmptiesTrashWithTrashCopies() {
+        let copy = row("unique", verdict: .unique)
+        let model = CleanupModel()
+        model.worktrees = [copy]
+        model.trashCount = 2
+        model.setAction(copy.id, .delete)
+        // Simulate a stale checkbox selection. Even a failed move must prevent emptying the Trash.
+        model.selected.insert(CleanupModel.trashID)
+        model.emptyTrash = { done in
+            XCTFail("An approved move to the Trash must keep the Trash intact")
+            done(true)
+        }
+        let completed = expectation(description: "finished")
+        model.removeSelected(confirm: { _, lines, _ in
+            XCTAssertTrue(lines.contains { $0.contains(copy.name) })
+            XCTAssertFalse(lines.contains { $0.contains("Papelera (2 elementos)") })
+            return true
+        }, runWorktrees: { plan in
+            XCTAssertEqual(plan.trash, [copy])
+            return .init(problems: ["Move failed"])
+        }, diskInfo: { nil }, finished: { completed.fulfill() })
+        wait(for: [completed], timeout: 2)
+    }
+
+    func testRowSizesArrivingDoNotRemeasureSelection() {
+        let previous = WorktreeSizing.estimate
+        defer { WorktreeSizing.estimate = previous }
+        let measured = expectation(description: "initial selection")
+        let measuredAgain = expectation(description: "measurement after row size updates")
+        measuredAgain.isInverted = true
+        let lock = NSLock()
+        var calls = 0
+        WorktreeSizing.estimate = { _ in
+            lock.withLock {
+                calls += 1
+                if calls == 1 { measured.fulfill() } else { measuredAgain.fulfill() }
+            }
+            return 2_000_000
+        }
+        let model = CleanupModel()
+        model.worktrees = (0..<50).map { row("copy-\($0)", verdict: .cleanMerged) }
+        model.setAction(model.worktrees[0].id, .delete)
+        wait(for: [measured], timeout: 2)
+        let deadline = Date().addingTimeInterval(2)
+        while model.selectionBytes == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        for index in model.worktrees.indices {
+            model.worktrees[index].deleteBytes = 2_000_000
+            model.worktrees[index].emptyBytes = 1_000_000
+        }
+        XCTAssertEqual(model.selectionBytes, 2_000_000, "displaying row sizes must keep the settled estimate")
+        wait(for: [measuredAgain], timeout: 0.4)
+    }
+
+    func testTrashConfirmationListsOmittedFilesAndAutomaticDeletion() {
+        var copy = row("unique", verdict: .unique)
+        copy.node.changes += [
+            .init(path: ".env", status: "!!", kind: .unique, matchedRef: nil, added: 0, removed: 0, bytes: 4),
+            .init(path: "large.bin", status: "??", kind: .unique, matchedRef: nil, added: 0, removed: 0,
+                  bytes: CleanupLimits.snapshotMaxFile + 1),
+            .init(path: "new.txt", status: "??", kind: .unique, matchedRef: nil, added: 0, removed: 0, bytes: 4)
+        ]
+        let plan = WorktreePlan.make([copy], actions: [copy.id: .delete])
+        let notes = plan.notes(trashAutoEmpties: { true })
+        XCTAssertTrue(notes.contains { $0.hasPrefix("Solo quedan en la Papelera") })
+        XCTAssertTrue(notes.contains("• .env"))
+        XCTAssertTrue(notes.contains("• large.bin"))
+        XCTAssertFalse(notes.contains("• new.txt"))
+        XCTAssertTrue(notes.contains(CleanupText.autoEmptyTrash))
     }
 
     func testConfirmationTitleAndDoneMessage() {
-        XCTAssertEqual(CleanupModel.confirmationTitle(copies: true, caches: false, trash: false, total: 1_200_000_000),
+        XCTAssertEqual(CleanupModel.confirmationTitle(copies: true, rows: false, trash: false, total: 1_200_000_000),
                        "¿Liberar ≈ \(diskBytes(1_200_000_000))?")
-        XCTAssertEqual(CleanupModel.confirmationTitle(copies: true, caches: false, trash: false, total: nil), "¿Liberar espacio?")
-        XCTAssertEqual(CleanupModel.confirmationTitle(copies: false, caches: false, trash: true, total: nil), "¿Vaciar la Papelera?")
-        XCTAssertEqual(CleanupModel.doneMessage(freed: 2_000_000_000, trashed: 2),
-                       "Listo: liberados \(diskBytes(2_000_000_000)). 2 copias están en la Papelera.")
-        XCTAssertEqual(CleanupModel.doneMessage(freed: 1_000, trashed: 0), "Listo: liberados \(diskBytes(1_000)).")
+        XCTAssertEqual(CleanupModel.confirmationTitle(copies: true, rows: false, trash: false, total: nil), "¿Liberar espacio?")
+        XCTAssertEqual(CleanupModel.confirmationTitle(copies: false, rows: false, trash: true, total: nil), "¿Vaciar la Papelera?")
+        let message = CleanupText.doneMessage(freed: 1_000, estimated: 10_000, trashed: 2)
+        XCTAssertTrue(message.hasPrefix("Listo: liberados \(diskBytes(1_000)) (estimado \(diskBytes(10_000)))."))
+        XCTAssertTrue(message.contains(CleanupText.movedCopiesToTrash.text()))
+        XCTAssertTrue(message.contains(CleanupText.localSnapshots.text()))
     }
 
     // Busy: every path lsof reports (working folders and open files), once each; sockets and pipes are not paths.

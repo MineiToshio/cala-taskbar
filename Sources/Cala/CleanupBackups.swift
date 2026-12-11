@@ -28,7 +28,11 @@ enum CleanupBackups {
     }
 
     static func list(repos: [String], trashLog: URL) -> [CalaBackup] {
-        let roots = repos + WorktreeTrashLog.load(trashLog).map(\.repo)
+        list(repos: repos, trashLog: trashLog, includeRepo: { _ in true })
+    }
+
+    static func list(repos: [String], trashLog: URL, includeRepo: (String) -> Bool) -> [CalaBackup] {
+        let roots = (repos + WorktreeTrashLog.load(trashLog).map(\.repo)).filter(includeRepo)
         var backups: [CalaBackup] = []
         for repo in Set(roots.map(WorktreeCleanupCore.realPath)) where WorktreeCleanupCore.isRealDirectory(repo) {
             let result = WorktreeGit.run(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(objecttype)",

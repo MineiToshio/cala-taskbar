@@ -80,7 +80,7 @@ final class CleanupEngine {
         var rowIDs = Set<String>()
         var claimsByRow: [String: [String]] = [:]
 
-        for category in CleanupSourceID.allCases {
+        for category in CleanupSourceID.allCases where category != .worktrees {
             guard !context.isCancelled() else { return }
             let matches = sources.filter { $0.id == category }
             // AppCacheSource owns both categories. Take browsers at their earlier place in the
@@ -111,9 +111,9 @@ final class CleanupEngine {
             }
         }
         claimsLock.lock()
-        lastClaims = (ctx.home, claimsByRow)
+        if !context.isCancelled() { lastClaims = (ctx.home, claimsByRow) }
         claimsLock.unlock()
-        if rows.isEmpty { onRows([]) }
+        if rows.isEmpty, !context.isCancelled() { onRows([]) }
     }
 
     /// Reports completed estimates through serialized callbacks on the measurement workers.
@@ -159,6 +159,11 @@ final class CleanupEngine {
     }
 
     func perform(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRunResult] {
+        perform(rows, ctx, refreshing: { $0 })
+    }
+
+    func perform(_ rows: [CleanupRow], _ ctx: CleanupContext,
+                 refreshing: (CleanupContext) -> CleanupContext) -> [CleanupRunResult] {
         guard !rows.isEmpty else { return [] }
         performLock.lock()
         defer {
@@ -179,7 +184,7 @@ final class CleanupEngine {
             guard row.isSelectable, row.operation != .none, let source = source(for: row.source) else {
                 return .init(rowID: row.id, done: false, problems: [row.blockedReason ?? "La acción no está disponible."])
             }
-            var context = ctx
+            var context = refreshing(ctx)
             var seen = Set(ctx.claimed)
             for path in claims?[row.id] ?? [] where seen.insert(path).inserted { context.claimed.append(path) }
             return source.perform(row, context)
@@ -214,19 +219,27 @@ final class CleanupEngine {
 
 /// Debounces selection changes by 200 ms and memoizes measurements by sorted root key.
 final class CleanupSelectionEstimator {
-    private let measure: ([String]) -> Int64
+    private let measure: ([String], [String]) -> Int64
     private let queue = DispatchQueue(label: "cala.cleanup.selection", qos: .userInitiated)
     private let lock = NSLock()
     private var pending: DispatchWorkItem?
     private var generation = 0
-    private var memo: [[String]: Int64] = [:] // Accessed only on queue.
+    private var memo: [[[String]]: Int64] = [:] // Accessed only on queue.
 
     init(measure: @escaping ([String]) -> Int64) {
+        self.measure = { roots, _ in measure(roots) }
+    }
+
+    init(measureWithExclusions measure: @escaping ([String], [String]) -> Int64) {
         self.measure = measure
     }
 
     /// Measures the union of exact roots and delivers the current total on the main queue.
     func request(exactRoots: [String], additive: Int64, done: @escaping (Int64) -> Void) {
+        request(exactRoots: exactRoots, excluding: [], additive: additive, done: done)
+    }
+
+    func request(exactRoots: [String], excluding: [String], additive: Int64, done: @escaping (Int64) -> Void) {
         let unique = Set(exactRoots.map { path -> String in
             var root = path
             while root.count > 1, root.hasSuffix("/") { root.removeLast() }
@@ -237,6 +250,8 @@ final class CleanupSelectionEstimator {
                 other != root && root.hasPrefix(other == "/" ? "/" : other + "/")
             }
         }.sorted()
+        let excluded = Set(excluding).sorted()
+        let key = [roots, excluded]
         lock.lock()
         defer { lock.unlock() }
         generation += 1
@@ -247,11 +262,11 @@ final class CleanupSelectionEstimator {
             let exact: Int64
             if roots.isEmpty {
                 exact = 0
-            } else if let saved = self.memo[roots] {
+            } else if let saved = self.memo[key] {
                 exact = saved
             } else {
-                exact = self.measure(roots)
-                self.memo[roots] = exact
+                exact = self.measure(roots, excluded)
+                self.memo[key] = exact
             }
             let (total, overflow) = max(0, exact).addingReportingOverflow(max(0, additive))
             DispatchQueue.main.async { [weak self] in

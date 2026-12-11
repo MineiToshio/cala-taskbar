@@ -23,7 +23,7 @@ struct DiskInfo: Equatable {
     }
 
     static func read() -> DiskInfo? {
-        let url = URL(fileURLWithPath: NSHomeDirectory())
+        let url = FileManager.default.homeDirectoryForCurrentUser
         let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
         guard let v = try? url.resourceValues(forKeys: keys), let total = v.volumeTotalCapacity, total > 0 else { return nil }
         let raw = Int64(v.volumeAvailableCapacity ?? 0)
@@ -271,7 +271,7 @@ struct DiskPane: View {
             }
             .frame(height: min(CGFloat(service.folders.count + 1) * rowHeight, 272))
             Divider()
-            Row(icon: "sparkles", title: tx("Review and free up space…", "Revisar y limpiar espacio…"), subtitle: tx("Only opens a list; deletes nothing", "Solo abre una lista; no borra nada")) {
+            Row(icon: "sparkles", title: CleanupText.reviewAndFreeSpace.text(), subtitle: tx("Only opens a list; deletes nothing", "Solo abre una lista; no borra nada")) {
                 (NSApp.delegate as? AppDelegate)?.tray.flyout?.hide()
                 CleanupWindowController.shared.show()
             }

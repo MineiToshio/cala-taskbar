@@ -69,7 +69,7 @@ enum CleanupText: CaseIterable {
         case .appsAndBrowsers: return ("Apps and browsers", "Apps y navegadores")
         case .docker: return ("Docker", "Docker")
         case .xcodeAndroid: return ("Xcode and Android", "Xcode y Android")
-        case .xdgCache: return ("User caches", "Cachés de usuario")
+        case .xdgCache: return ("User caches (~/.cache)", "Cachés de usuario (~/.cache)")
         case .aiModels: return ("AI models", "Modelos de IA")
         case .agentHistory: return ("Agent history", "Historial de agentes")
         case .biggestItems: return ("Largest items", "Lo que más ocupa")
@@ -81,8 +81,8 @@ enum CleanupText: CaseIterable {
         case .trash: return ("Trash", "Papelera")
         case .emptyTrash: return ("Empty the Trash", "Vaciar la Papelera")
         case .trashConflictNotice:
-            return ("Empty the Trash after moving the copies there.",
-                    "Para vaciar la Papelera, espera a que termine la operación que mueve las copias.")
+            return ("You can empty the Trash in a separate run after moving the copies there.",
+                    "No se puede vaciar en la misma limpieza en la que mandas copias a la Papelera. Vacíala después.")
         case .autoEmptyTrashNotice:
             return ("macOS automatically removes items from the Trash after 30 days.",
                     "macOS elimina automáticamente los elementos de la Papelera después de 30 días.")
@@ -159,6 +159,7 @@ enum CleanupText: CaseIterable {
         case .xcode: title = .xcodeAndroid
         case .docker: title = .docker
         case .xdgCache: title = .xdgCache
+        case .worktrees: title = .agentCopies
         case .aiModels: title = .aiModels
         case .browsers, .appCaches: title = .appsAndBrowsers
         case .projects: title = .projectFolders

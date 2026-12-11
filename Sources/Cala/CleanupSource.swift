@@ -10,7 +10,7 @@ enum CleanupSafety: Int, Comparable {
 
 /// Identifies each cleanup category independently of its displayed title.
 enum CleanupSourceID: String, CaseIterable {
-    case toolCaches, xcode, docker, xdgCache, aiModels, browsers, projects, bigFolders, agentHistory, appCaches
+    case toolCaches, xcode, docker, xdgCache, aiModels, browsers, projects, bigFolders, agentHistory, appCaches, worktrees
 }
 
 /// Distinguishes a disk measurement, an upper bound, and a tool-reported estimate.
@@ -106,12 +106,12 @@ struct CleanupContext {
     let tools: ToolLocating
     let runner: ToolRunning
     /// Captured on the main thread and refreshed before execution.
-    let runningApps: [RunningAppInfo]
+    var runningApps: [RunningAppInfo]
     let ownBundleID: String?
     /// Nil means the busy paths could not be determined and direct deletion is disallowed.
     let busyPaths: () -> [String]?
     let projects: [DiscoveredProject]
-    let now: Date
+    var now: Date
     let isCancelled: () -> Bool
     let sameVolumeAsHome: (String) -> Bool
     /// Paths already offered by earlier sources in the discovery order.
