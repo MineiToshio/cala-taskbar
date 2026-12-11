@@ -445,6 +445,35 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertTrue(source.discover(context()).isEmpty)
     }
 
+    func testToolRejectsWholeCacheRootsAndConfiguredProtectedData() throws {
+        let xdgRoot = try directory(".cache")
+        let appRoot = try directory("Library/Caches")
+        let tokens = try directory(".cache/huggingface")
+        for path in [xdgRoot, appRoot, tokens] {
+            runner.respond("bun", ["pm", "cache"], [.success(path)])
+            XCTAssertTrue(source.discover(context(["bun"])).isEmpty, path)
+        }
+
+        let cache = try directory("reported-cache")
+        runner.respond("bun", ["pm", "cache"], [.success(cache)])
+        let approved = try XCTUnwrap(source.discover(context(["bun"])).only)
+        let newToken = try writeFile("reported-cache/credentials/token")
+        let changed = context(["bun"], variables: ["HF_TOKEN_PATH": newToken])
+        XCTAssertTrue(source.discover(changed).isEmpty)
+        XCTAssertFalse(source.perform(approved, changed).done)
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("rm") })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newToken))
+    }
+
+    func testMavenRefusesAnArtifactConfiguredAsAProtectedToken() throws {
+        let artifact = try writeFile(".m2/repository/org/example/lib/1/lib-1.jar")
+        let approved = try XCTUnwrap(source.discover(context()).only)
+        let changed = context(variables: ["HF_TOKEN_PATH": artifact])
+        XCTAssertTrue(source.discover(changed).isEmpty)
+        XCTAssertFalse(source.perform(approved, changed).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: artifact))
+    }
+
     func testUnknownBusyPathsBlockDirectActions() throws {
         try directory(".cargo/registry/cache")
         let ctx = context(["cargo"], busy: { nil })

@@ -153,13 +153,13 @@ struct ProjectSpaceSource: CleanupSource {
                 problems.append(dir.path + " está en uso.")
                 continue
             }
-            guard let current = fresh.regenerable.first(where: { $0.path == dir.path && $0.kind == dir.kind }),
-                  safeDirectory(current.path, in: root, paths: paths), ctx.sameVolumeAsHome(current.path),
-                  !claimed.contains(where: { overlaps(current.path, $0) }) else {
+            guard fresh.regenerable.contains(dir),
+                  safeDirectory(dir.path, in: root, paths: paths), ctx.sameVolumeAsHome(dir.path),
+                  !claimed.contains(where: { overlaps(dir.path, $0) }) else {
                 problems.append(dir.path + " cambió desde la revisión.")
                 continue
             }
-            if !allowed.contains(current) { allowed.append(current) }
+            if !allowed.contains(dir) { allowed.append(dir) }
         }
         if !allowed.isEmpty, !ctx.isCancelled() {
             let result = empty(root, allowed, busy)

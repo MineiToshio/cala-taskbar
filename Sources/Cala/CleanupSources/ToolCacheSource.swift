@@ -281,7 +281,7 @@ struct ToolCacheSource: CleanupSource {
     private func mavenOffer(_ ctx: CleanupContext) -> (row: CleanupRow, files: [MavenArtifact])? {
         let settings = ctx.home + "/.m2/settings.xml"
         guard let configured = MavenSettings.repository(settings: settings, home: ctx.home),
-              let path = Self.candidatePath(configured, home: ctx.home) else { return nil }
+              let path = Self.candidatePath(configured, ctx) else { return nil }
         let cache = Root(path: path, sameVolume: ctx.sameVolumeAsHome(path))
         let cargoHome = toolHome("CARGO_HOME", fallback: ".cargo", ctx)
         let gradleHome = toolHome("GRADLE_USER_HOME", fallback: ".gradle", ctx)
@@ -421,14 +421,15 @@ struct ToolCacheSource: CleanupSource {
         return "/" + components.joined(separator: "/")
     }
 
-    private static func candidatePath(_ raw: String, home: String) -> String? {
+    private static func candidatePath(_ raw: String, _ ctx: CleanupContext) -> String? {
         guard let path = Self.absolutePath(raw), path != "/",
-              let home = Self.absolutePath(home), !Self.contains(path, home) else { return nil }
+              let home = Self.absolutePath(ctx.home), !Self.contains(path, home),
+              !CacheSourceSupport.overlaps(path, any: CacheSourceSupport.protectedDataPaths(ctx)) else { return nil }
         return path
     }
 
     private func root(_ raw: String, _ ctx: CleanupContext) -> Root? {
-        guard let path = Self.candidatePath(raw, home: ctx.home),
+        guard let path = Self.candidatePath(raw, ctx),
               isAcceptableRoot(path, ctx.home) else { return nil }
         return .init(path: path, sameVolume: ctx.sameVolumeAsHome(path))
     }

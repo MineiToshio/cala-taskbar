@@ -82,7 +82,7 @@ func runChecks() throws {
     try expect(CleanupText.title.text(lang: "es") == "Liberar espacio", "cleanup uses the shared language formatter")
     try expect(!CleanupRules.emptyTrashAllowed(copiesGoingToTrash: 1), "copies must stay in the Trash")
 
-    let fields = ["/first:/second"] + Array(repeating: "", count: 12)
+    let fields = ["/first:/second"] + Array(repeating: "", count: 13)
     let frame = Data(("banner\n__CALA_ENV__\0" + fields.joined(separator: "\0") + "\0__CALA_ENV_END__").utf8)
     try expect(LoginEnvironment.parse(frame)?["PATH"] == "/first:/second", "login banners should be ignored")
 }

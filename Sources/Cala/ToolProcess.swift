@@ -30,37 +30,35 @@ struct LoginEnvironment: Equatable {
     private static let keys = [
         "PATH", "XDG_CACHE_HOME", "CARGO_HOME", "GRADLE_USER_HOME", "HF_HOME", "HF_HUB_CACHE",
         "TORCH_HOME", "OLLAMA_MODELS", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANDROID_HOME",
-        "ANDROID_SDK_ROOT", "PNPM_HOME"
+        "ANDROID_SDK_ROOT", "PNPM_HOME", "HF_TOKEN_PATH"
     ]
     private static let script = #"""
-        builtin printf '__CALA_ENV__\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0__CALA_ENV_END__' "$PATH" "$XDG_CACHE_HOME" "$CARGO_HOME" "$GRADLE_USER_HOME" "$HF_HOME" "$HF_HUB_CACHE" "$TORCH_HOME" "$OLLAMA_MODELS" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$ANDROID_HOME" "$ANDROID_SDK_ROOT" "$PNPM_HOME"
+        builtin printf '__CALA_ENV__\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0__CALA_ENV_END__' "$PATH" "$XDG_CACHE_HOME" "$CARGO_HOME" "$GRADLE_USER_HOME" "$HF_HOME" "$HF_HUB_CACHE" "$TORCH_HOME" "$OLLAMA_MODELS" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$ANDROID_HOME" "$ANDROID_SDK_ROOT" "$PNPM_HOME" "$HF_TOKEN_PATH"
         """#
 
-    private final class CacheEntry {
+    private struct CacheEntry {
         let environment: LoginEnvironment
         let expires = ProcessInfo.processInfo.systemUptime + CleanupLimits.rescanAfter
         init(_ environment: LoginEnvironment) { self.environment = environment }
     }
-    private static let cache = NSCache<NSString, CacheEntry>()
+    private static var cache: [String: CacheEntry] = [:]
     private static let loadLock = NSLock()
 
     /// Reads the login environment once per refresh interval, with a three-second command timeout.
-    static func load(home: String, runner: ToolRunning) -> LoginEnvironment {
+    static func load(home: String, runner: ToolRunning, shellName: () -> String? = accountShellName) -> LoginEnvironment {
         loadLock.lock()
         defer { loadLock.unlock() }
-        let key = home as NSString
-        if let existing = cache.object(forKey: key), existing.expires > ProcessInfo.processInfo.systemUptime {
-            return existing.environment
-        }
-        let environment = read(home: home, runner: runner)
-        cache.setObject(CacheEntry(environment), forKey: key)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let existing = cache[home], existing.expires > now { return existing.environment }
+        cache = cache.filter { $0.value.expires > now }
+        let environment = read(home: home, runner: runner, shell: shellName())
+        cache[home] = CacheEntry(environment)
         return environment
     }
 
-    private static func read(home: String, runner: ToolRunning) -> LoginEnvironment {
+    private static func read(home: String, runner: ToolRunning, shell: String?) -> LoginEnvironment {
         let typical = ToolLocator.typicalDirectories(home: home)
         let fallback = Self(path: typical, variables: [:])
-        let shell = accountShellName()
         guard shell != "fish", let cwd = ToolProcess.makeWorkingDirectory() else { return fallback }
         defer { try? FileManager.default.removeItem(atPath: cwd) }
         let command = ToolCommand(executable: shell == "bash" ? "/bin/bash" : "/bin/zsh",

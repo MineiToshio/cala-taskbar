@@ -451,6 +451,32 @@ final class CleanupTests: XCTestCase {
         wait(for: [completed], timeout: 2)
     }
 
+    func testRemoveSelectedRechecksTrashAfterMovingACopy() {
+        let copy = row("clean", verdict: .cleanMerged)
+        let model = CleanupModel()
+        model.worktrees = [copy]
+        model.trashCount = 2
+        model.setAction(copy.id, .delete)
+        model.setSelected(CleanupModel.trashID, true)
+        let deadline = Date().addingTimeInterval(2)
+        while model.selectionBytes == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        model.emptyTrash = { done in
+            XCTFail("A copy just went to the Trash")
+            done(true)
+        }
+        let completed = expectation(description: "finished")
+        model.removeSelected(confirm: { _, lines, _ in
+            XCTAssertTrue(lines.contains { $0.contains("Papelera (2 elementos)") })
+            return true
+        }, runWorktrees: { plan in
+            XCTAssertTrue(plan.trash.isEmpty)
+            return .init(trashed: 1)
+        }, diskInfo: { nil }, finished: { completed.fulfill() })
+        wait(for: [completed], timeout: 2)
+    }
+
     func testRowSizesArrivingDoNotRemeasureSelection() {
         let previous = WorktreeSizing.estimate
         defer { WorktreeSizing.estimate = previous }
@@ -514,6 +540,33 @@ final class CleanupTests: XCTestCase {
     func testLsofOutputGivesOpenPaths() {
         let out = "p123\nfcwd\nn/Users/me/wt\nf12\nn/Users/me/wt/node_modules/.vite/deps.lock\nf13\nnlocalhost:3000->x\nf14\nn/tmp/x (deleted)\nf15\nn/Users/me/wt\n"
         XCTAssertEqual(Cleanup.parseLsof(Data(out.utf8)), ["/Users/me/wt", "/Users/me/wt/node_modules/.vite/deps.lock", "/tmp/x"])
+    }
+
+    func testLsofRejectsWarningsTruncationFailuresAndTimeouts() {
+        let complete = Data("p123\nR1\nfcwd\nn/tmp/fixture\n".utf8)
+        XCTAssertEqual(Cleanup.busyPaths(from: (0, complete, "")), ["/tmp/fixture"])
+        XCTAssertNil(Cleanup.busyPaths(from: (0, Data(complete.dropLast()), "")))
+        XCTAssertNil(Cleanup.busyPaths(from: (0, complete, "Output may be incomplete")))
+        XCTAssertNil(Cleanup.busyPaths(from: (1, complete, "")))
+        XCTAssertNil(Cleanup.busyPaths(from: (-1, complete, "timed out")))
+    }
+
+    func testRunningAppsSnapshotReadsOnMainFromACleanupWorker() {
+        let app = RunningAppInfo(bundleID: "example.app", name: "Example", executableName: nil)
+        XCTAssertEqual(CleanupModel.runningAppsOnMain {
+            XCTAssertTrue(Thread.isMainThread)
+            return [app]
+        }, [app])
+        let completed = expectation(description: "running apps refreshed")
+        DispatchQueue.global().async {
+            let snapshot = CleanupModel.runningAppsOnMain {
+                XCTAssertTrue(Thread.isMainThread)
+                return [app]
+            }
+            XCTAssertEqual(snapshot, [app])
+            completed.fulfill()
+        }
+        wait(for: [completed], timeout: 2)
     }
 
     // An entry Cala locked for the Trash with no record of where it went counts as in the Trash (never offered).

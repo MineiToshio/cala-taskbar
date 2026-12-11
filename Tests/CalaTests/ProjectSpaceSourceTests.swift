@@ -143,6 +143,27 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertFalse(source.perform(selected, ctx).done)
     }
 
+    func testPerformRefusesDirectoryReplacedAtApprovedPath() throws {
+        let path = try directory("node_modules")
+        let approvedIdentity = try XCTUnwrap(WorktreeDirectoryID.read(path))
+        let source = ProjectSpaceSource(scan: { root in
+            .init(repoRoot: root, regenerable: [.init(path: path, kind: "node_modules", identity: WorktreeDirectoryID.read(path))],
+                  otherIgnoredDirs: [], untrackedDirs: [], lastActivity: .distantPast, error: nil)
+        }, empty: { _, _, _ in
+            XCTFail("A replacement directory must never reach the emptying operation")
+            return ([], [])
+        })
+        let ctx = fixture.context(projects: [project()])
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        XCTAssertTrue(row.isSelectable)
+
+        try FileManager.default.moveItem(atPath: path, toPath: root + "/original")
+        try fixture.write(Data([42]), at: "checkout/node_modules/local-work")
+        XCTAssertNotEqual(try XCTUnwrap(WorktreeDirectoryID.read(path)), approvedIdentity)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path + "/local-work"))
+    }
+
     private func project(lastOpened: Date? = nil) -> DiscoveredProject {
         .init(repoRoot: root, origins: [.userFolders], lastOpened: lastOpened)
     }

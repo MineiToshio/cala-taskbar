@@ -278,7 +278,7 @@ final class CleanupEngineTests: XCTestCase {
     }
 
     func testNewlyOpenedXcodeKeepsDerivedDataDuringRun() throws {
-        let work = try write("Library/Developer/Xcode/DerivedData/build")
+        let work = try write("Library/Developer/Xcode/DerivedData/Example/Build/object")
         var apps: [RunningAppInfo] = []
         var refreshes = 0
         let ctx = context(refresh: { refreshes += 1; return apps }, volume: { _ in true })

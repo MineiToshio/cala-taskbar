@@ -32,13 +32,17 @@ final class XDGCacheSourceTests: XCTestCase {
         let fixture = try CacheSourceFixture()
         let poetry = try fixture.directory(".cache/pypoetry")
         let playwright = try fixture.directory(".cache/ms-playwright")
-        _ = try fixture.file(".cache/index")
+        let index = try fixture.file(".cache/index")
 
-        let rows = XDGCacheSource().discover(fixture.context())
+        let ctx = fixture.context()
+        let source = XDGCacheSource(emptyContents: fixture.emptyContents)
+        let rows = source.discover(ctx)
 
         XCTAssertEqual(rows.map(\.paths), [[playwright], [poetry]])
         XCTAssertEqual(rows.map(\.title), ["Playwright", "Poetry"])
         XCTAssertTrue(rows.allSatisfy(\.isRecommended))
+        for row in rows { XCTAssertTrue(source.perform(row, ctx).done) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: index))
     }
 
     func testUnknownShownNeverAuto() throws {

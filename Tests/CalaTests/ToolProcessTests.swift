@@ -95,7 +95,7 @@ final class ToolProcessTests: XCTestCase {
 
     func testLoginEnvironmentParseSkipsBanners() {
         let fields = ["/login/first:/login/second", home + "/cache\ncon salto", "", "", home + "/café",
-                      "", "", "", "", "", "", "", home + "/pnpm"]
+                      "", "", "", "", "", "", "", home + "/pnpm", home + "/credentials/token"]
         let framed = "Welcome! __CALA_ENV__incomplete\n__CALA_ENV__\0"
             + fields.joined(separator: "\0") + "\0__CALA_ENV_END__\nGoodbye!"
         let parsed = LoginEnvironment.parse(Data(framed.utf8))
@@ -103,23 +103,23 @@ final class ToolProcessTests: XCTestCase {
         XCTAssertEqual(parsed?["XDG_CACHE_HOME"], fields[1])
         XCTAssertEqual(parsed?["HF_HOME"], fields[4])
         XCTAssertEqual(parsed?["PNPM_HOME"], fields[12])
+        XCTAssertEqual(parsed?["HF_TOKEN_PATH"], fields[13])
         XCTAssertNil(parsed?["CARGO_HOME"])
         XCTAssertNil(LoginEnvironment.parse(Data("__CALA_ENV__\0/only/a/path\0".utf8)))
     }
 
     func testLoginEnvironmentTimeoutFallsBackToTypicalDirs() {
         let runner = TimeoutRunner()
-        let environment = LoginEnvironment.load(home: home, runner: runner)
+        let environment = LoginEnvironment.load(home: home, runner: runner, shellName: { "zsh" })
         XCTAssertTrue(environment.path.contains(home + "/.local/bin"))
         XCTAssertTrue(environment.path.contains(home + "/.cargo/bin"))
         XCTAssertTrue(environment.variables.isEmpty)
-        XCTAssertEqual(LoginEnvironment.load(home: home, runner: runner), environment)
-        // Fish uses the fallback without starting any shell.
-        if let call = runner.commands.first {
-            XCTAssertEqual(runner.commands.count, 1)
-            XCTAssertEqual(call.timeout, 3)
-            XCTAssertEqual(runner.homes, [home])
-        }
+        XCTAssertEqual(LoginEnvironment.load(home: home, runner: runner, shellName: {
+            XCTFail("A cached login environment should not look up the shell again")
+            return "zsh"
+        }), environment)
+        XCTAssertEqual(runner.commands.map(\.timeout), [3])
+        XCTAssertEqual(runner.homes, [home])
     }
 
     func testLocatorExcludesUsrBinWithoutDeveloperTools() throws {

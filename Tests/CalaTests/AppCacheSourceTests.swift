@@ -14,12 +14,13 @@ final class AppCacheSourceTests: XCTestCase {
         let alternate = try fixture.file("Library/Caches/Google/Chrome/Default/Service Worker/CacheStorage/document")
         let ordinaryPage = try fixture.file("Library/Caches/Google/Chrome/Default/Cache/image")
         let ordinary = try fixture.file("Library/Caches/ordinary/data")
+        let rootFile = try fixture.file("Library/Caches/keep-at-root")
         let ctx = fixture.context(variables: ["XDG_CACHE_HOME": fixture.home + "/Library/Caches"])
         let source = AppCacheSource(emptyContents: fixture.emptyContents)
         for row in source.discover(ctx) where row.isSelectable {
             XCTAssertTrue(source.perform(row, ctx).done)
         }
-        for path in [token, stored, conversation, offline, alternate] {
+        for path in [token, stored, conversation, offline, alternate, rootFile] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: path), path)
         }
         for path in [cache, ordinary, ordinaryPage] { XCTAssertFalse(FileManager.default.fileExists(atPath: path)) }

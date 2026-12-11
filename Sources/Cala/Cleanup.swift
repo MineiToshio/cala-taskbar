@@ -6,35 +6,13 @@ import AppKit
 enum Git {
     struct Result { var out: String; var err: String; var status: Int32 }
 
-    /// `/usr/bin/git` is a shim that pops up the "install developer tools" dialog when they are missing, so it is
-    /// only used when a real developer directory is installed.
-    static let available: Bool = {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["-p"]
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
-    }()
-
     /// Runs /usr/bin/git without ever prompting or taking optional locks. Off-main only.
     static func run(_ args: [String], timeout: TimeInterval = 180, environment: [String: String]? = nil) -> Result {
-        let p = Process(), o = Pipe(), e = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = args
+        guard WorktreeGit.available else { return Result(out: "", err: "git not available", status: -1) }
         var env = environment ?? ProcessInfo.processInfo.environment
         env["GIT_TERMINAL_PROMPT"] = "0"; env["GIT_OPTIONAL_LOCKS"] = "0"; env["LC_ALL"] = "C"
-        p.environment = env
-        p.standardOutput = o; p.standardError = e; p.standardInput = FileHandle.nullDevice
-        guard available, (try? p.run()) != nil else { return Result(out: "", err: "git not available", status: -1) }
-        var outData = Data(), errData = Data()
-        let group = DispatchGroup()
-        group.enter(); DispatchQueue.global().async { outData = o.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        group.enter(); DispatchQueue.global().async { errData = e.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-        p.waitUntilExit(); group.wait(); killer.cancel()
-        return Result(out: String(decoding: outData, as: UTF8.self), err: String(decoding: errData, as: UTF8.self), status: p.terminationStatus)
+        let result = WorktreeGit.runProcess("/usr/bin/git", args, cwd: nil, env: env, timeout: timeout)
+        return Result(out: String(decoding: result.out, as: UTF8.self), err: result.err, status: result.status)
     }
 }
 
@@ -651,21 +629,17 @@ enum Cleanup {
     /// worktree counts as in use (`WorktreeInventory.assumeBusy`), so nothing is offered on a guess. lsof runs with a
     /// UTF-8 locale; whatever it still escapes (`\xNN`, `\\`) is decoded by `parseLsof`.
     static func busyPaths(excludingDescendantsOf root: pid_t? = getpid()) -> [String]? {
-        let p = Process(), o = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        p.arguments = ["-w", "-u", String(getuid()), "-FpRn"]
         var env = ProcessInfo.processInfo.environment
         env["LC_ALL"] = "en_US.UTF-8"
-        p.environment = env
-        p.standardOutput = o; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        // lsof can stall on an unreachable network volume; a stuck scan must not block the window forever.
-        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: killer)
-        let data = o.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit(); killer.cancel()
-        guard p.terminationReason == .exit, p.terminationStatus == 0 || !data.isEmpty else { return nil }
-        return parseLsof(data, excludingDescendantsOf: root)
+        let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-u", String(getuid()), "-FpRn"],
+                                            cwd: nil, env: env, timeout: 20)
+        return busyPaths(from: result, excludingDescendantsOf: root)
+    }
+
+    static func busyPaths(from result: (status: Int32, out: Data, err: String), excludingDescendantsOf root: pid_t? = nil) -> [String]? {
+        guard result.status == 0, result.err.isEmpty,
+              result.out.first == UInt8(ascii: "p"), result.out.last == UInt8(ascii: "\n") else { return nil }
+        return parseLsof(result.out, excludingDescendantsOf: root)
     }
 
     /// The paths of `lsof -FpRn` output ("n/…" lines), once each, decoded. Sockets, pipes and the like are not paths.
@@ -826,11 +800,16 @@ final class CleanupModel: ObservableObject {
         }
     }
 
-    /// AppKit is read on main, including a fresh snapshot immediately before every engine action.
     private static func currentApps() -> [RunningAppInfo] {
         NSWorkspace.shared.runningApplications.map {
             .init(bundleID: $0.bundleIdentifier, name: $0.localizedName, executableName: $0.executableURL?.lastPathComponent)
         }
+    }
+
+    /// AppKit is read on main, including a fresh snapshot immediately before every engine action.
+    static func runningAppsOnMain(read: () -> [RunningAppInfo] = currentApps) -> [RunningAppInfo] {
+        if Thread.isMainThread { return read() }
+        return DispatchQueue.main.sync(execute: read)
     }
 
     private func refreshRunning() {
@@ -868,15 +847,12 @@ final class CleanupModel: ObservableObject {
         )
         let projects = ProjectDiscovery.discover(inputs, isCancelled: { token.isCancelled })
         return .init(home: home, environment: environment,
-                     tools: ToolLocator(environment: environment, home: home, developerToolsInstalled: Git.available),
+                     tools: ToolLocator(environment: environment, home: home, developerToolsInstalled: WorktreeGit.available),
                      runner: runner, runningApps: apps, ownBundleID: ownBundleID,
                      busyPaths: { Cleanup.busyPaths() }, projects: projects, now: Date(),
                      isCancelled: { token.isCancelled },
                      sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: home) },
-                     refreshRunningApps: {
-                         if Thread.isMainThread { return currentApps() }
-                         return DispatchQueue.main.sync { currentApps() }
-                     })
+                     refreshRunningApps: { runningAppsOnMain() })
     }
 
     private static func datedContext(_ context: CleanupContext) -> CleanupContext {
@@ -1357,7 +1333,7 @@ final class CleanupModel: ObservableObject {
                     problems.append((titles[result.rowID] ?? result.rowID) + ": " + detail)
                 }
             }
-            let mayEmptyTrash = requestedTrash
+            let mayEmptyTrash = trash
                 && CleanupRules.emptyTrashAllowed(copiesGoingToTrash: plan.trash.count + outcome.trashed)
             if mayEmptyTrash {
                 let sem = DispatchSemaphore(value: 0)
