@@ -9,22 +9,10 @@ struct DockerCleanupSource: CleanupSource {
 
     var socketListener: (Int32, Int32) -> String? = DockerCleanupSource.listenerExecutable
 
-    private func information(_ title: String) -> CleanupRow {
-        .init(id: "docker:info:" + title, source: id, title: title,
-              detail: calendarText("Cala could not verify a local container engine.",
-                                   "Cala no pudo verificar que el motor de contenedores sea local."),
-              safety: .showOnly, recognized: true, autoMarkable: false, operation: .none)
-    }
-
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
-        var rows = ["Podman", "Lima", "Finch"].filter {
-            ctx.tools.executable($0 == "Lima" ? "limactl" : $0.lowercased()) != nil
-        }.map(information)
-        if let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
-           let session = CleanupDeveloperToolSession(ctx) {
-            rows += discover(docker, session, home: ctx.home)
-        }
-        return rows
+        guard let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
+              let session = CleanupDeveloperToolSession(ctx) else { return [] }
+        return discover(docker, session, home: ctx.home)
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -51,6 +39,11 @@ struct DockerCleanupSource: CleanupSource {
         let output = session.run(command)
         result.done = session.succeeded(output)
         result.problems = result.done ? [] : [session.problem(output, tool: "Docker")]
+        let prefix = "Total reclaimed space:"
+        let bytes = output.stdout.split(whereSeparator: \.isNewline).first { $0.hasPrefix(prefix) }.flatMap {
+            Self.parseSize(String($0.dropFirst(prefix.count)))
+        } ?? 0
+        result.freedBytes = result.done ? bytes : 0
         return result
     }
 
@@ -60,11 +53,10 @@ struct DockerCleanupSource: CleanupSource {
         ], timeout: 5))
         guard session.succeeded(context),
               let host = try? JSONDecoder().decode(String.self, from: Data(context.stdout.utf8)) else { return [] }
-        let unverified = [information("Docker")]
-        guard let verifiedHost = localHost(host, home: home) else { return unverified }
+        guard let verifiedHost = localHost(host, home: home) else { return [] }
         if let override = session.environment["DOCKER_HOST"], !override.isEmpty, override != host,
            (session.environment["DOCKER_CONTEXT"] ?? "").isEmpty || session.environment["DOCKER_CONTEXT"] == "default" {
-            return unverified
+            return []
         }
 
         // Pin the inspected socket for daemon requests, even if the configured context changes.
@@ -73,47 +65,26 @@ struct DockerCleanupSource: CleanupSource {
         let endpoint = ["DOCKER_HOST": verifiedHost]
         let socket = String(verifiedHost.dropFirst("unix://".count))
         guard let identity = CleanupFS.Identity.read(socket),
-              desktopListener(socket, home: home, local) else { return unverified }
+              desktopListener(socket, home: home, local) else { return [] }
         let info = local.run(.init(executable: docker, arguments: [
             "info", "--format", "{{json .Name}} {{json .OperatingSystem}}"
         ], timeout: 8, extraEnvironment: endpoint))
         guard local.succeeded(info) else { return [] }
         guard info.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == #""docker-desktop" "Docker Desktop""# else {
-            return unverified
+            return []
         }
         let usage = local.run(.init(executable: docker, arguments: [
             "system", "df", "--format", "{{json .}}"
         ], timeout: 20, extraEnvironment: endpoint))
         guard local.succeeded(usage) else { return [] }
 
-        let totals = Self.parseDF(usage.stdout)
-        let detail = tx("It may take a while for the virtual machine to return space to your Mac.", "El espacio del Mac puede tardar en volver. Depende de la máquina virtual.")
-        var rows: [CleanupRow] = []
-        if let images = totals["Images"], images >= CleanupLimits.minimumOffer {
-            rows.append(.init(id: "docker:images", source: id, title: tx("Unused Docker images", "Imágenes de Docker sin usar"),
-                              detail: tx("These may include locally built images.", "Pueden incluir imágenes compiladas localmente."),
-                              safety: .showOnly, recognized: true, autoMarkable: false,
-                              estimate: .init(bytes: images, kind: .upTo), operation: .none))
-        }
-        if let cache = totals["Build Cache"], cache >= CleanupLimits.minimumOffer {
-            rows.append(.init(id: "docker:build-cache", source: id, title: tx("Docker build cache", "Caché de compilación de Docker"),
-                              detail: detail, safety: .review, recognized: true, autoMarkable: false,
-                              estimate: .init(bytes: cache, kind: .upTo),
-                              operation: .commands([.init(executable: docker, arguments: ["builder", "prune", "-f"],
-                                                           timeout: 120, extraEnvironment: endpoint)])))
-        }
-        if let volumes = totals["Local Volumes"] {
-            rows.append(.init(id: "docker:volumes", source: id, title: tx("Docker volumes", "Volúmenes de Docker"),
-                              detail: tx("Volumes store Docker data. \(detail)", "Los volúmenes conservan los datos de Docker. \(detail)"),
-                              safety: .showOnly, recognized: true, autoMarkable: false,
-                              estimate: .init(bytes: volumes, kind: .reported), operation: .none))
-        }
-        guard CleanupFS.Identity.read(socket) == identity else { return unverified }
-        return rows.map { offer in
-            var row = offer
-            row.identities = [socket: identity]
-            return row
-        }
+        guard let cache = Self.parseDF(usage.stdout)["Build Cache"], cache > 0,
+              CleanupFS.Identity.read(socket) == identity else { return [] }
+        return [.init(id: "docker:build-cache", source: id, title: "Docker", detail: "", safety: .review,
+                      recognized: true, autoMarkable: false, estimate: .init(bytes: cache, kind: .upTo),
+                      operation: .commands([.init(executable: docker, arguments: ["builder", "prune", "-f"],
+                                                   timeout: 120, extraEnvironment: endpoint)]),
+                      identities: [socket: identity])]
     }
 
     /// A forwarded UNIX socket has the same file type and owner. Require a listening

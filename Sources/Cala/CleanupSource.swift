@@ -65,7 +65,9 @@ struct CleanupRow: Identifiable, Equatable {
     var cacheOwner: String? = nil
     /// A visible reason why the offer cannot be selected.
     var blockedReason: String? = nil
+    var projectName: String? = nil
     var lastUsed: Date? = nil
+    var conversationFilter: AgentConversationFilter? = nil
     /// Nil while measurement is pending.
     var estimate: CleanupEstimate? = nil
     var operation: CleanupOperation
@@ -79,10 +81,15 @@ struct CleanupRow: Identifiable, Equatable {
     }
     var discovery: Discovery? = nil
     var identities: [String: CleanupFS.Identity] = [:]
+    /// Frozen, individually revalidated actions behind a conversation filter.
+    var conversationItems: [CleanupRow]? = nil
 
     /// Allows unblocked actions while measuring or when they meet the minimum size.
     var isSelectable: Bool {
-        safety != .showOnly && blockedReason == nil && (estimate.map { $0.bytes >= CleanupLimits.minimumOffer } ?? true)
+        // These components are presented and thresholded as groups in the window.
+        let grouped: Set<CleanupSourceID> = [.browsers, .toolCaches, .xcode, .docker]
+        let minimum = grouped.contains(source) ? 1 : CleanupLimits.minimumOffer
+        return safety != .showOnly && blockedReason == nil && (estimate.map { $0.bytes >= minimum } ?? true)
     }
 
     /// Includes only selectable, recognized safe rows that opt into automatic selection.
@@ -177,6 +184,7 @@ struct CleanupRunResult: Equatable {
     var rowID: String
     var done: Bool
     var problems: [String] = []
+    var freedBytes: Int64? = nil
 }
 
 /// Discovers, measures, and executes cleanup offers for one source.

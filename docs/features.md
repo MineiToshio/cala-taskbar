@@ -151,14 +151,13 @@ Quota alerts are under Settings → Integrations → Claude & Codex. The observe
 
 ## Free up space
 
-Open **Revisar y liberar espacio…** in the storage panel. Cala warns when free space falls below 20% and marks it critical below 10%. You can review the selection before confirming and compare the estimate with the space actually freed.
+Open **Revisar y liberar espacio…** from the storage panel. Cala scans when the window gains focus. Press **⌘R** to scan again. The headline and the confirmation show the space the selection can free immediately. Items headed to the Trash have their own total.
 
-- **Agent copies.** Cala can move a verified local copy with no child copies to the Trash. Its entire folder goes with it, including ignored files, dependencies and untracked work. Cala also saves a Git snapshot and keeps the index. Use **Devolver de la Papelera** to put the folder back, or restore the snapshot as a new branch. Moving a copy frees no space until you empty the Trash in Finder.
-- **Recommendations.** Inactive, verified clean copies can be recommended. Copies with unsaved work require manual selection. Groups with child copies and registrations for missing folders are view only.
-- **Projects and agent history.** Use **Añadir carpeta…** if a project is missing. You can inspect large folders, ignored project files and conversation history in Finder. Cala reports folders kept after an interrupted cleanup.
-- **Tool caches.** Cala uses the official commands for npm, npx, pnpm, Yarn, Bun, pip, uv, Go build and module caches, and CocoaPods. Homebrew is view only. Running `brew cleanup` yourself also removes older installed versions.
-- **Docker and developer tools.** You can select Docker build cache after review. Unused images, volumes, unavailable simulators, DeviceSupport, Xcode archives and AI models are view only. Recognized browser caches require the browser to be closed and a successful check for open files.
-- **Trash.** The cleaner shows the size of your home Trash when readable. **Abrir la Papelera** opens Finder.
+- **Temporary browser files.** Cala offers verified page caches for closed browsers. If a browser is open, its size appears on a separate line. Clearing these files keeps sessions and passwords.
+- **Worktrees.** Expand a project to see each worktree's age, state and size. Finished worktrees with at least 24 hours of inactivity start checked. Cala saves a snapshot before moving a finished worktree to the Trash. Use **Recuperar un worktree…** in the footer to recover it.
+- **Claude Code and Codex conversations.** Choose an age or archive filter and check the row to include it. Open conversations and agent memory are kept. Claude Code conversations go to the Trash. Eligible Codex conversations are deleted through Codex.
+- **For development.** Xcode and Go build files start checked. Downloads saved by development tools, including Docker build cache, are optional. Expand **Descargas de tus proyectos** to select projects individually. Their downloaded files go to the Trash. Use **Buscar proyectos en otra carpeta…** to add a folder to the search.
+- **Review yourself.** Open large folders, the Trash or a Spotlight search for files larger than 1 GB in Finder. **Dar permiso** opens Files and Folders settings if access was denied. Folder sizes count local storage, and a large Photos library can show a tip about optimizing Mac storage.
 
 ## System monitor
 Click the CPU gauge in the tray to open **Sistema**. Three meters show processor load across all cores, memory used out of installed RAM, and energy impact with the Mac’s thermal status. Each has a short history graph and a status label. The footer opens **Monitor de Actividad** or **Detalles**, which has three sections: **Procesador** (apps and tasks, macOS and core count), **Memoria** (usage, pressure and swap) and **Actividad del Mac** (uptime and counts for unmeasured processes and other accounts). **Monitor de Actividad** is also available at the foot of Details.

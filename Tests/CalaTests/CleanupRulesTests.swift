@@ -24,7 +24,7 @@ final class CleanupRulesTests: XCTestCase {
                 row("app-cache", source: .appCaches),
                 row("trash", operation: .moveToTrash([])),
                 row("informational", operation: CleanupOperation.none),
-                row("too-small", bytes: CleanupLimits.minimumOffer - 1),
+                row("too-small", bytes: 0),
                 row("pending", bytes: nil)
             ],
             worktrees: [
@@ -116,8 +116,8 @@ final class CleanupRulesTests: XCTestCase {
                 CleanupText.closeApp("Safari"),
                 CleanupText.toolCacheTitle("npm"),
                 CleanupText.doneMessage(freed: 0, estimated: 2_000_000, trashed: 1),
-                CleanupModel.confirmationTitle(total: 2_000_000),
-                CleanupModel.confirmationTitle(total: nil)
+                CleanupSummary(freed: 2_000_000, trashed: 0, hasPermanent: true, hasTrash: false).confirmation,
+                CleanupSummary(freed: 0, trashed: 2_000_000, hasPermanent: false, hasTrash: true).confirmation
             ]
     }
 

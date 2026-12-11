@@ -1,27 +1,7 @@
 import XCTest
-import SwiftUI
 @testable import Cala
 
 final class CleanupTests: XCTestCase {
-    func testRescanWorktreesAfter10Min() {
-        let now = Date(timeIntervalSince1970: 10_000)
-        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: nil, now: now, force: false), [.worktrees, .sources, .trash])
-        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: now - 599, now: now, force: false), [.sources, .trash])
-        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: now - 600, now: now, force: false), [.worktrees, .sources, .trash])
-    }
-
-    func testExplicitRescanRefreshesEveryCategory() {
-        let now = Date()
-        XCTAssertEqual(CleanupScanScope.onOpen(lastWorktreeScan: now, now: now, force: true), [.worktrees, .sources, .trash])
-    }
-
-    func testRemovalOnlyScansAffectedCachesAndTrash() {
-        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: true, trash: false), [.sources])
-        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: false, trash: true), [.trash])
-        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: true, trash: true), [.sources, .trash])
-        XCTAssertEqual(CleanupScanScope.afterRemoval(sources: false, trash: false), [])
-    }
-
     func testStaleTrashSelectionCannotConfirmAnEmptying() {
         let model = CleanupModel()
         model.setSelected("__trash", true)
@@ -74,53 +54,19 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(Set(inventory.rows.map(\.id)), [f.parent, f.locked], "only top-level worktrees are rows")
         let parent = try XCTUnwrap(inventory.rows.first { $0.id == f.parent })
         let locked = try XCTUnwrap(inventory.rows.first { $0.id == f.locked })
-        let a = try XCTUnwrap(parent.node.children.first { $0.path == f.a })
-        let b = try XCTUnwrap(parent.node.children.first { $0.path == f.b })
 
         // States and texts, in plain Spanish.
         XCTAssertEqual(parent.node.verdict, .cleanMerged)
         XCTAssertEqual(parent.verdict, .unique, "an inner worktree with unique changes makes the group unique")
-        XCTAssertEqual(WorktreeText.state(locked.node, mainBranch: "main"), "Protegida · no se toca (agent running)")
-        XCTAssertEqual(WorktreeText.state(parent.node, mainBranch: "main"), "Tiene trabajo sin guardar: 3 archivos")
-        XCTAssertEqual(WorktreeText.state(parent.node, mainBranch: "main", group: false), "Trabajo guardado en main")
-        XCTAssertEqual(WorktreeText.state(a, mainBranch: "main"), "Tiene trabajo sin guardar: 1 archivo")
-        XCTAssertEqual(WorktreeText.reason(parent.node, mainBranch: "main"), "Copia interna a: Tiene trabajo sin guardar: 1 archivo")
-        let detailB = WorktreeDetail.make(b, mainBranch: "main")
-        XCTAssertEqual(detailB.uniqueTotal?.hasPrefix("Sin guardar: 2 archivos · +"), true, "\(String(describing: detailB.uniqueTotal))")
-        XCTAssertEqual(detailB.changes.map(\.label), ["sin guardar", "sin guardar"])
-        XCTAssertTrue(detailB.branch.hasPrefix("Rama feat-b · en main · sin remoto"), detailB.branch)
-        XCTAssertEqual(WorktreeDetail.make(a, mainBranch: "main").changes.map(\.label), ["sin guardar"])
-
-        // Choices: a locked copy offers nothing; unsaved work only goes to the Trash.
-        XCTAssertEqual(WorktreeText.options(locked).map(\.action), [.none])
-        XCTAssertEqual(WorktreeText.options(parent).map(\.action), [.none])
+        XCTAssertEqual(locked.cleanupState, "En uso ahora")
+        XCTAssertEqual(parent.cleanupState, "Cambios sin guardar")
         let model = CleanupModel()
         model.worktrees = inventory.rows
         model.setAction(parent.id, .delete)
-        model.markDeletable(now: .distantFuture)
         XCTAssertTrue(model.worktreePlan.isEmpty)
         XCTAssertTrue([f.a, f.b, f.parent].allSatisfy(wtExists))
 
-        // Optional render of the expanded rows (set CALA_RENDER_DIR to keep the PNG).
-        if let dir = ProcessInfo.processInfo.environment["CALA_RENDER_DIR"] {
-            MainActor.assumeIsolated {
-                var shown = parent
-                shown.deleteBytes = 1_400_000_000
-                let view = Card {
-                    WorktreeGroupRow(row: locked, subtitle: "repo · feat-locked", action: .constant(.none), enabled: true, open: .constant(false))
-                    RowDivider()
-                    WorktreeGroupRow(row: shown, subtitle: "repo · feat-parent · incluye 2 copias internas", action: .constant(.delete),
-                                     enabled: true, open: .constant(true), openChildren: true)
-                }
-                .padding(20).frame(width: 760).background(Color(nsColor: .windowBackgroundColor))
-                let renderer = ImageRenderer(content: view)
-                renderer.scale = 2
-                if let tiff = renderer.nsImage?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-                   let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("worktree-rows.png"))
-                }
-            }
-        }
+
     }
 
     /// A copy with unsaved work and an npm install: its dependencies are emptied first, then the rest goes to the Trash.
@@ -142,7 +88,6 @@ final class CleanupTests: XCTestCase {
         let plan = WorktreePlan.make([row], actions: [row.id: .delete])
         XCTAssertEqual(plan.trash.map(\.id), [row.id])
         XCTAssertTrue(plan.roots.isEmpty)
-        XCTAssertFalse(plan.notes().contains(CleanupText.dependenciesReinstall.text()))
         let log = tempLog(sb)
         let outcome = WorktreeRemoval.run(plan, busyDirs: [], trash: { path in
             let intent = try XCTUnwrap(WorktreeTrashLog.load(log).first)
@@ -178,7 +123,6 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(row.canEmpty)
         let plan = WorktreePlan.make([row], actions: [row.id: .empty])
         XCTAssertTrue(plan.isEmpty)
-        XCTAssertTrue(plan.confirmationLines().isEmpty)
         let outcome = WorktreeRemoval.run(plan, busyDirs: [], trashLog: tempLog(sb))
         XCTAssertEqual(outcome.problems, [])
         XCTAssertTrue(outcome.emptied.isEmpty)
@@ -191,10 +135,10 @@ final class CleanupTests: XCTestCase {
         let f = try nestedFixture()
         var inventory = WorktreeInventory()
         inventory.add(WorktreeCleanupCore.scan(repoRoot: f.sb.repo, busyDirs: nil), busyKnown: false)
-        XCTAssertTrue(inventory.rows.allSatisfy { WorktreeText.options($0).map(\.action) == [.none] })
+        XCTAssertTrue(inventory.rows.allSatisfy { !$0.finishedForCleanup })
         let parent = try XCTUnwrap(inventory.rows.first { $0.id == f.parent })
         XCTAssertEqual(parent.verdict, .busy)
-        XCTAssertEqual(WorktreeText.state(parent.node, mainBranch: "main"), "En uso ahora · no se toca")
+        XCTAssertEqual(parent.cleanupState, "En uso ahora")
         XCTAssertEqual(inventory.rows.first { $0.id == f.locked }?.verdict, .locked, "locked stays locked")
         // The core refuses too: nothing is removed.
         let refused = WorktreeRemoval.run(WorktreePlan(trash: [parent]), busyDirs: nil, trash: WTCases.trasher(f.sb), trashLog: tempLog(f.sb))
@@ -212,38 +156,21 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(outcome.removed, [])
         XCTAssertEqual(outcome.trashed, 0)
         XCTAssertEqual(outcome.problems, ["Cala no pudo comprobar qué carpetas están en uso, así que no se borró nada. Vuelve a intentarlo."])
-        XCTAssertEqual(WorktreeText.core("b: could not check which folders are in use"),
+        XCTAssertEqual(CleanupText.worktreeProblem("b: could not check which folders are in use"),
                        "b: no se pudo comprobar qué carpetas están en uso; no se borró nada")
         XCTAssertTrue([f.parent, f.a, f.b].allSatisfy(wtExists))
     }
 
-    // Fix 6: the orphan entry row says how many commits it keeps and where.
-    func testFix6OrphanEntryTexts() {
-        XCTAssertEqual(WorktreeText.orphanNote(2), "2 commits sin rama")
-        XCTAssertEqual(WorktreeText.orphanNote(1), "1 commit sin rama")
-    }
-
-    // Fix 7: binaries and files over 8 MB show their size, not lines.
-    func testFix7BinaryChangeShowsSize() {
-        var big = WorktreeFileChange(path: "big.bin", status: "??", kind: .unique, matchedRef: nil, added: 0, removed: 0, bytes: 9_000_000)
-        big.binary = true
-        XCTAssertEqual(WorktreeText.lines(big), diskBytes(9_000_000))
-        let text = WorktreeFileChange(path: "a.swift", status: "M", kind: .unique, matchedRef: nil, added: 3, removed: 1, bytes: 10)
-        XCTAssertEqual(WorktreeText.lines(text), "+3 −1")
-    }
-
     func testToolFailuresUseTheAppLanguage() {
-        XCTAssertEqual(WorktreeText.core("wt: [git] fatal: 'wt' is a locked working tree, in use"),
+        XCTAssertEqual(CleanupText.worktreeProblem("wt: [git] fatal: 'wt' is a locked working tree, in use"),
                        "wt: Git no pudo completar la operación.")
-        XCTAssertEqual(WorktreeText.core("[file] You don’t have permission."),
+        XCTAssertEqual(CleanupText.worktreeProblem("[file] You don’t have permission."),
                        "No se pudo completar la operación con archivos.")
-        XCTAssertEqual(WorktreeText.core("could not read a folder (secret)"), "no se pudo leer una carpeta (secret)")
-        XCTAssertEqual(WorktreeText.core("wt: another repository inside (/x/locked)"), "wt: otro proyecto dentro (/x/locked)")
-        XCTAssertEqual(WorktreeText.core("wt: has unsaved work; it can only go to the Trash"), "wt: tiene trabajo sin guardar; solo puede ir a la Papelera")
-        XCTAssertEqual(WorktreeText.prunableReason("gitdir file points to non-existent location"), "Su carpeta ya no existe")
-        XCTAssertEqual(WorktreeText.prunableReason("something new"), "Git marcó esta copia para quitarla.")
+        XCTAssertEqual(CleanupText.worktreeProblem("could not read a folder (secret)"), "no se pudo leer una carpeta (secret)")
+        XCTAssertEqual(CleanupText.worktreeProblem("wt: another repository inside (/x/locked)"), "wt: otro proyecto dentro (/x/locked)")
+        XCTAssertEqual(CleanupText.worktreeProblem("wt: has unsaved work; it can only go to the Trash"), "wt: tiene trabajo sin guardar; solo puede ir a la Papelera")
         appLanguageOverride = "en"
-        XCTAssertEqual(WorktreeText.core("wt: [git] No se pudo abrir la carpeta."),
+        XCTAssertEqual(CleanupText.worktreeProblem("wt: [git] No se pudo abrir la carpeta."),
                        "wt: Git could not complete the operation.")
     }
 
@@ -259,23 +186,6 @@ final class CleanupTests: XCTestCase {
         return WorktreeRow(repoRoot: "/x/repo", mainBranch: "main", node: n, deleteBytes: 1024, emptyBytes: emptyBytes)
     }
 
-    // Fix 13: the confirmation never cuts a copy that goes to the Trash, however long the list.
-    func testFix13ConfirmationListsEveryTrashedCopy() {
-        let safe = (1...20).map { row("safe\($0)", verdict: .cleanMerged) }
-        let unique = (1...3).map { row("unique\($0)", verdict: .unique) }
-        let actions = Dictionary(uniqueKeysWithValues: (safe + unique).map { ($0.id, WorktreeAction.delete) })
-        let plan = WorktreePlan.make(safe + unique, actions: actions)
-        XCTAssertEqual(plan.trash.count, 23)
-        let lines = plan.confirmationLines(others: ["Chrome (1 MB)"], limit: 8)
-        for copy in safe { XCTAssertTrue(lines.contains { $0.contains("repo / " + copy.name + " —") }) }
-        for u in unique {
-            XCTAssertTrue(lines.contains { $0.contains("repo / " + u.name) && $0.contains("Tiene trabajo sin guardar: 1 archivo") }, "\(u.name) missing: \(lines)")
-        }
-        XCTAssertTrue(lines.contains("Van a la Papelera (puedes recuperarlas desde la Papelera):"))
-        XCTAssertEqual(lines.suffix(2), ["También se vacía:", "• Chrome (1 MB)"])
-    }
-
-    // Fix 13 and 14: no main branch means no "merged" text; a clean branch only kept locally says so.
     func testFix14CleanBranchNotInMainNorRemoteSaysItIsKept() throws {
         let sb = try WTSandbox()
         try sb.git(["branch", "-m", "main", "develop"])
@@ -283,13 +193,9 @@ final class CleanupTests: XCTestCase {
         try sb.addWorktree(wt, branch: "feature", from: "develop")
         let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
         let node = try XCTUnwrap(WTCases.find(scan, wt))
-        XCTAssertEqual(WorktreeText.state(node, mainBranch: scan.mainBranch), "Sin cambios (la rama se conserva)")
-        XCTAssertTrue(WorktreeText.reason(node, mainBranch: scan.mainBranch)
-            .hasSuffix("Su rama no está en \(scan.mainBranch) ni en el remoto (se conserva)"), WorktreeText.reason(node, mainBranch: scan.mainBranch))
-        var merged = node
-        merged.inMain = true
-        merged.verdict = .cleanMerged
-        XCTAssertFalse(WorktreeText.reason(merged, mainBranch: "main").contains("Su rama no está"))
+        let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: scan.mainBranch, node: node)
+        XCTAssertFalse(copy.finishedForCleanup)
+        XCTAssertEqual(copy.cleanupState, "Cambios sin guardar")
     }
 
     func testRepoErrorBecomesItsOwnRowAndCoreMessagesAreTranslated() {
@@ -298,60 +204,14 @@ final class CleanupTests: XCTestCase {
         inventory.add(WorktreeCleanupCore.scan(repoRoot: missing, busyDirs: []), busyKnown: true)
         XCTAssertEqual(inventory.rows, [])
         XCTAssertEqual(inventory.problems.count, 1)
-        XCTAssertEqual(WorktreeText.core("wt: locked"), "wt: protegida")
-        XCTAssertEqual(WorktreeText.core("wt: the worktree changed since it was checked; scan again"),
+        XCTAssertEqual(CleanupText.worktreeProblem("wt: locked"), "wt: protegida")
+        XCTAssertEqual(CleanupText.worktreeProblem("wt: the worktree changed since it was checked; scan again"),
                        "wt: la copia cambió desde que se revisó; vuelve a analizar")
-        XCTAssertEqual(WorktreeText.core("[git] fatal: bad object"), "Git no pudo completar la operación.")
-        var broken = WorktreeNode(path: "/x/w", branch: "w", head: "abc", locked: false, detached: false)
-        broken.verdict = .error("folder is missing"); broken.groupVerdict = broken.verdict
-        XCTAssertEqual(WorktreeText.state(broken, mainBranch: "main"), "No se pudo revisar · no se toca: falta la carpeta")
-        var foreign = broken
-        foreign.verdict = .foreignNested("/x/w/vendor/lib"); foreign.groupVerdict = foreign.verdict
-        XCTAssertEqual(WorktreeText.state(foreign, mainBranch: "main"), "Tiene otro proyecto dentro · no se toca")
-        XCTAssertEqual(WorktreeText.sizeNote, "Los tamaños son aproximados (≈). No cuentan las dependencias que se comparten con otros proyectos.")
-    }
+        XCTAssertEqual(CleanupText.worktreeProblem("[git] fatal: bad object"), "Git no pudo completar la operación.")
 
-    // Activity: a copy someone worked in during the last 24 hours says so and the "mark" buttons skip it; it can still
-    // be chosen by hand.
-    func testRecentActivitySkipsBulkMarking() {
-        let now = Date()
-        let active = row("active", verdict: .cleanMerged, activity: now.addingTimeInterval(-20 * 60), regenerable: ["node_modules"], emptyBytes: 80_000_000)
-        let hours = row("hours", verdict: .clean, activity: now.addingTimeInterval(-3 * 3600))
-        let idle = row("idle", verdict: .disposable, activity: now.addingTimeInterval(-3 * 86400))
-        let cache = row("cache", verdict: .unique, activity: now.addingTimeInterval(-3 * 86400), regenerable: ["node_modules"], emptyBytes: 80_000_000)
-        let small = row("small", verdict: .clean, activity: now.addingTimeInterval(-3 * 86400), regenerable: [".next"], emptyBytes: 49_999_999)
-        XCTAssertEqual(WorktreeText.activeTag(active, now: now), "Activa hace 20 min")
-        XCTAssertEqual(WorktreeText.activeTag(hours, now: now), "Activa hace 3 h")
-        XCTAssertNil(WorktreeText.activeTag(idle, now: now))
-        let model = CleanupModel()
-        model.worktrees = [active, hours, idle, cache, small]
-        model.markDeletable(now: now)
-        XCTAssertEqual(model.actions, [idle.id: .delete, small.id: .delete], "active copies and unsaved work are not marked")
-        model.markEmptiable(now: now)
-        XCTAssertEqual(model.actions, [idle.id: .delete, small.id: .delete, cache.id: .empty],
-                       "only copies without a choice, idle, with at least 50 MB to free")
-        model.setAction(active.id, .delete)
-        model.setAction(hours.id, .delete)
-        XCTAssertEqual(model.actions[active.id], .delete, "an active copy can still be chosen by hand")
-        XCTAssertFalse(small.canEmpty, "under 50 MB the option is hidden")
-        XCTAssertEqual(WorktreeText.options(small).map(\.action), [.none, .delete])
-        XCTAssertEqual(WorktreeText.options(cache).map(\.label),
-                       ["Nada", "Vaciar dependencias y cachés (≈ \(diskBytes(80_000_000)))", "Mover copia a la Papelera"],
-                       "the physical copy remains in Trash")
-        XCTAssertEqual(WorktreeText.options(idle).last?.label, "Mover copia a la Papelera")
     }
 
     // Sizes: the selection is measured as one set of folders, never as a sum, and a folder inside another counts once.
-    func testVerifiedLeafCanBeRecommendedWithZeroImmediateSavings() {
-        let clean = row("clean", verdict: .cleanMerged)
-        let model = CleanupModel()
-        model.worktrees = [clean, row("edited", verdict: .unique)]
-        XCTAssertTrue(model.hasRecommendations)
-        model.markRecommended()
-        XCTAssertEqual(model.worktreePlan.trash, [clean])
-        XCTAssertEqual(model.selectionBytes, 0)
-    }
-
     func testSelectionTotalMeasuresTheUnionOnce() {
         let del = row("del", verdict: .cleanMerged, regenerable: ["node_modules"], emptyBytes: 90_000_000)
         let emp = row("emp", verdict: .clean, regenerable: ["node_modules", ".next"], emptyBytes: 90_000_000)
@@ -365,95 +225,119 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(WorktreeSizing.union(["/x/a/node_modules", "/x/a", "/x/ab", "/x/a"]), ["/x/a", "/x/ab"])
         XCTAssertEqual(WorktreePlan().estimatedBytes { _ in XCTFail("nothing to measure"); return 1 }, 0)
 
-        let saved = WorktreeSizing.estimate
-        defer { WorktreeSizing.estimate = saved }
-        WorktreeSizing.estimate = { roots in Int64(roots.count) * 1_000_000 }
-        let model = CleanupModel()
-        model.worktrees = [del, emp, tr]
-        model.actions = [del.id: .delete, emp.id: .empty]
-        let deadline = Date().addingTimeInterval(5)
-        while model.selectionBytes == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-        XCTAssertEqual(model.selectionBytes, 2_000_000, "measured together through the injected estimate")
-    }
 
-    func testRemoveSelectedNeverEmptiesTrashWithTrashCopies() {
-        let copy = row("unique", verdict: .unique)
-        let model = CleanupModel()
-        model.worktrees = [copy]
-        model.setAction(copy.id, .delete)
-        // Simulate a stale checkbox selection. Even a failed move must prevent emptying the Trash.
-        model.selected.insert("__trash")
-        let completed = expectation(description: "finished")
-        model.removeSelected(confirm: { _, lines, _ in
-            XCTAssertTrue(lines.contains { $0.contains(copy.name) })
-            XCTAssertFalse(lines.contains { $0.contains("Papelera (2 elementos)") })
-            return true
-        }, runWorktrees: { plan in
-            XCTAssertEqual(plan.trash, [copy])
-            return .init(problems: ["Move failed"])
-        }, diskInfo: { nil }, finished: { completed.fulfill() })
-        wait(for: [completed], timeout: 2)
-    }
-
-    func testRowSizesArrivingDoNotRemeasureSelection() {
-        let previous = WorktreeSizing.estimate
-        defer { WorktreeSizing.estimate = previous }
-        let measured = expectation(description: "initial selection")
-        let measuredAgain = expectation(description: "measurement after row size updates")
-        measuredAgain.isInverted = true
-        let lock = NSLock()
-        var calls = 0
-        WorktreeSizing.estimate = { _ in
-            lock.withLock {
-                calls += 1
-                if calls == 1 { measured.fulfill() } else { measuredAgain.fulfill() }
-            }
-            return 2_000_000
-        }
-        let model = CleanupModel()
-        model.worktrees = (0..<50).map { row("copy-\($0)", verdict: .cleanMerged, regenerable: [".next"], emptyBytes: 60_000_000) }
-        model.setAction(model.worktrees[0].id, .empty)
-        wait(for: [measured], timeout: 2)
-        let deadline = Date().addingTimeInterval(2)
-        while model.selectionBytes == nil && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        for index in model.worktrees.indices {
-            model.worktrees[index].deleteBytes = 2_000_000
-            model.worktrees[index].emptyBytes = 1_000_000
-        }
-        XCTAssertEqual(model.selectionBytes, 2_000_000, "displaying row sizes must keep the settled estimate")
-        wait(for: [measuredAgain], timeout: 0.4)
-    }
-
-    func testTrashConfirmationListsOmittedFilesAndAutomaticDeletion() {
-        var copy = row("unique", verdict: .unique)
-        copy.node.changes += [
-            .init(path: ".env", status: "!!", kind: .unique, matchedRef: nil, added: 0, removed: 0, bytes: 4),
-            .init(path: "large.bin", status: "??", kind: .unique, matchedRef: nil, added: 0, removed: 0,
-                  bytes: CleanupLimits.snapshotMaxFile + 1),
-            .init(path: "new.txt", status: "??", kind: .unique, matchedRef: nil, added: 0, removed: 0, bytes: 4)
-        ]
-        let plan = WorktreePlan.make([copy], actions: [copy.id: .delete])
-        let notes = plan.notes(trashAutoEmpties: { true })
-        XCTAssertTrue(notes.contains { $0.hasPrefix("Solo quedan en la Papelera") })
-        XCTAssertTrue(notes.contains("• .env"))
-        XCTAssertTrue(notes.contains("• large.bin"))
-        XCTAssertFalse(notes.contains("• new.txt"))
-        XCTAssertTrue(notes.contains(CleanupText.autoEmptyTrash))
-    }
-
-    func testConfirmationTitleAndDoneMessage() {
-        XCTAssertEqual(CleanupModel.confirmationTitle(total: 1_200_000_000),
-                       "¿Liberar ≈ \(diskBytes(1_200_000_000))?")
-        XCTAssertEqual(CleanupModel.confirmationTitle(total: nil), "¿Liberar espacio?")
-        let message = CleanupText.doneMessage(freed: 1_000, estimated: 10_000, trashed: 2)
-        XCTAssertTrue(message.hasPrefix("Listo: liberados \(diskBytes(1_000)) (estimado \(diskBytes(10_000)))."))
-        XCTAssertTrue(message.contains(CleanupText.movedCopiesToTrash.text()))
-        XCTAssertTrue(message.contains(CleanupText.localSnapshots.text()))
     }
 
     // Busy: every path lsof reports (working folders and open files), once each; sockets and pipes are not paths.
+    func testCleanupTotalsSeparatePermanentDeletionAndTrash() {
+        let model = CleanupModel()
+        let permanent = CleanupRow(id: "docker:cache", source: .docker, title: "Docker", detail: "",
+            safety: .review, recognized: true, autoMarkable: false,
+            estimate: .init(bytes: 500_000_000, kind: .reported), operation: .commands([]))
+        let project = CleanupRow(id: "projects:one", source: .projects, title: "One", detail: "",
+            safety: .review, recognized: true, autoMarkable: false, projectName: "One",
+            estimate: .init(bytes: 300_000_000, kind: .reported), operation: .moveToTrash(["/one/node_modules"]))
+        model.rows = [permanent, project]
+        model.setSelected([permanent, project], true)
+        XCTAssertEqual(model.summary, .init(freed: 500_000_000, trashed: 300_000_000, hasPermanent: true, hasTrash: true))
+        let lines = CleanupModel.confirmationLines(model.selectedRows, worktrees: [], total: model.summary)
+        XCTAssertTrue(lines.contains { $0.contains(diskBytes(300_000_000)) })
+        model.setSelected([permanent], false)
+        XCTAssertEqual(model.summary.button, CleanupWindowText.move)
+        XCTAssertEqual(model.summary.freed, 0)
+    }
+
+    func testConversationFilterOnlySelectsItsMatchingOffer() {
+        let model = CleanupModel()
+        model.rows = [AgentConversationFilter.olderThan30Days, .olderThan7Days].enumerated().map { index, option in
+            .init(id: "agentHistory:\(index)", source: .agentHistory, title: "Conversations", detail: "",
+                  safety: .review, recognized: true, autoMarkable: false, conversationFilter: option,
+                  estimate: .init(bytes: Int64(index + 1) * 1_000_000, kind: .reported),
+                  operation: .moveToTrash(["/some/session"]))
+        }
+        XCTAssertEqual(model.conversationFilter, .olderThan30Days)
+        XCTAssertTrue(model.selectedRows.isEmpty)
+        model.checkConversation(true)
+        XCTAssertEqual(model.selectedRows.map(\.id), ["agentHistory:0"])
+        model.chooseConversation(.olderThan7Days)
+        XCTAssertEqual(model.selectedRows.map(\.id), ["agentHistory:1"])
+        XCTAssertEqual(model.summary.trashed, 2_000_000)
+    }
+
+    func testMixedConversationOffersReportTrashAndPermanentSizesSeparately() {
+        var claude = CleanupRow(id: "claude", source: .agentHistory, title: "Claude", detail: "",
+            safety: .review, recognized: true, autoMarkable: false,
+            estimate: .init(bytes: 6_000_000, kind: .exact), operation: .moveToTrash(["/test/claude"]))
+        var codex = claude
+        codex.paths = ["/test/codex"]
+        codex.operation = .commands([])
+        codex.estimate?.bytes = 4_000_000
+        claude.paths = ["/test/claude"]
+        let model = CleanupModel()
+        model.rows = [.init(id: "agentHistory:olderThan30Days", source: .agentHistory, title: "Conversations", detail: "",
+            paths: claude.paths + codex.paths, safety: .review, recognized: true, autoMarkable: false,
+            conversationFilter: .olderThan30Days, estimate: .init(bytes: 10_000_000, kind: .exact),
+            operation: .commands([]), conversationItems: [claude, codex])]
+        model.checkConversation(true)
+        XCTAssertEqual(model.summary, .init(freed: 4_000_000, trashed: 6_000_000, hasPermanent: true, hasTrash: true))
+        let lines = CleanupModel.confirmationLines(model.selectedRows, worktrees: [], total: model.summary)
+        XCTAssertEqual(lines.count, 2)
+    }
+
+    func testFinishedWorktreeStartsCheckedOnlyAfter24Hours() throws {
+        let sb = try WTSandbox()
+        let path = sb.base + "/finished"
+        try sb.addWorktree(path, branch: "finished")
+        let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
+        let node = try XCTUnwrap(WTCases.find(scan, path))
+        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: scan.mainBranch, node: node)
+        let date = try XCTUnwrap(row.lastActivity)
+        XCTAssertTrue(row.finishedForCleanup)
+        XCTAssertEqual(row.cleanupState, "Terminado")
+        XCTAssertFalse(row.preselectedForCleanup(now: date + 86_399))
+        XCTAssertTrue(row.preselectedForCleanup(now: date + 86_400))
+    }
+
+    func testReviewUsesAllocatedSizeAndIgnoresSymlinksAndPlaceholders() throws {
+        let fixture = try CacheSourceFixture()
+        let empty = try fixture.directory("folder")
+        let file = try fixture.file("folder/file")
+        try fixture.file("outside/file")
+        try fixture.file("folder/.placeholder.icloud")
+        try FileManager.default.createSymbolicLink(atPath: empty + "/link", withDestinationPath: fixture.home + "/outside")
+        var info = stat()
+        XCTAssertEqual(lstat(file, &info), 0)
+        let measured = try XCTUnwrap(CleanupReview.allocatedSize(empty, token: .init()))
+        XCTAssertEqual(measured.bytes, Int64(info.st_blocks) * 512)
+        XCTAssertTrue(measured.hasEntries)
+        XCTAssertFalse(measured.partial)
+    }
+
+    func testReviewCardsAreCappedWithSpotlightLast() {
+        let cards: [CleanupReview.Card] = [
+            .init(place: .downloads, bytes: 2), .init(place: .desktop, denied: true),
+            .init(place: .trash, bytes: 3), .init(place: .movies, bytes: 5), .init(place: .largeFiles)
+        ]
+        XCTAssertEqual(CleanupReview.ordered(cards).map(\.place), [.movies, .trash, .downloads, .largeFiles])
+        let home = URL(fileURLWithPath: "/home/test")
+        let search = CleanupReview.searchPropertyList(query: CleanupReview.largeFilesQuery, scope: home)
+        XCTAssertTrue(PropertyListSerialization.propertyList(search, isValidFor: .xml))
+        XCTAssertEqual((search["RawQueryDict"] as? [String: Any])?["SearchScopes"] as? [String], [home.path])
+    }
+
+    func testWorktreeCheckboxRequiresFinishedAndKnownActivity() {
+        let model = CleanupModel()
+        let busy = row("busy", verdict: .busy, activity: Date())
+        let unique = row("unique", verdict: .unique, activity: Date())
+        let finished = row("finished", verdict: .cleanMerged, activity: Date())
+        model.worktrees = [busy, unique, finished]
+        for copy in model.worktrees { model.setAction(copy.id, .delete) }
+        XCTAssertTrue(model.worktreePlan.isEmpty, "a name and verdict do not replace verified filesystem identity")
+        XCTAssertTrue(WorktreeRow.isAgentCopy("/project/.claude/worktrees/task", repo: "/project", codexHome: "/codex"))
+        XCTAssertTrue(WorktreeRow.isAgentCopy("/codex/worktrees/123/project", repo: "/project", codexHome: "/codex"))
+        XCTAssertFalse(WorktreeRow.isAgentCopy("/project/worktrees/task", repo: "/project", codexHome: "/codex"))
+    }
+
     func testLsofOutputGivesOpenPaths() {
         let out = "p123\nfcwd\nn/Users/me/wt\nf12\nn/Users/me/wt/node_modules/.vite/deps.lock\nf13\nnlocalhost:3000->x\nf14\nn/tmp/x (deleted)\nf15\nn/Users/me/wt\n"
         XCTAssertEqual(Cleanup.busyPaths(from: (0, Data(out.utf8), "")), ["/Users/me/wt", "/Users/me/wt/node_modules/.vite/deps.lock", "/tmp/x"])
@@ -496,7 +380,6 @@ final class CleanupTests: XCTestCase {
         var inv = WorktreeInventory()
         inv.add(WorktreeRepoScan(repoRoot: "/x/repo", mainBranch: "main", roots: [], prunable: [e]), busyKnown: true)
         XCTAssertEqual(inv.orphans.first?.inTrash, true)
-        XCTAssertEqual(WorktreeText.prunableReason("in the Trash"), "Cala la movió a la Papelera")
         let gone = WorktreeTrashRecord(path: "/x/w", repo: "/x/repo", trashPath: "/nonexistent-" + UUID().uuidString, date: Date())
         XCTAssertEqual(WorktreeTrashLog.inTrash("/x/w", records: [gone]), false)
         XCTAssertNil(WorktreeTrashLog.inTrash("/x/other", records: [gone]))
@@ -560,7 +443,7 @@ final class CleanupTests: XCTestCase {
         let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
         XCTAssertEqual(scan.prunable.map(\.path), [wt])
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: index)), before)
-        XCTAssertEqual(WorktreeText.core("w: node_modules: could not be emptied completely; the copy was not moved to the Trash (Operation not permitted)"),
+        XCTAssertEqual(CleanupText.worktreeProblem("w: node_modules: could not be emptied completely; the copy was not moved to the Trash (Operation not permitted)"),
                        "w: node_modules: no se pudo vaciar del todo; la copia no se movió a la Papelera (Operation not permitted)")
     }
 }

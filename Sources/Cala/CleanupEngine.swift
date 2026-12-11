@@ -1,9 +1,35 @@
+import Darwin
 import Foundation
 
 /// Measures reclaimable space for paths used by exact cleanup offers.
 enum CleanupMeasure {
     static func exact(_ roots: [String], excluding: [String], isCancelled: () -> Bool) -> Int64 {
         DiskEstimate.reclaimable(roots: roots, excluding: excluding, isCancelled: isCancelled)
+    }
+}
+
+extension CleanupRow {
+    var movesToTrash: Bool {
+        if case .moveToTrash = operation { return true }
+        return false
+    }
+
+    var hasTrashItems: Bool {
+        conversationItems?.contains(where: \.movesToTrash) ?? movesToTrash
+    }
+
+    var hasPermanentItems: Bool {
+        conversationItems?.contains(where: { !$0.movesToTrash }) ?? !movesToTrash
+    }
+
+    var selectedTrashBytes: Int64 {
+        let items = conversationItems ?? [self]
+        return items.filter(\.movesToTrash).reduce(0) { $0 + ($1.estimate?.bytes ?? 0) }
+    }
+
+    var selectedPermanentBytes: Int64 {
+        let items = conversationItems ?? [self]
+        return items.filter { !$0.movesToTrash }.reduce(0) { $0 + ($1.estimate?.bytes ?? 0) }
     }
 }
 
@@ -103,6 +129,8 @@ final class CleanupEngine {
         self.cache = cache
     }
 
+    func invalidateMeasurements() { cache.invalidate() }
+
     /// Emits cumulative rows in discovery order and passes earlier claims to subsequent sources.
     func discoverAll(_ ctx: CleanupContext, onRows: ([CleanupRow]) -> Void) {
         let pass = cache.startGeneration().current
@@ -134,11 +162,15 @@ final class CleanupEngine {
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
                 guard !added.isEmpty else { continue }
                 let discovery = CleanupRow.Discovery(generation: pass, home: ctx.home, claimed: context.claimed)
+                let previousRoots = actionableRoots
                 for index in added.indices {
                     added[index].discovery = discovery
                     guard added[index].isSelectable else { continue }
                     let roots = added[index].measureRoots
-                    if roots.contains(where: { CacheSourceSupport.overlaps($0, any: actionableRoots) }) {
+                    // The picker offers alternative views of the same conversations.
+                    // Only other sources may block an alternative's paths.
+                    let occupied = added[index].conversationFilter == nil ? actionableRoots : previousRoots
+                    if roots.contains(where: { CacheSourceSupport.overlaps($0, any: occupied) }) {
                         added[index].safety = .showOnly
                         added[index].autoMarkable = false
                         added[index].operation = .none
@@ -202,7 +234,22 @@ final class CleanupEngine {
         return estimate
     }
 
+    struct Execution {
+        var result: CleanupRunResult
+        var freed: Int64 = 0
+        var trashed: Int64 = 0
+        var openBrowser: String? = nil
+    }
+
     func perform(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRunResult] {
+        execute(rows, ctx, measureOutcome: false).map(\.result)
+    }
+
+    func performMeasured(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [Execution] {
+        execute(rows, ctx, measureOutcome: true)
+    }
+
+    private func execute(_ rows: [CleanupRow], _ ctx: CleanupContext, measureOutcome: Bool) -> [Execution] {
         performLock.lock()
         let approvedPass = cache.startGeneration(clearMeasurements: true).previous
         defer {
@@ -214,22 +261,69 @@ final class CleanupEngine {
             let right = Self.executionOrder($1.element)
             return left == right ? $0.offset < $1.offset : left < right
         }.map { _, row in
+            func skipped(_ problem: String) -> Execution {
+                .init(result: .init(rowID: row.id, done: false, problems: [problem]))
+            }
             if ctx.isCancelled() {
-                return .init(rowID: row.id, done: false, problems: [tx("The operation was canceled.", "Se canceló la operación.")])
+                return skipped(tx("The operation was canceled.", "Se canceló la operación."))
             }
             guard row.isSelectable, row.operation != .none, let source = source(for: row.source) else {
-                return .init(rowID: row.id, done: false, problems: [row.blockedReason ?? tx("The action is unavailable.", "La acción no está disponible.")])
+                return skipped(row.blockedReason ?? tx("The action is unavailable.", "La acción no está disponible."))
             }
             if let discovery = row.discovery, discovery.home != ctx.home || discovery.generation != approvedPass {
-                return .init(rowID: row.id, done: false, problems: [tx("The selection changed. Scan again.", "La selección cambió. Vuelve a buscarla.")])
+                return skipped(tx("The selection changed. Scan again.", "La selección cambió. Vuelve a buscarla."))
             }
             if case let .projectRegenerable(_, dirs) = row.operation,
                dirs.contains(where: { CleanupFS.overlapsArchives($0.path, home: ctx.home) }) {
-                return .init(rowID: row.id, done: false, problems: [tx("The Xcode archives were kept.", "Se conservaron los archivos de Xcode.")])
+                return skipped(tx("The Xcode archives were kept.", "Se conservaron los archivos de Xcode."))
             }
             var context = self.context(for: row, in: ctx)
             context.runningApps = ctx.refreshRunningApps()
-            return source.perform(row, context)
+            if let reason = row.appBlockReason(context.runningApps) {
+                var execution = skipped(reason)
+                if row.source == .browsers { execution.openBrowser = row.title }
+                return execution
+            }
+            guard measureOutcome else { return .init(result: source.perform(row, context)) }
+            if let items = row.conversationItems {
+                let present = items.filter { item in
+                    !item.paths.isEmpty && item.paths.allSatisfy { path in
+                        item.identities[path].map { CleanupFS.Identity.read(path) == $0 } ?? false
+                    }
+                }
+                let result = source.perform(row, context)
+                let removed = present.filter { item in
+                    item.paths.allSatisfy { path in
+                        var info = stat()
+                        return lstat(path, &info) != 0 && errno == ENOENT
+                    }
+                }
+                return .init(result: result, freed: removed.filter { !$0.movesToTrash }.reduce(0) { $0 + ($1.estimate?.bytes ?? 0) },
+                             trashed: removed.filter(\.movesToTrash).reduce(0) { $0 + ($1.estimate?.bytes ?? 0) })
+            }
+            func currentBytes() -> Int64 {
+                let roots = row.measureRoots.filter { path in
+                    guard context.sameVolumeAsHome(path) else { return false }
+                    let current = CleanupFS.Identity.read(path)
+                    return current != nil && (row.identities[path].map { $0 == current } ?? true)
+                }
+                return CleanupMeasure.exact(roots, excluding: row.measureExcluding, isCancelled: context.isCancelled)
+            }
+            let before = currentBytes()
+            let result = source.perform(row, context)
+            // Count changes within the approved paths, independently of unrelated disk activity.
+            // Rejected actions that performed no work contribute nothing.
+            let changed = max(0, before - currentBytes())
+            var execution = Execution(result: result)
+            if row.movesToTrash {
+                execution.trashed = changed
+            } else {
+                execution.freed = result.freedBytes ?? changed
+            }
+            if !result.done, row.source == .browsers, row.appBlockReason(ctx.refreshRunningApps()) != nil {
+                execution.openBrowser = row.title
+            }
+            return execution
         }
     }
 
