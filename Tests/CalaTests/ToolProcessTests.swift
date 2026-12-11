@@ -108,13 +108,35 @@ final class ToolProcessTests: XCTestCase {
         XCTAssertNil(LoginEnvironment.parse(Data("__CALA_ENV__\0/only/a/path\0".utf8)))
     }
 
+    func testNoDeveloperToolsOrFishRetainsProtectiveEnvironmentWithoutLoadingShell() {
+        let runner = TimeoutRunner()
+        let variables = ["PATH": "/custom/bin", "HF_TOKEN_PATH": home + "/private/token"]
+        for (installed, shell) in [(false, "zsh"), (true, "fish")] {
+            let env = LoginEnvironment.load(home: home, runner: runner, developerToolsInstalled: installed,
+                                            inherited: variables, shellName: { shell })
+            XCTAssertEqual(env.variables["HF_TOKEN_PATH"], variables["HF_TOKEN_PATH"])
+            XCTAssertEqual(env.path.first, "/custom/bin")
+            XCTAssertTrue(env.path.contains(home + "/.local/bin"))
+        }
+        XCTAssertTrue(runner.commands.isEmpty)
+    }
+
+    func testFishUsesActualAccountShellAndRetainsProtectiveEnvironmentOnFailure() {
+        let runner = TimeoutRunner()
+        let env = LoginEnvironment.load(home: home, runner: runner, developerToolsInstalled: true,
+                                        inherited: ["HF_TOKEN_PATH": home + "/secret"], shellName: { "/test/bin/fish" })
+        XCTAssertEqual(runner.commands.map(\.executable), ["/test/bin/fish"])
+        XCTAssertEqual(runner.commands.first?.arguments.first, "-ilc")
+        XCTAssertEqual(env.variables["HF_TOKEN_PATH"], home + "/secret")
+    }
+
     func testLoginEnvironmentTimeoutFallsBackToTypicalDirs() {
         let runner = TimeoutRunner()
-        let environment = LoginEnvironment.load(home: home, runner: runner, shellName: { "zsh" })
+        let environment = LoginEnvironment.load(home: home, runner: runner, developerToolsInstalled: true, inherited: [:], shellName: { "zsh" })
         XCTAssertTrue(environment.path.contains(home + "/.local/bin"))
         XCTAssertTrue(environment.path.contains(home + "/.cargo/bin"))
         XCTAssertTrue(environment.variables.isEmpty)
-        XCTAssertEqual(LoginEnvironment.load(home: home, runner: runner, shellName: {
+        XCTAssertEqual(LoginEnvironment.load(home: home, runner: runner, developerToolsInstalled: true, inherited: [:], shellName: {
             XCTFail("A cached login environment should not look up the shell again")
             return "zsh"
         }), environment)
@@ -176,7 +198,7 @@ final class ToolProcessTests: XCTestCase {
         let env = LoginEnvironment(path: [], variables: [:])
         let locator = ToolLocator(environment: env, home: home, developerToolsInstalled: false)
         // A system-installed Node takes precedence over nvm in the standard fallback list.
-        let typical = LoginEnvironment.load(home: home, runner: TimeoutRunner()).path
+        let typical = LoginEnvironment.load(home: home, runner: TimeoutRunner(), developerToolsInstalled: false, inherited: [:]).path
         XCTAssertTrue(typical.contains((newest as NSString).deletingLastPathComponent))
         let earlier = typical.prefix(while: { $0 != (newest as NSString).deletingLastPathComponent })
         let system = earlier.lazy.map { $0 + "/node" }.first { FileManager.default.isExecutableFile(atPath: $0) }

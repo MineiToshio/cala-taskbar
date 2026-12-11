@@ -45,34 +45,47 @@ struct LoginEnvironment: Equatable {
     private static let loadLock = NSLock()
 
     /// Reads the login environment once per refresh interval, with a three-second command timeout.
-    static func load(home: String, runner: ToolRunning, shellName: () -> String? = accountShellName) -> LoginEnvironment {
+    static func load(home: String, runner: ToolRunning, developerToolsInstalled: Bool = WorktreeGit.available,
+                     inherited: [String: String] = ProcessInfo.processInfo.environment, shellName: () -> String? = accountShellPath) -> LoginEnvironment {
         loadLock.lock()
         defer { loadLock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
+        let inheritedPath = (inherited["PATH"] ?? "").split(separator: ":").map(String.init)
+        let fallback = Self(path: ToolLocator.absoluteDirectories(inheritedPath + ToolLocator.typicalDirectories(home: home)),
+                            variables: inherited.filter { keys.contains($0.key) && $0.key != "PATH" && !$0.value.isEmpty })
+        guard developerToolsInstalled else { return fallback }
         if let existing = cache[home], existing.expires > now { return existing.environment }
         cache = cache.filter { $0.value.expires > now }
-        let environment = read(home: home, runner: runner, shell: shellName())
+        let environment = read(home: home, runner: runner, shell: shellName(), fallback: fallback, inherited: inherited)
         cache[home] = CacheEntry(environment)
         return environment
     }
 
-    private static func read(home: String, runner: ToolRunning, shell: String?) -> LoginEnvironment {
-        let typical = ToolLocator.typicalDirectories(home: home)
-        let fallback = Self(path: typical, variables: [:])
-        guard shell != "fish", let cwd = ToolProcess.makeWorkingDirectory() else { return fallback }
+    private static func read(home: String, runner: ToolRunning, shell: String?, fallback: Self, inherited: [String: String]) -> LoginEnvironment {
+        let name = shell.map { ($0 as NSString).lastPathComponent }
+        let executable: String
+        switch name {
+        case "fish":
+            guard let shell, shell.hasPrefix("/") else { return fallback }
+            executable = shell
+        case "bash": executable = "/bin/bash"
+        case "zsh": executable = "/bin/zsh"
+        default: return fallback
+        }
+        guard let cwd = ToolProcess.makeWorkingDirectory() else { return fallback }
         defer { try? FileManager.default.removeItem(atPath: cwd) }
-        let command = ToolCommand(executable: shell == "bash" ? "/bin/bash" : "/bin/zsh",
-                                  arguments: ["-lc", script], timeout: 3)
-        var base = ProcessInfo.processInfo.environment
+        let command = ToolCommand(executable: executable,
+                                  arguments: ["-ilc", script], timeout: 3)
+        var base = inherited
         base["HOME"] = home
         let output = runner.run(command, environment: base, cwd: cwd, isCancelled: { false })
         guard !output.launchFailed, !output.timedOut, output.status == 0,
               var values = parse(Data(output.stdout.utf8)) else { return fallback }
         let loginPath = (values.removeValue(forKey: "PATH") ?? "").split(separator: ":").map(String.init)
-        return Self(path: ToolLocator.absoluteDirectories(loginPath + typical), variables: values)
+        return Self(path: ToolLocator.absoluteDirectories(loginPath + fallback.path), variables: fallback.variables.merging(values) { _, login in login })
     }
 
-    private static func accountShellName() -> String? {
+    private static func accountShellPath() -> String? {
         var record = passwd()
         var result: UnsafeMutablePointer<passwd>?
         let size = max(4096, sysconf(_SC_GETPW_R_SIZE_MAX))
@@ -80,7 +93,7 @@ struct LoginEnvironment: Equatable {
         return buffer.withUnsafeMutableBufferPointer {
             guard getpwuid_r(getuid(), &record, $0.baseAddress!, $0.count, &result) == 0,
                   result != nil, let shell = record.pw_shell else { return nil }
-            return (String(cString: shell) as NSString).lastPathComponent
+            return String(cString: shell)
         }
     }
 

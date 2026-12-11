@@ -47,7 +47,9 @@ struct XcodeSource: CleanupSource {
               current.isSelectable, current.operation == row.operation,
               case let .emptyContents(roots, keep) = current.operation,
               roots.allSatisfy({ CleanupFS.isAcceptableRoot($0, home: ctx.home) }), !ctx.isCancelled() else { return unavailable }
-        let problems = CleanupFS.emptyContents(roots: roots, keep: keep, context: ctx)
+        var context = ctx
+        context.approvedEntries = row.identities
+        let problems = CleanupFS.emptyContents(roots: roots, keep: keep, context: context)
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems)
     }
 
@@ -117,10 +119,11 @@ struct XcodeSource: CleanupSource {
         } else {
             reason = "No se pudo comprobar si la carpeta está en uso."
         }
-        return .init(id: "xcode:" + key, source: id, title: title, detail: detail, warning: warning,
+        let offer = CleanupRow(id: "xcode:" + key, source: id, title: title, detail: detail, warning: warning,
                      paths: eligible, measureRoots: eligible, safety: safety, recognized: true,
                      autoMarkable: safety == .safe, requiresClosedApps: [xcodeBundleID], blockedReason: reason,
                      operation: .emptyContents(roots: eligible, keep: []), revealPath: path)
+        return CacheSourceSupport.validated(offer, layout: "xcode", ctx: ctx)
     }
 
     private func simulatorSession(_ ctx: CleanupContext) -> (tool: String, session: CleanupDeveloperToolSession)? {

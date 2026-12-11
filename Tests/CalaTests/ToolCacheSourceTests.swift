@@ -173,6 +173,10 @@ final class ToolCacheSourceTests: XCTestCase {
         assertCommand(row, "brew", ["cleanup", "-s"], timeout: 900, environment: [
             "HOMEBREW_CACHE": path, "HOMEBREW_NO_AUTOREMOVE": "1"
         ])
+        XCTAssertEqual(row.safety, .review)
+        XCTAssertFalse(row.isRecommended)
+        XCTAssertEqual(row.detail, calendarText("Removes cached downloads and old installed versions of packages.",
+                                                "Quita las descargas en caché y las versiones antiguas instaladas de los paquetes."))
         for bytes: Int64 in [524_288, 1_310_720, 2_684_354_560] {
             XCTAssertEqual(source.measure(row, ctx), .init(bytes: bytes, kind: .reported))
         }
@@ -402,6 +406,40 @@ final class ToolCacheSourceTests: XCTestCase {
             try writeFile(repo + "/org/example/lib/1/lib-1.pom")
             try writeSettings(home.path + "/" + repo)
             XCTAssertEqual(try XCTUnwrap(source.discover(context()).only).safety, .showOnly, repo)
+        }
+    }
+
+    func testMavenRetainsReinstalledAndEditedArtifactWithSameCoordinates() throws {
+        let jar = try writeFile(".m2/repository/org/example/lib/1/lib-1.jar")
+        for replace in [true, false] {
+            let ctx = context()
+            let approved = try XCTUnwrap(source.discover(ctx).only)
+            try Data((replace ? "reinstalled" : "modified in place").utf8)
+                .write(to: URL(fileURLWithPath: jar), options: replace ? .atomic : [])
+            XCTAssertFalse(source.perform(approved, ctx).done)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: jar))
+        }
+    }
+
+    func testTwoToolsClaimingOneStoreCannotBothContributeToSelection() throws {
+        let path = try directory("shared")
+        runner.respond("yarn", ["--version"], [.success("1.22")])
+        runner.respond("yarn", ["cache", "dir"], [.success(path)])
+        runner.respond("uv", ["cache", "dir"], [.success(path)])
+        let rows = source.discover(context(["yarn", "uv"]))
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.filter(\.isSelectable).count, 1)
+    }
+
+    func testReportedCacheWithUnrelatedContentsOrConfigRootOffersNoAction() throws {
+        for relative in ["data", ".ssh/cache", "Library/Preferences/files"] {
+            let path = try directory(relative)
+            try writeFile(relative + "/notes.txt")
+            runner.respond("bun", ["pm", "cache"], [.success(path)])
+            let ctx = context(["bun"])
+            let row = try XCTUnwrap(source.discover(ctx).only)
+            XCTAssertFalse(row.isSelectable)
+            XCTAssertFalse(source.perform(row, ctx).done)
         }
     }
 

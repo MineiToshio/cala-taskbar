@@ -3,6 +3,48 @@ import XCTest
 @testable import Cala
 
 final class XDGCacheSourceTests: XCTestCase {
+    func testProtectedPathsAndUnrecognizedLayoutsAreInformational() throws {
+        let f = try CacheSourceFixture()
+        try f.file(".config/pip/pip.conf")
+        try f.file(".ssh/id_ed25519")
+        let ctx = f.context(variables: ["XDG_CACHE_HOME": f.home + "/.config", "TORCH_HOME": f.home + "/.ssh"])
+        let rows = XDGCacheSource().discover(ctx)
+        XCTAssertEqual(Set(rows.map(\.id)), ["xdgCache:pip", "aiModels:torch"])
+        XCTAssertTrue(rows.allSatisfy { !$0.isSelectable && $0.operation == .none })
+        for relative in ["pip/wheels/cache/token", "uv/archive-v0/stored_tokens", "pypoetry/virtualenvs/env/bin/python",
+                         "pre-commit/repo0123/.git/HEAD", "yarn/v6/package/private.key", "torch/notes.txt"] {
+            try f.file(".cache/" + relative)
+        }
+        let candidates = XDGCacheSource().discover(f.context())
+        XCTAssertEqual(candidates.count, 6)
+        XCTAssertTrue(candidates.allSatisfy { !$0.isRecommended && !$0.isSelectable })
+    }
+
+    func testTokenWithNoShellVariableBlocksPreviouslyApprovedCache() throws {
+        let f = try CacheSourceFixture()
+        try f.directory(".cache/pip/wheels")
+        let source = XDGCacheSource(), ctx = f.context()
+        let approved = try XCTUnwrap(source.discover(ctx).first)
+        XCTAssertTrue(approved.isSelectable)
+        let token = try f.file(".cache/pip/wheels/token")
+        XCTAssertFalse(source.perform(approved, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: token))
+    }
+
+    func testReplacementAtApprovedRootOrFileSurvives() throws {
+        for replaceRoot in [true, false] {
+            let f = try CacheSourceFixture()
+            let path = try f.file(".cache/pip/wheels/pkg.whl")
+            let source = XDGCacheSource(), ctx = f.context()
+            let row = try XCTUnwrap(source.discover(ctx).first)
+            let replaced = replaceRoot ? f.home + "/.cache/pip" : path
+            try FileManager.default.moveItem(atPath: replaced, toPath: f.home + "/original")
+            try f.file(".cache/pip/wheels/pkg.whl")
+            XCTAssertFalse(source.perform(row, ctx).done)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        }
+    }
+
     func testXDGInLibraryCachesYieldsOnlyEligibleModelContentsAndRecognizedTools() throws {
         let fixture = try CacheSourceFixture()
         let root = "Library/Caches"
@@ -52,10 +94,10 @@ final class XDGCacheSourceTests: XCTestCase {
 
         XCTAssertEqual(row.paths, [unknown])
         XCTAssertEqual(row.detail, calendarText("Cala doesn't recognize this folder.", "Cala no reconoce esta carpeta."))
-        XCTAssertEqual(row.safety, .review)
+        XCTAssertEqual(row.safety, .showOnly)
         XCTAssertFalse(row.recognized)
         XCTAssertFalse(row.isRecommended)
-        XCTAssertTrue(row.isSelectable)
+        XCTAssertFalse(row.isSelectable)
     }
 
     func testAIModelsWarnAndNeverAuto() throws {
@@ -80,7 +122,7 @@ final class XDGCacheSourceTests: XCTestCase {
         let token = try fixture.file("hf/token")
         let storedTokens = try fixture.file("hf/stored_tokens")
         let unusedHub = try fixture.file("hf/hub/old-model")
-        let hubModel = try fixture.file("custom hub/model")
+        let hubModel = try fixture.file("custom hub/models--org--model/blobs/abcdef")
         let hub = fixture.home + "/custom hub"
         let xet = try fixture.directory("hf/xet")
         let datasets = try fixture.directory("hf/datasets")
@@ -98,7 +140,7 @@ final class XDGCacheSourceTests: XCTestCase {
 
     func testLMStudioOnlyModels() throws {
         let fixture = try CacheSourceFixture()
-        let model = try fixture.file(".cache/lm-studio/models/model")
+        let model = try fixture.file(".cache/lm-studio/models/vendor/model.gguf")
         let conversation = try fixture.file(".cache/lm-studio/conversations/chat")
         let ctx = fixture.context()
         let source = XDGCacheSource(emptyContents: fixture.emptyContents)

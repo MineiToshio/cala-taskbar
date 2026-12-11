@@ -7,10 +7,24 @@ struct DockerCleanupSource: CleanupSource {
 
     var resolveSocket: (String) -> String? = DockerCleanupSource.ownedSocket
 
+    var socketListener: (Int32, Int32) -> String? = DockerCleanupSource.listenerExecutable
+
+    private func information(_ title: String) -> CleanupRow {
+        .init(id: "docker:info:" + title, source: id, title: title,
+              detail: calendarText("Cala could not verify a local container engine.",
+                                   "Cala no pudo verificar que el motor de contenedores sea local."),
+              safety: .showOnly, recognized: true, autoMarkable: false, operation: .none)
+    }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
-        guard let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
-              let session = CleanupDeveloperToolSession(ctx) else { return [] }
-        return discover(docker, session, home: ctx.home)
+        var rows = ["Podman", "Lima", "Finch"].filter {
+            ctx.tools.executable($0 == "Lima" ? "limactl" : $0.lowercased()) != nil
+        }.map(information)
+        if let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
+           let session = CleanupDeveloperToolSession(ctx) {
+            rows += discover(docker, session, home: ctx.home)
+        }
+        return rows
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -25,10 +39,15 @@ struct DockerCleanupSource: CleanupSource {
               let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               var session = CleanupDeveloperToolSession(ctx),
               let current = discover(docker, session, home: ctx.home).first(where: { $0.id == row.id }),
-              current.isSelectable, current.operation == row.operation,
+              current.isSelectable, current.operation == row.operation, current.identities == row.identities,
               case let .commands(commands) = current.operation, let command = commands.first,
               let endpoint = command.extraEnvironment["DOCKER_HOST"], localHost(endpoint, home: ctx.home) == endpoint else { return result }
         session.environment.removeValue(forKey: "DOCKER_CONTEXT")
+        session.environment["BUILDX_BUILDER"] = "default"
+        session.environment.removeValue(forKey: "BUILDKIT_HOST")
+        let socket = String(endpoint.dropFirst("unix://".count))
+        guard desktopListener(socket, home: ctx.home, session),
+              let identity = row.identities[socket], CleanupFS.Identity.read(socket) == identity else { return result }
         let output = session.run(command)
         result.done = session.succeeded(output)
         result.problems = result.done ? [] : [session.problem(output, tool: "Docker")]
@@ -40,23 +59,28 @@ struct DockerCleanupSource: CleanupSource {
             "context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"
         ], timeout: 5))
         guard session.succeeded(context),
-              let host = try? JSONDecoder().decode(String.self, from: Data(context.stdout.utf8)),
-              let verifiedHost = localHost(host, home: home) else { return [] }
+              let host = try? JSONDecoder().decode(String.self, from: Data(context.stdout.utf8)) else { return [] }
+        let unverified = [information("Docker")]
+        guard let verifiedHost = localHost(host, home: home) else { return unverified }
         if let override = session.environment["DOCKER_HOST"], !override.isEmpty, override != host,
            (session.environment["DOCKER_CONTEXT"] ?? "").isEmpty || session.environment["DOCKER_CONTEXT"] == "default" {
-            return []
+            return unverified
         }
 
         // Pin the inspected socket for daemon requests, even if the configured context changes.
         var local = session
         local.environment.removeValue(forKey: "DOCKER_CONTEXT")
         let endpoint = ["DOCKER_HOST": verifiedHost]
+        let socket = String(verifiedHost.dropFirst("unix://".count))
+        guard let identity = CleanupFS.Identity.read(socket),
+              desktopListener(socket, home: home, local) else { return unverified }
         let info = local.run(.init(executable: docker, arguments: [
-            "info", "--format", "{{json .ServerVersion}}"
+            "info", "--format", "{{json .Name}} {{json .OperatingSystem}}"
         ], timeout: 8, extraEnvironment: endpoint))
-        guard local.succeeded(info),
-              let version = try? JSONDecoder().decode(String.self, from: Data(info.stdout.utf8)),
-              !version.isEmpty else { return [] }
+        guard local.succeeded(info) else { return [] }
+        guard info.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == #""docker-desktop" "Docker Desktop""# else {
+            return unverified
+        }
         let usage = local.run(.init(executable: docker, arguments: [
             "system", "df", "--format", "{{json .}}"
         ], timeout: 20, extraEnvironment: endpoint))
@@ -86,7 +110,50 @@ struct DockerCleanupSource: CleanupSource {
                               safety: .showOnly, recognized: true, autoMarkable: false,
                               estimate: .init(bytes: volumes, kind: .reported), operation: .none))
         }
-        return rows
+        guard CleanupFS.Identity.read(socket) == identity else { return unverified }
+        return rows.map { offer in
+            var row = offer
+            row.identities = [socket: identity]
+            return row
+        }
+    }
+
+    /// A forwarded UNIX socket has the same file type and owner. Require a listening
+    /// descriptor in the Desktop backend itself and the expected guest identity.
+    private func desktopListener(_ socket: String, home: String, _ session: CleanupDeveloperToolSession) -> Bool {
+        let paths = ["/.docker/run/docker.sock", "/Library/Containers/com.docker.docker/Data/docker.raw.sock"]
+        guard paths.contains(where: { WorktreeCleanupCore.realPath(home) + $0 == socket }) else { return false }
+        let result = session.run(.init(executable: "/usr/sbin/lsof",
+                                       arguments: ["-nP", "-Fpuftn", "--", socket], timeout: 5))
+        guard session.succeeded(result), result.stderr.isEmpty, result.stdout.last == "\n" else { return false }
+        var pid: Int32?, fd: Int32?, owned = false, unix = false
+        var listeners = 0
+        for line in result.stdout.split(whereSeparator: \.isNewline) {
+            let value = line.dropFirst()
+            switch line.first {
+            case "p": pid = Int32(value); owned = false; fd = nil; unix = false
+            case "u": owned = UInt32(value) == getuid()
+            case "f": fd = Int32(value); unix = false
+            case "t": unix = value == "unix"
+            case "n":
+                guard value == socket, let pid, owned, unix, let fd,
+                      let executable = socketListener(pid, fd),
+                      executable == "/Applications/Docker.app/Contents/MacOS/com.docker.backend" else { return false }
+                listeners += 1
+            default: return false
+            }
+        }
+        return listeners == 1
+    }
+
+    private static func listenerExecutable(_ pid: Int32, _ fd: Int32) -> String? {
+        var info = socket_fdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, size) == size,
+              info.psi.soi_family == AF_UNIX, Int32(info.psi.soi_options) & SO_ACCEPTCONN != 0 else { return nil }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+        return String(cString: path)
     }
 
     private static func ownedSocket(_ path: String) -> String? {

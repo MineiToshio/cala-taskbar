@@ -74,11 +74,16 @@ struct AgentHistorySource: CleanupSource {
         visitOldConversations(ctx) { files += $0.files }
         files.sort()
         guard !files.isEmpty, !ctx.isCancelled() else { return nil }
+        var identities: [String: CleanupFS.Identity] = [:]
+        for path in files {
+            guard let identity = CleanupFS.Identity.read(path) else { return nil }
+            identities[path] = identity
+        }
         return .init(id: Self.trashActionID, source: .agentHistory,
                      title: "Mover a la Papelera las conversaciones de hace más de 6 meses…",
                      detail: "Incluye los archivos de las conversaciones y sus carpetas asociadas.",
                      paths: files, measureRoots: files, safety: .review, recognized: true,
-                     autoMarkable: false, operation: .moveToTrash(files))
+                     autoMarkable: false, operation: .moveToTrash(files), identities: identities)
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
@@ -93,17 +98,18 @@ struct AgentHistorySource: CleanupSource {
             let companion = (conversation.transcript as NSString).deletingPathExtension
             guard approved.contains(conversation.transcript),
                   approved.contains(companion) == (conversation.companion != nil) else { return }
-            guard let busy = ctx.busyPaths(), !Self.inUse(conversation.files, busy: busy),
+            guard conversation.files.allSatisfy({ row.identities[$0] != nil && row.identities[$0] == CleanupFS.Identity.read($0) }),
+                  let busy = ctx.busyPaths(), !Self.inUse(conversation.files, busy: busy),
                   oldGroup(at: conversation.transcript, paths: paths, ctx: ctx) == conversation, !ctx.isCancelled() else { return }
             attempted.formUnion(conversation.files)
-            // Move every member against the same just-verified snapshot. A new partial
-            // busy list inside CleanupFS could otherwise move only half the conversation.
-            let moveContext = CleanupContext(
+            // Move each conversation as one group against its verified usage snapshot.
+            var moveContext = CleanupContext(
                 home: ctx.home, environment: ctx.environment, tools: ctx.tools, runner: ctx.runner,
                 runningApps: ctx.runningApps, ownBundleID: ctx.ownBundleID, busyPaths: { busy },
                 projects: ctx.projects, now: ctx.now, isCancelled: ctx.isCancelled,
                 sameVolumeAsHome: ctx.sameVolumeAsHome, claimed: ctx.claimed
             )
+            moveContext.approvedEntries = row.identities
             problems += trash(conversation.files, moveContext)
         }
         if attempted != approved || ctx.isCancelled() {

@@ -3,9 +3,10 @@ import XCTest
 
 final class DockerCleanupSourceTests: XCTestCase {
     // Stand in for a socket inode at a backend path. All Docker commands use the fake runner.
-    private let source = DockerCleanupSource(resolveSocket: { WorktreeCleanupCore.realPath($0) })
+    private let source = DockerCleanupSource(resolveSocket: { WorktreeCleanupCore.realPath($0) },
+                                             socketListener: { _, _ in "/Applications/Docker.app/Contents/MacOS/com.docker.backend" })
     private let inspect = ["context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"]
-    private let info = ["info", "--format", "{{json .ServerVersion}}"]
+    private let info = ["info", "--format", "{{json .Name}} {{json .OperatingSystem}}"]
     private let df = ["system", "df", "--format", "{{json .}}"]
     private let usage = """
         {"Type":"Images","Size":"5GB","Reclaimable":"1.25GB (25%)"}
@@ -17,7 +18,7 @@ final class DockerCleanupSourceTests: XCTestCase {
     func testForwardedUnixSocketDoesNotContactDaemon() throws {
         let fixture = try docker()
         fixture.runner.outputs[inspect] = .success("\"unix://" + fixture.home.path + "/forwarded.sock\"")
-        XCTAssertTrue(source.discover(fixture.context()).isEmpty)
+        XCTAssertEqual(source.discover(fixture.context()).map(\.safety), [.showOnly])
         XCTAssertEqual(fixture.runner.calls.map(\.arguments), [inspect])
     }
 
@@ -31,38 +32,54 @@ final class DockerCleanupSourceTests: XCTestCase {
         let fixture = try docker()
         fixture.runner.outputs[info] = .failure()
         XCTAssertTrue(source.discover(fixture.context()).isEmpty)
-        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [inspect, info])
+        XCTAssertEqual(fixture.runner.calls.filter { $0.executable != "/usr/sbin/lsof" }.map(\.arguments), [inspect, info])
     }
 
     func testRemoteContextNoRows() throws {
         for host in ["tcp://docker.example:2376", "ssh://docker.example", "unix://relative", "unix:///"] {
             let fixture = try docker()
             fixture.runner.outputs[inspect] = .success("\"\(host)\"")
-            XCTAssertTrue(source.discover(fixture.context()).isEmpty)
+            XCTAssertEqual(source.discover(fixture.context()).map(\.safety), [.showOnly])
             XCTAssertEqual(fixture.runner.calls.map(\.arguments), [inspect])
         }
     }
 
-    func testAllBackendPathsAndDefaultAliasPinTheVerifiedTarget() throws {
+    func testConventionalSocketNeedsLocalListenerAndMatchingGuest() throws {
         let fixture = try docker()
-        let home = WorktreeCleanupCore.realPath(fixture.home.path)
-        for suffix in [".docker/run/docker.sock", ".colima/work/docker.sock", ".orbstack/run/docker.sock", ".rd/docker.sock"] {
-            let backend = home + "/" + suffix
-            let source = DockerCleanupSource(resolveSocket: { _ in backend })
-            for path in [backend, "/var/run/docker.sock"] {
-                fixture.runner.outputs[inspect] = .success("\"unix://" + path + "\"")
-                let rows = source.discover(fixture.context())
-                guard case let .commands(commands)? = rows.first?.operation else { return XCTFail("Missing local daemon") }
-                XCTAssertEqual(commands.first?.extraEnvironment["DOCKER_HOST"], "unix://" + backend)
-            }
+        let socket = fixture.home.path + "/.docker/run/docker.sock"
+        let query = ["-nP", "-Fpuftn", "--", socket]
+        let approved = try XCTUnwrap(source.discover(fixture.context()).first)
+        XCTAssertTrue(approved.isSelectable)
+        var forwarded = source
+        forwarded.socketListener = { _, _ in "/usr/bin/ssh" }
+        XCTAssertFalse(forwarded.perform(approved, fixture.context()).done)
+        for (command, output) in [(info, #""remote" "Linux""#), (query, "p42\nu" + String(getuid() + 1) + "\nf9\ntunix\nn" + socket + "\n")] {
+            let previous = fixture.runner.outputs[command]
+            fixture.runner.outputs[command] = .success(output)
+            XCTAssertEqual(source.discover(fixture.context()).map(\.safety), [.showOnly])
+            XCTAssertFalse(source.perform(approved, fixture.context()).done)
+            fixture.runner.outputs[command] = previous
         }
+        let colima = fixture.home.path + "/.colima/work/docker.sock"
+        fixture.runner.outputs[inspect] = .success("\"" + "unix://" + colima + "\"")
+        XCTAssertEqual(source.discover(fixture.context()).map(\.safety), [.showOnly])
+        XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("prune") })
+    }
+
+    func testAlternateRuntimesVisibleWithoutPruneOrDockerCLI() throws {
+        let f = try DeveloperCleanupFixture()
+        for tool in ["podman", "limactl", "finch"] { f.locator.executables[tool] = "/tools/" + tool }
+        let rows = source.discover(f.context())
+        XCTAssertEqual(rows.map(\.title), ["Podman", "Lima", "Finch"])
+        XCTAssertTrue(rows.allSatisfy { $0.operation == .none && !$0.isSelectable })
+        XCTAssertTrue(f.runner.calls.isEmpty)
     }
 
     func testKnownNameWithWrongTypeOrRedirectedTargetCannotPrune() throws {
         let fixture = try docker()
         let ctx = fixture.context()
         // The fixture uses an ordinary file where Docker would create a socket.
-        XCTAssertTrue(DockerCleanupSource().discover(ctx).isEmpty)
+        XCTAssertEqual(DockerCleanupSource().discover(ctx).map(\.safety), [.showOnly])
         let selected = try XCTUnwrap(source.discover(ctx).first)
         let outside = fixture.home.appendingPathComponent("forwarded.sock")
         try Data().write(to: outside)
@@ -108,10 +125,10 @@ final class DockerCleanupSourceTests: XCTestCase {
         }
 
         // Only the documented read-only accounting query may use the system namespace.
-        let mutations = fixture.runner.calls.map(\.arguments).filter { ![inspect, info, df].contains($0) }
+        let mutations = fixture.runner.calls.filter { $0.executable != "/usr/sbin/lsof" }.map(\.arguments).filter { ![inspect, info, df].contains($0) }
         XCTAssertEqual(mutations, [["image", "prune", "-a", "-f"], ["builder", "prune", "-f"]])
         XCTAssertTrue(mutations.flatMap { $0 }.allSatisfy { !$0.contains("volume") && !$0.contains("container") && !$0.contains("system") })
-        XCTAssertTrue(fixture.runner.calls.filter { $0.arguments != inspect }.allSatisfy {
+        XCTAssertTrue(fixture.runner.calls.filter { $0.arguments != inspect && $0.executable != "/usr/sbin/lsof" }.allSatisfy {
             $0.extraEnvironment["DOCKER_HOST"] == "unix://" + WorktreeCleanupCore.realPath(fixture.home.path) + "/.docker/run/docker.sock"
         })
     }
@@ -155,7 +172,8 @@ final class DockerCleanupSourceTests: XCTestCase {
         let socket = folder.appendingPathComponent("docker.sock")
         try Data().write(to: socket)
         fixture.runner.outputs = [
-            inspect: .success("\"unix://" + socket.path + "\""), info: .success(#""28.0.1""#), df: .success(usage),
+            inspect: .success("\"unix://" + socket.path + "\""), info: .success(#""docker-desktop" "Docker Desktop""#), df: .success(usage),
+            ["-nP", "-Fpuftn", "--", socket.path]: .success("p42\nu" + String(getuid()) + "\nf9\ntunix\nn" + socket.path + "\n"),
             ["image", "prune", "-a", "-f"]: .success(""),
             ["builder", "prune", "-f"]: .success("")
         ]

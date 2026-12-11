@@ -3,6 +3,80 @@ import Foundation
 
 /// Validates cleanup paths and applies filesystem actions without following symlinks.
 enum CleanupFS {
+    struct Identity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let type: mode_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanos: Int
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            type = info.st_mode & S_IFMT
+            size = type == S_IFDIR ? 0 : info.st_size
+            modifiedSeconds = type == S_IFDIR ? 0 : info.st_mtimespec.tv_sec
+            modifiedNanos = type == S_IFDIR ? 0 : info.st_mtimespec.tv_nsec
+        }
+
+        static func read(_ path: String) -> Self? {
+            var info = stat()
+            return lstat(path, &info) == 0 ? Self(info) : nil
+        }
+    }
+
+    /// Inspect the offered entries through directory descriptors. Any incomplete listing
+    /// makes the entire root informational, including when a mount or checkout is encountered.
+    static func cacheInventory(_ path: String, _ ctx: CleanupContext,
+                               accepts: (String, Identity) -> Bool) -> [String: Identity]? {
+        guard allowedPath(path, home: ctx.home) != nil, ctx.sameVolumeAsHome(path) else { return nil }
+        let fd = openDirectory(path)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, outsideCheckout(fd, home: ctx.home) else { return nil }
+        var result = [path: Identity(info)]
+        func scan(_ fd: Int32, _ parent: String) -> Bool {
+            let listing = openat(fd, ".", directoryFlags)
+            guard listing >= 0 else { return false }
+            guard let dir = fdopendir(listing) else { close(listing); return false }
+            defer { closedir(dir) }
+            while !ctx.isCancelled() {
+                errno = 0
+                guard let item = readdir(dir) else { return errno == 0 }
+                guard let name = withUnsafeBytes(of: item.pointee.d_name, {
+                    String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }) else { return false }
+                if name == "." || name == ".." { continue }
+                let relative = parent.isEmpty ? name : parent + "/" + name
+                guard !protectedCacheName(name), let entry = entry(at: fd, name: name),
+                      entry.st_dev == info.st_dev, entry.st_uid == getuid(),
+                      accepts(relative, Identity(entry)) else { return false }
+                result[path + "/" + relative] = Identity(entry)
+                if entry.st_mode & S_IFMT == S_IFDIR {
+                    let child = openat(fd, name, directoryFlags)
+                    guard child >= 0 else { return false }
+                    defer { close(child) }
+                    var opened = stat()
+                    guard fstat(child, &opened) == 0, sameEntry(entry, opened), scan(child, relative) else { return false }
+                }
+            }
+            return false
+        }
+        guard info.st_uid == getuid(), scan(fd, "") else { return nil }
+        return result
+    }
+
+    static func protectedCacheName(_ name: String) -> Bool {
+        let key = pathKey(name)
+        return [".git", ".config", ".ssh", ".gnupg", ".aws", ".kube", ".docker", "keychains",
+                "application support", "preferences", "token", "stored_tokens", "conversations",
+                "localhistory", "virtualenvs", ".npmrc", ".pypirc", ".netrc"].contains(key)
+            || key.hasPrefix("credentials") || key.hasPrefix("id_")
+            || [".pem", ".key", ".conf", ".toml", ".ini", ".cfg"].contains(where: key.hasSuffix)
+    }
+
     static func isAcceptableRoot(_ path: String, home: String) -> Bool {
         guard let path = allowedPath(path, home: home) else { return false }
         let fd = openDirectory(path)
@@ -49,7 +123,8 @@ enum CleanupFS {
             }
             defer { close(fd) }
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_dev == device else {
+            guard fstat(fd, &info) == 0, info.st_dev == device,
+                  context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true else {
                 problems.append(problem(root, "La carpeta está en otro volumen."))
                 continue
             }
@@ -60,7 +135,7 @@ enum CleanupFS {
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
             if kept.contains(where: { contains($0, rootKey) }) { continue }
             let walk = Removal(
-                device: device, home: context.home,
+                approved: context.approvedEntries, device: device, home: context.home,
                 keep: kept.filter { contains(rootKey, $0) },
                 busy: busyPaths.filter { contains(rootKey, $0) },
                 isCancelled: context.isCancelled
@@ -87,28 +162,68 @@ enum CleanupFS {
         guard homeFD >= 0 else { return [homeUnavailable] }
         defer { close(homeFD) }
 
-        var trashFD: Int32 = -1
-        defer { if trashFD >= 0 { close(trashFD) } }
+        guard mkdirat(homeFD, ".Trash", 0o700) == 0 || errno == EEXIST else { return [homeUnavailable] }
+        let trashFD = openat(homeFD, ".Trash", directoryFlags)
+        guard trashFD >= 0 else { return [homeUnavailable] }
+        defer { close(trashFD) }
+        var trash = stat()
+        guard fstat(trashFD, &trash) == 0, trash.st_uid == getuid() else { return [homeUnavailable] }
 
-        return changeItems(paths, context: context) { parent, name, path, device in
-            if trashFD < 0 {
-                guard mkdirat(homeFD, ".Trash", 0o700) == 0 || errno == EEXIST else {
-                    return problem(path, "No se pudo abrir la Papelera.")
-                }
-                trashFD = openat(homeFD, ".Trash", directoryFlags)
-                var info = stat()
-                guard trashFD >= 0, fstat(trashFD, &info) == 0, info.st_dev == device, info.st_uid == getuid() else {
-                    if trashFD >= 0 { close(trashFD) }
-                    trashFD = -1
-                    return problem(path, "No se pudo verificar la Papelera.")
-                }
-            }
-            if renameatx_np(parent, name, trashFD, name, UInt32(RENAME_EXCL)) == 0 { return nil }
-            if errno == EEXIST, renameatx_np(parent, name, trashFD, UUID().uuidString, UInt32(RENAME_EXCL)) == 0 {
-                return nil
-            }
-            return problem(path, "No se pudo mover a la Papelera.")
+        struct Member {
+            let parent: Int32
+            let name: String
+            let path: String
+            let identity: Identity
         }
+        var members: [Member] = []
+        defer { for member in members { close(member.parent) } }
+        let issues = changeItems(paths, context: context) { parent, name, path, device in
+            guard trash.st_dev == device, let info = entry(at: parent, name: name),
+                  context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true,
+                  !members.contains(where: { pathKey($0.name) == pathKey(name) }) else {
+                return problem(path, "No se pudo verificar el grupo.")
+            }
+            let saved = dup(parent)
+            guard saved >= 0 else { return problem(path, "No se pudo abrir la carpeta.") }
+            members.append(Member(parent: saved, name: name, path: path, identity: Identity(info)))
+            return nil
+        }
+        guard issues.isEmpty else { return issues }
+
+        var destination = trashFD
+        var group: String?
+        if members.contains(where: { entry(at: trashFD, name: $0.name) != nil || errno != ENOENT }) {
+            let name = "Cala-" + UUID().uuidString
+            guard mkdirat(trashFD, name, 0o700) == 0 else { return [homeUnavailable] }
+            destination = openat(trashFD, name, directoryFlags)
+            guard destination >= 0 else { return [homeUnavailable] }
+            group = name
+        }
+        defer {
+            if let group {
+                close(destination)
+                _ = unlinkat(trashFD, group, AT_REMOVEDIR) // succeeds only after a complete rollback
+            }
+        }
+
+        var moved: [Member] = []
+        for member in members {
+            guard !context.isCancelled(), outsideCheckout(member.parent, home: home),
+                  entry(at: member.parent, name: member.name).map(Identity.init) == member.identity,
+                  renameatx_np(member.parent, member.name, destination, member.name, UInt32(RENAME_EXCL)) == 0 else {
+                var problems = [problem(member.path, "No se pudo mover el grupo a la Papelera.")]
+                for previous in moved.reversed() {
+                    guard entry(at: destination, name: previous.name).map(Identity.init) == previous.identity,
+                          renameatx_np(destination, previous.name, previous.parent, previous.name, UInt32(RENAME_EXCL)) == 0 else {
+                        problems.append(problem(previous.path, "El elemento permanece en la Papelera."))
+                        continue
+                    }
+                }
+                return problems
+            }
+            moved.append(member)
+        }
+        return []
     }
 
     private static func changeItems(_ paths: [String], context: CleanupContext,
@@ -196,7 +311,7 @@ enum CleanupFS {
         guard !contains(key, homeKey), !overlapsArchives(path, home: home) else { return nil }
 
         let system = ["/applications", "/system", "/library", "/usr", "/bin", "/sbin", "/dev",
-                      "/private/etc", "/private/var/db", homeKey + "/.trash"]
+                      "/private/etc", "/private/var/db", homeKey + "/.trash", homeKey + "/.git"]
         guard !system.contains(where: { contains($0, key) || contains(key, $0) }) else { return nil }
 
         let homeFolders = ["library", "documents", "desktop", "downloads", "library/application support"]
@@ -253,10 +368,11 @@ enum CleanupFS {
         var current = dup(fd)
         guard current >= 0 else { return false }
         defer { close(current) }
-        while hasNoGitMarker(current) {
+        while true {
             var here = stat()
             guard fstat(current, &here) == 0 else { return false }
             if sameEntry(here, boundary) { return true }
+            guard hasNoGitMarker(current) else { return false }
             let parent = openat(current, "..", directoryFlags)
             guard parent >= 0 else { return false }
             close(current)
@@ -265,7 +381,6 @@ enum CleanupFS {
             guard fstat(parent, &above) == 0 else { return false }
             if sameEntry(here, above) { return true } // A cache outside home was checked up to /.
         }
-        return false
     }
 
     /// Verify the whole tree before deleting even its first sibling. Walk only real directories.
@@ -303,6 +418,7 @@ enum CleanupFS {
     }
 
     private struct Removal {
+        var approved: [String: Identity]? = nil
         let device: dev_t
         let home: String
         let keep: [String]
@@ -354,10 +470,11 @@ enum CleanupFS {
             guard let info = entry(at: parent, name: name) else {
                 return errno == ENOENT ? nil : problem(path, "No se pudo verificar el elemento.")
             }
-            guard info.st_dev == device else { return problem(path, "El elemento está en otro volumen.") }
+            guard info.st_dev == device, approved.map({ $0[path] == Identity(info) }) ?? true else { return problem(path, "El elemento cambió.") }
             if (info.st_mode & S_IFMT) != S_IFDIR {
                 if keepDescendant { return nil }
                 guard outsideCheckout(parent, home: home) else { return problem(path, protectedTree) }
+                guard entry(at: parent, name: name).map(Identity.init) == Identity(info) else { return problem(path, "El elemento cambió.") }
                 // unlinkat removes the directory entry itself, including a symbolic link.
                 return unlinkat(parent, name, 0) == 0 || errno == ENOENT
                     ? nil : problem(path, "No se pudo borrar el elemento.")
