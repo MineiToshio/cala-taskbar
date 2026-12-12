@@ -131,12 +131,17 @@ final class AgentHistorySourceTests: XCTestCase {
         let model = CleanupModel()
         model.rows = rows
         model.restoreChoices()
-        XCTAssertEqual(oldRow.safety, .review)
-        XCTAssertNotNil(oldRow.warning)
+        XCTAssertEqual(oldRow.safety, .safe)
+        XCTAssertNil(oldRow.warning)
+        for filter in [AgentConversationFilter.archivedOnly, .allExceptOpen] {
+            XCTAssertEqual(try row(filter, rows).safety, .review)
+            XCTAssertNotNil(try row(filter, rows).warning)
+        }
         XCTAssertTrue(model.selectedRows.isEmpty)
-        XCTAssertFalse(model.visibleSections.contains { $0.id == "conversations" })
+        XCTAssertTrue(model.visibleSections.contains { $0.id == "conversations" })
         model.toggleAllSelection()
-        XCTAssertTrue(model.selectedRows.isEmpty)
+        XCTAssertEqual(model.selectedRows, [oldRow])
+        model.toggleAllSelection()
         model.filter = .all
         XCTAssertTrue(model.canSelect(oldRow))
         model.checkConversation(true)
@@ -169,6 +174,29 @@ final class AgentHistorySourceTests: XCTestCase {
         let rows = source.discover(context())
         XCTAssertEqual(try row(.allExceptOpen, rows).paths, [fixture.home + "/" + transcript(closed)])
         XCTAssertTrue(try row(.archivedOnly, rows).paths.isEmpty)
+    }
+
+    func testActivityWithin24HoursIsExcludedFromEveryFilter() throws {
+        let claudeMessage = uuid(), claudeDesktop = uuid(), claudeOlder = uuid()
+        try write(transcript(claudeMessage), message(0.9))
+        try archived(claudeMessage, value: true)
+        try write(transcript(claudeDesktop), message(45))
+        try archived(claudeDesktop, value: true, activityDays: 0.9)
+        let claudePath = try write(transcript(claudeOlder), message(1))
+        try archived(claudeOlder, value: true)
+
+        let codexMessage = uuid(), codexIndex = uuid(), codexOlder = uuid()
+        let recentMessage = try write(".codex/sessions/rollout-" + codexMessage + ".jsonl", rollout(codexMessage, days: 0.9))
+        let recentIndex = try write(".codex/sessions/rollout-" + codexIndex + ".jsonl", rollout(codexIndex, days: 45))
+        let codexPath = try write(".codex/sessions/rollout-" + codexOlder + ".jsonl", rollout(codexOlder, days: 1))
+        try index([(codexMessage, recentMessage, 45, true), (codexIndex, recentIndex, 0.9, true),
+                   (codexOlder, codexPath, 45, true)])
+
+        let rows = source.discover(context())
+        for filter in AgentConversationFilter.allCases {
+            XCTAssertEqual(try row(filter, rows).paths, filter.isSafe ? [] : [claudePath])
+            XCTAssertEqual(try codexRow(filter, rows).paths, filter.isSafe ? [] : [codexPath])
+        }
     }
 
     func testMemorySettingsSymlinksAndForeignStoresStayOutsideSelections() throws {
@@ -254,6 +282,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dbPath)), original)
         let mixed = try codexRow(.olderThan30Days, rows)
         XCTAssertEqual(mixed.paths, [oldPath])
+        XCTAssertEqual(mixed.safety, .safe)
         XCTAssertFalse(mixed.isRecommended)
         XCTAssertNotNil(mixed.warning)
         XCTAssertEqual(try row(.olderThan30Days, rows).paths, [claudePath])
@@ -325,12 +354,15 @@ final class AgentHistorySourceTests: XCTestCase {
     func testCompressedRolloutUsesLastMessageEvenWhenIndexIsOlder() throws {
         let id = uuid()
         let file = ".codex/archived_sessions/rollout-" + id + ".jsonl.zst"
-        let body = Data((rollout(id, days: 10) + "{\"type\":\"event_msg\",\"timestamp\":\"\(stamp(1))\",\"payload\":{\"type\":\"token_count\"}}\n").utf8)
-        let header = body.count << 3 | 1
-        var frame = Data([0x28, 0xb5, 0x2f, 0xfd, 0, 0x38, UInt8(truncatingIfNeeded: header), UInt8(header >> 8), 0])
-        frame.append(body)
-        try fixture.write(frame, at: file)
-        try fixture.date(file, fixture.now.addingTimeInterval(-50 * day))
+        func writeCompressedRollout(days: Double) throws {
+            let body = Data((rollout(id, days: days) + "{\"type\":\"event_msg\",\"timestamp\":\"\(stamp(1))\",\"payload\":{\"type\":\"token_count\"}}\n").utf8)
+            let header = body.count << 3 | 1
+            var frame = Data([0x28, 0xb5, 0x2f, 0xfd, 0, 0x38, UInt8(truncatingIfNeeded: header), UInt8(header >> 8), 0])
+            frame.append(body)
+            try fixture.write(frame, at: file)
+            try fixture.date(file, fixture.now.addingTimeInterval(-50 * day))
+        }
+        try writeCompressedRollout(days: 10)
         let path = fixture.home + "/" + file
         try index([(id, String(path.dropLast(4)), 85, true)])
         let rows = source.discover(context())
@@ -339,19 +371,20 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(try codexRow(.archivedOnly, rows).conversationPermanentBytes, try allocated(path))
         var progressive = context()
         progressive.deferChecks = true
-        let projected = source.discover(progressive)
-        let provisional = try codexRow(.olderThan30Days, projected)
-        XCTAssertEqual(provisional.estimate?.kind, .upTo)
-        XCTAssertFalse(source.perform(provisional, progressive).done)
-        XCTAssertTrue(tools.deletes.isEmpty, "The latest compressed message overrides the index at execution")
+        let progressiveRows = source.discover(progressive)
+        XCTAssertEqual(progressiveRows, rows)
         let selection = try codexRow(.allExceptOpen, rows)
         let lock = try write(".codex/thread-writer-locks/" + id + ".lock", "")
         XCTAssertFalse(source.perform(selection, context()).done)
         XCTAssertTrue(tools.deletes.isEmpty)
         try FileManager.default.removeItem(atPath: lock)
         tools.deletePaths[id] = path
-        XCTAssertTrue(source.perform(try codexRow(.olderThan7Days, projected), progressive).done)
+        XCTAssertTrue(source.perform(try codexRow(.olderThan7Days, progressiveRows), progressive).done)
         XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", id]])
+        try writeCompressedRollout(days: 0.9)
+        XCTAssertTrue(source.discover(progressive).allSatisfy { $0.paths.isEmpty })
+        XCTAssertFalse(source.perform(selection, context()).done)
+        XCTAssertEqual(tools.deletes.count, 1)
     }
 
     func testClaudeUsesMostRecentSubagentAndDesktopActivityAndRechecksAtExecution() throws {

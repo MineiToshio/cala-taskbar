@@ -98,7 +98,8 @@ final class CleanupTests: XCTestCase {
     private func offer(_ id: String, source: CleanupSourceID, warning: String? = nil,
                        filter: AgentConversationFilter? = nil, trash: Bool = false) -> CleanupRow {
         CleanupRow(id: id, source: source, title: id, detail: "", warning: warning,
-                   safety: warning == nil ? .safe : .review, recognized: true, autoMarkable: warning == nil,
+                   safety: (filter?.isSafe ?? (warning == nil)) ? .safe : .review,
+                   recognized: true, autoMarkable: filter == nil && warning == nil,
                    conversationFilter: filter, estimate: .init(bytes: 200_000_000, kind: .exact),
                    operation: trash ? .moveToTrash(["/fixture/" + id]) : .commands([]))
     }
@@ -601,8 +602,8 @@ final class CleanupTests: XCTestCase {
         let images = offer("docker:images", source: .docker, warning: "Permanent")
         let buildCache = offer("docker:buildCache", source: .docker)
         let review = offer("projects:review", source: .projects, warning: "Review the folder", trash: true)
-        let codex = offer("agentHistory:codex:olderThan30Days", source: .agentHistory, warning: "Permanent",
-                          filter: .olderThan30Days)
+        let codex = offer("agentHistory:codex:archivedOnly", source: .agentHistory, warning: "Permanent",
+                          filter: .archivedOnly)
         let containers = offer("docker:containers", source: .docker, warning: "May hold data")
         let volumes = offer("docker:volumes", source: .docker, warning: "May hold data")
         model.rows = [safe, go, buildCache, images, containers, volumes, codex, review]
@@ -622,6 +623,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(model.expansion.contains("programming"))
 
         model.filter = .all
+        model.chooseConversation(.archivedOnly)
         XCTAssertEqual(model.visibleSections.map(\.id), ["conversations", "programming"])
         let conversations = try XCTUnwrap(model.visibleSections.first)
         XCTAssertFalse(model.canToggle(conversations), "The section checkbox is disabled when only Codex is available")
@@ -879,13 +881,25 @@ final class CleanupTests: XCTestCase {
         let claude = offer("agentHistory:claude:olderThan30Days", source: .agentHistory, filter: .olderThan30Days, trash: true)
         let codex = offer("agentHistory:codex:olderThan30Days", source: .agentHistory, warning: "Permanent", filter: .olderThan30Days)
         let recent = offer("agentHistory:codex:olderThan7Days", source: .agentHistory, warning: "Permanent", filter: .olderThan7Days)
-        model.filter = .all
-        model.rows = [claude, codex, recent]
+        let archived = offer("agentHistory:claude:archivedOnly", source: .agentHistory, warning: "Review", filter: .archivedOnly, trash: true)
+        model.rows = [claude, codex, recent, archived]
         model.restoreChoices()
+        XCTAssertEqual(model.filter, .safe)
+        XCTAssertEqual(model.conversationFilter, .olderThan30Days)
+        XCTAssertEqual(model.availableConversationFilters, [.olderThan30Days, .olderThan7Days])
+        model.chooseConversation(.archivedOnly)
+        model.chooseConversation(.allExceptOpen)
+        XCTAssertEqual(model.conversationFilter, .olderThan30Days)
         let conversations = try XCTUnwrap(model.visibleSections.first)
         XCTAssertTrue(conversations.showsAgePicker)
         XCTAssertEqual(conversations.children.map(\.title), ["Claude Code", "Codex"])
-        XCTAssertFalse(model.selected.contains(codex.id))
+        XCTAssertTrue(model.selected.isEmpty)
+        model.toggleSelection(conversations)
+        XCTAssertEqual(model.selected, [claude.id])
+        model.toggleSelection(conversations)
+        model.toggleAllSelection()
+        XCTAssertEqual(model.selected, [claude.id])
+        model.toggleAllSelection()
         model.setSelected(codex.id, true)
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
         XCTAssertEqual(confirmation.warnedItems.map(\.title), ["Codex"])
@@ -894,12 +908,24 @@ final class CleanupTests: XCTestCase {
         model.chooseConversation(.olderThan7Days)
         XCTAssertEqual(model.conversationOffers.map(\.id), [recent.id])
         XCTAssertTrue(model.selectedRows.isEmpty)
+        model.filter = .all
+        XCTAssertEqual(model.availableConversationFilters, AgentConversationFilter.allCases)
         model.chooseConversation(.archivedOnly)
+        XCTAssertEqual(model.conversationOffers.map(\.id), [archived.id])
+        model.setSelected(archived.id, true)
+        XCTAssertEqual(model.selected, [archived.id])
+        model.filter = .safe
+        model.restoreChoices()
+        XCTAssertEqual(model.conversationFilter, .olderThan30Days)
+        XCTAssertEqual(model.conversationOffers.map(\.id), [claude.id, codex.id])
+        XCTAssertTrue(model.selected.isEmpty)
+        model.filter = .all
+        model.chooseConversation(.archivedOnly)
+        XCTAssertTrue(model.selected.isEmpty)
+        model.chooseConversation(.allExceptOpen)
         let emptyAge = try XCTUnwrap(model.visibleSections.first)
         XCTAssertTrue(emptyAge.showsAgePicker, "An empty age can still switch to another one")
         XCTAssertFalse(model.canToggle(emptyAge), "The empty age has a disabled checkbox")
-        model.filter = .safe
-        XCTAssertTrue(model.visibleSections.isEmpty)
         model.rows = []
         model.restoreChoices()
         XCTAssertTrue(model.visibleSections.isEmpty)
@@ -1283,6 +1309,7 @@ final class CleanupTests: XCTestCase {
         model.restoreChoices()
         XCTAssertNil(model.actions[path])
         model.setAction(path, .delete)
+        model.filter = .all
         model.chooseConversation(.allExceptOpen)
         XCTAssertTrue(model.beginWindowSession())
         XCTAssertFalse(model.beginWindowSession())

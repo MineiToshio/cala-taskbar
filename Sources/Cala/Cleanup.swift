@@ -647,6 +647,7 @@ enum CleanupItem {
         switch self {
         case .offer(let row):
             guard row.canOfferCleanup else { return false }
+            if let age = row.conversationFilter { return filter == .all || age.isSafe }
             return filter == .all || (row.safety == .safe && row.recognized && row.warning == nil
                 && !row.verificationFailed && !row.requiresIndividualSelection)
         case .worktree(let row):
@@ -692,7 +693,7 @@ struct CleanupNode: Identifiable {
             node.badge = nil
             node.date = nil
         }
-        return node.canExpand || !node.groupedItems.isEmpty || (filter == .all && hasOtherAges) ? node : nil
+        return node.canExpand || !node.groupedItems.isEmpty || hasOtherAges ? node : nil
     }
 
     func suppressingDefaults(in unchecked: Set<String>) -> [String] {
@@ -942,6 +943,7 @@ final class CleanupModel: ObservableObject {
     @Published var filter: CleanupFilter = .safe {
         didSet {
             guard oldValue != filter, filter == .safe else { return }
+            if !conversationFilter.isSafe { conversationFilter = .olderThan30Days }
             let visible = Set(visibleSections.flatMap(\.items).map(\.id))
             actions = actions.filter { visible.contains($0.key) }
             selected.formIntersection(visible)
@@ -1063,8 +1065,12 @@ final class CleanupModel: ObservableObject {
         windowOffers.filter { $0.conversationFilter == conversationFilter && CleanupItem.offer($0).visible(in: filter) }
     }
 
+    var availableConversationFilters: [AgentConversationFilter] {
+        AgentConversationFilter.allCases.filter { filter == .all || $0.isSafe }
+    }
+
     func chooseConversation(_ filter: AgentConversationFilter) {
-        guard filter != conversationFilter else { return }
+        guard filter != conversationFilter, availableConversationFilters.contains(filter) else { return }
         let keepClaude = conversationOffers.contains { !$0.hasPermanentItems && selected.contains($0.id) }
         for row in conversationOffers {
             sourceChoices.removeValue(forKey: row.id)
@@ -1137,7 +1143,7 @@ final class CleanupModel: ObservableObject {
     }
 
     private var checkAllItems: [CleanupItem] {
-        visibleSections.flatMap(\.items).filter { $0.visible(in: .safe) }
+        visibleSections.flatMap(\.items).filter { $0.allowsGroupSelection && $0.visible(in: .safe) }
     }
 
     var canToggleAll: Bool { hasSelectionIntent || !checkAllItems.isEmpty }
@@ -1851,13 +1857,14 @@ extension CleanupModel {
                        "Las copias de trabajo van completas a la Papelera."),
             children: projects.keys.sorted().compactMap { path in projects[path].map { worktreeProject(path, $0) } })
 
-        let histories = offers.filter { $0.conversationFilter != nil }
+        let histories = offers.filter { $0.conversationFilter != nil && CleanupItem.offer($0).visible(in: filter) }
         let current = histories.filter { $0.conversationFilter == conversationFilter }
             .sorted { !$0.isCodexHistory && $1.isCodexHistory }
         let conversations = CleanupNode(id: "conversations", title: CleanupWindowText.conversations, kind: .section,
             subtitle: tx("Claude Code and Codex", "Claude Code y Codex"),
             detail: !current.isEmpty
-                ? tx("Cala keeps open conversations and agent memory.", "Cala conserva las conversaciones abiertas y la memoria de los agentes.")
+                ? tx("Cala keeps open conversations, conversations active in the last 24 hours, and agent memory.",
+                     "Cala conserva las conversaciones abiertas, las que tuvieron actividad en las últimas 24 horas y la memoria de los agentes.")
                 : tx("There are no conversations for this age and filter.", "No hay conversaciones para esta antigüedad y este filtro."),
             showsAgePicker: true, hasOtherAges: !histories.isEmpty,
             children: current.map(offerNode))
@@ -2419,7 +2426,7 @@ private struct CleanupNodeView: View {
             Picker(tx("Conversation age", "Antigüedad de las conversaciones"), selection: Binding(
                 get: { model.conversationFilter }, set: model.chooseConversation
             )) {
-                ForEach(AgentConversationFilter.allCases, id: \.self) { Text($0.title).tag($0) }
+                ForEach(model.availableConversationFilters, id: \.self) { Text($0.title).tag($0) }
             }
             .labelsHidden()
             .controlSize(.small)

@@ -4,6 +4,8 @@ import Foundation
 enum AgentConversationFilter: String, CaseIterable {
     case olderThan30Days, olderThan7Days, archivedOnly, allExceptOpen
 
+    var isSafe: Bool { self == .olderThan30Days || self == .olderThan7Days }
+
     var title: String {
         switch self {
         case .olderThan30Days: return tx("Older than 30 days", "Más de 30 días")
@@ -14,9 +16,11 @@ enum AgentConversationFilter: String, CaseIterable {
     }
 
     fileprivate func includes(_ item: HistoryItem, now: Date) -> Bool {
+        let age = now.timeIntervalSince(item.activity)
+        guard age >= 86_400 else { return false }
         switch self {
-        case .olderThan30Days: return now.timeIntervalSince(item.activity) > 30 * 86400
-        case .olderThan7Days: return now.timeIntervalSince(item.activity) > 7 * 86400
+        case .olderThan30Days: return age > 30 * 86_400
+        case .olderThan7Days: return age > 7 * 86_400
         case .archivedOnly: return item.archived
         case .allExceptOpen: return true
         }
@@ -33,8 +37,6 @@ fileprivate struct HistoryItem {
     let activity: Date
     let archived: Bool
     var allocated: [String: Int64] = [:]
-    // The same pinned offer, projected without decoding compressed message bodies.
-    var projected: CleanupRow? = nil
 }
 
 struct AgentHistorySource: CleanupSource {
@@ -100,20 +102,17 @@ struct AgentHistorySource: CleanupSource {
                     return []
                 }
                 let bytes = selected.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
-                let provisional = selected.contains { $0.estimate?.kind == .upTo }
-                let permanent = provisional
-                    ? tx("Deleted permanently. Cala will verify compressed conversations and skip any that don’t match the age you chose.",
-                         "Se borran para siempre. Cala verificará las conversaciones comprimidas y omitirá las que no cumplan la antigüedad elegida.")
-                    : tx("Deleted permanently", "Se borran para siempre")
+                let permanent = tx("Deleted permanently", "Se borran para siempre")
+                let warning = tx("Review these conversations before moving them to the Trash.",
+                                 "Revisa estas conversaciones antes de enviarlas a la Papelera.")
                 return CleanupRow(id: "agentHistory:" + (codex ? "codex:" : "claude:") + filter.rawValue,
                                   source: id, title: codex ? "Codex" : "Claude Code",
                                   detail: codex ? permanent : tx("Moved to Trash", "Van a la Papelera"),
-                                  warning: codex ? permanent : tx("Review these conversations before moving them to the Trash.",
-                                                                  "Revisa estas conversaciones antes de enviarlas a la Papelera."),
+                                  warning: codex ? permanent : filter.isSafe ? nil : warning,
                                   paths: paths,
-                                  safety: selected.isEmpty ? .showOnly : .review,
+                                  safety: selected.isEmpty ? .showOnly : filter.isSafe ? .safe : .review,
                                   recognized: true, autoMarkable: false, conversationFilter: filter,
-                                  estimate: .init(bytes: bytes, kind: provisional ? .upTo : .exact),
+                                  estimate: .init(bytes: bytes, kind: .exact),
                                   operation: selected.isEmpty ? .none : codex ? .commands(commands) : .moveToTrash(paths),
                                   conversationItems: selected)
             }
@@ -156,7 +155,7 @@ struct AgentHistorySource: CleanupSource {
                 actionContext = checked
             }
             guard let fresh = store.recheck(item), filter.includes(fresh, now: ctx.now),
-                  fresh.row == item || fresh.projected == item else { skipped += 1; continue }
+                  fresh.row == item else { skipped += 1; continue }
             switch fresh.row.operation {
             case let .moveToTrash(paths):
                 let issues = CleanupFS.moveToTrash(paths, context: actionContext)
@@ -264,7 +263,7 @@ private final class HistoryStore {
         func add(_ ids: ArraySlice<String>, using threads: [String: [ThreadState]]) {
             for id in ids {
                 guard !ctx.isCancelled() else { return }
-                if let item = codexItem(id, threads: threads[id], files: files, tool: tool, locks: locks, deferCompressed: ctx.deferChecks) {
+                if let item = codexItem(id, threads: threads[id], files: files, tool: tool, locks: locks) {
                     result.append(item)
                 }
             }
@@ -702,13 +701,11 @@ private final class HistoryStore {
     }
 
     private func codexItem(_ id: String, threads: [ThreadState]?, files: [String: [String]], tool: String,
-                           locks cachedLocks: Set<String>? = nil, deferCompressed: Bool = false) -> HistoryItem? {
+                           locks cachedLocks: Set<String>? = nil) -> HistoryItem? {
         guard let codex, let threads, let root = threads.first(where: { $0.id == id }) else { return nil }
         let activeIDs = [ctx.environment.variables["CODEX_THREAD_ID"], ProcessInfo.processInfo.environment["CODEX_THREAD_ID"]]
             .compactMap { $0?.lowercased() }
         var activity = Date.distantPast
-        var lowerBound = Date.distantPast
-        var compressed = false
         var identities: [String: CleanupFS.Identity] = [:]
         var allocated: [String: Int64] = [:]
         for thread in threads {
@@ -718,17 +715,9 @@ private final class HistoryStore {
                   path == indexed || (indexed.hasSuffix(".jsonl") && path == indexed + ".zst"),
                   identities[path] == nil, !activeIDs.contains(thread.id),
                   thread.updated_at.isFinite, thread.updated_at > 0, let info = eligibleFile(path), info.st_nlink == 1 else { return nil }
-            lowerBound = max(lowerBound, Date(timeIntervalSince1970: thread.updated_at))
-            let zipped = path.hasSuffix(".zst")
-            compressed = compressed || zipped
-            // A zstd stream has no seekable tail. Discovery can bound the offer by the
-            // index, never authorize deletion. recheck always reads every family member.
-            if !zipped || !deferCompressed {
-                guard let transcript = transcriptActivity(path, codexID: thread.id) else { return nil }
-                activity = max(activity, transcript)
-                if !zipped { lowerBound = max(lowerBound, transcript) }
-            }
-            activity = max(activity, lowerBound)
+            // The index can lag behind the transcript, including for compressed rollouts.
+            guard let transcript = transcriptActivity(path, codexID: thread.id) else { return nil }
+            activity = max(activity, transcript, Date(timeIntervalSince1970: thread.updated_at))
             guard CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
             identities[path] = CleanupFS.Identity(info)
             allocated[path] = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
@@ -746,13 +735,6 @@ private final class HistoryStore {
         var history = item(id, roots: roots, activity: activity,
                            archived: path.hasPrefix(codex + "/archived_sessions/") || root.archived == 1,
                            bytes: allocated.values.reduce(0, +), identities: identities, operation: .commands([command]))
-        if compressed {
-            var projected = history.row
-            projected.lastUsed = lowerBound
-            projected.estimate?.kind = .upTo
-            if deferCompressed { history = HistoryItem(row: projected, activity: lowerBound, archived: history.archived) }
-            else { history.projected = projected }
-        }
         history.allocated = allocated
         return history
     }
