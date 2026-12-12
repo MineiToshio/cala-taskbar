@@ -586,6 +586,53 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(summary.title, "Free up \(diskBytes(summary.freed)) now · \(diskBytes(summary.trashed)) will go to the Trash")
     }
 
+    func testCleanupSizeLabelShowsTotalForNoneAndAllAndLocalizesPartialSelection() throws {
+        var first = offer("browsers:first", source: .browsers)
+        first.estimate = .init(bytes: 1_200_000_000, kind: .exact)
+        var second = offer("browsers:second", source: .browsers)
+        second.estimate = .init(bytes: 2_900_000_000, kind: .upTo)
+        let items = [first, second].map(CleanupItem.offer)
+        let total = "≈ " + diskBytes(4_100_000_000)
+        let none = try XCTUnwrap(CleanupSizeLabel(items: items) { _ in false })
+        XCTAssertEqual(none.total, total)
+        XCTAssertNil(none.selected)
+        XCTAssertFalse(none.isFullySelected)
+
+        let partial = try XCTUnwrap(CleanupSizeLabel(items: items) { $0.id == first.id })
+        XCTAssertEqual(partial.selected, diskBytes(1_200_000_000))
+        XCTAssertEqual(partial.totalRemainder, "de " + total)
+        XCTAssertEqual(partial.compactTotalRemainder, "/" + total)
+        XCTAssertFalse(partial.isFullySelected)
+        appLanguageOverride = "en"
+        XCTAssertEqual(partial.totalRemainder, "of " + total)
+
+        let all = try XCTUnwrap(CleanupSizeLabel(items: items) { _ in true })
+        XCTAssertEqual(all.total, total)
+        XCTAssertNil(all.selected)
+        XCTAssertTrue(all.isFullySelected)
+    }
+
+    func testCleanupSizeLabelShowsEstimatesAndWaitsForMeasurements() throws {
+        var pending = offer("projects:pending", source: .projects)
+        pending.estimate = nil
+        pending.isMeasuring = true
+        var estimated = offer("projects:estimated", source: .projects)
+        estimated.estimate = .init(bytes: 200_000_000, kind: .reported)
+        XCTAssertNil(CleanupSizeLabel(items: [.offer(pending)]) { _ in true })
+
+        let items = [pending, estimated].map(CleanupItem.offer)
+        let estimate = "≈ " + diskBytes(200_000_000)
+        let knownSelection = try XCTUnwrap(CleanupSizeLabel(items: items) { $0.id == estimated.id })
+        XCTAssertEqual(knownSelection.total, estimate)
+        XCTAssertEqual(knownSelection.selected, estimate)
+        XCTAssertFalse(knownSelection.isFullySelected)
+
+        let pendingSelection = try XCTUnwrap(CleanupSizeLabel(items: items) { $0.id == pending.id })
+        XCTAssertEqual(pendingSelection.total, estimate)
+        XCTAssertNil(pendingSelection.selected)
+        XCTAssertFalse(pendingSelection.isFullySelected)
+    }
+
     func testProjectDisclosureListsSmallAndRecentOffers() throws {
         let model = CleanupModel()
         let projects = [99_000_000, 1_000_000, 4096].enumerated().map { index, bytes in

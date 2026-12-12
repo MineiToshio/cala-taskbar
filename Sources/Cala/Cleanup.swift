@@ -702,6 +702,33 @@ struct CleanupNode: Identifiable {
     }
 }
 
+struct CleanupSizeLabel {
+    let total: String
+    let selected: String?
+    let isFullySelected: Bool
+
+    var totalRemainder: String { tx("of \(total)", "de \(total)") }
+    var compactTotalRemainder: String { "/\(total)" }
+
+    init?(items: [CleanupItem], isSelected: (CleanupItem) -> Bool) {
+        guard let total = Self.size(of: items) else { return nil }
+        let markedItems = items.filter(isSelected)
+        self.total = total
+        isFullySelected = markedItems.count == items.count
+        selected = isFullySelected ? nil : Self.size(of: markedItems)
+    }
+
+    private static func size(of items: [CleanupItem]) -> String? {
+        let measurements = items.compactMap(\.bytes)
+        guard !measurements.isEmpty else { return nil }
+        let approximate = items.contains { item in
+            if case .offer(let row) = item { return row.estimate?.kind != .exact }
+            return item.bytes == nil
+        }
+        return (approximate ? "≈ " : "") + diskBytes(measurements.reduce(0, +))
+    }
+}
+
 struct CleanupExpansion {
     private var bulkExpansion: Bool?
     private var choices: [String: Bool] = [:]
@@ -2428,31 +2455,43 @@ private struct CleanupNodeView: View {
                 .padding(.vertical, 3)
                 .foregroundStyle(warningColor)
                 .background(warningColor.opacity(0.11), in: Capsule())
-        } else if isSection && !node.items.isEmpty {
-            let marked = node.items.filter(model.isSelected).compactMap(\.bytes).reduce(0, +)
-            let size = diskBytes(marked)
-            Text(marked == 0 ? tx("Nothing selected", "Nada marcado") : tx("\(size) selected", "\(size) marcados"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
         }
     }
 
     private var sizeColumn: some View {
-        let measurements = node.items.compactMap(\.bytes)
-        let pending = node.items.contains(where: \.pending)
+        let items = node.items
+        let pending = items.contains(where: \.pending)
+        let isHeader = node.kind != .item || node.item == nil
         return HStack(spacing: 5) {
             if pending { ProgressView().controlSize(.mini).accessibilityLabel(CleanupWindowText.calculating) }
-            if let bytes = measurements.isEmpty ? nil : measurements.reduce(0, +) {
-                let reported = node.items.contains { item in
-                    if case .offer(let row) = item { return row.estimate?.kind != .exact }
-                    return false
+            if let label = CleanupSizeLabel(items: items, isSelected: model.isSelected) {
+                if isHeader, let selected = label.selected {
+                    partialSize(selected, label: label)
+                } else {
+                    Text(label.total)
+                        .foregroundStyle(!isHeader || label.isFullySelected ? Color.primary : Color.secondary)
                 }
-                Text((reported ? "≈ " : "") + diskBytes(bytes)).lineLimit(1)
             }
         }
         .font(.system(size: 12, weight: isSection ? .semibold : .regular).monospacedDigit())
-        .foregroundStyle(Color.primary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+    }
+
+    private func partialSize(_ selected: String, label: CleanupSizeLabel) -> some View {
+        let marked = Text(selected).fontWeight(.semibold).foregroundColor(.primary)
+        let total = Text(label.totalRemainder).foregroundColor(.secondary)
+        let compactTotal = Text(label.compactTotalRemainder).foregroundColor(.secondary)
+        return ViewThatFits(in: .horizontal) {
+            Text("\(marked) \(total)").fixedSize()
+            Text("\(marked)\(compactTotal)").fixedSize()
+            VStack(alignment: .trailing, spacing: 0) {
+                marked
+                total
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(selected) \(label.totalRemainder)")
     }
 }
 
