@@ -38,7 +38,9 @@ struct WorkspaceBrowserController: BrowserAppController {
 
     func reopen(_ url: URL) {
         DispatchQueue.main.async {
-            NSWorkspace.shared.openApplication(at: url, configuration: .init())
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = false
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         }
     }
 }

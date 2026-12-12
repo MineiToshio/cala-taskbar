@@ -892,6 +892,25 @@ struct CleanupResult: Identifiable {
     }
 }
 
+struct CleanupScanReuse {
+    enum Trigger { case reopen, manual, cleanup }
+
+    private var completedAt: Date?
+
+    mutating func shouldStart(_ trigger: Trigger, windowOpen: Bool, busy: Bool, scanning: Bool,
+                              now: Date = Date()) -> Bool {
+        if trigger == .cleanup { completedAt = nil }
+        guard windowOpen, !busy, !scanning else { return false }
+        if trigger == .reopen, let completedAt, now.timeIntervalSince(completedAt) <= 30 * 60 {
+            return false
+        }
+        completedAt = nil
+        return true
+    }
+
+    mutating func finished(at date: Date = Date()) { completedAt = date }
+}
+
 final class CleanupModel: ObservableObject {
     static let shared = CleanupModel()
 
@@ -909,6 +928,7 @@ final class CleanupModel: ObservableObject {
     @Published var working = false
     @Published var message = ""
     @Published var result: CleanupResult?
+    @Published var showRemoval = false
     @Published var showRecovery = false
     @Published var selected = Set<String>() {
         didSet { if selected != oldValue { refreshSelectionSize() } }
@@ -942,7 +962,6 @@ final class CleanupModel: ObservableObject {
     private var selectionRequest = UUID()
     private var previousSelection: [CleanupRow] = []
     private var isWindowOpen = false
-    private var isWindowActive = false
     private var isConfirming = false
     private var observers: [NSObjectProtocol] = []
     private var uncheckedGroups = Set<String>()
@@ -952,13 +971,32 @@ final class CleanupModel: ObservableObject {
     private var sourceChoices: [String: (row: CleanupRow, checked: Bool)] = [:]
     private var worktreeChoices: [String: (identity: WorktreeDirectoryID, warning: String?, checked: Bool)] = [:]
     private let engine: CleanupEngine
+    private var scanReuse = CleanupScanReuse()
+    private var dependencyProjectOrder: [String] = []
+
+    private typealias WorktreeResults = (rows: [WorktreeRow], backups: [CalaBackup], trashed: [WorktreeTrashRecord])
+
+    // Keep the displayed inventory together until the replacement scan has verified it.
+    private struct ScanReplacement {
+        var rows: [CleanupRow] = []
+        var copies: WorktreeResults?
+        var review: CleanupReview?
+    }
+    private var scanReplacement: ScanReplacement?
 
     private let worktreeEngine = CleanupEngine(sources: [WorktreeMeasurementSource()])
+    // A cancelled pass must leave each engine before a new pass can replace its discovery generation.
+    private let offerScanQueue = DispatchQueue(label: "cala.cleanup.offers", qos: .userInitiated)
+    private let worktreeScanQueue = DispatchQueue(label: "cala.cleanup.worktrees", qos: .userInitiated)
 
     var scanning: Bool { scanningWorktrees || scanningRows }
+    var showsScanProgress: Bool { scanReplacement == nil && (scanning || reviewing) }
     var canRescan: Bool { !working && !isConfirming && !scanning && !reviewing }
     var calculating: Bool { scanning || reviewing || discoveringConversations || estimatingSelection }
-    var canRemove: Bool { !working && !isConfirming && pendingMarks.isEmpty && (!worktreePlan.isEmpty || !selectedRows.isEmpty) }
+    var canRemove: Bool {
+        !working && !isConfirming && scanReplacement == nil && pendingMarks.isEmpty
+            && (!worktreePlan.isEmpty || !selectedRows.isEmpty)
+    }
 
     init(selectionEstimator: CleanupSelectionEstimator = .init(), runningApps: [RunningAppInfo] = [],
          scanContext: CleanupContext? = nil) {
@@ -991,24 +1029,17 @@ final class CleanupModel: ObservableObject {
         return DispatchQueue.main.sync(execute: read)
     }
 
-    func focus(_ active: Bool) {
-        isWindowActive = active
-        if active, !isConfirming, result == nil { scan() }
-    }
-
     private func refreshRunning() {
         let apps = Self.currentApps()
-        guard apps != runningApps else { return }
+        guard Set(apps) != Set(runningApps) else { return }
         let affected = rows.filter { $0.appBlockReason(apps) != $0.appBlockReason(runningApps) }
         runningApps = apps
-        guard isWindowOpen, !affected.isEmpty else { return }
+        guard !affected.isEmpty else { return }
         for row in affected where row.source == .browsers {
             sourceChoices.removeValue(forKey: row.id)
             pendingMarks.removeValue(forKey: row.id)
         }
-        selected.subtract(affected.filter { $0.appBlockReason(apps) != nil }.map(\.id))
-        refreshSelectionSize()
-        if isWindowActive && !isConfirming && !working && result == nil { scan() }
+        if !working { restoreChoices() }
     }
 
     func appBlockReason(_ row: CleanupRow) -> String? {
@@ -1208,12 +1239,17 @@ final class CleanupModel: ObservableObject {
         return context
     }
 
-    func scan(force: Bool = false) {
-        guard isWindowOpen, !working, !isConfirming, !scanning || force else { return }
-        cancelScan()
+    func scan(_ trigger: CleanupScanReuse.Trigger) {
+        guard scanReuse.shouldStart(trigger, windowOpen: isWindowOpen, busy: working || isConfirming,
+                                    scanning: scanning || reviewing) else { return }
+        if trigger == .manual { message = "" }
+        if !rows.isEmpty || !worktrees.isEmpty {
+            dependencyProjectOrder = orderedDependencyKeys(dependencyProjects(in: rows))
+            scanReplacement = ScanReplacement()
+        }
+        let keepingResults = scanReplacement != nil
         scanningRows = true
         scanningWorktrees = true
-        pendingMarks.removeAll()
         let token = ModuleCancellation()
         scanToken = token
         let config = ConfigStore.shared.config
@@ -1221,17 +1257,12 @@ final class CleanupModel: ObservableObject {
         let apps = Self.currentApps()
         let ownBundleID = Bundle.main.bundleIdentifier
         runningApps = apps
-        discoveringConversations = true
-        rows = []
-        worktrees = []
-        review = CleanupReview()
+        discoveringConversations = !keepingResults
         progress = CleanupScanProgress()
-        selected = []
-        actions = [:]
         scanReview()
         let engine = self.engine
         let worktreeEngine = self.worktreeEngine
-        DispatchQueue.global(qos: .userInitiated).async {
+        offerScanQueue.async {
             guard !token.isCancelled else { return }
             let disk = DiskInfo.read()
             DispatchQueue.main.async {
@@ -1243,29 +1274,31 @@ final class CleanupModel: ObservableObject {
             DispatchQueue.main.async {
                 if self.scanToken === token { self.scanContext = context }
             }
-            DispatchQueue.global(qos: .userInitiated).async {
+            self.worktreeScanQueue.async {
+                guard !token.isCancelled else { return }
                 let copies = Self.scanRepos(context, engine: worktreeEngine, logURL: WorktreeRemoval.trashLogURL,
                     onProgress: { done, total in
+                        guard !keepingResults else { return }
                         DispatchQueue.main.async {
                             guard self.scanToken === token else { return }
                             self.progress.worktrees = (done, total)
                         }
                     }, onRows: { repo, rows in
+                        guard !keepingResults else { return }
                         DispatchQueue.main.async {
                             guard self.scanToken === token else { return }
-                            self.worktrees = self.worktrees.filter { $0.repoRoot != repo } + rows
+                            let fresh = self.worktrees.filter { $0.repoRoot != repo } + rows
+                            self.worktrees = Self.retainingOrder(self.worktrees, replacingWith: fresh, id: \.id)
                             self.restoreChoices()
                         }
                     })
                 DispatchQueue.main.async {
                     guard self.scanToken === token else { return }
-                    self.worktrees = copies.rows
-                    self.backups = copies.backups
-                    self.trashedCopies = copies.trashed
+                    if self.scanReplacement != nil { self.scanReplacement?.copies = copies }
+                    else { self.publishWorktrees(copies) }
                     self.scanningWorktrees = false
                     self.progress.finish(.worktrees)
-                    self.restoreChoices()
-                    self.prunePendingMarks()
+                    self.finishScanUpdate()
                 }
             }
             engine.scanProgressively(context, include: { row in
@@ -1273,17 +1306,24 @@ final class CleanupModel: ObservableObject {
             }, onBatch: { category, rows in
                 DispatchQueue.main.async {
                     guard self.scanToken === token else { return }
-                    self.rows += rows
-                    self.progress.discovered(category, rows: rows)
-                    if category == .agentHistory { self.discoveringConversations = false }
-                    self.restoreChoices()
+                    if self.scanReplacement != nil { self.scanReplacement?.rows += rows }
+                    else {
+                        self.rows += rows
+                        if category == .agentHistory { self.discoveringConversations = false }
+                        self.restoreChoices()
+                        self.progress.discovered(category, rows: rows)
+                    }
                 }
             }, onRow: { row in
                 DispatchQueue.main.async {
-                    guard self.scanToken === token, let index = self.rows.firstIndex(where: { $0.id == row.id }) else { return }
-                    self.rows[index] = row
-                    self.progress.measured(row.source)
-                    self.restoreChoices()
+                    guard self.scanToken === token else { return }
+                    if let index = self.scanReplacement?.rows.firstIndex(where: { $0.id == row.id }) {
+                        self.scanReplacement?.rows[index] = row
+                    } else if self.scanReplacement == nil, let index = self.rows.firstIndex(where: { $0.id == row.id }) {
+                        self.rows[index] = row
+                        self.restoreChoices()
+                        self.progress.measured(row.source)
+                    }
                 }
             })
             DispatchQueue.main.async {
@@ -1291,56 +1331,87 @@ final class CleanupModel: ObservableObject {
                 self.scanningRows = false
                 self.progress.finishOffers()
                 self.discoveringConversations = false
-                self.rows.removeAll { $0.isMeasuring }
-                self.restoreChoices()
-                self.prunePendingMarks()
+                if self.scanReplacement != nil { self.scanReplacement?.rows.removeAll(where: \.isMeasuring) }
+                else { self.rows.removeAll(where: \.isMeasuring) }
+                self.finishScanUpdate()
             }
         }
     }
 
     func closeWindow() {
         isWindowOpen = false
-        isWindowActive = false
         discardConfirmation()
+        showRemoval = false
+        showRecovery = false
+        result = nil
         cancelScan()
-        selected = []
-        actions = [:]
     }
 
-    private func prunePendingMarks() {
+    static func retainingOrder<Row, ID: Hashable>(_ previous: [Row], replacingWith fresh: [Row],
+                                                   id: (Row) -> ID) -> [Row] {
+        var remaining = Dictionary(fresh.map { (id($0), $0) }, uniquingKeysWith: { _, last in last })
+        return previous.compactMap { remaining.removeValue(forKey: id($0)) }
+            + fresh.compactMap { remaining.removeValue(forKey: id($0)) }
+    }
+
+    private func publishWorktrees(_ copies: WorktreeResults) {
+        worktrees = Self.retainingOrder(worktrees, replacingWith: copies.rows, id: \.id)
+        backups = copies.backups
+        trashedCopies = copies.trashed
+    }
+
+    private func finishScanUpdate() {
+        let replaced = scanReplacement != nil
+        if let replacement = scanReplacement {
+            guard !scanning, !reviewing, let copies = replacement.copies, let review = replacement.review else { return }
+            scanReplacement = nil
+            rows = Self.retainingOrder(rows, replacingWith: replacement.rows, id: \.id)
+            publishWorktrees(copies)
+            self.review = review
+        }
+        restoreChoices(refreshMeasurement: replaced)
         if !scanning { pendingMarks.removeAll() }
+        guard !scanning, !reviewing else { return }
+        dependencyProjectOrder = orderedDependencyKeys(dependencyProjects(in: rows))
+        scanReuse.finished()
+        scanToken = nil
     }
 
-    func cancelScan() {
-        engine.selectionEstimator.cancel()
-        selectionRequest = UUID()
-        estimatingSelection = false
-        previousSelection = []
-        selectionBytes = 0
+    private func cancelScan() {
+        if estimatingSelection {
+            engine.selectionEstimator.cancel()
+            selectionRequest = UUID()
+            estimatingSelection = false
+            previousSelection = []
+            selectionBytes = 0
+        }
         scanToken?.cancel()
         reviewToken?.cancel()
         scanToken = nil
         reviewToken = nil
-        scanContext = nil
+        scanReplacement = nil
         scanningWorktrees = false
         scanningRows = false
         reviewing = false
+        discoveringConversations = false
     }
 
     private func scanReview() {
         let token = ModuleCancellation()
         reviewToken = token
         reviewing = true
-        review.cards = CleanupReview.Place.allCases.map { place in
-            var card = review.cards.first { $0.place == place } ?? .init(place: place)
-            card.updating = true
-            return card
+        if scanReplacement == nil {
+            review.cards = CleanupReview.Place.allCases.map { place in
+                var card = review.cards.first { $0.place == place } ?? .init(place: place)
+                card.updating = true
+                return card
+            }
         }
         DispatchQueue.global(qos: .userInitiated).async {
             guard !token.isCancelled else { return }
             let review = CleanupReview.scan(home: FileManager.default.homeDirectoryForCurrentUser, token: token) { cards in
                 DispatchQueue.main.async {
-                    guard self.reviewToken === token else { return }
+                    guard self.reviewToken === token, self.scanReplacement == nil else { return }
                     for card in cards {
                         if let index = self.review.cards.firstIndex(where: { $0.place == card.place }) {
                             self.review.cards[index] = card
@@ -1350,33 +1421,25 @@ final class CleanupModel: ObservableObject {
             }
             DispatchQueue.main.async {
                 guard self.reviewToken === token else { return }
-                self.review = review
+                if self.scanReplacement != nil { self.scanReplacement?.review = review }
+                else { self.review = review }
                 self.reviewing = false
                 self.progress.finishReview()
                 self.reviewToken = nil
+                self.finishScanUpdate()
             }
         }
     }
 
-    func beginWindowSession() {
+    @discardableResult
+    func beginWindowSession() -> Bool {
+        guard !isWindowOpen else { return false }
         isWindowOpen = true
-        if !working { cancelScan() }
-        sourceChoices.removeAll()
-        uncheckedGroups.removeAll()
-        worktreeChoices.removeAll()
-        pendingMarks.removeAll()
-        suppressDefaults = false
-        filter = .safe
-        expansion = .init()
-        discardConfirmation()
-        conversationFilter = .olderThan30Days
-        selected = []
-        actions = [:]
-        result = nil
-        showRecovery = false
+        refreshSelectionSize()
+        return true
     }
 
-    func restoreChoices() {
+    func restoreChoices(refreshMeasurement: Bool = false) {
         let suppressed = uncheckedGroups.isEmpty ? [] : Set(sections.flatMap { $0.suppressingDefaults(in: uncheckedGroups) })
         actions = Dictionary(worktrees.compactMap { row in
             guard row.canSelectForCleanup, !row.measuringSize, let identity = row.node.identity else { return nil }
@@ -1412,7 +1475,7 @@ final class CleanupModel: ObservableObject {
             }
             return !browserOpen && !suppressDefaults && !suppressed.contains(row.id) && CleanupItem.offer(row).recommended ? row.id : nil
         })
-        refreshSelectionSize()
+        refreshSelectionSize(force: refreshMeasurement)
     }
 
     static func scanRepos(_ ctx: CleanupContext, engine: CleanupEngine, logURL: URL, readOnly: Bool = false,
@@ -1558,9 +1621,9 @@ final class CleanupModel: ObservableObject {
         return total
     }
 
-    private func refreshSelectionSize() {
+    private func refreshSelectionSize(force: Bool = false) {
         let permanent = selectedRows.filter(\.hasPermanentItems)
-        guard permanent != previousSelection else { return }
+        guard force || permanent != previousSelection else { return }
         let selectionOnlyGrew = previousSelection.allSatisfy { permanent.contains($0) }
         previousSelection = permanent
         let exact = permanent.filter { $0.conversationItems == nil && $0.estimate?.kind == .exact && !$0.measureRoots.isEmpty }
@@ -1577,6 +1640,8 @@ final class CleanupModel: ObservableObject {
             engine.selectionEstimator.cancel()
             return
         }
+        // A retained selection belongs to the old discovery generation until the swap.
+        guard scanReplacement == nil else { return }
         engine.selectionEstimator.request(exactRows: exact, additive: additive) { [weak self] in
             guard let self, self.selectionRequest == request else { return }
             self.selectionBytes = $0
@@ -1584,19 +1649,19 @@ final class CleanupModel: ObservableObject {
         }
     }
 
-    func addFolder() {
+    func addFolder(to window: NSWindow) {
         guard !working else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.prompt = tx("Search", "Buscar")
-        isConfirming = true
-        let answer = panel.runModal()
-        isConfirming = false
-        guard answer == .OK, let path = panel.url?.standardizedFileURL.path else { return }
-        let store = ConfigStore.shared
-        if !store.config.cleanupProjectFolders.contains(path) { store.config.cleanupProjectFolders.append(path) }
-        scan(force: true)
+        panel.prompt = tx("Add Folder", "Añadir carpeta")
+        panel.beginSheetModal(for: window) { answer in
+            guard answer == .OK, let path = panel.url?.standardizedFileURL.path else { return }
+            let store = ConfigStore.shared
+            if !store.config.cleanupProjectFolders.contains(path) { store.config.cleanupProjectFolders.append(path) }
+            self.message = tx("Choose Scan again to look for projects in this folder.",
+                              "Pulsa «Volver a analizar» para buscar proyectos en esta carpeta.")
+        }
     }
 
     func restore(_ backup: CalaBackup) {
@@ -1626,7 +1691,10 @@ final class CleanupModel: ObservableObject {
                 self.message = problem == nil
                     ? tx("Worktree returned to its original folder.", "Worktree devuelto a su carpeta original.")
                     : tx("Cala could not put the worktree back.", "Cala no pudo devolver el worktree a su carpeta original.")
-                self.scan(force: true)
+                if problem == nil {
+                    self.trashedCopies.removeAll { $0.path == record.path }
+                    self.scanReplacement?.copies?.trashed.removeAll { $0.path == record.path }
+                }
             }
         }
     }
@@ -1643,6 +1711,7 @@ final class CleanupModel: ObservableObject {
         guard canRemove else { return nil }
         let plan = worktreePlan, offers = selectedRows, total = summary, apps = runningApps
         guard offers.isEmpty || scanContext != nil else { return nil }
+        result = nil
         let details = CleanupConfirmation(offers: offers, worktrees: plan.trash, total: total, apps: apps)
         approvedRemoval = Removal(plan: plan, offers: offers, context: scanContext,
                                   approvedBrowserIDs: details.approvedBrowserIDs)
@@ -1739,8 +1808,8 @@ final class CleanupModel: ObservableObject {
                 disk.invalidateMeasurements()
                 if self.isWindowOpen {
                     disk.refresh(extra: ConfigStore.shared.config.diskFolders)
-                    self.scan(force: true)
                 }
+                self.scan(.cleanup)
             }
         }
     }
@@ -1750,7 +1819,7 @@ extension CleanupModel {
     var visibleSections: [CleanupNode] {
         sections.compactMap { section in
             if let visible = section.filtered(filter) { return visible }
-            guard scanning && progress.loading(section.id) else { return nil }
+            guard showsScanProgress && scanning && progress.loading(section.id) else { return nil }
             return CleanupNode(id: section.id, title: section.title, kind: .section)
         }
     }
@@ -1793,20 +1862,9 @@ extension CleanupModel {
             showsAgePicker: true, hasOtherAges: !histories.isEmpty,
             children: current.map(offerNode))
 
-        let dependencies = offers.filter { $0.source == .projects }
-        let dependencyProjects = Dictionary(grouping: dependencies) { $0.revealPath ?? $0.projectName ?? $0.id }
-        let projectNodes = dependencyProjects.keys.sorted().compactMap { key in
-            dependencyProjects[key].map { dependencyProject(key, $0) }
-        }.sorted {
-            let left = $0.items.compactMap { item -> Date? in
-                if case .offer(let row) = item { return row.lastUsed }
-                return nil
-            }.max() ?? .distantFuture
-            let right = $1.items.compactMap { item -> Date? in
-                if case .offer(let row) = item { return row.lastUsed }
-                return nil
-            }.max() ?? .distantFuture
-            return left == right ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : left < right
+        let projectsByKey = dependencyProjects(in: offers)
+        let projectNodes = orderedDependencyKeys(projectsByKey).compactMap { key in
+            projectsByKey[key].map { dependencyProject(key, $0) }
         }
         let dependencyGroup = CleanupNode(id: "dependencies", title: CleanupWindowText.dependencies, kind: .group,
             subtitle: "node_modules, .next, .venv, .build…", children: projectNodes)
@@ -1824,6 +1882,22 @@ extension CleanupModel {
             children: [dependencyGroup, toolGroup, xcodeGroup].filter(\.canExpand)
                 + offers.filter(\.isGoCache).map(offerNode) + [dockerGroup].filter(\.canExpand))
         return [temporary, copies, conversations, programming]
+    }
+
+    private func dependencyProjects(in offers: [CleanupRow]) -> [String: [CleanupRow]] {
+        Dictionary(grouping: offers.filter { $0.source == .projects }) { $0.revealPath ?? $0.projectName ?? $0.id }
+    }
+
+    private func orderedDependencyKeys(_ projects: [String: [CleanupRow]]) -> [String] {
+        let sorted = projects.map { key, rows in
+            (key: key, lastUsed: rows.compactMap(\.lastUsed).max() ?? .distantFuture,
+             title: rows.first.map { $0.projectName ?? $0.title } ?? key)
+        }.sorted {
+            if $0.lastUsed != $1.lastUsed { return $0.lastUsed < $1.lastUsed }
+            let comparison = $0.title.localizedStandardCompare($1.title)
+            return comparison == .orderedSame ? $0.key < $1.key : comparison == .orderedAscending
+        }
+        return Self.retainingOrder(dependencyProjectOrder, replacingWith: sorted.map(\.key), id: { $0 })
     }
 
     private func offerNode(_ row: CleanupRow) -> CleanupNode {
@@ -2106,36 +2180,50 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
     func addMenuItems(to menu: NSMenu) {
+        menu.addItem(BlockItem(CleanupText.title.text() + "…") { self.show() })
         menu.addItem(BlockItem(CleanupWindowText.searchProjects) {
             self.show()
-            CleanupModel.shared.addFolder()
+            if let window = self.window, window.attachedSheet == nil {
+                CleanupModel.shared.addFolder(to: window)
+            }
         })
         menu.addItem(BlockItem(CleanupWindowText.recoverWorktree) {
             self.show()
-            CleanupModel.shared.showRecovery = true
+            if self.window?.attachedSheet == nil { CleanupModel.shared.showRecovery = true }
         })
     }
 
     func show() {
-        if window?.isVisible != true { CleanupModel.shared.beginWindowSession() }
+        let model = CleanupModel.shared
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 760),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
                              backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false
             w.delegate = self
-            w.contentView = NSHostingView(rootView: CleanupView(model: CleanupModel.shared))
+            let host = NSHostingView(rootView: CleanupView(model: model))
+            // The document window sets its size independently of the changing scan content.
+            host.sizingOptions = []
+            w.contentView = host
             w.contentMinSize = NSSize(width: 710, height: 460)
             w.center()
             window = w
         }
-        window?.title = CleanupText.title.text()
+        guard let window else { return }
+        window.title = CleanupText.title.text()
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
+        if model.beginWindowSession() { model.scan(.reopen) }
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { CleanupModel.shared.focus(true) }
-    func windowDidResignKey(_ notification: Notification) { CleanupModel.shared.focus(false) }
+    func handleApplicationReopen() -> Bool {
+        guard let window, window.isMiniaturized || window.isMainWindow || window.attachedSheet?.isKeyWindow == true else {
+            return false
+        }
+        show()
+        return true
+    }
 
     func windowWillClose(_ notification: Notification) {
         CleanupModel.shared.closeWindow()
@@ -2375,7 +2463,6 @@ private struct CleanupNodeView: View {
 
 struct CleanupView: View {
     @ObservedObject var model: CleanupModel
-    @State private var showRemoval = false
 
     var body: some View {
         let sections = model.visibleSections
@@ -2387,7 +2474,7 @@ struct CleanupView: View {
                     ForEach(sections) { section in
                         VStack(spacing: 0) {
                             CleanupNodeView(node: section, depth: 0, model: model)
-                            if model.scanning && model.progress.loading(section.id) {
+                            if model.showsScanProgress && model.scanning && model.progress.loading(section.id) {
                                 CleanupSkeleton()
                             }
                         }
@@ -2409,7 +2496,7 @@ struct CleanupView: View {
             footer
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .sheet(isPresented: $showRemoval, onDismiss: {
+        .sheet(isPresented: $model.showRemoval, onDismiss: {
             model.discardConfirmation()
             model.result = nil
         }) {
@@ -2420,12 +2507,12 @@ struct CleanupView: View {
                     ProgressView(tx("Verifying project folders…", "Verificando carpetas de proyectos…"))
                     Button(CleanupWindowText.cancel) {
                         model.discardConfirmation()
-                        showRemoval = false
+                        model.showRemoval = false
                     }.keyboardShortcut(.cancelAction)
                 }.padding(24).frame(width: 480)
             } else if let confirmation = model.confirmation {
                 CleanupConfirmationView(confirmation: confirmation) {
-                    showRemoval = false
+                    model.showRemoval = false
                     model.discardConfirmation()
                 } confirm: {
                     model.performRemoval()
@@ -2441,7 +2528,7 @@ struct CleanupView: View {
             }
         }
         .onChange(of: model.preparingConfirmation) { _, preparing in
-            if !preparing && model.confirmation == nil && !model.working { showRemoval = false }
+            if !preparing && model.confirmation == nil && !model.working { model.showRemoval = false }
         }
         .sheet(isPresented: $model.showRecovery) { recovery }
     }
@@ -2465,7 +2552,7 @@ struct CleanupView: View {
                 .accessibilityLabel(summary.title)
                 Spacer(minLength: 0)
                 Button {
-                    model.scan(force: true)
+                    model.scan(.manual)
                 } label: {
                     HStack(spacing: 5) {
                         if model.scanning || model.reviewing { sizeProgress() }
@@ -2477,7 +2564,7 @@ struct CleanupView: View {
                 .disabled(!model.canRescan)
                 .padding(.top, 3)
             }
-            if model.scanning || model.reviewing {
+            if model.showsScanProgress {
                 CleanupProgressView(progress: model.progress)
             }
             if let disk = model.disk { diskStatus(disk, summary: summary) }
@@ -2656,7 +2743,7 @@ struct CleanupView: View {
                 }
             }
             Button {
-                showRemoval = model.requestRemoval() != nil
+                model.showRemoval = model.requestRemoval() != nil
             } label: {
                 Text(CleanupWindowText.freeUp).frame(minWidth: 110)
             }
@@ -2679,7 +2766,7 @@ struct CleanupView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: 200)
-            Button(CleanupWindowText.done) { showRemoval = false }
+            Button(CleanupWindowText.done) { model.showRemoval = false }
                 .keyboardShortcut(.defaultAction)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }

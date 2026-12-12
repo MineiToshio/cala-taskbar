@@ -30,8 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var bar: BarController? { registry.bar.controller }
     var tray: TrayModule { registry.tray }
 
-    /// Opening the app again while it is running (Finder, Launchpad, Spotlight) shows the settings.
+    /// Opening Cala again restores its cleanup window when it is the current document.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if CleanupWindowController.shared.handleApplicationReopen() { return false }
         SettingsWindowController.shared.show(); return true
     }
 

@@ -198,7 +198,43 @@ final class CleanupTests: XCTestCase {
         }
     }
 
-    func testClosingWindowCancelsJointMeasurementAndPreventsScan() {
+    func testScanReuseOnReopenAndAfterInterruptedScan() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        var reuse = CleanupScanReuse()
+        XCTAssertTrue(reuse.shouldStart(.reopen, windowOpen: true, busy: false, scanning: false, now: now))
+        XCTAssertFalse(reuse.shouldStart(.reopen, windowOpen: true, busy: false, scanning: true, now: now))
+        // A closed window cancelled the unfinished scan, so reopening can restart it.
+        XCTAssertTrue(reuse.shouldStart(.reopen, windowOpen: true, busy: false, scanning: false, now: now))
+        reuse.finished(at: now)
+        XCTAssertFalse(reuse.shouldStart(.reopen, windowOpen: true, busy: false, scanning: false,
+                                         now: now.addingTimeInterval(30 * 60)))
+        XCTAssertTrue(reuse.shouldStart(.reopen, windowOpen: true, busy: false, scanning: false,
+                                        now: now.addingTimeInterval(30 * 60 + 1)))
+    }
+
+    func testManualAndPostCleanupScansBypassFreshness() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        var reuse = CleanupScanReuse()
+        reuse.finished(at: now)
+        XCTAssertFalse(reuse.shouldStart(.manual, windowOpen: true, busy: true, scanning: false, now: now))
+        XCTAssertTrue(reuse.shouldStart(.manual, windowOpen: true, busy: false, scanning: false, now: now))
+        XCTAssertFalse(reuse.shouldStart(.manual, windowOpen: true, busy: false, scanning: true, now: now))
+        reuse.finished(at: now)
+        XCTAssertTrue(reuse.shouldStart(.cleanup, windowOpen: true, busy: false, scanning: false, now: now))
+        reuse.finished(at: now)
+        XCTAssertFalse(reuse.shouldStart(.cleanup, windowOpen: false, busy: false, scanning: false, now: now))
+        XCTAssertTrue(reuse.shouldStart(.reopen, windowOpen: true, busy: false, scanning: false, now: now))
+    }
+
+    func testRefreshKeepsSurvivingRowOrderAndUsesNewValues() {
+        let previous = [(id: "a", bytes: 10), (id: "b", bytes: 20), (id: "c", bytes: 30)]
+        let fresh = [(id: "d", bytes: 44), (id: "c", bytes: 33), (id: "a", bytes: 11)]
+        let refreshed = CleanupModel.retainingOrder(previous, replacingWith: fresh, id: \.id)
+        XCTAssertEqual(refreshed.map(\.id), ["a", "c", "d"])
+        XCTAssertEqual(refreshed.map(\.bytes), [11, 33, 44])
+    }
+
+    func testClosingWindowCancelsJointMeasurementAndKeepsSelection() {
         let started = expectation(description: "joint measurement started")
         let cancelled = expectation(description: "joint measurement cancelled")
         let estimator = CleanupSelectionEstimator { _ in
@@ -218,11 +254,13 @@ final class CleanupTests: XCTestCase {
         model.restoreChoices()
         wait(for: [started], timeout: 3)
         model.closeWindow()
-        model.scan(force: true)
+        model.scan(.manual)
         wait(for: [cancelled], timeout: 3)
         XCTAssertFalse(model.scanning)
         XCTAssertFalse(model.reviewing)
         XCTAssertEqual(model.selectionBytes, 0)
+        XCTAssertEqual(model.rows.count, 2)
+        XCTAssertEqual(model.selected, Set(model.rows.map(\.id)))
     }
 
     func testCleanupCompletionDoesNotRescanAClosedWindow() throws {
@@ -1227,7 +1265,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(CleanupLargeFiles.fallback(home: home, isCancelled: { true }).isEmpty)
     }
 
-    func testChoicesFollowIdentityAndResetOnNewWindow() throws {
+    func testChoicesFollowIdentityAndPersistOnReopen() throws {
         let sb = try WTSandbox()
         let path = sb.base + "/copy"
         try sb.addWorktree(path, branch: "first")
@@ -1246,11 +1284,14 @@ final class CleanupTests: XCTestCase {
         XCTAssertNil(model.actions[path])
         model.setAction(path, .delete)
         model.chooseConversation(.allExceptOpen)
-        model.beginWindowSession()
+        XCTAssertTrue(model.beginWindowSession())
+        XCTAssertFalse(model.beginWindowSession())
+        model.closeWindow()
+        XCTAssertTrue(model.beginWindowSession())
         model.worktrees = [second]
         model.restoreChoices()
-        XCTAssertNil(model.actions[path])
-        XCTAssertEqual(model.conversationFilter, .olderThan30Days)
+        XCTAssertEqual(model.actions[path], .delete)
+        XCTAssertEqual(model.conversationFilter, .allExceptOpen)
         XCTAssertTrue(model.selected.isEmpty)
     }
 
@@ -1377,6 +1418,7 @@ final class CleanupTests: XCTestCase {
         appLanguageOverride = "en"
         let menu = NSMenu()
         CleanupWindowController.shared.addMenuItems(to: menu)
+        XCTAssertNotNil(menu.item(withTitle: CleanupText.title.text() + "…"))
         let title = CleanupWindowText.searchProjects
         XCTAssertNotNil(menu.item(withTitle: title))
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
