@@ -81,7 +81,7 @@ struct AppCacheSource: CleanupSource {
             row.estimate = .init(bytes: bytes, kind: .upTo)
         }
         if row.appBlockReason(ctx.runningApps) != nil {
-            row.autoMarkable = false
+            // Open browsers are checked for in-use files after they quit.
             return row
         }
         return CacheSourceSupport.checkUsage([row], ctx).first

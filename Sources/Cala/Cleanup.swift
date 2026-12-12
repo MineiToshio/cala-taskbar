@@ -682,7 +682,7 @@ struct CleanupNode: Identifiable {
 
     var items: [CleanupItem] { item.map { [$0] } ?? groupedItems + children.flatMap(\.items) }
     var canExpand: Bool { !children.isEmpty }
-    var groupIDs: [String] { (canExpand ? [id] : []) + children.flatMap(\.groupIDs) }
+    var expandableNodes: [Self] { (canExpand ? [self] : []) + children.flatMap(\.expandableNodes) }
 
     func filtered(_ filter: CleanupFilter) -> Self? {
         if let item { return item.visible(in: filter) ? self : nil }
@@ -703,31 +703,25 @@ struct CleanupNode: Identifiable {
 }
 
 struct CleanupExpansion {
-    private(set) var expanded: Set<String> = ["worktrees"]
-    private var expandNewGroups = false
-    private var exceptions = Set<String>()
+    private var bulkExpansion: Bool?
+    private var choices: [String: Bool] = [:]
 
-    func contains(_ id: String) -> Bool {
-        expandNewGroups ? !exceptions.contains(id) : expanded.contains(id)
+    func isExpanded(_ node: CleanupNode) -> Bool {
+        choices[node.id] ?? bulkExpansion ?? (node.kind == .section)
     }
 
-    mutating func toggle(_ id: String) {
-        if expandNewGroups {
-            if !exceptions.insert(id).inserted { exceptions.remove(id) }
-        } else if !expanded.insert(id).inserted {
-            expanded.remove(id)
-        }
+    mutating func toggle(_ node: CleanupNode) {
+        choices[node.id] = !isExpanded(node)
     }
 
-    func allExpanded(_ groups: [String]) -> Bool {
-        !groups.isEmpty && groups.allSatisfy(contains)
+    func allExpanded(_ nodes: [CleanupNode]) -> Bool {
+        !nodes.isEmpty && nodes.allSatisfy(isExpanded)
     }
 
-    mutating func toggleAll(_ groups: [String]) {
-        guard !groups.isEmpty else { return }
-        expandNewGroups = !allExpanded(groups)
-        expanded.removeAll()
-        exceptions.removeAll()
+    mutating func toggleAll(_ nodes: [CleanupNode]) {
+        guard !nodes.isEmpty else { return }
+        bulkExpansion = !allExpanded(nodes)
+        choices.removeAll()
     }
 }
 
@@ -1034,14 +1028,9 @@ final class CleanupModel: ObservableObject {
     private func refreshRunning() {
         let apps = Self.currentApps()
         guard Set(apps) != Set(runningApps) else { return }
-        let affected = rows.filter { $0.appBlockReason(apps) != $0.appBlockReason(runningApps) }
+        let selectionChanged = rows.contains { $0.appBlockReason(apps) != $0.appBlockReason(runningApps) }
         runningApps = apps
-        guard !affected.isEmpty else { return }
-        for row in affected where row.source == .browsers {
-            sourceChoices.removeValue(forKey: row.id)
-            pendingMarks.removeValue(forKey: row.id)
-        }
-        if !working { restoreChoices() }
+        if selectionChanged && !working { restoreChoices() }
     }
 
     func appBlockReason(_ row: CleanupRow) -> String? {
@@ -1462,7 +1451,6 @@ final class CleanupModel: ObservableObject {
 
         selected = Set(windowOffers.compactMap { row in
             guard !row.isMeasuring, row.conversationFilter == nil || row.conversationFilter == conversationFilter else { return nil }
-            let browserOpen = !row.openBrowserIDs(runningApps).isEmpty
             if let mark = pendingMarks.removeValue(forKey: row.id), case .offer(let approved) = mark.item {
                 guard !mark.bulk || CleanupItem.offer(row).allowsGroupSelection else {
                     sourceChoices.removeValue(forKey: row.id)
@@ -1479,7 +1467,7 @@ final class CleanupModel: ObservableObject {
                choice.row.dependencyFolders == row.dependencyFolders, choice.row.conversationItems == row.conversationItems {
                 return choice.checked ? row.id : nil
             }
-            return !browserOpen && !suppressDefaults && !suppressed.contains(row.id) && CleanupItem.offer(row).recommended ? row.id : nil
+            return !suppressDefaults && !suppressed.contains(row.id) && CleanupItem.offer(row).recommended ? row.id : nil
         })
         refreshSelectionSize(force: refreshMeasurement)
     }
@@ -2303,7 +2291,7 @@ private struct CleanupNodeView: View {
     let depth: Int
     @ObservedObject var model: CleanupModel
 
-    private var expanded: Bool { model.expansion.contains(node.id) }
+    private var expanded: Bool { model.expansion.isExpanded(node) }
     private var titleInset: CGFloat { CGFloat(depth) * 18 }
     private var canExpand: Bool { node.canExpand }
     private var selection: CleanupGroupSelection { model.groupSelection(node) }
@@ -2363,7 +2351,7 @@ private struct CleanupNodeView: View {
     @ViewBuilder private var disclosure: some View {
         if canExpand {
             Button {
-                model.expansion.toggle(node.id)
+                model.expansion.toggle(node)
             } label: {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
@@ -2388,7 +2376,7 @@ private struct CleanupNodeView: View {
     @ViewBuilder private var title: some View {
         if canExpand {
             CleanupTextLink {
-                model.expansion.toggle(node.id)
+                model.expansion.toggle(node)
             } label: { hovering in
                 titleLabel(underlined: hovering).contentShape(Rectangle())
             }
@@ -2481,7 +2469,8 @@ struct CleanupView: View {
                     ForEach(sections) { section in
                         VStack(spacing: 0) {
                             CleanupNodeView(node: section, depth: 0, model: model)
-                            if model.showsScanProgress && model.scanning && model.progress.loading(section.id) {
+                            if model.expansion.isExpanded(section) && model.showsScanProgress && model.scanning
+                                && model.progress.loading(section.id) {
                                 CleanupSkeleton()
                             }
                         }
@@ -2618,7 +2607,7 @@ struct CleanupView: View {
     }
 
     private func toolbar(_ sections: [CleanupNode]) -> some View {
-        let groups = sections.flatMap(\.groupIDs)
+        let groups = sections.flatMap(\.expandableNodes)
         let expanded = model.expansion.allExpanded(groups)
         return HStack(spacing: 12) {
             Picker(tx("Filter cleanup items", "Filtrar elementos para liberar"), selection: $model.filter) {

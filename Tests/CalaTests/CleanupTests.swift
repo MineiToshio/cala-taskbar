@@ -135,13 +135,14 @@ final class CleanupTests: XCTestCase {
         chrome.title = "Chrome"
         chrome.requiresClosedApps = ["com.google.chrome"]
         var secondChrome = offer("browsers:chrome:code:second", source: .browsers)
+        secondChrome.title = chrome.title
         secondChrome.requiresClosedApps = chrome.requiresClosedApps
         var brave = offer("browsers:brave", source: .browsers)
         brave.title = "Brave"
         brave.requiresClosedApps = ["com.brave.Browser"]
         model.rows = [chrome, secondChrome, brave]
         model.restoreChoices()
-        XCTAssertEqual(model.selected, [brave.id])
+        XCTAssertEqual(model.selected, [chrome.id, secondChrome.id, brave.id])
         for filter in CleanupFilter.allCases {
             model.filter = filter
             let section = try XCTUnwrap(model.visibleSections.first)
@@ -149,9 +150,12 @@ final class CleanupTests: XCTestCase {
             XCTAssertTrue(section.items.allSatisfy(model.canSelect))
             XCTAssertEqual(Set(section.children.map(\.title)), ["Chrome", "Brave"])
             let chromeGroup = try XCTUnwrap(section.children.first { $0.items.count == 2 })
+            XCTAssertEqual(chromeGroup.detail, "Cala cerrará Chrome y lo volverá a abrir")
             let pageCategory = try XCTUnwrap(chromeGroup.children.first)
             XCTAssertTrue(model.canToggle(chromeGroup))
-            XCTAssertEqual(model.groupSelection(section), .mixed)
+            XCTAssertEqual(model.groupSelection(section), .on)
+            model.toggleSelection(section)
+            XCTAssertTrue(model.selected.isEmpty)
             model.toggleSelection(section)
             XCTAssertEqual(model.selected, [chrome.id, secondChrome.id, brave.id])
             XCTAssertEqual(model.groupSelection(section), .on)
@@ -167,7 +171,28 @@ final class CleanupTests: XCTestCase {
             XCTAssertEqual(model.filter, filter)
             model.toggleSelection(chromeGroup)
             XCTAssertEqual(model.selected, [brave.id])
+            model.toggleSelection(chromeGroup)
         }
+    }
+
+    func testSafeOpenBrowsersArePreselectedAndListedInConfirmation() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let browsers = [("Chrome", "com.google.chrome"), ("Brave", "com.brave.browser")]
+        let apps = browsers.map { RunningAppInfo(bundleID: $0.1, name: $0.0, executableName: nil) }
+        let model = CleanupModel(runningApps: apps, scanContext: fixture.context())
+        model.rows = browsers.map { name, bundleID in
+            var row = offer("browsers:" + name, source: .browsers, trash: true)
+            row.title = name
+            row.requiresClosedApps = [bundleID]
+            return row
+        }
+        model.restoreChoices()
+        XCTAssertEqual(model.selected, Set(model.rows.map(\.id)))
+        let confirmation = try XCTUnwrap(model.requestRemoval())
+        XCTAssertEqual(confirmation.browserNames, ["Brave", "Chrome"])
+        XCTAssertTrue(confirmation.browserQuitNotice?.contains("Brave, Chrome") == true)
+        XCTAssertEqual(confirmation.defaultFocus, .cancel)
     }
 
     func testPendingBrowserMarksStillRequireCancelAsDefaultWhenBrowserIsOpen() throws {
@@ -595,6 +620,36 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(model.summary.trashed, 2_000_000)
     }
 
+    func testSectionExpansionPersistsAsContentArrivesAndWindowReopens() throws {
+        let model = CleanupModel()
+        XCTAssertTrue(model.beginWindowSession())
+        var programming = CleanupNode(id: "programming", title: "Programming", kind: .section)
+        XCTAssertTrue(model.expansion.isExpanded(programming))
+        model.rows = [offer("xcode:build", source: .xcode)]
+        programming = try XCTUnwrap(model.visibleSections.first)
+        let xcode = try XCTUnwrap(programming.children.first)
+        XCTAssertTrue(model.expansion.isExpanded(programming))
+        XCTAssertFalse(model.expansion.isExpanded(xcode))
+        model.expansion.toggle(programming)
+        model.expansion.toggle(xcode)
+
+        model.closeWindow()
+        XCTAssertTrue(model.beginWindowSession())
+        model.rows.append(offer("browsers:chrome", source: .browsers))
+        let temporary = try XCTUnwrap(model.visibleSections.first)
+        XCTAssertEqual(temporary.id, "temporary")
+        XCTAssertTrue(model.expansion.isExpanded(temporary))
+        XCTAssertFalse(model.expansion.isExpanded(programming))
+        XCTAssertTrue(model.expansion.isExpanded(xcode))
+
+        let groups = model.visibleSections.flatMap(\.expandableNodes)
+        XCTAssertFalse(model.expansion.allExpanded(groups))
+        model.expansion.toggleAll(groups)
+        XCTAssertTrue(model.expansion.allExpanded(groups))
+        model.expansion.toggleAll(groups)
+        XCTAssertTrue(groups.allSatisfy { !model.expansion.isExpanded($0) })
+    }
+
     func testFiltersClearHiddenSelectionsAndBulkActionsRequireIndividualOptIn() throws {
         let model = CleanupModel()
         let safe = offer("xcode:build", source: .xcode)
@@ -614,13 +669,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(programming.children.map(\.id), ["xcode", go.id, "docker"])
         XCTAssertEqual(Set(programming.items.map(\.id)), [safe.id, go.id, buildCache.id])
         XCTAssertTrue(model.visibleSections.flatMap(\.items).allSatisfy(model.canSelect))
-        XCTAssertTrue(model.expansion.contains("worktrees"))
-        XCTAssertFalse(model.expansion.contains("programming"))
-        model.expansion.toggleAll(programming.groupIDs)
-        XCTAssertTrue(model.expansion.allExpanded(programming.groupIDs))
-        model.expansion.toggleAll(programming.groupIDs)
-        XCTAssertFalse(model.expansion.contains("worktrees"))
-        XCTAssertFalse(model.expansion.contains("programming"))
+        XCTAssertTrue(model.expansion.isExpanded(programming))
 
         model.filter = .all
         model.chooseConversation(.archivedOnly)
@@ -1150,7 +1199,7 @@ final class CleanupTests: XCTestCase {
         let section = try XCTUnwrap(model.visibleSections.first { $0.id == "worktrees" })
         let project = try XCTUnwrap(section.children.first)
         XCTAssertEqual(project.children.count, 1)
-        model.expansion.toggle(project.id)
+        model.expansion.toggle(project)
         XCTAssertEqual(model.filter, .safe)
         model.filter = .all
         XCTAssertEqual(Set(model.visibleSections.flatMap(\.items).map(\.id)),

@@ -436,11 +436,11 @@ final class AppCacheSourceTests: XCTestCase {
         var offers: [CleanupRow] = []
         engine.discoverAll(ctx) { offers = $0 }
         XCTAssertEqual(offers.count, 2)
-        XCTAssertTrue(offers.allSatisfy { $0.isSelectable && $0.isRecommended == !open })
+        XCTAssertTrue(offers.allSatisfy { $0.isSelectable && $0.isRecommended })
         let model = CleanupModel(runningApps: browser.apps)
         model.rows = offers
         model.restoreChoices()
-        XCTAssertEqual(model.selectedRows.count, open ? 0 : 2)
+        XCTAssertEqual(model.selectedRows.count, 2)
         XCTAssertTrue(offers.allSatisfy(model.canSelect))
         if open {
             let chrome = try XCTUnwrap(model.visibleSections.first?.children.first)
@@ -449,7 +449,6 @@ final class AppCacheSourceTests: XCTestCase {
             XCTAssertEqual(chrome.children.first?.items.count, 2)
             XCTAssertTrue(chrome.detail?.contains("Chrome") == true)
         }
-        model.toggleSelection(try XCTUnwrap(model.visibleSections.first))
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary, apps: browser.apps)
         XCTAssertEqual(confirmation.browserNames, open ? ["Chrome"] : [])
         if open {
