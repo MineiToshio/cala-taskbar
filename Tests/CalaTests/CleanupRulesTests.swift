@@ -116,8 +116,8 @@ final class CleanupRulesTests: XCTestCase {
                 CleanupText.closeApp("Safari"),
                 CleanupText.toolCacheTitle("npm"),
                 CleanupText.doneMessage(freed: 0, estimated: 2_000_000, trashed: 1),
-                CleanupSummary(freed: 2_000_000, trashed: 0, hasPermanent: true, hasTrash: false).confirmation,
-                CleanupSummary(freed: 0, trashed: 2_000_000, hasPermanent: false, hasTrash: true).confirmation
+                CleanupSummary(freed: 2_000_000, trashed: 0, hasPermanent: true, hasTrash: false).title,
+                CleanupSummary(freed: 0, trashed: 2_000_000, hasPermanent: false, hasTrash: true).title
             ]
     }
 
