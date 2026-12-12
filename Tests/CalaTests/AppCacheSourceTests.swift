@@ -19,6 +19,8 @@ final class AppCacheSourceTests: XCTestCase {
             try fixture.file(base + "/Cache/records.txt"),
             try fixture.file(base + "/Service Worker/CacheStorage/" + chromeEntry, data: chromiumPage()),
             try fixture.file(base + "/Code Cache/" + chromeEntry, data: chromiumPage()),
+            try fixture.file(base + "/GPUCache/" + chromeEntry, data: chromiumPage()),
+            try fixture.file("Library/Caches/Google/Chrome/GrShaderCache/" + chromeEntry, data: chromiumPage()),
             try fixture.file("Library/Application Support/" + chromeProfile + "/Cookies"),
             try fixture.file("Library/Caches/com.example.App/data"),
             try fixture.file("Library/Caches/com.apple.Safari/WebKitCache/" + chromeEntry, data: chromiumPage())
@@ -217,6 +219,50 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: other))
     }
 
+    func testBrowserCategoriesCombineProfilesAndOnlyRemoveChosenCategory() throws {
+        let fixture = try CacheSourceFixture()
+        let profiles = [chromeProfile, "Google/Chrome/Profile 3", "Google/Chrome/Profile 6"]
+        var pages: [String] = [], code: [String] = []
+        for (index, profile) in profiles.enumerated() {
+            pages.append(try cachePage(fixture, profile: profile))
+            let kind = index == 0 ? "js" : "wasm"
+            code.append(try fixture.file("Library/Caches/" + profile + "/Code Cache/" + kind + "/" + chromeEntry,
+                                         data: chromiumPage(key: "_keyhttps://example.test/")))
+        }
+        let ctx = fixture.context()
+        let source = AppCacheSource()
+        let model = CleanupModel()
+        model.rows = source.discover(ctx).map { offer in
+            var row = offer
+            row.estimate = source.measure(offer, ctx)
+            return row
+        }
+        model.restoreChoices()
+
+        let chrome = try XCTUnwrap(model.visibleSections.first?.children.first)
+        XCTAssertEqual(chrome.title, "Chrome")
+        XCTAssertEqual(chrome.children.map(\.title), [tx("Saved web pages", "Páginas web guardadas"), tx("Website code", "Código de sitios web")])
+        XCTAssertTrue(chrome.children.allSatisfy { $0.children.isEmpty && $0.items.count == profiles.count })
+        let pageCategory = chrome.children[0], codeCategory = chrome.children[1]
+        let codeBytes = try code.reduce(Int64(0)) { total, path in
+            total + (try XCTUnwrap(CleanupFS.Identity.read(path))).allocatedBytes
+        }
+        XCTAssertEqual(codeCategory.items.compactMap(\.bytes).reduce(0, +), codeBytes)
+        XCTAssertEqual(model.groupSelection(chrome), .on)
+        XCTAssertEqual(model.selectionCount, 2)
+        model.toggleSelection(pageCategory)
+        XCTAssertEqual(model.groupSelection(chrome), .mixed)
+        XCTAssertEqual(model.groupSelection(codeCategory), .on)
+        XCTAssertEqual(model.selectionCount, 1)
+        XCTAssertEqual(model.selectedRows.count, profiles.count)
+        let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
+        XCTAssertEqual(confirmation.items.map(\.title), ["Chrome · " + codeCategory.title])
+        XCTAssertEqual(confirmation.items.first?.bytes, codeBytes)
+        for row in model.selectedRows { XCTAssertTrue(source.perform(row, ctx).done) }
+        XCTAssertTrue(pages.allSatisfy(FileManager.default.fileExists(atPath:)))
+        XCTAssertFalse(code.contains(where: FileManager.default.fileExists(atPath:)))
+    }
+
     private final class BrowserStub: BrowserAppController {
         let url = URL(fileURLWithPath: "/fixture/Browser.app")
         var apps: [RunningAppInfo] = [.init(bundleID: "com.google.Chrome", name: "Chrome", executableName: nil)]
@@ -308,27 +354,28 @@ final class AppCacheSourceTests: XCTestCase {
         let fixture = try CacheSourceFixture()
         let browser = BrowserStub()
         let running = browser.apps
-        let first = try cachePage(fixture, profile: chromeProfile)
-        let second = try fixture.file("Library/Caches/" + chromeProfile + "/Code Cache/js/" + chromeEntry,
-                                      data: chromiumPage(key: "_keyhttps://example.test/"))
-        let third = try fixture.file("Library/Caches/" + chromeProfile + "/Code Cache/wasm/" + chromeEntry,
-                                     data: chromiumPage(key: "_keyhttps://example.test/"))
+        let page = try cachePage(fixture, profile: chromeProfile)
+        let js = try fixture.file("Library/Caches/" + chromeProfile + "/Code Cache/js/" + chromeEntry,
+                                  data: chromiumPage(key: "_keyhttps://example.test/"))
+        let wasm = try fixture.file("Library/Caches/" + chromeProfile + "/Code Cache/wasm/" + chromeEntry,
+                                    data: chromiumPage(key: "_keyhttps://example.test/"))
         let nextProfile = try cachePage(fixture, profile: "Google/Chrome/Profile 2")
         let ctx = browserContext(fixture, browser) { path in
-            if path.hasSuffix("/js"), !FileManager.default.fileExists(atPath: first) { browser.apps = running }
+            if path.hasSuffix("/wasm"), !FileManager.default.fileExists(atPath: js) { browser.apps = running }
             return []
         }
         let engine = CleanupEngine(sources: [AppCacheSource()])
         var offers: [CleanupRow] = []
         engine.discoverAll(ctx) { offers = $0 }
-        XCTAssertEqual(offers.first?.paths.count, 3)
+        XCTAssertEqual(offers.map { $0.paths.count }, [1, 2, 1])
         let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0)
         let results = engine.performMeasured(offers, ctx, browsers: session)
 
-        XCTAssertEqual(results.map(\.browserIssue), Array(repeating: .init(name: "Chrome", reason: .opened), count: 2))
-        XCTAssertGreaterThan(results.first?.freed ?? 0, 0)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: first))
-        for page in [second, third, nextProfile] { XCTAssertTrue(FileManager.default.fileExists(atPath: page)) }
+        XCTAssertEqual(results.map(\.browserIssue), [nil, .init(name: "Chrome", reason: .opened), .init(name: "Chrome", reason: .opened)])
+        XCTAssertGreaterThan(results[1].freed, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: page))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: js))
+        for path in [wasm, nextProfile] { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
         XCTAssertEqual(browser.requests, 1)
         XCTAssertTrue(browser.reopened.isEmpty)
     }
@@ -396,16 +443,19 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertEqual(model.selectedRows.count, open ? 0 : 2)
         XCTAssertTrue(offers.allSatisfy(model.canSelect))
         if open {
-            XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
-            model.filter = .all
-            let profiles = try XCTUnwrap(model.visibleSections.first?.children.first)
-            XCTAssertEqual(profiles.title, "Chrome")
-            XCTAssertEqual(profiles.children.count, 2)
-            XCTAssertTrue(profiles.children.allSatisfy { $0.detail?.contains("Chrome") == true })
+            let chrome = try XCTUnwrap(model.visibleSections.first?.children.first)
+            XCTAssertEqual(chrome.title, "Chrome")
+            XCTAssertEqual(chrome.children.count, 1)
+            XCTAssertEqual(chrome.children.first?.items.count, 2)
+            XCTAssertTrue(chrome.detail?.contains("Chrome") == true)
         }
-        model.setSelected(offers, true)
+        model.toggleSelection(try XCTUnwrap(model.visibleSections.first))
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary, apps: browser.apps)
         XCTAssertEqual(confirmation.browserNames, open ? ["Chrome"] : [])
+        if open {
+            XCTAssertEqual(confirmation.defaultFocus, .cancel)
+            XCTAssertTrue(confirmation.browserQuitNotice?.hasPrefix(tx("Cala will quit and reopen: Chrome", "Cala cerrará y volverá a abrir: Chrome")) == true)
+        }
         if openedLater { browser.apps = running }
         browser.onQuit = {
             _ = try? fixture.file("Library/Application Support/" + self.chromeProfile + "/Preferences", data: Data("updated".utf8))

@@ -559,6 +559,12 @@ extension CleanupRow {
     var isCodexHistory: Bool { id.hasPrefix("agentHistory:codex:") }
     var isClaudeHistory: Bool { id.hasPrefix("agentHistory:claude:") }
 
+    var browserCategoryID: String? {
+        guard source == .browsers, let bundleID = requiresClosedApps.first,
+              let category = BrowserCacheCategory(rowID: id) else { return nil }
+        return "browser:" + bundleID + ":" + category.rawValue
+    }
+
     /// These offers need an individual opt-in. Regenerable caches also free space immediately.
     var requiresIndividualSelection: Bool {
         isCodexHistory || id == "docker:images" || id == "docker:containers" || id == "docker:volumes"
@@ -632,26 +638,24 @@ enum CleanupItem {
         }
     }
 
-    func visible(in filter: CleanupFilter, apps: [RunningAppInfo] = []) -> Bool {
+    var selectionID: String {
+        if case .offer(let row) = self { return row.browserCategoryID ?? row.id }
+        return id
+    }
+
+    func visible(in filter: CleanupFilter) -> Bool {
         switch self {
         case .offer(let row):
             guard row.canOfferCleanup else { return false }
             return filter == .all || (row.safety == .safe && row.recognized && row.warning == nil
-                && !row.verificationFailed && !row.requiresIndividualSelection && !requiresBrowserQuit(apps))
+                && !row.verificationFailed && !row.requiresIndividualSelection)
         case .worktree(let row):
             return row.canSelectForCleanup && (filter == .all || (row.preselectedForCleanup() && row.warning == nil))
         }
     }
 
-    func requiresBrowserQuit(_ apps: [RunningAppInfo]) -> Bool {
-        guard case .offer(let row) = self, row.source == .browsers else { return false }
-        return row.appBlockReason(apps) != nil
-    }
-
-    func allowsGroupSelection(_ apps: [RunningAppInfo]) -> Bool {
-        if case .offer(let row) = self {
-            return !row.requiresIndividualSelection && !requiresBrowserQuit(apps)
-        }
+    var allowsGroupSelection: Bool {
+        if case .offer(let row) = self { return !row.requiresIndividualSelection }
         return true
     }
 }
@@ -673,32 +677,22 @@ struct CleanupNode: Identifiable {
     var hasOtherAges = false
     var children: [Self] = []
     var item: CleanupItem? = nil
-    var hiddenCount = 0
+    var groupedItems: [CleanupItem] = []
 
-    var moreInAll: String? {
-        guard hiddenCount > 0 else { return nil }
-        return tx("\(hiddenCount) more in “All”", "\(hiddenCount) más en «Todos»")
-    }
-
-    var items: [CleanupItem] { item.map { [$0] } ?? children.flatMap(\.items) }
+    var items: [CleanupItem] { item.map { [$0] } ?? groupedItems + children.flatMap(\.items) }
     var canExpand: Bool { !children.isEmpty }
     var groupIDs: [String] { (canExpand ? [id] : []) + children.flatMap(\.groupIDs) }
 
-    func filtered(_ filter: CleanupFilter, apps: [RunningAppInfo]) -> Self? {
-        if let item { return item.visible(in: filter, apps: apps) ? self : nil }
+    func filtered(_ filter: CleanupFilter) -> Self? {
+        if let item { return item.visible(in: filter) ? self : nil }
         var node = self
-        node.children = children.compactMap { $0.filtered(filter, apps: apps) }
-        if filter == .safe && (kind == .section || kind == .worktreeProject || kind == .dependencyProject) {
-            node.hiddenCount = items.filter { !$0.visible(in: .safe, apps: apps) }.count
-            if kind == .worktreeProject { node.badge = nil; node.date = nil }
-            if node.children.isEmpty && node.hiddenCount > 0 {
-                guard kind == .section else { return nil }
-                node.detail = nil
-                node.subtitle = nil
-                node.showsAgePicker = false
-            }
+        node.groupedItems = groupedItems.filter { $0.visible(in: filter) }
+        node.children = children.compactMap { $0.filtered(filter) }
+        if filter == .safe && kind == .worktreeProject {
+            node.badge = nil
+            node.date = nil
         }
-        return node.hiddenCount > 0 || node.canExpand || hasOtherAges ? node : nil
+        return node.canExpand || !node.groupedItems.isEmpty || (filter == .all && hasOtherAges) ? node : nil
     }
 
     func suppressingDefaults(in unchecked: Set<String>) -> [String] {
@@ -805,6 +799,13 @@ struct CleanupConfirmation: Identifiable {
     let browserNames: [String]
     let approvedBrowserIDs: Set<String>
 
+    var browserQuitNotice: String? {
+        guard !browserNames.isEmpty else { return nil }
+        let names = browserNames.joined(separator: ", ")
+        return tx("Cala will quit and reopen: \(names). Each browser handles tab restoration.",
+                  "Cala cerrará y volverá a abrir: \(names). Cada navegador se encarga de restaurar las pestañas.")
+    }
+
     init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = []) {
         approvedBrowserIDs = Set(offers.flatMap { $0.openBrowserIDs(apps) })
         browserNames = Set(offers.filter { !$0.openBrowserIDs(apps).isEmpty }.map(\.title)).sorted()
@@ -813,13 +814,25 @@ struct CleanupConfirmation: Identifiable {
             Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: row.snapshotWarning ?? row.warning,
                  bytes: row.deleteBytes, hasTrash: true, deletesNow: false, irreversible: false,
                  inUse: row.isInUse, unverified: row.isUnverified)
-        } + offers.map { row in
-            Item(id: row.id, title: row.confirmationName, warning: row.warning, bytes: row.estimate?.bytes,
-                 hasTrash: row.hasTrashItems, deletesNow: row.hasPermanentItems,
-                 irreversible: row.requiresIndividualSelection, estimated: row.estimate?.kind != .exact,
-                 unverified: row.verificationFailed)
-        }
+        } + Self.offerItems(offers)
         includesRecentConversations = offers.contains { $0.conversationFilter == .allExceptOpen }
+    }
+
+    private static func offerItems(_ offers: [CleanupRow]) -> [Item] {
+        var categories = Dictionary(grouping: offers) { $0.browserCategoryID ?? $0.id }
+        return offers.compactMap { row in
+            if let id = row.browserCategoryID, let category = BrowserCacheCategory(rowID: row.id) {
+                guard let profiles = categories.removeValue(forKey: id) else { return nil }
+                return Item(id: id, title: "\(row.title) · \(category.title)", warning: row.warning,
+                            bytes: profiles.compactMap { $0.estimate?.bytes }.reduce(0, +),
+                            hasTrash: false, deletesNow: true, irreversible: false,
+                            estimated: profiles.contains { $0.estimate?.kind != .exact })
+            }
+            return Item(id: row.id, title: row.confirmationName, warning: row.warning, bytes: row.estimate?.bytes,
+                        hasTrash: row.hasTrashItems, deletesNow: row.hasPermanentItems,
+                        irreversible: row.requiresIndividualSelection, estimated: row.estimate?.kind != .exact,
+                        unverified: row.verificationFailed)
+        }
     }
 
     var inUseItems: [Item] { items.filter(\.inUse) }
@@ -1016,7 +1029,7 @@ final class CleanupModel: ObservableObject {
     }
 
     var conversationOffers: [CleanupRow] {
-        windowOffers.filter { $0.conversationFilter == conversationFilter }
+        windowOffers.filter { $0.conversationFilter == conversationFilter && CleanupItem.offer($0).visible(in: filter) }
     }
 
     func chooseConversation(_ filter: AgentConversationFilter) {
@@ -1058,11 +1071,12 @@ final class CleanupModel: ObservableObject {
     }
 
     private func groupItems(_ node: CleanupNode) -> [CleanupItem] {
-        node.items.filter { $0.allowsGroupSelection(runningApps) }
+        node.items.filter(\.allowsGroupSelection)
     }
 
     func canToggle(_ node: CleanupNode) -> Bool {
-        !groupItems(node).isEmpty
+        if let item = node.item { return canSelect(item) }
+        return !groupItems(node).isEmpty
     }
 
     func toggleSelection(_ node: CleanupNode) {
@@ -1082,14 +1096,17 @@ final class CleanupModel: ObservableObject {
         }
     }
 
-    var selectionCount: Int { worktreePlan.rows.count + selectedRows.count + pendingMarks.count }
+    var selectionCount: Int {
+        let marked = selectedRows.map(CleanupItem.offer) + pendingMarks.values.map(\.item)
+        return worktreePlan.rows.count + Set(marked.map(\.selectionID)).count
+    }
 
     var hasSelectionIntent: Bool {
         !selected.isEmpty || !actions.isEmpty || !pendingMarks.isEmpty
     }
 
     private var checkAllItems: [CleanupItem] {
-        visibleSections.flatMap(\.items).filter { $0.visible(in: .safe, apps: runningApps) }
+        visibleSections.flatMap(\.items).filter { $0.visible(in: .safe) }
     }
 
     var canToggleAll: Bool { hasSelectionIntent || !checkAllItems.isEmpty }
@@ -1378,7 +1395,7 @@ final class CleanupModel: ObservableObject {
             guard !row.isMeasuring, row.conversationFilter == nil || row.conversationFilter == conversationFilter else { return nil }
             let browserOpen = !row.openBrowserIDs(runningApps).isEmpty
             if let mark = pendingMarks.removeValue(forKey: row.id), case .offer(let approved) = mark.item {
-                guard !mark.bulk || CleanupItem.offer(row).allowsGroupSelection(runningApps) else {
+                guard !mark.bulk || CleanupItem.offer(row).allowsGroupSelection else {
                     sourceChoices.removeValue(forKey: row.id)
                     return nil
                 }
@@ -1732,22 +1749,10 @@ final class CleanupModel: ObservableObject {
 extension CleanupModel {
     var visibleSections: [CleanupNode] {
         sections.compactMap { section in
-            if let visible = section.filtered(filter, apps: runningApps) { return visible }
+            if let visible = section.filtered(filter) { return visible }
             guard scanning && progress.loading(section.id) else { return nil }
             return CleanupNode(id: section.id, title: section.title, kind: .section)
         }
-    }
-
-    func showAll(from node: CleanupNode) {
-        // Reveal the affected branch, including groups omitted entirely by Safe.
-        func reveal(_ current: CleanupNode, inside: Bool) {
-            let matched = inside || current.id == node.id
-            if matched && current.canExpand && current.items.contains(where: { !$0.visible(in: .safe, apps: runningApps) }),
-               !expansion.contains(current.id) { expansion.toggle(current.id) }
-            for child in current.children { reveal(child, inside: matched) }
-        }
-        for section in sections { reveal(section, inside: false) }
-        filter = .all
     }
 
     private var sections: [CleanupNode] {
@@ -1756,13 +1761,16 @@ extension CleanupModel {
         let browserProfiles = Dictionary(grouping: browsers) { $0.requiresClosedApps.first ?? $0.id }
         let browserGroups = browserProfiles.keys.sorted().compactMap { key -> CleanupNode? in
             guard let profiles = browserProfiles[key], let first = profiles.first else { return nil }
-            if profiles.count == 1 { return offerNode(first) }
-            let prefix = first.title.components(separatedBy: " — ")[0]
-            return CleanupNode(id: "browser:" + key, title: prefix, kind: .group, children: profiles.map { profile in
-                var child = offerNode(profile)
-                child.title = profile.projectName ?? profile.title
-                return child
-            })
+            let categories = Dictionary(grouping: profiles) { BrowserCacheCategory(rowID: $0.id) ?? .pages }
+            let children = BrowserCacheCategory.allCases.compactMap { category -> CleanupNode? in
+                guard let rows = categories[category] else { return nil }
+                return CleanupNode(id: "browser:" + key + ":" + category.rawValue, title: category.title,
+                                   groupedItems: rows.map(CleanupItem.offer))
+            }
+            let quitNote = first.openBrowserIDs(runningApps).isEmpty ? nil :
+                tx("Cala will quit \(first.title) and reopen it.", "Cala cerrará \(first.title) y lo volverá a abrir")
+            return CleanupNode(id: "browser:" + key, title: first.title, kind: .group,
+                               warning: quitNote, detail: quitNote, children: children)
         }
         let temporary = CleanupNode(id: "temporary", title: CleanupWindowText.temporary, kind: .section,
             detail: tx("Browsers recreate these files as needed.", "Los navegadores vuelven a crear estos archivos."),
@@ -1782,7 +1790,7 @@ extension CleanupModel {
             detail: !current.isEmpty
                 ? tx("Cala keeps open conversations and agent memory.", "Cala conserva las conversaciones abiertas y la memoria de los agentes.")
                 : tx("There are no conversations for this age and filter.", "No hay conversaciones para esta antigüedad y este filtro."),
-            showsAgePicker: true, hasOtherAges: histories.contains { CleanupItem.offer($0).visible(in: filter) },
+            showsAgePicker: true, hasOtherAges: !histories.isEmpty,
             children: current.map(offerNode))
 
         let dependencies = offers.filter { $0.source == .projects }
@@ -1830,15 +1838,10 @@ extension CleanupModel {
         else if let warning = row.warning, !warning.isEmpty {
             badge = row.requiresIndividualSelection ? tx("May hold data", "Pueden tener datos") : tx("Review", "Revisar")
         } else { badge = nil }
-        let quitNote = row.openBrowserIDs(runningApps).isEmpty ? nil :
-            tx("Cala will quit \(row.title) and reopen it.", "Cala cerrará \(row.title) y lo volverá a abrir")
-        let title: String
-        if row.source == .browsers { title = row.title }
-        else if row.isGoCache { title = tx("Go build cache", "Caché de compilación de Go") }
-        else { title = row.confirmationName }
+        let title = row.isGoCache ? tx("Go build cache", "Caché de compilación de Go") : row.confirmationName
         return CleanupNode(id: row.id, title: title, subtitle: subtitle, date: row.lastUsed.map { CleanupWindowText.age($0) },
-                           badge: badge, warning: row.warning ?? quitNote, hasPermanentWarning: row.requiresIndividualSelection,
-                           detail: quitNote ?? row.warning, help: row.detail, item: .offer(row))
+                           badge: badge, warning: row.warning, hasPermanentWarning: row.requiresIndividualSelection,
+                           detail: row.warning, help: row.detail, item: .offer(row))
     }
 
     private func dependencyProject(_ key: String, _ rows: [CleanupRow]) -> CleanupNode {
@@ -2139,7 +2142,7 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-private struct CleanupGroupCheckbox: NSViewRepresentable {
+struct CleanupGroupCheckbox: NSViewRepresentable {
     let title: String
     let selection: CleanupGroupSelection
     let enabled: Bool
@@ -2171,6 +2174,22 @@ private struct CleanupGroupCheckbox: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? {
         nsView.intrinsicContentSize
+    }
+}
+
+private struct CleanupTextLink<Label: View>: View {
+    let action: () -> Void
+    @ViewBuilder let label: (Bool) -> Label
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            label(hovering && isEnabled)
+        }
+        .buttonStyle(.plain)
+        .settingsPointer()
+        .onHover { hovering = $0 }
     }
 }
 
@@ -2239,17 +2258,6 @@ private struct CleanupNodeView: View {
             .padding(.bottom, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        if let more = node.moreInAll {
-            Button { model.showAll(from: node) } label: {
-                Label(more, systemImage: "chevron.right").font(.caption)
-                    .foregroundStyle(.secondary).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .settingsPointer()
-            .padding(.leading, 54 + titleInset)
-            .padding(.bottom, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
         if expanded {
             ForEach(node.children) { child in
                 CleanupNodeView(node: child, depth: depth + 1, model: model)
@@ -2276,39 +2284,33 @@ private struct CleanupNodeView: View {
         }
     }
 
-    @ViewBuilder private var checkbox: some View {
-        if node.item != nil || model.canToggle(node) {
-            CleanupGroupCheckbox(title: node.title, selection: selection, enabled: !model.working) {
-                model.toggleSelection(node)
-            }
-        } else {
-            Color.clear.accessibilityHidden(true)
+    private var checkbox: some View {
+        CleanupGroupCheckbox(title: node.title, selection: selection, enabled: !model.working && model.canToggle(node)) {
+            model.toggleSelection(node)
         }
     }
 
     @ViewBuilder private var title: some View {
         if canExpand {
-            Button {
+            CleanupTextLink {
                 model.expansion.toggle(node.id)
-            } label: {
-                titleLabel.contentShape(Rectangle())
+            } label: { hovering in
+                titleLabel(underlined: hovering).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .settingsPointer()
             .accessibilityHint(disclosureLabel)
         } else {
-            titleLabel
+            titleLabel(underlined: false)
         }
     }
 
-    private var titleLabel: some View {
+    private func titleLabel(underlined: Bool) -> some View {
         HStack(spacing: 7) {
-            Text(node.title)
+            Text(node.title).underline(underlined)
                 .font(.system(size: isSection ? 14 : 13, weight: node.kind == .item ? .regular : .semibold))
                 .foregroundStyle(Color.primary)
                 .layoutPriority(1)
             if let subtitle = node.subtitle {
-                Text(subtitle)
+                Text(subtitle).underline(underlined)
                     .font(.caption)
                     .foregroundStyle(node.hasPermanentWarning ? warningColor : .secondary)
             }
@@ -2532,16 +2534,21 @@ struct CleanupView: View {
             .pickerStyle(.segmented)
             .fixedSize()
             Spacer(minLength: 0)
-            Button(expanded ? tx("Collapse all", "Contraer todos") : tx("Expand all", "Expandir todos")) {
+            CleanupTextLink {
                 model.expansion.toggleAll(groups)
+            } label: { hovering in
+                Text(expanded ? tx("Collapse all", "Contraer todos") : tx("Expand all", "Expandir todos"))
+                    .underline(hovering).foregroundStyle(groups.isEmpty || model.working ? Color.secondary : Color.accentColor)
             }
             .disabled(groups.isEmpty)
-            Button(model.hasSelectionIntent ? tx("Uncheck all", "Desmarcar todo") : tx("Check all", "Marcar todo")) {
+            CleanupTextLink {
                 model.toggleAllSelection()
+            } label: { hovering in
+                Text(model.hasSelectionIntent ? tx("Uncheck all", "Desmarcar todo") : tx("Check all", "Marcar todo"))
+                    .underline(hovering).foregroundStyle(model.canToggleAll && !model.working ? Color.accentColor : Color.secondary)
             }
             .disabled(!model.canToggleAll)
         }
-        .buttonStyle(.link)
         .font(.callout)
         .padding(.horizontal, 4)
         .disabled(model.working)
@@ -2604,13 +2611,13 @@ struct CleanupView: View {
         case .desktop: icon = "desktopcomputer"
         case .trash: icon = "trash"
         }
-        return Button {
+        return CleanupTextLink {
             card.open()
-        } label: {
+        } label: { hovering in
             HStack(spacing: 8) {
                 Image(systemName: icon).foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
-                    hint(card.place.title)
+                    Text(card.place.title).underline(hovering).font(.caption).foregroundStyle(.secondary)
                     if card.updating { sizeProgress() }
                     else if let size = card.sizeText { Text(size).font(.system(size: 14, weight: .semibold).monospacedDigit()) }
                     else { hint(card.denied ? tx("No permission", "Sin permiso") : tx("Open in Finder", "Abrir en Finder")) }
@@ -2624,20 +2631,20 @@ struct CleanupView: View {
             .contentShape(Rectangle())
             .cleanupCard()
         }
-        .buttonStyle(.plain)
-        .settingsPointer()
         .accessibilityHint(tx("Open in Finder", "Abrir en Finder"))
     }
 
     private var footer: some View {
         HStack(spacing: 14) {
-            Button {
+            CleanupTextLink {
                 model.showRecovery = true
-            } label: {
-                Label(CleanupWindowText.recoverWorktree, systemImage: "arrow.uturn.backward")
+            } label: { hovering in
+                Label {
+                    Text(CleanupWindowText.recoverWorktree).underline(hovering)
+                } icon: {
+                    Image(systemName: "arrow.uturn.backward")
+                }
             }
-            .buttonStyle(.plain)
-            .settingsPointer()
             .disabled(model.working)
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 3) {
@@ -2740,11 +2747,8 @@ private struct CleanupConfirmationView: View {
             if let line = confirmation.total.provisionalLine { Text(line).foregroundStyle(.secondary) }
             if let line = confirmation.total.estimateLine { Text(line).foregroundStyle(.secondary) }
             if let line = confirmation.total.trashEstimateLine { Text(line).foregroundStyle(.secondary) }
-            if !confirmation.browserNames.isEmpty {
-                let names = confirmation.browserNames.joined(separator: ", ")
-                Label(tx("Cala will quit and reopen \(names). Each browser handles tab restoration.",
-                         "Cala cerrará y volverá a abrir \(names). Cada navegador se encarga de restaurar las pestañas."),
-                      systemImage: "arrow.clockwise")
+            if let notice = confirmation.browserQuitNotice {
+                Label(notice, systemImage: "arrow.clockwise")
                     .fixedSize(horizontal: false, vertical: true)
             }
             if confirmation.includesRecentConversations {

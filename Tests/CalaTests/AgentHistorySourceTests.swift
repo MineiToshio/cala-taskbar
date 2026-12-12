@@ -134,9 +134,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(oldRow.safety, .review)
         XCTAssertNotNil(oldRow.warning)
         XCTAssertTrue(model.selectedRows.isEmpty)
-        let section = try XCTUnwrap(model.visibleSections.first { $0.id == "conversations" })
-        XCTAssertTrue(section.items.isEmpty)
-        XCTAssertEqual(section.hiddenCount, 1)
+        XCTAssertFalse(model.visibleSections.contains { $0.id == "conversations" })
         model.toggleAllSelection()
         XCTAssertTrue(model.selectedRows.isEmpty)
         model.filter = .all

@@ -114,15 +114,17 @@ struct CleanupSkeleton: View {
         VStack(spacing: 12) {
             ForEach([CGFloat(155), 215], id: \.self) { width in
                 HStack(spacing: 12) {
-                    RoundedRectangle(cornerRadius: 3).frame(width: 13, height: 13)
-                    Capsule().frame(width: width, height: 9)
-                    Spacer()
-                    Capsule().frame(width: 60, height: 9)
+                    CleanupGroupCheckbox(title: CleanupWindowText.calculating, selection: .off, enabled: false) {}
+                    HStack {
+                        Capsule().frame(width: width, height: 9)
+                        Spacer()
+                        Capsule().frame(width: 60, height: 9)
+                    }
+                    .foregroundStyle(.secondary)
+                    .opacity(pulse ? 0.32 : 0.15)
                 }
             }
         }
-        .foregroundStyle(.secondary)
-        .opacity(pulse ? 0.32 : 0.15)
         .padding(.leading, 30).padding(.trailing, 16).padding(.vertical, 12)
         .accessibilityHidden(true)
         .onAppear {
