@@ -129,6 +129,29 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/late.patch"))
     }
 
+    func testConfirmationDisplaysExactSizeOfPinnedProject() throws {
+        let checkout = try project("checkout")
+        var ctx = fixture.context(projects: [checkout])
+        ctx.deferChecks = true
+        ctx.deferProjectInventory = true
+        let row = try progressiveOffer(ProjectSpaceSource(), ctx)
+        let exactBytes = DiskEstimate.reclaimable(roots: row.measureRoots)
+        let model = CleanupModel(scanContext: ctx)
+        model.rows = [row]
+        model.setSelected(row.id, true)
+        let provisional = try XCTUnwrap(model.requestRemoval())
+        XCTAssertEqual(provisional.items.first?.estimated, true)
+        XCTAssertGreaterThan(provisional.total.estimatedTrashed, 0)
+        let pinned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
+        wait(for: [pinned], timeout: 5)
+
+        let confirmation = try XCTUnwrap(model.confirmation)
+        XCTAssertEqual(confirmation.items.first?.estimated, false)
+        XCTAssertEqual(confirmation.items.first?.bytes, exactBytes)
+        XCTAssertEqual(confirmation.total.trashed, exactBytes)
+        XCTAssertEqual(confirmation.total.estimatedTrashed, 0)
+    }
+
     func testPerformMovesWholeDirectoryToFixtureTrash() throws {
         let checkout = try project("checkout")
         let path = checkout.repoRoot + "/node_modules"
@@ -350,7 +373,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertEqual(result.trashedBytes, 0)
         let location = try XCTUnwrap(result.recoveryLocations.first)
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: location + "/patch")), Data([42]))
-        let summary = CleanupResult(freed: 0, trashed: 0, openBrowsers: [], skipped: 0, recoveryLocations: [location])
+        let summary = CleanupResult(freed: 0, trashed: 0, browserIssues: [], skipped: 0, recoveryLocations: [location])
         XCTAssertTrue(summary.notes.contains { $0.contains(location) })
     }
 

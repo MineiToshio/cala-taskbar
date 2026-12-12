@@ -127,6 +127,25 @@ final class ProjectDiscoveryTests: XCTestCase {
         XCTAssertEqual(found.first { $0.repoRoot == recent }?.lastOpened, fixture.now + 301)
     }
 
+    func testCancellationDuringParallelRolloutReadsDiscardsProjects() throws {
+        let project = try repo("checkout")
+        let files = [".codex/sessions/rollout-one.jsonl", ".codex/sessions/rollout-two.jsonl"]
+        for file in files {
+            try fixture.json(["type": "session_meta", "payload": ["cwd": project]], at: file)
+        }
+        let token = ModuleCancellation()
+        let services = ProjectDiscovery.Services(gitAvailable: true, git: { _, _ in
+            XCTFail("Cancelled discovery reached Git")
+            return nil
+        }, isLocal: { _ in true }, read: { url, _ in
+            let data = try? Data(contentsOf: url)
+            token.cancel()
+            return data
+        }, parallelGit: true)
+        XCTAssertTrue(ProjectDiscovery.discover(inputs, services: services, isCancelled: { token.isCancelled }).isEmpty)
+        XCTAssertTrue(token.isCancelled)
+    }
+
     func testTruncatedJsonlSafe() throws {
         let project = try repo("project")
         let prefix = "{\"padding\":\"" + String(repeating: "x", count: 65_536)

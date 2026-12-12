@@ -69,12 +69,16 @@ struct AppCacheSource: CleanupSource {
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
+        func browserProblem() -> String? {
+            let running = ctx.browserIsRunning?() ?? (row.appBlockReason(ctx.refreshRunningApps()) != nil)
+            return running ? BrowserCleanupIssue(name: row.title, reason: .opened).message : nil
+        }
         var current = ctx
         current.deferChecks = false
-        current.runningApps = ctx.refreshRunningApps()
-        if let reason = row.appBlockReason(current.runningApps) {
+        if let reason = browserProblem() {
             return .init(rowID: row.id, done: false, problems: [reason])
         }
+        current.runningApps = []
         guard let browser = CleanupBrowserCache.all.first(where: { row.id.hasPrefix($0.rowID + ":") }) else {
             return .init(rowID: row.id, done: false)
         }
@@ -109,10 +113,9 @@ struct AppCacheSource: CleanupSource {
             approved.identities.merge(markers) { _, new in new }
             verified.operation = .emptyContents(roots: fresh.measureRoots, keep: Array(keep))
         }
-        return CacheSourceSupport.perform(approved, fresh: [verified], ctx: current) { _ in
+        return CacheSourceSupport.perform(approved, fresh: [verified], ctx: current, stopBeforeRemoval: browserProblem) { _ in
             guard let markers = browser.markers(profile, current) else { return false }
-            return row.appBlockReason(ctx.refreshRunningApps()) == nil
-                && markers.allSatisfy { approved.identities[$0.key] == $0.value }
+            return markers.allSatisfy { approved.identities[$0.key] == $0.value }
         }
     }
 }

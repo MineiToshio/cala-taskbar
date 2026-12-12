@@ -139,10 +139,31 @@ final class CleanupLookup<Value>: @unchecked Sendable {
     }
 }
 
-enum BrowserPreparation { case alreadyIdle, closed, skip }
+struct BrowserCleanupIssue: Hashable {
+    enum Reason: Hashable { case timedOut, opened, quitFailed }
+
+    let name: String
+    let reason: Reason
+
+    var message: String {
+        switch reason {
+        case .timedOut:
+            return tx("\(name) didn’t quit in time. Its cache wasn’t cleaned.", "\(name) no se cerró a tiempo; no se limpió")
+        case .opened:
+            return tx("\(name) opened. Its cache wasn’t cleaned.", "\(name) se abrió; no se limpió")
+        case .quitFailed:
+            return tx("\(name) didn’t quit. Its cache wasn’t cleaned.", "\(name) no se cerró; no se limpió")
+        }
+    }
+}
+
+enum BrowserPreparation {
+    case alreadyIdle, closed, blocked(BrowserCleanupIssue.Reason)
+}
 
 protocol BrowserCleanupHandling {
     func prepare(_ row: CleanupRow, _ context: CleanupContext) -> BrowserPreparation
+    func isRunning(_ row: CleanupRow, _ context: CleanupContext) -> Bool
     func reopen()
 }
 
@@ -368,7 +389,7 @@ final class CleanupEngine {
         var result: CleanupRunResult
         var freed: Int64 = 0
         var trashed: Int64 = 0
-        var openBrowser: String? = nil
+        var browserIssue: BrowserCleanupIssue? = nil
     }
 
     func perform(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRunResult] {
@@ -385,23 +406,23 @@ final class CleanupEngine {
         performLock.lock()
         let approvedPass = cache.startGeneration(clearMeasurements: true).previous
         defer {
+            browsers?.reopen()
             cache.invalidate()
             performLock.unlock()
         }
-        var remainingProfiles = rows.filter { $0.source == .browsers }.count
         return rows.enumerated().sorted {
             let left = Self.executionOrder($0.element)
             let right = Self.executionOrder($1.element)
             return left == right ? $0.offset < $1.offset : left < right
         }.map { _, row in
-            defer {
-                if row.source == .browsers {
-                    remainingProfiles -= 1
-                    if remainingProfiles == 0 { browsers?.reopen() }
-                }
-            }
             func skipped(_ problem: String) -> Execution {
                 .init(result: .init(rowID: row.id, done: false, problems: [problem]))
+            }
+            func browserSkipped(_ reason: BrowserCleanupIssue.Reason) -> Execution {
+                let issue = BrowserCleanupIssue(name: row.title, reason: reason)
+                var execution = skipped(issue.message)
+                execution.browserIssue = issue
+                return execution
             }
             if ctx.isCancelled() {
                 return skipped(tx("The operation was canceled.", "Se canceló la operación."))
@@ -418,29 +439,31 @@ final class CleanupEngine {
             }
             var context = self.context(for: row, in: ctx)
             context.deferChecks = false
+            var browserOpened = false
             if row.source == .browsers, let browsers {
                 switch browsers.prepare(row, context) {
                 case .alreadyIdle: break
                 case .closed: context.browserClosedByCala = true
-                case .skip:
-                    var execution = skipped(tx("\(row.title) didn’t quit. Its cache wasn’t cleaned.",
-                                               "\(row.title) no se cerró; no se limpió"))
-                    execution.openBrowser = row.title
-                    return execution
+                case .blocked(let reason): return browserSkipped(reason)
+                }
+                let browserContext = context
+                context.browserIsRunning = {
+                    browserOpened = browsers.isRunning(row, browserContext)
+                    return browserOpened
                 }
             }
-            context.runningApps = ctx.refreshRunningApps()
-            if let reason = row.appBlockReason(context.runningApps) {
-                var execution = skipped(reason)
-                if row.source == .browsers { execution.openBrowser = row.title }
-                return execution
+            if context.browserIsRunning == nil {
+                context.runningApps = ctx.refreshRunningApps()
+                if let reason = row.appBlockReason(context.runningApps) {
+                    return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
+                }
             }
             guard measureOutcome else { return .init(result: source.perform(row, context)) }
             let result = source.perform(row, context)
             // The source reports only the bytes from operations it actually completed.
             var execution = Execution(result: result, freed: result.freedBytes ?? 0, trashed: result.trashedBytes ?? 0)
-            if !result.done, row.source == .browsers, row.appBlockReason(ctx.refreshRunningApps()) != nil {
-                execution.openBrowser = row.title
+            if !result.done, row.source == .browsers, browserOpened {
+                execution.browserIssue = .init(name: row.title, reason: .opened)
             }
             return execution
         }

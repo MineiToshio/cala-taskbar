@@ -224,6 +224,7 @@ final class AppCacheSourceTests: XCTestCase {
         var helpersRunning = false
         var reopened: [URL] = []
         var onQuit: () -> Void = {}
+        var additionalProcesses: () -> Bool = { false }
 
         func requestQuit(bundleIDs: Set<String>) -> [URL] {
             XCTAssertEqual(bundleIDs, ["com.google.chrome"])
@@ -232,7 +233,10 @@ final class AppCacheSourceTests: XCTestCase {
             onQuit()
             return [url]
         }
-        func hasProcesses(in bundles: [URL]) -> Bool { helpersRunning }
+        func hasProcesses(in bundles: [URL]) -> Bool {
+            XCTAssertEqual(bundles, [url])
+            return !apps.isEmpty || helpersRunning || additionalProcesses()
+        }
         func reopen(_ url: URL) { reopened.append(url) }
     }
 
@@ -252,6 +256,116 @@ final class AppCacheSourceTests: XCTestCase {
         try exerciseBrowser(open: false, openedLater: true)
     }
 
+    func testBrowserThatQuitsAfterTimeoutReopensAtEndOfCleanup() throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        let running = browser.apps
+        browser.onQuit = { [unowned browser] in browser.apps = running }
+        let page = try cachePage(fixture, profile: chromeProfile)
+        let tail = CleanupTail {
+            XCTAssertTrue(browser.reopened.isEmpty)
+            browser.apps = []
+        }
+        let ctx = browserContext(fixture, browser)
+        let engine = CleanupEngine(sources: [AppCacheSource(), tail])
+        var offers: [CleanupRow] = []
+        engine.discoverAll(ctx) { offers = $0 }
+        XCTAssertEqual(Set(offers.map(\.source)), [.browsers, .xcode])
+        let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0)
+        let results = engine.performMeasured(offers, ctx, browsers: session)
+
+        XCTAssertEqual(results.first?.browserIssue, .init(name: "Chrome", reason: .timedOut))
+        XCTAssertEqual(results.first?.result.done, false)
+        XCTAssertEqual(results.last?.result.done, true)
+        XCTAssertEqual(browser.requests, 1)
+        XCTAssertEqual(browser.reopened, [browser.url])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: page))
+    }
+
+    func testHelperProcessReappearingBeforeNextProfileStopsCleanup() throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        let first = try cachePage(fixture, profile: chromeProfile)
+        let second = try cachePage(fixture, profile: "Google/Chrome/Profile 2")
+        browser.additionalProcesses = { !FileManager.default.fileExists(atPath: first) }
+        var checkedFolders: [String] = []
+        let ctx = browserContext(fixture, browser) { checkedFolders.append($0); return [] }
+        let engine = CleanupEngine(sources: [AppCacheSource()])
+        var offers: [CleanupRow] = []
+        engine.discoverAll(ctx) { offers = $0 }
+        let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0)
+        let results = engine.performMeasured(offers, ctx, browsers: session)
+
+        XCTAssertEqual(results.map { $0.result.done }, [true, false])
+        XCTAssertEqual(results.last?.browserIssue, .init(name: "Chrome", reason: .opened))
+        XCTAssertFalse(checkedFolders.contains { $0.contains("Profile 2") })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second))
+        XCTAssertEqual(browser.requests, 1)
+        XCTAssertTrue(browser.reopened.isEmpty)
+    }
+
+    func testBrowserReappearingBetweenFoldersPreservesRemainingCache() throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        let running = browser.apps
+        let first = try cachePage(fixture, profile: chromeProfile)
+        let second = try fixture.file("Library/Caches/" + chromeProfile + "/Code Cache/js/" + chromeEntry,
+                                      data: chromiumPage(key: "_keyhttps://example.test/"))
+        let third = try fixture.file("Library/Caches/" + chromeProfile + "/Code Cache/wasm/" + chromeEntry,
+                                     data: chromiumPage(key: "_keyhttps://example.test/"))
+        let nextProfile = try cachePage(fixture, profile: "Google/Chrome/Profile 2")
+        let ctx = browserContext(fixture, browser) { path in
+            if path.hasSuffix("/js"), !FileManager.default.fileExists(atPath: first) { browser.apps = running }
+            return []
+        }
+        let engine = CleanupEngine(sources: [AppCacheSource()])
+        var offers: [CleanupRow] = []
+        engine.discoverAll(ctx) { offers = $0 }
+        XCTAssertEqual(offers.first?.paths.count, 3)
+        let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0)
+        let results = engine.performMeasured(offers, ctx, browsers: session)
+
+        XCTAssertEqual(results.map(\.browserIssue), Array(repeating: .init(name: "Chrome", reason: .opened), count: 2))
+        XCTAssertGreaterThan(results.first?.freed ?? 0, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first))
+        for page in [second, third, nextProfile] { XCTAssertTrue(FileManager.default.fileExists(atPath: page)) }
+        XCTAssertEqual(browser.requests, 1)
+        XCTAssertTrue(browser.reopened.isEmpty)
+    }
+
+    private struct CleanupTail: CleanupSource {
+        let id: CleanupSourceID = .xcode
+        let onPerform: () -> Void
+
+        func discover(_ ctx: CleanupContext) -> [CleanupRow] {
+            [.init(id: "xcode:test", source: id, title: "Xcode", detail: "", safety: .safe,
+                   recognized: true, autoMarkable: true, operation: .commands([]))]
+        }
+
+        func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? { nil }
+
+        func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
+            onPerform()
+            return .init(rowID: row.id, done: true)
+        }
+    }
+
+    private func cachePage(_ fixture: CacheSourceFixture, profile: String) throws -> String {
+        try fixture.file("Library/Application Support/" + profile + "/Preferences")
+        return try fixture.file("Library/Caches/" + profile + "/Cache/" + chromeEntry, data: chromiumPage())
+    }
+
+    private func browserContext(_ fixture: CacheSourceFixture, _ browser: BrowserStub,
+                                usage: @escaping (String) -> [String]? = { _ in [] }) -> CleanupContext {
+        let base = fixture.context()
+        var ctx = CleanupContext(home: base.home, environment: base.environment, tools: base.tools,
+            runner: base.runner, runningApps: browser.apps, ownBundleID: nil, projects: [], now: Date(),
+            isCancelled: { false }, sameVolumeAsHome: { _ in true },
+            refreshRunningApps: { browser.apps }, resourceUsage: usage)
+        ctx.deferChecks = true
+        return ctx
+    }
+
     private func exerciseBrowser(open: Bool, timeout: Bool = false, openedLater: Bool = false) throws {
         let fixture = try CacheSourceFixture()
         let browser = BrowserStub()
@@ -265,16 +379,12 @@ final class AppCacheSourceTests: XCTestCase {
             valid.append(try fixture.file(cache + chromeEntry, data: chromiumPage()))
             invalid.append(try fixture.file(cache + "abcdef0123456789_0", data: Data("personal".utf8)))
         }
-        let base = fixture.context()
         var usageChecks = 0
-        var ctx = CleanupContext(home: base.home, environment: base.environment, tools: base.tools,
-            runner: base.runner, runningApps: browser.apps, ownBundleID: nil, busyPaths: {
-                XCTAssertTrue(browser.apps.isEmpty)
-                usageChecks += 1
-                return []
-            }, projects: [], now: Date(), isCancelled: { false }, sameVolumeAsHome: { _ in true },
-            refreshRunningApps: { browser.apps })
-        ctx.deferChecks = true
+        let ctx = browserContext(fixture, browser) { _ in
+            XCTAssertTrue(browser.apps.isEmpty)
+            usageChecks += 1
+            return []
+        }
         let engine = CleanupEngine(sources: [AppCacheSource()])
         var offers: [CleanupRow] = []
         engine.discoverAll(ctx) { offers = $0 }
@@ -303,7 +413,8 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertEqual(browser.reopened, open && !timeout ? [browser.url] : [])
         XCTAssertEqual(usageChecks > 0, !skipped)
         XCTAssertTrue(results.allSatisfy { $0.result.done == !skipped })
-        XCTAssertTrue(results.allSatisfy { $0.openBrowser == (skipped ? "Chrome" : nil) })
+        let issue: BrowserCleanupIssue? = skipped ? .init(name: "Chrome", reason: timeout ? .timedOut : .opened) : nil
+        XCTAssertEqual(results.map(\.browserIssue), [issue, issue])
         for path in valid { XCTAssertEqual(FileManager.default.fileExists(atPath: path), skipped) }
         for path in invalid { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
     }

@@ -123,6 +123,47 @@ final class CleanupTests: XCTestCase {
         model.closeWindow()
     }
 
+    func testOpenBrowserCanOnlyBeSelectedByItsOwnCheckbox() throws {
+        let apps = [RunningAppInfo(bundleID: "com.google.Chrome", name: "Chrome", executableName: nil)]
+        let model = CleanupModel(runningApps: apps)
+        var chrome = offer("browsers:chrome", source: .browsers)
+        chrome.requiresClosedApps = ["com.google.chrome"]
+        var secondChrome = offer("browsers:chrome:second", source: .browsers)
+        secondChrome.requiresClosedApps = chrome.requiresClosedApps
+        var firefox = offer("browsers:firefox", source: .browsers)
+        firefox.requiresClosedApps = ["org.mozilla.firefox"]
+        model.rows = [chrome, secondChrome, firefox]
+        model.restoreChoices()
+        XCTAssertEqual(model.selected, [firefox.id])
+        for filter in CleanupFilter.allCases {
+            model.filter = filter
+            model.toggleAllSelection()
+            XCTAssertTrue(model.selected.isEmpty)
+            model.toggleAllSelection()
+            XCTAssertEqual(model.selected, [firefox.id])
+
+            let section = try XCTUnwrap(model.visibleSections.first)
+            let browsers = try XCTUnwrap(section.children.first)
+            let chromeGroup = try XCTUnwrap(browsers.children.first { $0.items.count == 2 })
+            let profile = try XCTUnwrap(chromeGroup.children.first { $0.id == chrome.id })
+            XCTAssertFalse(model.canToggle(chromeGroup))
+            XCTAssertEqual(model.groupSelection(section), .on)
+            model.toggleSelection(section)
+            model.toggleSelection(chromeGroup)
+            XCTAssertTrue(model.selected.isEmpty)
+            model.toggleSelection(browsers)
+            XCTAssertEqual(model.selected, [firefox.id])
+            model.toggleSelection(profile)
+            XCTAssertEqual(model.selected, [chrome.id, firefox.id])
+            model.toggleSelection(section)
+            XCTAssertEqual(model.selected, [chrome.id])
+            model.toggleSelection(profile)
+            XCTAssertTrue(model.selected.isEmpty)
+            model.toggleSelection(section)
+            XCTAssertEqual(model.selected, [firefox.id])
+        }
+    }
+
     func testClosingWindowCancelsJointMeasurementAndPreventsScan() {
         let started = expectation(description: "joint measurement started")
         let cancelled = expectation(description: "joint measurement cancelled")
@@ -431,11 +472,15 @@ final class CleanupTests: XCTestCase {
 
     func testConfirmationTitleAndDoneMessage() {
         let summary = CleanupSummary(freed: 1_200_000_000, trashed: 2_000_000_000, hasPermanent: true, hasTrash: true)
-        let result = CleanupResult(freed: summary.freed, trashed: summary.trashed, openBrowsers: ["Chrome"], skipped: 1)
+        let result = CleanupResult(freed: summary.freed, trashed: summary.trashed,
+                                   browserIssues: [.init(name: "Chrome", reason: .timedOut),
+                                                   .init(name: "Firefox", reason: .opened)], skipped: 1)
         XCTAssertEqual(summary.title, "Liberas \(diskBytes(summary.freed)) ahora · \(diskBytes(summary.trashed)) irán a la Papelera")
         XCTAssertEqual(result.summary.title, summary.title)
         XCTAssertEqual(result.title, "Listo")
-        XCTAssertEqual(result.notes.count, 3)
+        XCTAssertEqual(result.notes.count, 4)
+        XCTAssertTrue(result.notes.contains("Chrome no se cerró a tiempo; no se limpió"))
+        XCTAssertTrue(result.notes.contains("Firefox se abrió; no se limpió"))
         appLanguageOverride = "en"
         XCTAssertEqual(result.title, "Done")
         XCTAssertEqual(summary.title, "Free up \(diskBytes(summary.freed)) now · \(diskBytes(summary.trashed)) will go to the Trash")

@@ -604,8 +604,13 @@ enum CleanupItem {
         }
     }
 
-    func canBulkMark(in filter: CleanupFilter, includesWarnings: Bool = false) -> Bool {
-        guard visible(in: filter) else { return false }
+    func requiresBrowserQuit(_ apps: [RunningAppInfo]) -> Bool {
+        guard case .offer(let row) = self, row.source == .browsers else { return false }
+        return row.appBlockReason(apps) != nil
+    }
+
+    func canBulkMark(in filter: CleanupFilter, apps: [RunningAppInfo], includesWarnings: Bool = false) -> Bool {
+        guard visible(in: filter), !requiresBrowserQuit(apps) else { return false }
         switch self {
         case .offer(let row):
             guard !row.requiresIndividualSelection else { return false }
@@ -708,6 +713,12 @@ struct CleanupSummary: Equatable {
     var isProvisional = false
     var estimatedTrashed: Int64 = 0
 
+    mutating func updateTrash(offers: [CleanupRow], worktrees: [WorktreeRow]) {
+        trashed = offers.reduce(0) { $0 + $1.trashBytes { $0 == .exact } }
+            + worktrees.reduce(0) { $0 + ($1.deleteBytes ?? 0) }
+        estimatedTrashed = offers.reduce(0) { $0 + $1.trashBytes { $0 != .exact } }
+    }
+
     var immediateText: String {
         let size = diskBytes(freed)
         return tx("Free up \(size) now", "Liberas \(size) ahora")
@@ -790,7 +801,7 @@ struct CleanupResult: Identifiable {
     let id = UUID()
     var freed: Int64
     var trashed: Int64
-    var openBrowsers: [String]
+    var browserIssues: [BrowserCleanupIssue]
     var skipped: Int
     var codexWasOpen = false
     var recoveryLocations: [String] = []
@@ -804,9 +815,7 @@ struct CleanupResult: Identifiable {
             let size = diskBytes(trashed)
             lines.append(tx("\(size) stayed in the Trash in case you need them.", "\(size) quedaron en la Papelera por si los necesitas."))
         }
-        lines += openBrowsers.map {
-            tx("\($0) didn’t quit. Its cache wasn’t cleaned.", "\($0) no se cerró; no se limpió")
-        }
+        lines += browserIssues.map(\.message).sorted()
         lines += recoveryLocations.map { path in
             tx("The folder could not be put back. Look for it at \(path)", "No se pudo devolver la carpeta. Búscala en \(path)")
         }
@@ -879,8 +888,10 @@ final class CleanupModel: ObservableObject {
     var calculating: Bool { scanning || reviewing || discoveringConversations || estimatingSelection }
     var canRemove: Bool { !working && !isConfirming && (!worktreePlan.isEmpty || !selectedRows.isEmpty) }
 
-    init(selectionEstimator: CleanupSelectionEstimator = .init(), runningApps: [RunningAppInfo] = []) {
+    init(selectionEstimator: CleanupSelectionEstimator = .init(), runningApps: [RunningAppInfo] = [],
+         scanContext: CleanupContext? = nil) {
         self.runningApps = runningApps
+        self.scanContext = scanContext
         engine = CleanupEngine(sources: [AppCacheSource(), XcodeSource(), ToolCacheSource(), DockerCleanupSource(),
                                          ProjectSpaceSource(), AgentHistorySource()],
                                cache: .init(selectionEstimator: selectionEstimator))
@@ -992,7 +1003,8 @@ final class CleanupModel: ObservableObject {
     }
 
     func groupSelection(_ node: CleanupNode) -> CleanupGroupSelection {
-        let available = node.items.filter { canSelect($0) || ($0.pending && wantsSelection($0)) }
+        let items = node.item.map { [$0] } ?? groupItems(node)
+        let available = items.filter { canSelect($0) || ($0.pending && wantsSelection($0)) }
         let marked = available.filter(wantsSelection)
         return .init(checked: marked.count, total: available.count)
     }
@@ -1000,7 +1012,7 @@ final class CleanupModel: ObservableObject {
     private func bulkTargets(_ items: [CleanupItem], includesWarnings: Bool = false) -> [CleanupItem] {
         let roots = worktreePlan.affectedRoots
         return items.filter { item in
-            guard item.canBulkMark(in: filter, includesWarnings: includesWarnings) else { return false }
+            guard item.canBulkMark(in: filter, apps: runningApps, includesWarnings: includesWarnings) else { return false }
             switch item {
             case .offer(let row):
                 return canSelect(row, excluding: roots) || (row.isMeasuring && row.isEligible)
@@ -1009,6 +1021,10 @@ final class CleanupModel: ObservableObject {
                     || (row.checkingState && row.node.identity == nil)
             }
         }
+    }
+
+    private func groupItems(_ node: CleanupNode) -> [CleanupItem] {
+        node.items.filter { !$0.requiresBrowserQuit(runningApps) }
     }
 
     private func wantsSelection(_ item: CleanupItem) -> Bool {
@@ -1022,7 +1038,8 @@ final class CleanupModel: ObservableObject {
     }
 
     func canToggle(_ node: CleanupNode) -> Bool {
-        node.items.contains(where: wantsSelection) || !bulkTargets(node.items, includesWarnings: node.kind == .worktreeProject).isEmpty
+        let items = groupItems(node)
+        return items.contains(where: wantsSelection) || !bulkTargets(items, includesWarnings: node.kind == .worktreeProject).isEmpty
     }
 
     func toggleSelection(_ node: CleanupNode) {
@@ -1031,14 +1048,16 @@ final class CleanupModel: ObservableObject {
             setItems([item], !isSelected(item))
             return
         }
-        let targets = bulkTargets(node.items, includesWarnings: node.kind == .worktreeProject)
+        let items = groupItems(node)
+        guard !items.isEmpty else { return }
+        let targets = bulkTargets(items, includesWarnings: node.kind == .worktreeProject)
         let ready = targets.filter(canSelect)
         if (ready.isEmpty ? targets : ready).contains(where: { !wantsSelection($0) }) {
             uncheckedGroups.remove(node.id)
             setItems(targets, true)
         } else {
             uncheckedGroups.insert(node.id)
-            setItems(node.items, false)
+            setItems(items, false)
         }
     }
 
@@ -1335,7 +1354,7 @@ final class CleanupModel: ObservableObject {
             let browserOpen = !row.openBrowserIDs(runningApps).isEmpty
             if !browserOpen, case .offer(let approved) = pendingMarks.removeValue(forKey: row.id),
                approved.warning == row.warning, approved.operation == row.operation,
-               CleanupItem.offer(row).canBulkMark(in: .all, includesWarnings: true) {
+               CleanupItem.offer(row).canBulkMark(in: .all, apps: runningApps, includesWarnings: true) {
                 sourceChoices[row.id] = (row, true)
             }
             if let choice = sourceChoices[row.id], choice.row.identities == row.identities,
@@ -1476,13 +1495,13 @@ final class CleanupModel: ObservableObject {
     var summary: CleanupSummary {
         let offers = selectedRows
         let copies = worktreePlan.trash
-        return .init(freed: selectionBytes, trashed: offers.reduce(0) { $0 + $1.trashBytes { $0 == .exact } }
-                     + copies.reduce(0) { $0 + ($1.deleteBytes ?? 0) },
-                     hasPermanent: offers.contains(where: \.hasPermanentItems),
-                     hasTrash: offers.contains(where: \.hasTrashItems) || !copies.isEmpty,
-                     estimatedFreed: offers.reduce(0) { $0 + $1.permanentBytes { $0 != .exact } },
-                     isProvisional: estimatingSelection,
-                     estimatedTrashed: offers.reduce(0) { $0 + $1.trashBytes { $0 != .exact } })
+        var total = CleanupSummary(freed: selectionBytes, trashed: 0,
+                                   hasPermanent: offers.contains(where: \.hasPermanentItems),
+                                   hasTrash: offers.contains(where: \.hasTrashItems) || !copies.isEmpty,
+                                   estimatedFreed: offers.reduce(0) { $0 + $1.permanentBytes { $0 != .exact } },
+                                   isProvisional: estimatingSelection)
+        total.updateTrash(offers: offers, worktrees: copies)
+        return total
     }
 
     private func refreshSelectionSize() {
@@ -1568,9 +1587,9 @@ final class CleanupModel: ObservableObject {
     @discardableResult
     func requestRemoval() -> CleanupConfirmation? {
         guard canRemove else { return nil }
-        let plan = worktreePlan, offers = selectedRows, total = summary
+        let plan = worktreePlan, offers = selectedRows, total = summary, apps = runningApps
         guard offers.isEmpty || scanContext != nil else { return nil }
-        let details = CleanupConfirmation(offers: offers, worktrees: plan.trash, total: total, apps: runningApps)
+        let details = CleanupConfirmation(offers: offers, worktrees: plan.trash, total: total, apps: apps)
         approvedRemoval = Removal(plan: plan, offers: offers, context: scanContext,
                                   approvedBrowserIDs: details.approvedBrowserIDs)
         isConfirming = true
@@ -1588,7 +1607,9 @@ final class CleanupModel: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     guard self.preparation === token else { return }
-                    guard zip(offers, pinned).allSatisfy({ $1.isSelectable && $1.paths == $0.paths }) else {
+                    guard zip(offers, pinned).allSatisfy({
+                        $1.isSelectable && $1.paths == $0.paths && (!$0.needsDependencyInventory || $1.estimate?.kind == .exact)
+                    }) else {
                         self.discardConfirmation()
                         self.message = tx("A project folder changed. Scan again before cleaning.",
                                           "Cambió una carpeta de proyecto. Vuelve a analizar antes de liberar espacio.")
@@ -1596,6 +1617,9 @@ final class CleanupModel: ObservableObject {
                     }
                     self.approvedRemoval = Removal(plan: plan, offers: pinned, context: context,
                                                    approvedBrowserIDs: details.approvedBrowserIDs)
+                    var pinnedTotal = total
+                    pinnedTotal.updateTrash(offers: pinned, worktrees: plan.trash)
+                    self.confirmation = CleanupConfirmation(offers: pinned, worktrees: plan.trash, total: pinnedTotal, apps: apps)
                     self.preparingConfirmation = false
                 }
             }
@@ -1637,12 +1661,12 @@ final class CleanupModel: ObservableObject {
             let copied = plan.trash.filter { removed.contains($0.id) }
             let trashed = outcome.trashedBytes + executions.reduce(0) { $0 + $1.trashed }
             let freed = executions.reduce(0) { $0 + $1.freed }
-            let browsers = Array(Set(executions.compactMap(\.openBrowser))).sorted()
+            let browsers = Array(Set(executions.compactMap(\.browserIssue)))
             let locations = outcome.recoveryLocations + executions.flatMap { $0.result.recoveryLocations }
-            let skipped = executions.filter { !$0.result.done && $0.openBrowser == nil }
+            let skipped = executions.filter { !$0.result.done && $0.browserIssue == nil }
                 .reduce(plan.trash.count - copied.count) { $0 + max(0, ($1.result.skippedItems ?? 1) - $1.result.codexSkippedItems) }
             DispatchQueue.main.async {
-                self.result = .init(freed: freed, trashed: trashed, openBrowsers: browsers, skipped: max(0, skipped - locations.count),
+                self.result = .init(freed: freed, trashed: trashed, browserIssues: browsers, skipped: max(0, skipped - locations.count),
                                     codexWasOpen: executions.contains { $0.result.codexSkippedItems > 0 }, recoveryLocations: locations)
                 self.working = false
                 self.selected = []

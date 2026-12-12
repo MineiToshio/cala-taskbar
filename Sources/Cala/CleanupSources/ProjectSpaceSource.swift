@@ -97,6 +97,8 @@ struct ProjectSpaceSource: CleanupSource {
             checked.canonicalSelectionRoots = roots
             checked.identities = checked.identities.filter { roots.contains($0.key) }
             checked.operation = roots.isEmpty ? .none : .moveToTrash(roots)
+        }
+        if roots != row.measureRoots || row.estimate?.kind != .exact {
             checked.estimate = roots.isEmpty ? nil : CacheSourceSupport.measure(checked, ctx)
         }
         return checked

@@ -57,8 +57,8 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
     private let controller: BrowserAppController
     private let approved: Set<String>
     private let timeout: TimeInterval
-    private var attempted = Set<String>()
-    private var closed: [String: [URL]] = [:]
+    private var requested: [String: [URL]] = [:]
+    private var blocked: [String: BrowserCleanupIssue.Reason] = [:]
 
     init(approved: Set<String>, controller: BrowserAppController, timeout: TimeInterval = 10) {
         self.approved = approved
@@ -67,32 +67,51 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
     }
 
     func prepare(_ row: CleanupRow, _ ctx: CleanupContext) -> BrowserPreparation {
-        guard let key = row.requiresClosedApps.first else { return .skip }
-        if !attempted.insert(key).inserted {
-            return closed[key] == nil ? .skip : .closed
+        guard let key = row.requiresClosedApps.first else { return .alreadyIdle }
+        if let reason = blocked[key] { return .blocked(reason) }
+        if requested[key] != nil {
+            return isRunning(row, ctx) ? .blocked(.opened) : .closed
         }
         let apps = ctx.refreshRunningApps()
-        if row.appBlockReason(apps) == nil {
-            attempted.remove(key)
-            return .alreadyIdle
-        }
+        guard row.appBlockReason(apps) != nil else { return .alreadyIdle }
         let ids = row.openBrowserIDs(apps)
-        guard !ids.isEmpty, ids.isSubset(of: approved) else { return .skip }
+        guard !ids.isEmpty, ids.isSubset(of: approved) else {
+            blocked[key] = .opened
+            return .blocked(.opened)
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         let urls = controller.requestQuit(bundleIDs: ids)
-        guard !urls.isEmpty else { return .skip }
+        guard !urls.isEmpty else {
+            blocked[key] = .quitFailed
+            return .blocked(.quitFailed)
+        }
+        requested[key] = urls
         repeat {
             if row.appBlockReason(ctx.refreshRunningApps()) == nil && !controller.hasProcesses(in: urls) {
-                closed[key] = urls
                 return .closed
             }
-            if ProcessInfo.processInfo.systemUptime >= deadline { return .skip }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                blocked[key] = .timedOut
+                return .blocked(.timedOut)
+            }
             Thread.sleep(forTimeInterval: 0.1)
         } while true
     }
 
+    func isRunning(_ row: CleanupRow, _ ctx: CleanupContext) -> Bool {
+        guard let key = row.requiresClosedApps.first else { return row.appBlockReason(ctx.refreshRunningApps()) != nil }
+        if blocked[key] != nil { return true }
+        let running = row.appBlockReason(ctx.refreshRunningApps()) != nil
+            || (requested[key].map { controller.hasProcesses(in: $0) } ?? false)
+        if running { blocked[key] = .opened }
+        return running
+    }
+
     func reopen() {
-        for url in Set(closed.values.flatMap({ $0 })) { controller.reopen(url) }
-        closed.removeAll()
+        for url in Set(requested.values.flatMap({ $0 })) where !controller.hasProcesses(in: [url]) {
+            controller.reopen(url)
+        }
+        requested.removeAll()
+        blocked.removeAll()
     }
 }

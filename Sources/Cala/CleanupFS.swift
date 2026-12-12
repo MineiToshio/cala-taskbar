@@ -121,14 +121,17 @@ enum CleanupFS {
     }
 
     static func emptyContentsMeasured(roots: [String], keep: [String], context: CleanupContext,
+                                      stopBeforeRemoval: () -> String? = { nil },
                                       verifyRoot: (String) -> Bool = { _ in true })
         -> (problems: [String], bytes: Int64) {
         var bytes: Int64 = 0
-        let problems = empty(roots: roots, keep: keep, context: context, verifyRoot: verifyRoot) { bytes += $0 }
+        let problems = empty(roots: roots, keep: keep, context: context,
+                             stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot) { bytes += $0 }
         return (problems, bytes)
     }
 
     private static func empty(roots: [String], keep: [String], context: CleanupContext,
+                              stopBeforeRemoval: () -> String?,
                               verifyRoot: (String) -> Bool,
                               record: @escaping (Int64) -> Void) -> [String] {
         guard !roots.isEmpty else { return [] }
@@ -172,6 +175,7 @@ enum CleanupFS {
                 problems.append(problem(root, tx("The folder changed or is in use.", "La carpeta cambió o está en uso.")))
                 continue
             }
+            if let reason = stopBeforeRemoval() { return problems + [reason] }
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
             if kept.contains(where: { contains($0, rootKey) }) { continue }
             let walk = Removal(

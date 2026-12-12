@@ -232,7 +232,7 @@ enum ProjectDiscovery {
                 lock.withLock { newest[cwd] = max(newest[cwd] ?? .distantPast, dated.date) }
             }
         }
-        return newest.map { Candidate(path: $0.key, origin: .codexHistory, date: $0.value) }
+        return isCancelled() ? [] : newest.map { Candidate(path: $0.key, origin: .codexHistory, date: $0.value) }
     }
 
     private static func transcriptCWD(_ file: URL, claude: Bool, services: Services) -> String? {

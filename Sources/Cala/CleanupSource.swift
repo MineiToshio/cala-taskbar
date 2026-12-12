@@ -171,6 +171,7 @@ struct CleanupContext {
     var deferToolValidation = false
     var worktreeRootInUse: (String) -> Bool = { _ in false }
     var browserClosedByCala = false
+    var browserIsRunning: (() -> Bool)?
     var deferProjectInventory = false
     var now: Date
     var isCancelled: () -> Bool

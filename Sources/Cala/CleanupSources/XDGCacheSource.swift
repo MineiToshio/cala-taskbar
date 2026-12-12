@@ -190,6 +190,7 @@ enum CacheSourceSupport {
     }
 
     static func perform(_ row: CleanupRow, fresh rows: [CleanupRow], ctx: CleanupContext,
+                        stopBeforeRemoval: () -> String? = { nil },
                         verifyRoot: (String) -> Bool = { _ in true }) -> CleanupRunResult {
         let fresh = rows.first { $0.id == row.id && $0.source == row.source }
         guard row.isSelectable, let fresh, fresh.isSelectable, !ctx.isCancelled(),
@@ -210,7 +211,8 @@ enum CacheSourceSupport {
         guard !roots.isEmpty else { return .init(rowID: row.id, done: false, problems: [changed]) }
         var context = ctx
         context.approvedEntries = row.identities
-        let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context, verifyRoot: verifyRoot)
+        let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context,
+                                                      stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
         var problems = removal.problems
         if roots.count < offered.count { problems.append(changed) }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes)
