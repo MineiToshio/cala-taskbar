@@ -102,7 +102,7 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var canSelectForCleanup: Bool {
-        finishedForCleanup && !checkingState && !measuringSize && deleteBytes != nil
+        finishedForCleanup && !checkingState && !measuringSize && (deleteBytes ?? 0) > 0
     }
 
     var displayName: String { node.branch ?? (node.head.isEmpty ? name : String(node.head.prefix(7))) }
@@ -410,7 +410,13 @@ enum Cleanup {
         CleanupTiming.measure("lsof") { queryBusyPaths(for: path) }
     }
 
-    private static func queryBusyPaths(for path: String) -> [String]? {
+    /// A shell or editor working in the root is enough to exclude a whole copy.
+    /// Only the full recursive probe can establish that a worktree is idle.
+    static func worktreeRootInUse(_ path: String) -> Bool {
+        CleanupTiming.measure("lsof root") { queryBusyPaths(for: path, rootOnly: true) == [path] }
+    }
+
+    private static func queryBusyPaths(for path: String, rootOnly: Bool = false) -> [String]? {
         let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -418,12 +424,12 @@ enum Cleanup {
         guard fstat(fd, &info) == 0 else { return nil }
         let arguments: [String]
         switch info.st_mode & S_IFMT {
-        case S_IFDIR: arguments = ["+D", path]
+        case S_IFDIR: arguments = rootOnly ? [path] : ["+D", path]
         case S_IFREG: arguments = [path]
         default: return nil
         }
         let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-nP", "-Fpf"] + arguments, cwd: "/",
-                                            env: ["LC_ALL": "C", "PATH": "/usr/bin:/bin"], timeout: 20)
+                                            env: ["LC_ALL": "C", "PATH": "/usr/bin:/bin"], timeout: rootOnly ? 1 : 20)
         guard result.status == 0, result.err.isEmpty, result.out.last == 10,
               let fields = String(data: result.out, encoding: .utf8) else { return nil }
         var process: pid_t?
@@ -564,7 +570,9 @@ enum CleanupItem {
 
     var recommended: Bool {
         switch self {
-        case .offer(let row): return row.isRecommended && !row.requiresIndividualSelection
+        case .offer(let row):
+            let pendingInventory = row.needsDependencyInventory && row.isEligible && row.autoMarkable && row.recognized && row.safety == .safe
+            return (row.isRecommended || pendingInventory) && !row.requiresIndividualSelection
         case .worktree(let row): return row.preselectedForCleanup()
         }
     }
@@ -584,12 +592,15 @@ enum CleanupItem {
     }
 
     func visible(in filter: CleanupFilter) -> Bool {
+        guard !pending else { return false }
         guard filter == .safe else { return true }
         switch self {
         case .offer(let row):
-            return recommended || (row.safety != .review && !row.requiresIndividualSelection && row.warning == nil)
+            // An open browser can be offered here without opting the user into a quit.
+            return row.safety == .safe && row.recognized && row.isEligible && row.warning == nil
+                && !row.requiresIndividualSelection && (row.estimate?.bytes ?? 0) > 0
         case .worktree(let row):
-            return row.checkingState || row.warning == nil
+            return row.canSelectForCleanup && row.preselectedForCleanup() && row.warning == nil
         }
     }
 
@@ -608,7 +619,7 @@ enum CleanupItem {
 }
 
 struct CleanupNode: Identifiable {
-    enum Kind { case section, group, worktreeProject, item, info }
+    enum Kind { case section, group, worktreeProject, dependencyProject, item, info }
 
     let id: String
     let title: String
@@ -625,18 +636,32 @@ struct CleanupNode: Identifiable {
     var children: [Self] = []
     var item: CleanupItem? = nil
     var infoBytes: Int64? = nil
+    var hiddenCount = 0
+
+    var moreInAll: String? {
+        guard hiddenCount > 0 else { return nil }
+        return tx("\(hiddenCount) more in “All”", "\(hiddenCount) más en «Todos»")
+    }
 
     var items: [CleanupItem] { item.map { [$0] } ?? children.flatMap(\.items) }
     var canExpand: Bool { !children.isEmpty }
     var groupIDs: [String] { (canExpand ? [id] : []) + children.flatMap(\.groupIDs) }
 
     func filtered(_ filter: CleanupFilter) -> Self? {
-        if kind == .info { return filter == .all ? self : nil }
-        if let item, !item.visible(in: filter) { return nil }
+        if kind == .info { return self }
+        if let item {
+            if item.visible(in: filter) { return self }
+            // A single dependency offer doubles as its project heading. Keep just
+            // the heading and link, never its checkbox or folder list.
+            guard kind == .dependencyProject, item.visible(in: .all) else { return nil }
+            return CleanupNode(id: id, title: title, kind: kind, hiddenCount: 1)
+        }
         var node = self
-        // A project-level offer can also present its folder inventory as informational rows.
-        if item == nil { node.children = children.compactMap { $0.filtered(filter) } }
-        return item != nil || node.canExpand || hasOtherAges ? node : nil
+        node.children = children.compactMap { $0.filtered(filter) }
+        if filter == .safe && (kind == .section || kind == .worktreeProject || kind == .dependencyProject) {
+            node.hiddenCount = items.filter { $0.visible(in: .all) && !$0.visible(in: .safe) }.count
+        }
+        return node.hiddenCount > 0 || node.canExpand || hasOtherAges ? node : nil
     }
 
     func suppressingDefaults(in unchecked: Set<String>) -> [String] {
@@ -725,14 +750,19 @@ struct CleanupConfirmation: Identifiable {
         let hasTrash: Bool
         let deletesNow: Bool
         let irreversible: Bool
+        var estimated = false
     }
 
     let id = UUID()
     let total: CleanupSummary
     let items: [Item]
     let includesRecentConversations: Bool
+    let browserNames: [String]
+    let approvedBrowserIDs: Set<String>
 
-    init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary) {
+    init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = []) {
+        approvedBrowserIDs = Set(offers.flatMap { $0.openBrowserIDs(apps) })
+        browserNames = Set(offers.filter { !$0.openBrowserIDs(apps).isEmpty }.map(\.title)).sorted()
         self.total = total
         items = worktrees.map { row in
             Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: row.warning,
@@ -740,7 +770,7 @@ struct CleanupConfirmation: Identifiable {
         } + offers.map { row in
             Item(id: row.id, title: row.confirmationName, warning: row.warning, bytes: row.estimate?.bytes,
                  hasTrash: row.hasTrashItems, deletesNow: row.hasPermanentItems,
-                 irreversible: row.requiresIndividualSelection)
+                 irreversible: row.requiresIndividualSelection, estimated: row.estimate?.kind != .exact)
         }
         includesRecentConversations = offers.contains { $0.conversationFilter == .allExceptOpen }
     }
@@ -775,7 +805,7 @@ struct CleanupResult: Identifiable {
             lines.append(tx("\(size) stayed in the Trash in case you need them.", "\(size) quedaron en la Papelera por si los necesitas."))
         }
         lines += openBrowsers.map {
-            tx("\($0) was open and was left for next time.", "\($0) estaba abierto y se dejó para la próxima vez.")
+            tx("\($0) didn’t quit. Its cache wasn’t cleaned.", "\($0) no se cerró; no se limpió")
         }
         lines += recoveryLocations.map { path in
             tx("The folder could not be put back. Look for it at \(path)", "No se pudo devolver la carpeta. Búscala en \(path)")
@@ -791,24 +821,6 @@ struct CleanupResult: Identifiable {
     }
 }
 
-private final class CleanupProjectLookup: @unchecked Sendable {
-    private let ready = DispatchGroup()
-    private var projects: [DiscoveredProject] = []
-
-    init(_ discover: @escaping () -> [DiscoveredProject]) {
-        ready.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            self.projects = discover()
-            self.ready.leave()
-        }
-    }
-
-    func wait() -> [DiscoveredProject] {
-        ready.wait()
-        return projects
-    }
-}
-
 final class CleanupModel: ObservableObject {
     static let shared = CleanupModel()
 
@@ -817,6 +829,7 @@ final class CleanupModel: ObservableObject {
     @Published private(set) var backups: [CalaBackup] = []
     @Published private(set) var trashedCopies: [WorktreeTrashRecord] = []
     @Published private(set) var disk: DiskInfo?
+    @Published private(set) var progress = CleanupScanProgress()
     @Published private(set) var scanningWorktrees = false
     @Published private(set) var scanningRows = false
     @Published private(set) var discoveringConversations = true
@@ -838,12 +851,13 @@ final class CleanupModel: ObservableObject {
     @Published var filter: CleanupFilter = .safe
     @Published var expansion = CleanupExpansion()
     @Published private(set) var confirmation: CleanupConfirmation?
+    @Published private(set) var preparingConfirmation = false
     @Published private(set) var conversationFilter: AgentConversationFilter = .olderThan30Days
 
     private var scanToken: ModuleCancellation?
     private var reviewToken: ModuleCancellation?
     private var scanContext: CleanupContext?
-    private var lastScan: TimeInterval?
+    private var preparation: ModuleCancellation?
     private var selectionRequest = UUID()
     private var previousSelection: [CleanupRow] = []
     private var isWindowOpen = false
@@ -865,7 +879,8 @@ final class CleanupModel: ObservableObject {
     var calculating: Bool { scanning || reviewing || discoveringConversations || estimatingSelection }
     var canRemove: Bool { !working && !isConfirming && (!worktreePlan.isEmpty || !selectedRows.isEmpty) }
 
-    init(selectionEstimator: CleanupSelectionEstimator = .init()) {
+    init(selectionEstimator: CleanupSelectionEstimator = .init(), runningApps: [RunningAppInfo] = []) {
+        self.runningApps = runningApps
         engine = CleanupEngine(sources: [AppCacheSource(), XcodeSource(), ToolCacheSource(), DockerCleanupSource(),
                                          ProjectSpaceSource(), AgentHistorySource()],
                                cache: .init(selectionEstimator: selectionEstimator))
@@ -904,16 +919,21 @@ final class CleanupModel: ObservableObject {
         let affected = rows.filter { $0.appBlockReason(apps) != $0.appBlockReason(runningApps) }
         runningApps = apps
         guard isWindowOpen, !affected.isEmpty else { return }
-        // Block newly open apps immediately. A rescan verifies still-closed browsers before reselecting.
+        for row in affected where row.source == .browsers {
+            sourceChoices.removeValue(forKey: row.id)
+            pendingMarks.removeValue(forKey: row.id)
+        }
         selected.subtract(affected.filter { $0.appBlockReason(apps) != nil }.map(\.id))
         refreshSelectionSize()
         if isWindowActive && !isConfirming && !working && result == nil { scan() }
     }
 
-    func appBlockReason(_ row: CleanupRow) -> String? { row.appBlockReason(runningApps) }
+    func appBlockReason(_ row: CleanupRow) -> String? {
+        row.openBrowserIDs(runningApps).isEmpty ? row.appBlockReason(runningApps) : nil
+    }
 
     private func isAvailable(_ row: CleanupRow) -> Bool {
-        row.isSelectable && row.operation != .none && !row.isMeasuring && row.estimate != nil && appBlockReason(row) == nil
+        (row.isSelectable || (row.isEligible && row.needsDependencyInventory)) && row.operation != .none && !row.isMeasuring && row.estimate != nil && appBlockReason(row) == nil
     }
 
     func canSelect(_ row: CleanupRow) -> Bool {
@@ -925,8 +945,13 @@ final class CleanupModel: ObservableObject {
     }
 
     private var windowOffers: [CleanupRow] {
-        rows.filter { row in
-            row.belongsInCleanupWindow && (row.blockedReason != nil || row.isMeasuring || (row.estimate?.bytes ?? 0) > 0)
+        // Wait for both groups before deciding if the project is a single row or a parent.
+        let pending = Set(rows.filter { $0.source == .projects && $0.isMeasuring }.compactMap(\.revealPath))
+        return rows.filter { row in
+            if row.source == .projects, let path = row.revealPath, pending.contains(path) { return false }
+            guard row.belongsInCleanupWindow, !row.isMeasuring, row.estimate?.bytes != 0 else { return false }
+            if let reason = row.blockedReason { return !reason.isEmpty }
+            return (row.estimate?.bytes ?? 0) > 0 && (row.isSelectable || row.needsDependencyInventory)
         }
     }
 
@@ -1105,7 +1130,7 @@ final class CleanupModel: ObservableObject {
         )
         let discoverProjects = { ProjectDiscovery.discover(inputs, isCancelled: { token.isCancelled }) }
         let projects = progressive ? [] : discoverProjects()
-        let projectTask = progressive ? CleanupProjectLookup(discoverProjects) : nil
+        let projectTask = progressive ? CleanupLookup(discoverProjects) : nil
         var context = CleanupContext(home: home, environment: environment,
                      tools: ToolLocator(environment: environment, home: home, developerToolsInstalled: WorktreeGit.available),
                      runner: runner, runningApps: apps, ownBundleID: ownBundleID,
@@ -1116,6 +1141,8 @@ final class CleanupModel: ObservableObject {
                      refreshProjects: { ProjectDiscovery.discover(inputs, isCancelled: { false }) },
                      loadProjects: projectTask.map { task in { task.wait() } })
         context.deferChecks = progressive
+        context.deferProjectInventory = progressive
+        if progressive { context.worktreeRootInUse = Cleanup.worktreeRootInUse }
         return context
     }
 
@@ -1132,19 +1159,10 @@ final class CleanupModel: ObservableObject {
         let ownBundleID = Bundle.main.bundleIdentifier
         runningApps = apps
         discoveringConversations = true
-        let now = ProcessInfo.processInfo.systemUptime
-        if let lastScan, now - lastScan < CleanupLimits.rescanAfter {
-            for index in rows.indices { rows[index].isMeasuring = true }
-            for index in worktrees.indices {
-                worktrees[index].checkingState = true
-                worktrees[index].measuringSize = true
-            }
-        } else {
-            rows = []
-            worktrees = []
-            review = CleanupReview()
-        }
-        lastScan = now
+        rows = []
+        worktrees = []
+        review = CleanupReview()
+        progress = CleanupScanProgress()
         selected = []
         actions = [:]
         scanReview()
@@ -1164,11 +1182,15 @@ final class CleanupModel: ObservableObject {
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 let copies = Self.scanRepos(context, engine: worktreeEngine, logURL: WorktreeRemoval.trashLogURL,
-                    onRows: { repo, rows in
+                    onProgress: { done, total in
                         DispatchQueue.main.async {
                             guard self.scanToken === token else { return }
-                            self.worktrees.removeAll { $0.repoRoot == repo }
-                            self.worktrees += rows
+                            self.progress.worktrees = (done, total)
+                        }
+                    }, onRows: { repo, rows in
+                        DispatchQueue.main.async {
+                            guard self.scanToken === token else { return }
+                            self.worktrees = self.worktrees.filter { $0.repoRoot != repo } + rows
                             self.restoreChoices()
                         }
                     })
@@ -1178,6 +1200,7 @@ final class CleanupModel: ObservableObject {
                     self.backups = copies.backups
                     self.trashedCopies = copies.trashed
                     self.scanningWorktrees = false
+                    self.progress.finish(.worktrees)
                     self.restoreChoices()
                     self.prunePendingMarks()
                 }
@@ -1187,8 +1210,8 @@ final class CleanupModel: ObservableObject {
             }, onBatch: { category, rows in
                 DispatchQueue.main.async {
                     guard self.scanToken === token else { return }
-                    self.rows.removeAll { $0.source == category }
                     self.rows += rows
+                    self.progress.discovered(category, rows: rows)
                     if category == .agentHistory { self.discoveringConversations = false }
                     self.restoreChoices()
                 }
@@ -1196,12 +1219,14 @@ final class CleanupModel: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.scanToken === token, let index = self.rows.firstIndex(where: { $0.id == row.id }) else { return }
                     self.rows[index] = row
+                    self.progress.measured(row.source)
                     self.restoreChoices()
                 }
             })
             DispatchQueue.main.async {
                 guard self.scanToken === token else { return }
                 self.scanningRows = false
+                self.progress.finishOffers()
                 self.discoveringConversations = false
                 self.rows.removeAll { $0.isMeasuring }
                 self.restoreChoices()
@@ -1264,6 +1289,7 @@ final class CleanupModel: ObservableObject {
                 guard self.reviewToken === token else { return }
                 self.review = review
                 self.reviewing = false
+                self.progress.finishReview()
                 self.reviewToken = nil
             }
         }
@@ -1306,7 +1332,8 @@ final class CleanupModel: ObservableObject {
         selected = Set(windowOffers.compactMap { row in
             guard row.conversationFilter == nil || row.conversationFilter == conversationFilter,
                   canSelect(row, excluding: roots) else { return nil }
-            if case .offer(let approved) = pendingMarks.removeValue(forKey: row.id),
+            let browserOpen = !row.openBrowserIDs(runningApps).isEmpty
+            if !browserOpen, case .offer(let approved) = pendingMarks.removeValue(forKey: row.id),
                approved.warning == row.warning, approved.operation == row.operation,
                CleanupItem.offer(row).canBulkMark(in: .all, includesWarnings: true) {
                 sourceChoices[row.id] = (row, true)
@@ -1317,12 +1344,13 @@ final class CleanupModel: ObservableObject {
                choice.row.dependencyFolders == row.dependencyFolders, choice.row.conversationItems == row.conversationItems {
                 return choice.checked ? row.id : nil
             }
-            return !suppressDefaults && !suppressed.contains(row.id) && CleanupItem.offer(row).recommended ? row.id : nil
+            return !browserOpen && !suppressDefaults && !suppressed.contains(row.id) && CleanupItem.offer(row).recommended ? row.id : nil
         })
         refreshSelectionSize()
     }
 
     static func scanRepos(_ ctx: CleanupContext, engine: CleanupEngine, logURL: URL, readOnly: Bool = false,
+                          onProgress: @escaping (Int, Int) -> Void = { _, _ in },
                           onRows: @escaping (String, [WorktreeRow]) -> Void = { _, _ in })
         -> (rows: [WorktreeRow], backups: [CalaBackup], trashed: [WorktreeTrashRecord]) {
         guard !ctx.isCancelled() else { return ([], [], []) }
@@ -1336,107 +1364,84 @@ final class CleanupModel: ObservableObject {
         }
         let trashed = WorktreeTrashLog.load(logURL)
         let codexHome = paths.expandingHome(ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex") ?? ""
-        let group = DispatchGroup(), measurements = DispatchGroup(), lock = NSLock()
-        let limit = DispatchSemaphore(value: CleanupLimits.progressiveWorkers)
+        engine.invalidateMeasurements()
+        let lock = NSLock()
         var found = WorktreeInventory()
         var displayed: [String: [WorktreeRow]] = [:]
-
-        for repo in repos {
-            limit.wait()
-            if ctx.isCancelled() { limit.signal(); break }
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { limit.signal(); group.leave() }
-                let listing: [WorktreeListEntry]
-                switch RepoContext.list(repo) {
-                case .success(let entries): listing = entries
-                case .failure:
-                    lock.withLock { found.problems.append(.init(repoRoot: repo, message: "")) }
-                    onRows(repo, [])
-                    return
+        var listings: [String: [WorktreeListEntry]] = [:]
+        func parallel(_ body: (String) -> Void) {
+            let workers = min(CleanupLimits.progressiveWorkers, repos.count)
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                for index in stride(from: worker, to: repos.count, by: workers) {
+                    guard !ctx.isCancelled() else { return }
+                    body(repos[index])
                 }
-                // Use Git's canonical primary checkout for every batch that replaces these rows.
-                let repoKey = listing.first?.path ?? repo
-                let previews = listing.dropFirst().compactMap { entry -> WorktreeRow? in
-                    guard !entry.bare, entry.prunable == nil,
-                          WorktreeRow.isLinkedCopy(entry.path, repo: repoKey),
-                          ctx.sameVolumeAsHome(entry.path) else { return nil }
-                    let node = WorktreeNode(path: entry.path, branch: entry.branch, head: entry.head,
-                                            locked: entry.locked, detached: entry.detached, children: [])
-                    let offer = Self.worktreeMeasurement(entry.path)
-                    return .init(repoRoot: repoKey, mainBranch: "", node: node,
-                                 agentManaged: WorktreeRow.isAgentCopy(entry.path, repo: repoKey, codexHome: codexHome),
-                                 deleteBytes: engine.preview(offer, ctx).estimate?.bytes,
-                                 checkingState: true, measuringSize: true)
+            }
+        }
+        parallel { repo in
+            let result = RepoContext.list(repo)
+            lock.withLock {
+                switch result {
+                case .success(let entries): listings[repo] = entries
+                case .failure: found.problems.append(.init(repoRoot: repo, message: ""))
                 }
-                lock.withLock {
-                    displayed[repo] = previews
-                    if !ctx.isCancelled() { onRows(repoKey, previews) }
-                }
-                let hasTrashRecords = trashed.contains { $0.repo == repo }
-                let hasLockedCopies = listing.dropFirst().contains { $0.locked }
-                guard (!previews.isEmpty || hasTrashRecords || hasLockedCopies), !ctx.isCancelled() else { return }
-                var sizeReady: [String: DispatchGroup] = [:]
-                for row in previews where sizeReady[row.id] == nil {
-                    let ready = DispatchGroup()
-                    sizeReady[row.id] = ready
-                    ready.enter()
-                    measurements.enter()
-                    engine.enqueueMeasurement(Self.worktreeMeasurement(row.id), ctx) { measured in
-                        defer { ready.leave(); measurements.leave() }
-                        lock.withLock {
-                            guard !ctx.isCancelled(), let index = displayed[repo]?.firstIndex(where: { $0.id == row.id }) else { return }
-                            displayed[repo]?[index].deleteBytes = measured?.estimate?.bytes
-                            displayed[repo]?[index].measuringSize = false
-                            onRows(repoKey, displayed[repo] ?? [])
+            }
+        }
+        let total = listings.values.reduce(0) { count, list in
+            count + list.dropFirst().filter { !$0.bare && $0.prunable == nil }.count
+        }
+        var completed = 0
+        onProgress(0, total)
+        parallel { repo in
+            guard let listing = listings[repo], let repoKey = listing.first?.path else { return }
+            let candidates = Set(listing.dropFirst().compactMap { entry -> String? in
+                guard !entry.bare, entry.prunable == nil, WorktreeRow.isLinkedCopy(entry.path, repo: repoKey),
+                      ctx.sameVolumeAsHome(entry.path) else { return nil }
+                return entry.path
+            })
+            guard !candidates.isEmpty || trashed.contains(where: { $0.repo == repo }) ||
+                    listing.dropFirst().contains(where: { $0.locked }) else { return }
+            let scan = WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: [], readOnly: readOnly,
+                                                 pinInventory: false, listing: listing)
+            var inventory = WorktreeInventory()
+            inventory.add(scan, busyKnown: true, trashed: trashed)
+            lock.withLock {
+                found.problems += inventory.problems
+                found.orphans += inventory.orphans
+            }
+            let nodes = inventory.rows.flatMap(\.nodes).filter { candidates.contains($0.path) }
+            let workers = min(CleanupLimits.progressiveWorkers, nodes.count)
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                for index in stride(from: worker, to: nodes.count, by: workers) {
+                    guard !ctx.isCancelled() else { return }
+                    let node = nodes[index]
+                    var row = WorktreeRow(repoRoot: repoKey, mainBranch: scan.mainBranch, node: node,
+                        agentManaged: WorktreeRow.isAgentCopy(node.path, repo: repoKey, codexHome: codexHome))
+                    if row.verdict.severity < WorktreeVerdict.busy.severity {
+                        let idle = !ctx.worktreeRootInUse(row.id)
+                            && (ctx.busyPaths(for: row.id).map { !CacheSourceSupport.overlaps(row.id, any: $0) } ?? false)
+                        if !idle { row.node = WorktreeInventory.assumeBusy(node) }
+                        else if row.canDelete { row = row.pinInventory(isCancelled: ctx.isCancelled) }
+                    }
+                    guard !ctx.isCancelled() else { return }
+                    if !row.isInUse {
+                        engine.measureAll([Self.worktreeMeasurement(row.id)], ctx) { _, estimate in
+                            row.deleteBytes = estimate?.bytes
                         }
                     }
-                }
-                let scan = WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: [], readOnly: readOnly,
-                                                     pinInventory: false, listing: listing)
-                var inventory = WorktreeInventory()
-                inventory.add(scan, busyKnown: true, trashed: trashed)
-                let copies = inventory.rows.flatMap { $0.nodes }.compactMap { node -> WorktreeRow? in
-                    guard !ctx.isCancelled(), previews.contains(where: { $0.id == node.path }) else { return nil }
-                    return WorktreeRow(repoRoot: repoKey, mainBranch: scan.mainBranch, node: node,
-                                       agentManaged: WorktreeRow.isAgentCopy(node.path, repo: repoKey, codexHome: codexHome))
-                }
-                lock.withLock {
-                    found.problems += inventory.problems
-                    found.orphans += inventory.orphans
-                    let previous = displayed[repo] ?? []
-                    displayed[repo] = copies.map { copy in
-                        var row = copy
-                        let measured = previous.first { $0.id == row.id }
-                        row.deleteBytes = measured?.deleteBytes
-                        row.measuringSize = measured?.measuringSize ?? false
-                        row.checkingState = row.verdict.severity < WorktreeVerdict.busy.severity
-                        return row
-                    }
-                    if !ctx.isCancelled() { onRows(repoKey, displayed[repo] ?? []) }
-                }
-                // Locked or unreadable copies already have a stronger classification.
-                for row in copies where row.verdict.severity < WorktreeVerdict.busy.severity && !ctx.isCancelled() {
-                    let usage = ctx.busyPaths(for: row.id)
-                    let idle = usage.map { !CacheSourceSupport.overlaps(row.id, any: $0) } ?? false
-                    var checked = row
-                    if !idle {
-                        checked.node = WorktreeInventory.assumeBusy(row.node)
-                    } else if row.canDelete {
-                        sizeReady[row.id]?.wait()
-                        if !ctx.isCancelled() { checked = row.pinInventory(isCancelled: ctx.isCancelled) }
-                    }
+                    // A listing is not a visibility decision. Publish a cumulative batch only
+                    // after Git, usage, provenance, inventory and the zero-size check agree.
                     lock.withLock {
-                        guard !ctx.isCancelled(), let index = displayed[repo]?.firstIndex(where: { $0.id == row.id }) else { return }
-                        displayed[repo]?[index].node = checked.node
-                        displayed[repo]?[index].checkingState = false
+                        guard !ctx.isCancelled() else { return }
+                        completed += 1
+                        onProgress(completed, total)
+                        guard row.isInUse || (row.deleteBytes ?? 0) > 0 else { return }
+                        displayed[repo, default: []].append(row)
                         onRows(repoKey, displayed[repo] ?? [])
                     }
                 }
             }
         }
-        group.wait()
-        measurements.wait()
         guard !ctx.isCancelled() else { return ([], [], []) }
         let scanned = Set(repos).subtracting(found.problems.map(\.repoRoot))
         if !readOnly {
@@ -1557,7 +1562,7 @@ final class CleanupModel: ObservableObject {
         let plan: WorktreePlan
         let offers: [CleanupRow]
         let context: CleanupContext?
-        let openBrowsers: [String]
+        let approvedBrowserIDs: Set<String>
     }
 
     @discardableResult
@@ -1565,16 +1570,43 @@ final class CleanupModel: ObservableObject {
         guard canRemove else { return nil }
         let plan = worktreePlan, offers = selectedRows, total = summary
         guard offers.isEmpty || scanContext != nil else { return nil }
-        let details = CleanupConfirmation(offers: offers, worktrees: plan.trash, total: total)
-        let openBrowsers = windowOffers.filter { $0.source == .browsers && appBlockReason($0) != nil }.map(\.title)
+        let details = CleanupConfirmation(offers: offers, worktrees: plan.trash, total: total, apps: runningApps)
         approvedRemoval = Removal(plan: plan, offers: offers, context: scanContext,
-                                  openBrowsers: openBrowsers)
+                                  approvedBrowserIDs: details.approvedBrowserIDs)
         isConfirming = true
         confirmation = details
+        if offers.contains(where: \.needsDependencyInventory), let context = scanContext {
+            let token = ModuleCancellation()
+            preparation = token
+            preparingConfirmation = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                var check = context
+                check.deferProjectInventory = false
+                check.isCancelled = { token.isCancelled }
+                let pinned = offers.map { row in
+                    row.needsDependencyInventory ? ProjectSpaceSource().prepareMeasured(row, check) : row
+                }
+                DispatchQueue.main.async {
+                    guard self.preparation === token else { return }
+                    guard zip(offers, pinned).allSatisfy({ $1.isSelectable && $1.paths == $0.paths }) else {
+                        self.discardConfirmation()
+                        self.message = tx("A project folder changed. Scan again before cleaning.",
+                                          "Cambió una carpeta de proyecto. Vuelve a analizar antes de liberar espacio.")
+                        return
+                    }
+                    self.approvedRemoval = Removal(plan: plan, offers: pinned, context: context,
+                                                   approvedBrowserIDs: details.approvedBrowserIDs)
+                    self.preparingConfirmation = false
+                }
+            }
+        }
         return details
     }
 
     func discardConfirmation() {
+        preparation?.cancel()
+        preparation = nil
+        preparingConfirmation = false
         approvedRemoval = nil
         confirmation = nil
         isConfirming = false
@@ -1586,11 +1618,10 @@ final class CleanupModel: ObservableObject {
         },
         finished: (() -> Void)? = nil
     ) {
-        guard let removal = approvedRemoval, !working else { return }
+        guard let removal = approvedRemoval, !working, !preparingConfirmation else { return }
         working = true
         discardConfirmation()
         cancelScan()
-        lastScan = nil
         let engine = self.engine
         let plan = removal.plan, offers = removal.offers
         DispatchQueue.global(qos: .utility).async {
@@ -1599,13 +1630,14 @@ final class CleanupModel: ObservableObject {
             if var context = removal.context, !offers.isEmpty {
                 context.now = Date()
                 context.isCancelled = { false }
-                executions = engine.performMeasured(offers, context)
+                let session = CleanupBrowserSession(approved: removal.approvedBrowserIDs, controller: WorkspaceBrowserController())
+                executions = engine.performMeasured(offers, context, browsers: session)
             }
             let removed = Set(outcome.removed)
             let copied = plan.trash.filter { removed.contains($0.id) }
             let trashed = outcome.trashedBytes + executions.reduce(0) { $0 + $1.trashed }
             let freed = executions.reduce(0) { $0 + $1.freed }
-            let browsers = Array(Set(removal.openBrowsers + executions.compactMap(\.openBrowser))).sorted()
+            let browsers = Array(Set(executions.compactMap(\.openBrowser))).sorted()
             let locations = outcome.recoveryLocations + executions.flatMap { $0.result.recoveryLocations }
             let skipped = executions.filter { !$0.result.done && $0.openBrowser == nil }
                 .reduce(plan.trash.count - copied.count) { $0 + max(0, ($1.result.skippedItems ?? 1) - $1.result.codexSkippedItems) }
@@ -1632,7 +1664,25 @@ final class CleanupModel: ObservableObject {
 }
 
 extension CleanupModel {
-    var visibleSections: [CleanupNode] { sections.compactMap { $0.filtered(filter) } }
+    var visibleSections: [CleanupNode] {
+        sections.compactMap { section in
+            if let visible = section.filtered(filter) { return visible }
+            guard scanning && progress.loading(section.id) else { return nil }
+            return CleanupNode(id: section.id, title: section.title, kind: .section)
+        }
+    }
+
+    func showAll(from node: CleanupNode) {
+        // Reveal the affected branch, including groups omitted entirely by Safe.
+        func reveal(_ current: CleanupNode, inside: Bool) {
+            let matched = inside || current.id == node.id
+            if matched && current.canExpand && current.items.contains(where: { !$0.visible(in: .safe) }),
+               !expansion.contains(current.id) { expansion.toggle(current.id) }
+            for child in current.children { reveal(child, inside: matched) }
+        }
+        for section in sections { reveal(section, inside: false) }
+        filter = .all
+    }
 
     var hiddenSelectionCount: Int {
         sections.flatMap(\.items).filter { wantsSelection($0) && !$0.visible(in: filter) }.count
@@ -1654,7 +1704,7 @@ extension CleanupModel {
             detail: tx("Browsers recreate these files as needed.", "Los navegadores vuelven a crear estos archivos."),
             children: browsers.isEmpty ? [] : [browserGroup])
 
-        let projects = Dictionary(grouping: worktrees, by: \.repoRoot)
+        let projects = Dictionary(grouping: worktrees.filter { !$0.checkingState && !$0.measuringSize && ($0.isInUse || ($0.deleteBytes ?? 0) > 0) }, by: \.repoRoot)
         let copies = CleanupNode(id: "worktrees", title: "Worktrees", kind: .section,
             detail: tx("Working copies go to the Trash with their files intact.",
                        "Las copias de trabajo van completas a la Papelera."),
@@ -1665,7 +1715,7 @@ extension CleanupModel {
             .sorted { !$0.isCodexHistory && $1.isCodexHistory }
         let conversations = CleanupNode(id: "conversations", title: CleanupWindowText.conversations, kind: .section,
             subtitle: tx("Claude Code and Codex", "Claude Code y Codex"),
-            detail: current.contains { CleanupItem.offer($0).visible(in: filter) }
+            detail: !current.isEmpty
                 ? tx("Cala keeps open conversations and agent memory.", "Cala conserva las conversaciones abiertas y la memoria de los agentes.")
                 : tx("There are no conversations for this age and filter.", "No hay conversaciones para esta antigüedad y este filtro."),
             showsAgePicker: true, hasOtherAges: histories.contains { CleanupItem.offer($0).visible(in: filter) },
@@ -1705,7 +1755,8 @@ extension CleanupModel {
     }
 
     private func offerNode(_ row: CleanupRow) -> CleanupNode {
-        let blocked = row.blockedReason ?? appBlockReason(row)
+        let blocked = row.blockedReason ?? appBlockReason(row) ?? (canSelect(row) ? nil :
+            tx("Already included in a selected worktree.", "Ya está incluido en un worktree marcado."))
         let subtitle: String?
         if row.isCodexHistory { subtitle = CleanupWindowText.forever }
         else if row.isClaudeHistory { subtitle = tx("Go to the Trash", "Van a la Papelera") }
@@ -1717,10 +1768,13 @@ extension CleanupModel {
         else if let warning = row.warning, !warning.isEmpty {
             badge = row.requiresIndividualSelection ? tx("May hold data", "Pueden tener datos") : tx("Review", "Revisar")
         } else { badge = nil }
+        let quitNote = row.openBrowserIDs(runningApps).isEmpty ? nil :
+            tx("Cala will quit \(row.title) and reopen it.", "Cala cerrará \(row.title) y lo volverá a abrir")
         let title = row.isGoCache ? tx("Go build cache", "Caché de compilación de Go") : row.confirmationName
         return CleanupNode(id: row.id, title: title, subtitle: subtitle, date: row.lastUsed.map { CleanupWindowText.age($0) },
                            badge: badge, warning: row.warning, hasPermanentWarning: row.requiresIndividualSelection,
-                           detail: blocked ?? (row.requiresIndividualReview ? row.warning : nil),
+                           detail: blocked ?? quitNote ?? (row.isCodexHistory && row.estimate?.kind == .upTo
+                               ? row.detail : row.requiresIndividualReview ? row.warning : nil),
                            help: blocked ?? row.warning ?? row.detail, item: .offer(row))
     }
 
@@ -1729,7 +1783,7 @@ extension CleanupModel {
         let name = first.projectName ?? first.title
         if rows.count == 1 {
             var node = offerNode(first)
-            node = CleanupNode(id: node.id, title: name, kind: .group, subtitle: node.subtitle, date: node.date,
+            node = CleanupNode(id: node.id, title: name, kind: .dependencyProject, subtitle: node.subtitle, date: node.date,
                                badge: node.badge, warning: node.warning, detail: node.detail, help: node.help,
                                children: first.measureRoots.map { path in
                                    let name = first.revealPath.flatMap { WorktreeCleanupCore.relative(path, to: $0) } ?? (path as NSString).lastPathComponent
@@ -1737,7 +1791,7 @@ extension CleanupModel {
                                }, item: node.item)
             return node
         }
-        return CleanupNode(id: "project:" + key, title: name, kind: .group,
+        return CleanupNode(id: "project:" + key, title: name, kind: .dependencyProject,
             date: rows.compactMap(\.lastUsed).max().map { CleanupWindowText.age($0) },
             children: rows.map(offerNode))
     }
@@ -1759,7 +1813,7 @@ extension CleanupModel {
             title: tx("\(count) in use now · end those sessions to remove them",
                       "\(count) en uso ahora · termina esas sesiones para poder borrarlos"),
             kind: .info, help: busy.map(\.displayName).joined(separator: "\n"),
-            infoBytes: busy.compactMap(\.deleteBytes).reduce(0, +))
+            infoBytes: nil)
         let safe = rows.filter { $0.preselectedForCleanup() }.count
         let reviewing = leaves.filter { $0.warning != nil }.count
         let badge = reviewing > 0 ? tx("\(reviewing) with warnings", "\(reviewing) con aviso")
@@ -2079,7 +2133,7 @@ private extension View {
 private struct CleanupNodeView: View {
     let node: CleanupNode
     let depth: Int
-    let model: CleanupModel
+    @ObservedObject var model: CleanupModel
 
     private var expanded: Bool { model.expansion.contains(node.id) }
     private var titleInset: CGFloat { CGFloat(depth) * 18 }
@@ -2134,6 +2188,17 @@ private struct CleanupNodeView: View {
             .padding(.bottom, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        if let more = node.moreInAll {
+            Button { model.showAll(from: node) } label: {
+                Label(more, systemImage: "chevron.right").font(.caption)
+                    .foregroundStyle(.secondary).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .settingsPointer()
+            .padding(.leading, 54 + titleInset)
+            .padding(.bottom, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         if expanded {
             ForEach(node.children) { child in
                 CleanupNodeView(node: child, depth: depth + 1, model: model)
@@ -2161,7 +2226,7 @@ private struct CleanupNodeView: View {
     }
 
     @ViewBuilder private var checkbox: some View {
-        if !isInfo {
+        if !isInfo && (node.item != nil || model.canToggle(node)) {
             let enabled = node.item.map(model.canSelect) ?? model.canToggle(node)
             CleanupGroupCheckbox(title: node.title, selection: selection, enabled: enabled && !model.working) {
                 model.toggleSelection(node)
@@ -2228,7 +2293,7 @@ private struct CleanupNodeView: View {
                 .padding(.vertical, 3)
                 .foregroundStyle(warningColor)
                 .background(warningColor.opacity(0.11), in: Capsule())
-        } else if isSection {
+        } else if isSection && !node.items.isEmpty {
             let marked = node.items.filter(model.isSelected).compactMap(\.bytes).reduce(0, +)
             let size = diskBytes(marked)
             Text(marked == 0 ? tx("Nothing selected", "Nada marcado") : tx("\(size) selected", "\(size) marcados"))
@@ -2244,10 +2309,10 @@ private struct CleanupNodeView: View {
         return HStack(spacing: 5) {
             if pending { ProgressView().controlSize(.mini).accessibilityLabel(CleanupWindowText.calculating) }
             if let bytes = node.infoBytes ?? (measurements.isEmpty ? nil : measurements.reduce(0, +)) {
-                let reported: Bool = {
-                    if case .offer(let row) = node.item { return row.estimate?.kind != .exact }
+                let reported = node.items.contains { item in
+                    if case .offer(let row) = item { return row.estimate?.kind != .exact }
                     return false
-                }()
+                }
                 Text((reported ? "≈ " : "") + diskBytes(bytes)).lineLimit(1)
             }
         }
@@ -2268,8 +2333,13 @@ struct CleanupView: View {
                     header
                     toolbar(sections)
                     ForEach(sections) { section in
-                        VStack(spacing: 0) { CleanupNodeView(node: section, depth: 0, model: model) }
-                            .cleanupCard()
+                        VStack(spacing: 0) {
+                            CleanupNodeView(node: section, depth: 0, model: model)
+                            if model.scanning && model.progress.loading(section.id) {
+                                CleanupSkeleton()
+                            }
+                        }
+                        .cleanupCard()
                     }
                     if sections.isEmpty && !model.scanning {
                         Text(tx("There’s nothing to clean up with this filter.", "No hay elementos para liberar con este filtro."))
@@ -2293,6 +2363,14 @@ struct CleanupView: View {
         }) {
             if let result = model.result {
                 resultSheet(result)
+            } else if model.preparingConfirmation {
+                VStack(spacing: 14) {
+                    ProgressView(tx("Verifying project folders…", "Verificando carpetas de proyectos…"))
+                    Button(CleanupWindowText.cancel) {
+                        model.discardConfirmation()
+                        showRemoval = false
+                    }.keyboardShortcut(.cancelAction)
+                }.padding(24).frame(width: 480)
             } else if let confirmation = model.confirmation {
                 CleanupConfirmationView(confirmation: confirmation) {
                     showRemoval = false
@@ -2309,6 +2387,9 @@ struct CleanupView: View {
                 .frame(width: 560)
                 .interactiveDismissDisabled()
             }
+        }
+        .onChange(of: model.preparingConfirmation) { _, preparing in
+            if !preparing && model.confirmation == nil && !model.working { showRemoval = false }
         }
         .sheet(isPresented: $model.showRecovery) { recovery }
     }
@@ -2343,6 +2424,9 @@ struct CleanupView: View {
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(!model.canRescan)
                 .padding(.top, 3)
+            }
+            if model.scanning || model.reviewing {
+                CleanupProgressView(progress: model.progress)
             }
             if let disk = model.disk { diskStatus(disk, summary: summary) }
             hint(tx("Items in the Trash take up space until you empty it.",
@@ -2613,6 +2697,13 @@ private struct CleanupConfirmationView: View {
             if let line = confirmation.total.provisionalLine { Text(line).foregroundStyle(.secondary) }
             if let line = confirmation.total.estimateLine { Text(line).foregroundStyle(.secondary) }
             if let line = confirmation.total.trashEstimateLine { Text(line).foregroundStyle(.secondary) }
+            if !confirmation.browserNames.isEmpty {
+                let names = confirmation.browserNames.joined(separator: ", ")
+                Label(tx("Cala will quit and reopen \(names). Each browser handles tab restoration.",
+                         "Cala cerrará y volverá a abrir \(names). Cada navegador se encarga de restaurar las pestañas."),
+                      systemImage: "arrow.clockwise")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if confirmation.includesRecentConversations {
                 Label(tx("This includes recent conversations that are closed.",
                          "Esto incluye conversaciones recientes que están cerradas."), systemImage: "exclamationmark.triangle")
@@ -2668,7 +2759,7 @@ private struct CleanupConfirmationView: View {
                             Text(item.title)
                             Spacer(minLength: 8)
                             if let bytes = item.bytes {
-                                Text(diskBytes(bytes)).monospacedDigit().foregroundStyle(.secondary)
+                                Text((item.estimated ? "≈ " : "") + diskBytes(bytes)).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                         if showsWarnings, let warning = item.warning {

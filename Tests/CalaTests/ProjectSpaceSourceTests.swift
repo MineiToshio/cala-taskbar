@@ -108,6 +108,27 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: path + "/unique/.git/config"))
     }
 
+    func testProgressiveEstimateCannotRunUntilPinnedAndRejectsLateChanges() throws {
+        let checkout = try project("checkout")
+        var ctx = fixture.context(projects: [checkout])
+        ctx.deferChecks = true
+        ctx.deferProjectInventory = true
+        let source = ProjectSpaceSource()
+        let estimate = try progressiveOffer(source, ctx)
+        XCTAssertEqual(estimate.estimate?.kind, .upTo)
+        XCTAssertTrue(estimate.needsDependencyInventory)
+        XCTAssertFalse(estimate.isSelectable)
+        XCTAssertFalse(source.perform(estimate, ctx).done)
+        ctx.deferProjectInventory = false
+        let approved = source.prepareMeasured(estimate, ctx)
+        XCTAssertTrue(approved.isSelectable)
+        XCTAssertFalse(approved.needsDependencyInventory)
+        XCTAssertNotNil(approved.dependencyFolders.first?.trashInventory)
+        try fixture.write(Data([42]), at: "checkout/node_modules/late.patch")
+        XCTAssertFalse(source.perform(approved, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/late.patch"))
+    }
+
     func testPerformMovesWholeDirectoryToFixtureTrash() throws {
         let checkout = try project("checkout")
         let path = checkout.repoRoot + "/node_modules"

@@ -33,6 +33,8 @@ fileprivate struct HistoryItem {
     let activity: Date
     let archived: Bool
     var allocated: [String: Int64] = [:]
+    // The same pinned offer, projected without decoding compressed message bodies.
+    var projected: CleanupRow? = nil
 }
 
 struct AgentHistorySource: CleanupSource {
@@ -76,6 +78,11 @@ struct AgentHistorySource: CleanupSource {
         } || codexCLIIsRunning()
     }
 
+    func discoveryRoots(_ ctx: CleanupContext) -> [String]? {
+        let store = HistoryStore(ctx)
+        return [store.claude, store.codex].compactMap { $0 }
+    }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         let store = HistoryStore(ctx)
         let items = store.discover()
@@ -93,7 +100,11 @@ struct AgentHistorySource: CleanupSource {
                     return []
                 }
                 let bytes = selected.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
-                let permanent = tx("Deleted permanently", "Se borran para siempre")
+                let provisional = selected.contains { $0.estimate?.kind == .upTo }
+                let permanent = provisional
+                    ? tx("Deleted permanently. Cala will verify compressed conversations and skip any that don’t match the age you chose.",
+                         "Se borran para siempre. Cala verificará las conversaciones comprimidas y omitirá las que no cumplan la antigüedad elegida.")
+                    : tx("Deleted permanently", "Se borran para siempre")
                 return CleanupRow(id: "agentHistory:" + (codex ? "codex:" : "claude:") + filter.rawValue,
                                   source: id, title: codex ? "Codex" : "Claude Code",
                                   detail: codex ? permanent : tx("Moved to Trash", "Van a la Papelera"),
@@ -102,7 +113,7 @@ struct AgentHistorySource: CleanupSource {
                                   paths: paths,
                                   safety: selected.isEmpty ? .showOnly : .review,
                                   recognized: true, autoMarkable: false, conversationFilter: filter,
-                                  estimate: .init(bytes: bytes, kind: .exact),
+                                  estimate: .init(bytes: bytes, kind: provisional ? .upTo : .exact),
                                   operation: selected.isEmpty ? .none : codex ? .commands(commands) : .moveToTrash(paths),
                                   conversationItems: selected)
             }
@@ -145,7 +156,7 @@ struct AgentHistorySource: CleanupSource {
                 actionContext = checked
             }
             guard let fresh = store.recheck(item), filter.includes(fresh, now: ctx.now),
-                  fresh.row == item else { skipped += 1; continue }
+                  fresh.row == item || fresh.projected == item else { skipped += 1; continue }
             switch fresh.row.operation {
             case let .moveToTrash(paths):
                 let issues = CleanupFS.moveToTrash(paths, context: actionContext)
@@ -253,7 +264,7 @@ private final class HistoryStore {
         func add(_ ids: ArraySlice<String>, using threads: [String: [ThreadState]]) {
             for id in ids {
                 guard !ctx.isCancelled() else { return }
-                if let item = codexItem(id, threads: threads[id], files: files, tool: tool, locks: locks) {
+                if let item = codexItem(id, threads: threads[id], files: files, tool: tool, locks: locks, deferCompressed: ctx.deferChecks) {
                     result.append(item)
                 }
             }
@@ -472,25 +483,29 @@ private final class HistoryStore {
                 let reader = ZstdReader(handle: handle)
                 // Ordinary zstd streams must be decoded from the beginning. Keep only the
                 // header and a bounded tail, and parse the final records once.
-                var tail = Data()
+                var blocks: [Data] = []
+                var retained = 0
                 var clipped = false
                 var needsHeader = codexID != nil
                 while !reader.finished {
                     guard !ctx.isCancelled() else { return nil }
-                    tail.append(try reader.read(upTo: 128 * 1024))
+                    var tail = try reader.read(upTo: 128 * 1024)
                     if needsHeader {
                         guard let headerEnd = tail.firstIndex(of: 10), let codexID,
                               validCodexHeader(tail[..<headerEnd], id: codexID) else { return nil }
                         tail = Data(tail[tail.index(after: headerEnd)...])
                         needsHeader = false
                     }
-                    if tail.count > Self.transcriptTailLimit {
-                        tail = Data(tail.suffix(Self.transcriptTailLimit))
+                    if !tail.isEmpty { blocks.append(tail); retained += tail.count }
+                    while let first = blocks.first, retained - first.count >= Self.transcriptTailLimit {
+                        retained -= blocks.removeFirst().count
                         clipped = true
                     }
                 }
                 guard !needsHeader else { return nil }
-                return try timestamp(in: tail, startIsBoundary: !clipped, codex: codexID != nil)
+                let tail = blocks.reduce(into: Data()) { $0.append($1) }
+                return try timestamp(in: tail.suffix(Self.transcriptTailLimit),
+                                     startIsBoundary: !clipped && retained <= Self.transcriptTailLimit, codex: codexID != nil)
                 #else
                 // The standalone cleanup smoke check does not link Cala's Zstd reader.
                 return nil
@@ -523,9 +538,14 @@ private final class HistoryStore {
     }
 
     private func timestamp(in data: Data, startIsBoundary: Bool, codex: Bool) throws -> Date? {
-        var lines = data.split(separator: 10, omittingEmptySubsequences: false)[...]
-        if !startIsBoundary { lines = lines.dropFirst() }
-        for line in lines.reversed() where !line.isEmpty {
+        var end = data.endIndex
+        while end > data.startIndex {
+            let newline = data[..<end].lastIndex(of: 10)
+            guard newline != nil || startIsBoundary else { break }
+            let start = newline.map { data.index(after: $0) } ?? data.startIndex
+            let line = data[start..<end]
+            end = newline ?? data.startIndex
+            if line.isEmpty { continue }
             guard let record = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else {
                 throw CocoaError(.fileReadCorruptFile)
             }
@@ -681,11 +701,14 @@ private final class HistoryStore {
         return threads.filter { !invalid.contains($0.key) }
     }
 
-    private func codexItem(_ id: String, threads: [ThreadState]?, files: [String: [String]], tool: String, locks cachedLocks: Set<String>? = nil) -> HistoryItem? {
+    private func codexItem(_ id: String, threads: [ThreadState]?, files: [String: [String]], tool: String,
+                           locks cachedLocks: Set<String>? = nil, deferCompressed: Bool = false) -> HistoryItem? {
         guard let codex, let threads, let root = threads.first(where: { $0.id == id }) else { return nil }
         let activeIDs = [ctx.environment.variables["CODEX_THREAD_ID"], ProcessInfo.processInfo.environment["CODEX_THREAD_ID"]]
             .compactMap { $0?.lowercased() }
         var activity = Date.distantPast
+        var lowerBound = Date.distantPast
+        var compressed = false
         var identities: [String: CleanupFS.Identity] = [:]
         var allocated: [String: Int64] = [:]
         for thread in threads {
@@ -694,10 +717,19 @@ private final class HistoryStore {
                   let matches = files[thread.id], matches.count == 1, let path = matches.first,
                   path == indexed || (indexed.hasSuffix(".jsonl") && path == indexed + ".zst"),
                   identities[path] == nil, !activeIDs.contains(thread.id),
-                  thread.updated_at.isFinite, thread.updated_at > 0, let info = eligibleFile(path), info.st_nlink == 1,
-                  let transcript = transcriptActivity(path, codexID: thread.id),
-                  CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
-            activity = max(activity, Date(timeIntervalSince1970: thread.updated_at), transcript)
+                  thread.updated_at.isFinite, thread.updated_at > 0, let info = eligibleFile(path), info.st_nlink == 1 else { return nil }
+            lowerBound = max(lowerBound, Date(timeIntervalSince1970: thread.updated_at))
+            let zipped = path.hasSuffix(".zst")
+            compressed = compressed || zipped
+            // A zstd stream has no seekable tail. Discovery can bound the offer by the
+            // index, never authorize deletion. recheck always reads every family member.
+            if !zipped || !deferCompressed {
+                guard let transcript = transcriptActivity(path, codexID: thread.id) else { return nil }
+                activity = max(activity, transcript)
+                if !zipped { lowerBound = max(lowerBound, transcript) }
+            }
+            activity = max(activity, lowerBound)
+            guard CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
             identities[path] = CleanupFS.Identity(info)
             allocated[path] = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
         }
@@ -714,6 +746,13 @@ private final class HistoryStore {
         var history = item(id, roots: roots, activity: activity,
                            archived: path.hasPrefix(codex + "/archived_sessions/") || root.archived == 1,
                            bytes: allocated.values.reduce(0, +), identities: identities, operation: .commands([command]))
+        if compressed {
+            var projected = history.row
+            projected.lastUsed = lowerBound
+            projected.estimate?.kind = .upTo
+            if deferCompressed { history = HistoryItem(row: projected, activity: lowerBound, archived: history.archived) }
+            else { history.projected = projected }
+        }
         history.allocated = allocated
         return history
     }

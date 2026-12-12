@@ -15,61 +15,57 @@ final class CleanupTimingTests: XCTestCase {
         let config = (try? JSONDecoder().decode(Config.self, from: Data(contentsOf: support.appendingPathComponent("config.json")))) ?? Config()
         let token = ModuleCancellation()
         let started = ProcessInfo.processInfo.systemUptime
-        var context = timed("projects and environment") {
-            CleanupModel.context(config: config, serverPaths: [], apps: CleanupModel.runningAppsOnMain(),
-                                 ownBundleID: nil, token: token, benchmark: true)
+        let context = CleanupModel.context(config: config, serverPaths: [], apps: CleanupModel.runningAppsOnMain(),
+                                           ownBundleID: nil, token: token, benchmark: true, progressive: true)
+        func log(_ message: String) {
+            print(String(format: "%7.3fs %@", ProcessInfo.processInfo.systemUptime - started, message))
+            fflush(stdout)
         }
-        context.deferChecks = true
-        print("Projects: \(context.projects.count)")
-        let worktrees = WorktreeMeasurementSource()
-        let sources: [CleanupSource] = [ToolCacheSource(), XcodeSource(), DockerCleanupSource(), AppCacheSource(),
-                                        ProjectSpaceSource(), AgentHistorySource(), worktrees]
-        let engine = CleanupEngine(sources: sources)
-        var contextWithClaims = context
-        for source in sources {
-            let rows = timed("\(source.id.rawValue) discover") { source.discover(contextWithClaims) }
-            if source.id == .agentHistory {
-                print("Conversation items by filter: \(rows.map { $0.conversationItems?.count ?? 0 })")
-            }
-            timed("\(source.id.rawValue) measure (\(rows.count) rows)") {
-                let pending = DispatchGroup()
-                for row in rows {
-                    pending.enter()
-                    engine.enqueueMeasurement(row, contextWithClaims) { _ in pending.leave() }
-                }
-                pending.wait()
-            }
-            contextWithClaims.claimed += rows.flatMap { $0.paths + $0.measureRoots }
+        let engine = CleanupEngine(sources: [ToolCacheSource(), XcodeSource(), DockerCleanupSource(), AppCacheSource(),
+                                              ProjectSpaceSource(), AgentHistorySource()])
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = CleanupReview.scan(home: home, token: token) { _ in }
+            log("Review finished")
+            group.leave()
         }
-        timed("worktrees list, state and size") {
-            let start = ProcessInfo.processInfo.systemUptime
-            var firstListing: TimeInterval?
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            log("Projects: \(context.projects.count)")
             let lock = NSLock()
-            let copies = CleanupModel.scanRepos(context, engine: engine,
+            var first: [String: Int] = [:]
+            func describe(_ row: WorktreeRow) -> String {
+                "checking=\(row.checkingState) busy=\(row.isInUse) safeView=\(CleanupItem.worktree(row).visible(in: .safe)) warning=\(row.warning ?? "-")"
+            }
+            let copies = CleanupModel.scanRepos(context, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
                                                 logURL: support.appendingPathComponent("trashed-worktrees.json"),
                                                 readOnly: true, onRows: { _, rows in
                 lock.withLock {
-                    if firstListing == nil, rows.contains(where: \.checkingState) {
-                        firstListing = ProcessInfo.processInfo.systemUptime - start
+                    for row in rows where first[row.id] == nil {
+                        first[row.id] = first.count
+                        log("First #\(first[row.id]!) \(describe(row))")
                     }
                 }
             })
-            print("Worktrees: \(copies.rows.count)")
-            if let firstListing { print(String(format: "First worktree list %.3fs", firstListing)) }
+            for row in copies.rows { log("Final #\(first[row.id] ?? -1) \(describe(row))") }
+            log("Worktrees finished: \(copies.rows.count) of \(first.count)")
+            group.leave()
         }
-        timed("review folders and Spotlight") {
-            _ = CleanupReview.scan(home: home, token: token) { _ in }
-        }
-        print(String(format: "Benchmark total %.3fs", ProcessInfo.processInfo.systemUptime - started))
-    }
-
-    @discardableResult
-    private func timed<T>(_ phase: String, _ body: () -> T) -> T {
-        let started = ProcessInfo.processInfo.systemUptime
-        let result = body()
-        print(String(format: "Cleanup timing %@ %.3fs", phase, ProcessInfo.processInfo.systemUptime - started))
+        engine.scanProgressively(context, include: { $0.belongsInCleanupWindow }, onBatch: { category, rows in
+            log("Discovered \(category): \(rows.count)")
+            for row in rows where row.source == .browsers {
+                log("\(row.title) \(row.detail) measuring=\(row.isMeasuring) bytes=\(row.estimate?.bytes ?? -1) open=\(row.appBlockReason(context.runningApps) != nil) selectable=\(row.isSelectable && !row.isMeasuring) blocked=\(row.blockedReason ?? "-")")
+            }
+        }, onRow: { row in
+            if row.source == .browsers {
+                log("\(row.title) \(row.detail) bytes=\(row.estimate?.bytes ?? -1) selectable=\(row.isSelectable) open=\(row.appBlockReason(context.runningApps) != nil) blocked=\(row.blockedReason ?? "-") verified=\(row.identities.count) excluded=\(row.measureExcluding.count)")
+            }
+            log("Measured \(row.source)")
+        })
+        log("Offers finished")
+        group.wait()
+        log("Benchmark total")
         for detail in CleanupTiming.drain() { print("  \(detail)") }
-        fflush(stdout)
-        return result
     }
 }

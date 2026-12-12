@@ -91,6 +91,7 @@ struct CleanupRow: Identifiable, Equatable {
     /// Names can be reused after a Docker volume is removed.
     var dockerVolumeCreation: [String: String] = [:]
     var dependencyFolders: [WorktreeRegenerableDir] = []
+    var needsDependencyInventory = false
     /// Frozen, individually revalidated actions behind a conversation filter.
     var conversationItems: [CleanupRow]? = nil
 
@@ -167,6 +168,10 @@ struct CleanupContext {
     private let loadProjects: () -> [DiscoveredProject]
     var projects: [DiscoveredProject] { loadProjects() }
     var deferChecks = false
+    var deferToolValidation = false
+    var worktreeRootInUse: (String) -> Bool = { _ in false }
+    var browserClosedByCala = false
+    var deferProjectInventory = false
     var now: Date
     var isCancelled: () -> Bool
     var approvedEntries: [String: CleanupFS.Identity]?
@@ -218,8 +223,14 @@ protocol CleanupSource {
     /// Primary identifier for the source, which may emit rows in related categories.
     var id: CleanupSourceID { get }
 
+    /// If present, all paths that can be offered lie beneath these canonical roots.
+    func discoveryRoots(_ ctx: CleanupContext) -> [String]?
+
     /// Discovers offers off the main thread without deleting or downloading anything.
     func discover(_ ctx: CleanupContext) -> [CleanupRow]
+
+    /// Finish classification on the measurement queue before exposing a candidate.
+    func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow
 
     /// Estimates reclaimable space for the row, or returns nil if unavailable.
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate?
@@ -232,6 +243,8 @@ protocol CleanupSource {
 }
 
 extension CleanupSource {
+    func discoveryRoots(_ ctx: CleanupContext) -> [String]? { nil }
+    func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow { row }
     func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow { row }
 }
 

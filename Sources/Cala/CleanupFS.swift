@@ -8,6 +8,7 @@ enum CleanupFS {
         let inode: ino_t
         let type: mode_t
         let size: off_t
+        let allocatedBytes: Int64
         let modifiedSeconds: Int
         let modifiedNanos: Int
 
@@ -15,6 +16,7 @@ enum CleanupFS {
             device = info.st_dev
             inode = info.st_ino
             type = info.st_mode & S_IFMT
+            allocatedBytes = type == S_IFREG ? Int64(info.st_blocks) * 512 : 0
             size = type == S_IFDIR ? 0 : info.st_size
             modifiedSeconds = type == S_IFDIR ? 0 : info.st_mtimespec.tv_sec
             modifiedNanos = type == S_IFDIR ? 0 : info.st_mtimespec.tv_nsec
@@ -55,9 +57,10 @@ enum CleanupFS {
                 }) else { return false }
                 if name == "." || name == ".." { continue }
                 let relative = parent.isEmpty ? name : parent + "/" + name
-                guard pathKey(name) != ".git", let entry = entry(at: fd, name: name),
+                let key = pathKey(name)
+                guard key != ".git", let entry = entry(at: fd, name: name),
                       entry.st_dev == info.st_dev else { return false }
-                guard !protectedCacheName(name), entry.st_uid == getuid(),
+                guard !protectedCacheKey(key), entry.st_uid == getuid(),
                       accepts(relative, Identity(entry)) else {
                     guard let excluding else { return false }
                     excluding(path + "/" + relative)
@@ -78,11 +81,16 @@ enum CleanupFS {
         return result
     }
 
-    static func protectedCacheName(_ name: String) -> Bool {
-        let key = pathKey(name)
-        return [".git", ".config", ".ssh", ".gnupg", ".aws", ".kube", ".docker", "keychains",
-                "application support", "preferences", "token", "stored_tokens", "conversations",
-                "localhistory", "virtualenvs", ".npmrc", ".pypirc", ".netrc"].contains(key)
+    private static let protectedNames: Set<String> = [
+        ".git", ".config", ".ssh", ".gnupg", ".aws", ".kube", ".docker", "keychains",
+        "application support", "preferences", "token", "stored_tokens", "conversations",
+        "localhistory", "virtualenvs", ".npmrc", ".pypirc", ".netrc"
+    ]
+
+    static func protectedCacheName(_ name: String) -> Bool { protectedCacheKey(pathKey(name)) }
+
+    private static func protectedCacheKey(_ key: String) -> Bool {
+        protectedNames.contains(key)
             || key.hasPrefix("credentials") || key.hasPrefix("id_")
             || [".pem", ".key", ".conf", ".toml", ".ini", ".cfg"].contains(where: key.hasSuffix)
     }
@@ -325,7 +333,8 @@ enum CleanupFS {
 
     private static func pathKey(_ path: String) -> String {
         // Protect common macOS paths even when the volume is case-insensitive.
-        path.lowercased().precomposedStringWithCanonicalMapping
+        let lower = path.lowercased()
+        return lower.utf8.allSatisfy { $0 < 128 } ? lower : lower.precomposedStringWithCanonicalMapping
     }
 
     private static func contains(_ root: String, _ path: String) -> Bool {

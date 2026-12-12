@@ -1964,12 +1964,19 @@ extension WorktreeCleanupCoreTests {
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
         XCTAssertEqual(try sb.git(["show", ref + ":new1-small.data"]), "keep")
         XCTAssertNotEqual(wtRun("/usr/bin/git", ["cat-file", "-e", ref + ":" + huge], cwd: sb.repo).status, 0)
+        // remove creates another snapshot. Identical trees committed within a
+        // single second get the same Git ID, and backup refs are create-only.
+        try sb.write("new1-small.data", "second version", in: wt)
+        let refreshed = try WTCases.node(sb, wt)
         let moved = sb.base + "/trash"
-        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: {
+        XCTAssertNil(WorktreeCleanupCore.remove(refreshed, repoRoot: sb.repo, trash: {
             try FileManager.default.moveItem(atPath: $0, toPath: moved)
             return moved
         }, busyDirs: []))
         XCTAssertEqual(WorktreeCleanupCore.fileSize(moved + "/" + huge), CleanupLimits.snapshotMaxFile + 1)
+        let second = try XCTUnwrap(WTCases.calaRefs(sb).first { $0 != ref && $0.hasPrefix("refs/cala-backups/work/") })
+        XCTAssertEqual(try sb.git(["show", ref + ":new1-small.data"]), "keep")
+        XCTAssertEqual(try sb.git(["show", second + ":new1-small.data"]), "second version")
         let sizes = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"])
         XCTAssertFalse(sizes.split(separator: "\n").contains { Int64($0) == CleanupLimits.snapshotMaxFile + 1 })
     }

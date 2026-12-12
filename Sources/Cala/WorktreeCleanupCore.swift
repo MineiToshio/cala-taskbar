@@ -424,8 +424,26 @@ enum WorktreeCleanupCore {
         } else {
             tops = live.filter { parents[$0.path] == nil }
         }
-        let roots = tops.sorted { $0.path < $1.path }.map { e in
-            build(e, parentBranch: parents[e.path].flatMap { q in live.first { $0.path == q }?.branch })
+        let ordered = tops.sorted { $0.path < $1.path }
+        func evaluateRoot(_ entry: WorktreeListEntry) -> WorktreeNode {
+            build(entry, parentBranch: parents[entry.path].flatMap { q in live.first { $0.path == q }?.branch })
+        }
+        let roots: [WorktreeNode]
+        if !pinInventory, only == nil, ordered.count > 1 {
+            // Each independent top-level checkout has its own Git index. Keep nested
+            // copies together, and keep all action-time scans synchronous.
+            let lock = NSLock()
+            var results = [Int: WorktreeNode]()
+            let workers = min(4, ordered.count)
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                for index in stride(from: worker, to: ordered.count, by: workers) {
+                    let node = evaluateRoot(ordered[index])
+                    lock.withLock { results[index] = node }
+                }
+            }
+            roots = ordered.indices.compactMap { results[$0] }
+        } else {
+            roots = ordered.map(evaluateRoot)
         }
         var result = WorktreeRepoScan(repoRoot: ctx.mainPath, mainBranch: ctx.mainBranch, roots: roots, prunable: prunable)
         result.stagingLeft = stagingLeft

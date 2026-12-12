@@ -121,6 +121,31 @@ final class CleanupMeasurementCache {
     }
 }
 
+final class CleanupLookup<Value>: @unchecked Sendable {
+    private let ready = DispatchGroup()
+    private var value: Value!
+
+    init(_ discover: @escaping () -> Value) {
+        ready.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.value = discover()
+            self.ready.leave()
+        }
+    }
+
+    func wait() -> Value {
+        ready.wait()
+        return value
+    }
+}
+
+enum BrowserPreparation { case alreadyIdle, closed, skip }
+
+protocol BrowserCleanupHandling {
+    func prepare(_ row: CleanupRow, _ context: CleanupContext) -> BrowserPreparation
+    func reopen()
+}
+
 /// Coordinates discovery, measurement, and execution across cleanup sources.
 final class CleanupEngine {
     private static let priority = Dictionary(uniqueKeysWithValues: CleanupSourceID.allCases.enumerated().map { ($1, $0) })
@@ -154,6 +179,18 @@ final class CleanupEngine {
         var rowIDs = Set<String>()
         var actionableRoots = ctx.claimed
         var canonicalPaths: [String: String] = [:]
+        // These sources read private, bounded trees. Overlap their I/O with tool
+        // queries, but preserve claim order and rediscover if a prior claim intersects.
+        let initial = context
+        var prefetched: [CleanupSourceID: (roots: [String], lookup: CleanupLookup<[CleanupRow]>)] = [:]
+        if ctx.deferChecks {
+            for source in sources where sources.filter({ $0.id == source.id }).count == 1 {
+                guard let roots = source.discoveryRoots(initial) else { continue }
+                prefetched[source.id] = (roots, CleanupLookup {
+                    CleanupTiming.measure(source.id.rawValue + " discovery") { source.discover(initial) }
+                })
+            }
+        }
 
         for category in CleanupSourceID.allCases where category != .worktrees && category != .appCaches {
             guard !context.isCancelled(), cache.isCurrent(pass) else { return }
@@ -168,7 +205,14 @@ final class CleanupEngine {
             var batch: [CleanupRow] = []
             for source in candidates {
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
-                var added = source.discover(context).filter { row in
+                let discovered: [CleanupRow]
+                if let early = prefetched[source.id],
+                   !early.roots.contains(where: { CacheSourceSupport.overlaps($0, any: context.claimed) }) {
+                    discovered = early.lookup.wait()
+                } else {
+                    discovered = CleanupTiming.measure(source.id.rawValue + " discovery") { source.discover(context) }
+                }
+                var added = discovered.filter { row in
                     if category == .browsers && source.id == .appCaches && row.source != .browsers { return false }
                     if row.source == .appCaches { return false }
                     return rowIDs.insert(row.id).inserted
@@ -223,12 +267,16 @@ final class CleanupEngine {
                            onBatch: @escaping (CleanupSourceID, [CleanupRow]) -> Void,
                            onRow: @escaping (CleanupRow) -> Void) {
         let pending = DispatchGroup()
-        discoverAll(ctx, onBatch: { category, rows in
+        // Reserve tool roots in priority order, but let browsers and other sources
+        // proceed while individual tool inventories are verified on workers.
+        var progressive = ctx
+        progressive.deferToolValidation = ctx.deferChecks
+        discoverAll(progressive, onBatch: { category, rows in
             let offers = rows.filter(include)
             onBatch(category, offers.map { self.preview($0, ctx) })
             for row in offers where row.estimate == nil {
                 pending.enter()
-                self.enqueueMeasurement(row, ctx) { measured in
+                self.enqueueMeasurement(row, progressive) { measured in
                     if let measured { onRow(measured) }
                     pending.leave()
                 }
@@ -248,12 +296,13 @@ final class CleanupEngine {
     func enqueueMeasurement(_ row: CleanupRow, _ ctx: CleanupContext, onDone: @escaping (CleanupRow?) -> Void) {
         let pass = row.discovery?.generation ?? cache.beginPass()
         measurementQueue.addOperation {
-            var measured = row
-            measured.estimate = self.measure(row, ctx, during: pass, refresh: true)
-            if measured.estimate != nil, let source = self.source(for: row.source) {
-                var context = self.context(for: row, in: ctx)
-                context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
-                measured = source.prepareMeasured(measured, context)
+            var context = self.context(for: row, in: ctx)
+            context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
+            let source = self.source(for: row.source)
+            var measured = source?.prepareForMeasurement(row, context) ?? row
+            if measured.operation != .none || row.operation == .none {
+                measured.estimate = self.measure(measured, ctx, during: pass, refresh: true)
+                if measured.estimate != nil, let source { measured = source.prepareMeasured(measured, context) }
             }
             measured.isMeasuring = false
             var delivered = false
@@ -326,22 +375,31 @@ final class CleanupEngine {
         execute(rows, ctx, measureOutcome: false).map(\.result)
     }
 
-    func performMeasured(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [Execution] {
-        execute(rows, ctx, measureOutcome: true)
+    func performMeasured(_ rows: [CleanupRow], _ ctx: CleanupContext,
+                         browsers: BrowserCleanupHandling? = nil) -> [Execution] {
+        execute(rows, ctx, measureOutcome: true, browsers: browsers)
     }
 
-    private func execute(_ rows: [CleanupRow], _ ctx: CleanupContext, measureOutcome: Bool) -> [Execution] {
+    private func execute(_ rows: [CleanupRow], _ ctx: CleanupContext, measureOutcome: Bool,
+                         browsers: BrowserCleanupHandling? = nil) -> [Execution] {
         performLock.lock()
         let approvedPass = cache.startGeneration(clearMeasurements: true).previous
         defer {
             cache.invalidate()
             performLock.unlock()
         }
+        var remainingProfiles = rows.filter { $0.source == .browsers }.count
         return rows.enumerated().sorted {
             let left = Self.executionOrder($0.element)
             let right = Self.executionOrder($1.element)
             return left == right ? $0.offset < $1.offset : left < right
         }.map { _, row in
+            defer {
+                if row.source == .browsers {
+                    remainingProfiles -= 1
+                    if remainingProfiles == 0 { browsers?.reopen() }
+                }
+            }
             func skipped(_ problem: String) -> Execution {
                 .init(result: .init(rowID: row.id, done: false, problems: [problem]))
             }
@@ -360,6 +418,17 @@ final class CleanupEngine {
             }
             var context = self.context(for: row, in: ctx)
             context.deferChecks = false
+            if row.source == .browsers, let browsers {
+                switch browsers.prepare(row, context) {
+                case .alreadyIdle: break
+                case .closed: context.browserClosedByCala = true
+                case .skip:
+                    var execution = skipped(tx("\(row.title) didn’t quit. Its cache wasn’t cleaned.",
+                                               "\(row.title) no se cerró; no se limpió"))
+                    execution.openBrowser = row.title
+                    return execution
+                }
+            }
             context.runningApps = ctx.refreshRunningApps()
             if let reason = row.appBlockReason(context.runningApps) {
                 var execution = skipped(reason)

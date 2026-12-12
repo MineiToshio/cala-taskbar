@@ -134,7 +134,9 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(oldRow.safety, .review)
         XCTAssertNotNil(oldRow.warning)
         XCTAssertTrue(model.selectedRows.isEmpty)
-        XCTAssertFalse(model.visibleSections.contains { $0.id == "conversations" })
+        let section = try XCTUnwrap(model.visibleSections.first { $0.id == "conversations" })
+        XCTAssertTrue(section.items.isEmpty)
+        XCTAssertEqual(section.hiddenCount, 1)
         model.toggleAllSelection()
         XCTAssertTrue(model.selectedRows.isEmpty)
         model.filter = .all
@@ -337,10 +339,21 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(try codexRow(.olderThan30Days, rows).paths.isEmpty)
         XCTAssertEqual(try codexRow(.olderThan7Days, rows).paths, [path])
         XCTAssertEqual(try codexRow(.archivedOnly, rows).conversationPermanentBytes, try allocated(path))
+        var progressive = context()
+        progressive.deferChecks = true
+        let projected = source.discover(progressive)
+        let provisional = try codexRow(.olderThan30Days, projected)
+        XCTAssertEqual(provisional.estimate?.kind, .upTo)
+        XCTAssertFalse(source.perform(provisional, progressive).done)
+        XCTAssertTrue(tools.deletes.isEmpty, "The latest compressed message overrides the index at execution")
         let selection = try codexRow(.allExceptOpen, rows)
-        try write(".codex/thread-writer-locks/" + id + ".lock", "")
+        let lock = try write(".codex/thread-writer-locks/" + id + ".lock", "")
         XCTAssertFalse(source.perform(selection, context()).done)
         XCTAssertTrue(tools.deletes.isEmpty)
+        try FileManager.default.removeItem(atPath: lock)
+        tools.deletePaths[id] = path
+        XCTAssertTrue(source.perform(try codexRow(.olderThan7Days, projected), progressive).done)
+        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", id]])
     }
 
     func testClaudeUsesMostRecentSubagentAndDesktopActivityAndRechecksAtExecution() throws {

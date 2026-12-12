@@ -208,7 +208,7 @@ enum ProjectDiscovery {
               let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         else { return [] }
         // Stream only the first record. Retain one date per cwd instead of sorting every rollout.
-        var newest: [String: Date] = [:]
+        var rollouts: [String] = []
         for case let file as URL in files {
             guard !isCancelled() else { return [] }
             if let info = try? file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
@@ -217,24 +217,32 @@ enum ProjectDiscovery {
                 continue
             }
             guard file.lastPathComponent.hasPrefix("rollout-"),
-                  file.path.hasSuffix(".jsonl") || file.path.hasSuffix(".jsonl.zst"),
-                  let dated = paths.datedFile(file.path),
-                  let cwd = transcriptCWD(dated.url, claude: false, services: services), cwd.hasPrefix("/") else { continue }
-            newest[cwd] = max(newest[cwd] ?? .distantPast, dated.date)
+                  file.path.hasSuffix(".jsonl") || file.path.hasSuffix(".jsonl.zst") else { continue }
+            rollouts.append(file.path)
+        }
+        guard !rollouts.isEmpty else { return [] }
+        let workers = min(rollouts.count, services.parallelGit ? CleanupLimits.progressiveWorkers : 1)
+        let lock = NSLock()
+        var newest: [String: Date] = [:]
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            for index in stride(from: worker, to: rollouts.count, by: workers) {
+                guard !isCancelled() else { return }
+                guard let dated = paths.datedFile(rollouts[index]),
+                      let cwd = transcriptCWD(dated.url, claude: false, services: services), cwd.hasPrefix("/") else { continue }
+                lock.withLock { newest[cwd] = max(newest[cwd] ?? .distantPast, dated.date) }
+            }
         }
         return newest.map { Candidate(path: $0.key, origin: .codexHistory, date: $0.value) }
     }
 
     private static func transcriptCWD(_ file: URL, claude: Bool, services: Services) -> String? {
         guard let data = services.read(file, transcriptPrefix) else { return nil }
-        let lines = data.split(separator: 10, omittingEmptySubsequences: false)
         if claude {
-            for line in lines {
+            for line in data.split(separator: 10, omittingEmptySubsequences: false) {
                 if let record = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
                    let cwd = record["cwd"] as? String, cwd.hasPrefix("/") { return cwd }
             }
-        } else if let first = lines.first,
-                  let record = (try? JSONSerialization.jsonObject(with: first)) as? [String: Any],
+        } else if let record = (try? JSONSerialization.jsonObject(with: data[..<(data.firstIndex(of: 10) ?? data.endIndex)])) as? [String: Any],
                   record["type"] as? String == "session_meta",
                   let payload = record["payload"] as? [String: Any] {
             return payload["cwd"] as? String

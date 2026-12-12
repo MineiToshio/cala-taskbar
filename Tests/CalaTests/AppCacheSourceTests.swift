@@ -217,6 +217,97 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: other))
     }
 
+    private final class BrowserStub: BrowserAppController {
+        let url = URL(fileURLWithPath: "/fixture/Browser.app")
+        var apps: [RunningAppInfo] = [.init(bundleID: "com.google.Chrome", name: "Chrome", executableName: nil)]
+        var requests = 0
+        var helpersRunning = false
+        var reopened: [URL] = []
+        var onQuit: () -> Void = {}
+
+        func requestQuit(bundleIDs: Set<String>) -> [URL] {
+            XCTAssertEqual(bundleIDs, ["com.google.chrome"])
+            requests += 1
+            apps = []
+            onQuit()
+            return [url]
+        }
+        func hasProcesses(in bundles: [URL]) -> Bool { helpersRunning }
+        func reopen(_ url: URL) { reopened.append(url) }
+    }
+
+    func testBrowserQuitCleansOnlyVerifiedFilesAndReopensOnceForMultipleProfiles() throws {
+        try exerciseBrowser(open: true)
+    }
+
+    func testBrowserTimeoutSkipsAllProfilesWithoutRelaunch() throws {
+        try exerciseBrowser(open: true, timeout: true)
+    }
+
+    func testAlreadyClosedBrowserIsRecommendedAndNeverRelaunched() throws {
+        try exerciseBrowser(open: false)
+    }
+
+    func testBrowserOpenedAfterConfirmationIsNeverQuit() throws {
+        try exerciseBrowser(open: false, openedLater: true)
+    }
+
+    private func exerciseBrowser(open: Bool, timeout: Bool = false, openedLater: Bool = false) throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        browser.helpersRunning = timeout
+        let running = browser.apps
+        if !open { browser.apps = [] }
+        var valid: [String] = [], invalid: [String] = []
+        for profile in [chromeProfile, "Google/Chrome/Profile 2"] {
+            try fixture.file("Library/Application Support/" + profile + "/Preferences")
+            let cache = "Library/Caches/" + profile + "/Cache/"
+            valid.append(try fixture.file(cache + chromeEntry, data: chromiumPage()))
+            invalid.append(try fixture.file(cache + "abcdef0123456789_0", data: Data("personal".utf8)))
+        }
+        let base = fixture.context()
+        var usageChecks = 0
+        var ctx = CleanupContext(home: base.home, environment: base.environment, tools: base.tools,
+            runner: base.runner, runningApps: browser.apps, ownBundleID: nil, busyPaths: {
+                XCTAssertTrue(browser.apps.isEmpty)
+                usageChecks += 1
+                return []
+            }, projects: [], now: Date(), isCancelled: { false }, sameVolumeAsHome: { _ in true },
+            refreshRunningApps: { browser.apps })
+        ctx.deferChecks = true
+        let engine = CleanupEngine(sources: [AppCacheSource()])
+        var offers: [CleanupRow] = []
+        engine.discoverAll(ctx) { offers = $0 }
+        XCTAssertEqual(offers.count, 2)
+        XCTAssertTrue(offers.allSatisfy { $0.isSelectable && $0.isRecommended == !open })
+        let model = CleanupModel(runningApps: browser.apps)
+        model.rows = offers
+        model.restoreChoices()
+        XCTAssertEqual(model.selectedRows.count, open ? 0 : 2)
+        XCTAssertTrue(offers.allSatisfy(model.canSelect))
+        if open {
+            let profiles = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
+            XCTAssertTrue(profiles.children.allSatisfy { $0.detail?.contains("Chrome") == true })
+        }
+        model.setSelected(offers, true)
+        let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary, apps: browser.apps)
+        XCTAssertEqual(confirmation.browserNames, open ? ["Chrome"] : [])
+        if openedLater { browser.apps = running }
+        browser.onQuit = {
+            _ = try? fixture.file("Library/Application Support/" + self.chromeProfile + "/Preferences", data: Data("updated".utf8))
+        }
+        let session = CleanupBrowserSession(approved: confirmation.approvedBrowserIDs, controller: browser, timeout: 0)
+        let results = engine.performMeasured(offers, ctx, browsers: session)
+        let skipped = timeout || openedLater
+        XCTAssertEqual(browser.requests, open ? 1 : 0)
+        XCTAssertEqual(browser.reopened, open && !timeout ? [browser.url] : [])
+        XCTAssertEqual(usageChecks > 0, !skipped)
+        XCTAssertTrue(results.allSatisfy { $0.result.done == !skipped })
+        XCTAssertTrue(results.allSatisfy { $0.openBrowser == (skipped ? "Chrome" : nil) })
+        for path in valid { XCTAssertEqual(FileManager.default.fileExists(atPath: path), skipped) }
+        for path in invalid { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
+    }
+
     private func markChromeProfile(_ fixture: CacheSourceFixture) throws -> String {
         try fixture.file("Library/Application Support/" + chromeProfile + "/Preferences", data: Data("{}".utf8))
     }

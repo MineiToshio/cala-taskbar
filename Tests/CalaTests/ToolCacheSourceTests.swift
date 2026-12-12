@@ -177,6 +177,22 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("prune") })
     }
 
+    func testProgressiveToolValidationNeverPublishesAnUnverifiedSafeCache() throws {
+        let cache = try directory("npm")
+        try writeFile("npm/_cacache/content-v2/credentials")
+        runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+        var ctx = context(["npm"])
+        ctx.deferChecks = true
+        var finished: [CleanupRow] = []
+        CleanupEngine(sources: [source]).scanProgressively(ctx, include: { _ in true }, onBatch: { _, batch in
+            XCTAssertTrue(batch.allSatisfy { $0.isMeasuring && !CleanupItem.offer($0).visible(in: .safe) })
+        }, onRow: { finished.append($0) })
+        let row = try XCTUnwrap(finished.only)
+        XCTAssertNotNil(row.blockedReason)
+        XCTAssertFalse(CleanupItem.offer(row).visible(in: .safe))
+        XCTAssertFalse(row.isSelectable)
+    }
+
     func testUnverifiableNpmCacheIsBlocked() throws {
         let cache = try directory("npm")
         try writeFile("npm/_cacache/content-v2/credentials")

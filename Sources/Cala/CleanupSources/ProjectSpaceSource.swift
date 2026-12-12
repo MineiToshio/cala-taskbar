@@ -59,12 +59,29 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
-        row.estimate ?? CacheSourceSupport.measure(row, ctx)
+        guard ctx.deferProjectInventory else { return row.estimate ?? CacheSourceSupport.measure(row, ctx) }
+        // An allocation sum is a ceiling, not an APFS reclaimable measurement.
+        // It never contributes to the exact headline. Pin the full tree before confirmation.
+        var bytes: Int64 = 0
+        for root in row.measureRoots {
+            guard let device = row.identities[root]?.device else { return nil }
+            var valid = true
+            WorktreeCleanupCore.walk(root, shouldContinue: { valid && !ctx.isCancelled() }) { path, info, st in
+                guard let st, st.st_dev == device, [FTS_F, FTS_D, FTS_SL, FTS_SLNONE].contains(info),
+                      path.suffix(5).lowercased() != "/.git" else { valid = false; return false }
+                if info == FTS_F { bytes += Int64(st.st_blocks) * 512 }
+                return info == FTS_D
+            }
+            guard valid, !ctx.isCancelled() else { return nil }
+        }
+        return .init(bytes: bytes, kind: .upTo)
     }
 
     func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
         guard row.estimate != nil, row.dependencyFolders.contains(where: { $0.trashInventory == nil }) else { return row }
         var checked = row
+        checked.needsDependencyInventory = ctx.deferProjectInventory
+        if checked.needsDependencyInventory { return checked }
         checked.dependencyFolders = row.dependencyFolders.compactMap { offered in
             guard !ctx.isCancelled(), WorktreeDirectoryID.read(offered.path) == offered.identity,
                   let inventory = WorktreeCleanupCore.trashInventory(offered.path, isCancelled: ctx.isCancelled),

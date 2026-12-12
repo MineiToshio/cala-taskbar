@@ -1,14 +1,34 @@
 import Darwin
 import Foundation
 
-/// One offer per profile. Only recognized cache files are measured and approved.
+/// One offer per profile. Progressive scans pin metadata and report an upper bound.
+/// Removal always reopens and verifies the format of every approved file.
 struct AppCacheSource: CleanupSource {
     let id: CleanupSourceID = .browsers
 
+    func discoveryRoots(_ ctx: CleanupContext) -> [String]? {
+        CleanupBrowserCache.all.map { ctx.home + "/Library/Caches/" + $0.caches }
+    }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
-        CleanupBrowserCache.all.flatMap { browser in
-            browser.profiles(home: ctx.home).compactMap { discover(browser, profile: $0, ctx) }
+        let profiles = CleanupBrowserCache.all.flatMap { browser in
+            browser.profiles(home: ctx.home).map { (browser, $0) }
         }
+        guard ctx.deferChecks else { return profiles.compactMap { discover($0.0, profile: $0.1, ctx) } }
+        // Keep profile order stable even when a large default profile finishes last.
+        let lock = NSLock()
+        var results = [Int: CleanupRow]()
+        let workers = min(CleanupLimits.parallelMeasures, profiles.count)
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            for index in stride(from: worker, to: profiles.count, by: workers) {
+                guard !ctx.isCancelled() else { return }
+                let (browser, profile) = profiles[index]
+                if let row = discover(browser, profile: profile, ctx) {
+                    lock.withLock { results[index] = row }
+                }
+            }
+        }
+        return profiles.indices.compactMap { results[$0] }
     }
 
     private func discover(_ browser: CleanupBrowserCache, profile: String, _ ctx: CleanupContext) -> CleanupRow? {
@@ -28,17 +48,24 @@ struct AppCacheSource: CleanupSource {
         guard !roots.isEmpty, !ctx.isCancelled() else { return nil }
         excluded.sort()
         let label = profile == "Default" || profile.isEmpty ? tx("Default profile", "Perfil principal") : profile
-        let row = CleanupRow(id: browser.rowID + ":" + profile, source: id, title: browser.name,
+        var row = CleanupRow(id: browser.rowID + ":" + profile, source: id, title: browser.name,
                              detail: label, paths: roots, measureRoots: roots, measureExcluding: excluded,
                              safety: .safe, recognized: true, autoMarkable: true,
                              requiresClosedApps: browser.bundleIDs, projectName: label,
                              operation: .emptyContents(roots: roots, keep: excluded), identities: identities)
-        if row.appBlockReason(ctx.runningApps) != nil { return row }
+        if ctx.deferChecks {
+            let bytes = identities.reduce(Int64(0)) { $0 + (markers[$1.key] == nil ? $1.value.allocatedBytes : 0) }
+            row.estimate = .init(bytes: bytes, kind: .upTo)
+        }
+        if row.appBlockReason(ctx.runningApps) != nil {
+            row.autoMarkable = false
+            return row
+        }
         return CacheSourceSupport.checkUsage([row], ctx).first
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
-        CacheSourceSupport.measure(row, ctx)
+        row.estimate ?? CacheSourceSupport.measure(row, ctx)
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
@@ -56,10 +83,36 @@ struct AppCacheSource: CleanupSource {
               let fresh = discover(browser, profile: profile, current) else {
             return .init(rowID: row.id, done: false)
         }
-        return CacheSourceSupport.perform(row, fresh: [fresh], ctx: current) { _ in
+        var approved = row
+        var verified = fresh
+        if ctx.browserClosedByCala || row.estimate?.kind == .upTo {
+            // A graceful quit rewrites Preferences and cache indexes. Re-pin the profile
+            // markers only inside the original directory. Never expand the approved files.
+            guard let markers = browser.markers(profile, current),
+                  markers.allSatisfy({ path, identity in
+                      identity == fresh.identities[path] && (row.identities[path] == identity ||
+                          (ctx.browserClosedByCala && identity.type == S_IFREG))
+                  }) else { return .init(rowID: row.id, done: false) }
+            var keep = Set(fresh.measureExcluding)
+            for root in row.measureRoots where fresh.measureRoots.contains(root) {
+                guard row.identities[root] == fresh.identities[root] else { continue }
+                let prefix = root + "/"
+                if !ctx.browserClosedByCala && fresh.identities.contains(where: {
+                    $0.key.hasPrefix(prefix) && row.identities[$0.key] != $0.value
+                }) { return .init(rowID: row.id, done: false) }
+                for (path, identity) in fresh.identities where path.hasPrefix(prefix) && row.identities[path] != identity {
+                    keep.insert(path)
+                }
+                approved.identities = approved.identities.filter { !$0.key.hasPrefix(prefix) || fresh.identities[$0.key] == $0.value }
+                verified.identities = verified.identities.filter { !$0.key.hasPrefix(prefix) || row.identities[$0.key] == $0.value }
+            }
+            approved.identities.merge(markers) { _, new in new }
+            verified.operation = .emptyContents(roots: fresh.measureRoots, keep: Array(keep))
+        }
+        return CacheSourceSupport.perform(approved, fresh: [verified], ctx: current) { _ in
             guard let markers = browser.markers(profile, current) else { return false }
             return row.appBlockReason(ctx.refreshRunningApps()) == nil
-                && markers.allSatisfy { row.identities[$0.key] == $0.value }
+                && markers.allSatisfy { approved.identities[$0.key] == $0.value }
         }
     }
 }
@@ -128,13 +181,24 @@ private struct CleanupBrowserCache {
     func inventory(_ root: String, _ ctx: CleanupContext, excluding: @escaping (String) -> Void) -> [String: CleanupFS.Identity]? {
         guard !CacheSourceSupport.isConfigurationPath(root, ctx) else { return nil }
         let code = root.hasSuffix("/Code Cache/js") || root.hasSuffix("/Code Cache/wasm")
+        var recognized = false
         return CleanupFS.cacheInventory(root, ctx, excluding: excluding) { relative, entry in
             if chromium, relative == "index-dir" { return entry.type == S_IFDIR }
             guard entry.type == S_IFREG else { return false }
-            return verifiedFile(root + "/" + relative, entry) { fd in
+            // Before showing an estimate establish that the root really contains a
+            // recognized cache. Pin plausible siblings, but don't authorize them yet.
+            if ctx.deferChecks && recognized {
+                if !chromium { return relative.utf8.count == 40 && relative.allSatisfy(\.isHexDigit) }
+                if relative == "index" || relative == "index-dir/the-real-index" || relative == "index-dir/temp-index" { return true }
+                return relative.utf8.count == 18 && relative.prefix(16).allSatisfy(\.isHexDigit)
+                    && ["_0", "_1", "_s"].contains(relative.suffix(2))
+            }
+            let valid = verifiedFile(root + "/" + relative, entry) { fd in
                 chromium ? chromiumFile(relative, fd: fd, size: entry.size, code: code)
                     : firefoxFile(relative, fd: fd, size: entry.size)
             }
+            if valid && entry.allocatedBytes > 0 { recognized = true }
+            return valid
         }
     }
 

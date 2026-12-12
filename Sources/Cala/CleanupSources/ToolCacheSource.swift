@@ -22,12 +22,18 @@ struct ToolCacheSource: CleanupSource {
         queue.waitUntilAllOperationsAreFinished()
         guard !ctx.isCancelled() else { return [] }
         var claimed = ctx.claimed
-        return checkBusyPaths(in: results.orderedRows().map { validated($0, ctx) }, ctx).filter { row in
+        let candidates = results.orderedRows()
+        let rows = ctx.deferToolValidation ? candidates : candidates.map { validated($0, ctx) }
+        return checkBusyPaths(in: rows, ctx).filter { row in
             guard row.isSelectable || (row.id == Cache.npm.rowID && row.blockedReason != nil),
                   !row.measureRoots.contains(where: { CacheSourceSupport.overlaps($0, any: claimed) }) else { return false }
             claimed += row.measureRoots
             return true
         }
+    }
+
+    func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
+        ctx.deferToolValidation ? validated(row, ctx) : row
     }
 
     private func validated(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
@@ -50,7 +56,11 @@ struct ToolCacheSource: CleanupSource {
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
-        guard let cache = Cache(rowID: row.id), var estimate = CacheSourceSupport.measure(row, ctx) else { return nil }
+        guard let cache = Cache(rowID: row.id) else { return nil }
+        if ctx.deferChecks, [.pnpm, .yarn, .pip, .uv].contains(cache), !row.identities.isEmpty {
+            return .init(bytes: row.identities.values.reduce(0) { $0 + $1.allocatedBytes }, kind: .upTo)
+        }
+        guard var estimate = CacheSourceSupport.measure(row, ctx) else { return nil }
         if [.pnpm, .yarn, .pip, .uv].contains(cache) { estimate.kind = .upTo }
         return estimate
     }
