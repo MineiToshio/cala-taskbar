@@ -135,6 +135,9 @@ enum CleanupLimits {
     static let bigFolderCount = 10
     static let bigFolderMinimum: Int64 = 200_000_000
     static let snapshotMaxFile: Int64 = 100_000_000
+    static let snapshotMaxBytes: Int64 = 200_000_000
+    // Even a tiny loose Git object occupies a filesystem block.
+    static func snapshotCost(_ bytes: Int64) -> Int64 { max(4096, bytes) }
     static let parallelMeasures = 4
     static let progressiveWorkers = 8
 }

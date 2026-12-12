@@ -219,6 +219,36 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("clean") })
     }
 
+    func testNpmRejectsDatabasesAndSidecarsInKnownAndUnknownLayouts() throws {
+        let cache = try directory("npm")
+        runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+        let ctx = context(["npm"])
+        for layout in ["content-v2", "new-format"] {
+            for name in ["cache.DB", "data-wal", "data-SHM", "history.sqlite3"] {
+                let file = try writeFile("npm/_cacache/" + layout + "/" + name)
+                let row = try XCTUnwrap(source.discover(ctx).only)
+                XCTAssertFalse(row.isSelectable, file)
+                XCTAssertNotNil(row.blockedReason)
+                try FileManager.default.removeItem(atPath: file)
+            }
+        }
+    }
+
+    func testNpmRecheckExplainsChangedUnverifiedCache() throws {
+        let cache = try directory("npm")
+        let file = try writeFile("npm/_cacache/new-format/file")
+        runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+        let ctx = context(["npm"])
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertTrue(row.verificationFailed)
+        try writeFile("npm/_cacache/new-format/late")
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(try XCTUnwrap(result.problems.first).contains("npm"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file))
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("clean") })
+    }
+
     func testUnverifiableNpmCacheIsBlocked() throws {
         let cache = try directory("npm")
         try writeFile("npm/_cacache/content-v2/credentials")

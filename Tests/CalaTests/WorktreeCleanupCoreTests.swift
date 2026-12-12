@@ -1972,13 +1972,52 @@ extension WorktreeCleanupCoreTests {
         XCTAssertNil(WorktreeCleanupCore.remove(refreshed, repoRoot: sb.repo, trash: {
             try FileManager.default.moveItem(atPath: $0, toPath: moved)
             return moved
-        }, busyDirs: []))
+        }, busyDirs: [], warnedAboutTrashOnly: true))
         XCTAssertEqual(WorktreeCleanupCore.fileSize(moved + "/" + huge), CleanupLimits.snapshotMaxFile + 1)
         let second = try XCTUnwrap(WTCases.calaRefs(sb).first { $0 != ref && $0.hasPrefix("refs/cala-backups/work/") })
         XCTAssertEqual(try sb.git(["show", ref + ":new1-small.data"]), "keep")
         XCTAssertEqual(try sb.git(["show", second + ":new1-small.data"]), "second version")
         let sizes = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"])
         XCTAssertFalse(sizes.split(separator: "\n").contains { Int64($0) == CleanupLimits.snapshotMaxFile + 1 })
+    }
+
+    func testUnexpectedTrashOnlyFileKeepsWorktreeAndReportsWhy() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/unexpected"
+        try sb.addWorktree(wt, branch: "unexpected")
+        try sb.write("large", "", in: wt)
+        XCTAssertEqual(truncate(wt + "/large", CleanupLimits.snapshotMaxFile + 1), 0)
+        try sb.git(["config", "filter.lfs.process", "false"])
+        let node = try WTCases.node(sb, wt)
+        XCTAssertTrue(node.changes.isEmpty)
+        let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: { _ in
+            XCTFail("The omission was not approved")
+            return nil
+        }, busyDirs: [], approvedUnverified: true, beforeMove: { XCTFail("No Trash intent") })
+        XCTAssertTrue(try XCTUnwrap(problem).contains("large"))
+        XCTAssertTrue(try XCTUnwrap(problem).contains(tx("Trash", "Papelera")))
+        XCTAssertTrue(wtExists(wt + "/large"))
+        XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
+    }
+
+    func testSnapshotBudgetCombinesTrackedAndUntrackedChangesWithoutChargingUnchangedBlobs() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/budget"
+        try sb.addWorktree(wt, branch: "budget")
+        for (path, size) in [("README.md", 100_000_000), ("a-new", 100_000_000), ("b-extra", 8192)] {
+            try sb.write(path, path, in: wt)
+            XCTAssertEqual(truncate(wt + "/" + path, off_t(size)), 0)
+        }
+        let node = try WTCases.node(sb, wt)
+        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node)
+        XCTAssertTrue(try XCTUnwrap(row.snapshotWarning).contains("200 MB"))
+        XCTAssertEqual(try WorktreeCleanupCore.snapshot(node), ["b-extra"])
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        for name in ["README.md", "a-new"] {
+            XCTAssertEqual(try sb.git(["cat-file", "-s", ref + ":" + name]), "100000000")
+        }
+        XCTAssertEqual(try sb.git(["show", ref + ":Sources/App.swift"]), "func a() -> Int { 1 }")
+        let sizes = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"])
+        XCTAssertFalse(sizes.split(separator: "\n").contains("8192"))
+        XCTAssertTrue(wtExists(wt + "/b-extra"))
     }
 
     func testExistingBackupRefIsNeverOverwritten() throws {

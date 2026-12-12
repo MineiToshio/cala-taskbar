@@ -46,9 +46,7 @@ struct ToolCacheSource: CleanupSource {
                !CacheSourceSupport.isConfigurationPath(path, ctx),
                access((path as NSString).deletingLastPathComponent, W_OK | X_OK) == 0,
                let entries = CleanupFS.cacheInventory(path, ctx, accepts: { relative, entry in
-                   let name = (relative as NSString).lastPathComponent.lowercased()
-                   return [S_IFDIR, S_IFREG, S_IFLNK].contains(entry.type)
-                       && !name.contains(".sqlite") && !["memory", "settings.json", "auth.json"].contains(name)
+                   [S_IFDIR, S_IFREG, S_IFLNK].contains(entry.type) && CacheSourceSupport.acceptsNpmEntry(relative)
                }), let identity = WorktreeDirectoryID.read(path),
                let inventory = WorktreeCleanupCore.trashInventory(path, isCancelled: ctx.isCancelled),
                WorktreeDirectoryID.read(path) == identity {
@@ -108,7 +106,10 @@ struct ToolCacheSource: CleanupSource {
             guard current.isSelectable, current.verificationFailed, let folder = row.dependencyFolders.first,
                   row.dependencyFolders == current.dependencyFolders, row.identities == current.identities,
                   row.paths == [folder.path], row.operation == .moveToTrash(row.paths),
-                  let approved = row.identities[folder.path] else { return .init(rowID: row.id, done: false) }
+                  let approved = row.identities[folder.path] else {
+                return .init(rowID: row.id, done: false, problems: [current.blockedReason ??
+                    tx("Could not verify the npm cache again. Scan again.", "No se pudo volver a verificar la caché de npm. Vuelve a analizar.")])
+            }
             let bytes = CleanupMeasure.exact(row.paths, excluding: [], isCancelled: ctx.isCancelled)
             var locations: [String] = []
             let problem = CleanupFS.movePinnedFolder(folder, approved: approved, ctx: ctx, recoveryLocations: &locations)

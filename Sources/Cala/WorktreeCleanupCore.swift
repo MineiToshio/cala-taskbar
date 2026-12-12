@@ -94,6 +94,8 @@ struct WorktreeNode: Equatable {
     var orphanTips: [String] = []
     var inMain: Bool = false
     var onRemote: Bool? = nil
+    /// A lock takes precedence in the verdict, but cannot prove the checkout was verified.
+    var verificationProblem: String?
     var verdict: WorktreeVerdict = .error("not scanned")
     var groupVerdict: WorktreeVerdict = .error("not scanned")
     /// Dependency and cache folders of this worktree (not of its inner worktrees) that can be emptied.
@@ -107,8 +109,14 @@ struct WorktreeNode: Equatable {
     /// Window scans classify Git changes separately from the complete physical Trash inventory.
     var cleanupClassification = false
 
-    var hasOversizedUntrackedFiles: Bool {
-        changes.contains { $0.status == "??" && $0.bytes > CleanupLimits.snapshotMaxFile }
+    var mayExceedSnapshotLimits: Bool {
+        var remaining = CleanupLimits.snapshotMaxBytes
+        for change in changes where change.status != "!!" && change.status != "D" {
+            let cost = CleanupLimits.snapshotCost(change.bytes)
+            if change.bytes > CleanupLimits.snapshotMaxFile || cost > remaining { return true }
+            remaining -= cost
+        }
+        return false
     }
 
     var name: String { (path as NSString).lastPathComponent }
@@ -556,6 +564,7 @@ enum WorktreeCleanupCore {
         let busy = busyDirs.map { dirs in dirs.contains { d in
             (d == e.path || d.hasPrefix(e.path + "/")) && !kidPaths.contains { d == $0 || d.hasPrefix($0 + "/") }
         } } ?? false
+        node.verificationProblem = problem
         if e.locked { node.verdict = .locked }
         else if let problem { node.verdict = .error(problem) }
         else if let foreign { node.verdict = .foreignNested(foreign) }
@@ -738,9 +747,9 @@ enum WorktreeCleanupCore {
             if isTrackedStatus(r.status), r.status.count == 2 { kinds[i] = (.unique, nil); continue }
             hashTargets.append(i)
         }
-        // Oversized untracked files stay in the pinned physical inventory only.
+        // Oversized changes stay in the pinned physical inventory only.
         let hashed = raw.indices.filter { i in
-            (isTrackedStatus(raw[i].status) || fileSize(wt + "/" + raw[i].path) <= CleanupLimits.snapshotMaxFile)
+            fileSize(wt + "/" + raw[i].path) <= CleanupLimits.snapshotMaxFile
                 && kinds[i]?.0 != .generated && !raw[i].isDir && !raw[i].path.contains("\n") && raw[i].status != "D"
         }
         let hashes = worktreeHashes(wt: wt, paths: hashed.map { raw[$0].path })
@@ -1127,7 +1136,8 @@ enum WorktreeCleanupCore {
     /// Moves a verified leaf checkout intact, retaining its index and a separate snapshot.
     static func remove(_ node: WorktreeNode, repoRoot: String, trash: ((String) throws -> String?)? = nil,
                        busyDirs: [String]?, finishedOnly: Bool = false, approvedBusy: Bool = false,
-                       approvedUnverified: Bool = false, beforeMove: (() throws -> Void)? = nil,
+                       approvedUnverified: Bool = false, warnedAboutTrashOnly: Bool = false,
+                       beforeMove: (() throws -> Void)? = nil, snapshotBytes: ((Int64) -> Void)? = nil,
                        warnings: ((String) -> Void)? = nil) -> String? {
         let name = node.name, p = node.path
         guard let trash, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
@@ -1141,6 +1151,7 @@ enum WorktreeCleanupCore {
             return removalBlocker(verdict)
         }
         if let why = blocker(node.verdict) { return name + ": " + why }
+        if let problem = node.verificationProblem, !approvedUnverified { return name + ": " + problem }
         guard let approved = node.trashInventory else { return name + ": " + snapshotChanged.message }
         beforeRemoveHook?(p)
         let fresh = scan(repoRoot: repoRoot, busyDirs: approvedBusy ? [] : busyDirs, only: p, pinInventory: !node.cleanupClassification)
@@ -1148,6 +1159,7 @@ enum WorktreeCleanupCore {
         guard p != fresh.repoRoot, let now = find(p, in: fresh.roots), now.children.isEmpty,
               now.identity != nil, now.identity == node.identity, now.head == node.head, now.branch == node.branch,
               now.locked == node.locked, now.lockReason == node.lockReason,
+              now.verificationProblem == node.verificationProblem,
               !finishedOnly || ((now.groupVerdict == node.groupVerdict || (approvedBusy && node.verdict == .busy))
                   && (now.lastActivity != nil || approvedUnverified) && now.lastActivity == node.lastActivity),
               (now.trashInventory ?? trashInventory(p, linkedWorktree: true)) == approved,
@@ -1158,10 +1170,16 @@ enum WorktreeCleanupCore {
         if now.orphanCommits > 0, case .failure(let error) = keepOrphans(name: name, head: now.head, tips: now.orphanTips, repo: fresh.repoRoot) {
             return name + ": " + error.message
         }
+        let before = snapshotBytes == nil ? nil : objectStoreBytes(fresh.repoRoot)
         let saved: SavedWork
         do { saved = try saveWork(now) } catch {
             let problem = (error as? WorktreeCleanupError)?.message ?? tagFile + error.localizedDescription
             return name + ": " + problem
+        }
+        let omitted = saved.raw.trashOnly.keys.sorted().joined(separator: ", ")
+        if !saved.raw.trashOnly.isEmpty && !warnedAboutTrashOnly {
+            return name + ": " + tx("Kept this copy because these files would only remain in the Trash: ",
+                                    "Se conservó la copia porque estos archivos solo quedarían en la Papelera: ") + omitted
         }
         guard moveLock.withLock({ movingToTrash.insert(p).inserted }) else { return name + ": in use" }
         defer { _ = moveLock.withLock { movingToTrash.remove(p) } }
@@ -1194,7 +1212,27 @@ enum WorktreeCleanupCore {
             }
             return name + ": " + tagFile + error.localizedDescription
         }
+        if let snapshotBytes {
+            let growth = before.flatMap { start in objectStoreBytes(fresh.repoRoot).map { max(0, $0 - start) } }
+            snapshotBytes(growth ?? saved.raw.budgetUsed)
+        }
+        if !saved.raw.trashOnly.isEmpty {
+            warnings?(name + ": " + tx("Only in the Trash, outside the Git snapshot: ",
+                                       "Solo en la Papelera, fuera de la copia de Git: ") + omitted)
+        }
         return nil
+    }
+
+    /// Git reports allocated KiB, including trees and commits. Existing blobs cost nothing.
+    private static func objectStoreBytes(_ path: String) -> Int64? {
+        let result = WorktreeGit.run(["count-objects", "-v"], cwd: path)
+        guard result.status == 0 else { return nil }
+        func bytes(_ key: String) -> Int64? {
+            let line = result.out.split(separator: "\n").first { $0.hasPrefix(key) }
+            return line.flatMap { Int64($0.dropFirst(key.count)) }.map { $0 * 1024 }
+        }
+        guard let loose = bytes("size: "), let packed = bytes("size-pack: ") else { return nil }
+        return loose + packed
     }
 
     /// A concurrent recreation of the original path must never be overwritten.
@@ -1243,6 +1281,17 @@ enum WorktreeCleanupCore {
     private struct RawTree: Equatable {
         var records = Data()
         var trashOnly: [String: String] = [:]
+        var budgetUsed: Int64 = 0
+
+        mutating func reserve(_ path: String, _ st: stat, size: Int64) -> Bool {
+            let cost = CleanupLimits.snapshotCost(size)
+            guard size <= CleanupLimits.snapshotMaxFile, cost <= CleanupLimits.snapshotMaxBytes - budgetUsed else {
+                trashOnly[path] = fileVersion(st)
+                return false
+            }
+            budgetUsed += cost
+            return true
+        }
     }
     private struct SavedWork {
         let raw: RawTree
@@ -1266,28 +1315,64 @@ enum WorktreeCleanupCore {
         }
         var raw = RawTree()
         let batchLimit = 32
-        var regular: [(path: String, mode: String, fd: Int32)] = []
+        var regular: [(path: String, mode: String, fd: Int32, info: stat, indexID: String?)] = []
         defer { regular.forEach { close($0.fd) } }
         var records: [(String, String, String)] = []
-        let hash = ["hash-object", "--no-filters"] + (store ? ["-w"] : [])
+        let hash = ["hash-object", "--no-filters"]
+        func hashes(_ descriptors: [Int32], write: Bool) throws -> [String] {
+            let files = descriptors.indices.map { "/dev/fd/" + String(WorktreeGit.snapshotFDBase + Int32($0)) }
+            let args = hash + (write ? ["-w"] : []) + ["--"] + files
+            let ids = try readGit(args, files: descriptors).split(separator: "\n").map(String.init)
+            guard ids.count == files.count else { throw snapshotChanged }
+            return ids
+        }
+
+        // Only pass bounded, anonymous copies to -w. A live file can grow after fstat.
+        func boundedCopy(_ fd: Int32, size: Int64) throws -> Int32 {
+            guard let copy = tmpfile() else { throw snapshotChanged }
+            defer { fclose(copy) }
+            var buffer = [UInt8](repeating: 0, count: 65536)
+            var offset: Int64 = 0
+            while offset < size {
+                let n = pread(fd, &buffer, min(buffer.count, Int(size - offset)), offset)
+                guard n > 0, fwrite(&buffer, 1, n, copy) == n else { throw snapshotChanged }
+                offset += Int64(n)
+            }
+            guard fflush(copy) == 0, fseek(copy, 0, SEEK_SET) == 0 else { throw snapshotChanged }
+            let stable = fcntl(fileno(copy), F_DUPFD_CLOEXEC, WorktreeGit.snapshotFDBase + Int32(batchLimit))
+            guard stable >= 0 else { throw snapshotChanged }
+            return stable
+        }
+
         func flush() throws {
             guard !regular.isEmpty else { return }
-            let files = regular.indices.map { "/dev/fd/" + String(WorktreeGit.snapshotFDBase + Int32($0)) }
-            let ids = try readGit(hash + ["--"] + files, files: regular.map(\.fd)).split(separator: "\n")
-            guard ids.count == regular.count else { throw snapshotChanged }
-            for (file, id) in zip(regular, ids) { records.append((file.path, file.mode, String(id))) }
+            let ids = try hashes(regular.map(\.fd), write: false)
+            var pending: [(fd: Int32, id: String)] = []
+            defer { pending.forEach { close($0.fd) } }
+            for (file, id) in zip(regular, ids) {
+                // A clean index may describe a tiny LFS pointer instead of the bytes on disk.
+                if id != file.indexID {
+                    let size = file.info.st_size
+                    guard raw.reserve(file.path, file.info, size: size) else { continue }
+                    if store { pending.append((try boundedCopy(file.fd, size: size), id)) }
+                }
+                records.append((file.path, file.mode, id))
+            }
+            if !pending.isEmpty, try hashes(pending.map(\.fd), write: true) != pending.map(\.id) {
+                throw snapshotChanged
+            }
             regular.forEach { close($0.fd) }
             regular.removeAll(keepingCapacity: true)
         }
-        func visit(_ path: String, tracked: Bool, sparseEntry: (String, String)? = nil) throws {
+        func visit(_ path: String, indexID: String? = nil, sparseMode: String? = nil) throws {
             let components = path.split(separator: "/").map(String.init)
             guard let name = components.last, !components.contains("..") else { throw snapshotChanged }
             let parent = openNoFollow(node.path, components.dropLast())
             defer { if parent >= 0 { close(parent) } }
             var st = stat()
             guard parent >= 0, fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                guard tracked, errno == ENOENT else { throw snapshotChanged }
-                if let (mode, oid) = sparseEntry { records.append((path, mode, oid)) }
+                guard let indexID, errno == ENOENT else { throw snapshotChanged }
+                if let sparseMode { records.append((path, sparseMode, indexID)) }
                 return
             }
             switch st.st_mode & S_IFMT {
@@ -1298,17 +1383,24 @@ enum WorktreeCleanupCore {
                 var opened = stat()
                 guard fstat(fd, &opened) == 0, opened.st_mode == st.st_mode, opened.st_dev == st.st_dev,
                       opened.st_ino == st.st_ino, opened.st_size == st.st_size else { throw snapshotChanged }
-                if !tracked && opened.st_size > CleanupLimits.snapshotMaxFile {
-                    raw.trashOnly[path] = fileVersion(opened)
-                    return
+                if opened.st_size > CleanupLimits.snapshotMaxFile {
+                    // Reuse an existing large tracked blob only when the original bytes match.
+                    guard let indexID, try readGit(["cat-file", "-s", indexID]) == "\(opened.st_size)\n" else {
+                        raw.trashOnly[path] = fileVersion(opened)
+                        return
+                    }
                 }
                 let stable = fcntl(fd, F_DUPFD_CLOEXEC, WorktreeGit.snapshotFDBase + Int32(batchLimit))
                 guard stable >= 0 else { throw snapshotChanged }
-                regular.append((path, st.st_mode & 0o100 == 0 ? "100644" : "100755", stable))
+                regular.append((path, st.st_mode & 0o100 == 0 ? "100644" : "100755", stable, opened, indexID))
                 if regular.count == batchLimit { try flush() }
             case S_IFLNK:
                 guard let target = readLink(at: parent, name: name) else { throw snapshotChanged }
                 let id = try readGit(hash + ["--stdin"], input: target).trimmingCharacters(in: .newlines)
+                if id != indexID {
+                    guard raw.reserve(path, st, size: Int64(target.count)) else { return }
+                    if store, try readGit(hash + ["-w", "--stdin"], input: target) != id + "\n" { throw snapshotChanged }
+                }
                 records.append((path, "120000", id))
             default:
                 throw WorktreeCleanupError(message: tx("Could not save the file: ", "No se pudo guardar el archivo: ") + path)
@@ -1318,11 +1410,11 @@ enum WorktreeCleanupCore {
             guard let tab = line.firstIndex(of: "\t") else { throw snapshotChanged }
             let fields = line[..<tab].split(separator: " ")
             guard fields.count == 4, fields[3] == "0" else { throw snapshotChanged }
-            try visit(String(line[line.index(after: tab)...]), tracked: true,
-                      sparseEntry: fields[0].uppercased() == "S" ? (String(fields[1]), String(fields[2])) : nil)
+            try visit(String(line[line.index(after: tab)...]), indexID: String(fields[2]),
+                      sparseMode: fields[0].uppercased() == "S" ? String(fields[1]) : nil)
         }
         for path in try readGit(["ls-files", "--others", "--exclude-standard", "-z"]).split(separator: "\0") {
-            try visit(String(path), tracked: false)
+            try visit(String(path))
         }
         try flush()
         for (path, mode, id) in records.sorted(by: { $0.0.utf8.lexicographicallyPrecedes($1.0.utf8) }) {

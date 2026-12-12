@@ -38,6 +38,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(model.result?.freed, 0)
         XCTAssertEqual(model.result?.trashed, 0)
         XCTAssertEqual(model.result?.skipped, 1)
+        XCTAssertTrue(try XCTUnwrap(model.result).notes.contains("Move failed"))
         XCTAssertTrue(wtExists(path))
     }
 
@@ -173,6 +174,36 @@ final class CleanupTests: XCTestCase {
             XCTAssertTrue(model.selected.isEmpty)
             model.toggleSelection(section)
             XCTAssertEqual(model.selected, [brave.id])
+        }
+    }
+
+    func testPendingBulkMarksRecheckOpenBrowsersButIndividualConsentStillWorks() throws {
+        let apps = [RunningAppInfo(bundleID: "com.google.Chrome", name: "Chrome", executableName: nil)]
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        for method in ["all", "group", "individual"] {
+            let model = CleanupModel(runningApps: apps, scanContext: fixture.context())
+            model.filter = .all
+            var browser = offer("browsers:chrome", source: .browsers, trash: true)
+            browser.isMeasuring = true
+            model.rows = [browser]
+            switch method {
+            case "all": model.toggleAllSelection()
+            case "group": model.toggleSelection(try XCTUnwrap(model.visibleSections.first))
+            default: model.setSelected(browser.id, true)
+            }
+            XCTAssertEqual(model.selectionCount, 1)
+            browser.isMeasuring = false
+            browser.requiresClosedApps = ["com.google.chrome"]
+            model.rows = [browser]
+            model.restoreChoices()
+            XCTAssertEqual(model.selectionCount, method == "individual" ? 1 : 0, method)
+            if method == "individual" {
+                let confirmation = try XCTUnwrap(model.requestRemoval())
+                XCTAssertFalse(confirmation.total.hasPermanent)
+                XCTAssertTrue(confirmation.warnedItems.isEmpty)
+                XCTAssertEqual(confirmation.defaultFocus, .cancel)
+            }
         }
     }
 
@@ -328,7 +359,9 @@ final class CleanupTests: XCTestCase {
         }, trashLog: log)
         XCTAssertEqual(outcome.problems, [])
         XCTAssertEqual(outcome.trashed, 1)
-        XCTAssertEqual(outcome.trashedBytes, expectedBytes)
+        XCTAssertGreaterThan(expectedBytes, 0)
+        XCTAssertLessThan(outcome.trashedBytes, expectedBytes, "Git snapshot growth is deducted")
+        XCTAssertGreaterThanOrEqual(outcome.trashedBytes, 0)
         let inTrash = try XCTUnwrap(WTCases.trashed(sb, "w"))
         XCTAssertEqual(WTCases.text(inTrash + "/Sources/Work.swift"), "let unsaved = 1\n", "the work is in the Trash")
         XCTAssertTrue(wtExists(inTrash + "/node_modules/pkg/index.js"))
@@ -531,7 +564,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(model.summary.trashed, 2_000_000)
     }
 
-    func testFiltersExpansionAndBulkSelectionKeepHiddenItemsAndRequireIndividualOptIn() throws {
+    func testFiltersClearHiddenSelectionsAndBulkActionsRequireIndividualOptIn() throws {
         let model = CleanupModel()
         let safe = offer("xcode:build", source: .xcode)
         let go = offer("toolCaches:go-build", source: .toolCaches)
@@ -562,10 +595,19 @@ final class CleanupTests: XCTestCase {
         model.filter = .all
         XCTAssertEqual(model.visibleSections.map(\.id), ["conversations", "programming"])
         model.setSelected(codex.id, true)
+        var pending = review
+        pending.isMeasuring = true
+        model.rows[7] = pending
+        model.setSelected(pending.id, true)
+        XCTAssertTrue(model.selected.contains(codex.id))
         model.filter = .safe
-        XCTAssertEqual(model.hiddenSelectionCount, 1)
+        XCTAssertEqual(model.selected, [safe.id, go.id, buildCache.id])
+        XCTAssertEqual(model.selectionCount, 3)
+        model.rows[7] = review
+        model.restoreChoices()
+        XCTAssertEqual(model.selected, [safe.id, go.id, buildCache.id])
         model.toggleAllSelection()
-        XCTAssertTrue(model.selected.isEmpty, "Uncheck also clears hidden rows")
+        XCTAssertTrue(model.selected.isEmpty)
         model.filter = .all
         model.toggleAllSelection()
         XCTAssertEqual(model.selected, Set([safe.id, go.id, buildCache.id]))
@@ -678,6 +720,67 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.actions.isEmpty)
         model.toggleSelection(section)
         XCTAssertEqual(Set(model.worktreePlan.trash.map(\.displayName)), Set(names))
+        model.filter = .safe
+        XCTAssertEqual(model.worktreePlan.trash.map(\.displayName), ["finished"])
+        model.filter = .all
+        model.restoreChoices()
+        XCTAssertEqual(model.worktreePlan.trash.map(\.displayName), ["finished"])
+    }
+
+    func testUnverifiedLFSWorktreesWarnAndReportTrashOnlyFilesEvenWhenLocked() throws {
+        for locked in [false, true] {
+            let sb = try WTSandbox(), path = sb.base + "/filtered"
+            try sb.write(".gitattributes", "*.bin filter=lfs\n")
+            try sb.write("asset.bin", "pointer")
+            try sb.commit("pointer")
+            try sb.addWorktree(path, branch: "filtered")
+            if locked { try sb.git(["worktree", "lock", "--reason", "manual", path]) }
+            try sb.git(["config", "filter.lfs.process", "touch filter-ran"])
+            try sb.write("draft", "keep me", in: path)
+            try sb.write("new.raw", "", in: path)
+            for file in ["new.raw", "asset.bin"] {
+                XCTAssertEqual(truncate(path + "/" + file, CleanupLimits.snapshotMaxFile + 1), 0)
+            }
+            let node = try WTCases.node(sb, path)
+            XCTAssertTrue(node.changes.isEmpty)
+            XCTAssertNotNil(node.verificationProblem)
+            XCTAssertNotNil(node.lastActivity)
+            if locked { XCTAssertEqual(node.verdict, .locked) }
+            let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node, deleteBytes: 1024)
+            XCTAssertTrue(row.isUnverified)
+            let model = CleanupModel()
+            model.filter = .all
+            model.worktrees = [row]
+            let leaf = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
+            let warning = "Puede tener archivos grandes que solo quedarán en la Papelera"
+            XCTAssertEqual(leaf.detail, warning)
+            model.toggleSelection(leaf)
+            let confirmation = try XCTUnwrap(model.requestRemoval())
+            XCTAssertEqual(confirmation.unverifiedItems.map(\.warning), [warning])
+            XCTAssertEqual(confirmation.inUseItems.map(\.id), locked ? [path] : [])
+            XCTAssertTrue(confirmation.inUseTitle.contains("van a la Papelera"))
+            XCTAssertTrue(confirmation.unverifiedTitle.contains("van a la Papelera"))
+            let fixture = try CleanupShardFixture()
+            defer { try? fixture.remove() }
+            let log = tempLog(sb)
+            let completed = expectation(description: "moved to fixture Trash")
+            model.performRemoval(runWorktrees: { plan in
+                WorktreeRemoval.run(plan, usage: { _ in [] }, trashLog: log, finishedOnly: true, home: fixture.home)
+            }, finished: { completed.fulfill() })
+            wait(for: [completed], timeout: 10)
+            let result = try XCTUnwrap(model.result)
+            XCTAssertEqual(result.skipped, 0, result.notes.joined())
+            let moved = fixture.home + "/.Trash/filtered"
+            for file in ["new.raw", "asset.bin"] {
+                XCTAssertEqual(WorktreeCleanupCore.fileSize(moved + "/" + file), CleanupLimits.snapshotMaxFile + 1)
+                XCTAssertTrue(result.notes.contains { $0.contains(file) && $0.contains("Solo en la Papelera") })
+            }
+            XCTAssertFalse(wtExists(moved + "/filter-ran"))
+            let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+            XCTAssertEqual(try sb.git(["show", ref + ":draft"]), "keep me")
+            let sizes = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"])
+            XCTAssertFalse(sizes.split(separator: "\n").contains { Int64($0) == CleanupLimits.snapshotMaxFile + 1 })
+        }
     }
 
     func testConfirmedBusyAndUnverifiedCopiesKeepSnapshotFolderAndExternalLinkTarget() throws {

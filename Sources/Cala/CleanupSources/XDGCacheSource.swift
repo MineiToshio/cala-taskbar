@@ -82,10 +82,17 @@ enum CacheSourceSupport {
         return overlaps(root, any: protected) || relative.split(separator: "/").contains { CleanupFS.protectedCacheName(String($0)) }
     }
 
+    static func acceptsNpmEntry(_ relative: String) -> Bool {
+        let name = (relative as NSString).lastPathComponent.lowercased()
+        return !name.contains(".sqlite") && ![".db", "-wal", "-shm"].contains(where: name.hasSuffix)
+            && !["memory", "settings.json", "auth.json"].contains(name)
+    }
+
     private static func inventory(_ root: String, layout: String, ctx: CleanupContext) -> [String: CleanupFS.Identity]? {
         let pattern = layouts[layout.lowercased()].flatMap { try? NSRegularExpression(pattern: "^(?:" + $0 + ")$") }
         return CleanupFS.cacheInventory(root, ctx) { relative, entry in
             guard entry.type == S_IFDIR || entry.type == S_IFREG || entry.type == S_IFLNK else { return false }
+            if layout == "npm", !acceptsNpmEntry(relative) { return false }
             if layout == "xcode" { return true } // The caller selects individual cache leaves.
             let components = relative.split(separator: "/")
             let name = String(components[0])
