@@ -4,10 +4,21 @@ import XCTest
 final class DockerCleanupSourceTests: XCTestCase {
     // Stand in for a socket inode at a backend path. All Docker commands use the fake runner.
     private let source = DockerCleanupSource(resolveSocket: { WorktreeCleanupCore.realPath($0) },
+                                             defaultSocketExists: { false },
                                              socketListener: { _, _ in "/Applications/Docker.app/Contents/MacOS/com.docker.backend" })
     private let inspect = ["context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"]
     private let info = ["info", "--format", "{{json .Name}} {{json .OperatingSystem}}"]
     private let df = ["system", "df", "--format", "{{json .}}"]
+    private let containers = ["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}} {{.State}}"]
+    private let images = ["image", "ls", "--quiet", "--no-trunc"]
+    private let references = ["container", "inspect", "--format", "{{.Image}}"]
+    private let volumes = ["volume", "ls", "--quiet", "--filter", "dangling=true"]
+    private let creation = ["volume", "inspect", "--format", "{{.Name}} {{.CreatedAt}}"]
+    private let stopped = String(repeating: "a", count: 64)
+    private let running = String(repeating: "b", count: 64)
+    private let used = "sha256:" + String(repeating: "c", count: 64)
+    private let unused = "sha256:" + String(repeating: "d", count: 64)
+    private let created = "2026-01-01T00:00:00Z"
     private let usage = """
         {"Type":"Images","Size":"5GB","Reclaimable":"1.25GB (25%)"}
         {"Type":"Containers","Size":"900MB","Reclaimable":"850MB (94%)"}
@@ -116,12 +127,12 @@ final class DockerCleanupSourceTests: XCTestCase {
         let cache = try XCTUnwrap(rows.first { $0.id == "docker:buildCache" })
         XCTAssertEqual(rows.map(\.id), ["docker:containers", "docker:images", "docker:buildCache", "docker:volumes"])
         fixture.runner.outputs[["builder", "prune", "-a", "-f"]] = .success("Total reclaimed space: 12.5MB\n")
-        let result = source.perform(cache, ctx)
-        XCTAssertTrue(result.done)
-        XCTAssertEqual(result.freedBytes, 12_500_000)
+        let execution = try XCTUnwrap(CleanupEngine(sources: [source]).performMeasured([cache], ctx).first)
+        XCTAssertTrue(execution.result.done)
+        XCTAssertEqual(execution.freed, 0, "Space reclaimed inside Docker is not host disk space")
 
         // Only the documented read-only accounting query may use the system namespace.
-        let mutations = fixture.runner.calls.filter { $0.executable != "/usr/sbin/lsof" }.map(\.arguments).filter { ![inspect, info, df].contains($0) }
+        let mutations = fixture.runner.calls.filter { $0.executable != "/usr/sbin/lsof" }.map(\.arguments).filter { $0.contains("rm") || $0.contains("prune") }
         XCTAssertEqual(mutations, [["builder", "prune", "-a", "-f"]])
         XCTAssertTrue(mutations.flatMap { $0 }.allSatisfy { !$0.contains("volume") && !$0.contains("container") && !$0.contains("system") })
         XCTAssertTrue(fixture.runner.calls.filter { $0.arguments != inspect && $0.executable != "/usr/sbin/lsof" }.allSatisfy {
@@ -138,7 +149,8 @@ final class DockerCleanupSourceTests: XCTestCase {
         XCTAssertEqual(cache.safety, .safe)
         XCTAssertTrue(cache.isRecommended)
         XCTAssertEqual(rows.compactMap { $0.estimate?.bytes }, [850_000_000, 1_250_000_000, 600_500_000, 9_000_000_000])
-        for row in [rows[0], rows[3]] {
+        XCTAssertTrue(rows.allSatisfy { $0.title.contains("Docker Desktop") })
+        for row in [rows[0], rows[1], rows[3]] {
             XCTAssertFalse(row.isRecommended)
             XCTAssertNotNil(row.warning)
             XCTAssertTrue(row.isSelectable)
@@ -163,8 +175,88 @@ final class DockerCleanupSourceTests: XCTestCase {
             let rows = local.discover(fixture.context())
             XCTAssertEqual(rows.count, 4)
             XCTAssertTrue(rows.allSatisfy { $0.identities[socket.path] != nil })
+            XCTAssertTrue(rows.allSatisfy { $0.title.contains(path.hasPrefix(".colima") ? "Colima" : "OrbStack") })
             XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("prune") })
         }
+    }
+
+    func testUnknownDefaultSocketNeverFallsBackToAnotherEngine() throws {
+        let fixture = try docker()
+        var local = source
+        local.defaultSocketExists = { true }
+        local.resolveSocket = { $0 == "/var/run/docker.sock" ? fixture.home.path + "/unrecognized.sock" : $0 }
+        fixture.runner.outputs[inspect] = .success(#""unix:///var/run/docker.sock""#)
+        XCTAssertTrue(local.discover(fixture.context()).isEmpty)
+        fixture.runner.outputs[inspect] = .failure()
+        XCTAssertTrue(local.discover(fixture.context()).isEmpty)
+        XCTAssertEqual(fixture.runner.calls.map(\.arguments), [inspect, inspect])
+    }
+
+    func testVolumesNeverPrunedAndNewlyUnusedObjectsNotRemoved() throws {
+        let fixture = try docker()
+        let ctx = fixture.context()
+        let rows = source.discover(ctx)
+        let late = String(repeating: "e", count: 64)
+        fixture.runner.outputs[containers] = .success(stopped + " exited\n" + running + " exited\n" + late + " exited\n")
+        fixture.runner.outputs[references + [stopped, running, late]] = .success(String(repeating: used + "\n", count: 3))
+        fixture.runner.outputs[volumes] = .success("late\ndata\n")
+        fixture.runner.outputs[creation + ["data", "late"]] = .success("data " + created + "\nlate " + created + "\n")
+        for id in ["docker:containers", "docker:volumes", "docker:images"] {
+            if id == "docker:images" {
+                // Removing containers made a formerly referenced image eligible.
+                fixture.runner.outputs[containers] = .success("")
+            }
+            let row = try XCTUnwrap(rows.first { $0.id == id })
+            XCTAssertTrue(source.perform(row, ctx).done)
+        }
+        let mutations = fixture.runner.calls.map(\.arguments).filter { $0.contains("prune") || $0.contains("rm") }
+        XCTAssertEqual(mutations, [["rm", stopped], ["volume", "rm", "data"], ["image", "rm", "--no-prune", unused]])
+    }
+
+    func testOnlyStillEligibleSubsetRunsAndChangedVolumeLosesApproval() throws {
+        let fixture = try docker()
+        let ctx = fixture.context()
+        fixture.runner.outputs[volumes] = .success("data\nother\n")
+        fixture.runner.outputs[creation + ["data", "other"]] = .success("data " + created + "\nother " + created + "\n")
+        let approved = try XCTUnwrap(source.discover(ctx).last)
+        let model = CleanupModel()
+        model.rows = [approved]
+        model.setSelected(approved.id, true)
+        XCTAssertTrue(model.selected.contains(approved.id))
+
+        fixture.runner.outputs[creation + ["data", "other"]] = .success("data " + created + "\nother 2026-03-01T00:00:00Z\n")
+        model.rows = source.discover(ctx)
+        model.restoreChoices()
+        XCTAssertFalse(model.selected.contains(approved.id))
+        let result = source.perform(approved, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(fixture.runner.calls.map(\.arguments).filter { $0.contains("rm") }, [["volume", "rm", "data"]])
+    }
+
+    func testLiveObjectsAndRecreatedVolumeWithSameNameAreKept() throws {
+        let fixture = try docker()
+        let ctx = fixture.context()
+        let rows = source.discover(ctx)
+        fixture.runner.outputs[containers] = .success(stopped + " running\n" + running + " exited\n")
+        fixture.runner.outputs[references + [stopped, running]] = .success(unused + "\n" + unused + "\n")
+        fixture.runner.outputs[creation + ["data"]] = .success("data 2026-02-01T00:00:00Z\n")
+        for row in rows where row.id != "docker:buildCache" {
+            XCTAssertFalse(source.perform(row, ctx).done)
+        }
+        fixture.runner.outputs[volumes] = .success("")
+        XCTAssertFalse(source.perform(try XCTUnwrap(rows.last), ctx).done)
+        XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("prune") || $0.arguments.contains("rm") })
+    }
+
+    func testMalformedOrTruncatedInventoryFailsClosed() throws {
+        let fixture = try docker()
+        fixture.runner.outputs[volumes] = .success("--force\n")
+        fixture.runner.outputs[containers] = .success("abc exited\n")
+        XCTAssertEqual(source.discover(fixture.context()).map(\.id), ["docker:buildCache"])
+        fixture.runner.outputs[containers] = .success(stopped + " exited\n" + running + " running\n")
+        fixture.runner.outputs[references + [stopped, running]] = .success(used + "\n")
+        XCTAssertFalse(source.discover(fixture.context()).contains { $0.id == "docker:images" })
     }
 
     func testTimeoutsHide() throws {
@@ -194,7 +286,14 @@ final class DockerCleanupSourceTests: XCTestCase {
         fixture.runner.outputs = [
             inspect: .success("\"unix://" + socket.path + "\""), info: .success(#""docker-desktop" "Docker Desktop""#), df: .success(usage),
             ["-nP", "-Fpuftn", "--", socket.path]: .success("p42\nu" + String(getuid()) + "\nf9\ntunix\nn" + socket.path + "\n"),
-            ["image", "prune", "-a", "-f"]: .success(""),
+            containers: .success(stopped + " exited\n" + running + " running\n"),
+            images: .success(used + "\n" + unused + "\n" + unused + "\n"),
+            references + [stopped, running]: .success(used + "\n" + used + "\n"),
+            volumes: .success("data\n"),
+            creation + ["data"]: .success("data " + created + "\n"),
+            ["rm", stopped]: .success(""),
+            ["image", "rm", "--no-prune", unused]: .success(""),
+            ["volume", "rm", "data"]: .success(""),
             ["builder", "prune", "-a", "-f"]: .success("")
         ]
         return fixture

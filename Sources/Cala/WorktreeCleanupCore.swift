@@ -106,6 +106,10 @@ struct WorktreeNode: Equatable {
     /// Window scans classify Git changes separately from the complete physical Trash inventory.
     var cleanupClassification = false
 
+    var hasOversizedUntrackedFiles: Bool {
+        changes.contains { $0.status == "??" && $0.bytes > CleanupLimits.snapshotMaxFile }
+    }
+
     var name: String { (path as NSString).lastPathComponent }
 }
 
@@ -489,8 +493,12 @@ enum WorktreeCleanupCore {
         if !present {
             problem = "folder is missing"
         } else {
+            var ignoredActivity: Date?
             switch changes(in: e.path, head: e.head, childPaths: children.map(\.path), parentBranch: parentBranch, ctx: ctx, retiredContainers: retiredContainers, classificationOnly: !pinInventory) {
-            case .success(let c): node.changes = c.changes; node.regenerable = c.regenerable
+            case .success(let c):
+                node.changes = c.changes
+                node.regenerable = c.regenerable
+                ignoredActivity = c.ignoredActivity
             case .failure(let err): problem = err.message
             }
             let activity = recentActivity(wt: e.path, admin: ctx.adminDir(for: e.path))
@@ -498,7 +506,7 @@ enum WorktreeCleanupCore {
             // Editing a file moves none of git's files: the newest changed or new file counts too.
             let edited = node.changes.filter { $0.status != "!!" && $0.kind != .generated && !$0.path.hasSuffix("/") && $0.status != "D" }
                 .compactMap { modificationTime(e.path + "/" + $0.path) }.max().map { Date(timeIntervalSince1970: $0) }
-            node.lastActivity = [activity.newest, edited].compactMap { $0 }.max()
+            node.lastActivity = [activity.newest, edited, ignoredActivity].compactMap { $0 }.max()
             switch foreignNested(in: e.path, childPaths: children.map(\.path)) {
             case .none: break
             case .archives: problem = "Xcode Archives"
@@ -560,11 +568,11 @@ enum WorktreeCleanupCore {
 
     static func changes(in wt: String, head: String, childPaths: [String], parentBranch: String?,
                                 ctx: RepoContext, retiredContainers: [String: WorktreeDirectoryID] = [:],
-                                classificationOnly: Bool = false) -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir]), WorktreeCleanupError> {
+                                classificationOnly: Bool = false) -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir], ignoredActivity: Date?), WorktreeCleanupError> {
         guard canInspectStatus(wt) else {
             return .failure(.init(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git.")))
         }
-        let st = WorktreeGit.run(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--ignore-submodules=none", "--porcelain=v1", "-z", "--untracked-files=all"] + (classificationOnly ? [] : ["--ignored=matching"]), cwd: wt)
+        let st = WorktreeGit.run(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--ignore-submodules=none", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], cwd: wt)
         guard st.status == 0 else { return .failure(WorktreeCleanupError(message: gitMessage(st.err, or: "git status failed"))) }
         // git status exits 0 even when it could not read a folder: what it did not see cannot be judged.
         if let warning = readWarning(st.err) { return .failure(WorktreeCleanupError(message: tagGit + warning)) }
@@ -576,6 +584,12 @@ enum WorktreeCleanupCore {
         var raw: [RawEntry] = []
         /// Folders git reports as ignored themselves ("!! dir/"), without the trailing "/": where emptying may look.
         var ignoredDirs: [String] = []
+        var ignoredActivity: Date?
+        func recordActivity(_ st: stat) {
+            let m = st.st_mtimespec
+            let date = Date(timeIntervalSince1970: Double(m.tv_sec) + Double(m.tv_nsec) / 1e9)
+            if date > (ignoredActivity ?? .distantPast) { ignoredActivity = date }
+        }
         func holdsChild(_ dir: String) -> Bool {
             let d = dir.hasSuffix("/") ? dir : dir + "/"
             return childRels.contains { $0.hasPrefix(d) }
@@ -584,6 +598,22 @@ enum WorktreeCleanupCore {
             let status = xy.trimmingCharacters(in: .whitespaces)
             if insideChild(path) || isEmptyContainer(path, status: status, root: wt, approved: retiredContainers) { continue }
             let isDir = path.hasSuffix("/")
+            if status == "!!" {
+                // Git collapses ignored directories. Editing an existing file inside
+                // leaves the directory mtime unchanged. Walk physically, without hashing.
+                let full = wt + "/" + (isDir ? String(path.dropLast()) : path)
+                if isDir {
+                    walk(full) { entry, info, st in
+                        if info == FTS_D { return !childPaths.contains(entry) }
+                        if let st, info == FTS_F || info == FTS_SL || info == FTS_SLNONE { recordActivity(st) }
+                        return false
+                    }
+                } else {
+                    var st = stat()
+                    if lstat(full, &st) == 0 { recordActivity(st) }
+                }
+                if classificationOnly { continue }
+            }
             if status == "!!" && isDir && !holdsChild(path) { ignoredDirs.append(String(path.dropLast())) }
             if status == "!!" && isDir && (holdsChild(path) || !isGenerated(path, status: status, isDir: true)) {
                 raw += expandIgnoredDir(wt: wt, rel: String(path.dropLast()), childRels: childRels)
@@ -623,7 +653,7 @@ enum WorktreeCleanupCore {
         raw += hiddenChanges(wt: wt, head: head, candidates: hiddenCandidates).map { RawEntry(path: $0, status: hiddenStatus, isDir: false) }
 
         let regenerable = regenerableDirs(wt: wt, ignored: ignoredDirs, tracked: tracked, childRels: childRels)
-        if raw.isEmpty { return .success(([], regenerable)) }
+        if raw.isEmpty { return .success(([], regenerable, ignoredActivity)) }
 
         // Line counts of tracked changes ("-" for binaries).
         var numstat: [String: (Int, Int, Bool)] = [:]
@@ -662,9 +692,10 @@ enum WorktreeCleanupCore {
             if isTrackedStatus(r.status), r.status.count == 2 { kinds[i] = (.unique, nil); continue }
             hashTargets.append(i)
         }
-        // Every file that is not generated is hashed: the hash is part of its fingerprint.
+        // Oversized untracked files stay in the pinned physical inventory only.
         let hashed = raw.indices.filter { i in
-            kinds[i]?.0 != .generated && !raw[i].isDir && !raw[i].path.contains("\n") && raw[i].status != "D"
+            (isTrackedStatus(raw[i].status) || fileSize(wt + "/" + raw[i].path) <= CleanupLimits.snapshotMaxFile)
+                && kinds[i]?.0 != .generated && !raw[i].isDir && !raw[i].path.contains("\n") && raw[i].status != "D"
         }
         let hashes = worktreeHashes(wt: wt, paths: hashed.map { raw[$0].path })
         var queries: [String] = []
@@ -702,7 +733,7 @@ enum WorktreeCleanupCore {
             change.binary = binary
             if kind != .generated { change.fingerprint = fingerprint(full, hash: hashes[r.path]) }
             return change
-        }, regenerable))
+        }, regenerable, ignoredActivity))
     }
 
     /// Of the paths git hides from `git status` (skip-worktree "S"/"s", assume-unchanged lowercase) that are on disk,
@@ -1151,6 +1182,7 @@ enum WorktreeCleanupCore {
     /// The raw index records are compared again at the last possible point before moving or deleting a copy.
     private struct RawTree: Equatable {
         var records = Data()
+        var trashOnly: [String: String] = [:]
     }
     private struct SavedWork {
         let raw: RawTree
@@ -1205,7 +1237,11 @@ enum WorktreeCleanupCore {
                 defer { close(fd) }
                 var opened = stat()
                 guard fstat(fd, &opened) == 0, opened.st_mode == st.st_mode, opened.st_dev == st.st_dev,
-                      opened.st_ino == st.st_ino else { throw snapshotChanged }
+                      opened.st_ino == st.st_ino, opened.st_size == st.st_size else { throw snapshotChanged }
+                if !tracked && opened.st_size > CleanupLimits.snapshotMaxFile {
+                    raw.trashOnly[path] = fileVersion(opened)
+                    return
+                }
                 let stable = fcntl(fd, F_DUPFD_CLOEXEC, WorktreeGit.snapshotFDBase + Int32(batchLimit))
                 guard stable >= 0 else { throw snapshotChanged }
                 regular.append((path, st.st_mode & 0o100 == 0 ? "100644" : "100755", stable))
@@ -1247,7 +1283,7 @@ enum WorktreeCleanupCore {
     static func snapshot(_ node: WorktreeNode, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> [String] {
         let saved = try saveWork(node, temporaryDirectory: temporaryDirectory)
         try validate(saved, node: node)
-        return []
+        return saved.raw.trashOnly.keys.sorted()
     }
 
     private static func saveWork(_ node: WorktreeNode, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> SavedWork {
@@ -1507,8 +1543,13 @@ enum WorktreeCleanupCore {
             }
         }
 
-        var candidates: [String: Set<String>] = [:]
-        var locked = Set<String>()
+        // A shared directory (e.g. build/) is recommended only if each applicable
+        // layout has its own clean, committed lock. Keep each lock with its markers.
+        struct Candidate {
+            let markers: Set<String>
+            let locked: Bool
+        }
+        var candidates: [String: [Candidate]] = [:]
         for layout in projectDependencyLayouts {
             for manifest in blobs.keys where layout.manifests.contains((manifest as NSString).lastPathComponent) {
                 guard !isCancelled() else { return [] }
@@ -1529,13 +1570,12 @@ enum WorktreeCleanupCore {
                 for directory in layout.directories {
                     let rel = prefix + directory
                     let path = wt + "/" + rel
-                    guard target == nil || target == path, candidates[rel] == nil,
+                    guard target == nil || target == path,
                           !trackedParents.contains(rel.lowercased()), !tracked.contains(rel),
                           !worktrees.dropFirst().contains(where: { $0.path == path || relative(path, to: $0.path) != nil || relative($0.path, to: path) != nil }),
                           realDirectoryChain(wt: wt, rel: rel), !overlapsArchives(path) else { continue }
                     if directory == ".venv" || directory == "venv", !isRegularFile(path + "/pyvenv.cfg") { continue }
-                    candidates[rel] = Set(markers)
-                    if hasLock { locked.insert(rel) }
+                    candidates[rel, default: []].append(Candidate(markers: Set(markers), locked: hasLock))
                 }
             }
         }
@@ -1546,14 +1586,14 @@ enum WorktreeCleanupCore {
             guard target == nil || target == path, !trackedParents.contains(rel), !tracked.contains(rel),
                   realDirectoryChain(wt: wt, rel: rel), isRegularFile(path + "/pyvenv.cfg"),
                   !worktrees.dropFirst().contains(where: { $0.path == path || relative($0.path, to: path) != nil }) else { continue }
-            candidates[rel] = []
+            candidates[rel] = [Candidate(markers: [], locked: false)]
         }
         guard !candidates.isEmpty, !isCancelled() else { return [] }
         let ignored = WorktreeGit.run(["check-ignore", "-z", "--stdin"], cwd: wt,
                                       input: Data(candidates.keys.flatMap { ($0 + "/\0").utf8 }))
         guard ignored.status == 0, ignored.err.isEmpty, !isCancelled() else { return [] }
         let ignoredPaths = ignored.out.split(separator: "\0").map { String($0.dropLast()) }.sorted()
-        let markers = Set(ignoredPaths.flatMap { candidates[$0] ?? [] })
+        let markers = Set(ignoredPaths.flatMap { candidates[$0] ?? [] }.flatMap(\.markers))
         let hashes = worktreeHashes(wt: wt, paths: markers.sorted())
         let clean = markers.filter { marker in
             var info = stat()
@@ -1566,7 +1606,9 @@ enum WorktreeCleanupCore {
         for rel in ignoredPaths {
             guard !isCancelled() else { return [] }
             let path = wt + "/" + rel
-            guard let markers = candidates[rel], markers.allSatisfy({ hashes[$0] != nil }),
+            guard let layouts = candidates[rel] else { continue }
+            let markers = Set(layouts.flatMap(\.markers))
+            guard markers.allSatisfy({ hashes[$0] != nil }),
                   !result.contains(where: { relative(path, to: $0.path) != nil }),
                   let identity = WorktreeDirectoryID.read(path) else { continue }
             let inventory = pinInventory ? trashInventory(path, isCancelled: isCancelled) : nil
@@ -1576,7 +1618,7 @@ enum WorktreeCleanupCore {
                 marker + "\0" + fingerprint(wt + "/" + marker, hash: hashes[marker])
             }.joined(separator: "\0")
             result.append(.init(path: path, kind: (rel as NSString).lastPathComponent, inventory: state,
-                                verifiedLock: locked.contains(rel) && markers.isSubset(of: clean),
+                                verifiedLock: layouts.allSatisfy { $0.locked && $0.markers.isSubset(of: clean) },
                                 identity: identity, trashInventory: inventory))
         }
         return isCancelled() ? [] : result

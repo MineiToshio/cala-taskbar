@@ -88,6 +88,8 @@ struct CleanupRow: Identifiable, Equatable {
     /// Canonical overlap keys resolved by discovery before publication.
     var canonicalSelectionRoots: [String]? = nil
     var identities: [String: CleanupFS.Identity] = [:]
+    /// Names can be reused after a Docker volume is removed.
+    var dockerVolumeCreation: [String: String] = [:]
     var dependencyFolders: [WorktreeRegenerableDir] = []
     /// Frozen, individually revalidated actions behind a conversation filter.
     var conversationItems: [CleanupRow]? = nil

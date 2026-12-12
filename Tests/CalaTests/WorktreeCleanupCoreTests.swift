@@ -1940,7 +1940,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(try sb.git(["stash", "list"]), "")
     }
 
-    func testSnapshotIncludesHugeUntrackedFile() throws {
+    func testSnapshotOmitsHugeUntrackedFileAndWarnsBeforeTrash() throws {
         let sb = try WTSandbox()
         let wt = sb.base + "/large"
         try sb.addWorktree(wt, branch: "large")
@@ -1948,12 +1948,30 @@ extension WorktreeCleanupCoreTests {
         try sb.write(huge, "", in: wt)
         XCTAssertEqual(truncate(wt + "/" + huge, CleanupLimits.snapshotMaxFile + 1), 0)
         try sb.write("new1-small.data", "keep", in: wt)
-        let node = WorktreeNode(path: wt, branch: "large", head: try sb.head(in: wt), locked: false, detached: false)
-        XCTAssertEqual(try WorktreeCleanupCore.snapshot(node), [])
+        let node = try WTCases.node(sb, wt)
+        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node, agentManaged: true, deleteBytes: 1024)
+        XCTAssertTrue(row.canSelectForCleanup)
+        XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
+        XCTAssertTrue(try XCTUnwrap(row.warning).contains("100 MB"))
+        let model = CleanupModel()
+        model.worktrees = [row]
+        model.filter = .all
+        model.restoreChoices()
+        XCTAssertTrue(model.actions.isEmpty)
+        XCTAssertEqual(model.visibleSections.first?.children.first?.children.first?.detail, row.warning)
+        XCTAssertTrue(try XCTUnwrap(node.changes.first { $0.path == huge }).fingerprint.hasSuffix(":-"))
+        XCTAssertEqual(try WorktreeCleanupCore.snapshot(node), [huge])
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
         XCTAssertEqual(try sb.git(["show", ref + ":new1-small.data"]), "keep")
-        XCTAssertEqual(try sb.git(["cat-file", "-s", ref + ":" + huge]), String(CleanupLimits.snapshotMaxFile + 1))
-        XCTAssertEqual(WorktreeCleanupCore.fileSize(wt + "/" + huge), CleanupLimits.snapshotMaxFile + 1)
+        XCTAssertNotEqual(wtRun("/usr/bin/git", ["cat-file", "-e", ref + ":" + huge], cwd: sb.repo).status, 0)
+        let moved = sb.base + "/trash"
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: {
+            try FileManager.default.moveItem(atPath: $0, toPath: moved)
+            return moved
+        }, busyDirs: []))
+        XCTAssertEqual(WorktreeCleanupCore.fileSize(moved + "/" + huge), CleanupLimits.snapshotMaxFile + 1)
+        let sizes = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"])
+        XCTAssertFalse(sizes.split(separator: "\n").contains { Int64($0) == CleanupLimits.snapshotMaxFile + 1 })
     }
 
     func testExistingBackupRefIsNeverOverwritten() throws {
@@ -2083,6 +2101,23 @@ extension WorktreeCleanupCoreTests {
         try sb.git(["add", "-f", "node_modules/local"])
         try sb.commit("track a file under the ignore rule")
         XCTAssertTrue(WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false }).isEmpty)
+    }
+
+    func testSharedBuildFolderCannotBorrowAnotherLayoutsLock() throws {
+        let sb = try WTSandbox()
+        try sb.write(".gitignore", "build/\n.dart_tool/\n.gradle/\n")
+        for file in ["pubspec.yaml", "pubspec.lock", "build.gradle"] { try sb.write(file, "tracked") }
+        try sb.commit("Dart lock only")
+        for dir in ["build", ".dart_tool", ".gradle"] { try sb.write(dir + "/file", "output") }
+        func locked() -> Set<String> {
+            Set(WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false }).filter(\.verifiedLock).map(\.kind))
+        }
+        XCTAssertEqual(locked(), [".dart_tool"])
+        try sb.write("gradle.lockfile", "tracked")
+        try sb.commit("both locks")
+        XCTAssertEqual(locked(), [".dart_tool", ".gradle", "build"])
+        try sb.write("pubspec.lock", "modified")
+        XCTAssertEqual(locked(), [".gradle"])
     }
 
     func testRecommendationRequiresLockInHeadIndexAndDisk() throws {

@@ -7,6 +7,8 @@ struct DockerCleanupSource: CleanupSource {
 
     var resolveSocket: (String) -> String? = DockerCleanupSource.ownedSocket
 
+    var defaultSocketExists: () -> Bool = { WorktreeCleanupCore.pathExists("/var/run/docker.sock") }
+
     var socketListener: (Int32, Int32) -> String? = DockerCleanupSource.listenerExecutable
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
@@ -27,23 +29,41 @@ struct DockerCleanupSource: CleanupSource {
               let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               var session = CleanupDeveloperToolSession(ctx),
               let current = discover(docker, session, home: ctx.home).first(where: { $0.id == row.id }),
-              current.isSelectable, current.operation == row.operation, current.identities == row.identities,
+              current.isSelectable, current.identities == row.identities,
+              case let .commands(approved) = row.operation, !approved.isEmpty,
               case let .commands(commands) = current.operation, let command = commands.first,
               let endpoint = command.extraEnvironment["DOCKER_HOST"], localHost(endpoint, home: ctx.home) == endpoint else { return result }
         session.environment.removeValue(forKey: "DOCKER_CONTEXT")
         session.environment["BUILDX_BUILDER"] = "default"
         session.environment.removeValue(forKey: "BUILDKIT_HOST")
         let socket = String(endpoint.dropFirst("unix://".count))
-        guard localListener(socket, home: ctx.home, session),
-              let identity = row.identities[socket], CleanupFS.Identity.read(socket) == identity else { return result }
-        let output = session.run(command)
-        result.done = session.succeeded(output)
-        result.problems = result.done ? [] : [session.problem(output, tool: "Docker")]
-        let prefix = "Total reclaimed space:"
-        let bytes = output.stdout.split(whereSeparator: \.isNewline).first { $0.hasPrefix(prefix) }.flatMap {
-            Self.parseSize(String($0.dropFirst(prefix.count)))
-        } ?? 0
-        result.freedBytes = result.done ? bytes : 0
+        // A command describes one target. Intersect with the fresh inventory, never
+        // expand the approval when another row or process frees a resource.
+        let allowed = Set(approved)
+        let eligible = commands.filter { candidate in
+            guard allowed.contains(candidate) else { return false }
+            guard row.id == "docker:volumes" else { return true }
+            guard let name = candidate.arguments.last, let created = row.dockerVolumeCreation[name] else { return false }
+            return current.dockerVolumeCreation[name] == created
+        }
+        guard !eligible.isEmpty, let identity = row.identities[socket] else { return result }
+        for batch in Self.batches(eligible) {
+            guard localListener(socket, home: ctx.home, session),
+                  CleanupFS.Identity.read(socket) == identity else { return result }
+            var action = batch[0]
+            // Only combine targets from this row's identical, non-forced rm commands.
+            action.arguments += batch.dropFirst().compactMap { $0.arguments.last }
+            let output = session.run(action)
+            guard session.succeeded(output) else {
+                result.problems = [session.problem(output, tool: "Docker")]
+                return result
+            }
+        }
+        // Reclaimed space inside the VM does not measure space freed on the Mac.
+        result.freedBytes = 0
+        result.done = eligible.count == approved.count
+        if result.done { result.problems = [] }
+        else { result.skippedItems = approved.count - eligible.count }
         return result
     }
 
@@ -60,9 +80,13 @@ struct DockerCleanupSource: CleanupSource {
                 return discover(docker, session, home: home, verifiedHost: endpoint)
             }
             // Never substitute another daemon for a remote or unrecognized context.
-            guard host == "unix:///var/run/docker.sock" else { return [] }
+            return []
         }
         guard !context.timedOut, !context.launchFailed, override.isEmpty, selected.isEmpty else { return [] }
+        if defaultSocketExists() {
+            guard let endpoint = localHost("unix:///var/run/docker.sock", home: home) else { return [] }
+            return discover(docker, session, home: home, verifiedHost: endpoint)
+        }
         var paths = ["/.docker/run/docker.sock", "/.orbstack/run/docker.sock",
                      "/Library/Containers/com.docker.docker/Data/docker.raw.sock"]
         paths += CacheSourceSupport.children(home + "/.colima").filter { !$0.hasPrefix(".") }.map { "/.colima/" + $0 + "/docker.sock" }
@@ -88,11 +112,15 @@ struct DockerCleanupSource: CleanupSource {
         ], timeout: 8, extraEnvironment: endpoint))
         guard local.succeeded(info) else { return [] }
         let guest = info.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let engine: String
         if socket.contains("/.colima/") {
+            engine = "Colima"
             guard guest.hasPrefix("\"colima\" ") || guest.hasPrefix("\"colima-") else { return [] }
         } else if socket.contains("/.orbstack/") {
+            engine = "OrbStack"
             guard guest.hasPrefix("\"orbstack\" ") || guest.hasSuffix(" \"orbstack\"") else { return [] }
         } else {
+            engine = "Docker Desktop"
             guard guest == #""docker-desktop" "docker desktop""# else { return [] }
         }
         let usage = local.run(.init(executable: docker, arguments: [
@@ -100,29 +128,92 @@ struct DockerCleanupSource: CleanupSource {
         ], timeout: 20, extraEnvironment: endpoint))
         guard local.succeeded(usage) else { return [] }
 
-        guard CleanupFS.Identity.read(socket) == identity else { return [] }
         let usageByType = Self.parseDF(usage.stdout)
-        func offer(_ key: String, _ type: String, _ title: String, _ arguments: [String], warning: String? = nil) -> CleanupRow? {
-            guard let bytes = usageByType[type], bytes > 0 else { return nil }
-            return CleanupRow(id: "docker:" + key, source: id, title: title,
+        guard !usageByType.isEmpty else { return [] }
+        func query(_ arguments: [String]) -> [String]? {
+            let output = local.run(.init(executable: docker, arguments: arguments, timeout: 20,
+                                         extraEnvironment: endpoint, stdoutLimit: 4 * 1024 * 1024))
+            guard local.succeeded(output), output.stderr.isEmpty,
+                  output.stdout.isEmpty || output.stdout.last == "\n" else { return nil }
+            return output.stdout.split(separator: "\n").map(String.init)
+        }
+        let containers = Self.containers(query)
+        let images = containers.flatMap { Self.unusedImages(containers: $0.all, query: query) } ?? []
+        let volumes = Self.unusedVolumes(query)
+        guard CleanupFS.Identity.read(socket) == identity else { return [] }
+        func offer(_ key: String, _ type: String, _ title: String, _ actions: [[String]], warning: String? = nil) -> CleanupRow? {
+            guard let bytes = usageByType[type], bytes > 0, !actions.isEmpty else { return nil }
+            return CleanupRow(id: "docker:" + key, source: id, title: engine + " · " + title,
                               detail: tx("Docker estimates this space inside its virtual disk.",
                                          "Docker estima este espacio dentro de su disco virtual."),
                               warning: warning, safety: warning == nil ? .safe : .review,
                               recognized: true, autoMarkable: warning == nil, estimate: .init(bytes: bytes, kind: .upTo),
-                              operation: .commands([.init(executable: docker, arguments: arguments, timeout: 120,
-                                                          extraEnvironment: endpoint)]), identities: [socket: identity])
+                              operation: .commands(actions.map { .init(executable: docker, arguments: $0, timeout: 120,
+                                                                      extraEnvironment: endpoint) }),
+                              identities: [socket: identity], dockerVolumeCreation: key == "volumes" ? volumes : [:])
         }
         return [
-            offer("containers", "Containers", tx("Stopped containers", "Contenedores detenidos"), ["container", "prune", "-f"],
+            offer("containers", "Containers", tx("Stopped containers", "Contenedores detenidos"),
+                  (containers?.stopped ?? []).map { ["rm", $0] },
                   warning: tx("Permanently deletes stopped containers and their local changes.",
                               "Se borran para siempre los contenedores detenidos y sus cambios locales.")),
-            offer("images", "Images", tx("Unused images", "Imágenes sin uso"), ["image", "prune", "-a", "-f"],
-                  warning: tx("Locally built images may need to be rebuilt.", "Puede que tengas que volver a crear las imágenes locales.")),
-            offer("buildCache", "Build Cache", tx("Build cache", "Caché de compilación"), ["builder", "prune", "-a", "-f"]),
-            offer("volumes", "Local Volumes", tx("Unused volumes", "Volúmenes sin uso"), ["volume", "prune", "-a", "-f"],
+            offer("images", "Images", tx("Unused images", "Imágenes sin uso"), images.map { ["image", "rm", "--no-prune", $0] },
+                  warning: tx("Permanently deletes unused images. You may need to rebuild local images.",
+                              "Se borran para siempre las imágenes sin uso. Puede que tengas que volver a crear las imágenes locales.")),
+            offer("buildCache", "Build Cache", tx("Build cache", "Caché de compilación"), [["builder", "prune", "-a", "-f"]]),
+            offer("volumes", "Local Volumes", tx("Unused volumes", "Volúmenes sin uso"),
+                  volumes.keys.sorted().map { ["volume", "rm", $0] },
                   warning: tx("Permanently deletes unused volumes, including any databases or files in them.",
                               "Se borran para siempre los volúmenes sin uso, incluidas sus bases de datos y archivos."))
         ].compactMap { $0 }
+    }
+
+    private typealias Query = ([String]) -> [String]?
+
+    private static func batches<T>(_ items: [T]) -> [[T]] {
+        stride(from: 0, to: items.count, by: 128).map { Array(items[$0..<min(items.count, $0 + 128)]) }
+    }
+
+    private static func containers(_ query: Query) -> (all: [String], stopped: [String])? {
+        guard let lines = query(["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}} {{.State}}"]) else { return nil }
+        var all = Set<String>(), stopped = [String]()
+        for line in lines {
+            let fields = line.components(separatedBy: " ")
+            guard fields.count == 2, fields[0].range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  all.insert(fields[0]).inserted else { return nil }
+            if fields[1] == "exited" { stopped.append(fields[0]) }
+        }
+        return (all.sorted(), stopped.sorted())
+    }
+
+    private static func unusedImages(containers: [String], query: Query) -> [String]? {
+        func valid(_ id: String) -> Bool { id.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil }
+        guard let ids = query(["image", "ls", "--quiet", "--no-trunc"]), ids.allSatisfy(valid) else { return nil }
+        var unused = Set(ids)
+        // Even stopped containers hold a reference. Inspect the immutable image ID, not a tag.
+        for batch in batches(containers) {
+            guard let used = query(["container", "inspect", "--format", "{{.Image}}"] + batch),
+                  used.count == batch.count, used.allSatisfy(valid) else { return nil }
+            unused.subtract(used)
+        }
+        return unused.sorted()
+    }
+
+    private static func unusedVolumes(_ query: Query) -> [String: String] {
+        guard let names = query(["volume", "ls", "--quiet", "--filter", "dangling=true"]),
+              names.allSatisfy({ $0.range(of: "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$", options: .regularExpression) != nil })
+        else { return [:] }
+        var volumes = [String: String]()
+        for batch in batches(names.sorted()) {
+            guard let records = query(["volume", "inspect", "--format", "{{.Name}} {{.CreatedAt}}"] + batch),
+                  records.count == batch.count else { return [:] }
+            for (name, record) in zip(batch, records) {
+                let fields = record.components(separatedBy: " ")
+                guard fields.count == 2, fields[0] == name, !fields[1].isEmpty else { return [:] }
+                volumes[name] = fields[1]
+            }
+        }
+        return volumes
     }
 
     /// An owned UNIX socket can still be forwarded. Check the actual listening process.

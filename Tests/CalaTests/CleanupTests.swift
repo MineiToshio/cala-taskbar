@@ -25,7 +25,7 @@ final class CleanupTests: XCTestCase {
         let confirmation = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(confirmation.total.trashed, 1024)
         XCTAssertEqual(confirmation.items.map(\.title), ["\(copy.repoName) · \(copy.displayName)"])
-        XCTAssertEqual(confirmation.defaultFocus, .confirm)
+        XCTAssertEqual(confirmation.defaultFocus, .cancel, "A manual worktree requires review")
         // Progressive updates can change the live selection with the sheet open.
         model.actions.removeAll()
         XCTAssertEqual(model.confirmation?.total, confirmation.total)
@@ -478,13 +478,14 @@ final class CleanupTests: XCTestCase {
         let model = CleanupModel()
         let safe = offer("xcode:build", source: .xcode)
         let go = offer("toolCaches:go-build", source: .toolCaches)
-        let images = offer("docker:images", source: .docker)
+        let images = offer("docker:images", source: .docker, warning: "Permanent")
+        let buildCache = offer("docker:buildCache", source: .docker)
         let review = offer("projects:review", source: .projects, warning: "Review the folder", trash: true)
         let codex = offer("agentHistory:codex:olderThan30Days", source: .agentHistory, warning: "Permanent",
                           filter: .olderThan30Days)
         let containers = offer("docker:containers", source: .docker, warning: "May hold data")
         let volumes = offer("docker:volumes", source: .docker, warning: "May hold data")
-        model.rows = [safe, go, images, containers, volumes, codex, review]
+        model.rows = [safe, go, buildCache, images, containers, volumes, codex, review]
         model.restoreChoices()
         XCTAssertEqual(model.filter, .safe)
         XCTAssertEqual(model.visibleSections.map(\.id), ["programming"])
@@ -507,15 +508,19 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.selected.isEmpty, "Uncheck also clears hidden rows")
         model.filter = .all
         model.toggleAllSelection()
-        XCTAssertEqual(model.selected, Set([safe.id, go.id, images.id, review.id]))
+        XCTAssertEqual(model.selected, Set([safe.id, go.id, buildCache.id, review.id]))
         model.restoreChoices()
-        XCTAssertEqual(model.selected, Set([safe.id, go.id, images.id, review.id]))
+        XCTAssertEqual(model.selected, Set([safe.id, go.id, buildCache.id, review.id]))
         let docker = try XCTUnwrap(model.visibleSections.last?.children.last)
         XCTAssertEqual(model.groupSelection(docker), .mixed)
         model.toggleSelection(docker)
         XCTAssertFalse(model.selected.contains(images.id))
         model.toggleSelection(docker)
-        XCTAssertTrue(model.selected.contains(images.id))
+        XCTAssertTrue(model.selected.contains(buildCache.id))
+        XCTAssertFalse(model.selected.contains(images.id))
+        model.setSelected(images.id, true)
+        let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
+        XCTAssertEqual(confirmation.items.filter(\.irreversible).map(\.id), [images.id])
         XCTAssertFalse(model.selected.contains(containers.id))
         XCTAssertFalse(model.selected.contains(volumes.id))
     }
@@ -627,7 +632,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(confirmation.defaultFocus, .cancel)
     }
 
-    func testPrecheckIncludesRegisteredSiblingWorktreeMergedInLocalMain() throws {
+    func testPrecheckRequiresRegisteredAgentWorktreeMergedInLocalMain() throws {
         let sb = try WTSandbox()
         let managed = sb.repo + "/.claude/worktrees"
         let agent = managed + "/finished"
@@ -649,8 +654,56 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(row.preselectedForCleanup(now: date + 86_399))
         XCTAssertFalse(row.preselectedForCleanup(now: date + 86_400))
         XCTAssertTrue(row.preselectedForCleanup(now: date + 86_401))
-        let manualRow = try XCTUnwrap(inventory.rows.first { $0.id == manual })
+        var manualRow = try XCTUnwrap(rows.first { $0.id == manual })
+        manualRow.deleteBytes = 1024
+        XCTAssertTrue(manualRow.canSelectForCleanup)
+        XCTAssertFalse(manualRow.agentManaged)
         XCTAssertFalse(manualRow.preselectedForCleanup(now: .distantFuture))
+    }
+
+    func testProgressiveScanNeverPrechecksDefaultBranchEvenInAgentDirectory() throws {
+        let sb = try WTSandbox()
+        let codex = sb.base + "/tools/worktrees/abc/repo"
+        let primary = sb.repo + "/.claude/worktrees/default"
+        try sb.git(["branch", "-m", "main", "trunk"])
+        try sb.git(["update-ref", "refs/remotes/origin/trunk", "HEAD"])
+        try sb.git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"])
+        try sb.git(["checkout", "-qb", "other"])
+        try sb.addWorktree(primary, from: "trunk")
+        try sb.addWorktree(codex, branch: "task", from: "trunk")
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])],
+                                  environment: ["CODEX_HOME": sb.base + "/tools"])
+        let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                          logURL: tempLog(sb), readOnly: true)
+        let branch = try XCTUnwrap(scan.rows.first { $0.id == primary })
+        XCTAssertEqual(branch.mainBranch, "trunk")
+        XCTAssertTrue(branch.agentManaged && branch.canSelectForCleanup && branch.node.inMain)
+        XCTAssertFalse(branch.preselectedForCleanup(now: .distantFuture))
+        XCTAssertTrue(try XCTUnwrap(scan.rows.first { $0.id == codex }).preselectedForCleanup(now: .distantFuture))
+    }
+
+    func testIgnoredEditsKeepMergedAgentCopyActiveWithoutDirtyingIt() throws {
+        let sb = try WTSandbox()
+        let path = sb.repo + "/.claude/worktrees/active"
+        try sb.addWorktree(path, branch: "active")
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        for file in [".env.local", "node_modules/pkg/ignored"] {
+            try sb.write(file, "edit", in: path)
+            let edit = Date().addingTimeInterval(2 * 86400)
+            try FileManager.default.setAttributes([.modificationDate: edit], ofItemAtPath: path + "/" + file)
+            let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                              logURL: tempLog(sb), readOnly: true)
+            let copy = try XCTUnwrap(scan.rows.first)
+            XCTAssertEqual(copy.verdict, .cleanMerged)
+            XCTAssertTrue(copy.node.changes.isEmpty)
+            XCTAssertFalse(copy.preselectedForCleanup(now: edit.addingTimeInterval(86_399)))
+            XCTAssertTrue(copy.preselectedForCleanup(now: edit.addingTimeInterval(86_401)))
+            try WTCases.setModified(path + "/" + file, secondsAgo: 86400)
+        }
     }
 
     func testWindowPinsIgnoredOnlyUnmergedAndDirtySiblingCopies() throws {
@@ -673,7 +726,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(scan.rows.allSatisfy { $0.finishedForCleanup && $0.node.trashInventory != nil })
         let safe = try XCTUnwrap(scan.rows.first { $0.id == clean })
         XCTAssertEqual(safe.verdict, .cleanMerged)
-        XCTAssertTrue(safe.preselectedForCleanup(now: .distantFuture))
+        XCTAssertFalse(safe.preselectedForCleanup(now: .distantFuture))
+        XCTAssertTrue(safe.canSelectForCleanup)
         let review = try XCTUnwrap(scan.rows.first { $0.id == pending })
         XCTAssertEqual(review.warning, "Sin integrar en main")
         XCTAssertFalse(review.preselectedForCleanup(now: .distantFuture))
@@ -828,7 +882,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.worktreePlan.isEmpty, "a name and verdict do not replace verified filesystem identity")
         XCTAssertTrue(WorktreeRow.isAgentCopy("/project/.claude/worktrees/task", repo: "/project", codexHome: "/codex"))
         XCTAssertTrue(WorktreeRow.isAgentCopy("/codex/worktrees/123/project", repo: "/project", codexHome: "/codex"))
-        XCTAssertTrue(WorktreeRow.isAgentCopy("/project/worktrees/task", repo: "/project", codexHome: "/codex"))
+        XCTAssertFalse(WorktreeRow.isAgentCopy("/project/worktrees/task", repo: "/project", codexHome: "/codex"))
         XCTAssertFalse(WorktreeRow.isAgentCopy("/project", repo: "/project", codexHome: "/codex"))
     }
 

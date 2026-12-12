@@ -130,7 +130,15 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(oldRow.conversationPermanentBytes, 0)
         let model = CleanupModel()
         model.rows = rows
+        model.restoreChoices()
+        XCTAssertEqual(oldRow.safety, .review)
+        XCTAssertNotNil(oldRow.warning)
         XCTAssertTrue(model.selectedRows.isEmpty)
+        XCTAssertFalse(model.visibleSections.contains { $0.id == "conversations" })
+        model.toggleAllSelection()
+        XCTAssertTrue(model.selectedRows.isEmpty)
+        model.filter = .all
+        XCTAssertTrue(model.canSelect(oldRow))
         model.checkConversation(true)
         XCTAssertEqual(model.selectedRows, [oldRow])
         model.chooseConversation(.olderThan7Days)

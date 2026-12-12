@@ -27,8 +27,8 @@ struct WorktreeRow: Identifiable, Equatable {
     let repoRoot: String
     let mainBranch: String
     var node: WorktreeNode
-    /// Size of the physical copy, including nested worktrees.
     var agentManaged = false
+    /// Size of the physical copy, including nested worktrees.
     var deleteBytes: Int64?
     var checkingState = false
     var measuringSize = false
@@ -38,7 +38,7 @@ struct WorktreeRow: Identifiable, Equatable {
     var name: String { node.name }
     var verdict: WorktreeVerdict {
         // A detailed Git audit also lists ignored files for recovery. They stay in the physical copy.
-        if agentManaged, node.children.isEmpty, node.orphanCommits == 0, !node.changes.isEmpty,
+        if node.children.isEmpty, node.orphanCommits == 0, !node.changes.isEmpty,
            node.groupVerdict == .unique, node.changes.allSatisfy({ $0.status == "!!" }) {
             return node.inMain ? .cleanMerged : .clean
         }
@@ -85,12 +85,18 @@ struct WorktreeRow: Identifiable, Equatable {
 
     var warning: String? {
         guard finishedForCleanup else { return nil }
+        if node.hasOversizedUntrackedFiles {
+            return tx("Untracked files over 100 MB stay only in the Trash, outside the Git snapshot.",
+                      "Los archivos sin seguimiento de más de 100 MB solo se guardan en la Papelera, fuera de la copia de Git.")
+        }
         if node.changes.contains(where: { $0.status != "!!" }) {
             return tx("Unsaved changes", "Cambios sin guardar")
         }
         if verdict != .cleanMerged {
             return tx("Not merged into " + mainBranch, "Sin integrar en " + mainBranch)
         }
+        if node.branch == mainBranch { return tx("Default branch", "Rama principal") }
+        if !agentManaged { return tx("Outside agent folders", "Fuera de las carpetas de agentes") }
         return isActive() ? tx("Recently used", "Usado hace poco") : nil
     }
 
@@ -111,7 +117,8 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     func preselectedForCleanup(now: Date = Date()) -> Bool {
-        agentManaged && finishedForCleanup && verdict == .cleanMerged && !isActive(now: now)
+        agentManaged && finishedForCleanup && node.inMain && node.branch != mainBranch
+            && verdict == .cleanMerged && !node.hasOversizedUntrackedFiles && !isActive(now: now)
     }
 
     var cleanupState: String {
@@ -119,8 +126,15 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     /// Callers only pass entries from git worktree list after dropping its primary checkout.
-    static func isAgentCopy(_ path: String, repo: String, codexHome _: String) -> Bool {
-        path.hasPrefix("/") && path != repo && !repo.hasPrefix(path + "/")
+    static func isLinkedCopy(_ path: String, repo: String) -> Bool {
+        CacheSourceSupport.absolutePath(path) == path && path != repo && !repo.hasPrefix(path + "/")
+    }
+
+    static func isAgentCopy(_ path: String, repo: String, codexHome: String) -> Bool {
+        guard isLinkedCopy(path, repo: repo) else { return false }
+        if path.hasPrefix(repo + "/.claude/worktrees/") { return true }
+        guard let home = CacheSourceSupport.absolutePath(codexHome) else { return false }
+        return path.hasPrefix(home + "/worktrees/")
     }
 }
 
@@ -176,12 +190,13 @@ struct WorktreeInventory: Equatable {
         rows.flatMap { row in
             row.nodes.compactMap { node -> WorktreeRow? in
                 guard !context.isCancelled(),
-                      WorktreeRow.isAgentCopy(node.path, repo: row.repoRoot, codexHome: codexHome),
+                      WorktreeRow.isLinkedCopy(node.path, repo: row.repoRoot),
                       context.sameVolumeAsHome(node.path) else { return nil }
                 let usage = context.busyPaths(for: node.path)
                 let idle = usage.map { paths in !paths.contains { CacheSourceSupport.contains($0, in: node.path) } } ?? false
                 return WorktreeRow(repoRoot: row.repoRoot, mainBranch: row.mainBranch,
-                                   node: idle ? node : Self.assumeBusy(node), agentManaged: true)
+                                   node: idle ? node : Self.assumeBusy(node),
+                                   agentManaged: WorktreeRow.isAgentCopy(node.path, repo: row.repoRoot, codexHome: codexHome))
             }
         }
     }
@@ -503,7 +518,7 @@ extension CleanupRow {
 
     /// These offers need an individual opt-in. Regenerable caches also free space immediately.
     var requiresIndividualSelection: Bool {
-        isCodexHistory || id == "docker:containers" || id == "docker:volumes"
+        isCodexHistory || id == "docker:images" || id == "docker:containers" || id == "docker:volumes"
             || (conversationFilter != nil && hasPermanentItems)
     }
 
@@ -571,7 +586,7 @@ enum CleanupItem {
         guard filter == .safe else { return true }
         switch self {
         case .offer(let row):
-            return recommended || (!row.requiresIndividualSelection && row.warning == nil)
+            return recommended || (row.safety != .review && !row.requiresIndividualSelection && row.warning == nil)
         case .worktree(let row):
             return row.checkingState || row.warning == nil
         }
@@ -1297,6 +1312,7 @@ final class CleanupModel: ObservableObject {
             }
             if let choice = sourceChoices[row.id], choice.row.identities == row.identities,
                choice.row.paths == row.paths, choice.row.operation == row.operation, choice.row.warning == row.warning,
+               choice.row.dockerVolumeCreation == row.dockerVolumeCreation,
                choice.row.dependencyFolders == row.dependencyFolders, choice.row.conversationItems == row.conversationItems {
                 return choice.checked ? row.id : nil
             }
@@ -1313,7 +1329,7 @@ final class CleanupModel: ObservableObject {
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let repos = ctx.projects.map(\.repoRoot).filter { paths.directory($0) != nil }
         let trashed = WorktreeTrashLog.load(logURL)
-        let codexHome = ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex"
+        let codexHome = paths.expandingHome(ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex") ?? ""
         let group = DispatchGroup(), measurements = DispatchGroup(), lock = NSLock()
         let limit = DispatchSemaphore(value: CleanupLimits.progressiveWorkers)
         var found = WorktreeInventory()
@@ -1335,12 +1351,13 @@ final class CleanupModel: ObservableObject {
                 }
                 let previews = listing.dropFirst().compactMap { entry -> WorktreeRow? in
                     guard !entry.bare, entry.prunable == nil,
-                          WorktreeRow.isAgentCopy(entry.path, repo: repo, codexHome: codexHome),
+                          WorktreeRow.isLinkedCopy(entry.path, repo: repo),
                           ctx.sameVolumeAsHome(entry.path) else { return nil }
                     let node = WorktreeNode(path: entry.path, branch: entry.branch, head: entry.head,
                                             locked: entry.locked, detached: entry.detached, children: [])
                     let offer = Self.worktreeMeasurement(entry.path)
-                    return .init(repoRoot: repo, mainBranch: "", node: node, agentManaged: true,
+                    return .init(repoRoot: repo, mainBranch: "", node: node,
+                                 agentManaged: WorktreeRow.isAgentCopy(entry.path, repo: repo, codexHome: codexHome),
                                  deleteBytes: engine.preview(offer, ctx).estimate?.bytes,
                                  checkingState: true, measuringSize: true)
                 }
@@ -1373,8 +1390,8 @@ final class CleanupModel: ObservableObject {
                 inventory.add(scan, busyKnown: true, trashed: trashed)
                 let copies = inventory.rows.flatMap { $0.nodes }.compactMap { node -> WorktreeRow? in
                     guard !ctx.isCancelled(), previews.contains(where: { $0.id == node.path }) else { return nil }
-                    return WorktreeRow(repoRoot: repo, mainBranch: scan.mainBranch, node: node,
-                                       agentManaged: true)
+                    return WorktreeRow(repoRoot: scan.repoRoot, mainBranch: scan.mainBranch, node: node,
+                                       agentManaged: WorktreeRow.isAgentCopy(node.path, repo: scan.repoRoot, codexHome: codexHome))
                 }
                 lock.withLock {
                     found.problems += inventory.problems
@@ -1722,10 +1739,12 @@ extension CleanupModel {
         let leaves = rows.filter { !$0.isInUse }
             .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
             .map { row in
-                CleanupNode(id: row.id, title: row.displayName,
+                let trashOnly = row.node.hasOversizedUntrackedFiles && row.finishedForCleanup
+                let badge = trashOnly ? tx("Files over 100 MB", "Archivos de más de 100 MB") : row.cleanupState
+                return CleanupNode(id: row.id, title: row.displayName,
                     date: row.lastActivity.map { CleanupWindowText.age($0) },
-                    badge: row.checkingState ? nil : row.cleanupState,
-                    warning: row.warning, detail: row.blockedReason, help: row.id, item: .worktree(row))
+                    badge: row.checkingState ? nil : badge,
+                    warning: row.warning, detail: trashOnly ? row.warning : row.blockedReason, help: row.id, item: .worktree(row))
             }
         let count = busy.count
         let busyInfo = CleanupNode(id: "busy:" + path,
