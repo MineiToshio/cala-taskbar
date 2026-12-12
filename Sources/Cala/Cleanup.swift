@@ -97,6 +97,7 @@ struct WorktreeRow: Identifiable, Equatable {
         }
         if node.branch == mainBranch { return tx("Default branch", "Rama principal") }
         if !agentManaged { return tx("Outside agent folders", "Fuera de las carpetas de agentes") }
+        if node.ignoredActivityIncomplete { return tx("Review recent activity", "Revisa la actividad reciente") }
         return isActive() ? tx("Recently used", "Usado hace poco") : nil
     }
 
@@ -117,7 +118,7 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     func preselectedForCleanup(now: Date = Date()) -> Bool {
-        agentManaged && finishedForCleanup && node.inMain && node.branch != mainBranch
+        agentManaged && finishedForCleanup && node.inMain && node.branch != mainBranch && !node.ignoredActivityIncomplete
             && verdict == .cleanMerged && !node.hasOversizedUntrackedFiles && !isActive(now: now)
     }
 
@@ -1288,7 +1289,7 @@ final class CleanupModel: ObservableObject {
 
     func restoreChoices() {
         let suppressed = uncheckedGroups.isEmpty ? [] : Set(sections.flatMap { $0.suppressingDefaults(in: uncheckedGroups) })
-        actions = Dictionary(uniqueKeysWithValues: worktrees.compactMap { row in
+        actions = Dictionary(worktrees.compactMap { row in
             guard row.canSelectForCleanup, let identity = row.node.identity else { return nil }
             if case .worktree(let approved) = pendingMarks.removeValue(forKey: row.id),
                approved.warning == row.warning, approved.node.identity == nil || approved.node.identity == identity {
@@ -1299,7 +1300,7 @@ final class CleanupModel: ObservableObject {
             }
             guard choice ?? (!suppressDefaults && !suppressed.contains(row.id) && row.preselectedForCleanup()) else { return nil }
             return (row.id, .delete)
-        })
+        }, uniquingKeysWith: { _, last in last })
 
         let roots = worktreePlan.affectedRoots
         selected = Set(windowOffers.compactMap { row in
@@ -1327,7 +1328,12 @@ final class CleanupModel: ObservableObject {
         guard !ctx.isCancelled() else { return ([], [], []) }
         let started = Date()
         let paths = CleanupDiscoveryPaths(home: ctx.home)
-        let repos = ctx.projects.map(\.repoRoot).filter { paths.directory($0) != nil }
+        var seen = Set<String>()
+        let repos = ctx.projects.compactMap { project -> String? in
+            guard paths.directory(project.repoRoot) != nil else { return nil }
+            let root = WorktreeCleanupCore.realPath(project.repoRoot)
+            return seen.insert(root).inserted ? root : nil
+        }
         let trashed = WorktreeTrashLog.load(logURL)
         let codexHome = paths.expandingHome(ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex") ?? ""
         let group = DispatchGroup(), measurements = DispatchGroup(), lock = NSLock()
@@ -1349,21 +1355,23 @@ final class CleanupModel: ObservableObject {
                     onRows(repo, [])
                     return
                 }
+                // Use Git's canonical primary checkout for every batch that replaces these rows.
+                let repoKey = listing.first?.path ?? repo
                 let previews = listing.dropFirst().compactMap { entry -> WorktreeRow? in
                     guard !entry.bare, entry.prunable == nil,
-                          WorktreeRow.isLinkedCopy(entry.path, repo: repo),
+                          WorktreeRow.isLinkedCopy(entry.path, repo: repoKey),
                           ctx.sameVolumeAsHome(entry.path) else { return nil }
                     let node = WorktreeNode(path: entry.path, branch: entry.branch, head: entry.head,
                                             locked: entry.locked, detached: entry.detached, children: [])
                     let offer = Self.worktreeMeasurement(entry.path)
-                    return .init(repoRoot: repo, mainBranch: "", node: node,
-                                 agentManaged: WorktreeRow.isAgentCopy(entry.path, repo: repo, codexHome: codexHome),
+                    return .init(repoRoot: repoKey, mainBranch: "", node: node,
+                                 agentManaged: WorktreeRow.isAgentCopy(entry.path, repo: repoKey, codexHome: codexHome),
                                  deleteBytes: engine.preview(offer, ctx).estimate?.bytes,
                                  checkingState: true, measuringSize: true)
                 }
                 lock.withLock {
                     displayed[repo] = previews
-                    if !ctx.isCancelled() { onRows(repo, previews) }
+                    if !ctx.isCancelled() { onRows(repoKey, previews) }
                 }
                 let hasTrashRecords = trashed.contains { $0.repo == repo }
                 let hasLockedCopies = listing.dropFirst().contains { $0.locked }
@@ -1380,7 +1388,7 @@ final class CleanupModel: ObservableObject {
                             guard !ctx.isCancelled(), let index = displayed[repo]?.firstIndex(where: { $0.id == row.id }) else { return }
                             displayed[repo]?[index].deleteBytes = measured?.estimate?.bytes
                             displayed[repo]?[index].measuringSize = false
-                            onRows(repo, displayed[repo] ?? [])
+                            onRows(repoKey, displayed[repo] ?? [])
                         }
                     }
                 }
@@ -1390,8 +1398,8 @@ final class CleanupModel: ObservableObject {
                 inventory.add(scan, busyKnown: true, trashed: trashed)
                 let copies = inventory.rows.flatMap { $0.nodes }.compactMap { node -> WorktreeRow? in
                     guard !ctx.isCancelled(), previews.contains(where: { $0.id == node.path }) else { return nil }
-                    return WorktreeRow(repoRoot: scan.repoRoot, mainBranch: scan.mainBranch, node: node,
-                                       agentManaged: WorktreeRow.isAgentCopy(node.path, repo: scan.repoRoot, codexHome: codexHome))
+                    return WorktreeRow(repoRoot: repoKey, mainBranch: scan.mainBranch, node: node,
+                                       agentManaged: WorktreeRow.isAgentCopy(node.path, repo: repoKey, codexHome: codexHome))
                 }
                 lock.withLock {
                     found.problems += inventory.problems
@@ -1405,7 +1413,7 @@ final class CleanupModel: ObservableObject {
                         row.checkingState = row.verdict.severity < WorktreeVerdict.busy.severity
                         return row
                     }
-                    if !ctx.isCancelled() { onRows(repo, displayed[repo] ?? []) }
+                    if !ctx.isCancelled() { onRows(repoKey, displayed[repo] ?? []) }
                 }
                 // Locked or unreadable copies already have a stronger classification.
                 for row in copies where row.verdict.severity < WorktreeVerdict.busy.severity && !ctx.isCancelled() {
@@ -1422,7 +1430,7 @@ final class CleanupModel: ObservableObject {
                         guard !ctx.isCancelled(), let index = displayed[repo]?.firstIndex(where: { $0.id == row.id }) else { return }
                         displayed[repo]?[index].node = checked.node
                         displayed[repo]?[index].checkingState = false
-                        onRows(repo, displayed[repo] ?? [])
+                        onRows(repoKey, displayed[repo] ?? [])
                     }
                 }
             }

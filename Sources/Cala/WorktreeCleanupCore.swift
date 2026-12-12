@@ -100,6 +100,7 @@ struct WorktreeNode: Equatable {
     var regenerable: [WorktreeRegenerableDir] = []
     /// Newest of the last commit, the worktree's index and its HEAD reflog: when someone last worked here.
     var lastActivity: Date? = nil
+    var ignoredActivityIncomplete = false
     var lastCommit: Date? = nil
     /// The reason given to `git worktree lock`, if any.
     var lockReason: String? = nil
@@ -499,6 +500,7 @@ enum WorktreeCleanupCore {
                 node.changes = c.changes
                 node.regenerable = c.regenerable
                 ignoredActivity = c.ignoredActivity
+                node.ignoredActivityIncomplete = c.ignoredActivityIncomplete
             case .failure(let err): problem = err.message
             }
             let activity = recentActivity(wt: e.path, admin: ctx.adminDir(for: e.path))
@@ -568,7 +570,7 @@ enum WorktreeCleanupCore {
 
     static func changes(in wt: String, head: String, childPaths: [String], parentBranch: String?,
                                 ctx: RepoContext, retiredContainers: [String: WorktreeDirectoryID] = [:],
-                                classificationOnly: Bool = false) -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir], ignoredActivity: Date?), WorktreeCleanupError> {
+                                classificationOnly: Bool = false) -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir], ignoredActivity: Date?, ignoredActivityIncomplete: Bool), WorktreeCleanupError> {
         guard canInspectStatus(wt) else {
             return .failure(.init(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git.")))
         }
@@ -585,6 +587,17 @@ enum WorktreeCleanupCore {
         /// Folders git reports as ignored themselves ("!! dir/"), without the trailing "/": where emptying may look.
         var ignoredDirs: [String] = []
         var ignoredActivity: Date?
+        var activityEntriesLeft = 4096
+        var activityDeadline: TimeInterval?
+        var activityBudgetExhausted = false
+        func withinActivityBudget() -> Bool {
+            guard !activityBudgetExhausted else { return false }
+            let now = ProcessInfo.processInfo.systemUptime
+            let deadline = activityDeadline ?? now + 0.05
+            activityDeadline = deadline
+            activityBudgetExhausted = activityEntriesLeft == 0 || now >= deadline
+            return !activityBudgetExhausted
+        }
         func recordActivity(_ st: stat) {
             let m = st.st_mtimespec
             let date = Date(timeIntervalSince1970: Double(m.tv_sec) + Double(m.tv_nsec) / 1e9)
@@ -594,24 +607,36 @@ enum WorktreeCleanupCore {
             let d = dir.hasSuffix("/") ? dir : dir + "/"
             return childRels.contains { $0.hasPrefix(d) }
         }
+        func sampleIgnoredActivity(_ path: String, isDir: Bool) {
+            guard !activityBudgetExhausted else { return }
+            let rel = isDir ? String(path.dropLast()) : path
+            // An ignored build/ is skipped for activity only. Its contents still receive the usual removal checks.
+            guard !isGenerated(path, status: "!!", isDir: isDir),
+                  !(isDir && (rel as NSString).lastPathComponent == "build"),
+                  withinActivityBudget() else { return }
+            let full = wt + "/" + rel
+            if isDir {
+                // Git collapses ignored directories, whose mtimes don't change when an existing file is edited.
+                walk(full, shouldContinue: withinActivityBudget) { entry, info, st in
+                    activityEntriesLeft -= 1
+                    guard let relativePath = relative(entry, to: wt),
+                          !isGenerated(relativePath, status: "!!", isDir: info == FTS_D, gitEntry: false) else { return false }
+                    if info == FTS_D { return !childPaths.contains(entry) }
+                    if let st, info == FTS_F || info == FTS_SL || info == FTS_SLNONE { recordActivity(st) }
+                    return false
+                }
+            } else {
+                activityEntriesLeft -= 1
+                var st = stat()
+                if lstat(full, &st) == 0 { recordActivity(st) }
+            }
+        }
         for (xy, path) in parseStatusXY(st.out) {
             let status = xy.trimmingCharacters(in: .whitespaces)
             if insideChild(path) || isEmptyContainer(path, status: status, root: wt, approved: retiredContainers) { continue }
             let isDir = path.hasSuffix("/")
             if status == "!!" {
-                // Git collapses ignored directories. Editing an existing file inside
-                // leaves the directory mtime unchanged. Walk physically, without hashing.
-                let full = wt + "/" + (isDir ? String(path.dropLast()) : path)
-                if isDir {
-                    walk(full) { entry, info, st in
-                        if info == FTS_D { return !childPaths.contains(entry) }
-                        if let st, info == FTS_F || info == FTS_SL || info == FTS_SLNONE { recordActivity(st) }
-                        return false
-                    }
-                } else {
-                    var st = stat()
-                    if lstat(full, &st) == 0 { recordActivity(st) }
-                }
+                sampleIgnoredActivity(path, isDir: isDir)
                 if classificationOnly { continue }
             }
             if status == "!!" && isDir && !holdsChild(path) { ignoredDirs.append(String(path.dropLast())) }
@@ -621,6 +646,9 @@ enum WorktreeCleanupCore {
                 raw.append(RawEntry(path: path, status: status, isDir: isDir, xy: xy))
             }
         }
+
+        // A partial sample's latest timestamp may vary between scans of the same checkout.
+        let sampledActivity = activityBudgetExhausted ? nil : ignoredActivity
 
         // Every tracked path (for the markers emptying needs), and the tracked files hidden from git status by
         // skip-worktree or assume-unchanged: unique when they differ from HEAD.
@@ -653,7 +681,7 @@ enum WorktreeCleanupCore {
         raw += hiddenChanges(wt: wt, head: head, candidates: hiddenCandidates).map { RawEntry(path: $0, status: hiddenStatus, isDir: false) }
 
         let regenerable = regenerableDirs(wt: wt, ignored: ignoredDirs, tracked: tracked, childRels: childRels)
-        if raw.isEmpty { return .success(([], regenerable, ignoredActivity)) }
+        if raw.isEmpty { return .success(([], regenerable, sampledActivity, activityBudgetExhausted)) }
 
         // Line counts of tracked changes ("-" for binaries).
         var numstat: [String: (Int, Int, Bool)] = [:]
@@ -733,7 +761,7 @@ enum WorktreeCleanupCore {
             change.binary = binary
             if kind != .generated { change.fingerprint = fingerprint(full, hash: hashes[r.path]) }
             return change
-        }, regenerable, ignoredActivity))
+        }, regenerable, sampledActivity, activityBudgetExhausted))
     }
 
     /// Of the paths git hides from `git status` (skip-worktree "S"/"s", assume-unchanged lowercase) that are on disk,
@@ -2079,6 +2107,7 @@ enum WorktreeCleanupCore {
     /// Physical walk (never follows symlinks, stays on one device). `visit` returns whether to enter a folder.
     /// `noStat`: folders only matter (files come as FTS_NSOK without a stat), much faster on big trees.
     static func walk(_ root: String, noStat: Bool = false, postorder: Bool = false,
+                     shouldContinue: () -> Bool = { true },
                      _ visit: (_ path: String, _ info: Int32, _ st: stat?) -> Bool) {
         guard let c = strdup(root) else { _ = visit(root, FTS_ERR, nil); return }
         defer { free(c) }
@@ -2088,7 +2117,7 @@ enum WorktreeCleanupCore {
             return
         }
         defer { fts_close(fts) }
-        while true {
+        while shouldContinue() {
             errno = 0
             guard let ent = fts_read(fts) else {
                 if errno != 0 { _ = visit(root, FTS_ERR, nil) }

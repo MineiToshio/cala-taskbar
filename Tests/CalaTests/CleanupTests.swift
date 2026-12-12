@@ -686,17 +686,18 @@ final class CleanupTests: XCTestCase {
 
     func testIgnoredEditsKeepMergedAgentCopyActiveWithoutDirtyingIt() throws {
         let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "notes/\n")
         let path = sb.repo + "/.claude/worktrees/active"
         try sb.addWorktree(path, branch: "active")
         let fixture = try CleanupShardFixture()
         defer { try? fixture.remove() }
         let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
-        for file in [".env.local", "node_modules/pkg/ignored"] {
+        let engine = CleanupEngine(sources: [WorktreeMeasurementSource()])
+        let edit = Date().addingTimeInterval(2 * 86400)
+        for file in [".env.local", "notes/draft"] {
             try sb.write(file, "edit", in: path)
-            let edit = Date().addingTimeInterval(2 * 86400)
             try FileManager.default.setAttributes([.modificationDate: edit], ofItemAtPath: path + "/" + file)
-            let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
-                                              logURL: tempLog(sb), readOnly: true)
+            let scan = CleanupModel.scanRepos(ctx, engine: engine, logURL: tempLog(sb), readOnly: true)
             let copy = try XCTUnwrap(scan.rows.first)
             XCTAssertEqual(copy.verdict, .cleanMerged)
             XCTAssertTrue(copy.node.changes.isEmpty)
@@ -704,6 +705,81 @@ final class CleanupTests: XCTestCase {
             XCTAssertTrue(copy.preselectedForCleanup(now: edit.addingTimeInterval(86_401)))
             try WTCases.setModified(path + "/" + file, secondsAgo: 86400)
         }
+    }
+
+    func testRegenerableIgnoredFoldersDoNotCountAsWorktreeActivity() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "notes/\nbuild/\ndist/\n")
+        let path = sb.repo + "/.claude/worktrees/finished"
+        try sb.addWorktree(path, branch: "finished")
+        let edit = Date().addingTimeInterval(2 * 86400)
+        for file in ["node_modules/pkg/ignored", "build/result", "dist/bundle", "notes/.venv/bin/tool"] {
+            try sb.write(file, "generated", in: path)
+            try FileManager.default.setAttributes([.modificationDate: edit], ofItemAtPath: path + "/" + file)
+        }
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                         logURL: tempLog(sb), readOnly: true)
+        XCTAssertTrue(try XCTUnwrap(scan.rows.first).preselectedForCleanup(now: edit))
+    }
+
+    func testWorktreeWithIncompleteActivityCheckRequiresManualSelection() throws {
+        let sb = try WTSandbox()
+        try sb.write(".git/info/exclude", "notes/\n")
+        let path = sb.repo + "/.claude/worktrees/finished"
+        try sb.addWorktree(path, branch: "finished")
+        let notes = URL(fileURLWithPath: path + "/notes")
+        try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: false)
+        for i in 0..<4096 {
+            try Data().write(to: notes.appendingPathComponent("note-\(i)"))
+        }
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        let engine = CleanupEngine(sources: [WorktreeMeasurementSource()])
+        let log = tempLog(sb)
+        let scan = CleanupModel.scanRepos(ctx, engine: engine, logURL: log, readOnly: true)
+        let copy = try XCTUnwrap(scan.rows.first)
+        XCTAssertTrue(copy.node.ignoredActivityIncomplete)
+        XCTAssertTrue(copy.canSelectForCleanup)
+        XCTAssertFalse(copy.preselectedForCleanup(now: .distantFuture))
+        let refreshed = CleanupModel.scanRepos(ctx, engine: engine, logURL: log, readOnly: true)
+        XCTAssertEqual(try XCTUnwrap(refreshed.rows.first).lastActivity, copy.lastActivity)
+    }
+
+    func testProgressiveWorktreeRowsUseCanonicalRepositoryThroughSymlink() throws {
+        let sb = try WTSandbox()
+        let path = sb.repo + "/.claude/worktrees/finished"
+        try sb.addWorktree(path, branch: "finished")
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let alias = fixture.home + "/alias"
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: sb.base)
+        let aliasedRepo = alias + "/repo"
+        XCTAssertEqual(CleanupDiscoveryPaths(home: alias).directory(aliasedRepo)?.path, sb.repo)
+
+        let base = fixture.context()
+        let ctx = CleanupContext(home: alias, environment: base.environment, tools: base.tools, runner: base.runner,
+                                 runningApps: [], ownBundleID: nil, busyPaths: { [] },
+                                 projects: [aliasedRepo, sb.repo].map { .init(repoRoot: $0, origins: [.userFolders]) },
+                                 now: base.now, isCancelled: { false }, sameVolumeAsHome: { _ in true })
+        var sawPreview = false
+        let result = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                           logURL: tempLog(sb), readOnly: true) { repo, rows in
+            XCTAssertEqual(repo, sb.repo)
+            XCTAssertTrue(rows.allSatisfy { $0.repoRoot == repo })
+            sawPreview = sawPreview || rows.contains { $0.checkingState }
+        }
+        XCTAssertTrue(sawPreview)
+        XCTAssertEqual(result.rows.map(\.id), [path])
+        var copy = try XCTUnwrap(result.rows.first)
+        copy.node.lastActivity = .distantPast
+        let model = CleanupModel()
+        model.worktrees = [copy, copy]
+        model.restoreChoices()
+        XCTAssertEqual(model.actions, [path: .delete])
     }
 
     func testWindowPinsIgnoredOnlyUnmergedAndDirtySiblingCopies() throws {
