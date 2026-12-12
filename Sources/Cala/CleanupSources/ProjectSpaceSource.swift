@@ -34,14 +34,15 @@ struct ProjectSpaceSource: CleanupSource {
                 guard !folders.isEmpty else { return nil }
                 let roots = folders.map(\.path)
                 let recommend = verified && idle
-                let warning: String? = !verified || lastUsed == nil
+                let unverified = !verified || lastUsed == nil
+                let warning: String? = unverified
                     ? tx("Could not verify the lockfile or project activity.", "No se pudo verificar el archivo de bloqueo o la actividad del proyecto.")
                     : idle ? nil : tx("Recently used", "Usado hace poco")
                 let names = roots.compactMap { WorktreeCleanupCore.relative($0, to: root) }.joined(separator: ", ")
                 var row = CleanupRow(id: Self.rowID(root, verified: verified), source: .projects, title: title,
                                      detail: names, warning: warning, paths: roots, measureRoots: roots,
                                      safety: recommend ? .safe : .review, recognized: true, autoMarkable: recommend,
-                                     projectName: title, lastUsed: lastUsed, operation: .moveToTrash(roots),
+                                     verificationFailed: unverified, projectName: title, lastUsed: lastUsed, operation: .moveToTrash(roots),
                                      revealPath: root, identities: identities.filter { roots.contains($0.key) },
                                      dependencyFolders: folders)
                 if !ctx.deferChecks {
@@ -83,7 +84,10 @@ struct ProjectSpaceSource: CleanupSource {
         checked.needsDependencyInventory = ctx.deferProjectInventory
         if checked.needsDependencyInventory { return checked }
         checked.dependencyFolders = row.dependencyFolders.compactMap { offered in
-            guard !ctx.isCancelled(), WorktreeDirectoryID.read(offered.path) == offered.identity,
+            guard !ctx.isCancelled(), let root = row.revealPath,
+                  let relative = WorktreeCleanupCore.relative(offered.path, to: root),
+                  CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
+                  WorktreeDirectoryID.read(offered.path) == offered.identity,
                   let inventory = WorktreeCleanupCore.trashInventory(offered.path, isCancelled: ctx.isCancelled),
                   WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
             var pinned = offered
@@ -144,8 +148,10 @@ struct ProjectSpaceSource: CleanupSource {
                 problems.append(path + ": " + tx("The folder changed before it could be moved.", "La carpeta cambió antes de poder moverla."))
                 continue
             }
-            if let problem = moveToTrash(offered, approved: approved, ctx: ctx, recoveryLocations: &recoveryLocations) { problems.append(path + ": " + problem) }
-            else { trashedBytes += bytes }
+            if let problem = CleanupFS.movePinnedFolder(offered, approved: approved, ctx: ctx,
+                                                      recoveryLocations: &recoveryLocations, afterTrashMove: afterTrashMove) {
+                problems.append(path + ": " + problem)
+            } else { trashedBytes += bytes }
         }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems,
                      trashedBytes: trashedBytes, skippedItems: problems.count, recoveryLocations: recoveryLocations)
@@ -172,57 +178,6 @@ struct ProjectSpaceSource: CleanupSource {
 
     private func isOld(_ date: Date, now: Date) -> Bool {
         now.timeIntervalSince(date) > CleanupLimits.projectQuiet
-    }
-
-    /// The generic Trash action excludes Git checkouts. Here the project scan verifies the specific
-    /// ignored subtree, and an exclusive rename moves its directory entry without following links.
-    private func moveToTrash(_ dir: WorktreeRegenerableDir, approved: CleanupFS.Identity, ctx: CleanupContext,
-                             recoveryLocations: inout [String]) -> String? {
-        let unavailable = tx("Could not move the folder to the Trash.", "No se pudo mover la carpeta a la Papelera.")
-        let components = dir.path.split(separator: "/").map(String.init)
-        guard let name = components.last, let inventory = dir.trashInventory else { return unavailable }
-        let parent = WorktreeCleanupCore.openNoFollow("/", components.dropLast())
-        guard parent >= 0 else { return unavailable }
-        defer { close(parent) }
-        let home = WorktreeCleanupCore.realPath(ctx.home).split(separator: "/").map(String.init)
-        guard !home.isEmpty else { return unavailable }
-        let homeFD = WorktreeCleanupCore.openNoFollow("/", home[...])
-        guard homeFD >= 0 else { return unavailable }
-        defer { close(homeFD) }
-        guard mkdirat(homeFD, ".Trash", 0o700) == 0 || errno == EEXIST else { return unavailable }
-        let trash = openat(homeFD, ".Trash", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard trash >= 0 else { return unavailable }
-        defer { close(trash) }
-
-        var target = stat(), current = stat()
-        func stillApproved() -> Bool {
-            WorktreeCleanupCore.trashInventory(dir.path, isCancelled: ctx.isCancelled) == inventory
-                && fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0 && CleanupFS.Identity(current) == approved
-                && WorktreeDirectoryID(current) == dir.identity && WorktreeDirectoryID.read(dir.path) == dir.identity
-                && !ctx.isCancelled()
-        }
-        guard fstat(trash, &target) == 0, target.st_uid == getuid(), target.st_dev == approved.device,
-              stillApproved() else { return unavailable }
-        var destination = name
-        if renameatx_np(parent, name, trash, destination, UInt32(RENAME_EXCL)) != 0 {
-            guard errno == EEXIST, stillApproved() else { return unavailable }
-            destination += "-" + UUID().uuidString
-            guard renameatx_np(parent, name, trash, destination, UInt32(RENAME_EXCL)) == 0 else { return unavailable }
-        }
-        let trashed = WorktreeCleanupCore.realPath(ctx.home) + "/.Trash/" + destination
-        let kept = tx("The folder changed and was kept at ", "La carpeta cambió y se conservó en ") + trashed
-        guard fstatat(trash, destination, &current, AT_SYMLINK_NOFOLLOW) == 0 else { return kept }
-        let moved = current
-        afterTrashMove?(trashed)
-        if WorktreeDirectoryID(moved) == dir.identity, WorktreeCleanupCore.trashInventory(trashed) == inventory {
-            return nil
-        }
-        if fstatat(trash, destination, &current, AT_SYMLINK_NOFOLLOW) == 0, WorktreeCleanupCore.sameMovedEntry(current, moved),
-           renameatx_np(trash, destination, parent, name, UInt32(RENAME_EXCL)) == 0 {
-            return tx("The folder changed and was put back.", "La carpeta cambió y se devolvió a su lugar.")
-        }
-        recoveryLocations.append(trashed)
-        return kept
     }
 
     private func protectedPaths(_ ctx: CleanupContext) -> [String] {

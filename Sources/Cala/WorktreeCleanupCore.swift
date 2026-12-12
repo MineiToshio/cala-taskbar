@@ -492,12 +492,12 @@ enum WorktreeCleanupCore {
             node.groupVerdict = node.verdict
             return node
         }
-        node.identity = WorktreeDirectoryID.read(e.path)
         if overlapsArchives(e.path) {
             node.verdict = .error("Xcode Archives")
             node.groupVerdict = node.verdict
             return node
         }
+        node.identity = WorktreeDirectoryID.read(e.path)
         for child in children {
             var parent = (child.path as NSString).deletingLastPathComponent
             while parent.hasPrefix(e.path + "/") {
@@ -564,7 +564,7 @@ enum WorktreeCleanupCore {
         else if !node.changes.isEmpty { node.verdict = .disposable }
         else { node.verdict = node.inMain ? .cleanMerged : .clean }
         node.groupVerdict = children.reduce(node.verdict) { WorktreeVerdict.worst($0, $1.groupVerdict) }
-        if pinInventory, children.isEmpty, removalBlocker(node.verdict) == nil {
+        if pinInventory, children.isEmpty {
             node.trashInventory = trashInventory(e.path, linkedWorktree: true)
         }
         return node
@@ -1126,24 +1126,35 @@ enum WorktreeCleanupCore {
 
     /// Moves a verified leaf checkout intact, retaining its index and a separate snapshot.
     static func remove(_ node: WorktreeNode, repoRoot: String, trash: ((String) throws -> String?)? = nil,
-                       busyDirs: [String]?, finishedOnly: Bool = false, beforeMove: (() throws -> Void)? = nil,
+                       busyDirs: [String]?, finishedOnly: Bool = false, approvedBusy: Bool = false,
+                       approvedUnverified: Bool = false, beforeMove: (() throws -> Void)? = nil,
                        warnings: ((String) -> Void)? = nil) -> String? {
         let name = node.name, p = node.path
         guard let trash, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
         guard let busyDirs else { return name + ": could not check which folders are in use" }
-        if let why = removalBlocker(node.verdict) { return name + ": " + why }
+        func blocker(_ verdict: WorktreeVerdict) -> String? {
+            switch verdict {
+            case .busy, .locked: if approvedBusy { return nil }
+            case .error: if approvedUnverified { return nil }
+            default: break
+            }
+            return removalBlocker(verdict)
+        }
+        if let why = blocker(node.verdict) { return name + ": " + why }
         guard let approved = node.trashInventory else { return name + ": " + snapshotChanged.message }
         beforeRemoveHook?(p)
-        let fresh = scan(repoRoot: repoRoot, busyDirs: busyDirs, only: p, pinInventory: !node.cleanupClassification)
+        let fresh = scan(repoRoot: repoRoot, busyDirs: approvedBusy ? [] : busyDirs, only: p, pinInventory: !node.cleanupClassification)
         if let error = fresh.error { return name + ": " + error }
         guard p != fresh.repoRoot, let now = find(p, in: fresh.roots), now.children.isEmpty,
               now.identity != nil, now.identity == node.identity, now.head == node.head, now.branch == node.branch,
-              !finishedOnly || (now.groupVerdict == node.groupVerdict && now.lastActivity != nil && now.lastActivity == node.lastActivity),
+              now.locked == node.locked, now.lockReason == node.lockReason,
+              !finishedOnly || ((now.groupVerdict == node.groupVerdict || (approvedBusy && node.verdict == .busy))
+                  && (now.lastActivity != nil || approvedUnverified) && now.lastActivity == node.lastActivity),
               (now.trashInventory ?? trashInventory(p, linkedWorktree: true)) == approved,
               lossSignature(now).isSubset(of: lossSignature(node)) else {
             return name + ": the worktree changed since it was checked; scan again"
         }
-        if let why = removalBlocker(now.verdict) { return name + ": " + why }
+        if let why = blocker(now.verdict) { return name + ": " + why }
         if now.orphanCommits > 0, case .failure(let error) = keepOrphans(name: name, head: now.head, tips: now.orphanTips, repo: fresh.repoRoot) {
             return name + ": " + error.message
         }
@@ -1154,8 +1165,11 @@ enum WorktreeCleanupCore {
         }
         guard moveLock.withLock({ movingToTrash.insert(p).inserted }) else { return name + ": in use" }
         defer { _ = moveLock.withLock { movingToTrash.remove(p) } }
-        let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, p], cwd: fresh.repoRoot)
-        guard lock.status == 0 else { return name + ": " + gitMessage(lock.err, or: "could not lock the worktree") }
+        // Keep any pre-existing user lock, including its reason, through Trash and put-back.
+        if !now.locked {
+            let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, p], cwd: fresh.repoRoot)
+            guard lock.status == 0 else { return name + ": " + gitMessage(lock.err, or: "could not lock the worktree") }
+        }
         do {
             try beforeMove?()
             beforeSnapshotVerification?(p)
@@ -1175,7 +1189,7 @@ enum WorktreeCleanupCore {
                 throw WorktreeCleanupError(message: tx("The worktree changed and was kept at \(destination).", "El worktree cambió y se conservó en \(destination)."))
             }
         } catch {
-            if WorktreeDirectoryID.read(p) == node.identity {
+            if !now.locked, WorktreeDirectoryID.read(p) == node.identity {
                 _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
             }
             return name + ": " + tagFile + error.localizedDescription
@@ -2383,6 +2397,7 @@ struct WorktreeTrashRecord: Codable, Equatable {
     var date: Date
     /// Captured at the original path so a move can be reconciled after interruption.
     var bookmark: Data?
+    var existingLock: String?
     var identity: WorktreeDirectoryID?
 
     init(path: String, repo: String, trashPath: String? = nil, date: Date) {
@@ -2434,11 +2449,12 @@ enum WorktreeTrashLog {
         if records != before { try write(records, to: url) }
     }
 
-    static func begin(path: String, repo: String, log: URL) throws -> WorktreeTrashRecord {
+    static func begin(path: String, repo: String, log: URL, existingLock: String? = nil) throws -> WorktreeTrashRecord {
         let source = URL(fileURLWithPath: path)
         var intent = WorktreeTrashRecord(path: path, repo: repo, date: Date())
         guard let id = WorktreeDirectoryID.read(path) else { throw WorktreeCleanupError(message: tx("The copy changed.", "La copia cambió.")) }
         intent.identity = id
+        intent.existingLock = existingLock
         intent.bookmark = try source.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
         try update(log) { records in
             records.removeAll { $0.path == path && $0.identity == id }

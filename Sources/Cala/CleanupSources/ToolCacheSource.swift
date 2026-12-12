@@ -40,6 +40,26 @@ struct ToolCacheSource: CleanupSource {
         guard let cache = Cache(rowID: row.id) else { return row }
         var offer = CacheSourceSupport.validated(row, layout: cache.rawValue, ctx: ctx)
         if cache == .npm && offer.operation == .none {
+            // An unfamiliar layout forbids npm clean. A physically verified, user-owned
+            // _cacache can still be moved intact, without touching its siblings or link targets.
+            if let path = row.paths.first, row.paths == [path], path.hasSuffix("/_cacache"),
+               !CacheSourceSupport.isConfigurationPath(path, ctx),
+               access((path as NSString).deletingLastPathComponent, W_OK | X_OK) == 0,
+               let entries = CleanupFS.cacheInventory(path, ctx, accepts: { relative, entry in
+                   let name = (relative as NSString).lastPathComponent.lowercased()
+                   return [S_IFDIR, S_IFREG, S_IFLNK].contains(entry.type)
+                       && !name.contains(".sqlite") && !["memory", "settings.json", "auth.json"].contains(name)
+               }), let identity = WorktreeDirectoryID.read(path),
+               let inventory = WorktreeCleanupCore.trashInventory(path, isCancelled: ctx.isCancelled),
+               WorktreeDirectoryID.read(path) == identity {
+                offer.safety = .review
+                offer.warning = tx("Could not verify the cache format.", "No se pudo verificar el formato de la caché.")
+                offer.verificationFailed = true
+                offer.operation = .moveToTrash([path])
+                offer.identities = entries
+                offer.dependencyFolders = [.init(path: path, kind: "_cacache", identity: identity, trashInventory: inventory)]
+                return offer
+            }
             offer.blockedReason = tx("Some npm files cannot be verified or belong to another user.",
                                      "Algunos archivos de npm no se pueden verificar o pertenecen a otro usuario.")
         }
@@ -83,6 +103,17 @@ struct ToolCacheSource: CleanupSource {
         verification.deferChecks = false
         guard let current = checkBusyPaths(in: rediscovered, verification).first, !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false, problems: [tx("The cache is no longer available.", "La caché ya no está disponible.")])
+        }
+        if cache == .npm, row.verificationFailed {
+            guard current.isSelectable, current.verificationFailed, let folder = row.dependencyFolders.first,
+                  row.dependencyFolders == current.dependencyFolders, row.identities == current.identities,
+                  row.paths == [folder.path], row.operation == .moveToTrash(row.paths),
+                  let approved = row.identities[folder.path] else { return .init(rowID: row.id, done: false) }
+            let bytes = CleanupMeasure.exact(row.paths, excluding: [], isCancelled: ctx.isCancelled)
+            var locations: [String] = []
+            let problem = CleanupFS.movePinnedFolder(folder, approved: approved, ctx: ctx, recoveryLocations: &locations)
+            return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0 },
+                         trashedBytes: problem == nil ? bytes : 0, recoveryLocations: locations)
         }
         guard current.isSelectable, row.identities == current.identities, current.safety == row.safety, current.paths == row.paths,
               row.operation == current.operation, case let .commands(commands) = current.operation else {

@@ -152,7 +152,7 @@ enum CleanupBackups {
               !fileExists(r.path), fileExists((r.path as NSString).deletingLastPathComponent),
               case .success(let ctx) = RepoContext.load(r.repo),
               let entry = ctx.entries.dropFirst().first(where: { $0.path == WorktreeCleanupCore.realPath(r.path) }),
-              entry.locked, entry.lockReason == WorktreeCleanupCore.trashLockReason,
+              entry.locked, (entry.lockReason ?? "") == (r.existingLock ?? WorktreeCleanupCore.trashLockReason),
               let admin = ctx.adminDir(for: r.path), WorktreeCleanupCore.isRegularFile(source + "/.git"),
               WorktreeCleanupCore.fileSize(source + "/.git") < 65_536,
               let link = try? String(contentsOfFile: source + "/.git", encoding: .utf8), link.hasPrefix("gitdir: ")

@@ -275,6 +275,42 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
+    func testUnverifiedProjectOnlyConfirmsRemainingFoldersInsideItsRoot() throws {
+        let checkout = try project("mixed")
+        try git(["rm", "package-lock.json"], in: checkout.repoRoot)
+        try fixture.write(Data("node_modules/\n.venv/\n".utf8), at: "mixed/.gitignore")
+        try fixture.write(Data("home = /example\n".utf8), at: "mixed/.venv/pyvenv.cfg")
+        var ctx = fixture.context(projects: [checkout])
+        ctx.deferChecks = true
+        ctx.deferProjectInventory = true
+        let source = ProjectSpaceSource()
+        let offer = try progressiveOffer(source, ctx)
+        XCTAssertTrue(offer.verificationFailed)
+        XCTAssertEqual(offer.paths.count, 2)
+        let model = CleanupModel(scanContext: ctx)
+        model.rows = [offer]
+        model.restoreChoices()
+        XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
+        model.filter = .all
+        model.toggleSelection(try XCTUnwrap(model.visibleSections.first))
+        let missing = checkout.repoRoot + "/.venv"
+        let outside = fixture.home + "/outside"
+        try FileManager.default.moveItem(atPath: missing, toPath: outside)
+        try FileManager.default.createSymbolicLink(atPath: missing, withDestinationPath: outside)
+        XCTAssertNotNil(model.requestRemoval())
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
+        wait(for: [ready], timeout: 5)
+        let confirmation = try XCTUnwrap(model.confirmation)
+        XCTAssertEqual(confirmation.unverifiedItems.map(\.id), [offer.id])
+        XCTAssertEqual(confirmation.total.trashed, DiskEstimate.reclaimable(roots: [checkout.repoRoot + "/node_modules"]))
+        ctx.deferProjectInventory = false
+        let pinned = source.prepareMeasured(offer, ctx)
+        XCTAssertEqual(pinned.paths, [checkout.repoRoot + "/node_modules"])
+        XCTAssertTrue(source.perform(pinned, ctx).done)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside + "/pyvenv.cfg"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/node_modules/payload"))
+    }
+
     func testUnverifiedEnvironmentDoesNotPreselectOrSuppressVerifiedSibling() throws {
         let checkout = try project("mixed")
         try fixture.write(Data("node_modules/\n.venv/\n".utf8), at: "mixed/.gitignore")

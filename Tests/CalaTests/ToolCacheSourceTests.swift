@@ -193,6 +193,32 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(row.isSelectable)
     }
 
+    func testUnknownNpmLayoutOnlyMovesItsPinnedFolderToFixtureTrash() throws {
+        let cache = try directory("npm")
+        try writeFile("npm/_cacache/new-format/file")
+        let target = try writeFile("other/data")
+        try FileManager.default.createSymbolicLink(atPath: cache + "/_cacache/link", withDestinationPath: target)
+        runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+        let ctx = context(["npm"])
+        var row = try XCTUnwrap(source.discover(ctx).only)
+        row.estimate = source.measure(row, ctx)
+        XCTAssertTrue(row.verificationFailed)
+        XCTAssertFalse(CleanupItem.offer(row).visible(in: .safe))
+        XCTAssertTrue(CleanupItem.offer(row).visible(in: .all))
+        let model = CleanupModel(scanContext: ctx)
+        model.rows = [row]
+        model.setSelected(row.id, true)
+        let details = try XCTUnwrap(model.requestRemoval())
+        XCTAssertEqual(details.unverifiedItems.map(\.id), [row.id])
+        XCTAssertEqual(details.defaultFocus, .cancel)
+        XCTAssertFalse(details.total.hasPermanent)
+        let result = source.perform(row, ctx)
+        XCTAssertTrue(result.done, result.problems.joined())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.path + "/.Trash/_cacache/new-format/file"))
+        XCTAssertEqual(try String(contentsOfFile: target), "fixture")
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("clean") })
+    }
+
     func testUnverifiableNpmCacheIsBlocked() throws {
         let cache = try directory("npm")
         try writeFile("npm/_cacache/content-v2/credentials")

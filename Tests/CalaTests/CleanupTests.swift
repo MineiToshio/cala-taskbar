@@ -74,13 +74,16 @@ final class CleanupTests: XCTestCase {
         pending.isMeasuring = true
         model.rows = [measured, pending]
         model.restoreChoices()
-        let group = try XCTUnwrap(model.visibleSections.first?.children.first)
+        let group = try XCTUnwrap(model.visibleSections.first)
+        XCTAssertEqual(model.groupSelection(group), .mixed)
+        model.toggleSelection(group)
         XCTAssertEqual(model.groupSelection(group), .on)
+        XCTAssertFalse(model.canRemove)
         model.toggleSelection(group)
         model.rows[1].isMeasuring = false
         model.restoreChoices()
 
-        let finished = try XCTUnwrap(model.visibleSections.first?.children.first)
+        let finished = try XCTUnwrap(model.visibleSections.first)
         XCTAssertEqual(model.groupSelection(finished), .off)
         model.setSelected(pending.id, true)
         model.restoreChoices()
@@ -127,40 +130,49 @@ final class CleanupTests: XCTestCase {
         let apps = [RunningAppInfo(bundleID: "com.google.Chrome", name: "Chrome", executableName: nil)]
         let model = CleanupModel(runningApps: apps)
         var chrome = offer("browsers:chrome", source: .browsers)
+        chrome.title = "Chrome"
         chrome.requiresClosedApps = ["com.google.chrome"]
         var secondChrome = offer("browsers:chrome:second", source: .browsers)
         secondChrome.requiresClosedApps = chrome.requiresClosedApps
-        var firefox = offer("browsers:firefox", source: .browsers)
-        firefox.requiresClosedApps = ["org.mozilla.firefox"]
-        model.rows = [chrome, secondChrome, firefox]
+        var brave = offer("browsers:brave", source: .browsers)
+        brave.title = "Brave"
+        brave.requiresClosedApps = ["com.brave.Browser"]
+        model.rows = [chrome, secondChrome, brave]
         model.restoreChoices()
-        XCTAssertEqual(model.selected, [firefox.id])
+        XCTAssertEqual(model.selected, [brave.id])
         for filter in CleanupFilter.allCases {
             model.filter = filter
             model.toggleAllSelection()
             XCTAssertTrue(model.selected.isEmpty)
             model.toggleAllSelection()
-            XCTAssertEqual(model.selected, [firefox.id])
+            XCTAssertEqual(model.selected, [brave.id])
 
             let section = try XCTUnwrap(model.visibleSections.first)
-            let browsers = try XCTUnwrap(section.children.first)
-            let chromeGroup = try XCTUnwrap(browsers.children.first { $0.items.count == 2 })
+            XCTAssertEqual(section.id, "temporary")
+            XCTAssertTrue(section.items.allSatisfy(model.canSelect))
+            if filter == .safe {
+                XCTAssertEqual(section.children.map(\.title), ["Brave"])
+                XCTAssertEqual(section.hiddenCount, 2)
+                continue
+            }
+            XCTAssertEqual(Set(section.children.map(\.title)), ["Chrome", "Brave"])
+            let chromeGroup = try XCTUnwrap(section.children.first { $0.items.count == 2 })
             let profile = try XCTUnwrap(chromeGroup.children.first { $0.id == chrome.id })
             XCTAssertFalse(model.canToggle(chromeGroup))
             XCTAssertEqual(model.groupSelection(section), .on)
             model.toggleSelection(section)
             model.toggleSelection(chromeGroup)
             XCTAssertTrue(model.selected.isEmpty)
-            model.toggleSelection(browsers)
-            XCTAssertEqual(model.selected, [firefox.id])
+            model.toggleSelection(section)
+            XCTAssertEqual(model.selected, [brave.id])
             model.toggleSelection(profile)
-            XCTAssertEqual(model.selected, [chrome.id, firefox.id])
+            XCTAssertEqual(model.selected, [chrome.id, brave.id])
             model.toggleSelection(section)
             XCTAssertEqual(model.selected, [chrome.id])
             model.toggleSelection(profile)
             XCTAssertTrue(model.selected.isEmpty)
             model.toggleSelection(section)
-            XCTAssertEqual(model.selected, [firefox.id])
+            XCTAssertEqual(model.selected, [brave.id])
         }
     }
 
@@ -274,7 +286,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(parent.node.verdict, .cleanMerged)
         XCTAssertEqual(parent.verdict, .unique, "an inner worktree with unique changes makes the group unique")
         XCTAssertEqual(locked.cleanupState, "En uso ahora")
-        XCTAssertNotNil(parent.blockedReason)
+        XCTAssertFalse(parent.canSelectForCleanup)
         let model = CleanupModel()
         model.worktrees = inventory.rows
         model.setAction(parent.id, .delete)
@@ -537,9 +549,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(model.visibleSections.first?.hiddenCount, 1)
         let programming = try XCTUnwrap(model.visibleSections.last)
         XCTAssertEqual(programming.hiddenCount, 4)
-        XCTAssertEqual(programming.children.map(\.id), ["dependencies", "xcode", go.id, "docker"])
-        XCTAssertEqual(programming.children.first?.children.first?.hiddenCount, 1)
-        XCTAssertTrue(programming.children.first?.items.isEmpty == true)
+        XCTAssertEqual(programming.children.map(\.id), ["xcode", go.id, "docker"])
+        XCTAssertTrue(model.visibleSections.flatMap(\.items).allSatisfy(model.canSelect))
         XCTAssertTrue(model.expansion.contains("worktrees"))
         XCTAssertFalse(model.expansion.contains("programming"))
         model.expansion.toggleAll(programming.groupIDs)
@@ -557,24 +568,30 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.selected.isEmpty, "Uncheck also clears hidden rows")
         model.filter = .all
         model.toggleAllSelection()
-        XCTAssertEqual(model.selected, Set([safe.id, go.id, buildCache.id, review.id]))
+        XCTAssertEqual(model.selected, Set([safe.id, go.id, buildCache.id]))
+        let allProgramming = try XCTUnwrap(model.visibleSections.last)
+        XCTAssertTrue(model.visibleSections.flatMap(\.items).allSatisfy(model.canSelect))
+        model.toggleSelection(allProgramming)
         model.restoreChoices()
         XCTAssertEqual(model.selected, Set([safe.id, go.id, buildCache.id, review.id]))
         let docker = try XCTUnwrap(model.visibleSections.last?.children.last)
-        XCTAssertEqual(model.groupSelection(docker), .mixed)
+        XCTAssertEqual(model.groupSelection(docker), .on)
         model.toggleSelection(docker)
         XCTAssertFalse(model.selected.contains(images.id))
         model.toggleSelection(docker)
         XCTAssertTrue(model.selected.contains(buildCache.id))
         XCTAssertFalse(model.selected.contains(images.id))
         model.setSelected(images.id, true)
+        model.toggleSelection(docker)
+        XCTAssertTrue(model.selected.contains(images.id))
+        XCTAssertFalse(model.selected.contains(buildCache.id))
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
         XCTAssertEqual(confirmation.items.filter(\.irreversible).map(\.id), [images.id])
         XCTAssertFalse(model.selected.contains(containers.id))
         XCTAssertFalse(model.selected.contains(volumes.id))
     }
 
-    func testToolWarningsRequireIndividualReviewAndBlockedRowsRemainVisible() throws {
+    func testToolWarningsAllowSectionSelectionAndUnavailableRowsAreHidden() throws {
         let model = CleanupModel()
         var npm = offer("toolCaches:npm", source: .toolCaches)
         npm.blockedReason = "Files belong to another user"
@@ -587,7 +604,7 @@ final class CleanupTests: XCTestCase {
 
         let section = try XCTUnwrap(model.visibleSections.first)
         XCTAssertTrue(section.items.isEmpty)
-        XCTAssertEqual(section.hiddenCount, 2)
+        XCTAssertEqual(section.hiddenCount, 1)
         XCTAssertFalse(model.canSelect(npm))
 
         model.showAll(from: section)
@@ -595,34 +612,37 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.expansion.contains("programming"))
         XCTAssertTrue(model.expansion.contains("tools"))
         let allTools = try XCTUnwrap(model.visibleSections.first?.children.first)
-        XCTAssertEqual(allTools.children.first?.detail, npm.blockedReason)
+        XCTAssertEqual(allTools.items.map(\.id), [pnpm.id])
         XCTAssertEqual(allTools.children.last?.detail, pnpm.warning)
         XCTAssertFalse(model.canToggleAll)
-        model.setSelected(pnpm.id, true)
+        model.toggleSelection(allTools)
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
         XCTAssertEqual(confirmation.warnedItems.map(\.id), [pnpm.id])
     }
 
-    func testWorktreeProjectUsesFilterAndCollapsesBusyCopiesIntoOneLine() throws {
+    func testEveryVisibleWorktreeIsSelectableAndOnlySafeCopiesArePrechecked() throws {
         let sb = try WTSandbox()
         let model = CleanupModel()
-        let names = ["finished", "dirty", "busy-first", "busy-second"]
+        let names = ["finished", "dirty", "busy-first", "busy-second", "unknown"]
         model.worktrees = try names.enumerated().map { index, name in
             let path = sb.base + "/" + name
             try sb.addWorktree(path, branch: name)
             if index == 1 { try sb.write("draft", "keep", in: path) }
             var node = try WTCases.node(sb, path)
             node.lastActivity = Date(timeIntervalSinceNow: -172_800)
-            if index >= 2 { node = WorktreeInventory.assumeBusy(node) }
+            if index == 2 || index == 3 { node = WorktreeInventory.assumeBusy(node) }
+            if index == 4 { node.verdict = .error("status"); node.groupVerdict = node.verdict }
             return WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node, agentManaged: true,
                                deleteBytes: 1024)
         }
         model.restoreChoices()
         let safeProject = try XCTUnwrap(model.visibleSections.first?.children.first)
-        XCTAssertEqual(safeProject.children.filter { $0.kind != .info }.map(\.title), ["finished"])
-        XCTAssertTrue(safeProject.children.last?.title.hasPrefix("2 en uso ahora") == true)
-        XCTAssertEqual(safeProject.moreInAll, "1 más en «Todos»")
-        XCTAssertEqual(model.visibleSections.first?.hiddenCount, 1)
+        XCTAssertEqual(safeProject.children.map(\.title), ["finished"])
+        XCTAssertNil(safeProject.badge)
+        XCTAssertTrue(safeProject.items.allSatisfy(model.canSelect))
+        XCTAssertEqual(safeProject.moreInAll, "4 más en «Todos»")
+        XCTAssertEqual(model.visibleSections.first?.hiddenCount, 4)
+        XCTAssertEqual(model.worktreePlan.trash.map(\.displayName), ["finished"])
         XCTAssertEqual(model.groupSelection(safeProject), .on)
         model.toggleSelection(safeProject)
         XCTAssertTrue(model.actions.isEmpty)
@@ -632,14 +652,98 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.actions.isEmpty)
         let allProject = try XCTUnwrap(model.visibleSections.first?.children.first)
         XCTAssertNil(allProject.moreInAll)
-        XCTAssertEqual(allProject.children.filter { $0.kind == .info }.count, 1)
-        XCTAssertTrue(allProject.children.last?.title.hasPrefix("2 en uso ahora") == true)
+        XCTAssertTrue(allProject.items.allSatisfy(model.canSelect))
+        XCTAssertEqual(Set(allProject.children.map(\.title)), Set(names))
+        for child in allProject.children {
+            let item = try XCTUnwrap(child.item)
+            model.toggleSelection(child)
+            XCTAssertTrue(model.isSelected(item))
+            model.toggleSelection(child)
+            XCTAssertFalse(model.isSelected(item))
+        }
+        model.toggleAllSelection()
+        XCTAssertEqual(model.worktreePlan.trash.map(\.displayName), ["finished"])
         model.toggleSelection(allProject)
-        XCTAssertEqual(Set(model.worktreePlan.trash.map(\.displayName)), Set(["finished", "dirty"]))
+        XCTAssertEqual(Set(model.worktreePlan.trash.map(\.displayName)), Set(names))
         XCTAssertEqual(model.groupSelection(allProject), .on)
-        let confirmation = CleanupConfirmation(offers: [], worktrees: model.worktreePlan.trash, total: model.summary)
-        XCTAssertEqual(confirmation.warnedItems.map(\.id), [model.worktrees[1].id])
+        let confirmation = try XCTUnwrap(model.requestRemoval())
+        XCTAssertEqual(confirmation.warnedItems.count, 4)
+        XCTAssertEqual(confirmation.inUseItems.map(\.id), Array(model.worktrees[2...3]).map(\.id))
+        XCTAssertEqual(confirmation.unverifiedItems.map(\.id), [model.worktrees[4].id])
+        XCTAssertTrue(confirmation.items.allSatisfy { $0.hasTrash && !$0.deletesNow })
         XCTAssertEqual(confirmation.defaultFocus, .cancel)
+        model.discardConfirmation()
+        let section = try XCTUnwrap(model.visibleSections.first)
+        model.toggleSelection(section)
+        XCTAssertTrue(model.actions.isEmpty)
+        model.toggleSelection(section)
+        XCTAssertEqual(Set(model.worktreePlan.trash.map(\.displayName)), Set(names))
+    }
+
+    func testConfirmedBusyAndUnverifiedCopiesKeepSnapshotFolderAndExternalLinkTarget() throws {
+        for kind in ["busy", "locked", "unknown", "status"] {
+            let sb = try WTSandbox(), path = sb.base + "/" + kind
+            try sb.addWorktree(path, branch: kind)
+            try sb.write("draft", "local work", in: path)
+            try sb.write("outside", "unchanged", in: sb.repo)
+            try FileManager.default.createSymbolicLink(atPath: path + "/link", withDestinationPath: sb.repo + "/outside")
+            if kind == "locked" { try sb.git(["worktree", "lock", "--reason", "manual", path]) }
+            if kind == "status" { try sb.git(["config", "filter.test.clean", "false"]) }
+            let fixture = try CleanupShardFixture()
+            defer { try? fixture.remove() }
+            let usage: () -> [String]? = { kind == "unknown" ? nil : kind == "busy" ? [path] : [] }
+            let context = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])], busy: usage)
+            let scan = CleanupModel.scanRepos(context, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                               logURL: tempLog(sb), readOnly: true)
+            let row = try XCTUnwrap(scan.rows.first)
+            XCTAssertEqual(row.warning, kind == "busy" || kind == "locked" ? "En uso ahora" : "No se pudo verificar")
+            let model = CleanupModel()
+            model.worktrees = [row]
+            model.restoreChoices()
+            XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
+            model.filter = .all
+            model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first?.children.first))
+            XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).defaultFocus, .cancel)
+            let identity = try XCTUnwrap(row.node.identity)
+            let outcome = WorktreeRemoval.run(model.worktreePlan, busy: usage, trash: { source in
+                CleanupFS.trashLinkedCopy(source, identity: identity, home: fixture.home)
+            }, trashLog: tempLog(sb), finishedOnly: true)
+            XCTAssertEqual(outcome.removed, [path], outcome.problems.joined())
+            let trash = fixture.home + "/.Trash/" + kind
+            XCTAssertEqual(WTCases.text(trash + "/draft"), "local work")
+            XCTAssertEqual(WTCases.text(sb.repo + "/outside"), "unchanged")
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: trash + "/link"), sb.repo + "/outside")
+            let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+            XCTAssertEqual(try sb.git(["show", ref + ":draft"]), "local work")
+            let record = try XCTUnwrap(WorktreeTrashLog.load(tempLog(sb)).first)
+            XCTAssertNil(CleanupBackups.putBack(record, fileExists: wtExists))
+            XCTAssertEqual(WTCases.text(path + "/draft"), "local work")
+            if kind == "locked" { XCTAssertTrue(try sb.git(["worktree", "list", "--porcelain"]).contains("locked manual")) }
+        }
+    }
+
+    func testUnverifiedCopyCannotBeMovedThroughRedirectedParent() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let actual = try fixture.directory("outside/copy")
+        let identity = try XCTUnwrap(WorktreeDirectoryID.read(actual))
+        let link = fixture.home + "/redirect"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: fixture.home + "/outside")
+        XCTAssertNil(CleanupFS.trashLinkedCopy(link + "/copy", identity: identity, home: fixture.home))
+        XCTAssertEqual(WorktreeDirectoryID.read(actual), identity)
+    }
+
+    func testIdleApprovalDoesNotAuthorizeAnInUseWorktree() throws {
+        let sb = try WTSandbox(), path = sb.base + "/started"
+        try sb.addWorktree(path, branch: "started")
+        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 1024)
+        var calls = 0
+        let result = WorktreeRemoval.run(.init(trash: [row]), busy: {
+            calls += 1
+            return calls == 1 ? [] : [path]
+        }, trash: WTCases.trasher(sb), trashLog: tempLog(sb), finishedOnly: true)
+        XCTAssertTrue(result.removed.isEmpty)
+        XCTAssertTrue(wtExists(path))
     }
 
     func testSharedConversationPickerClearsPermanentApprovalAndHidesEmptySections() throws {
@@ -823,22 +927,22 @@ final class CleanupTests: XCTestCase {
                                           logURL: tempLog(sb), readOnly: true, onRows: { _, rows in
             let ids = Set(rows.map(\.id))
             XCTAssertTrue(published.isSubset(of: ids))
-            XCTAssertTrue(rows.allSatisfy { !$0.checkingState && !$0.measuringSize })
+            XCTAssertTrue(rows.allSatisfy { !$0.checkingState && $0.canSelectForCleanup })
             XCTAssertTrue(rows.filter { $0.id == paths[1] }.allSatisfy(\.isInUse))
             XCTAssertTrue(rows.filter { $0.id == paths[2] }.allSatisfy { $0.warning != nil })
             published = ids
             batches += 1
         })
-        XCTAssertEqual(batches, paths.count)
+        XCTAssertEqual(batches, paths.count * 2)
         XCTAssertEqual(published, Set(paths))
         XCTAssertEqual(published, Set(scan.rows.map(\.id)))
         let model = CleanupModel()
         model.worktrees = scan.rows
         for filter in [CleanupFilter.safe, .all] {
             model.filter = filter
-            let project = try XCTUnwrap(model.visibleSections.first?.children.first)
-            XCTAssertTrue(project.children.contains { $0.kind == .info && $0.title.hasPrefix("1 ") })
-            XCTAssertFalse(project.items.contains { $0.id == paths[1] })
+            let items = model.visibleSections.flatMap(\.items)
+            XCTAssertTrue(items.allSatisfy(model.canSelect))
+            XCTAssertEqual(items.contains { $0.id == paths[1] }, filter == .all)
         }
     }
 
@@ -856,6 +960,7 @@ final class CleanupTests: XCTestCase {
         }
         var tool = offer("toolCaches:pnpm", source: .toolCaches)
         tool.isMeasuring = true
+        tool.discovery = .init(generation: UUID(), home: sb.base, claimed: [])
         let browser = offer("browsers:default", source: .browsers)
         var seen = Set<String>()
         func publish(_ expected: Set<String>, line: UInt = #line) {
@@ -871,9 +976,9 @@ final class CleanupTests: XCTestCase {
         publish([browser.id])
         copies[0].checkingState = false
         copies[0].measuringSize = true
-        publish([browser.id])
-        copies[0].measuringSize = false
         let expected: Set<String> = [browser.id, copies[0].id]
+        publish(expected)
+        copies[0].measuringSize = false
         publish(expected)
         copies[1].checkingState = false
         publish(expected)
@@ -886,13 +991,13 @@ final class CleanupTests: XCTestCase {
         publish(expected)
         let section = try XCTUnwrap(model.visibleSections.first { $0.id == "worktrees" })
         let project = try XCTUnwrap(section.children.first)
-        XCTAssertEqual(section.hiddenCount, 1)
-        XCTAssertEqual(project.hiddenCount, 1)
-        XCTAssertEqual(project.children.filter { $0.kind == .info }.count, 1)
+        XCTAssertEqual(section.hiddenCount, 2)
+        XCTAssertEqual(project.hiddenCount, 2)
+        XCTAssertEqual(project.children.count, 1)
         model.showAll(from: section)
         XCTAssertTrue(model.expansion.contains(project.id))
         XCTAssertEqual(Set(model.visibleSections.flatMap(\.items).map(\.id)),
-                       expected.union([copies[1].id, tool.id]))
+                       expected.union([copies[1].id, copies[2].id, tool.id]))
         XCTAssertTrue(model.visibleSections.allSatisfy { $0.moreInAll == nil })
     }
 
@@ -915,7 +1020,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertLessThan(progress.fraction, 1)
     }
 
-    func testWindowDoesNotShowUnmeasuredEmptyOrUnexplainedUnavailableOffers() {
+    func testMeasuringOffersCanBeCheckedWhileUnavailableAndEmptyOffersStayHidden() throws {
         let model = CleanupModel()
         var pending = offer("pending", source: .browsers)
         pending.isMeasuring = true
@@ -924,8 +1029,20 @@ final class CleanupTests: XCTestCase {
         var unavailable = offer("unavailable", source: .browsers)
         unavailable.safety = .showOnly
         model.rows = [zero, pending, unavailable]
-        XCTAssertTrue(model.visibleSections.isEmpty)
+        for filter in CleanupFilter.allCases {
+            model.filter = filter
+            let items = model.visibleSections.flatMap(\.items)
+            XCTAssertEqual(items.map(\.id), [pending.id])
+            XCTAssertTrue(items.allSatisfy(model.canSelect))
+        }
+        let child = try XCTUnwrap(model.visibleSections.first?.children.first)
+        model.toggleSelection(child)
+        XCTAssertEqual(model.groupSelection(child), .on)
+        XCTAssertFalse(model.canRemove)
         model.rows[1].isMeasuring = false
+        model.restoreChoices()
+        XCTAssertTrue(model.canRemove)
+        XCTAssertEqual(model.selected, [pending.id])
         XCTAssertEqual(model.visibleSections.flatMap(\.items).map(\.id), [pending.id])
     }
 
@@ -1054,19 +1171,22 @@ final class CleanupTests: XCTestCase {
         let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
         let engine = CleanupEngine(sources: [WorktreeMeasurementSource()])
         let log = URL(fileURLWithPath: sb.base + "/progressive-trash.json")
-        var sawFinal = false
+        var measuring: WorktreeRow?
         let result = CleanupModel.scanRepos(ctx, engine: engine, logURL: log, readOnly: true, onRows: { _, rows in
-            for row in rows {
-                XCTAssertFalse(row.checkingState)
-                if row.finishedForCleanup { sawFinal = true }
-                if row.finishedForCleanup {
-                    XCTAssertNotNil(row.node.trashInventory)
-                    XCTAssertFalse(row.measuringSize)
-                    XCTAssertFalse(row.checkingState)
-                }
-            }
+            measuring = rows.first(where: \.measuringSize) ?? measuring
         })
-        XCTAssertTrue(sawFinal)
+        let model = CleanupModel()
+        model.filter = .all
+        model.worktrees = [try XCTUnwrap(measuring)]
+        let item = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
+        XCTAssertTrue(model.canSelect(try XCTUnwrap(item.item)))
+        model.toggleSelection(item)
+        XCTAssertEqual(model.groupSelection(item), .on)
+        XCTAssertNil(model.requestRemoval())
+        model.worktrees = result.rows
+        model.restoreChoices()
+        XCTAssertEqual(model.actions[path], .delete)
+        XCTAssertTrue(model.canRemove)
         let row = try XCTUnwrap(result.rows.first)
         XCTAssertTrue(row.finishedForCleanup)
         XCTAssertEqual(row.id, path)

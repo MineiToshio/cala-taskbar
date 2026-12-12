@@ -396,7 +396,11 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertEqual(model.selectedRows.count, open ? 0 : 2)
         XCTAssertTrue(offers.allSatisfy(model.canSelect))
         if open {
-            let profiles = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
+            XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
+            model.filter = .all
+            let profiles = try XCTUnwrap(model.visibleSections.first?.children.first)
+            XCTAssertEqual(profiles.title, "Chrome")
+            XCTAssertEqual(profiles.children.count, 2)
             XCTAssertTrue(profiles.children.allSatisfy { $0.detail?.contains("Chrome") == true })
         }
         model.setSelected(offers, true)

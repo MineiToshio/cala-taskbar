@@ -64,8 +64,9 @@ struct CleanupRow: Identifiable, Equatable {
     var autoMarkable: Bool
     var requiresClosedApps: [String] = []
     var cacheOwner: String? = nil
-    /// A visible reason why the offer cannot be selected.
+    /// Non-actionable discoveries are excluded from the cleanup window.
     var blockedReason: String? = nil
+    var verificationFailed = false
     /// Project display metadata, or the activity date of a single conversation.
     var projectName: String? = nil
     var lastUsed: Date? = nil
