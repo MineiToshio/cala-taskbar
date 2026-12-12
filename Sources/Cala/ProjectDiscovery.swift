@@ -79,7 +79,9 @@ enum ProjectDiscovery {
                let toml = String(data: data, encoding: .utf8) {
                 candidates += codexConfigPaths(toml).map { Candidate(path: $0, origin: .codexConfig) }
             }
-            candidates += codexHistory(directory + "/sessions", paths: paths, services: services, isCancelled: isCancelled)
+            for folder in ["sessions", "archived_sessions"] {
+                candidates += codexHistory(directory + "/" + folder, paths: paths, services: services, isCancelled: isCancelled)
+            }
         }
 
         candidates += editorCandidates(paths: paths, services: services, isCancelled: isCancelled)
@@ -205,7 +207,8 @@ enum ProjectDiscovery {
         guard let directory = paths.directory(root),
               let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         else { return [] }
-        var rollouts: [(url: URL, date: Date)] = []
+        // Stream only the first record. Retain one date per cwd instead of sorting every rollout.
+        var newest: [String: Date] = [:]
         for case let file as URL in files {
             guard !isCancelled() else { return [] }
             if let info = try? file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
@@ -213,19 +216,13 @@ enum ProjectDiscovery {
                 files.skipDescendants()
                 continue
             }
-            if file.lastPathComponent.hasPrefix("rollout-"), file.pathExtension == "jsonl",
-               let dated = paths.datedFile(file.path) {
-                rollouts.append(dated)
-            }
+            guard file.lastPathComponent.hasPrefix("rollout-"),
+                  file.path.hasSuffix(".jsonl") || file.path.hasSuffix(".jsonl.zst"),
+                  let dated = paths.datedFile(file.path),
+                  let cwd = transcriptCWD(dated.url, claude: false, services: services), cwd.hasPrefix("/") else { continue }
+            newest[cwd] = max(newest[cwd] ?? .distantPast, dated.date)
         }
-        var candidates: [Candidate] = []
-        for rollout in rollouts.sorted(by: newestFileFirst).prefix(300) {
-            guard !isCancelled() else { return [] }
-            if let path = transcriptCWD(rollout.url, claude: false, services: services) {
-                candidates.append(.init(path: path, origin: .codexHistory, date: rollout.date))
-            }
-        }
-        return candidates
+        return newest.map { Candidate(path: $0.key, origin: .codexHistory, date: $0.value) }
     }
 
     private static func transcriptCWD(_ file: URL, claude: Bool, services: Services) -> String? {
@@ -379,8 +376,25 @@ enum ProjectDiscovery {
     }
 
     private static func readPrefix(_ url: URL, limit: Int) -> Data? {
-        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
+        #if SWIFT_PACKAGE
+        if url.path.hasSuffix(".jsonl.zst") {
+            let reader = ZstdReader(handle: file, limits: .init(inputChunk: 32_768))
+            var data = Data()
+            while !reader.finished && data.count < limit && reader.compressedBytes < limit * 4 {
+                guard let chunk = try? reader.read(upTo: 1) else { return nil }
+                data.append(chunk.prefix(limit - data.count))
+                if data.contains(10) { break }
+            }
+            return data
+        }
+        #endif
         return try? file.read(upToCount: limit)
     }
 

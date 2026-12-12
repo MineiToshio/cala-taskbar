@@ -42,7 +42,7 @@ enum CacheSourceSupport {
         "uv": "(archive|builds|interpreter|environments|sdists|wheels|simple|git|flat-index)-v[0-9]+|CACHEDIR[.]TAG|[.]gitignore|[.]lock",
         "npm": "(content|index)-v[0-9]+|tmp",
         "yarn": "v[0-9]+|npm-.+|.+-[0-9a-f]{10,}[.]zip|[.]yarn-metadata[.]json|[.]tmp",
-        "pnpm": "v[0-9]+|files|index", "bun": ".+@[0-9]+[.].+|[0-9a-f]+[.]npm",
+        "pnpm": "v[0-9]+|files|index|index[.]db|links|projects|dir-clone-cache", "bun": ".+@[0-9]+[.].+|[0-9a-f]+[.]npm",
         "go-build": "[0-9a-f]{2}|README|trim[.]txt", "cocoapods": "Pods|Specs|VERSION"
     ]
 
@@ -61,7 +61,11 @@ enum CacheSourceSupport {
     static func validated(_ offer: CleanupRow, layout: String, ctx: CleanupContext) -> CleanupRow {
         let (roots, identities) = verifiedDirectories(offer.measureRoots, layout: layout, ctx: ctx)
         var row = offer
-        guard roots == row.measureRoots, !identities.values.contains(where: { $0.type == S_IFLNK }) else {
+        guard roots == row.measureRoots, !identities.contains(where: { path, entry in
+            // The modern store records projects with direct symlinks. Never walk their targets.
+            guard entry.type == S_IFLNK else { return false }
+            return layout != "pnpm" || !roots.contains { (path as NSString).deletingLastPathComponent == $0 + "/projects" }
+        }) else {
             row.operation = .none
             row.safety = .showOnly
             row.autoMarkable = false
@@ -88,6 +92,9 @@ enum CacheSourceSupport {
             guard let pattern else { return false }
             let range = NSRange(name.startIndex..., in: name)
             guard pattern.firstMatch(in: name, range: range)?.range == range else { return false }
+            if layout == "pnpm", name == "index.db" {
+                return components.count == 1 && entry.type == S_IFREG
+            }
             if layout == "yarn", name.range(of: #"^v[0-9]+$"#, options: .regularExpression) != nil {
                 // Classic puts package entries inside the version directory.
                 if components.count == 1 { return entry.type == S_IFDIR }

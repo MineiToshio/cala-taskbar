@@ -36,7 +36,14 @@ struct WorktreeRow: Identifiable, Equatable {
     var emptyBytes: Int64?
     var repoName: String { (repoRoot as NSString).lastPathComponent }
     var name: String { node.name }
-    var verdict: WorktreeVerdict { node.groupVerdict }
+    var verdict: WorktreeVerdict {
+        // A detailed Git audit also lists ignored files for recovery. They stay in the physical copy.
+        if agentManaged, node.children.isEmpty, node.orphanCommits == 0, !node.changes.isEmpty,
+           node.groupVerdict == .unique, node.changes.allSatisfy({ $0.status == "!!" }) {
+            return node.inMain ? .cleanMerged : .clean
+        }
+        return node.groupVerdict
+    }
     var nodes: [WorktreeNode] { [node] + WorktreeCleanupCore.descendants(node) }
     /// Dependency and cache folders of the whole group.
     var regenerable: [WorktreeRegenerableDir] { nodes.flatMap(\.regenerable) }
@@ -45,7 +52,7 @@ struct WorktreeRow: Identifiable, Equatable {
 
     /// Recent worktrees start unchecked and remain available for manual selection when finished.
     func isActive(now: Date = Date()) -> Bool {
-        lastActivity.map { now.timeIntervalSince($0) < WorktreeSizing.activeWindow } ?? false
+        lastActivity.map { now.timeIntervalSince($0) <= WorktreeSizing.activeWindow } ?? false
     }
     var canDelete: Bool { node.children.isEmpty && (verdict.removable || verdict.hasUniqueWork) }
     /// Emptying is offered only when it frees at least `WorktreeSizing.emptyThreshold`.
@@ -61,13 +68,28 @@ struct WorktreeRow: Identifiable, Equatable {
         }
     }
 
-    /// The app only offers merged, unchanged leaf worktrees with verified activity.
-    var finishedForCleanup: Bool {
-        isFinishedCandidate && node.trashInventory != nil
-    }
+    /// Includes individually reviewable copies. Selection still requires the pinned physical inventory.
+    var finishedForCleanup: Bool { isFinishedCandidate && node.trashInventory != nil }
 
     private var isFinishedCandidate: Bool {
-        verdict == .cleanMerged && node.children.isEmpty && node.identity != nil && lastActivity != nil
+        canDelete && node.identity != nil && lastActivity != nil && id != repoRoot
+    }
+
+    var blockedReason: String? {
+        if verdict == .busy || verdict == .locked { return tx("In use", "En uso ahora") }
+        if !checkingState && !finishedForCleanup { return tx("Could not verify", "No se pudo verificar") }
+        return nil
+    }
+
+    var warning: String? {
+        guard finishedForCleanup else { return nil }
+        if node.changes.contains(where: { $0.status != "!!" }) {
+            return tx("Unsaved changes", "Cambios sin guardar")
+        }
+        if verdict != .cleanMerged {
+            return tx("Not merged into " + mainBranch, "Sin integrar en " + mainBranch)
+        }
+        return isActive() ? tx("Recently used", "Usado hace poco") : nil
     }
 
     func pinInventory(isCancelled: () -> Bool) -> WorktreeRow {
@@ -81,23 +103,16 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     func preselectedForCleanup(now: Date = Date()) -> Bool {
-        agentManaged && finishedForCleanup && !isActive(now: now)
+        agentManaged && finishedForCleanup && verdict == .cleanMerged && !isActive(now: now)
     }
 
     var cleanupState: String {
-        if verdict == .busy || verdict == .locked { return tx("In use", "En uso ahora") }
-        if finishedForCleanup { return tx("Finished", "Terminado") }
-        if isFinishedCandidate { return tx("Could not verify", "No se pudo verificar") }
-        return tx("Unsaved changes", "Cambios sin guardar")
+        blockedReason ?? warning ?? tx("Finished", "Terminado")
     }
 
-    static func isAgentCopy(_ path: String, repo: String, codexHome: String) -> Bool {
-        // Require the registered worktree to be in an agent-managed directory.
-        if let relative = WorktreeCleanupCore.relative(path, to: repo + "/.claude/worktrees"),
-           !relative.isEmpty { return true }
-        if let relative = WorktreeCleanupCore.relative(path, to: codexHome + "/worktrees"),
-           !relative.isEmpty { return true }
-        return false
+    /// Callers only pass entries from git worktree list after dropping its primary checkout.
+    static func isAgentCopy(_ path: String, repo: String, codexHome _: String) -> Bool {
+        path.hasPrefix("/") && path != repo && !repo.hasPrefix(path + "/")
     }
 }
 
@@ -147,8 +162,8 @@ struct WorktreeInventory: Equatable {
         }
     }
 
-    /// Rows originate in git's registered linked checkouts. Confirm the managed
-    /// location and query each candidate separately, including when a sibling is inaccessible.
+    /// Rows originate in git's registered linked checkouts. Exclude the main
+    /// checkout and query each candidate separately, including when a sibling is inaccessible.
     func agentCopies(codexHome: String, context: CleanupContext) -> [WorktreeRow] {
         rows.flatMap { row in
             row.nodes.compactMap { node -> WorktreeRow? in
@@ -1102,7 +1117,7 @@ final class CleanupModel: ObservableObject {
                     var checked = row
                     if !idle {
                         checked.node = WorktreeInventory.assumeBusy(row.node)
-                    } else if row.verdict == .cleanMerged {
+                    } else if row.canDelete {
                         sizeReady[row.id]?.wait()
                         if !ctx.isCancelled() { checked = row.pinInventory(isCancelled: ctx.isCancelled) }
                     }
@@ -1385,6 +1400,7 @@ struct CleanupReview {
         var denied = false
         var updating = false
         var largeFileSearch: LargeFileSearch? = nil
+        var largeFiles: [CleanupLargeFiles.File] = []
 
         var sizeText: String? {
             bytes.map {
@@ -1406,6 +1422,10 @@ struct CleanupReview {
                 workspace.open(folder)
                 return
             }
+            if place == .largeFiles, !largeFiles.isEmpty {
+                workspace.activateFileViewerSelecting(largeFiles.map(\.url))
+                return
+            }
             let query = place == .largeFiles ? CleanupReview.largeFilesQuery : #"kMDItemFSName == "*""#
             if let search = CleanupReview.savedSearch(query: query, scope: folder, title: place.title) {
                 workspace.open(search)
@@ -1415,7 +1435,7 @@ struct CleanupReview {
         }
     }
 
-    static let largeFilesQuery = #"kMDItemFSSize > 1000000000 && kMDItemContentTypeTree != "public.folder" && kMDItemFSInvisible == 0"#
+    static let largeFilesQuery = CleanupLargeFiles.query
 
     var cards: [Card] = []
     var photos: Int64?
@@ -1469,7 +1489,12 @@ struct CleanupReview {
 
     private static func measure(_ place: Place, home: URL, token: ModuleCancellation) -> Card {
         if place == .largeFiles {
-            return largeFileCard(CleanupTiming.measure("Spotlight") { queryLargeFiles(home: home) })
+            let files = CleanupTiming.measure("large files") {
+                CleanupLargeFiles.scan(home: home, isCancelled: { token.isCancelled })
+            }
+            var card = largeFileCard(files.isEmpty ? .empty : .matches)
+            card.largeFiles = files
+            return card
         }
         let path = place.url(home: home).path
         guard let size = CleanupTiming.measure("review " + place.rawValue, { allocatedSize(path, token: token) }) else {
@@ -1531,14 +1556,6 @@ struct CleanupReview {
 
     static func largeFileCard(_ result: LargeFileSearch) -> Card {
         Card(place: .largeFiles, bytes: result == .empty ? 0 : nil, largeFileSearch: result)
-    }
-
-    private static func queryLargeFiles(home: URL) -> LargeFileSearch {
-        guard let query = MDQueryCreate(nil, largeFilesQuery as CFString, nil, nil) else { return .failed }
-        MDQuerySetSearchScope(query, [home.path] as CFArray, 0)
-        MDQuerySetMaxCount(query, 1)
-        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return .failed }
-        return MDQueryGetResultCount(query) > 0 ? .matches : .empty
     }
 
     static func searchPropertyList(query: String, scope: URL) -> [String: Any] {

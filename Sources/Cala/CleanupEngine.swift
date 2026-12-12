@@ -155,11 +155,10 @@ final class CleanupEngine {
         var actionableRoots = ctx.claimed
         var canonicalPaths: [String: String] = [:]
 
-        for category in CleanupSourceID.allCases where category != .worktrees {
+        for category in CleanupSourceID.allCases where category != .worktrees && category != .appCaches {
             guard !context.isCancelled(), cache.isCurrent(pass) else { return }
             let matches = sources.filter { $0.id == category }
-            // AppCacheSource owns both categories. Take browsers at their earlier place in the
-            // order, then discover the aggregate app row with the full set of earlier claims.
+            // A legacy combined source may still supply browsers. Never publish generic app caches.
             let candidates: [CleanupSource]
             if category == .browsers, matches.isEmpty {
                 candidates = sources.filter { $0.id == .appCaches }
@@ -171,7 +170,7 @@ final class CleanupEngine {
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
                 var added = source.discover(context).filter { row in
                     if category == .browsers && source.id == .appCaches && row.source != .browsers { return false }
-                    if category == .appCaches && row.source == .browsers { return false }
+                    if row.source == .appCaches { return false }
                     return rowIDs.insert(row.id).inserted
                 }
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
@@ -389,7 +388,9 @@ final class CleanupEngine {
         let rank = priority[row.source]!
         if case .moveToTrash = row.operation { return (5, rank) }
         if row.source == .xcode { return (4, rank) }
-        if row.source == .docker { return (3, rank) }
+        // Removing a stopped container can make additional volumes and images unused.
+        // Keep them outside the current prune by handling containers last.
+        if row.source == .docker { return (3, row.id == "docker:containers" ? 1 : 0) }
         switch row.operation {
         case .projectRegenerable: return (0, rank)
         case .emptyContents, .removeItems: return (1, rank)

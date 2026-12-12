@@ -1940,7 +1940,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(try sb.git(["stash", "list"]), "")
     }
 
-    func testSnapshotSkipsHugeUntrackedFile() throws {
+    func testSnapshotIncludesHugeUntrackedFile() throws {
         let sb = try WTSandbox()
         let wt = sb.base + "/large"
         try sb.addWorktree(wt, branch: "large")
@@ -1949,10 +1949,10 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(truncate(wt + "/" + huge, CleanupLimits.snapshotMaxFile + 1), 0)
         try sb.write("new1-small.data", "keep", in: wt)
         let node = WorktreeNode(path: wt, branch: "large", head: try sb.head(in: wt), locked: false, detached: false)
-        XCTAssertEqual(try WorktreeCleanupCore.snapshot(node), [huge])
+        XCTAssertEqual(try WorktreeCleanupCore.snapshot(node), [])
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
         XCTAssertEqual(try sb.git(["show", ref + ":new1-small.data"]), "keep")
-        XCTAssertNotEqual(wtRun("/usr/bin/git", ["cat-file", "-e", ref + ":" + huge], cwd: sb.repo).status, 0)
+        XCTAssertEqual(try sb.git(["cat-file", "-s", ref + ":" + huge]), String(CleanupLimits.snapshotMaxFile + 1))
         XCTAssertEqual(WorktreeCleanupCore.fileSize(wt + "/" + huge), CleanupLimits.snapshotMaxFile + 1)
     }
 
@@ -2038,7 +2038,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertNotNil(WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo + "/.work-copies/child").error)
     }
 
-    func testTrashClassifierRequiresCleanMarkersAndRejectsNestedGit() throws {
+    func testTrashClassifierChecksCleanMarkersAndRejectsNestedGit() throws {
         let sb = try WTSandbox()
         try sb.write(".gitignore", "node_modules/\napps/*/.next/\n/target/\n/.venv/\n/build/\n/vendor/bundle/\n")
         try sb.write("package.json", "{}\n")
@@ -2069,7 +2069,9 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(folders(), [".venv", "apps/client/.next", "node_modules", "target", "vendor/bundle"])
         try sb.git(["update-index", "--assume-unchanged", "package-lock.json"])
         try sb.write("package-lock.json", "{\"local\":true}\n")
-        XCTAssertEqual(folders(), [".venv", "apps/client/.next", "target", "vendor/bundle"])
+        XCTAssertEqual(folders(), [".venv", "apps/client/.next", "node_modules", "target", "vendor/bundle"])
+        XCTAssertFalse(try XCTUnwrap(WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false })
+            .first { $0.kind == "node_modules" }).verifiedLock)
         XCTAssertTrue(WorktreeCleanupCore.scanMainProject(repoRoot: sb.repo).regenerable.isEmpty)
     }
 
@@ -2083,7 +2085,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertTrue(WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false }).isEmpty)
     }
 
-    func testTrashClassifierRequiresLockInHeadIndexAndDisk() throws {
+    func testRecommendationRequiresLockInHeadIndexAndDisk() throws {
         let sb = try WTSandbox()
         try sb.write("package.json", "{}\n")
         try sb.commit("unlocked manifest")
@@ -2091,16 +2093,16 @@ extension WorktreeCleanupCoreTests {
         func folders() -> [WorktreeRegenerableDir] {
             WorktreeCleanupCore.regenerableDirs(wt: sb.repo, isCancelled: { false })
         }
-        XCTAssertTrue(folders().isEmpty)
+        XCTAssertFalse(try XCTUnwrap(folders().first).verifiedLock)
         try sb.write("package-lock.json", "{}\n")
         try sb.git(["add", "package-lock.json"])
-        XCTAssertTrue(folders().isEmpty)
+        XCTAssertFalse(try XCTUnwrap(folders().first).verifiedLock)
         try sb.commit("save lock")
-        XCTAssertEqual(folders().count, 1)
+        XCTAssertTrue(try XCTUnwrap(folders().first).verifiedLock)
         try sb.git(["rm", "package-lock.json"])
-        XCTAssertTrue(folders().isEmpty)
+        XCTAssertFalse(try XCTUnwrap(folders().first).verifiedLock)
         try sb.git(["restore", "--source=HEAD", "--staged", "--worktree", "package-lock.json"])
-        XCTAssertEqual(folders().count, 1)
+        XCTAssertTrue(try XCTUnwrap(folders().first).verifiedLock)
     }
 
     func testMainEmptyRefusesChangedAndBusyAndPreservesCode() throws {

@@ -235,7 +235,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(parent.node.verdict, .cleanMerged)
         XCTAssertEqual(parent.verdict, .unique, "an inner worktree with unique changes makes the group unique")
         XCTAssertEqual(locked.cleanupState, "En uso ahora")
-        XCTAssertEqual(parent.cleanupState, "Cambios sin guardar")
+        XCTAssertNotNil(parent.blockedReason)
         let model = CleanupModel()
         model.worktrees = inventory.rows
         model.setAction(parent.id, .delete)
@@ -364,7 +364,7 @@ final class CleanupTests: XCTestCase {
         return WorktreeRow(repoRoot: "/x/repo", mainBranch: "main", node: n, deleteBytes: 1024, emptyBytes: emptyBytes)
     }
 
-    func testFix14CleanBranchNotInMainNorRemoteSaysItIsKept() throws {
+    func testCleanBranchWithoutLocalDefaultRequiresReview() throws {
         let sb = try WTSandbox()
         try sb.git(["branch", "-m", "main", "develop"])
         let wt = sb.base + "/dev"
@@ -372,8 +372,9 @@ final class CleanupTests: XCTestCase {
         let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
         let node = try XCTUnwrap(WTCases.find(scan, wt))
         let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: scan.mainBranch, node: node)
-        XCTAssertFalse(copy.finishedForCleanup)
-        XCTAssertEqual(copy.cleanupState, "Cambios sin guardar")
+        XCTAssertTrue(copy.finishedForCleanup)
+        XCTAssertFalse(copy.preselectedForCleanup(now: .distantFuture))
+        XCTAssertEqual(copy.cleanupState, "Sin integrar en main")
     }
 
     func testRepoErrorBecomesItsOwnRowAndCoreMessagesAreTranslated() {
@@ -499,7 +500,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(lines.count, 2)
     }
 
-    func testPrecheckRequiresRegisteredAgentWorktreeMergedInLocalMain() throws {
+    func testPrecheckIncludesRegisteredSiblingWorktreeMergedInLocalMain() throws {
         let sb = try WTSandbox()
         let managed = sb.repo + "/.claude/worktrees"
         let agent = managed + "/finished"
@@ -511,16 +512,73 @@ final class CleanupTests: XCTestCase {
         inventory.add(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []), busyKnown: true)
         let fixture = try CacheSourceFixture()
         let rows = inventory.agentCopies(codexHome: fixture.home, context: fixture.context())
-        XCTAssertEqual(rows.map(\.id), [agent])
-        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(Set(rows.map(\.id)), [agent, manual])
+        XCTAssertFalse(rows.contains { $0.id == sb.repo })
+        let row = try XCTUnwrap(rows.first { $0.id == agent })
         let date = try XCTUnwrap(row.lastActivity)
         XCTAssertTrue(row.node.inMain)
         XCTAssertNotEqual(row.node.onRemote, true)
-        XCTAssertEqual(row.cleanupState, "Terminado")
+        XCTAssertEqual(row.cleanupState, "Usado hace poco")
         XCTAssertFalse(row.preselectedForCleanup(now: date + 86_399))
-        XCTAssertTrue(row.preselectedForCleanup(now: date + 86_400))
+        XCTAssertFalse(row.preselectedForCleanup(now: date + 86_400))
+        XCTAssertTrue(row.preselectedForCleanup(now: date + 86_401))
         let manualRow = try XCTUnwrap(inventory.rows.first { $0.id == manual })
         XCTAssertFalse(manualRow.preselectedForCleanup(now: .distantFuture))
+    }
+
+    func testWindowPinsIgnoredOnlyUnmergedAndDirtySiblingCopies() throws {
+        let sb = try WTSandbox()
+        let clean = sb.base + "/clean", pending = sb.base + "/pending", dirty = sb.base + "/dirty"
+        for path in [clean, pending, dirty] { try sb.addWorktree(path, branch: (path as NSString).lastPathComponent) }
+        try sb.write(".env.local", "private", in: clean)
+        try sb.write("draft", "pending", in: pending)
+        try sb.commit("unmerged", in: pending)
+        try sb.git(["update-ref", "refs/remotes/origin/main", "pending"])
+        try sb.write("draft", "new", in: dirty)
+        try sb.write(".env.local", "ignored", in: dirty)
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        let log = URL(fileURLWithPath: sb.base + "/trash.json")
+        let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                         logURL: log, readOnly: true)
+        XCTAssertEqual(Set(scan.rows.map(\.id)), [clean, pending, dirty])
+        XCTAssertTrue(scan.rows.allSatisfy { $0.finishedForCleanup && $0.node.trashInventory != nil })
+        let safe = try XCTUnwrap(scan.rows.first { $0.id == clean })
+        XCTAssertEqual(safe.verdict, .cleanMerged)
+        XCTAssertTrue(safe.preselectedForCleanup(now: .distantFuture))
+        let review = try XCTUnwrap(scan.rows.first { $0.id == pending })
+        XCTAssertEqual(review.warning, "Sin integrar en main")
+        XCTAssertFalse(review.preselectedForCleanup(now: .distantFuture))
+        let copy = try XCTUnwrap(scan.rows.first { $0.id == dirty })
+        XCTAssertEqual(copy.warning, "Cambios sin guardar")
+        let moved = sb.base + "/trash-copy"
+        let result = WorktreeRemoval.run(.init(trash: [copy]), usage: { _ in [] }, trash: {
+            try FileManager.default.moveItem(atPath: $0, toPath: moved)
+            return moved
+        }, trashLog: log, finishedOnly: true)
+        XCTAssertTrue(result.problems.isEmpty, result.problems.joined())
+        XCTAssertEqual(try String(contentsOfFile: moved + "/.env.local"), "ignored")
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":draft"]), "new")
+    }
+
+    func testLargeFileFallbackFindsAllVisibleFilesAtDecimalThreshold() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let home = URL(fileURLWithPath: fixture.home)
+        for name in ["one", "Downloads/two", "small", "Library/secret", ".hidden/large", "Example.app/large", "cloud.icloud"] {
+            try fixture.write(Data(), at: name)
+            let size: Int64 = name == "small" ? 999_999_999 : 1_000_000_000
+            XCTAssertEqual(truncate(fixture.home + "/" + name, size), 0)
+        }
+        try FileManager.default.createSymbolicLink(atPath: fixture.home + "/alias", withDestinationPath: fixture.home + "/one")
+        let results = CleanupLargeFiles.fallback(home: home, isCancelled: { false })
+        XCTAssertEqual(Set(results.map { $0.url.lastPathComponent }), ["one", "two"])
+        XCTAssertTrue(results.allSatisfy { $0.bytes == 1_000_000_000 })
+        XCTAssertTrue(CleanupLargeFiles.fallback(home: home, entryLimit: 0, isCancelled: { false }).isEmpty)
+        XCTAssertTrue(CleanupLargeFiles.fallback(home: home, seconds: 0, isCancelled: { false }).isEmpty)
+        XCTAssertTrue(CleanupLargeFiles.fallback(home: home, isCancelled: { true }).isEmpty)
     }
 
     func testChoicesFollowIdentityAndResetOnNewWindow() throws {
@@ -643,7 +701,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.worktreePlan.isEmpty, "a name and verdict do not replace verified filesystem identity")
         XCTAssertTrue(WorktreeRow.isAgentCopy("/project/.claude/worktrees/task", repo: "/project", codexHome: "/codex"))
         XCTAssertTrue(WorktreeRow.isAgentCopy("/codex/worktrees/123/project", repo: "/project", codexHome: "/codex"))
-        XCTAssertFalse(WorktreeRow.isAgentCopy("/project/worktrees/task", repo: "/project", codexHome: "/codex"))
+        XCTAssertTrue(WorktreeRow.isAgentCopy("/project/worktrees/task", repo: "/project", codexHome: "/codex"))
+        XCTAssertFalse(WorktreeRow.isAgentCopy("/project", repo: "/project", codexHome: "/codex"))
     }
 
     func testBusyCheckIsScopedToEachResource() throws {

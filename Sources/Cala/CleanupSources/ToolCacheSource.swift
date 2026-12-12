@@ -23,7 +23,7 @@ struct ToolCacheSource: CleanupSource {
         guard !ctx.isCancelled() else { return [] }
         var claimed = ctx.claimed
         return checkBusyPaths(in: results.orderedRows().map { validated($0, ctx) }, ctx).filter { row in
-            guard row.isSelectable,
+            guard row.isSelectable || (row.id == Cache.npm.rowID && row.blockedReason != nil),
                   !row.measureRoots.contains(where: { CacheSourceSupport.overlaps($0, any: claimed) }) else { return false }
             claimed += row.measureRoots
             return true
@@ -32,7 +32,21 @@ struct ToolCacheSource: CleanupSource {
 
     private func validated(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
         guard let cache = Cache(rowID: row.id) else { return row }
-        return CacheSourceSupport.validated(row, layout: cache.rawValue, ctx: ctx)
+        var offer = CacheSourceSupport.validated(row, layout: cache.rawValue, ctx: ctx)
+        if cache == .npm && offer.operation == .none {
+            offer.blockedReason = tx("Some npm files cannot be verified or belong to another user.",
+                                     "Algunos archivos de npm no se pueden verificar o pertenecen a otro usuario.")
+        }
+        if cache == .pnpm, let root = offer.paths.first,
+           offer.identities[root + "/links"] != nil || offer.identities[root + "/projects"] != nil {
+            // A global virtual store can be the live target of node_modules symlinks.
+            // Only pnpm may prune it, and only after an explicit review.
+            offer.safety = .review
+            offer.autoMarkable = false
+            offer.warning = tx("Projects may link to this shared store. Pruning it can break them until you reinstall dependencies.",
+                               "Hay proyectos que pueden usar enlaces a este almacén compartido. Si lo limpias, podrían dejar de funcionar hasta que reinstales sus dependencias.")
+        }
+        return offer
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -67,6 +81,14 @@ struct ToolCacheSource: CleanupSource {
 
         for command in commands {
             guard !ctx.isCancelled() else { return .init(rowID: row.id, done: false) }
+            if cache == .pnpm, let root = row.paths.first {
+                for name in ["links", "projects"] {
+                    let path = root + "/" + name
+                    guard CleanupFS.Identity.read(path) == row.identities[path] else {
+                        return .init(rowID: row.id, done: false, problems: [tx("The store changed. Scan again.", "El almacén cambió. Vuelve a analizar.")])
+                    }
+                }
+            }
             let output = run(command, ctx)
             if !Self.succeeded(output) {
                 let error = output.timedOut ? tx("The operation timed out.", "Se agotó el tiempo de espera.")
@@ -141,7 +163,7 @@ struct ToolCacheSource: CleanupSource {
         guard !ctx.isCancelled() else { return [] }
         switch tool {
         case .npm: return npmRows(ctx)
-        case .pnpm: return queriedRow(.pnpm, query: ["store", "path"], ctx)
+        case .pnpm: return pnpmRows(ctx)
         case .yarn: return yarnRows(ctx)
         case .bun: return queriedRow(.bun, query: ["pm", "cache"], ctx)
         case .pip: return pipRows(ctx)
@@ -159,10 +181,6 @@ struct ToolCacheSource: CleanupSource {
     ) -> [CleanupRow] {
         guard let tool = executable(cache.rawValue, ctx), let root = queriedRoot(tool, arguments, ctx) else { return [] }
         switch cache {
-        case .pnpm:
-            // prune also evicts registry metadata and dlx entries from cache-dir. Use the private, empty cwd.
-            let arguments = ["store", "prune", "--config.cache-dir=."] + Self.pnpmStoreOption(root.path)
-            return [commandRow(cache, root, tool, arguments, timeout: 600)]
         case .uv:
             return [commandRow(cache, root, tool, ["cache", "prune", "--cache-dir", root.path], timeout: 300)]
         case .bun:
@@ -171,6 +189,26 @@ struct ToolCacheSource: CleanupSource {
         default:
             return []
         }
+    }
+
+    private func pnpmRows(_ ctx: CleanupContext) -> [CleanupRow] {
+        guard let tool = executable("pnpm", ctx), let output = query(tool, ["store", "path"], ctx) else { return [] }
+        let reported = Self.pathOutput(output.stdout)
+        var store = root(reported, ctx)
+        // A private temporary cwd can make pnpm report a missing per-volume store.
+        // Ask the CLI to resolve its normal macOS base, and verify that exact path again before prune.
+        if store == nil, reported.contains("/.pnpm-store/"), !WorktreeCleanupCore.pathExists(reported) {
+            let base = ctx.home + "/Library/pnpm/store"
+            guard CacheSourceSupport.isRealDirectory(base),
+                  let candidate = queriedRoot(tool, ["store", "path", "--store-dir", base], ctx),
+                  (candidate.path as NSString).deletingLastPathComponent == base,
+                  CacheSourceSupport.isRealDirectory(candidate.path + "/files") else { return [] }
+            store = candidate
+        }
+        guard let store else { return [] }
+        // Keep registry metadata and dlx cleanup scoped to the private, empty cwd.
+        let arguments = ["store", "prune", "--config.cache-dir=."] + Self.pnpmStoreOption(store.path)
+        return [commandRow(.pnpm, store, tool, arguments, timeout: 600)]
     }
 
     private static func pnpmStoreOption(_ path: String) -> [String] {

@@ -110,6 +110,23 @@ final class ProjectDiscoveryTests: XCTestCase {
         XCTAssertEqual(results, [claude: [.claudeHistory], codex: [.codexHistory]])
     }
 
+    func testAllRolloutsIncludingOldAndCompressedProjectsAreConsidered() throws {
+        let old = try repo("old"), recent = try repo("recent"), compressed = try repo("compressed")
+        let folder = ".codex/sessions/2030/01/01/"
+        for i in 0...301 {
+            let name = folder + "rollout-" + String(i) + ".jsonl"
+            try fixture.json(["type": "session_meta", "payload": ["cwd": i == 0 ? old : recent]], at: name)
+            try fixture.date(name, fixture.now + Double(i))
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["cwd": compressed]]) + Data([10])
+        let header = body.count << 3 | 1
+        let frame = Data([0x28, 0xb5, 0x2f, 0xfd, 0, 0x38, UInt8(truncatingIfNeeded: header), UInt8(header >> 8), 0]) + body
+        try fixture.write(frame, at: ".codex/archived_sessions/rollout-older.jsonl.zst")
+        let found = discover()
+        XCTAssertEqual(Set(found.map(\.repoRoot)), [old, recent, compressed])
+        XCTAssertEqual(found.first { $0.repoRoot == recent }?.lastOpened, fixture.now + 301)
+    }
+
     func testTruncatedJsonlSafe() throws {
         let project = try repo("project")
         let prefix = "{\"padding\":\"" + String(repeating: "x", count: 65_536)

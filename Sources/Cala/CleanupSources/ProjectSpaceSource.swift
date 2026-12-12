@@ -1,23 +1,20 @@
 import Foundation
 
-/// Offers one reversible cleanup action per project with verified dependency folders.
+/// Keep verified and unverified folders separate so a missing lock cannot preselect a sibling.
 struct ProjectSpaceSource: CleanupSource {
     let id: CleanupSourceID = .projects
     var afterTrashMove: ((String) -> Void)? = nil
-
-    private static let quietPeriod: TimeInterval = 30 * 86_400
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard !ctx.projects.isEmpty, !ctx.isCancelled() else { return [] }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let claimed = protectedPaths(ctx)
-        let rows = parallelMap(ctx.projects, ctx.isCancelled) { project -> CleanupRow? in
+        let rows = parallelMap(ctx.projects, ctx.isCancelled) { project -> [CleanupRow]? in
             let root = project.repoRoot
             guard paths.directory(root)?.path == root, ctx.sameVolumeAsHome(root) else { return nil }
-            if let opened = project.lastOpened, !isOld(opened, now: ctx.now) { return nil }
-            guard let activity = lastActivity(project), isOld(activity, now: ctx.now) else { return nil }
+            let activity = lastActivity(project)
             let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: !ctx.deferChecks, isCancelled: ctx.isCancelled)
-            guard let lastUsed = lastDependencyActivity(dirs.map(\.path), since: activity), isOld(lastUsed, now: ctx.now) else { return nil }
+            let lastUsed = activity.flatMap { lastDependencyActivity(dirs.map(\.path), since: $0) }
             var identities: [String: CleanupFS.Identity] = [:]
             let approved = dirs.filter { dir in
                 guard eligible(dir.path, in: root, paths: paths, claimed: claimed, ctx: ctx),
@@ -29,21 +26,36 @@ struct ProjectSpaceSource: CleanupSource {
                 identities[dir.path] = identity
                 return true
             }
-            let roots = approved.map(\.path)
-            guard !roots.isEmpty, !ctx.isCancelled() else { return nil }
+            guard !approved.isEmpty, !ctx.isCancelled() else { return nil }
             let title = URL(fileURLWithPath: root).lastPathComponent
-            var row = CleanupRow(id: "projects:" + root, source: .projects, title: title,
-                                 detail: tx("These downloads can be restored from the Trash.", "Puedes recuperar estas descargas de la Papelera."),
-                                 paths: roots, measureRoots: roots, safety: .safe, recognized: true, autoMarkable: false,
-                                 projectName: title, lastUsed: lastUsed, operation: .moveToTrash(roots),
-                                 revealPath: root, identities: identities, dependencyFolders: approved)
-            if !ctx.deferChecks {
-                row.estimate = CacheSourceSupport.measure(row, ctx)
-                guard (row.estimate?.bytes ?? 0) > 0 else { return nil }
+            let idle = lastUsed.map { isOld($0, now: ctx.now) } ?? false
+            return [true, false].compactMap { verified -> CleanupRow? in
+                let folders = approved.filter { $0.verifiedLock == verified }
+                guard !folders.isEmpty else { return nil }
+                let roots = folders.map(\.path)
+                let recommend = verified && idle
+                let warning: String? = !verified || lastUsed == nil
+                    ? tx("Could not verify the lockfile or project activity.", "No se pudo verificar el archivo de bloqueo o la actividad del proyecto.")
+                    : idle ? nil : tx("Recently used", "Usado hace poco")
+                let names = roots.compactMap { WorktreeCleanupCore.relative($0, to: root) }.joined(separator: ", ")
+                var row = CleanupRow(id: Self.rowID(root, verified: verified), source: .projects, title: title,
+                                     detail: names, warning: warning, paths: roots, measureRoots: roots,
+                                     safety: recommend ? .safe : .review, recognized: true, autoMarkable: recommend,
+                                     projectName: title, lastUsed: lastUsed, operation: .moveToTrash(roots),
+                                     revealPath: root, identities: identities.filter { roots.contains($0.key) },
+                                     dependencyFolders: folders)
+                if !ctx.deferChecks {
+                    row.estimate = CacheSourceSupport.measure(row, ctx)
+                    guard (row.estimate?.bytes ?? 0) > 0 else { return nil }
+                }
+                return row
             }
-            return row
         }
-        return ctx.isCancelled() ? [] : rows
+        return ctx.isCancelled() ? [] : rows.flatMap { $0 }
+    }
+
+    private static func rowID(_ root: String, verified: Bool) -> String {
+        (verified ? "projects:" : "projects:review:") + root
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
@@ -79,15 +91,19 @@ struct ProjectSpaceSource: CleanupSource {
         guard !ctx.isCancelled(), row.source == .projects, row.isSelectable,
               case let .moveToTrash(planned) = row.operation, !planned.isEmpty,
               planned == row.dependencyFolders.map(\.path),
-              let root = row.revealPath, row.id == "projects:" + root,
+              let root = row.revealPath, let first = row.dependencyFolders.first,
+              row.id == Self.rowID(root, verified: first.verifiedLock),
+              row.dependencyFolders.allSatisfy({ $0.verifiedLock == first.verifiedLock }),
               ctx.sameVolumeAsHome(root), let project = ctx.refreshProjects().first(where: { $0.repoRoot == root }) else { return unavailable }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
-        guard paths.directory(root)?.path == root,
-              let activity = lastActivity(project), isOld(activity, now: ctx.now) else { return unavailable }
+        guard paths.directory(root)?.path == root else { return unavailable }
+        let activity = lastActivity(project)
         let fresh = WorktreeCleanupCore.regenerableDirs(wt: root, isCancelled: ctx.isCancelled)
-        guard !ctx.isCancelled(),
-              let lastUsed = lastDependencyActivity(fresh.map(\.path), since: activity),
-              isOld(lastUsed, now: ctx.now) else { return unavailable }
+        let lastUsed = activity.flatMap { lastDependencyActivity(fresh.map(\.path), since: $0) }
+        // Moving a verified sibling changes the parent mtime. An explicitly reviewed group
+        // still needs unchanged markers, directory identities, inventories and an idle process check.
+        guard !ctx.isCancelled(), !row.autoMarkable || (first.verifiedLock && lastUsed == row.lastUsed
+            && lastUsed.map({ isOld($0, now: ctx.now) }) == true) else { return unavailable }
 
         let claimed = protectedPaths(ctx)
         var problems: [String] = []
@@ -136,7 +152,7 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     private func isOld(_ date: Date, now: Date) -> Bool {
-        now.timeIntervalSince(date) > Self.quietPeriod
+        now.timeIntervalSince(date) > CleanupLimits.projectQuiet
     }
 
     /// The generic Trash action excludes Git checkouts. Here the project scan verifies the specific

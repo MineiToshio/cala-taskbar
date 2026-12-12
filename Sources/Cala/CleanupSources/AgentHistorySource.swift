@@ -13,8 +13,6 @@ enum AgentConversationFilter: String, CaseIterable {
         }
     }
 
-    fileprivate var rowID: String { "agentHistory:" + rawValue }
-
     fileprivate func includes(_ item: HistoryItem, now: Date) -> Bool {
         switch self {
         case .olderThan30Days: return now.timeIntervalSince(item.activity) > 30 * 86400
@@ -82,24 +80,30 @@ struct AgentHistorySource: CleanupSource {
         let store = HistoryStore(ctx)
         let items = store.discover()
         guard !ctx.isCancelled() else { return [] }
-        return AgentConversationFilter.allCases.map { filter in
-            let selected = items.filter { filter.includes($0, now: ctx.now) }.map(\.row)
-            let paths = selected.flatMap(\.paths)
-            let commands = selected.flatMap { item -> [ToolCommand] in
-                if case let .commands(commands) = item.operation { return commands }
-                return []
+        return AgentConversationFilter.allCases.flatMap { filter in
+            [false, true].map { codex -> CleanupRow in
+                let selected = items.filter { item in
+                    guard filter.includes(item, now: ctx.now) else { return false }
+                    if case .commands = item.row.operation { return codex }
+                    return !codex
+                }.map(\.row)
+                let paths = selected.flatMap(\.paths)
+                let commands = selected.flatMap { item -> [ToolCommand] in
+                    if case let .commands(commands) = item.operation { return commands }
+                    return []
+                }
+                let bytes = selected.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
+                let permanent = tx("Deleted permanently", "Se borran para siempre")
+                return CleanupRow(id: "agentHistory:" + (codex ? "codex:" : "claude:") + filter.rawValue,
+                                  source: id, title: codex ? "Codex" : "Claude Code",
+                                  detail: codex ? permanent : tx("Moved to Trash", "Van a la Papelera"),
+                                  warning: codex ? permanent : nil, paths: paths,
+                                  safety: selected.isEmpty ? .showOnly : (codex ? .review : .safe),
+                                  recognized: true, autoMarkable: false, conversationFilter: filter,
+                                  estimate: .init(bytes: bytes, kind: .exact),
+                                  operation: selected.isEmpty ? .none : codex ? .commands(commands) : .moveToTrash(paths),
+                                  conversationItems: selected)
             }
-            let bytes = selected.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
-            // Each filter is an alternative view of the same inventory. Supply its exact
-            // allocated size directly so the engine does not reserve overlapping measureRoots.
-            return CleanupRow(id: filter.rowID, source: id, title: filter.title,
-                              detail: tx("Open conversations and agent memory are kept.",
-                                         "Las abiertas y la memoria de los agentes no se tocan."),
-                              paths: paths, safety: selected.isEmpty ? .showOnly : .review,
-                              recognized: true, autoMarkable: false, conversationFilter: filter,
-                              estimate: .init(bytes: bytes, kind: .exact),
-                              operation: selected.isEmpty ? .none : commands.isEmpty ? .moveToTrash(paths) : .commands(commands),
-                              conversationItems: selected)
         }
     }
 
@@ -109,7 +113,13 @@ struct AgentHistorySource: CleanupSource {
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
         guard let filter = row.conversationFilter, let approved = row.conversationItems,
-              !approved.isEmpty else { return .init(rowID: row.id, done: false) }
+              !approved.isEmpty, approved.allSatisfy({ item in
+                  switch item.operation {
+                  case .commands: return row.id == "agentHistory:codex:" + filter.rawValue
+                  case .moveToTrash: return row.id == "agentHistory:claude:" + filter.rawValue
+                  default: return false
+                  }
+              }) else { return .init(rowID: row.id, done: false) }
         let store = HistoryStore(ctx)
         var skipped = 0
         var failed = 0
@@ -640,11 +650,15 @@ private final class HistoryStore {
                 UNION
                 SELECT family.root, edges.child FROM family JOIN edges ON edges.parent=family.member
             ),
-            paths(path, copies) AS (SELECT rollout_path, count(*) FROM threads GROUP BY rollout_path)
+            normalized(id, path) AS (
+                SELECT id, CASE WHEN substr(rollout_path, -10) = '.jsonl.zst'
+                    THEN substr(rollout_path, 1, length(rollout_path)-4) ELSE rollout_path END FROM threads
+            ),
+            paths(path, copies) AS (SELECT path, count(*) FROM normalized GROUP BY path)
             SELECT family.root AS root_id, family.member AS id, \(activity) AS updated_at,
                 \(archive) AS archived, t.rollout_path,
                 coalesce(paths.copies, 0) AS path_count
-            FROM family LEFT JOIN threads t ON t.id=family.member LEFT JOIN paths ON paths.path=t.rollout_path
+            FROM family LEFT JOIN threads t ON t.id=family.member LEFT JOIN normalized n ON n.id=t.id LEFT JOIN paths ON paths.path=n.path
             """
         guard let output = query(sql, json: true) else { return nil }
         if output.isEmpty { return [:] }
@@ -673,8 +687,10 @@ private final class HistoryStore {
         var identities: [String: CleanupFS.Identity] = [:]
         var allocated: [String: Int64] = [:]
         for thread in threads {
-            let path = thread.rollout_path
-            guard thread.root_id == id, thread.path_count == 1, files[thread.id] == [path],
+            let indexed = thread.rollout_path
+            guard thread.root_id == id, thread.path_count == 1,
+                  let matches = files[thread.id], matches.count == 1, let path = matches.first,
+                  path == indexed || (indexed.hasSuffix(".jsonl") && path == indexed + ".zst"),
                   identities[path] == nil, !activeIDs.contains(thread.id),
                   thread.updated_at.isFinite, thread.updated_at > 0, let info = eligibleFile(path), info.st_nlink == 1,
                   let transcript = transcriptActivity(path, codexID: thread.id),
@@ -690,7 +706,7 @@ private final class HistoryStore {
                   var info = stat()
                   return lstat(path, &info) == 0 && info.st_nlink == 1 && CleanupFS.Identity(info) == identity
               }) else { return nil }
-        let path = root.rollout_path
+        guard let path = files[id]?.first else { return nil }
         let roots = [path] + allocated.keys.filter { $0 != path }.sorted()
         let command = ToolCommand(executable: tool, arguments: ["delete", "--force", id], timeout: 30)
         var history = item(id, roots: roots, activity: activity,

@@ -28,12 +28,12 @@ enum CleanupFS {
 
     /// Inspect the offered entries through directory descriptors. Any incomplete listing
     /// makes the entire root informational, including when a mount or checkout is encountered.
-    static func cacheInventory(_ path: String, _ ctx: CleanupContext,
+    static func cacheInventory(_ path: String, _ ctx: CleanupContext, excluding: ((String) -> Void)? = nil,
                                accepts: (String, Identity) -> Bool) -> [String: Identity]? {
-        CleanupTiming.measure("inventory pinning") { readCacheInventory(path, ctx, accepts: accepts) }
+        CleanupTiming.measure("inventory pinning") { readCacheInventory(path, ctx, excluding: excluding, accepts: accepts) }
     }
 
-    private static func readCacheInventory(_ path: String, _ ctx: CleanupContext,
+    private static func readCacheInventory(_ path: String, _ ctx: CleanupContext, excluding: ((String) -> Void)?,
                                            accepts: (String, Identity) -> Bool) -> [String: Identity]? {
         guard allowedPath(path, home: ctx.home) != nil, ctx.sameVolumeAsHome(path) else { return nil }
         let fd = openDirectory(path)
@@ -55,9 +55,14 @@ enum CleanupFS {
                 }) else { return false }
                 if name == "." || name == ".." { continue }
                 let relative = parent.isEmpty ? name : parent + "/" + name
-                guard !protectedCacheName(name), let entry = entry(at: fd, name: name),
-                      entry.st_dev == info.st_dev, entry.st_uid == getuid(),
-                      accepts(relative, Identity(entry)) else { return false }
+                guard pathKey(name) != ".git", let entry = entry(at: fd, name: name),
+                      entry.st_dev == info.st_dev else { return false }
+                guard !protectedCacheName(name), entry.st_uid == getuid(),
+                      accepts(relative, Identity(entry)) else {
+                    guard let excluding else { return false }
+                    excluding(path + "/" + relative)
+                    continue
+                }
                 result[path + "/" + relative] = Identity(entry)
                 if entry.st_mode & S_IFMT == S_IFDIR {
                     let child = openat(fd, name, directoryFlags)

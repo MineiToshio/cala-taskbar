@@ -48,7 +48,7 @@ final class DockerCleanupSourceTests: XCTestCase {
         let fixture = try docker()
         let socket = fixture.home.path + "/.docker/run/docker.sock"
         let query = ["-nP", "-Fpuftn", "--", socket]
-        let approved = try XCTUnwrap(source.discover(fixture.context()).first { $0.id == "docker:build-cache" })
+        let approved = try XCTUnwrap(source.discover(fixture.context()).first { $0.id == "docker:buildCache" })
         XCTAssertTrue(approved.isSelectable)
         var forwarded = source
         forwarded.socketListener = { _, _ in "/usr/bin/ssh" }
@@ -91,7 +91,7 @@ final class DockerCleanupSourceTests: XCTestCase {
 
     func testDfParsing() {
         XCTAssertEqual(DockerCleanupSource.parseDF(usage), [
-            "Images": 1_250_000_000, "Build Cache": 600_500_000, "Local Volumes": 10_500_000_000
+            "Images": 1_250_000_000, "Build Cache": 600_500_000, "Local Volumes": 9_000_000_000, "Containers": 850_000_000
         ])
         XCTAssertTrue(DockerCleanupSource.parseDF(usage + "\n{truncated").isEmpty)
     }
@@ -109,35 +109,62 @@ final class DockerCleanupSourceTests: XCTestCase {
         }
     }
 
-    func testVolumesNeverInAnyCommand() throws {
+    func testBuildCacheNeverPrunesVolumesOrContainers() throws {
         let fixture = try docker()
         let ctx = fixture.context()
         let rows = source.discover(ctx)
-        let cache = try XCTUnwrap(rows.first)
-        XCTAssertEqual(rows.map(\.id), ["docker:build-cache"])
-        fixture.runner.outputs[["builder", "prune", "-f"]] = .success("Total reclaimed space: 12.5MB\n")
+        let cache = try XCTUnwrap(rows.first { $0.id == "docker:buildCache" })
+        XCTAssertEqual(rows.map(\.id), ["docker:containers", "docker:images", "docker:buildCache", "docker:volumes"])
+        fixture.runner.outputs[["builder", "prune", "-a", "-f"]] = .success("Total reclaimed space: 12.5MB\n")
         let result = source.perform(cache, ctx)
         XCTAssertTrue(result.done)
         XCTAssertEqual(result.freedBytes, 12_500_000)
 
         // Only the documented read-only accounting query may use the system namespace.
         let mutations = fixture.runner.calls.filter { $0.executable != "/usr/sbin/lsof" }.map(\.arguments).filter { ![inspect, info, df].contains($0) }
-        XCTAssertEqual(mutations, [["builder", "prune", "-f"]])
+        XCTAssertEqual(mutations, [["builder", "prune", "-a", "-f"]])
         XCTAssertTrue(mutations.flatMap { $0 }.allSatisfy { !$0.contains("volume") && !$0.contains("container") && !$0.contains("system") })
         XCTAssertTrue(fixture.runner.calls.filter { $0.arguments != inspect && $0.executable != "/usr/sbin/lsof" }.allSatisfy {
             $0.extraEnvironment["DOCKER_HOST"] == "unix://" + WorktreeCleanupCore.realPath(fixture.home.path) + "/.docker/run/docker.sock"
         })
     }
 
-    func testImagesAreOmittedAndBuildCacheRequiresReview() throws {
+    func testPermanentDataRequiresReviewAndOnlyReclaimableBytesCount() throws {
         let fixture = try docker()
         let ctx = fixture.context()
         let rows = source.discover(ctx)
-        let cache = try XCTUnwrap(rows.first)
-        XCTAssertEqual(rows.map(\.id), ["docker:build-cache"])
-        XCTAssertEqual(cache.safety, .review)
-        XCTAssertFalse(cache.isRecommended)
+        let cache = try XCTUnwrap(rows.first { $0.id == "docker:buildCache" })
+        XCTAssertEqual(rows.map(\.id), ["docker:containers", "docker:images", "docker:buildCache", "docker:volumes"])
+        XCTAssertEqual(cache.safety, .safe)
+        XCTAssertTrue(cache.isRecommended)
+        XCTAssertEqual(rows.compactMap { $0.estimate?.bytes }, [850_000_000, 1_250_000_000, 600_500_000, 9_000_000_000])
+        for row in [rows[0], rows[3]] {
+            XCTAssertFalse(row.isRecommended)
+            XCTAssertNotNil(row.warning)
+            XCTAssertTrue(row.isSelectable)
+        }
         XCTAssertEqual(source.measure(cache, ctx), .init(bytes: 600_500_000, kind: .upTo))
+    }
+
+    func testLocalRuntimesWithVerifiedListenersAndSocketFallback() throws {
+        for (path, listener, guest) in [
+            (".colima/default", "/opt/homebrew/bin/limactl", #""colima" "Ubuntu""#),
+            (".orbstack/run", "/Applications/OrbStack.app/Contents/MacOS/OrbStack", #""orbstack" "OrbStack""#)
+        ] {
+            let fixture = try docker()
+            let socket = try fixture.directory(path).appendingPathComponent("docker.sock")
+            try Data().write(to: socket)
+            fixture.runner.outputs[inspect] = .failure()
+            fixture.runner.outputs[info] = .success(guest)
+            fixture.runner.outputs[["-nP", "-Fpuftn", "--", socket.path]] =
+                .success("p42\nu" + String(getuid()) + "\nf9\ntunix\nn" + socket.path + "\n")
+            var local = source
+            local.socketListener = { _, _ in listener }
+            let rows = local.discover(fixture.context())
+            XCTAssertEqual(rows.count, 4)
+            XCTAssertTrue(rows.allSatisfy { $0.identities[socket.path] != nil })
+            XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("prune") })
+        }
     }
 
     func testTimeoutsHide() throws {
@@ -152,7 +179,7 @@ final class DockerCleanupSourceTests: XCTestCase {
     func testPerformRefusesChangedSocket() throws {
         let fixture = try docker()
         let ctx = fixture.context()
-        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:build-cache" })
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:buildCache" })
         fixture.runner.outputs[inspect] = .success(#""unix:///var/run/another.sock""#)
         XCTAssertFalse(source.perform(row, ctx).done)
         XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("prune") })
@@ -168,7 +195,7 @@ final class DockerCleanupSourceTests: XCTestCase {
             inspect: .success("\"unix://" + socket.path + "\""), info: .success(#""docker-desktop" "Docker Desktop""#), df: .success(usage),
             ["-nP", "-Fpuftn", "--", socket.path]: .success("p42\nu" + String(getuid()) + "\nf9\ntunix\nn" + socket.path + "\n"),
             ["image", "prune", "-a", "-f"]: .success(""),
-            ["builder", "prune", "-f"]: .success("")
+            ["builder", "prune", "-a", "-f"]: .success("")
         ]
         return fixture
     }

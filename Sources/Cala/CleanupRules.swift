@@ -63,7 +63,8 @@ enum CleanupRules {
         let eligible = rows.filter { row in
             guard row.isRecommended, row.source != .appCaches else { return false }
             switch row.operation {
-            case .none, .moveToTrash: return false
+            case .none: return false
+            case .moveToTrash: return row.source == .projects && !row.dependencyFolders.isEmpty
             case .emptyContents, .removeItems, .commands, .projectRegenerable: return true
             }
         }

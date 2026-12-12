@@ -224,7 +224,7 @@ final class CleanupEngineTests: XCTestCase {
         wait(for: [stopped, next], timeout: 3)
     }
 
-    func testClaimedPathsDedupeAppCaches() throws {
+    func testOnlyBrowsersArePublishedFromCombinedCacheSource() throws {
         let npm = try directory("Library/Caches/npm")
         let browser = try directory("Library/Caches/browser")
         let projectCache = try directory("Library/Caches/project")
@@ -238,19 +238,12 @@ final class CleanupEngineTests: XCTestCase {
             let remaining = [npm, browser, projectCache, other].filter { !ctx.claimed.contains($0) }
             let browserRows = remaining.contains(browser) ? [self.row(.browsers, "browser", paths: [browser])] : []
             return browserRows + [self.row(.appCaches, "apps", paths: remaining.filter { $0 != browser })]
-        }, act: { row, ctx in
-            XCTAssertTrue(ctx.claimed.contains(npm))
-            XCTAssertTrue(ctx.claimed.contains(browser))
-            XCTAssertTrue(ctx.claimed.contains(projectCache))
-            XCTAssertFalse(ctx.claimed.contains(other))
-            return .init(rowID: row.id, done: true)
         })
         let engine = CleanupEngine(sources: [apps, projects, early])
         var rows: [CleanupRow] = []
         engine.discoverAll(context(), onRows: { rows = $0 })
-        XCTAssertEqual(rows.map(\.id), ["toolCaches:npm", "browsers:browser", "projects:output", "appCaches:apps"])
-        XCTAssertEqual(rows.last?.paths, [other])
-        XCTAssertTrue(engine.perform([try XCTUnwrap(rows.last)], context()).first?.done == true)
+        XCTAssertEqual(rows.map(\.id), ["toolCaches:npm", "browsers:browser", "projects:output"])
+        XCTAssertFalse(rows.flatMap(\.paths).contains(other))
     }
 
     func testAtMostFourConcurrentMeasures() {

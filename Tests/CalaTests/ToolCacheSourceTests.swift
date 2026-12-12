@@ -159,6 +159,36 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertEqual(runner.calls.map(\.command.arguments), [["config", "get", "cache"], ["config", "get", "cache"]])
     }
 
+    func testGlobalPnpmStoreRequiresReviewAndNeverFollowsProjectLinks() throws {
+        let store = try directory("store/v11")
+        try writeFile("store/v11/index.db")
+        try writeFile("store/v11/files/ab/hash")
+        let project = try directory("app")
+        let links = try directory("store/v11/links/pkg")
+        let projects = try directory("store/v11/projects")
+        try FileManager.default.createSymbolicLink(atPath: project + "/node_modules", withDestinationPath: links)
+        try FileManager.default.createSymbolicLink(atPath: projects + "/app", withDestinationPath: project)
+        runner.respond("pnpm", ["store", "path"], [.success(store)])
+        let offer = try XCTUnwrap(source.discover(context(["pnpm"])).only)
+        XCTAssertEqual(offer.safety, .review)
+        XCTAssertFalse(offer.isRecommended)
+        XCTAssertNotNil(offer.warning)
+        XCTAssertNil(offer.identities[project + "/node_modules"])
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("prune") })
+    }
+
+    func testUnverifiableNpmCacheIsBlocked() throws {
+        let cache = try directory("npm")
+        try writeFile("npm/_cacache/content-v2/credentials")
+        runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+        let ctx = context(["npm"])
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        XCTAssertNotNil(row.blockedReason)
+        XCTAssertFalse(row.isSelectable)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("clean") })
+    }
+
     func testPnpmUVAndCocoaPodsOperations() throws {
         let pnpm = try directory("pnpm/store/v10")
         let uv = try directory("uv")

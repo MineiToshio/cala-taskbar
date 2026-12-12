@@ -12,7 +12,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try fixture.remove()
     }
 
-    func testEveryProjectWithDependenciesGetsAnUncheckedTrashRow() throws {
+    func testIdleVerifiedProjectsAreRecommended() throws {
         let lastUsed = fixture.now.addingTimeInterval(-31 * 86_400)
         let projects = try ["one", "two", "three"].map { name in
             try project(name, lastOpened: lastUsed)
@@ -30,7 +30,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
             XCTAssertEqual(row.measureRoots, dependencies)
             XCTAssertEqual(row.lastUsed, lastUsed)
             XCTAssertTrue(row.isSelectable)
-            XCTAssertFalse(row.isRecommended)
+            XCTAssertTrue(row.isRecommended)
             let size = try XCTUnwrap(source.measure(row, ctx))
             XCTAssertEqual(size.kind, .exact)
             XCTAssertEqual(size.bytes, DiskEstimate.reclaimable(roots: dependencies))
@@ -38,7 +38,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
-    func testExcludesDirtySymlinkedAndUnignoredDependenciesButCountsSmallProjects() throws {
+    func testDirtyMarkersRequireReviewAndUnsafeFoldersStayExcluded() throws {
         let dirty = try project("dirty")
         try fixture.write(Data("{ \"changed\": true }".utf8), at: "dirty/package.json")
         let staged = try project("staged")
@@ -55,7 +55,8 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let ok = try project("ok")
         let ctx = fixture.context(projects: [dirty, staged, linked, unignored, small, ok])
         let rows = ProjectSpaceSource().discover(ctx)
-        XCTAssertEqual(rows.compactMap(\.projectName), ["small", "ok"])
+        XCTAssertEqual(rows.compactMap(\.projectName), ["dirty", "staged", "small", "ok"])
+        XCTAssertTrue(rows.prefix(2).allSatisfy { !$0.isRecommended && $0.warning != nil })
         XCTAssertTrue(rows.allSatisfy(\.isSelectable))
     }
 
@@ -191,7 +192,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/.Trash"))
     }
 
-    func testRequiresKnownActivityOlderThanThirtyDaysAndRechecksBeforeMoving() throws {
+    func testSevenDayBoundaryAffectsRecommendationAndRechecksBeforeMoving() throws {
         let checkout = try project("checkout")
         let old = Date(timeIntervalSince1970: 1_000_000_000)
         try fixture.date("checkout", old)
@@ -201,13 +202,48 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let approved = try XCTUnwrap(source.discover(ctx).first)
         XCTAssertGreaterThan(try XCTUnwrap(approved.lastUsed), old)
         var justOpened = checkout
-        justOpened.lastOpened = fixture.now.addingTimeInterval(-30 * 86_400)
-        XCTAssertTrue(source.discover(fixture.context(projects: [justOpened])).isEmpty)
+        justOpened.lastOpened = fixture.now.addingTimeInterval(-7 * 86_400 - 1)
+        XCTAssertTrue(try XCTUnwrap(source.discover(fixture.context(projects: [justOpened])).first).isRecommended)
+        justOpened.lastOpened = fixture.now.addingTimeInterval(-7 * 86_400)
+        let recent = try XCTUnwrap(source.discover(fixture.context(projects: [justOpened])).first)
+        XCTAssertTrue(recent.isSelectable)
+        XCTAssertFalse(recent.isRecommended)
+        XCTAssertNotNil(recent.warning)
         XCTAssertFalse(source.perform(approved, fixture.context(projects: [justOpened])).done)
         XCTAssertFalse(source.perform(approved, fixture.context()).done)
         try fixture.date("checkout/node_modules", fixture.now)
-        XCTAssertTrue(source.discover(ctx).isEmpty)
+        XCTAssertFalse(try XCTUnwrap(source.discover(ctx).first).isRecommended)
         XCTAssertFalse(source.perform(approved, ctx).done)
+    }
+
+    func testMissingAndUntrackedLocksAreSelectableOnlyAfterReview() throws {
+        let project = try project("checkout")
+        try git(["rm", "package-lock.json"], in: project.repoRoot)
+        let source = ProjectSpaceSource()
+        let ctx = fixture.context(projects: [project])
+        for untracked in [false, true] {
+            if untracked { try fixture.write(Data("lock".utf8), at: "checkout/pnpm-lock.yaml") }
+            let offer = try XCTUnwrap(source.discover(ctx).first)
+            XCTAssertFalse(offer.isRecommended)
+            XCTAssertTrue(offer.isSelectable)
+            XCTAssertNotNil(offer.warning)
+            if untracked { XCTAssertTrue(source.perform(offer, ctx).done) }
+        }
+    }
+
+    func testUnverifiedEnvironmentDoesNotPreselectOrSuppressVerifiedSibling() throws {
+        let checkout = try project("mixed")
+        try fixture.write(Data("node_modules/\n.venv/\n".utf8), at: "mixed/.gitignore")
+        try fixture.write(Data("home = /example\n".utf8), at: "mixed/.venv/pyvenv.cfg")
+        let source = ProjectSpaceSource(), ctx = fixture.context(projects: [checkout])
+        let offers = source.discover(ctx)
+        XCTAssertEqual(offers.count, 2)
+        let safe = try XCTUnwrap(offers.first(where: \.isRecommended))
+        let review = try XCTUnwrap(offers.first { $0.warning != nil })
+        XCTAssertEqual(safe.paths, [checkout.repoRoot + "/node_modules"])
+        XCTAssertEqual(review.paths, [checkout.repoRoot + "/.venv"])
+        XCTAssertTrue(source.perform(safe, ctx).done)
+        XCTAssertTrue(source.perform(review, ctx).done)
     }
 
     func testRejectsNestedPatchAddedAfterOffer() throws {

@@ -55,8 +55,12 @@ final class AppCacheSourceTests: XCTestCase {
         let genuine = try fixture.file(root + chromeEntry, data: chromiumPage())
         let extra = try fixture.file(root + "invoice.pdf", data: chromiumPage())
         // Even a file with cache bytes must have a known cache filename.
-        XCTAssertTrue(source.discover(fixture.context()).isEmpty)
-        for path in [misplaced, invoice, genuine, extra] { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
+        let offer = try XCTUnwrap(source.discover(fixture.context()).first)
+        XCTAssertEqual(offer.measureExcluding, [extra])
+        XCTAssertEqual(source.measure(offer, fixture.context())?.bytes, DiskEstimate.reclaimable(roots: [genuine]))
+        XCTAssertTrue(source.perform(offer, fixture.context()).done)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: genuine))
+        for path in [misplaced, invoice, extra] { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
     }
 
     func testBrowserVariantsAndNewlyOpenedBrowserBlockRemoval() throws {
@@ -186,20 +190,39 @@ final class AppCacheSourceTests: XCTestCase {
             if path.contains("Profile 3") { return [pages[2]] }
             return []
         })
-        XCTAssertEqual(source.discover(scoped).first?.paths, [row.paths[0]])
+        let offers = source.discover(scoped)
+        XCTAssertEqual(offers.count, 3)
+        XCTAssertEqual(offers.filter(\.isSelectable).map(\.paths), [row.paths])
         let result = source.perform(row, scoped)
-        XCTAssertFalse(result.done)
+        XCTAssertTrue(result.done)
         XCTAssertGreaterThan(result.freedBytes ?? 0, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: pages[0]))
         for page in pages.dropFirst() { XCTAssertTrue(FileManager.default.fileExists(atPath: page)) }
+    }
+
+    func testCodeCacheNeedsCodeKeyAndSupportsAlternateProfileMarkers() throws {
+        let fixture = try CacheSourceFixture()
+        let base = "Library/Caches/" + chromeProfile + "/Code Cache/js/"
+        let marker = "Library/Application Support/" + chromeProfile + "/"
+        try fixture.file(marker + "Secure Preferences")
+        let code = try fixture.file(base + chromeEntry, data: chromiumPage(key: "_keyhttps://example.test/"))
+        let other = try fixture.file(base + "0123456789abcdef_1", data: chromiumPage())
+        let source = AppCacheSource()
+        XCTAssertTrue(source.discover(fixture.context()).isEmpty)
+        try fixture.file(marker + "Web Data")
+        let row = try XCTUnwrap(source.discover(fixture.context()).first)
+        XCTAssertEqual(row.measureExcluding, [other])
+        XCTAssertTrue(source.perform(row, fixture.context()).done)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: code))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other))
     }
 
     private func markChromeProfile(_ fixture: CacheSourceFixture) throws -> String {
         try fixture.file("Library/Application Support/" + chromeProfile + "/Preferences", data: Data("{}".utf8))
     }
 
-    private func chromiumPage() -> Data {
-        let key = Data("https://example.test/".utf8)
+    private func chromiumPage(key value: String = "https://example.test/") -> Data {
+        let key = Data(value.utf8)
         var result = Data([0x30, 0x5c, 0x72, 0xa7, 0x1b, 0x6d, 0xfb, 0xfc, 5, 0, 0, 0, UInt8(key.count)])
         result.append(Data(count: 11))
         result.append(key)

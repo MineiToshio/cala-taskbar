@@ -34,7 +34,7 @@ struct DockerCleanupSource: CleanupSource {
         session.environment["BUILDX_BUILDER"] = "default"
         session.environment.removeValue(forKey: "BUILDKIT_HOST")
         let socket = String(endpoint.dropFirst("unix://".count))
-        guard desktopListener(socket, home: ctx.home, session),
+        guard localListener(socket, home: ctx.home, session),
               let identity = row.identities[socket], CleanupFS.Identity.read(socket) == identity else { return result }
         let output = session.run(command)
         result.done = session.succeeded(output)
@@ -51,47 +51,95 @@ struct DockerCleanupSource: CleanupSource {
         let context = session.run(.init(executable: docker, arguments: [
             "context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"
         ], timeout: 5))
-        guard session.succeeded(context),
-              let host = try? JSONDecoder().decode(String.self, from: Data(context.stdout.utf8)) else { return [] }
-        guard let verifiedHost = localHost(host, home: home) else { return [] }
-        if let override = session.environment["DOCKER_HOST"], !override.isEmpty, override != host,
-           (session.environment["DOCKER_CONTEXT"] ?? "").isEmpty || session.environment["DOCKER_CONTEXT"] == "default" {
-            return []
+        let override = session.environment["DOCKER_HOST"] ?? ""
+        let selected = session.environment["DOCKER_CONTEXT"] ?? ""
+        if session.succeeded(context) {
+            guard let host = try? JSONDecoder().decode(String.self, from: Data(context.stdout.utf8)),
+                  override.isEmpty || override == host || (!selected.isEmpty && selected != "default") else { return [] }
+            if let endpoint = localHost(host, home: home) {
+                return discover(docker, session, home: home, verifiedHost: endpoint)
+            }
+            // Never substitute another daemon for a remote or unrecognized context.
+            guard host == "unix:///var/run/docker.sock" else { return [] }
         }
+        guard !context.timedOut, !context.launchFailed, override.isEmpty, selected.isEmpty else { return [] }
+        var paths = ["/.docker/run/docker.sock", "/.orbstack/run/docker.sock",
+                     "/Library/Containers/com.docker.docker/Data/docker.raw.sock"]
+        paths += CacheSourceSupport.children(home + "/.colima").filter { !$0.hasPrefix(".") }.map { "/.colima/" + $0 + "/docker.sock" }
+        for path in paths {
+            guard let endpoint = localHost("unix://" + home + path, home: home) else { continue }
+            let rows = discover(docker, session, home: home, verifiedHost: endpoint)
+            if !rows.isEmpty { return rows }
+        }
+        return []
+    }
 
+    private func discover(_ docker: String, _ session: CleanupDeveloperToolSession, home: String,
+                          verifiedHost: String) -> [CleanupRow] {
         // Pin the inspected socket for daemon requests, even if the configured context changes.
         var local = session
         local.environment.removeValue(forKey: "DOCKER_CONTEXT")
         let endpoint = ["DOCKER_HOST": verifiedHost]
         let socket = String(verifiedHost.dropFirst("unix://".count))
         guard let identity = CleanupFS.Identity.read(socket),
-              desktopListener(socket, home: home, local) else { return [] }
+              localListener(socket, home: home, local) else { return [] }
         let info = local.run(.init(executable: docker, arguments: [
             "info", "--format", "{{json .Name}} {{json .OperatingSystem}}"
         ], timeout: 8, extraEnvironment: endpoint))
         guard local.succeeded(info) else { return [] }
-        guard info.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == #""docker-desktop" "Docker Desktop""# else {
-            return []
+        let guest = info.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if socket.contains("/.colima/") {
+            guard guest.hasPrefix("\"colima\" ") || guest.hasPrefix("\"colima-") else { return [] }
+        } else if socket.contains("/.orbstack/") {
+            guard guest.hasPrefix("\"orbstack\" ") || guest.hasSuffix(" \"orbstack\"") else { return [] }
+        } else {
+            guard guest == #""docker-desktop" "docker desktop""# else { return [] }
         }
         let usage = local.run(.init(executable: docker, arguments: [
             "system", "df", "--format", "{{json .}}"
         ], timeout: 20, extraEnvironment: endpoint))
         guard local.succeeded(usage) else { return [] }
 
-        guard let cache = Self.parseDF(usage.stdout)["Build Cache"], cache > 0,
-              CleanupFS.Identity.read(socket) == identity else { return [] }
-        return [.init(id: "docker:build-cache", source: id, title: "Docker", detail: "", safety: .review,
-                      recognized: true, autoMarkable: false, estimate: .init(bytes: cache, kind: .upTo),
-                      operation: .commands([.init(executable: docker, arguments: ["builder", "prune", "-f"],
-                                                   timeout: 120, extraEnvironment: endpoint)]),
-                      identities: [socket: identity])]
+        guard CleanupFS.Identity.read(socket) == identity else { return [] }
+        let usageByType = Self.parseDF(usage.stdout)
+        func offer(_ key: String, _ type: String, _ title: String, _ arguments: [String], warning: String? = nil) -> CleanupRow? {
+            guard let bytes = usageByType[type], bytes > 0 else { return nil }
+            return CleanupRow(id: "docker:" + key, source: id, title: title,
+                              detail: tx("Docker estimates this space inside its virtual disk.",
+                                         "Docker estima este espacio dentro de su disco virtual."),
+                              warning: warning, safety: warning == nil ? .safe : .review,
+                              recognized: true, autoMarkable: warning == nil, estimate: .init(bytes: bytes, kind: .upTo),
+                              operation: .commands([.init(executable: docker, arguments: arguments, timeout: 120,
+                                                          extraEnvironment: endpoint)]), identities: [socket: identity])
+        }
+        return [
+            offer("containers", "Containers", tx("Stopped containers", "Contenedores detenidos"), ["container", "prune", "-f"],
+                  warning: tx("Permanently deletes stopped containers and their local changes.",
+                              "Se borran para siempre los contenedores detenidos y sus cambios locales.")),
+            offer("images", "Images", tx("Unused images", "Imágenes sin uso"), ["image", "prune", "-a", "-f"],
+                  warning: tx("Locally built images may need to be rebuilt.", "Puede que tengas que volver a crear las imágenes locales.")),
+            offer("buildCache", "Build Cache", tx("Build cache", "Caché de compilación"), ["builder", "prune", "-a", "-f"]),
+            offer("volumes", "Local Volumes", tx("Unused volumes", "Volúmenes sin uso"), ["volume", "prune", "-a", "-f"],
+                  warning: tx("Permanently deletes unused volumes, including any databases or files in them.",
+                              "Se borran para siempre los volúmenes sin uso, incluidas sus bases de datos y archivos."))
+        ].compactMap { $0 }
     }
 
-    /// A forwarded UNIX socket has the same file type and owner. Require a listening
-    /// descriptor in the Desktop backend itself and the expected guest identity.
-    private func desktopListener(_ socket: String, home: String, _ session: CleanupDeveloperToolSession) -> Bool {
-        let paths = ["/.docker/run/docker.sock", "/Library/Containers/com.docker.docker/Data/docker.raw.sock"]
-        guard paths.contains(where: { WorktreeCleanupCore.realPath(home) + $0 == socket }) else { return false }
+    /// An owned UNIX socket can still be forwarded. Check the actual listening process.
+    private func localListener(_ socket: String, home: String, _ session: CleanupDeveloperToolSession) -> Bool {
+        guard let relative = WorktreeCleanupCore.relative(socket, to: WorktreeCleanupCore.realPath(home)) else { return false }
+        func matches(_ executable: String) -> Bool {
+            if relative.hasPrefix(".colima/") {
+                let tool = (executable as NSString).lastPathComponent
+                return ["limactl", "lima", "colima"].contains(tool)
+                    && ["/opt/homebrew/", "/usr/local/"].contains(where: executable.hasPrefix)
+            }
+            if relative == ".orbstack/run/docker.sock" {
+                return executable.hasPrefix("/Applications/OrbStack.app/Contents/")
+            }
+            return [".docker/run/docker.sock", "Library/Containers/com.docker.docker/Data/docker.raw.sock"].contains(relative)
+                && executable == "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
+        }
         let result = session.run(.init(executable: "/usr/sbin/lsof",
                                        arguments: ["-nP", "-Fpuftn", "--", socket], timeout: 5))
         guard session.succeeded(result), result.stderr.isEmpty, result.stdout.last == "\n" else { return false }
@@ -107,7 +155,7 @@ struct DockerCleanupSource: CleanupSource {
             case "n":
                 guard value == socket, let pid, owned, unix, let fd,
                       let executable = socketListener(pid, fd),
-                      executable == "/Applications/Docker.app/Contents/MacOS/com.docker.backend" else { return false }
+                      matches(executable) else { return false }
                 listeners += 1
             default: return false
             }
@@ -160,11 +208,10 @@ struct DockerCleanupSource: CleanupSource {
     static func parseDF(_ output: String) -> [String: Int64] {
         struct Entry: Decodable {
             let type: String
-            let size: String?
             let reclaimable: String?
 
             enum CodingKeys: String, CodingKey {
-                case type = "Type", size = "Size", reclaimable = "Reclaimable"
+                case type = "Type", reclaimable = "Reclaimable"
             }
         }
 
@@ -174,8 +221,7 @@ struct DockerCleanupSource: CleanupSource {
             guard let entry = try? decoder.decode(Entry.self, from: Data(line.utf8)) else { return [:] }
             let value: String?
             switch entry.type {
-            case "Images", "Build Cache": value = entry.reclaimable
-            case "Local Volumes": value = entry.size
+            case "Containers", "Images", "Build Cache", "Local Volumes": value = entry.reclaimable
             default: continue
             }
             guard totals[entry.type] == nil else { return [:] }
