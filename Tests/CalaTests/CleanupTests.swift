@@ -387,7 +387,7 @@ final class CleanupTests: XCTestCase {
         // States and texts, in plain Spanish.
         XCTAssertEqual(parent.node.verdict, .cleanMerged)
         XCTAssertEqual(parent.verdict, .unique, "an inner worktree with unique changes makes the group unique")
-        XCTAssertEqual(locked.cleanupState, "En uso ahora")
+        XCTAssertEqual(locked.cleanupState, "Bloqueado: agent running")
         XCTAssertFalse(parent.canSelectForCleanup)
         let model = CleanupModel()
         model.worktrees = inventory.rows
@@ -398,7 +398,7 @@ final class CleanupTests: XCTestCase {
 
     }
 
-    func testDeletionPreservesWorkInGitAndWarnsAboutIgnoredFiles() throws {
+    func testDeletionPreservesWorkWithoutWarningAboutGeneratedDependencies() throws {
         let sb = try WTSandbox()
         try sb.write("package.json", "{\"name\":\"app\"}\n")
         try sb.write("package-lock.json", "{}\n")
@@ -416,7 +416,7 @@ final class CleanupTests: XCTestCase {
         let plan = WorktreePlan.make([row], actions: [row.id: .delete])
         XCTAssertEqual(plan.deletions.map(\.id), [row.id])
         XCTAssertEqual(plan.roots, [row.id])
-        XCTAssertNotNil(row.snapshotWarning)
+        XCTAssertNil(row.snapshotWarning)
         XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
         let outcome = WorktreeRemoval.run(plan, busyDirs: [])
         XCTAssertEqual(outcome.problems, [])
@@ -829,6 +829,38 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(model.worktreePlan.deletions.map(\.displayName), ["finished"])
     }
 
+    func testLockedWorktreeRequiresIndividualSelectionAndHasSeparateConfirmation() throws {
+        let sb = try WTSandbox()
+        let locked = sb.base + "/locked", clean = sb.base + "/clean"
+        try sb.addWorktree(locked, branch: "locked")
+        try sb.addWorktree(clean, branch: "clean")
+        try sb.git(["worktree", "lock", "--reason", "offline disk", locked])
+        let model = CleanupModel()
+        model.worktrees = try [clean, locked].map {
+            WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, $0), deleteBytes: 100)
+        }
+        model.filter = .all
+        let section = try XCTUnwrap(model.visibleSections.first)
+        let project = try XCTUnwrap(section.children.first)
+        let leaf = try XCTUnwrap(project.children.first { $0.id == locked })
+        XCTAssertEqual(leaf.badge, "Bloqueado: offline disk")
+        for group in [section, project] {
+            model.toggleSelection(group)
+            XCTAssertEqual(Set(model.actions.keys), [clean])
+            XCTAssertEqual(model.groupSelection(group), .on)
+            model.toggleSelection(group)
+        }
+        model.toggleAllSelection()
+        XCTAssertEqual(Set(model.actions.keys), [clean])
+        model.toggleSelection(leaf)
+        model.toggleAllSelection()
+        XCTAssertEqual(Set(model.actions.keys), [locked])
+        let confirmation = try XCTUnwrap(model.requestRemoval())
+        XCTAssertEqual(confirmation.lockedItems.map(\.warning), ["Bloqueado: offline disk"])
+        XCTAssertTrue(confirmation.inUseItems.isEmpty)
+        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+    }
+
     func testUnverifiedLFSWorktreesWarnAndReportLostFilesEvenWhenLocked() throws {
         for locked in [false, true] {
             let sb = try WTSandbox(), path = sb.base + "/filtered"
@@ -858,8 +890,9 @@ final class CleanupTests: XCTestCase {
             XCTAssertTrue(warning.contains("Se perderán 2 archivos grandes"))
             model.toggleSelection(leaf)
             let confirmation = try XCTUnwrap(model.requestRemoval())
-            XCTAssertEqual(confirmation.unverifiedItems.map(\.warning), [warning])
-            XCTAssertEqual(confirmation.inUseItems.map(\.id), locked ? [path] : [])
+            XCTAssertEqual(confirmation.unverifiedItems.map(\.warning), [locked ? "Bloqueado: manual · " + warning : warning])
+            XCTAssertTrue(confirmation.inUseItems.isEmpty)
+            XCTAssertEqual(confirmation.lockedItems.map(\.id), locked ? [path] : [])
             let fixture = try CleanupShardFixture()
             defer { try? fixture.remove() }
             let completed = expectation(description: "deleted after snapshot")
@@ -897,7 +930,7 @@ final class CleanupTests: XCTestCase {
             let scan = CleanupModel.scanRepos(context, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
                                                logURL: tempLog(sb), readOnly: true)
             let row = try XCTUnwrap(scan.rows.first)
-            XCTAssertEqual(row.warning, kind == "busy" || kind == "locked" ? "En uso ahora" : "No se pudo verificar")
+            XCTAssertEqual(row.warning, kind == "locked" ? "Bloqueado: manual" : kind == "busy" ? "En uso ahora" : "No se pudo verificar")
             let model = CleanupModel()
             model.worktrees = [row]
             model.restoreChoices()
@@ -1112,8 +1145,12 @@ final class CleanupTests: XCTestCase {
         let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
                                          logURL: tempLog(sb), readOnly: true)
         let row = try XCTUnwrap(scan.rows.first)
-        XCTAssertFalse(row.preselectedForCleanup(now: edit))
-        XCTAssertEqual(row.node.ignoredFiles, 4)
+        XCTAssertTrue(row.preselectedForCleanup(now: edit))
+        XCTAssertEqual(row.node.ignoredFiles, 0)
+        XCTAssertNil(row.snapshotWarning)
+        try sb.write(".env.local", "secret", in: path)
+        let changed = try WTCases.node(sb, path)
+        XCTAssertEqual(changed.ignoredFiles, 1)
     }
 
     func testWorktreeWithIncompleteActivityCheckRequiresManualSelection() throws {
@@ -1560,7 +1597,9 @@ final class CleanupTests: XCTestCase {
             calls += 1
             return calls == 1 ? [] : [wtReal(two) + "/.build/debug/app.o"]   // a program opened it meanwhile
         })
-        XCTAssertEqual(calls, 3)
+        // Initial check, before snapshot and before publication for the first copy.
+        // The second copy is already busy at its initial check.
+        XCTAssertEqual(calls, 4)
         XCTAssertEqual(outcome.removed, [rows[0].id])
         XCTAssertEqual(outcome.problems.count, 1, "\(outcome.problems)")
         XCTAssertTrue(wtExists(two + "/.build/debug/app.o"), "the copy in use is untouched")

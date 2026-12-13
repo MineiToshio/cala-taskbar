@@ -75,10 +75,11 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var finishedForCleanup: Bool {
-        canDelete && !isInUse && !isUnverified && node.pinnedInventory != nil
+        canDelete && !isLocked && !isInUse && !isUnverified && node.pinnedInventory != nil
     }
 
-    var isInUse: Bool { observedInUse || verdict == .busy || verdict == .locked }
+    var isLocked: Bool { node.locked || verdict == .locked }
+    var isInUse: Bool { observedInUse || verdict == .busy }
 
     var isUnverified: Bool {
         if case .error = verdict { return true }
@@ -86,6 +87,10 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var warning: String? {
+        if isLocked {
+            let reason = node.lockReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return reason.isEmpty ? tx("Locked", "Bloqueado") : tx("Locked: \(reason)", "Bloqueado: \(reason)")
+        }
         if isInUse { return tx("In use now", "En uso ahora") }
         if isUnverified { return CleanupWindowText.unverified }
         if let snapshotWarning { return snapshotWarning }
@@ -331,8 +336,8 @@ enum WorktreeRemoval {
             }
             let problem = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, confirmed: true,
                 busyDirs: busyDirs, finishedOnly: finishedOnly, approvedBusy: approvedBusy,
-                approvedUnverified: finishedOnly && row.isUnverified, approvedLoss: row.snapshotWarning != nil,
-                beforeDelete: {
+                approvedLocked: finishedOnly && row.isLocked, approvedUnverified: finishedOnly && row.isUnverified, approvedLoss: row.snapshotWarning != nil,
+                checkAvailability: {
                     guard checkedUsage() != nil, CleanupFS.sameVolumeAsHome(path, home: home),
                           WorktreeDirectoryID.read(path) == row.node.identity else {
                         throw WorktreeCleanupError(message: unavailable)
@@ -709,6 +714,7 @@ struct CleanupConfirmation: Identifiable {
         let source: CleanupSourceID
         var needsExtraReview = false
         var estimated = false
+        var locked = false
         var inUse = false
         var unverified = false
     }
@@ -732,9 +738,11 @@ struct CleanupConfirmation: Identifiable {
         browserNames = Set(offers.filter { !$0.openBrowserIDs(apps).isEmpty }.map(\.title)).sorted()
         self.total = total
         items = worktrees.map { row in
-            Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: row.snapshotWarning ?? row.warning,
+            let warning = row.isLocked ? [row.warning, row.snapshotWarning].compactMap { $0 }.joined(separator: " · ")
+                : row.snapshotWarning ?? row.warning
+            return Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: warning,
                  bytes: row.deleteBytes, source: .worktrees,
-                 inUse: row.isInUse, unverified: row.isUnverified)
+                 locked: row.isLocked, inUse: row.isInUse && !row.isLocked, unverified: row.isUnverified)
         } + Self.offerItems(offers)
         includesRecentConversations = offers.contains { $0.conversationFilter == .allExceptOpen }
     }
@@ -755,12 +763,13 @@ struct CleanupConfirmation: Identifiable {
         }
     }
 
+    var lockedItems: [Item] { items.filter(\.locked) }
     var inUseItems: [Item] { items.filter(\.inUse) }
     var unverifiedItems: [Item] { items.filter(\.unverified) }
     var warnedItems: [Item] { items.filter { $0.warning != nil } }
 
     var defaultFocus: Focus {
-        !approvedBrowserIDs.isEmpty || items.contains { $0.needsExtraReview || $0.inUse || $0.unverified || $0.warning != nil }
+        !approvedBrowserIDs.isEmpty || items.contains { $0.needsExtraReview || $0.locked || $0.inUse || $0.unverified || $0.warning != nil }
             || includesRecentConversations ? .cancel : .confirm
     }
 
@@ -1079,7 +1088,10 @@ final class CleanupModel: ObservableObject {
     }
 
     private func groupItems(_ node: CleanupNode) -> [CleanupItem] {
-        node.items
+        node.items.filter {
+            if case .worktree(let row) = $0 { return !row.isLocked }
+            return true
+        }
     }
 
     func canToggle(_ node: CleanupNode) -> Bool {
@@ -1114,20 +1126,21 @@ final class CleanupModel: ObservableObject {
     }
 
     private var checkAllItems: [CleanupItem] {
-        visibleSections.flatMap(\.items)
+        visibleSections.flatMap(groupItems)
     }
 
     var canToggleAll: Bool { !checkAllItems.isEmpty }
-    var allVisibleSelected: Bool { hasSelectionIntent && checkAllItems.allSatisfy(isSelected) }
+    var allVisibleSelected: Bool { canToggleAll && checkAllItems.allSatisfy(isSelected) }
 
     func toggleAllSelection() {
         if allVisibleSelected {
             suppressDefaults = true
             sourceChoices.removeAll()
-            worktreeChoices.removeAll()
-            pendingMarks.removeAll()
+            let manual = Set(worktrees.filter(\.isLocked).map(\.id))
+            worktreeChoices = worktreeChoices.filter { manual.contains($0.key) }
+            pendingMarks = pendingMarks.filter { manual.contains($0.key) }
             selected = []
-            actions = [:]
+            actions = actions.filter { manual.contains($0.key) }
         } else {
             setItems(checkAllItems, true)
         }
@@ -1947,7 +1960,7 @@ extension CleanupModel {
             .map { row in
                 CleanupNode(id: row.id, title: row.displayName,
                     date: row.lastActivity.map { CleanupWindowText.age($0) },
-                    badge: row.node.omittedFiles.count > 0 && !row.isInUse && !row.isUnverified
+                    badge: row.node.omittedFiles.count > 0 && !row.isLocked && !row.isInUse && !row.isUnverified
                         ? tx("Large files", "Archivos grandes") : row.cleanupState,
                     warning: row.warning, detail: row.snapshotWarning,
                     help: row.id, item: .worktree(row))
@@ -2844,9 +2857,10 @@ private struct CleanupConfirmationView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    block(tx("Locked", "Bloqueados"), items: confirmation.lockedItems, showsWarnings: true)
                     ForEach(CleanupSourceID.allCases, id: \.self) { source in
                         block(source == .worktrees ? "Worktrees" : CleanupText.sectionTitle(source),
-                              items: confirmation.items.filter { $0.source == source }, showsWarnings: true)
+                              items: confirmation.items.filter { $0.source == source && !$0.locked }, showsWarnings: true)
                     }
                 }
                 .padding(1)

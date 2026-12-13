@@ -15,6 +15,9 @@ struct CalaBackup: Identifiable, Equatable {
     let name: String
     let kind: Kind
     let date: Date
+    /// The matching blob preserves config.worktree verbatim, outside the checkout tree.
+    /// Never activate a saved Git configuration automatically.
+    var worktreeConfigRef: String? = nil
 }
 
 /// Discovers saved work and restores git refs or checkouts moved to Trash.
@@ -38,12 +41,20 @@ enum CleanupBackups {
             let result = WorktreeGit.run(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(objecttype)",
                                           "refs/cala-backups/"], cwd: repo)
             guard result.status == 0 else { continue }
-            for line in result.out.split(separator: "\n") {
+            let records = result.out.split(separator: "\n")
+            let configs = Set(records.compactMap { line -> String? in
+                let fields = line.components(separatedBy: "\0")
+                guard fields.count == 4, fields[3] == "blob", fields[0].hasPrefix("refs/cala-backups/config/") else { return nil }
+                return fields[0]
+            })
+            for line in records {
                 let fields = line.components(separatedBy: "\0")
                 guard fields.count == 4, fields[3] == "commit", let seconds = TimeInterval(fields[2]),
                       let (name, kind) = parseRef(fields[0], sha: fields[1], repo: repo) else { continue }
+                let config = "refs/cala-backups/config/" + name + "-" + fields[1].prefix(8)
                 backups.append(CalaBackup(repoRoot: repo, ref: fields[0], sha: fields[1], name: name, kind: kind,
-                                          date: Date(timeIntervalSince1970: seconds)))
+                                          date: Date(timeIntervalSince1970: seconds),
+                                          worktreeConfigRef: kind == .work && configs.contains(config) ? config : nil))
             }
         }
         return backups.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }

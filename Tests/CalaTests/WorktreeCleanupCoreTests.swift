@@ -1969,10 +1969,13 @@ extension WorktreeCleanupCoreTests {
         try sb.git(["config", "filter.lfs.process", "false"])
         let node = try WTCases.node(sb, wt)
         XCTAssertTrue(node.changes.isEmpty)
+        let objects = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])
         let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedUnverified: true, beforeDelete: { XCTFail("No deletion") })
         XCTAssertTrue(try XCTUnwrap(problem).contains("large"))
         XCTAssertTrue(try XCTUnwrap(problem).contains(tx("lost", "perderían")))
         XCTAssertTrue(wtExists(wt + "/large"))
+        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
+        XCTAssertEqual(try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]), objects)
         XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
     }
 
@@ -2321,12 +2324,15 @@ extension WorktreeCleanupCoreTests {
         try sb.addWorktree(wt, branch: "working")
         try sb.write("draft", "first", in: wt)
         let node = try WTCases.node(sb, wt)
+        let objects = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])
         WorktreeCleanupCore.beforeSnapshotVerification = { _ in
             do { try sb.write("draft", "later", in: wt) } catch { XCTFail(error.localizedDescription) }
         }
         let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
         XCTAssertNotNil(problem)
         XCTAssertEqual(try String(contentsOfFile: wt + "/draft"), "later")
+        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
+        XCTAssertEqual(try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]), objects)
         XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
     }
 
@@ -2379,8 +2385,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertNil(WTCases.trashed(sb, "config"))
         XCTAssertEqual(WTCases.text(wt + "/config/ports.env"), "PORT=3500\n")
         XCTAssertEqual(WTCases.text(wt + "/.build/debug/app.o"), "output")
-        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
-        XCTAssertTrue(try sb.git(["show", ref + ":config/ports.env"]).contains("3400"))
+        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
     }
 
     func testPackagePatchPredatingInstallMarkerCannotBeEmptied() throws {
@@ -2393,7 +2398,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(WTCases.change(node, "node_modules/")?.kind, .unique)
         XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true))
         XCTAssertFalse(wtExists(wt))
-        XCTAssertGreaterThan(node.ignoredFiles, 0)
+        XCTAssertEqual(node.ignoredFiles, 0)
         XCTAssertFalse(WTCases.calaRefs(sb).isEmpty)
     }
 
@@ -2496,7 +2501,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertNil(WTCases.trashed(sb, "clean"))
         XCTAssertEqual(WTCases.text(wt + "/.env"), "saved at the last moment")
         XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
-        XCTAssertFalse(WTCases.calaRefs(sb).isEmpty)
+        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
     }
 
     func testFinishedWorktreeWithNodeModulesBinSymlinkIsRecoverable() throws {
@@ -2608,5 +2613,117 @@ extension WorktreeCleanupCoreTests {
         let path = sb.base + "/Library/Containers/app/copy"
         try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
         XCTAssertFalse(WorktreeCleanupCore.permittedCopy(path, home: sb.base))
+    }
+}
+
+extension WorktreeCleanupCoreTests {
+    func testSnapshotForcesGitToSyncObjectsAndReferences() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/sync"
+        try sb.addWorktree(wt, branch: "sync")
+        try sb.git(["config", "core.fsync", "-all"])
+        try sb.git(["config", "core.fsyncMethod", "writeout-only"])
+        try sb.write("draft", "must survive", in: wt)
+        let node = try WTCases.node(sb, wt)
+        let key = "GIT_TRACE2_EVENT", trace = sb.base + "/trace"
+        let prior = getenv(key).map { String(cString: $0) }
+        setenv(key, trace, 1)
+        defer { if let prior { setenv(key, prior, 1) } else { unsetenv(key) } }
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: []))
+        let events = try String(contentsOfFile: trace).split(separator: "\n").compactMap {
+            try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+        }
+        var synced = Set<String>()
+        for event in events where event["category"] as? String == "fsync" && event["name"] as? String == "hardware-flush" {
+            if let sid = event["sid"] as? String, (event["count"] as? Int ?? 0) > 0 { synced.insert(sid) }
+        }
+        for command in ["hash-object", "commit-tree", "update-ref"] {
+            XCTAssertTrue(events.contains {
+                guard let argv = $0["argv"] as? [String], argv.contains(command),
+                      let sid = $0["sid"] as? String else { return false }
+                return argv.contains("core.fsync=objects,reference") && argv.contains("core.fsyncMethod=fsync") && synced.contains(sid)
+            }, command)
+        }
+    }
+
+    func testHardLinksWithinPinnedTreeAreRemovedTogether() throws {
+        let sb = try WTSandbox(), folder = sb.base + "/node_modules"
+        try sb.write("a", "shared", in: folder)
+        try FileManager.default.linkItem(atPath: folder + "/a", toPath: folder + "/b")
+        let id = try XCTUnwrap(WorktreeDirectoryID.read(folder))
+        let inventory = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(folder))
+        XCTAssertNil(WorktreeCleanupCore.deletePinnedTree(folder, identity: id, inventory: inventory))
+        XCTAssertFalse(wtExists(folder))
+    }
+
+    func testHardLinkCountCannotChangeOutsidePinnedTraversal() throws {
+        let sb = try WTSandbox(), folder = sb.base + "/node_modules"
+        try sb.write("a", "shared", in: folder)
+        let outside = sb.base + "/outside"
+        try FileManager.default.linkItem(atPath: folder + "/a", toPath: outside)
+        let id = try XCTUnwrap(WorktreeDirectoryID.read(folder))
+        let inventory = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(folder))
+        XCTAssertNotNil(WorktreeCleanupCore.deletePinnedTree(folder, identity: id, inventory: inventory, beforeEntry: {
+            if $0 == folder + "/a" { XCTAssertEqual(unlink(outside), 0) }
+        }))
+        XCTAssertEqual(WTCases.text(folder + "/a"), "shared")
+    }
+
+    func testCollapsedUntrackedDirectoryWarnsAboutLargeDescendants() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/folded"
+        try sb.addWorktree(wt, branch: "folded")
+        try sb.write("new/sub/huge", "", in: wt)
+        XCTAssertEqual(truncate(wt + "/new/sub/huge", CleanupLimits.snapshotMaxFile + 1), 0)
+        var node = try WTCases.node(sb, wt)
+        node.changes = [.init(path: "new/", status: "??", kind: .unique, matchedRef: nil, added: 0, removed: 0, bytes: 0)]
+        node.omittedFiles = []
+        WorktreeCleanupCore.pinForDeletion(&node)
+        XCTAssertEqual(node.omittedFiles, ["new/sub/huge"])
+        XCTAssertNotNil(WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node).snapshotWarning)
+    }
+
+    func testPrivateRefsResetReflogAndConfigSurviveUnverifiedDeletionAndGC() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/private"
+        try sb.addWorktree(wt, branch: "private")
+        let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
+        let config = "[custom]\n\tvalue = local only\n"
+        try sb.write("config.worktree", config, in: admin)
+        var ids = [String]()
+        for ref in ["refs/worktree/topic", "refs/bisect/good-test", "HEAD"] {
+            let sha = try sb.git(["commit-tree", "HEAD^{tree}", "-m", ref], in: wt)
+            ids.append(sha)
+            if ref == "HEAD" {
+                try sb.git(["checkout", "--detach", sha], in: wt)
+                try sb.git(["reset", "--hard", "main"], in: wt)
+            } else { try sb.git(["update-ref", ref, sha], in: wt) }
+        }
+        try sb.git(["config", "filter.test.clean", "false"])
+        let node = try WTCases.node(sb, wt)
+        XCTAssertNotNil(node.verificationProblem)
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedUnverified: true))
+        XCTAssertFalse(wtExists(admin))
+        try sb.git(["reflog", "expire", "--expire=now", "--all"])
+        try sb.git(["gc", "--prune=now", "-q"])
+        let refs = try sb.git(["for-each-ref", "--format=%(objectname)", "refs/cala-backups/"])
+        for id in ids { XCTAssertTrue(refs.contains(id), id) }
+        let records = CleanupBackups.list(repos: [sb.repo], trashLog: URL(fileURLWithPath: sb.base + "/unused"))
+        let blob = try XCTUnwrap(records.first { $0.kind == .work }?.worktreeConfigRef)
+        XCTAssertEqual(WorktreeGit.runData(["cat-file", "blob", blob], cwd: sb.repo).out, Data(config.utf8))
+    }
+
+    func testBrokenReflogBlocksDeletionAndPruningWithoutCreatingBackup() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/broken"
+        try sb.addWorktree(wt, branch: "broken")
+        let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
+        try sb.write("logs/HEAD", "not a reflog\n", in: admin)
+        let node = try WTCases.node(sb, wt)
+        let issue = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedUnverified: true)
+        XCTAssertTrue(try XCTUnwrap(issue).contains("reflog"))
+        XCTAssertTrue(wtExists(wt))
+        XCTAssertTrue(wtExists(admin))
+        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
+        try FileManager.default.removeItem(atPath: wt)
+        let prunable = try XCTUnwrap(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []).prunable.first)
+        _ = WorktreeCleanupCore.prune([prunable], repoRoot: sb.repo)
+        XCTAssertTrue(wtExists(admin))
     }
 }
