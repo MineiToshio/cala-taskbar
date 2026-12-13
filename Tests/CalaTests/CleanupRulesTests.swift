@@ -22,7 +22,7 @@ final class CleanupRulesTests: XCTestCase {
                 row("unknown", recognized: false),
                 row("manual", autoMarkable: false),
                 row("app-cache", source: .appCaches),
-                row("trash", operation: .moveToTrash([])),
+                row("manual-delete", autoMarkable: false, operation: .removeItems([])),
                 row("informational", operation: CleanupOperation.none),
                 row("too-small", bytes: 0),
                 row("pending", bytes: nil)
@@ -42,11 +42,10 @@ final class CleanupRulesTests: XCTestCase {
     func testDoneMessageShowsEstimate() {
         let estimate: Int64 = 100_000_000
         XCTAssertEqual(
-            CleanupText.doneMessage(freed: estimate, estimated: estimate, trashed: 0, lang: "es"),
+            CleanupText.doneMessage(freed: estimate, estimated: estimate, lang: "es"),
             "Listo: liberados \(diskBytes(estimate)) (estimado \(diskBytes(estimate)))."
         )
-        let withShortfall = CleanupText.doneMessage(freed: 0, estimated: estimate, trashed: 1, lang: "es")
-        XCTAssertTrue(withShortfall.contains(CleanupText.movedCopiesToTrash.text(lang: "es")))
+        let withShortfall = CleanupText.doneMessage(freed: 0, estimated: estimate, lang: "es")
         XCTAssertTrue(withShortfall.contains(CleanupText.localSnapshots.text(lang: "es")))
     }
 
@@ -115,9 +114,8 @@ final class CleanupRulesTests: XCTestCase {
                 CleanupText.appCacheDetail(apps: 2, openApps: 1),
                 CleanupText.closeApp("Safari"),
                 CleanupText.toolCacheTitle("npm"),
-                CleanupText.doneMessage(freed: 0, estimated: 2_000_000, trashed: 1),
-                CleanupSummary(freed: 2_000_000, trashed: 0, hasPermanent: true, hasTrash: false).title,
-                CleanupSummary(freed: 0, trashed: 2_000_000, hasPermanent: false, hasTrash: true).title
+                CleanupText.doneMessage(freed: 0, estimated: 2_000_000),
+                CleanupSummary(freed: 2_000_000).title
             ]
     }
 

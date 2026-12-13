@@ -126,8 +126,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(Set(try row(.allExceptOpen, rows).paths), [oldPath, folder, weekPath, recentPath])
         let expected = try [oldPath, folder, folder + "/subagents", companion].map(allocated).reduce(0, +)
         XCTAssertEqual(source.measure(oldRow, context())?.bytes, expected)
-        XCTAssertEqual(oldRow.conversationTrashBytes, expected)
-        XCTAssertEqual(oldRow.conversationPermanentBytes, 0)
+        XCTAssertEqual(oldRow.conversationPermanentBytes, expected)
         let model = CleanupModel()
         model.rows = rows
         model.restoreChoices()
@@ -148,17 +147,16 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(model.selectedRows, [oldRow])
         model.chooseConversation(.olderThan7Days)
         XCTAssertEqual(model.selectedRows, [try row(.olderThan7Days, rows)])
-        XCTAssertEqual(model.summary.trashed, expected + (try allocated(weekPath)))
+        XCTAssertEqual(model.summary.freed, expected + (try allocated(weekPath)))
         model.chooseConversation(.archivedOnly)
-        XCTAssertEqual(model.summary.trashed, expected)
+        XCTAssertEqual(model.summary.freed, expected)
         model.chooseConversation(.allExceptOpen)
-        XCTAssertEqual(model.summary.trashed, expected + (try allocated(weekPath)) + (try allocated(recentPath)))
+        XCTAssertEqual(model.summary.freed, expected + (try allocated(weekPath)) + (try allocated(recentPath)))
         let result = source.perform(oldRow, context())
         XCTAssertTrue(result.done)
-        XCTAssertEqual(result.trashedBytes, expected)
-        XCTAssertEqual(result.freedBytes, 0)
-        for name in [old, old + ".jsonl", old + "/subagents/agent-1.jsonl"] {
-            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/" + name))
+        XCTAssertEqual(result.freedBytes, expected)
+        for path in [folder, oldPath, companion, fixture.home + "/.Trash"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: weekPath))
     }
@@ -269,6 +267,26 @@ final class AgentHistorySourceTests: XCTestCase {
         }
     }
 
+    func testTogglingCodexUsesCachedScanWithoutQueriesOrMeasurement() throws {
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 50))
+        _ = try index([(id, path, 50, false)])
+        let ctx = context(busy: { XCTFail("Unexpected busy check"); return nil })
+        let model = CleanupModel(selectionEstimator: .init { _ in XCTFail("Unexpected disk measurement"); return 0 },
+                                 scanContext: ctx)
+        model.rows = source.discover(context())
+        let leaf = try XCTUnwrap(model.visibleSections.first { $0.id == "conversations" }?.children.first)
+        let calls = tools.calls
+        tools.cliIsRunning = { XCTFail("Unexpected process check"); return true }
+        try FileManager.default.removeItem(atPath: path)
+        model.toggleSelection(leaf)
+        XCTAssertTrue(model.selected.contains(leaf.id))
+        XCTAssertGreaterThan(model.summary.freed, 0)
+        model.toggleSelection(leaf)
+        XCTAssertTrue(model.selected.isEmpty)
+        XCTAssertEqual(tools.calls, calls)
+    }
+
     func testCodexVerifiesIndexReadOnlyAndUsesNewestMessageOrIndexUpdate() throws {
         let recentMessage = uuid(), recentIndex = uuid(), old = uuid(), claude = uuid()
         let recentPath = try write(".codex/sessions/rollout-" + recentMessage + ".jsonl", rollout(recentMessage, days: 2))
@@ -287,8 +305,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertNotNil(mixed.warning)
         XCTAssertEqual(try row(.olderThan30Days, rows).paths, [claudePath])
         XCTAssertEqual(mixed.conversationPermanentBytes, try allocated(oldPath))
-        XCTAssertEqual(mixed.conversationTrashBytes, 0)
-        XCTAssertEqual(try row(.olderThan30Days, rows).conversationTrashBytes, try allocated(claudePath))
+        XCTAssertEqual(try row(.olderThan30Days, rows).conversationPermanentBytes, try allocated(claudePath))
         XCTAssertEqual(Set(try codexRow(.olderThan7Days, rows).paths), [oldPath, recentlyIndexedPath])
         XCTAssertEqual(Set(try codexRow(.allExceptOpen, rows).paths), [recentPath, recentlyIndexedPath, oldPath])
         let selection = try codexRow(.archivedOnly, rows)
@@ -457,7 +474,7 @@ final class AgentHistorySourceTests: XCTestCase {
         let selected = try row(.olderThan30Days, source.discover(context()))
         let result = source.perform(selected, context(resourceUsage: { $0 == unavailable ? nil : [] }))
         XCTAssertEqual(result.skippedItems, 1)
-        XCTAssertEqual(result.trashedBytes, try allocated(unavailable))
+        XCTAssertEqual(result.freedBytes, try allocated(unavailable))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unavailable))
         XCTAssertFalse(FileManager.default.fileExists(atPath: movable))
     }

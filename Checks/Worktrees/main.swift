@@ -176,20 +176,6 @@ enum WTCases {
         ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue ?? 0
     }
     static func text(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
-    /// A stand-in for the Trash: moves the folder into `<sandbox>/Trash/` and says where it went.
-    static func trasher(_ sb: WTSandbox) -> (String) throws -> String? {
-        { path in
-            let trash = sb.base + "/Trash"
-            try FileManager.default.createDirectory(atPath: trash, withIntermediateDirectories: true)
-            let target = trash + "/" + (path as NSString).lastPathComponent + "-" + UUID().uuidString.prefix(8)
-            try FileManager.default.moveItem(atPath: path, toPath: target)
-            return target
-        }
-    }
-    static func trashed(_ sb: WTSandbox, _ name: String) -> String? {
-        ((try? FileManager.default.contentsOfDirectory(atPath: sb.base + "/Trash")) ?? [])
-            .first { $0.hasPrefix(name + "-") }.map { sb.base + "/Trash/" + $0 }
-    }
 
     // 1. Clean and merged: removable. Also covers "clean" (ahead of main, branch survives) and roots inside the main worktree.
     static func case1CleanMerged() throws {
@@ -229,9 +215,9 @@ enum WTCases {
         expect(behind.verdict == .clean, "clean worktree on a surviving branch should be clean, \(describe(behind))")
         expect(behind.verdict.removable, "clean is removable")
 
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: []) != nil, "permanent removal refused")
-        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
-        expect(trashed(sb, node.name) != nil, "clean copy is recoverable")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: []) != nil, "unconfirmed removal refused")
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true)
+        expect(!scan(sb).prunable.contains { $0.path == node.path }, "only this registration was pruned")
         expect(message == nil, "removing a cleanMerged worktree should succeed, got \(String(describing: message))")
         expect(!wtExists(merged), "worktree directory should be gone")
         let survivors = try sb.branches()
@@ -312,13 +298,13 @@ enum WTCases {
         expect([p, a, integration, deep].allSatisfy(wtExists), "nothing may be deleted when refused")
         expect(wtExists(a + "/Sources/Logic.swift"), "unique file must still be there")
 
-        let removed = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
+        let removed = WorktreeCleanupCore.remove(parent, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true)
         expect(removed != nil, "groups are informational")
         expect([p, a, integration, deep].allSatisfy(wtExists), "every nested copy stays in place")
     }
 
-    // 4. Config edits and unverified files require Trash, including when a parent branch holds the same blob.
-    static func case4ConfigRequiresTrash() throws {
+    // 4. Config edits and unverified files require review, including when a parent branch holds the same blob.
+    static func case4ConfigRequiresReview() throws {
         let sb = try WTSandbox()
         let p = sb.base + "/p"
         let c = p + "/.work-copies/build/wt/c"
@@ -340,7 +326,7 @@ enum WTCases {
         guard let parent = find(result, p), let lane = find(result, c), let laneD = find(result, d) else {
             expect(false, "p, c or d missing from the scan"); return
         }
-        expect(lane.verdict == .unique && !lane.verdict.removable, "modified settings must go to Trash")
+        expect(lane.verdict == .unique && !lane.verdict.removable, "modified settings requires review")
         let launch = change(laneD, "config/service.json")
         expect(launch?.kind == .unique, "launch.json edits are work, \(describe(laneD))")
         expect(launch?.added == 1 && launch?.removed == 1, "launch.json is a one-line change, got \(String(describing: launch))")
@@ -363,12 +349,12 @@ enum WTCases {
         expect(refusedGroup != nil, "the group has unique work: refuse")
         expect([p, c, d].allSatisfy(wtExists), "nothing deleted when refused")
 
-        expect(WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, busyDirs: []) != nil, "no permanent deletion")
-        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
-        expect(removedLane == nil, "the confirmed copy goes to Trash, got \(String(describing: removedLane))")
+        expect(WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, busyDirs: []) != nil, "no unconfirmed deletion")
+        let removedLane = WorktreeCleanupCore.remove(lane, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true)
+        expect(removedLane == nil, "the confirmed copy is deleted, got \(String(describing: removedLane))")
         expect(!wtExists(c), "c is gone")
         let backup = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups/work/"])
-        expect(!backup.isEmpty, "moving to Trash publishes a snapshot")
+        expect(!backup.isEmpty, "deletion publishes a snapshot")
         let ports = try sb.git(["show", backup + ":config/ports.env"])
         expect(ports.contains("3101"), "the snapshot contains the exact port change")
         expect(wtExists(p) && wtExists(d), "the parent and the sibling are untouched")
@@ -376,9 +362,8 @@ enum WTCases {
         expect(laneBranches.contains("lane"), "branch survives")
     }
 
-    // 5. Unique code: never deleted. Without the Trash it refuses; with it the folder goes to the Trash whole, and git
-    // keeps its registration (the entry shows as prunable) so nothing it references is lost.
-    static func case5UniqueAndTrash() throws {
+    // 5. A confirmed deletion saves tracked and untracked work.
+    static func case5UniqueAndSnapshot() throws {
         let sb = try WTSandbox()
         let wt = sb.base + "/w5"
         try sb.addWorktree(wt, branch: "feat")
@@ -397,18 +382,18 @@ enum WTCases {
         expect(change(node, "Sources/New.swift")?.kind == .unique, "new source file is unique, \(describe(node))")
 
         let refused = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: [])
-        expect(refused != nil, "removal without the Trash must refuse")
+        expect(refused != nil, "removal without confirmation must refuse")
         expect(wtExists(wt + "/Sources/New.swift") && wtExists(wt + "/Sources/App.swift"), "files must remain")
 
-        let moved = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: [])
-        expect(moved == nil, "moving to the Trash should succeed, got \(String(describing: moved))")
+        let moved = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true)
+        expect(moved == nil, "confirmed removal should succeed, got \(String(describing: moved))")
         expect(!wtExists(wt), "the folder left its place")
-        guard let inTrash = trashed(sb, "w5") else { expect(false, "the folder is not in the Trash"); return }
-        expect(text(inTrash + "/Sources/App.swift") == edited, "the edit is in the Trash")
-        expect(text(inTrash + "/Sources/New.swift") == "struct Fresh { let value = \"new file\" }\n", "the new file is in the Trash")
-        let after = scan(sb)
-        expect(after.prunable.contains { wtReal($0.path) == wtReal(wt) || $0.path.hasSuffix("/w5") },
-               "git keeps the registration, now an entry whose folder is gone, got \(after.prunable.map(\.path))")
+        let ref = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups/work/"])
+        let recovered = try sb.git(["show", ref + ":Sources/App.swift"])
+        let newFile = try sb.git(["show", ref + ":Sources/New.swift"])
+        expect(recovered == edited.trimmingCharacters(in: .newlines), "the edit is recoverable")
+        expect(newFile.contains("new file"), "the new file is recoverable")
+        expect(!scan(sb).prunable.contains { $0.path.hasSuffix("/w5") }, "registration removed")
         let featBranches = try sb.branches()
         expect(featBranches.contains("feat"), "branch survives")
     }
@@ -433,13 +418,13 @@ enum WTCases {
         expect(node.verdict == .locked && node.groupVerdict == .locked, "locked verdict, \(describe(node))")
         expect(!node.verdict.removable && !node.verdict.hasUniqueWork && !node.verdict.allowsEmptying, "locked is never touched")
         expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: []) != nil, "locked: refuse")
-        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) != nil, "locked: refuse even to the Trash")
+        expect(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true) != nil, "locked: refuse even to the Trash")
         expect(wtExists(l), "locked worktree is untouched")
 
         expect(child.verdict == .locked, "nested locked child, \(describe(child))")
         expect(holder.verdict == .cleanMerged, "the holder itself is clean, \(describe(holder))")
         expect(holder.groupVerdict == .locked, "a locked descendant locks the group, \(describe(holder))")
-        expect(WorktreeCleanupCore.remove(holder, repoRoot: sb.repo, trash: trasher(sb), busyDirs: []) != nil, "group with a locked child: refuse")
+        expect(WorktreeCleanupCore.remove(holder, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true) != nil, "group with a locked child: refuse")
         expect(wtExists(p) && wtExists(c), "neither the holder nor its locked child may be deleted")
     }
 
@@ -508,9 +493,9 @@ let wtCases: [(String, () throws -> Void)] = [
     ("1 clean and merged", WTCases.case1CleanMerged),
     ("2 detached on ancestor", WTCases.case2DetachedOnAncestor),
     ("3 nested worktrees", WTCases.case3Nested),
-    ("4 configuration changes require Trash", WTCases.case4ConfigRequiresTrash),
-    ("5 unique work goes to the Trash", WTCases.case5UniqueAndTrash),
-    ("snapshot keeps new work and leaves ignored work in the copy", {
+    ("4 configuration changes require review", WTCases.case4ConfigRequiresReview),
+    ("5 unique work survives in the snapshot", WTCases.case5UniqueAndSnapshot),
+    ("snapshot keeps new work and excludes ignored files", {
         let sb = try WTSandbox()
         let wt = sb.base + "/local"
         try sb.addWorktree(wt, branch: "local")
@@ -518,7 +503,7 @@ let wtCases: [(String, () throws -> Void)] = [
         try sb.write(".work-copies/notes", "personal", in: wt)
         guard let node = WTCases.find(WTCases.scan(sb), wt) else { expect(false, "missing worktree"); return }
         expect(node.changes.contains { $0.path == ".work-copies/notes" && $0.kind == .unique }, "unknown ignored work is unique")
-        let result = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, trash: WTCases.trasher(sb), busyDirs: [])
+        let result = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true)
         expect(result == nil, "snapshot failed: \(String(describing: result))")
         let ref = try sb.git(["for-each-ref", "--format=%(refname)", "refs/cala-backups/"])
         let draft = try sb.git(["show", ref + ":new file.txt"])

@@ -13,7 +13,7 @@ enum CleanupRules {
 
     static func operationRoots(_ row: CleanupRow) -> [String] {
         switch row.operation {
-        case let .emptyContents(paths, _), let .removeItems(paths), let .moveToTrash(paths): return paths
+        case let .emptyContents(paths, _), let .removeItems(paths): return paths
         case let .projectRegenerable(_, dirs): return dirs.map(\.path)
         case .commands: return row.measureRoots + row.paths
         case .none: return []
@@ -30,12 +30,45 @@ enum CleanupRules {
 
     private static func withoutOverlaps(_ rows: [CleanupRow], excluding roots: [String],
                                         rootsForRow: (CleanupRow) -> [String]) -> [CleanupRow] {
-        var occupied = roots
-        return rows.filter { row in
+        var occupied = PathIndex(roots)
+        return rows.enumerated().compactMap { index, row in
             let candidates = rootsForRow(row)
-            guard !candidates.contains(where: { CacheSourceSupport.overlaps($0, any: occupied) }) else { return false }
-            occupied += candidates
-            return true
+            guard !occupied.overlaps(candidates) else { return nil }
+            if index < rows.count - 1 { occupied.insert(candidates) }
+            return row
+        }
+    }
+
+    /// Index both exact names and their parent paths. Comparing long conversation
+    /// lists against many selected worktrees is linear in path depth.
+    struct PathIndex {
+        private var names = Set<String>()
+        private var parents = Set<String>()
+
+        init(_ roots: [String]) { insert(roots) }
+
+        mutating func insert(_ paths: [String]) {
+            for path in paths {
+                var key = path.precomposedStringWithCanonicalMapping.lowercased()
+                guard names.insert(key).inserted else { continue }
+                while let slash = key.lastIndex(of: "/"), slash != key.startIndex {
+                    key.removeSubrange(slash...)
+                    if !parents.insert(key).inserted { break }
+                }
+            }
+        }
+
+        func overlaps(_ paths: [String]) -> Bool {
+            guard !names.isEmpty else { return false }
+            return paths.contains { path in
+                var key = path.precomposedStringWithCanonicalMapping.lowercased()
+                if parents.contains(key) || names.contains(key) { return true }
+                while let slash = key.lastIndex(of: "/"), slash != key.startIndex {
+                    key.removeSubrange(slash...)
+                    if names.contains(key) { return true }
+                }
+                return false
+            }
         }
     }
 
@@ -64,7 +97,6 @@ enum CleanupRules {
             guard row.isRecommended, row.source != .appCaches else { return false }
             switch row.operation {
             case .none: return false
-            case .moveToTrash: return row.source == .projects && !row.dependencyFolders.isEmpty
             case .emptyContents, .removeItems, .commands, .projectRegenerable: return true
             }
         }
@@ -77,9 +109,8 @@ enum CleanupRules {
 enum CleanupText: CaseIterable {
     case title, reviewAndFreeSpace, markRecommended, agentCopies, projectFolders, addFolder, removeFolder
     case tools, appsAndBrowsers, docker, xcodeAndroid, xdgCache, aiModels, agentHistory
-    case biggestItems, savedWork, restore, putBack, showInFinder
-    case trash, autoEmptyTrashNotice, savedCopiesInTrash
-    case dependenciesReinstall, onlyInTrash, localSnapshots, movedCopiesToTrash
+    case biggestItems, savedWork, restore, showInFinder
+    case dependenciesReinstall, localSnapshots
     case diskAttention, diskCritical, unrecognizedFolder, modelRedownload, ollamaHint
     case dockerUnusedImages, dockerBuildCache, dockerVolumes, dockerImageWarning, dockerSpaceDelay
     case derivedData, archives, unavailableSimulators, deviceSupport, deviceSupportWarning
@@ -106,25 +137,13 @@ enum CleanupText: CaseIterable {
         case .biggestItems: return ("Largest items", "Lo que más ocupa")
         case .savedWork: return ("Work saved by Cala", "Trabajo guardado por Cala")
         case .restore: return ("Restore", "Restaurar")
-        case .putBack: return ("Put back from Trash", "Devolver de la Papelera")
         case .showInFinder: return ("Show in Finder", "Mostrar en Finder")
-        case .trash: return ("Trash", "Papelera")
-        case .autoEmptyTrashNotice:
-            return ("macOS automatically removes items from the Trash after 30 days.",
-                    "macOS elimina automáticamente los elementos de la Papelera después de 30 días.")
-        case .savedCopiesInTrash:
-            return ("The Trash contains copies moved by Cala. Emptying it deletes those copies permanently.",
-                    "La Papelera contiene copias movidas por Cala. Al vaciarla, se eliminan de forma permanente.")
         case .dependenciesReinstall:
             return ("Dependencies will be reinstalled the next time the project runs.",
                     "Las dependencias se reinstalan la próxima vez que se ejecute el proyecto.")
-        case .onlyInTrash: return ("Only kept in the Trash", "Solo quedan en la Papelera")
         case .localSnapshots:
             return ("Local snapshots may keep some of that space in use.",
                     "Las instantáneas locales pueden seguir ocupando parte de ese espacio.")
-        case .movedCopiesToTrash:
-            return ("Copies moved to the Trash still take up space until the Trash is emptied.",
-                    "Las copias movidas a la Papelera siguen ocupando espacio hasta que se vacíe.")
         case .diskAttention: return ("Disk space is running low.", "Queda poco espacio en disco.")
         case .diskCritical: return ("Disk space is critically low.", "Queda muy poco espacio en disco.")
         case .unrecognizedFolder: return ("Cala does not recognize this folder.", "Cala no reconoce esta carpeta.")
@@ -186,15 +205,12 @@ enum CleanupText: CaseIterable {
         let phrases: [(String, String)] = [
             ("the worktree changed since it was checked; scan again", "la copia cambió desde que se revisó; vuelve a analizar"),
             ("not in the worktree list anymore; scan again", "git ya no la tiene en su lista; vuelve a analizar"),
-            ("has unsaved work; it can only go to the Trash", "tiene trabajo sin guardar; solo puede ir a la Papelera"),
             ("could not check which folders are in use", "no se pudo comprobar qué carpetas están en uso; no se borró nada"),
             ("the folder changed since it was checked", "la carpeta cambió desde que se revisó"),
             ("could not keep the orphan commits", "no se pudieron guardar los commits sin rama"),
             ("could not save the changes", "no se pudieron guardar los cambios"),
             ("could not lock the worktree", "no se pudo proteger la copia"),
             ("could not unlock the worktree", "no se pudo quitar la protección de la copia"),
-            ("could not be emptied completely; the copy was not moved to the Trash",
-             "no se pudo vaciar del todo; la copia no se movió a la Papelera"),
             ("moved out of the copy but could not be deleted; Cala tries again on the next scan",
              "se sacó de la copia pero no se pudo borrar; Cala lo intentará en el próximo análisis"),
             ("refusing to remove the main worktree", "la copia principal del proyecto no se quita"),
@@ -236,8 +252,6 @@ enum CleanupText: CaseIterable {
         return message
     }
 
-    static var autoEmptyTrash: String { CleanupText.autoEmptyTrashNotice.text() }
-
     static func sectionTitle(_ source: CleanupSourceID, lang: String? = appLanguage) -> String {
         let title: CleanupText
         switch source {
@@ -268,14 +282,11 @@ enum CleanupText: CaseIterable {
         }
     }
 
-    static func doneMessage(freed: Int64, estimated: Int64, trashed: Int, lang: String? = appLanguage) -> String {
+    static func doneMessage(freed: Int64, estimated: Int64, lang: String? = appLanguage) -> String {
         let actual = diskBytes(max(0, freed))
         let estimate = diskBytes(max(0, estimated))
         var lines = [calendarText("Done: freed \(actual) (estimated \(estimate)).",
                                   "Listo: liberados \(actual) (estimado \(estimate)).", preferredLanguage: lang)]
-        if trashed > 0 {
-            lines.append(movedCopiesToTrash.text(lang: lang))
-        }
         // A small fluctuation in available space is normal. Explain a shortfall of over half the estimate.
         if estimated > 0 && max(0, freed) < estimated - estimated / 2 {
             lines.append(localSnapshots.text(lang: lang))

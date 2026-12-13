@@ -6,6 +6,8 @@ enum CleanupFS {
     struct Identity: Equatable {
         let device: dev_t
         let inode: ino_t
+        let birthSeconds: Int
+        let birthNanos: Int
         let type: mode_t
         let size: off_t
         let allocatedBytes: Int64
@@ -15,6 +17,8 @@ enum CleanupFS {
         init(_ info: stat) {
             device = info.st_dev
             inode = info.st_ino
+            birthSeconds = info.st_birthtimespec.tv_sec
+            birthNanos = info.st_birthtimespec.tv_nsec
             type = info.st_mode & S_IFMT
             allocatedBytes = type == S_IFREG ? Int64(info.st_blocks) * 512 : 0
             size = type == S_IFDIR ? 0 : info.st_size
@@ -190,160 +194,38 @@ enum CleanupFS {
 
     /// Removes explicitly named entries. If lsof could not read busy paths, nothing is removed.
     static func removeItems(_ paths: [String], context: CleanupContext) -> [String] {
-        changeItems(paths, context: context) { parent, name, path, device in
-            Removal(device: device, home: context.home, keep: [], busy: [], isCancelled: context.isCancelled)
+        // Preflight every member before deleting the first transcript or companion.
+        let issues = changeItems(paths, context: context) { parent, name, path, _ in
+            guard let info = entry(at: parent, name: name),
+                  context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true else {
+                return problem(path, tx("The item changed.", "El elemento cambió."))
+            }
+            return nil
+        }
+        guard issues.isEmpty else { return issues }
+        return changeItems(paths, context: context) { parent, name, path, device in
+            Removal(approved: context.approvedEntries, device: device, home: context.home,
+                    keep: [], busy: [], isCancelled: context.isCancelled)
                 .remove(at: parent, name: name, path: path)
         }
     }
 
-    /// The worktree caller checks the Git snapshot and inventory on both sides of this rename.
-    /// Pin the parent descriptors too, so a substituted ancestor cannot redirect the move.
-    static func trashLinkedCopy(_ path: String, identity: WorktreeDirectoryID, home: String) -> String? {
-        guard allowedPath(path, home: home) == path else { return nil }
-        let homeFD = openDirectory(home)
-        guard homeFD >= 0 else { return nil }
-        defer { close(homeFD) }
-        guard mkdirat(homeFD, ".Trash", 0o700) == 0 || errno == EEXIST else { return nil }
-        let trash = openat(homeFD, ".Trash", directoryFlags)
-        guard trash >= 0 else { return nil }
-        defer { close(trash) }
-        var target = stat()
-        guard fstat(trash, &target) == 0, target.st_uid == getuid(), target.st_dev == identity.device else { return nil }
-        return withParent(of: path) { parent, name -> String? in
-            for destination in [name, name + "-" + UUID().uuidString] {
-                guard let current = entry(at: parent, name: name), WorktreeDirectoryID(current) == identity else { return nil }
-                if renameatx_np(parent, name, trash, destination, UInt32(RENAME_EXCL)) == 0 {
-                    return home + "/.Trash/" + destination
-                }
-                if errno != EEXIST { break }
-            }
-            return nil
-        } ?? nil
+    static func deletePinnedFolder(_ dir: WorktreeRegenerableDir, approved: Identity, ctx: CleanupContext,
+                                   beforeDelete: ((String) -> Void)? = nil) -> String? {
+        guard allowedPath(dir.path, home: ctx.home) == dir.path,
+              let identity = dir.identity, let inventory = dir.pinnedInventory,
+              Identity.read(dir.path) == approved, approved.device == homeDevice(ctx.home) else {
+            return tx("Could not verify the folder.", "No se pudo verificar la carpeta.")
+        }
+        beforeDelete?(dir.path)
+        return WorktreeCleanupCore.deletePinnedTree(dir.path, identity: identity, inventory: inventory,
+                                                   isCancelled: ctx.isCancelled)
     }
 
-    /// Move only the pinned directory entry. Recheck its physical inventory in the Trash
-    /// and put it back without replacing anything if it changed during the move.
-    static func movePinnedFolder(_ dir: WorktreeRegenerableDir, approved: CleanupFS.Identity, ctx: CleanupContext,
-                                 recoveryLocations: inout [String], afterTrashMove: ((String) -> Void)? = nil) -> String? {
-        let unavailable = tx("Could not move the folder to the Trash.", "No se pudo mover la carpeta a la Papelera.")
-        let components = dir.path.split(separator: "/").map(String.init)
-        guard CacheSourceSupport.absolutePath(dir.path) == dir.path,
-              let name = components.last, let inventory = dir.trashInventory else { return unavailable }
-        let parent = WorktreeCleanupCore.openNoFollow("/", components.dropLast())
-        guard parent >= 0 else { return unavailable }
-        defer { close(parent) }
-        let home = WorktreeCleanupCore.realPath(ctx.home).split(separator: "/").map(String.init)
-        guard !home.isEmpty else { return unavailable }
-        let homeFD = WorktreeCleanupCore.openNoFollow("/", home[...])
-        guard homeFD >= 0 else { return unavailable }
-        defer { close(homeFD) }
-        guard mkdirat(homeFD, ".Trash", 0o700) == 0 || errno == EEXIST else { return unavailable }
-        let trash = openat(homeFD, ".Trash", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard trash >= 0 else { return unavailable }
-        defer { close(trash) }
-
-        var target = stat(), current = stat()
-        func stillApproved() -> Bool {
-            WorktreeCleanupCore.trashInventory(dir.path, isCancelled: ctx.isCancelled) == inventory
-                && fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0 && CleanupFS.Identity(current) == approved
-                && WorktreeDirectoryID(current) == dir.identity && WorktreeDirectoryID.read(dir.path) == dir.identity
-                && !ctx.isCancelled()
-        }
-        guard fstat(trash, &target) == 0, target.st_uid == getuid(), target.st_dev == approved.device,
-              stillApproved() else { return unavailable }
-        var destination = name
-        if renameatx_np(parent, name, trash, destination, UInt32(RENAME_EXCL)) != 0 {
-            guard errno == EEXIST, stillApproved() else { return unavailable }
-            destination += "-" + UUID().uuidString
-            guard renameatx_np(parent, name, trash, destination, UInt32(RENAME_EXCL)) == 0 else { return unavailable }
-        }
-        let trashed = WorktreeCleanupCore.realPath(ctx.home) + "/.Trash/" + destination
-        let kept = tx("The folder changed and was kept at ", "La carpeta cambió y se conservó en ") + trashed
-        guard fstatat(trash, destination, &current, AT_SYMLINK_NOFOLLOW) == 0 else { return kept }
-        let moved = current
-        afterTrashMove?(trashed)
-        if WorktreeDirectoryID(moved) == dir.identity, WorktreeCleanupCore.trashInventory(trashed) == inventory {
-            return nil
-        }
-        if fstatat(trash, destination, &current, AT_SYMLINK_NOFOLLOW) == 0, WorktreeCleanupCore.sameMovedEntry(current, moved),
-           renameatx_np(trash, destination, parent, name, UInt32(RENAME_EXCL)) == 0 {
-            return tx("The folder changed and was put back.", "La carpeta cambió y se devolvió a su lugar.")
-        }
-        recoveryLocations.append(trashed)
-        return kept
-    }
-
-    /// Moves entries to the home Trash using an exclusive rename on the same volume.
-    static func moveToTrash(_ paths: [String], context: CleanupContext) -> [String] {
-        guard !paths.isEmpty else { return [] }
-        guard !context.isCancelled() else { return [cancelled] }
-        guard let home = absolutePath(context.home) else { return [homeUnavailable] }
-        let homeFD = openDirectory(home)
-        guard homeFD >= 0 else { return [homeUnavailable] }
-        defer { close(homeFD) }
-
-        guard mkdirat(homeFD, ".Trash", 0o700) == 0 || errno == EEXIST else { return [homeUnavailable] }
-        let trashFD = openat(homeFD, ".Trash", directoryFlags)
-        guard trashFD >= 0 else { return [homeUnavailable] }
-        defer { close(trashFD) }
-        var trash = stat()
-        guard fstat(trashFD, &trash) == 0, trash.st_uid == getuid() else { return [homeUnavailable] }
-
-        struct Member {
-            let parent: Int32
-            let name: String
-            let path: String
-            let identity: Identity
-        }
-        var members: [Member] = []
-        defer { for member in members { close(member.parent) } }
-        let issues = changeItems(paths, context: context) { parent, name, path, device in
-            guard trash.st_dev == device, let info = entry(at: parent, name: name),
-                  context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true,
-                  !members.contains(where: { pathKey($0.name) == pathKey(name) }) else {
-                return problem(path, tx("Could not verify the group.", "No se pudo verificar el grupo."))
-            }
-            let saved = dup(parent)
-            guard saved >= 0 else { return problem(path, tx("Could not open the folder.", "No se pudo abrir la carpeta.")) }
-            members.append(Member(parent: saved, name: name, path: path, identity: Identity(info)))
-            return nil
-        }
-        guard issues.isEmpty else { return issues }
-
-        var destination = trashFD
-        var group: String?
-        if members.contains(where: { entry(at: trashFD, name: $0.name) != nil || errno != ENOENT }) {
-            let name = "Cala-" + UUID().uuidString
-            guard mkdirat(trashFD, name, 0o700) == 0 else { return [homeUnavailable] }
-            destination = openat(trashFD, name, directoryFlags)
-            guard destination >= 0 else { return [homeUnavailable] }
-            group = name
-        }
-        defer {
-            if let group {
-                close(destination)
-                _ = unlinkat(trashFD, group, AT_REMOVEDIR) // succeeds only after a complete rollback
-            }
-        }
-
-        var moved: [Member] = []
-        for member in members {
-            guard !context.isCancelled(), outsideCheckout(member.parent, home: home),
-                  entry(at: member.parent, name: member.name).map(Identity.init) == member.identity,
-                  renameatx_np(member.parent, member.name, destination, member.name, UInt32(RENAME_EXCL)) == 0 else {
-                var problems = [problem(member.path, tx("Could not move the group to the Trash.", "No se pudo mover el grupo a la Papelera."))]
-                for previous in moved.reversed() {
-                    guard entry(at: destination, name: previous.name).map(Identity.init) == previous.identity,
-                          renameatx_np(destination, previous.name, previous.parent, previous.name, UInt32(RENAME_EXCL)) == 0 else {
-                        problems.append(problem(previous.path, tx("The item remains in the Trash.", "El elemento permanece en la Papelera.")))
-                        continue
-                    }
-                }
-                return problems
-            }
-            moved.append(member)
-        }
-        return []
+    /// A directory descriptor remains valid even after a rename out of the approved tree.
+    static func stillAtPath(_ fd: Int32, _ path: String) -> Bool {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        return fcntl(fd, F_GETPATH, &buffer) == 0 && String(validatingUTF8: buffer) == path
     }
 
     private static func changeItems(_ paths: [String], context: CleanupContext,
@@ -429,7 +311,7 @@ enum CleanupFS {
         return contains(archives, candidate) || contains(candidate, archives)
     }
 
-    private static func allowedPath(_ path: String, home: String) -> String? {
+    static func allowedPath(_ path: String, home: String) -> String? {
         guard let path = absolutePath(path), let home = absolutePath(home), home != "/" else { return nil }
         let key = pathKey(path), homeKey = pathKey(home)
         guard !contains(key, homeKey), !overlapsArchives(path, home: home) else { return nil }
@@ -607,7 +489,8 @@ enum CleanupFS {
                 if keepDescendant { return nil }
                 guard outsideCheckout(parent, home: home) else { return problem(path, protectedTree) }
                 let bytes = reclaimableBytes(at: path, info: info)
-                guard !isCancelled(), entry(at: parent, name: name).map(Identity.init) == Identity(info) else {
+                guard !isCancelled(), CleanupFS.stillAtPath(parent, (path as NSString).deletingLastPathComponent),
+                      entry(at: parent, name: name).map(Identity.init) == Identity(info) else {
                     return problem(path, tx("The item changed.", "El elemento cambió."))
                 }
                 // unlinkat removes the directory entry itself, including a symbolic link.
@@ -628,10 +511,10 @@ enum CleanupFS {
             if let issue = empty(fd, path: path) { return issue }
             if keepDescendant { return nil }
             if isCancelled() { return cancelled }
-            guard let current = entry(at: parent, name: name), sameEntry(opened, current) else {
+            guard outsideCheckout(fd, home: home), CleanupFS.stillAtPath(fd, path),
+                  let current = entry(at: parent, name: name), Identity(opened) == Identity(current) else {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
-            guard outsideCheckout(fd, home: home) else { return problem(path, protectedTree) }
             guard unlinkat(parent, name, AT_REMOVEDIR) == 0 else {
                 return problem(path, tx("Could not delete the folder.", "No se pudo borrar la carpeta."))
             }

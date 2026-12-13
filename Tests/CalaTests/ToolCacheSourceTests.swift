@@ -193,7 +193,7 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(row.isSelectable)
     }
 
-    func testUnknownNpmLayoutOnlyMovesItsPinnedFolderToFixtureTrash() throws {
+    func testUnknownNpmLayoutDeletesOnlyItsPinnedFolder() throws {
         let cache = try directory("npm")
         try writeFile("npm/_cacache/new-format/file")
         let target = try writeFile("other/data")
@@ -211,10 +211,11 @@ final class ToolCacheSourceTests: XCTestCase {
         let details = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(details.unverifiedItems.map(\.id), [row.id])
         XCTAssertEqual(details.defaultFocus, .cancel)
-        XCTAssertFalse(details.total.hasPermanent)
+        XCTAssertEqual(details.total.freed, row.estimate?.bytes)
         let result = source.perform(row, ctx)
         XCTAssertTrue(result.done, result.problems.joined())
-        XCTAssertTrue(FileManager.default.fileExists(atPath: home.path + "/.Trash/_cacache/new-format/file"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.path + "/.Trash/_cacache/new-format/file"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache + "/_cacache"))
         XCTAssertEqual(try String(contentsOfFile: target), "fixture")
         XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("clean") })
     }

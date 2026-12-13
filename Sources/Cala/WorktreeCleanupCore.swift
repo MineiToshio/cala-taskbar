@@ -2,7 +2,7 @@ import Foundation
 
 // Worktree cleanup core: classifies every change in each linked worktree of a repository, decides whether removing
 // it can lose work, finds the dependency and cache folders that can be emptied, and removes worktrees inner-first
-// (a worktree with unique work only ever goes to the Trash). Foundation only, so the check script can compile it on
+// after saving a Git snapshot. Foundation only, so the check script can compile it on
 // its own. Rule above all: when in doubt the answer is `unique` or `error`, never removable, and branches are never
 // deleted.
 
@@ -48,7 +48,7 @@ enum WorktreeVerdict: Equatable {
         }
     }
 
-    /// Work that exists only here: the copy can only go to the Trash, never be deleted for good.
+    /// Work that exists only here: the copy needs explicit review.
     var hasUniqueWork: Bool { self == .unique }
 
     /// Dependency and cache folders may be emptied: everything but locked, in use, another project inside or an error.
@@ -85,7 +85,7 @@ struct WorktreeNode: Equatable {
     let locked: Bool
     let detached: Bool
     var identity: WorktreeDirectoryID?
-    var trashInventory: WorktreeCleanupCore.TrashInventory?
+    var pinnedInventory: WorktreeCleanupCore.PinnedInventory?
     var childContainers: [String: WorktreeDirectoryID] = [:]
     var children: [WorktreeNode] = []
     var changes: [WorktreeFileChange] = []
@@ -106,9 +106,11 @@ struct WorktreeNode: Equatable {
     var lastCommit: Date? = nil
     /// The reason given to `git worktree lock`, if any.
     var lockReason: String? = nil
-    /// Window scans classify Git changes separately from the complete physical Trash inventory.
+    /// Window scans classify Git changes separately from the complete physical inventory.
     var cleanupClassification = false
 
+    var omittedFiles = Set<String>()
+    var ignoredFiles = 0
     var mayExceedSnapshotLimits: Bool {
         var remaining = CleanupLimits.snapshotMaxBytes
         for change in changes where change.status != "!!" && change.status != "D" {
@@ -133,7 +135,7 @@ struct WorktreeRegenerableDir: Equatable {
     var inventory: String?
     var verifiedLock = false
     var identity: WorktreeDirectoryID?
-    var trashInventory: WorktreeCleanupCore.TrashInventory?
+    var pinnedInventory: WorktreeCleanupCore.PinnedInventory?
 }
 
 /// Include birth time so a stale registration also rejects a recycled inode.
@@ -315,13 +317,9 @@ enum WorktreeGit {
 // MARK: - Core
 
 enum WorktreeCleanupCore {
-    /// Reason of the lock Cala puts on a copy it moves to the Trash. Only a lock with exactly this reason is ever
-    /// lifted by Cala: when the folder is back in its place, or when the user cleans the entry after emptying the Trash.
+    /// Only lift the exact lock used by older releases when restoring a legacy checkout.
     static let trashLockReason = "Cala: en la Papelera"
     private static let moveLock = NSLock()
-    private static var movingToTrash = Set<String>()
-
-    static func movingToTrash(_ path: String) -> Bool { moveLock.withLock { movingToTrash.contains(path) } }
 
     /// Ignored folders that only build tools write: generated wherever they appear in the path. `.wrangler` is not
     /// one: it keeps a local database's state.
@@ -391,7 +389,7 @@ enum WorktreeCleanupCore {
             if !readOnly && !restored.isEmpty {
                 for e in restored {
                     moveLock.withLock {
-                        if !movingToTrash.contains(e.path), isRestoredCopy(e, ctx: ctx) {
+                        if isRestoredCopy(e, ctx: ctx) {
                             _ = WorktreeGit.run(["worktree", "unlock", e.path], cwd: ctx.mainPath, timeout: 30)
                         }
                     }
@@ -574,7 +572,7 @@ enum WorktreeCleanupCore {
         else { node.verdict = node.inMain ? .cleanMerged : .clean }
         node.groupVerdict = children.reduce(node.verdict) { WorktreeVerdict.worst($0, $1.groupVerdict) }
         if pinInventory, children.isEmpty {
-            node.trashInventory = trashInventory(e.path, linkedWorktree: true)
+            pinForDeletion(&node)
         }
         return node
     }
@@ -1133,14 +1131,33 @@ enum WorktreeCleanupCore {
         }
     }
 
-    /// Moves a verified leaf checkout intact, retaining its index and a separate snapshot.
-    static func remove(_ node: WorktreeNode, repoRoot: String, trash: ((String) throws -> String?)? = nil,
+    /// Called on scan workers only. Use the same raw-blob accounting as the snapshot
+    /// for potentially oversized or unverified checkouts, including hidden edits.
+    static func pinForDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool = { false }) {
+        guard let identity = node.identity, WorktreeDirectoryID.read(node.path) == identity,
+              let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled),
+              let ignored = ignoredCount(node.path) else { return }
+        if node.mayExceedSnapshotLimits || node.verificationProblem != nil {
+            guard let raw = try? rawTree(node, store: false) else { return }
+            node.omittedFiles = Set(raw.omitted.keys)
+        }
+        guard !isCancelled(), WorktreeDirectoryID.read(node.path) == identity else { return }
+        node.ignoredFiles = ignored
+        node.pinnedInventory = inventory
+    }
+
+    private static func ignoredCount(_ path: String) -> Int? {
+        let list = WorktreeGit.runData(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], cwd: path)
+        guard list.status == 0, readWarning(list.err) == nil else { return nil }
+        return list.out.reduce(0) { $0 + ($1 == 0 ? 1 : 0) }
+    }
+
+    static func remove(_ node: WorktreeNode, repoRoot: String, confirmed: Bool = false,
                        busyDirs: [String]?, finishedOnly: Bool = false, approvedBusy: Bool = false,
-                       approvedUnverified: Bool = false, warnedAboutTrashOnly: Bool = false,
-                       beforeMove: (() throws -> Void)? = nil, snapshotBytes: ((Int64) -> Void)? = nil,
-                       warnings: ((String) -> Void)? = nil) -> String? {
+                       approvedUnverified: Bool = false, approvedLoss: Bool = false,
+                       beforeDelete: (() throws -> Void)? = nil, warnings: ((String) -> Void)? = nil) -> String? {
         let name = node.name, p = node.path
-        guard let trash, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
+        guard confirmed, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
         guard let busyDirs else { return name + ": could not check which folders are in use" }
         func blocker(_ verdict: WorktreeVerdict) -> String? {
             switch verdict {
@@ -1152,7 +1169,7 @@ enum WorktreeCleanupCore {
         }
         if let why = blocker(node.verdict) { return name + ": " + why }
         if let problem = node.verificationProblem, !approvedUnverified { return name + ": " + problem }
-        guard let approved = node.trashInventory else { return name + ": " + snapshotChanged.message }
+        guard let approved = node.pinnedInventory else { return name + ": " + snapshotChanged.message }
         beforeRemoveHook?(p)
         let fresh = scan(repoRoot: repoRoot, busyDirs: approvedBusy ? [] : busyDirs, only: p, pinInventory: !node.cleanupClassification)
         if let error = fresh.error { return name + ": " + error }
@@ -1162,7 +1179,7 @@ enum WorktreeCleanupCore {
               now.verificationProblem == node.verificationProblem,
               !finishedOnly || ((now.groupVerdict == node.groupVerdict || (approvedBusy && node.verdict == .busy))
                   && (now.lastActivity != nil || approvedUnverified) && now.lastActivity == node.lastActivity),
-              (now.trashInventory ?? trashInventory(p, linkedWorktree: true)) == approved,
+              (now.pinnedInventory ?? pinnedInventory(p, linkedWorktree: true)) == approved,
               lossSignature(now).isSubset(of: lossSignature(node)) else {
             return name + ": the worktree changed since it was checked; scan again"
         }
@@ -1170,87 +1187,41 @@ enum WorktreeCleanupCore {
         if now.orphanCommits > 0, case .failure(let error) = keepOrphans(name: name, head: now.head, tips: now.orphanTips, repo: fresh.repoRoot) {
             return name + ": " + error.message
         }
-        let before = snapshotBytes == nil ? nil : objectStoreBytes(fresh.repoRoot)
         let saved: SavedWork
         do { saved = try saveWork(now) } catch {
             let problem = (error as? WorktreeCleanupError)?.message ?? tagFile + error.localizedDescription
             return name + ": " + problem
         }
-        let omitted = saved.raw.trashOnly.keys.sorted().joined(separator: ", ")
-        if !saved.raw.trashOnly.isEmpty && !warnedAboutTrashOnly {
-            return name + ": " + tx("Kept this copy because these files would only remain in the Trash: ",
-                                    "Se conservó la copia porque estos archivos solo quedarían en la Papelera: ") + omitted
+        let omitted = saved.raw.omitted.keys.sorted().joined(separator: ", ")
+        guard Set(saved.raw.omitted.keys) == node.omittedFiles,
+              ignoredCount(p) == node.ignoredFiles,
+              approvedLoss || (node.omittedFiles.isEmpty && node.ignoredFiles == 0) else {
+            return name + ": " + tx("Kept because some files would be lost: ",
+                                    "Se conservó porque se perderían archivos: ") + omitted
         }
-        guard moveLock.withLock({ movingToTrash.insert(p).inserted }) else { return name + ": in use" }
-        defer { _ = moveLock.withLock { movingToTrash.remove(p) } }
-        // Keep any pre-existing user lock, including its reason, through Trash and put-back.
-        if !now.locked {
-            let lock = WorktreeGit.run(["worktree", "lock", "--reason", trashLockReason, p], cwd: fresh.repoRoot)
-            guard lock.status == 0 else { return name + ": " + gitMessage(lock.err, or: "could not lock the worktree") }
-        }
+        // Pin just this registration. A repository-wide prune could discard unrelated
+        // checkouts on offline disks, and a second path-based remove could hit a replacement.
+        guard case let .success(ctx) = RepoContext.load(fresh.repoRoot),
+              let admin = ctx.adminDir(for: p), admin == (saved.index as NSString).deletingLastPathComponent,
+              let adminID = WorktreeDirectoryID.read(admin), let metadata = pinnedInventory(admin),
+              let expected = node.identity else { return name + ": admin folder does not match" }
         do {
-            try beforeMove?()
+            try beforeDelete?()
             beforeSnapshotVerification?(p)
             try validate(saved, node: now)
-            guard let expected = node.identity, trashInventory(p, linkedWorktree: true) == approved else { throw snapshotChanged }
-            guard let destination = try trash(p) else {
-                throw WorktreeCleanupError(message: tx("The Trash location could not be verified.", "No se pudo verificar la ubicación en la Papelera."))
-            }
-            var moved = stat()
-            guard destination.hasPrefix("/"), destination != p,
-                  lstat(destination, &moved) == 0, moved.st_dev == expected.device else {
-                throw WorktreeCleanupError(message: tx("The Trash location could not be verified.", "No se pudo verificar la ubicación en la Papelera."))
-            }
-            guard WorktreeDirectoryID(moved) == expected,
-                  trashInventory(destination, linkedWorktree: true) == approved else {
-                if putBack(destination, at: p, moved: moved) { throw snapshotChanged }
-                throw WorktreeCleanupError(message: tx("The worktree changed and was kept at \(destination).", "El worktree cambió y se conservó en \(destination)."))
-            }
-        } catch {
-            if !now.locked, WorktreeDirectoryID.read(p) == node.identity {
-                _ = WorktreeGit.run(["worktree", "unlock", p], cwd: fresh.repoRoot, timeout: 30)
-            }
-            return name + ": " + tagFile + error.localizedDescription
+            guard pinnedInventory(admin) == metadata else { throw snapshotChanged }
+        } catch { return name + ": " + tagFile + error.localizedDescription }
+        if let error = deletePinnedTree(p, identity: expected, inventory: approved, linkedWorktree: true) {
+            return name + ": " + error
         }
-        if let snapshotBytes {
-            let growth = before.flatMap { start in objectStoreBytes(fresh.repoRoot).map { max(0, $0 - start) } }
-            snapshotBytes(growth ?? saved.raw.budgetUsed)
+        if pathExists(p) || errno != ENOENT || deletePinnedTree(admin, identity: adminID, inventory: metadata) != nil {
+            warnings?(name + ": " + tx("Could not remove the Git registration.", "No se pudo quitar el registro de Git."))
         }
-        if !saved.raw.trashOnly.isEmpty {
-            warnings?(name + ": " + tx("Only in the Trash, outside the Git snapshot: ",
-                                       "Solo en la Papelera, fuera de la copia de Git: ") + omitted)
+        if !omitted.isEmpty {
+            warnings?(name + ": " + tx("Large files deleted without a backup: ",
+                                       "Archivos grandes eliminados sin copia: ") + omitted)
         }
         return nil
-    }
-
-    /// Git reports allocated KiB, including trees and commits. Existing blobs cost nothing.
-    private static func objectStoreBytes(_ path: String) -> Int64? {
-        let result = WorktreeGit.run(["count-objects", "-v"], cwd: path)
-        guard result.status == 0 else { return nil }
-        func bytes(_ key: String) -> Int64? {
-            let line = result.out.split(separator: "\n").first { $0.hasPrefix(key) }
-            return line.flatMap { Int64($0.dropFirst(key.count)) }.map { $0 * 1024 }
-        }
-        guard let loose = bytes("size: "), let packed = bytes("size-pack: ") else { return nil }
-        return loose + packed
-    }
-
-    /// A concurrent recreation of the original path must never be overwritten.
-    private static func putBack(_ source: String, at destination: String, moved: stat) -> Bool {
-        let from = source.split(separator: "/").map(String.init)
-        let to = destination.split(separator: "/").map(String.init)
-        guard let sourceName = from.last, let destinationName = to.last,
-              !(from + to).contains(where: { $0 == "." || $0 == ".." }) else { return false }
-        let sourceParent = openNoFollow("/", from.dropLast())
-        guard sourceParent >= 0 else { return false }
-        defer { close(sourceParent) }
-        let destinationParent = openNoFollow("/", to.dropLast())
-        guard destinationParent >= 0 else { return false }
-        defer { close(destinationParent) }
-        var item = stat()
-        guard fstatat(sourceParent, sourceName, &item, AT_SYMLINK_NOFOLLOW) == 0,
-              sameMovedEntry(item, moved) else { return false }
-        return renameatx_np(sourceParent, sourceName, destinationParent, destinationName, UInt32(RENAME_EXCL)) == 0
     }
 
     static func sameMovedEntry(_ a: stat, _ b: stat) -> Bool {
@@ -1266,7 +1237,7 @@ enum WorktreeCleanupCore {
         head.isEmpty || ((head.count == 40 || head.count == 64) && head.allSatisfy { $0 == "0" })
     }
 
-    /// Create-only CAS, also allowing a retry of the exact same backup after a Trash failure.
+    /// Create-only CAS, also allowing a retry of the exact same backup after a failed deletion.
     private static func keepOrphanRef(_ ref: String, commit: String, repo: String) -> (status: Int32, out: String, err: String) {
         let created = WorktreeGit.run(["update-ref", "--no-deref", ref, commit, ""], cwd: repo)
         if created.status != 0 {
@@ -1277,16 +1248,16 @@ enum WorktreeCleanupCore {
         return created
     }
 
-    /// The raw index records are compared again at the last possible point before moving or deleting a copy.
+    /// Compare index records again after creating the snapshot.
     private struct RawTree: Equatable {
         var records = Data()
-        var trashOnly: [String: String] = [:]
+        var omitted: [String: String] = [:]
         var budgetUsed: Int64 = 0
 
         mutating func reserve(_ path: String, _ st: stat, size: Int64) -> Bool {
             let cost = CleanupLimits.snapshotCost(size)
             guard size <= CleanupLimits.snapshotMaxFile, cost <= CleanupLimits.snapshotMaxBytes - budgetUsed else {
-                trashOnly[path] = fileVersion(st)
+                omitted[path] = fileVersion(st)
                 return false
             }
             budgetUsed += cost
@@ -1386,7 +1357,7 @@ enum WorktreeCleanupCore {
                 if opened.st_size > CleanupLimits.snapshotMaxFile {
                     // Reuse an existing large tracked blob only when the original bytes match.
                     guard let indexID, try readGit(["cat-file", "-s", indexID]) == "\(opened.st_size)\n" else {
-                        raw.trashOnly[path] = fileVersion(opened)
+                        raw.omitted[path] = fileVersion(opened)
                         return
                     }
                 }
@@ -1435,7 +1406,7 @@ enum WorktreeCleanupCore {
     static func snapshot(_ node: WorktreeNode, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> [String] {
         let saved = try saveWork(node, temporaryDirectory: temporaryDirectory)
         try validate(saved, node: node)
-        return saved.raw.trashOnly.keys.sorted()
+        return saved.raw.omitted.keys.sorted()
     }
 
     private static func saveWork(_ node: WorktreeNode, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> SavedWork {
@@ -1501,7 +1472,7 @@ enum WorktreeCleanupCore {
                 parents += ["-p", savedIndex]
             }
         }
-        let sha = try git(["commit-tree", tree] + parents + ["-m", tx("Cala: work from \(node.name) before moving to the Trash", "Cala: trabajo de \(node.name) antes de la Papelera")])
+        let sha = try git(["commit-tree", tree] + parents + ["-m", tx("Cala: work from \(node.name) before deletion", "Cala: trabajo de \(node.name) antes de eliminarlo")])
         guard fingerprint(original, hash: nil) == indexBefore else {
             throw WorktreeCleanupError(message: tx("The Git index changed while taking the snapshot.", "El índice de Git cambió durante la instantánea."))
         }
@@ -1533,7 +1504,7 @@ enum WorktreeCleanupCore {
         return "\(st.st_dev):\(st.st_ino):\(st.st_mode):\(st.st_size):\(m.tv_sec).\(m.tv_nsec):\(c.tv_sec).\(c.tv_nsec)"
     }
 
-    struct TrashInventory: Equatable {
+    struct PinnedInventory: Equatable {
         fileprivate struct Entry: Equatable {
             let version: String
             var linkTarget: Data? = nil
@@ -1543,19 +1514,19 @@ enum WorktreeCleanupCore {
         fileprivate let entries: [Data: Entry]
     }
 
-    static func trashInventory(_ dir: String, linkedWorktree: Bool = false,
-                               isCancelled: () -> Bool = { false }) -> TrashInventory? {
+    static func pinnedInventory(_ dir: String, linkedWorktree: Bool = false,
+                               isCancelled: () -> Bool = { false }) -> PinnedInventory? {
         CleanupTiming.measure("inventory pinning") {
-            readTrashInventory(dir, linkedWorktree: linkedWorktree, isCancelled: isCancelled)
+            readPinnedInventory(dir, linkedWorktree: linkedWorktree, isCancelled: isCancelled)
         }
     }
 
-    private static func readTrashInventory(_ dir: String, linkedWorktree: Bool,
-                                           isCancelled: () -> Bool) -> TrashInventory? {
+    private static func readPinnedInventory(_ dir: String, linkedWorktree: Bool,
+                                           isCancelled: () -> Bool) -> PinnedInventory? {
         var root = stat()
         guard lstat(dir, &root) == 0, let id = WorktreeDirectoryID(root), realPath(dir) == dir else { return nil }
         let rootVersion = fileVersion(root)
-        var entries: [Data: TrashInventory.Entry] = [:]
+        var entries: [Data: PinnedInventory.Entry] = [:]
         var valid = true
         func version(_ info: stat) -> String {
             let birth = info.st_birthtimespec
@@ -1595,13 +1566,13 @@ enum WorktreeCleanupCore {
         }
         guard valid, !isCancelled(), lstat(dir, &root) == 0, fileVersion(root) == rootVersion,
               WorktreeDirectoryID(root) == id, realPath(dir) == dir else { return nil }
-        // Renaming a directory can change its ctime. Its identity, size and mtime still match.
+        // Directory identity includes birth time to prevent reuse of a stale inode.
         let m = root.st_mtimespec
         let version = "\(id.device):\(id.inode):\(id.birthSeconds):\(id.birthNanoseconds):\(root.st_mode):\(root.st_size):\(m.tv_sec).\(m.tv_nsec)"
-        return TrashInventory(root: version, entries: entries)
+        return PinnedInventory(root: version, entries: entries)
     }
 
-    /// Git hashes the sorted names and versions as raw bytes. Moving the root preserves this digest.
+    /// Git hashes the sorted names and versions as raw bytes.
     static func treeInventory(_ dir: String) -> String? { inspectInventory(dir)?.digest }
 
     private static func inspectInventory(_ dir: String, isCancelled: () -> Bool = { false }) -> (digest: String, entries: [Data: String])? {
@@ -1654,7 +1625,7 @@ enum WorktreeCleanupCore {
         .init(directories: ["vendor/bundle"], manifests: ["Gemfile"], locks: ["Gemfile.lock"]),
     ]
 
-    /// Classifies folders for reversible moves to Trash, only in the main checkout.
+    /// Classifies folders for verified deletion, only in the main checkout.
     static func regenerableDirs(wt: String, only target: String? = nil, pinInventory: Bool = true, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
         guard !isCancelled(), !overlapsArchives(wt), isRealDirectory(wt), realPath(wt) == wt else { return [] }
         let top = WorktreeGit.run(["rev-parse", "--show-toplevel"], cwd: wt)
@@ -1763,7 +1734,7 @@ enum WorktreeCleanupCore {
             guard markers.allSatisfy({ hashes[$0] != nil }),
                   !result.contains(where: { relative(path, to: $0.path) != nil }),
                   let identity = WorktreeDirectoryID.read(path) else { continue }
-            let inventory = pinInventory ? trashInventory(path, isCancelled: isCancelled) : nil
+            let inventory = pinInventory ? pinnedInventory(path, isCancelled: isCancelled) : nil
             guard !pinInventory || inventory != nil,
                   realDirectoryChain(wt: wt, rel: rel), WorktreeDirectoryID.read(path) == identity else { continue }
             let state = markers.sorted().map { marker in
@@ -1771,7 +1742,7 @@ enum WorktreeCleanupCore {
             }.joined(separator: "\0")
             result.append(.init(path: path, kind: (rel as NSString).lastPathComponent, inventory: state,
                                 verifiedLock: layouts.allSatisfy { $0.locked && $0.markers.isSubset(of: clean) },
-                                identity: identity, trashInventory: inventory))
+                                identity: identity, pinnedInventory: inventory))
         }
         return isCancelled() ? [] : result
     }
@@ -2020,51 +1991,85 @@ enum WorktreeCleanupCore {
         return Data(bytes[..<count])
     }
 
-    /// Deletes `name` inside the folder `parent` and everything below it through file descriptors: a symlink is
-    /// removed, never followed, and a folder swapped for a symlink midway cannot be opened. nil = gone.
-    static func removeTree(at parent: Int32, _ name: String, expected: WorktreeDirectoryID? = nil, inventory: [Data: String]? = nil) -> String? {
-        name.withCString { removeTree(at: parent, cName: $0, expected: expected, relative: Data(), inventory: inventory) }
+    /// Verify the complete offer first, then check each name again through its open parent.
+    /// Leave the Git marker until last so a failed pass can still be inspected as a checkout.
+    static func deletePinnedTree(_ path: String, identity: WorktreeDirectoryID, inventory: PinnedInventory,
+                                 linkedWorktree: Bool = false, isCancelled: () -> Bool = { false },
+                                 beforeEntry: ((String) -> Void)? = nil) -> String? {
+        let changed = tx("The folder changed. Scan again.", "La carpeta cambió. Vuelve a analizar.")
+        guard CacheSourceSupport.absolutePath(path) == path,
+              pinnedInventory(path, linkedWorktree: linkedWorktree, isCancelled: isCancelled) == inventory,
+              WorktreeDirectoryID.read(path) == identity else { return changed }
+        let parts = path.split(separator: "/").map(String.init)
+        guard let name = parts.last else { return changed }
+        let parent = openNoFollow("/", parts.dropLast())
+        guard parent >= 0 else { return changed }
+        defer { close(parent) }
+        return removeTree(at: parent, name, expected: identity, pinned: inventory, path: path,
+                          isCancelled: isCancelled, beforeEntry: beforeEntry)
     }
 
-    private static func removeTree(at parent: Int32, cName: UnsafePointer<CChar>, expected: WorktreeDirectoryID? = nil,
-                                   relative: Data, inventory: [Data: String]?) -> String? {
-        var st = stat()
-        guard fstatat(parent, cName, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT ? nil : errnoText() }
-        if let expected, WorktreeDirectoryID(st) != expected { return "the folder changed since it was checked" }
-        if let inventory, !relative.isEmpty, inventory[relative] != fileVersion(st) { return "the folder changed since it was checked" }
-        guard (st.st_mode & S_IFMT) == S_IFDIR else {
-            return unlinkat(parent, cName, 0) == 0 || errno == ENOENT ? nil : errnoText()
-        }
-        let fd = openat(parent, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return errnoText() }
-        var parentInfo = stat(), childInfo = stat()
-        guard fstat(parent, &parentInfo) == 0, fstat(fd, &childInfo) == 0, parentInfo.st_dev == childInfo.st_dev,
-              WorktreeDirectoryID(st) == WorktreeDirectoryID(childInfo) else {
-            close(fd)
-            return tx("Could not check whether the folder is on the same volume.", "No se pudo comprobar que la carpeta esté en el mismo volumen.")
-        }
-        guard let dir = fdopendir(fd) else { let e = errnoText(); close(fd); return e }
-        var names: [[CChar]] = []
-        while let ent = readdir(dir) {
-            let len = Int(ent.pointee.d_namlen)
-            let name = withUnsafeBytes(of: ent.pointee.d_name) { raw in Array(raw.bindMemory(to: CChar.self).prefix(len)) + [0] }
-            if name == [46, 0] || name == [46, 46, 0] { continue }
-            names.append(name)
-        }
-        var first: String?
-        for n in names {
-            var key = relative
-            if inventory != nil {
-                if !key.isEmpty { key.append(UInt8(ascii: "/")) }
-                key.append(contentsOf: n.dropLast().map { UInt8(bitPattern: $0) })
+    /// No path-based recursion. A link is checked against its raw payload and unlinked as a link.
+    static func removeTree(at parent: Int32, _ name: String, expected: WorktreeDirectoryID? = nil,
+                           inventory: [Data: String]? = nil, pinned: PinnedInventory? = nil,
+                           path: String? = nil, isCancelled: () -> Bool = { false },
+                           beforeEntry: ((String) -> Void)? = nil) -> String? {
+        let changed = "the folder changed since it was checked"
+        func remove(_ parent: Int32, _ name: String, _ relative: Data, _ full: String?) -> String? {
+            guard name != ".", name != "..", !name.contains("/"), !isCancelled() else { return changed }
+            if let full { beforeEntry?(full) }
+            var st = stat()
+            guard fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                return errno == ENOENT && pinned == nil ? nil : changed
             }
-            let e = n.withUnsafeBufferPointer { removeTree(at: fd, cName: $0.baseAddress!, relative: key, inventory: inventory) }
-            if first == nil { first = e }
+            if relative.isEmpty {
+                if let expected, WorktreeDirectoryID(st) != expected { return changed }
+            } else if let pinned {
+                let birth = st.st_birthtimespec
+                let version = fileVersion(st) + ":\(birth.tv_sec).\(birth.tv_nsec)"
+                guard let pin = pinned.entries[relative], pin.version == version else { return changed }
+                if let target = pin.linkTarget, readLink(at: parent, name: name) != target { return changed }
+            } else if let inventory, inventory[relative] != fileVersion(st) { return changed }
+
+            let directory = st.st_mode & S_IFMT == S_IFDIR
+            if directory {
+                let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { return errnoText() }
+                var parentInfo = stat(), opened = stat()
+                guard fstat(parent, &parentInfo) == 0, fstat(fd, &opened) == 0, parentInfo.st_dev == opened.st_dev,
+                      WorktreeDirectoryID(st) == WorktreeDirectoryID(opened), let dir = fdopendir(fd) else {
+                    close(fd)
+                    return changed
+                }
+                defer { closedir(dir) }
+                var names: [String] = []
+                while true {
+                    errno = 0
+                    guard let ent = readdir(dir) else {
+                        if errno != 0 { return errnoText() }
+                        break
+                    }
+                    guard let child = withUnsafeBytes(of: ent.pointee.d_name, {
+                        String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                    }) else { return changed }
+                    if child != "." && child != ".." { names.append(child) }
+                }
+                if let git = names.firstIndex(of: ".git") { names.append(names.remove(at: git)) }
+                for child in names {
+                    var key = relative
+                    if !key.isEmpty { key.append(UInt8(ascii: "/")) }
+                    key.append(contentsOf: child.utf8)
+                    if let error = remove(fd, child, key, full.map({ $0 + "/" + child })) { return error }
+                }
+            }
+            if let full, !CleanupFS.stillAtPath(parent, (full as NSString).deletingLastPathComponent) { return changed }
+            // Removing children changes directory timestamps, but never its birth time or inode.
+            var final = stat()
+            guard !isCancelled(), fstatat(parent, name, &final, AT_SYMLINK_NOFOLLOW) == 0,
+                  sameMovedEntry(st, final), directory || fileVersion(st) == fileVersion(final) else { return changed }
+            return unlinkat(parent, name, directory ? AT_REMOVEDIR : 0) == 0 ? nil : errnoText()
         }
-        defer { closedir(dir) }
-        guard fstatat(parent, cName, &st, AT_SYMLINK_NOFOLLOW) == 0, WorktreeDirectoryID(st) == WorktreeDirectoryID(childInfo) else { return "the folder changed since it was checked" }
-        if unlinkat(parent, cName, AT_REMOVEDIR) != 0 && errno != ENOENT { return first ?? errnoText() }
-        return first
+        return remove(parent, name, Data(), path)
     }
 
     private static func errnoText() -> String { tagFile + String(cString: strerror(errno)) }
@@ -2122,7 +2127,10 @@ enum WorktreeCleanupCore {
                 guard r.status == 0 else { fail(gitMessage(r.err, or: "could not unlock the worktree")); continue }
             }
             do {
-                try FileManager.default.removeItem(atPath: admin)
+                guard let identity = WorktreeDirectoryID.read(admin), let inventory = pinnedInventory(admin),
+                      deletePinnedTree(admin, identity: identity, inventory: inventory) == nil else {
+                    throw snapshotChanged
+                }
                 result.updateValue(nil, forKey: x.path)
             } catch {
                 fail(tagFile + error.localizedDescription)
@@ -2587,7 +2595,7 @@ enum WorktreeTrashLog {
 
     static func inTrash(_ r: WorktreeTrashRecord) -> Bool {
         if let id = r.identity, WorktreeDirectoryID.read(r.path) == id {
-            return WorktreeCleanupCore.movingToTrash(r.path)
+            return false
         }
         guard let place = r.trashPath else { return true }
         var st = stat()

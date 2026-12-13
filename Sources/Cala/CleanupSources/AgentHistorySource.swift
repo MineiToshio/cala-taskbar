@@ -28,8 +28,7 @@ enum AgentConversationFilter: String, CaseIterable {
 }
 
 extension CleanupRow {
-    var conversationTrashBytes: Int64 { conversationFilter == nil ? 0 : selectedTrashBytes }
-    var conversationPermanentBytes: Int64 { conversationFilter == nil ? 0 : selectedPermanentBytes }
+    var conversationPermanentBytes: Int64 { conversationFilter == nil ? 0 : estimate?.bytes ?? 0 }
 }
 
 fileprivate struct HistoryItem {
@@ -101,20 +100,25 @@ struct AgentHistorySource: CleanupSource {
                     if case let .commands(commands) = item.operation { return commands }
                     return []
                 }
+                // All members have already passed store, path and transcript validation.
+                // Reserve their enclosing session directories for UI overlap checks,
+                // keeping the exact member paths and pins for execution.
+                let scopes = codex ? store.codex.map { [$0 + "/sessions", $0 + "/archived_sessions"] }
+                                   : store.claude.map { [$0 + "/projects"] }
                 let bytes = selected.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
                 let permanent = tx("Deleted permanently", "Se borran para siempre")
-                let warning = tx("Review these conversations before moving them to the Trash.",
-                                 "Revisa estas conversaciones antes de enviarlas a la Papelera.")
+                let warning = tx("Review these conversations before deleting them.",
+                                 "Revisa estas conversaciones antes de eliminarlas.")
                 return CleanupRow(id: "agentHistory:" + (codex ? "codex:" : "claude:") + filter.rawValue,
                                   source: id, title: codex ? "Codex" : "Claude Code",
-                                  detail: codex ? permanent : tx("Moved to Trash", "Van a la Papelera"),
+                                  detail: permanent,
                                   warning: codex ? permanent : filter.isSafe ? nil : warning,
                                   paths: paths,
                                   safety: selected.isEmpty ? .showOnly : filter.isSafe ? .safe : .review,
                                   recognized: true, autoMarkable: false, conversationFilter: filter,
                                   estimate: .init(bytes: bytes, kind: .exact),
-                                  operation: selected.isEmpty ? .none : codex ? .commands(commands) : .moveToTrash(paths),
-                                  conversationItems: selected)
+                                  operation: selected.isEmpty ? .none : codex ? .commands(commands) : .removeItems(paths),
+                                  canonicalSelectionRoots: scopes, conversationItems: selected)
             }
         }
     }
@@ -128,7 +132,7 @@ struct AgentHistorySource: CleanupSource {
               !approved.isEmpty, approved.allSatisfy({ item in
                   switch item.operation {
                   case .commands: return row.id == "agentHistory:codex:" + filter.rawValue
-                  case .moveToTrash: return row.id == "agentHistory:claude:" + filter.rawValue
+                  case .removeItems: return row.id == "agentHistory:claude:" + filter.rawValue
                   default: return false
                   }
               }) else { return .init(rowID: row.id, done: false) }
@@ -137,7 +141,6 @@ struct AgentHistorySource: CleanupSource {
         var failed = 0
         var codexSkipped = 0
         var freed: Int64 = 0
-        var trashed: Int64 = 0
         var problems = [String]()
         for (index, item) in approved.enumerated() {
             guard !ctx.isCancelled() else {
@@ -150,17 +153,17 @@ struct AgentHistorySource: CleanupSource {
                 continue
             }
             var actionContext = ctx
-            if case .moveToTrash = item.operation {
-                guard let checked = store.trashContext(item) else { skipped += 1; continue }
+            if case .removeItems = item.operation {
+                guard let checked = store.deletionContext(item) else { skipped += 1; continue }
                 actionContext = checked
             }
             guard let fresh = store.recheck(item), filter.includes(fresh, now: ctx.now),
                   fresh.row == item else { skipped += 1; continue }
             switch fresh.row.operation {
-            case let .moveToTrash(paths):
-                let issues = CleanupFS.moveToTrash(paths, context: actionContext)
+            case let .removeItems(paths):
+                let issues = CleanupFS.removeItems(paths, context: actionContext)
                 if issues.isEmpty {
-                    trashed += fresh.row.estimate?.bytes ?? 0
+                    freed += fresh.row.estimate?.bytes ?? 0
                 } else {
                     failed += 1
                     problems += issues
@@ -190,7 +193,7 @@ struct AgentHistorySource: CleanupSource {
         if skipped > 0 {
             problems.append(tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped))
         }
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed, trashedBytes: trashed,
+        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed,
                      skippedItems: skipped + failed + codexSkipped, codexSkippedItems: codexSkipped)
     }
 }
@@ -283,7 +286,7 @@ private final class HistoryStore {
     }
 
     /// Finish checking use before taking the final session and metadata snapshot.
-    func trashContext(_ item: CleanupRow) -> CleanupContext? {
+    func deletionContext(_ item: CleanupRow) -> CleanupContext? {
         var busy: [String] = []
         for path in item.paths {
             guard let paths = ctx.busyPaths(for: path) else { return nil }
@@ -445,7 +448,7 @@ private final class HistoryStore {
               !roots.contains(where: { CacheSourceSupport.overlaps($0, any: ctx.claimed) }),
               CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
         return item(id, roots: roots, activity: activity, archived: state.archived.contains(id),
-                    bytes: bytes, identities: identities, operation: .moveToTrash(roots))
+                    bytes: bytes, identities: identities, operation: .removeItems(roots))
     }
 
     private func eligibleFile(_ path: String) -> stat? {

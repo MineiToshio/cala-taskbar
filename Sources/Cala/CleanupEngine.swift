@@ -8,37 +8,6 @@ enum CleanupMeasure {
     }
 }
 
-extension CleanupRow {
-    var movesToTrash: Bool {
-        if case .moveToTrash = operation { return true }
-        return false
-    }
-
-    var hasTrashItems: Bool {
-        conversationItems?.contains(where: \.movesToTrash) ?? movesToTrash
-    }
-
-    var hasPermanentItems: Bool {
-        conversationItems?.contains(where: { !$0.movesToTrash }) ?? !movesToTrash
-    }
-
-    var selectedTrashBytes: Int64 {
-        let items = conversationItems ?? [self]
-        return items.filter(\.movesToTrash).reduce(0) { $0 + ($1.estimate?.bytes ?? 0) }
-    }
-
-    var selectedPermanentBytes: Int64 {
-        permanentBytes { _ in true }
-    }
-
-    func permanentBytes(where includes: (CleanupEstimateKind) -> Bool) -> Int64 {
-        (conversationItems ?? [self]).reduce(0) { total, item in
-            guard !item.movesToTrash, let estimate = item.estimate, includes(estimate.kind) else { return total }
-            return total + estimate.bytes
-        }
-    }
-}
-
 /// Holds reusable measurements for up to ten minutes.
 final class CleanupMeasurementCache {
     private struct Entry {
@@ -260,7 +229,9 @@ final class CleanupEngine {
                 for index in added.indices {
                     var roots: [String] = []
                     var seen = Set<String>()
-                    for path in CleanupRules.operationRoots(added[index]) {
+                    let row = added[index]
+                    let scopes = row.source == .agentHistory ? row.canonicalSelectionRoots : nil
+                    for path in scopes ?? CleanupRules.operationRoots(row) {
                         guard !context.isCancelled() else { return }
                         let canonical = canonicalPaths[path] ?? WorktreeCleanupCore.realPath(path)
                         canonicalPaths[path] = canonical
@@ -388,7 +359,6 @@ final class CleanupEngine {
     struct Execution {
         var result: CleanupRunResult
         var freed: Int64 = 0
-        var trashed: Int64 = 0
         var browserIssue: BrowserCleanupIssue? = nil
     }
 
@@ -461,7 +431,7 @@ final class CleanupEngine {
             guard measureOutcome else { return .init(result: source.perform(row, context)) }
             let result = source.perform(row, context)
             // The source reports only the bytes from operations it actually completed.
-            var execution = Execution(result: result, freed: result.freedBytes ?? 0, trashed: result.trashedBytes ?? 0)
+            var execution = Execution(result: result, freed: result.freedBytes ?? 0)
             if !result.done, row.source == .browsers, browserOpened {
                 execution.browserIssue = .init(name: row.title, reason: .opened)
             }
@@ -478,7 +448,6 @@ final class CleanupEngine {
 
     private static func executionOrder(_ row: CleanupRow) -> (Int, Int) {
         let rank = priority[row.source]!
-        if case .moveToTrash = row.operation { return (5, rank) }
         if row.source == .xcode { return (4, rank) }
         // Removing a stopped container can make additional volumes and images unused.
         // Keep them outside the current prune by handling containers last.
@@ -487,7 +456,7 @@ final class CleanupEngine {
         case .projectRegenerable: return (0, rank)
         case .emptyContents, .removeItems: return (1, rank)
         case .commands: return (2, rank)
-        case .none, .moveToTrash: return (5, rank)
+        case .none: return (5, rank)
         }
     }
 

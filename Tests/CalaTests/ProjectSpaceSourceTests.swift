@@ -26,7 +26,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         for (row, project) in zip(rows, projects) {
             let dependencies = [project.repoRoot + "/node_modules"]
             XCTAssertEqual(row.source, .projects)
-            XCTAssertEqual(row.operation, .moveToTrash(dependencies))
+            XCTAssertEqual(row.operation, .removeItems(dependencies))
             XCTAssertEqual(row.measureRoots, dependencies)
             XCTAssertEqual(row.lastUsed, lastUsed)
             XCTAssertTrue(row.isSelectable)
@@ -95,12 +95,12 @@ final class ProjectSpaceSourceTests: XCTestCase {
         var ctx = fixture.context(projects: [checkout], busy: { busy })
         ctx.deferChecks = true
         let row = try XCTUnwrap(source.discover(ctx).first)
-        XCTAssertNil(row.dependencyFolders.first?.trashInventory)
+        XCTAssertNil(row.dependencyFolders.first?.pinnedInventory)
         XCTAssertNil(row.estimate)
         XCTAssertFalse(row.isSelectable)
         let approved = try progressiveOffer(source, ctx)
         XCTAssertGreaterThan(approved.estimate?.bytes ?? 0, 0)
-        XCTAssertNotNil(approved.dependencyFolders.first?.trashInventory)
+        XCTAssertNotNil(approved.dependencyFolders.first?.pinnedInventory)
         XCTAssertFalse(source.perform(approved, ctx).done)
         busy = []
         try fixture.write(Data([42]), at: "checkout/node_modules/unique/.git/config")
@@ -123,7 +123,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let approved = source.prepareMeasured(estimate, ctx)
         XCTAssertTrue(approved.isSelectable)
         XCTAssertFalse(approved.needsDependencyInventory)
-        XCTAssertNotNil(approved.dependencyFolders.first?.trashInventory)
+        XCTAssertNotNil(approved.dependencyFolders.first?.pinnedInventory)
         try fixture.write(Data([42]), at: "checkout/node_modules/late.patch")
         XCTAssertFalse(source.perform(approved, ctx).done)
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/late.patch"))
@@ -141,18 +141,18 @@ final class ProjectSpaceSourceTests: XCTestCase {
         model.setSelected(row.id, true)
         let provisional = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(provisional.items.first?.estimated, true)
-        XCTAssertGreaterThan(provisional.total.estimatedTrashed, 0)
+        XCTAssertGreaterThan(provisional.total.estimatedFreed, 0)
         let pinned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
         wait(for: [pinned], timeout: 5)
 
         let confirmation = try XCTUnwrap(model.confirmation)
         XCTAssertEqual(confirmation.items.first?.estimated, false)
         XCTAssertEqual(confirmation.items.first?.bytes, exactBytes)
-        XCTAssertEqual(confirmation.total.trashed, exactBytes)
-        XCTAssertEqual(confirmation.total.estimatedTrashed, 0)
+        XCTAssertEqual(confirmation.total.freed, exactBytes)
+        XCTAssertEqual(confirmation.total.estimatedFreed, 0)
     }
 
-    func testPerformMovesWholeDirectoryToFixtureTrash() throws {
+    func testPerformDeletesWholeDirectoryWithoutTouchingTrash() throws {
         let checkout = try project("checkout")
         let path = checkout.repoRoot + "/node_modules"
         try fixture.write(Data([19]), at: ".Trash/node_modules/previous")
@@ -161,12 +161,11 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let row = try XCTUnwrap(source.discover(ctx).first)
         let result = source.perform(row, ctx)
         XCTAssertTrue(result.done, result.problems.joined(separator: "\n"))
-        XCTAssertEqual(result.trashedBytes, row.estimate?.bytes)
+        XCTAssertEqual(result.freedBytes, row.estimate?.bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/package.json"))
         let trashed = try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/.Trash")
-        let moved = try XCTUnwrap(trashed.first(where: { $0.hasPrefix("node_modules-") }))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/" + moved + "/payload"))
+        XCTAssertEqual(trashed, ["node_modules"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/node_modules/previous"))
     }
 
@@ -189,12 +188,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertEqual(row.estimate, before)
         let result = source.perform(row, ctx)
         XCTAssertTrue(result.done, result.problems.joined(separator: "\n"))
-        XCTAssertEqual(result.trashedBytes, before.bytes)
-        let moved = fixture.home + "/.Trash/node_modules"
+        XCTAssertEqual(result.freedBytes, before.bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory))
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved + "/.bin/tool"), "../payload")
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved + "/pkg"), ".pnpm/pkg@1/node_modules/pkg")
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved + "/external"), outside)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/.Trash"))
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: outside + "/.git/data")), payload)
     }
 
@@ -211,7 +207,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try FileManager.default.createSymbolicLink(atPath: bin + "/python", withDestinationPath: "/example/python3")
         let row = try XCTUnwrap(ProjectSpaceSource().discover(fixture.context(projects: [checkout])).first)
         XCTAssertTrue(row.isSelectable)
-        XCTAssertEqual(row.operation, .moveToTrash([checkout.repoRoot + "/.venv"]))
+        XCTAssertEqual(row.operation, .removeItems([checkout.repoRoot + "/.venv"]))
     }
 
     func testPerformRefusesChangedManifestBusyAndReplacedFolders() throws {
@@ -302,13 +298,13 @@ final class ProjectSpaceSourceTests: XCTestCase {
         wait(for: [ready], timeout: 5)
         let confirmation = try XCTUnwrap(model.confirmation)
         XCTAssertEqual(confirmation.unverifiedItems.map(\.id), [offer.id])
-        XCTAssertEqual(confirmation.total.trashed, DiskEstimate.reclaimable(roots: [checkout.repoRoot + "/node_modules"]))
+        XCTAssertEqual(confirmation.total.freed, DiskEstimate.reclaimable(roots: [checkout.repoRoot + "/node_modules"]))
         ctx.deferProjectInventory = false
         let pinned = source.prepareMeasured(offer, ctx)
         XCTAssertEqual(pinned.paths, [checkout.repoRoot + "/node_modules"])
         XCTAssertTrue(source.perform(pinned, ctx).done)
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside + "/pyvenv.cfg"))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.Trash/node_modules/payload"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules"))
     }
 
     func testUnverifiedEnvironmentDoesNotPreselectOrSuppressVerifiedSibling() throws {
@@ -336,12 +332,12 @@ final class ProjectSpaceSourceTests: XCTestCase {
             let source = ProjectSpaceSource()
             let approved = try deferred ? progressiveOffer(source, ctx) : XCTUnwrap(source.discover(ctx).first)
             XCTAssertTrue(approved.isSelectable)
-            XCTAssertNotNil(approved.dependencyFolders.first?.trashInventory)
+            XCTAssertNotNil(approved.dependencyFolders.first?.pinnedInventory)
             let relativePatch = name + "/node_modules/pkg/local.patch"
             try fixture.write(Data([42]), at: relativePatch)
             let result = source.perform(approved, ctx)
             XCTAssertFalse(result.done)
-            XCTAssertEqual(result.trashedBytes, 0)
+            XCTAssertEqual(result.freedBytes, 0)
             XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/" + relativePatch))
         }
     }
@@ -359,27 +355,27 @@ final class ProjectSpaceSourceTests: XCTestCase {
         return try XCTUnwrap(available)
     }
 
-    func testRestoresDependencyChangedAfterTrashMove() throws {
+    func testKeepsDependencyChangedBeforeDeletion() throws {
         let checkout = try project("checkout")
         let ctx = fixture.context(projects: [checkout])
-        let source = ProjectSpaceSource(afterTrashMove: { moved in
+        let source = ProjectSpaceSource(beforeDelete: { moved in
             do { try Data([42]).write(to: URL(fileURLWithPath: moved + "/new.patch")) }
             catch { XCTFail("Could not write test patch: \(error)") }
         })
         let approved = try XCTUnwrap(source.discover(ctx).first)
         let result = source.perform(approved, ctx)
         XCTAssertFalse(result.done)
-        XCTAssertEqual(result.trashedBytes, 0)
+        XCTAssertEqual(result.freedBytes, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/new.patch"))
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/.Trash").isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/.Trash"))
     }
 
-    func testRestoresDependencyWhenSymlinkChangesAfterTrashMove() throws {
+    func testKeepsDependencyWhenSymlinkChangesBeforeDeletion() throws {
         let checkout = try project("checkout")
         let ctx = fixture.context(projects: [checkout])
         let directory = checkout.repoRoot + "/node_modules"
         try FileManager.default.createSymbolicLink(atPath: directory + "/link", withDestinationPath: "payload")
-        let source = ProjectSpaceSource(afterTrashMove: { moved in
+        let source = ProjectSpaceSource(beforeDelete: { moved in
             do {
                 try FileManager.default.removeItem(atPath: moved + "/link")
                 try FileManager.default.createSymbolicLink(atPath: moved + "/link", withDestinationPath: "changed")
@@ -388,29 +384,29 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let row = try XCTUnwrap(source.discover(ctx).first)
         let result = source.perform(row, ctx)
         XCTAssertFalse(result.done)
-        XCTAssertEqual(result.trashedBytes, 0)
+        XCTAssertEqual(result.freedBytes, 0)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: directory + "/link"), "changed")
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/.Trash").isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/.Trash"))
     }
 
-    func testBlockedRollbackReportsTrashLocationAndZeroBytes() throws {
+    func testDirectorySwappedForSymlinkAfterPinCannotEscapeProject() throws {
         let checkout = try project("checkout")
         let ctx = fixture.context(projects: [checkout])
         let directory = checkout.repoRoot + "/node_modules"
-        let source = ProjectSpaceSource(afterTrashMove: { moved in
+        let outside = try fixture.directory("outside")
+        try fixture.write(Data([42]), at: "outside/keep")
+        let source = ProjectSpaceSource(beforeDelete: { path in
             do {
-                try Data([42]).write(to: URL(fileURLWithPath: moved + "/patch"))
-                try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: false)
-            } catch { XCTFail("Could not create the concurrent edit: \(error)") }
+                try FileManager.default.moveItem(atPath: path, toPath: path + "-original")
+                try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: outside)
+            } catch { XCTFail(error.localizedDescription) }
         })
         let row = try XCTUnwrap(source.discover(ctx).first)
         let result = source.perform(row, ctx)
         XCTAssertFalse(result.done)
-        XCTAssertEqual(result.trashedBytes, 0)
-        let location = try XCTUnwrap(result.recoveryLocations.first)
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: location + "/patch")), Data([42]))
-        let summary = CleanupResult(freed: 0, trashed: 0, browserIssues: [], skipped: 0, recoveryLocations: [location])
-        XCTAssertTrue(summary.notes.contains { $0.contains(location) })
+        XCTAssertEqual(result.freedBytes, 0)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: outside + "/keep")), Data([42]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory + "-original/payload"))
     }
 
     func testRechecksCleanLockAfterCheckingUse() throws {
@@ -428,7 +424,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         armed = true
         let result = source.perform(row, ctx)
         XCTAssertFalse(result.done)
-        XCTAssertEqual(result.trashedBytes, 0)
+        XCTAssertEqual(result.freedBytes, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/payload"))
     }
 

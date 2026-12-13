@@ -40,8 +40,6 @@ enum CleanupOperation: Equatable {
     case emptyContents(roots: [String], keep: [String])
     /// Removes specific entries using file descriptors without following symlinks.
     case removeItems([String])
-    /// Moves entries to Trash only after an explicit user action.
-    case moveToTrash([String])
     /// Runs the tool's official cleanup commands in order.
     case commands([ToolCommand])
     /// Empties verified regenerable directories in the main checkout.
@@ -97,7 +95,7 @@ struct CleanupRow: Identifiable, Equatable {
     var conversationItems: [CleanupRow]? = nil
 
     var isSelectable: Bool {
-        isEligible && !dependencyFolders.contains { $0.trashInventory == nil }
+        isEligible && !dependencyFolders.contains { $0.pinnedInventory == nil }
     }
 
     /// Tracks eligibility even while an offer's inventory is being prepared.
@@ -217,10 +215,8 @@ struct CleanupRunResult: Equatable {
     var done: Bool
     var problems: [String] = []
     var freedBytes: Int64? = nil
-    var trashedBytes: Int64? = nil
     var skippedItems: Int? = nil
     var codexSkippedItems: Int = 0
-    var recoveryLocations: [String] = []
 }
 
 /// Discovers, measures, and executes cleanup offers for one source.

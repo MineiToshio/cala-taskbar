@@ -93,8 +93,8 @@ final class CleanupEngineTests: XCTestCase {
     }
 
     func testMeasuredExecutionIgnoresExternalChangesAndCountsReportedWork() throws {
-        for trash in [false, true] {
-            let path = try write(trash ? "approved-trash" : "approved-delete")
+        for direct in [false, true] {
+            let path = try write(direct ? "approved-item" : "approved-command")
             let moved = try directory("other-process") + "/" + URL(fileURLWithPath: path).lastPathComponent
             XCTAssertGreaterThan(CleanupMeasure.exact([path], excluding: [], isCancelled: { false }), 0)
             let source = StubSource(id: .projects, act: { row, _ in
@@ -103,21 +103,19 @@ final class CleanupEngineTests: XCTestCase {
                 return .init(rowID: row.id, done: false, problems: ["changed"])
             })
             var offer = row(.projects, "approved", paths: [path])
-            if trash { offer.operation = .moveToTrash([path]) }
+            if direct { offer.operation = .removeItems([path]) }
             let outcome = try XCTUnwrap(CleanupEngine(sources: [source]).performMeasured([offer], context()).first)
             XCTAssertFalse(outcome.result.done)
             XCTAssertEqual(outcome.freed, 0)
-            XCTAssertEqual(outcome.trashed, 0)
             XCTAssertTrue(exists(moved))
         }
 
         let partiallyCompleted = StubSource(id: .projects, act: { row, _ in
-            .init(rowID: row.id, done: false, problems: ["one item skipped"], freedBytes: 512, trashedBytes: 1024)
+            .init(rowID: row.id, done: false, problems: ["one item skipped"], freedBytes: 512)
         })
         let result = try XCTUnwrap(CleanupEngine(sources: [partiallyCompleted])
             .performMeasured([row(.projects, "partial")], context()).first)
         XCTAssertEqual(result.freed, 512)
-        XCTAssertEqual(result.trashed, 1024)
     }
 
     func testEmptyContentsMeasuresOnlySuccessfulUnlinksAndKeepsExternalHardLinks() throws {
@@ -137,29 +135,64 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertTrue(exists(other))
     }
 
-    func testMoveToTrashPreservesExistingNames() throws {
+    func testPermanentRemovalPreservesExistingTrash() throws {
         let existing = try write(".Trash/saved")
         let candidate = try write("history/saved")
         try Data("new".utf8).write(to: URL(fileURLWithPath: candidate))
-        XCTAssertEqual(CleanupFS.moveToTrash([candidate], context: context()), [])
+        XCTAssertEqual(CleanupFS.removeItems([candidate], context: context()), [])
         XCTAssertFalse(exists(candidate))
         XCTAssertEqual(try String(contentsOfFile: existing, encoding: .utf8), "sample")
         let names = try FileManager.default.contentsOfDirectory(atPath: home + "/.Trash")
-        let added = try XCTUnwrap(names.first { $0 != "saved" })
-        XCTAssertEqual(try String(contentsOfFile: home + "/.Trash/" + added + "/saved", encoding: .utf8), "new")
+        XCTAssertEqual(names, ["saved"])
     }
 
-    func testTrashGroupPrevalidatesAndRollsBackWithoutSplittingConversation() throws {
+    func testConversationGroupPrevalidatesEveryMember() throws {
         let file = try write("history/chat.jsonl")
         let companion = try directory("history/chat")
-        XCTAssertFalse(CleanupFS.moveToTrash([file, companion + "/missing"], context: context()).isEmpty)
+        XCTAssertFalse(CleanupFS.removeItems([file, companion + "/missing"], context: context()).isEmpty)
         XCTAssertTrue(exists(file))
         var ctx = context()
-        ctx.isCancelled = { !self.exists(file) }
-        XCTAssertFalse(CleanupFS.moveToTrash([file, companion], context: ctx).isEmpty)
+        ctx.approvedEntries = [file: try XCTUnwrap(CleanupFS.Identity.read(file))]
+        XCTAssertFalse(CleanupFS.removeItems([file, companion], context: ctx).isEmpty)
         XCTAssertTrue(exists(file))
         XCTAssertTrue(exists(companion))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home + "/.Trash"), [])
+        XCTAssertFalse(exists(home + "/.Trash"))
+    }
+
+    func testReplacedFileIsNotUnlinkedEvenAfterInventoryPreflight() throws {
+        let root = try directory("approved")
+        let file = try write("approved/file")
+        let identity = try XCTUnwrap(WorktreeDirectoryID.read(root))
+        let pins = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(root))
+        let error = WorktreeCleanupCore.deletePinnedTree(root, identity: identity, inventory: pins, beforeEntry: { path in
+            guard path == file else { return }
+            do { try Data("edited".utf8).write(to: URL(fileURLWithPath: path), options: .atomic) }
+            catch { XCTFail(error.localizedDescription) }
+        })
+        XCTAssertNotNil(error)
+        XCTAssertEqual(try String(contentsOfFile: file), "edited")
+    }
+
+    func testEveryEntryIsRecheckedAfterPreflightBeforeUnlink() throws {
+        let root = try directory("pinned")
+        let original = try write("pinned/child/file")
+        let outside = try write("external/file")
+        let identity = try XCTUnwrap(WorktreeDirectoryID.read(root))
+        let pins = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(root))
+        var swapped = false
+        let problem = WorktreeCleanupCore.deletePinnedTree(root, identity: identity, inventory: pins, beforeEntry: { path in
+            guard path == root + "/child" else { return }
+            do {
+                try FileManager.default.moveItem(atPath: path, toPath: path + "-original")
+                try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: self.home + "/external")
+                swapped = true
+            } catch { XCTFail(error.localizedDescription) }
+        })
+        XCTAssertTrue(swapped)
+        XCTAssertNotNil(problem)
+        XCTAssertTrue(exists(outside))
+        XCTAssertTrue(exists(original))
+        XCTAssertTrue(exists(root + "/child-original/file"))
     }
 
     func testMeasurementReceiverFinishesBeforeItsGenerationIsInvalidated() {
@@ -418,7 +451,7 @@ final class CleanupEngineTests: XCTestCase {
                 XCTAssertFalse(CleanupFS.isAcceptableRoot(root, home: home), root)
                 XCTAssertFalse(CleanupFS.emptyContents(roots: [root], keep: [], context: context()).isEmpty)
                 XCTAssertFalse(CleanupFS.removeItems([root], context: context()).isEmpty)
-                XCTAssertFalse(CleanupFS.moveToTrash([root], context: context()).isEmpty)
+                XCTAssertFalse(CleanupFS.removeItems([root], context: context()).isEmpty)
             }
             XCTAssertFalse(CleanupFS.removeItems([file], context: context()).isEmpty)
             XCTAssertTrue(exists(file))
@@ -441,7 +474,7 @@ final class CleanupEngineTests: XCTestCase {
             XCTAssertFalse(CleanupFS.isAcceptableRoot(path, home: home))
             XCTAssertFalse(CleanupFS.emptyContents(roots: [path], keep: [], context: context()).isEmpty)
             XCTAssertFalse(CleanupFS.removeItems([path], context: context()).isEmpty)
-            XCTAssertFalse(CleanupFS.moveToTrash([path], context: context()).isEmpty)
+            XCTAssertFalse(CleanupFS.removeItems([path], context: context()).isEmpty)
         }
         XCTAssertTrue(exists(work))
         XCTAssertTrue(CleanupFS.isAcceptableRoot(sibling, home: home))

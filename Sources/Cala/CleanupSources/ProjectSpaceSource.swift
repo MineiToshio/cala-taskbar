@@ -3,7 +3,7 @@ import Foundation
 /// Keep verified and unverified folders separate so a missing lock cannot preselect a sibling.
 struct ProjectSpaceSource: CleanupSource {
     let id: CleanupSourceID = .projects
-    var afterTrashMove: ((String) -> Void)? = nil
+    var beforeDelete: ((String) -> Void)? = nil
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard !ctx.projects.isEmpty, !ctx.isCancelled() else { return [] }
@@ -42,7 +42,7 @@ struct ProjectSpaceSource: CleanupSource {
                 var row = CleanupRow(id: Self.rowID(root, verified: verified), source: .projects, title: title,
                                      detail: names, warning: warning, paths: roots, measureRoots: roots,
                                      safety: recommend ? .safe : .review, recognized: true, autoMarkable: recommend,
-                                     verificationFailed: unverified, projectName: title, lastUsed: lastUsed, operation: .moveToTrash(roots),
+                                     verificationFailed: unverified, projectName: title, lastUsed: lastUsed, operation: .removeItems(roots),
                                      revealPath: root, identities: identities.filter { roots.contains($0.key) },
                                      dependencyFolders: folders)
                 if !ctx.deferChecks {
@@ -79,7 +79,7 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
-        guard row.estimate != nil, row.dependencyFolders.contains(where: { $0.trashInventory == nil }) else { return row }
+        guard row.estimate != nil, row.dependencyFolders.contains(where: { $0.pinnedInventory == nil }) else { return row }
         var checked = row
         checked.needsDependencyInventory = ctx.deferProjectInventory
         if checked.needsDependencyInventory { return checked }
@@ -88,10 +88,10 @@ struct ProjectSpaceSource: CleanupSource {
                   let relative = WorktreeCleanupCore.relative(offered.path, to: root),
                   CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
                   WorktreeDirectoryID.read(offered.path) == offered.identity,
-                  let inventory = WorktreeCleanupCore.trashInventory(offered.path, isCancelled: ctx.isCancelled),
+                  let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled),
                   WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
             var pinned = offered
-            pinned.trashInventory = inventory
+            pinned.pinnedInventory = inventory
             return pinned
         }
         let roots = checked.dependencyFolders.map(\.path)
@@ -100,7 +100,7 @@ struct ProjectSpaceSource: CleanupSource {
             checked.measureRoots = roots
             checked.canonicalSelectionRoots = roots
             checked.identities = checked.identities.filter { roots.contains($0.key) }
-            checked.operation = roots.isEmpty ? .none : .moveToTrash(roots)
+            checked.operation = roots.isEmpty ? .none : .removeItems(roots)
         }
         if roots != row.measureRoots || row.estimate?.kind != .exact {
             checked.estimate = roots.isEmpty ? nil : CacheSourceSupport.measure(checked, ctx)
@@ -112,7 +112,7 @@ struct ProjectSpaceSource: CleanupSource {
         let unavailable = CleanupRunResult(rowID: row.id, done: false,
                                            problems: [tx("The project folder is no longer available.", "La carpeta del proyecto ya no está disponible.")])
         guard !ctx.isCancelled(), row.source == .projects, row.isSelectable,
-              case let .moveToTrash(planned) = row.operation, !planned.isEmpty,
+              case let .removeItems(planned) = row.operation, !planned.isEmpty,
               planned == row.dependencyFolders.map(\.path),
               let root = row.revealPath, let first = row.dependencyFolders.first,
               row.id == Self.rowID(root, verified: first.verifiedLock),
@@ -123,18 +123,17 @@ struct ProjectSpaceSource: CleanupSource {
         let activity = lastActivity(project)
         let fresh = WorktreeCleanupCore.regenerableDirs(wt: root, isCancelled: ctx.isCancelled)
         let lastUsed = activity.flatMap { lastDependencyActivity(fresh.map(\.path), since: $0) }
-        // Moving a verified sibling changes the parent mtime. An explicitly reviewed group
+        // Deleting a verified sibling changes the parent mtime. An explicitly reviewed group
         // still needs unchanged markers, directory identities, inventories and an idle process check.
         guard !ctx.isCancelled(), !row.autoMarkable || (first.verifiedLock && lastUsed == row.lastUsed
             && lastUsed.map({ isOld($0, now: ctx.now) }) == true) else { return unavailable }
 
         let claimed = protectedPaths(ctx)
         var problems: [String] = []
-        var trashedBytes: Int64 = 0
-        var recoveryLocations: [String] = []
+        var freedBytes: Int64 = 0
         for offered in row.dependencyFolders {
             let path = offered.path
-            guard offered.trashInventory != nil, fresh.contains(offered),
+            guard offered.pinnedInventory != nil, fresh.contains(offered),
                   let approved = row.identities[path],
                   CleanupFS.Identity.read(path) == approved,
                   eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx),
@@ -145,16 +144,15 @@ struct ProjectSpaceSource: CleanupSource {
             }
             let bytes = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
             guard WorktreeCleanupCore.regenerableDirs(wt: root, only: path, isCancelled: ctx.isCancelled).first == offered else {
-                problems.append(path + ": " + tx("The folder changed before it could be moved.", "La carpeta cambió antes de poder moverla."))
+                problems.append(path + ": " + tx("The folder changed before it could be deleted.", "La carpeta cambió antes de poder eliminarla."))
                 continue
             }
-            if let problem = CleanupFS.movePinnedFolder(offered, approved: approved, ctx: ctx,
-                                                      recoveryLocations: &recoveryLocations, afterTrashMove: afterTrashMove) {
+            if let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete) {
                 problems.append(path + ": " + problem)
-            } else { trashedBytes += bytes }
+            } else { freedBytes += bytes }
         }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems,
-                     trashedBytes: trashedBytes, skippedItems: problems.count, recoveryLocations: recoveryLocations)
+                     freedBytes: freedBytes, skippedItems: problems.count)
     }
 
     private func lastActivity(_ project: DiscoveredProject) -> Date? {
