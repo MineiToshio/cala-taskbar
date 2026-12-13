@@ -1164,7 +1164,7 @@ enum WorktreeCleanupCore {
             var prefix = ""
             for part in file.split(separator: "/").dropLast() {
                 prefix += String(part)
-                if part == "build" || ambiguousGeneratedComponents.contains(String(part)) {
+                if ambiguousGeneratedComponents.contains(String(part)) {
                     candidates.insert(Data(prefix.utf8))
                 }
                 prefix += "/"
@@ -1307,9 +1307,10 @@ enum WorktreeCleanupCore {
                                            head: String, name: String) throws -> RegistrationBackup {
         var result = RegistrationBackup(), candidates = Set<String>()
         if !isUnborn(head) { candidates.insert(head) }
-        func collect(_ value: Data.SubSequence) throws {
+        func collect(_ value: Data.SubSequence, allowZero: Bool = false) throws {
             guard [40, 64].contains(value.count), let oid = String(data: value, encoding: .ascii),
                   oid.allSatisfy(\.isHexDigit) else { throw registrationFailure }
+            guard allowZero || !isUnborn(oid) else { throw registrationFailure }
             if !isUnborn(oid) { candidates.insert(oid) }
         }
         let root = openNoFollow("/", admin.split(separator: "/").map(String.init)[...])
@@ -1337,19 +1338,26 @@ enum WorktreeCleanupCore {
             guard data.count == st.st_size else { throw registrationFailure }
             return data
         }
+        let operationHeads: Set<String> = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
         var sawHeadLog = false
         for key in inventory.entries.keys {
             guard let path = String(data: key, encoding: .utf8),
                   path != "reftable", path != "packed-refs", !path.hasSuffix(".lock") else { throw registrationFailure }
-            guard path == "config.worktree" || path.hasPrefix("refs/") || path.hasPrefix("logs/") else { continue }
+            let operationHead = operationHeads.contains(path)
+            guard operationHead || path == "config.worktree" || path.hasPrefix("refs/") || path.hasPrefix("logs/") else { continue }
             let contents: Data?
             do { contents = try readFile(path) } catch { throw registrationFailure }
             guard let data = contents else {
-                if path == "config.worktree" || path == "logs/HEAD" { throw registrationFailure }
+                if operationHead || path == "config.worktree" || path == "logs/HEAD" { throw registrationFailure }
                 continue
             }
             if path == "config.worktree" { result.config = data }
-            else if path.hasPrefix("refs/") {
+            else if operationHead {
+                // A multi-parent merge records one commit per line, sometimes with no trailing LF.
+                let ids = data.dropLast(data.last == 10 ? 1 : 0).split(separator: 10, omittingEmptySubsequences: false)
+                guard path == "MERGE_HEAD" || ids.count == 1 else { throw registrationFailure }
+                for id in ids { try collect(id) }
+            } else if path.hasPrefix("refs/") {
                 try collect(data.dropLast(data.last == 10 ? 1 : 0))
             } else {
                 if path == "logs/HEAD" { sawHeadLog = true }
@@ -1357,8 +1365,8 @@ enum WorktreeCleanupCore {
                 for line in data.split(separator: 10) {
                     let fields = line.split(separator: 32, maxSplits: 2)
                     guard fields.count == 3 else { throw registrationFailure }
-                    try collect(fields[0])
-                    try collect(fields[1])
+                    try collect(fields[0], allowZero: true)
+                    try collect(fields[1], allowZero: true)
                 }
             }
         }
@@ -1454,13 +1462,36 @@ enum WorktreeCleanupCore {
                 existing.insert(ref)
             }
         }
-        var commands = ""
+        var commands = "", withdraw = ""
         for (ref, oid) in refs {
             commands += (existing.contains(ref) ? "verify " : "create ") + ref + "\0" + oid + "\0"
+            if !existing.contains(ref) { withdraw += "delete " + ref + "\0" + oid + "\0" }
         }
         try staging?.install(repo: repo)
         let write = WorktreeGit.run(durableGit + ["update-ref", "--no-deref", "--stdin", "-z"], cwd: repo, input: Data(commands.utf8))
         guard write.status == 0, write.err.isEmpty else { throw registrationFailure }
+        // Walk the published objects in the real database, without replacements or
+        // lazy fetching. Quiet mode avoids buffering the repository's entire history.
+        let commits = (saved.map { [$0.commit] } ?? []) + registration.refs.values
+        for start in stride(from: 0, to: commits.count, by: 256) {
+            let batch = Array(commits[start..<min(start + 256, commits.count)])
+            let check = WorktreeGit.run(["--no-replace-objects", "rev-list", "--objects", "--missing=error", "--quiet"] + batch,
+                                        cwd: repo, timeout: 300, extraEnv: ["GIT_NO_LAZY_FETCH": "1"])
+            guard check.status == 0, readWarning(check.err) == nil else {
+                // Withdraw only this attempt's new refs, atomically and only while
+                // they still point to the exact objects we published.
+                if !withdraw.isEmpty {
+                    let rollback = WorktreeGit.run(durableGit + ["update-ref", "--no-deref", "--stdin", "-z"],
+                                                   cwd: repo, input: Data(withdraw.utf8))
+                    guard rollback.status == 0 else {
+                        throw WorktreeCleanupError(message: tx("Kept the worktree. Git could not verify or withdraw the new backup.",
+                                                                "Se conservó el worktree. Git no pudo verificar ni retirar la copia nueva."))
+                    }
+                }
+                throw WorktreeCleanupError(message: tx("Kept the worktree because Git could not verify all backup objects.",
+                                                        "Se conservó el worktree porque Git no pudo verificar todos los objetos de la copia."))
+            }
+        }
     }
 
     /// Compare index records again after creating the snapshot.

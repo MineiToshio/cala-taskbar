@@ -2681,6 +2681,60 @@ extension WorktreeCleanupCoreTests {
         XCTAssertNotNil(WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node).snapshotWarning)
     }
 
+    func testPublishedSnapshotWithMissingHistoricalBlobKeepsCheckoutAndRegistration() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/missing-blob"
+        try sb.write("history", "historical contents")
+        try sb.commit("historical")
+        let blob = try sb.git(["rev-parse", "HEAD:history"])
+        try sb.write("history", "current contents")
+        try sb.commit("current")
+        try sb.addWorktree(wt, branch: "missing-blob")
+        try sb.write("draft", "keep my changes", in: wt)
+        let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
+        // Reuse an existing backup in the publication transaction. A failed
+        // verification may withdraw only the refs created by this attempt.
+        let pending = try sb.git(["commit-tree", "HEAD^{tree}", "-m", "already saved"])
+        let prior = "refs/cala-backups/reflog/missing-blob-" + pending.prefix(8)
+        try sb.git(["update-ref", prior, pending])
+        try sb.write("CHERRY_PICK_HEAD", pending + "\n", in: admin)
+        let node = try WTCases.node(sb, wt)
+        // The checkout and index are intact. Only a full history walk sees this loss.
+        let loose = sb.repo + "/.git/objects/" + blob.prefix(2) + "/" + blob.dropFirst(2)
+        try FileManager.default.removeItem(atPath: String(loose))
+        let issue = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
+        XCTAssertTrue(try XCTUnwrap(issue).contains("objetos de la copia"))
+        XCTAssertEqual(WTCases.calaRefs(sb), [prior])
+        XCTAssertEqual(WTCases.refValue(sb, prior), pending)
+        XCTAssertEqual(WTCases.text(wt + "/draft"), "keep my changes")
+        XCTAssertTrue(wtExists(admin + "/HEAD"))
+        XCTAssertTrue(try sb.worktreePaths().contains(wt))
+    }
+
+    func testPendingOperationHeadsSurviveWorktreeDeletionAndGC() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/operations"
+        try sb.addWorktree(wt, branch: "operations")
+        let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
+        let shared = try sb.head(in: wt)
+        var unique = Set<String>()
+        for operation in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+            let ids = try (0..<(operation == "MERGE_HEAD" ? 2 : 1)).map { i in
+                try sb.git(["commit-tree", "HEAD^{tree}", "-m", "\(operation)-\(i)"], in: wt)
+            }
+            unique.formUnion(ids)
+            let heads = operation == "MERGE_HEAD" ? ids + [shared] : ids
+            try sb.write(operation, heads.joined(separator: "\n") + "\n", in: admin)
+        }
+        let node = try WTCases.node(sb, wt)
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: []))
+        XCTAssertFalse(wtExists(admin))
+        try sb.git(["gc", "--prune=now", "-q"])
+        let refs = try sb.git(["for-each-ref", "--format=%(objectname)", "refs/cala-backups/"])
+        let preserved = Set(refs.split(separator: "\n").map(String.init))
+        XCTAssertTrue(unique.isSubset(of: preserved))
+        XCTAssertFalse(preserved.contains(shared))
+        for commit in unique { XCTAssertEqual(try sb.git(["cat-file", "-t", commit]), "commit") }
+    }
+
     func testPrivateRefsResetReflogAndConfigSurviveUnverifiedDeletionAndGC() throws {
         let sb = try WTSandbox(), wt = sb.base + "/private"
         try sb.addWorktree(wt, branch: "private")

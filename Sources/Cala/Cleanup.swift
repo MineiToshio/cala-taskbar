@@ -86,10 +86,15 @@ struct WorktreeRow: Identifiable, Equatable {
         return node.verificationProblem != nil || usageUnknown || lastActivity == nil
     }
 
+    var lockWarning: String? {
+        guard isLocked else { return nil }
+        let reason = node.lockReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return reason.isEmpty ? tx("Locked", "Bloqueado") : tx("Locked: \(reason)", "Bloqueado: \(reason)")
+    }
+
     var warning: String? {
-        if isLocked {
-            let reason = node.lockReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return reason.isEmpty ? tx("Locked", "Bloqueado") : tx("Locked: \(reason)", "Bloqueado: \(reason)")
+        if let lockWarning {
+            return isInUse ? lockWarning + " · " + tx("In use now", "En uso ahora") : lockWarning
         }
         if isInUse { return tx("In use now", "En uso ahora") }
         if isUnverified { return CleanupWindowText.unverified }
@@ -717,6 +722,10 @@ struct CleanupConfirmation: Identifiable {
         var locked = false
         var inUse = false
         var unverified = false
+
+        var inUseWarning: String? {
+            inUse ? tx("In use. The active session will stop working.", "En uso. La sesión activa dejará de funcionar.") : nil
+        }
     }
 
     let id = UUID()
@@ -738,11 +747,11 @@ struct CleanupConfirmation: Identifiable {
         browserNames = Set(offers.filter { !$0.openBrowserIDs(apps).isEmpty }.map(\.title)).sorted()
         self.total = total
         items = worktrees.map { row in
-            let warning = row.isLocked ? [row.warning, row.snapshotWarning].compactMap { $0 }.joined(separator: " · ")
+            let warning = row.isLocked ? [row.lockWarning, row.snapshotWarning].compactMap { $0 }.joined(separator: " · ")
                 : row.snapshotWarning ?? row.warning
             return Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: warning,
                  bytes: row.deleteBytes, source: .worktrees,
-                 locked: row.isLocked, inUse: row.isInUse && !row.isLocked, unverified: row.isUnverified)
+                 locked: row.isLocked, inUse: row.isInUse, unverified: row.isUnverified)
         } + Self.offerItems(offers)
         includesRecentConversations = offers.contains { $0.conversationFilter == .allExceptOpen }
     }
@@ -2907,8 +2916,8 @@ private struct CleanupConfirmationView: View {
                                 Text((item.estimated ? "≈ " : "") + diskBytes(bytes)).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
-                        if item.inUse {
-                            Text(tx("In use. The active session will stop working.", "En uso. La sesión activa dejará de funcionar."))
+                        if let inUseWarning = item.inUseWarning {
+                            Text(inUseWarning)
                                 .foregroundStyle(.orange)
                         }
                         if item.unverified { Text(CleanupWindowText.unverified).foregroundStyle(.orange) }

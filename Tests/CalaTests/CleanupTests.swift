@@ -861,6 +861,28 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(confirmation.defaultFocus, .cancel)
     }
 
+    func testLockedWorktreeInUseShowsBothWarnings() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/active"
+        try sb.addWorktree(wt, branch: "active")
+        try sb.git(["worktree", "lock", "--reason", "manual", wt])
+        let model = CleanupModel()
+        model.filter = .all
+        model.worktrees = [WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, wt),
+                                       deleteBytes: 100, observedInUse: true)]
+        let leaf = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
+        XCTAssertEqual(leaf.warning, "Bloqueado: manual · En uso ahora")
+        model.toggleAllSelection()
+        XCTAssertTrue(model.actions.isEmpty)
+        model.toggleSelection(leaf)
+        let confirmation = try XCTUnwrap(model.requestRemoval())
+        XCTAssertEqual(confirmation.items.count, 1)
+        let item = try XCTUnwrap(confirmation.lockedItems.first)
+        XCTAssertEqual(item.warning, "Bloqueado: manual")
+        XCTAssertEqual(item.inUseWarning, "En uso. La sesión activa dejará de funcionar.")
+        XCTAssertEqual(confirmation.inUseItems.map(\.id), [wt])
+        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+    }
+
     func testUnverifiedLFSWorktreesWarnAndReportLostFilesEvenWhenLocked() throws {
         for locked in [false, true] {
             let sb = try WTSandbox(), path = sb.base + "/filtered"
@@ -1129,13 +1151,35 @@ final class CleanupTests: XCTestCase {
         }
     }
 
+    func testIgnoredBuildAppIsWarnedAndNeverPreselected() throws {
+        let sb = try WTSandbox(), wt = sb.repo + "/.claude/worktrees/release"
+        try sb.write(".git/info/exclude", "build/\n")
+        try sb.addWorktree(wt, branch: "release")
+        try sb.write("build/Cala.app/Contents/MacOS/Cala", "signed artifact", in: wt)
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                          logURL: tempLog(sb), readOnly: true)
+        let row = try XCTUnwrap(scan.rows.first)
+        XCTAssertEqual(row.verdict, .cleanMerged)
+        XCTAssertTrue(row.agentManaged)
+        XCTAssertEqual(row.node.ignoredFiles, 1)
+        XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
+        XCTAssertEqual(row.warning, "Se perderán los archivos ignorados (1).")
+        XCTAssertNotNil(WorktreeCleanupCore.remove(row.node, repoRoot: sb.repo, confirmed: true, busyDirs: []))
+        XCTAssertTrue(wtExists(wt + "/build/Cala.app/Contents/MacOS/Cala"))
+        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
+    }
+
     func testRegenerableIgnoredFoldersDoNotCountAsWorktreeActivity() throws {
         let sb = try WTSandbox()
-        try sb.write(".git/info/exclude", "notes/\nbuild/\ndist/\n")
+        try sb.write(".git/info/exclude", "notes/\n.next/\nDerivedData/\n.gradle/\ntarget/\ndist/\n")
         let path = sb.repo + "/.claude/worktrees/finished"
         try sb.addWorktree(path, branch: "finished")
         let edit = Date().addingTimeInterval(2 * 86400)
-        for file in ["node_modules/pkg/ignored", "build/result", "dist/bundle", "notes/.venv/bin/tool"] {
+        for file in ["node_modules/pkg/ignored", ".next/cache/out", "DerivedData/result", ".gradle/cache",
+                     "target/output", "dist/bundle", "notes/.venv/bin/tool"] {
             try sb.write(file, "generated", in: path)
             try FileManager.default.setAttributes([.modificationDate: edit], ofItemAtPath: path + "/" + file)
         }
