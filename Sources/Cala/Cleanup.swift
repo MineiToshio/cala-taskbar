@@ -183,10 +183,10 @@ struct WorktreeRow: Identifiable, Equatable {
 
     var displayName: String { node.branch ?? (node.head.isEmpty ? name : String(node.head.prefix(7))) }
 
-    func pinInventory(isCancelled: () -> Bool) -> WorktreeRow {
+    func pinInventory(activeFiles: Set<Data> = [], isCancelled: () -> Bool) -> WorktreeRow {
         var row = self
         if canDelete {
-            WorktreeCleanupCore.previewDeletion(&row.node, isCancelled: isCancelled)
+            WorktreeCleanupCore.previewDeletion(&row.node, activeFiles: activeFiles, isCancelled: isCancelled)
             if row.node.pinnedInventory == nil, !isCancelled() {
                 row.inventoryIssue = .init(.inventory, .unavailable)
             }
@@ -485,7 +485,8 @@ enum WorktreeRemoval {
                         throw WorktreeCleanupError(message: tx("Could not record where to recover this backup. The worktree was kept.",
                                                                 "No se pudo registrar dónde recuperar la copia. Se conservó el worktree."))
                     }
-                }, deletionRoots: plan.affectedRoots + plan.otherDeletionRoots, warnings: { out.problems.append($0) })
+                }, deletionRoots: plan.affectedRoots + plan.otherDeletionRoots,
+                   bundleSupport: recoveryLog?.deletingLastPathComponent(), warnings: { out.problems.append($0) })
             if let problem { out.problems.append(CleanupText.worktreeProblem(problem)) }
             else { out.removed.append(path) }
         }
@@ -851,6 +852,22 @@ struct CleanupConfirmation: Identifiable {
         var inUse = false
         var unverified = false
         var details: [String] = []
+        var loginUsers = Set<uid_t>()
+
+        var approvalLabel: String {
+            let users = loginUsers.sorted().map { uid -> String in
+                var pw = passwd(), result: UnsafeMutablePointer<passwd>?
+                var buffer = [CChar](repeating: 0, count: 16384)
+                let name: String? = buffer.withUnsafeMutableBufferPointer { bytes in
+                    guard getpwuid_r(uid, &pw, bytes.baseAddress!, bytes.count, &result) == 0,
+                          result != nil, let name = pw.pw_name else { return nil }
+                    return String(cString: name)
+                }
+                return name.map { "\($0) (UID \(uid))" } ?? "UID \(uid)"
+            }.joined(separator: ", ")
+            return tx("Delete this item even though Cala can’t check whether \(users) is using it.",
+                      "Eliminar este elemento aunque Cala no pueda comprobar si lo está usando \(users).")
+        }
 
         var inUseWarning: String? {
             inUse ? tx("In use. The session will stop. Changes it writes after you confirm may be lost.", "En uso. La sesión se detendrá. Se pueden perder los cambios que escriba después de confirmar.") : nil
@@ -888,7 +905,7 @@ struct CleanupConfirmation: Identifiable {
             }
             return Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: warning,
                  bytes: row.deleteBytes, source: .worktrees,
-                 locked: row.isLocked, inUse: row.isInUse, unverified: row.isUnverified, details: row.lossDetails)
+                 locked: row.isLocked, inUse: row.isInUse, unverified: row.isUnverified, details: row.lossDetails, loginUsers: row.otherLoginUsers)
         } + Self.offerItems(offers)
         includesRecentConversations = offers.contains { $0.conversationFilter == .allExceptOpen }
     }
@@ -898,11 +915,12 @@ struct CleanupConfirmation: Identifiable {
         return offers.compactMap { row in
             if let id = row.browserCategoryID, let category = BrowserCacheCategory(rowID: row.id) {
                 guard let profiles = categories.removeValue(forKey: id) else { return nil }
-                let shared = profiles.first { !$0.otherLoginUsers.isEmpty }
+                let shared = profiles.first { !$0.otherLoginUsers.isEmpty } ?? profiles.first { $0.isUnverified }
                 return Item(id: id, title: "\(row.title) · \(category.title)", warning: shared?.warning ?? row.warning,
                             bytes: profiles.compactMap { $0.estimate?.bytes }.reduce(0, +),
                             source: .browsers,
-                            estimated: profiles.contains { $0.estimate?.kind != .exact }, unverified: shared != nil)
+                            estimated: profiles.contains { $0.estimate?.kind != .exact }, unverified: profiles.contains(where: \.isUnverified),
+                            loginUsers: Set(profiles.flatMap(\.otherLoginUsers)))
             }
             var warning = row.warning
             if row.source == .projects, !row.dependencyFolders.isEmpty {
@@ -911,10 +929,11 @@ struct CleanupConfirmation: Identifiable {
             }
             return Item(id: row.id, title: row.confirmationName, warning: warning, bytes: row.estimate?.bytes,
                         source: row.source, needsExtraReview: row.needsExtraReview, estimated: row.estimate?.kind != .exact,
-                        unverified: row.isUnverified)
+                        unverified: row.isUnverified, loginUsers: row.otherLoginUsers)
         }
     }
 
+    var requiredApprovals: Set<String> { Set(items.filter { !$0.loginUsers.isEmpty }.map(\.id)) }
     var lockedItems: [Item] { items.filter(\.locked) }
     var inUseItems: [Item] { items.filter(\.inUse) }
     var unverifiedItems: [Item] { items.filter(\.unverified) }
@@ -1886,7 +1905,8 @@ final class CleanupModel: ObservableObject {
                             inventory.addOperation {
                                 guard !ctx.isCancelled() else { return }
                                 var row = WorktreeGit.withCancellation(ctx.isCancelled) {
-                                    classified.pinInventory(isCancelled: ctx.isCancelled)
+                                    classified.pinInventory(activeFiles: classified.isInUse ? usage?.activeFiles(in: classified.id) ?? [] : [],
+                                                            isCancelled: ctx.isCancelled)
                                 }
                                 row.checkingState = false
                                 publish(row)
@@ -2054,18 +2074,56 @@ final class CleanupModel: ObservableObject {
         }
     }
 
+    private func forgetBundles(_ keys: Set<String>) {
+        guard !keys.isEmpty else { return }
+        for i in backups.indices {
+            if let bundle = backups[i].bundle, keys.contains(bundle.key) { backups[i].bundle = nil }
+        }
+    }
+
+    func pruneBackups(support: URL) {
+        worktreeScanQueue.async {
+            let removed = CleanupBundle.prune(support: support)
+            DispatchQueue.main.async { self.forgetBundles(removed) }
+        }
+    }
+
+    func discardBackup(_ backup: CalaBackup) {
+        guard !working, let bundle = backup.bundle else { return }
+        working = true
+        worktreeScanQueue.async {
+            let removed = bundle.discard()
+            DispatchQueue.main.async {
+                self.working = false
+                if removed { self.forgetBundles([bundle.key]) }
+                self.message = removed
+                    ? tx("Private backup discarded. Git references were left unchanged.",
+                         "Se descartó la copia privada. Las referencias de Git se conservaron.")
+                    : tx("Could not safely discard the private backup.", "No se pudo descartar la copia privada de forma segura.")
+            }
+        }
+    }
+
     func restore(_ backup: CalaBackup) {
         guard !working else { return }
         working = true
-        DispatchQueue.global(qos: .utility).async {
+        worktreeScanQueue.async {
             let result = CleanupBackups.restoreAsBranch(backup)
+            let removed = backup.bundle.flatMap { bundle in
+                CleanupBundle.list(support: bundle.directory.deletingLastPathComponent()).contains { $0.key == bundle.key }
+                    ? nil : bundle.key
+            }
             DispatchQueue.main.async {
                 self.working = false
                 switch result {
                 case .success(let name):
+                    if let removed { self.forgetBundles([removed]) }
+                    if backup.kind == .message {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: name)])
+                    }
                     self.message = tx("Saved work recovered under \(name).", "Se recuperó el trabajo guardado con el nombre \(name).")
-                case .failure:
-                    self.message = tx("Cala could not recover the saved work.", "Cala no pudo recuperar el trabajo guardado.")
+                case .failure(let error):
+                    self.message = error.message
                 }
             }
         }
@@ -2099,18 +2157,11 @@ final class CleanupModel: ObservableObject {
     @discardableResult
     func requestRemoval() -> CleanupConfirmation? {
         guard canRemove else { return nil }
-        var selectedOffers = selectedRows
+        let offers = selectedRows
         let total = summary, apps = runningApps
         var selectedPlan = worktreePlan
-        for i in selectedOffers.indices where !selectedOffers[i].otherLoginUsers.isEmpty {
-            guard filter == .all else { return nil }
-            selectedOffers[i].sharedUseApproved = true
-        }
-        let offers = selectedOffers
-        for i in selectedPlan.deletions.indices where selectedPlan.deletions[i].otherLoginUnknown {
-            guard filter == .all else { return nil }
-            selectedPlan.deletions[i].sharedUseApproved = true
-        }
+        guard filter == .all || (!offers.contains { !$0.otherLoginUsers.isEmpty }
+            && !selectedPlan.deletions.contains { $0.otherLoginUnknown }) else { return nil }
         selectedPlan.otherDeletionRoots = offers.flatMap(\.measureRoots)
         let plan = selectedPlan
         guard offers.isEmpty || scanContext != nil else { return nil }
@@ -2232,16 +2283,29 @@ final class CleanupModel: ObservableObject {
     }
 
     func performRemoval(
+        approvedSharedRows: Set<String> = [],
         freeBytes: @escaping () -> Int64? = CleanupModel.availableBytes,
         runWorktrees: @escaping (WorktreePlan) -> WorktreeRemoval.Outcome = WorktreeRemoval.runLive,
         finished: (() -> Void)? = nil
     ) {
-        guard let removal = approvedRemoval, !working, !preparingConfirmation else { return }
+        guard let removal = approvedRemoval, let confirmation, !working, !preparingConfirmation,
+              confirmation.requiredApprovals == approvedSharedRows else { return }
+        var selectedPlan = removal.plan
+        for i in selectedPlan.deletions.indices {
+            let row = selectedPlan.deletions[i]
+            selectedPlan.deletions[i].sharedUseApproved = row.otherLoginUnknown && !row.otherLoginUsers.isEmpty
+                && approvedSharedRows.contains(row.id)
+        }
+        let plan = selectedPlan
+        let offers = removal.offers.map { offer in
+            var row = offer
+            row.sharedUseApproved = !row.otherLoginUsers.isEmpty && approvedSharedRows.contains(row.browserCategoryID ?? row.id)
+            return row
+        }
         working = true
         discardConfirmation()
         cancelScan()
         let engine = self.engine
-        let plan = removal.plan, offers = removal.offers
         DispatchQueue.global(qos: .utility).async {
             let before = freeBytes()
             let outcome = plan.isEmpty ? WorktreeRemoval.Outcome() : runWorktrees(plan)
@@ -2307,7 +2371,7 @@ extension CleanupModel {
             let children = BrowserCacheCategory.allCases.compactMap { category -> CleanupNode? in
                 guard let rows = categories[category] else { return nil }
                 return CleanupNode(id: "browser:" + key + ":" + category.rawValue, title: category.title,
-                                   warning: rows.first { !$0.otherLoginUsers.isEmpty }?.warning,
+                                   warning: rows.first { $0.isUnverified }?.warning,
                                    groupedItems: rows.map(CleanupItem.offer))
             }
             let quitNote = first.openBrowserIDs(runningApps).isEmpty ? nil :
@@ -2698,7 +2762,10 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
-        if model.beginWindowSession() { model.scan(.reopen) }
+        if model.beginWindowSession() {
+            model.scan(.reopen)
+            model.pruneBackups(support: WorktreeRemoval.trashLogURL.deletingLastPathComponent())
+        }
     }
 
     func handleApplicationReopen() -> Bool {
@@ -2965,6 +3032,7 @@ private struct CleanupNodeView: View {
 
 struct CleanupView: View {
     @ObservedObject var model: CleanupModel
+    @State private var pendingDiscard: CalaBackup?
 
     var body: some View {
         let sections = model.visibleSections
@@ -3018,9 +3086,9 @@ struct CleanupView: View {
                 CleanupConfirmationView(confirmation: confirmation) {
                     model.showRemoval = false
                     model.discardConfirmation()
-                } confirm: {
-                    model.performRemoval()
-                }
+                } confirm: { approved in
+                    model.performRemoval(approvedSharedRows: approved)
+                }.id(confirmation.id)
             } else {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(tx("Freeing up space…", "Liberando espacio…")).font(.headline)
@@ -3267,7 +3335,13 @@ struct CleanupView: View {
                                         action: tx("Put back", "Devolver")) { model.putBack(record) }
                         }
                         ForEach(model.backups) { backup in
-                            recoveryRow(backup.name, action: tx("Recover saved work", "Recuperar trabajo guardado")) { model.restore(backup) }
+                            HStack {
+                                recoveryRow(backup.name, action: tx("Recover saved work", "Recuperar trabajo guardado")) { model.restore(backup) }
+                                if backup.kind == .work, backup.bundle != nil {
+                                    Button(tx("Discard copy…", "Descartar copia…")) { pendingDiscard = backup }
+                                        .disabled(model.working)
+                                }
+                            }
                         }
                     }
                 }
@@ -3279,7 +3353,14 @@ struct CleanupView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 550)
+        .alert(item: $pendingDiscard) { backup in
+            Alert(title: Text(tx("Discard the private backup of \(backup.name)?", "¿Descartar la copia privada de \(backup.name)?")),
+                  message: Text(tx("This permanently removes the private backup, including its drafts. If Git loses its copy, you won’t be able to recover it.",
+                                   "Se eliminará de forma permanente la copia privada, incluidos sus borradores. Si Git pierde su copia, no podrás recuperarla.")),
+                  primaryButton: .destructive(Text(tx("Discard copy", "Descartar copia"))) { model.discardBackup(backup) },
+                  secondaryButton: .cancel())
+        }
     }
 
     private func recoveryRow(_ name: String, action: String, run: @escaping () -> Void) -> some View {
@@ -3302,7 +3383,8 @@ struct CleanupView: View {
 private struct CleanupConfirmationView: View {
     let confirmation: CleanupConfirmation
     let cancel: () -> Void
-    let confirm: () -> Void
+    let confirm: (Set<String>) -> Void
+    @State private var approved = Set<String>()
     @FocusState private var focused: CleanupConfirmation.Focus?
 
     var body: some View {
@@ -3356,7 +3438,9 @@ private struct CleanupConfirmationView: View {
     }
 
     private var confirmButton: some View {
-        Button(confirmation.action, action: confirm).focused($focused, equals: .confirm)
+        Button(confirmation.action) { confirm(approved) }
+            .disabled(approved != confirmation.requiredApprovals)
+            .focused($focused, equals: .confirm)
     }
 
     @ViewBuilder private func block(_ title: String, items: [CleanupConfirmation.Item], tone: Color = .secondary,
@@ -3379,6 +3463,11 @@ private struct CleanupConfirmationView: View {
                                 .foregroundStyle(.orange)
                         }
                         if item.unverified { Text(CleanupWindowText.unverified).foregroundStyle(.orange) }
+                        if !item.loginUsers.isEmpty {
+                            Toggle(item.approvalLabel, isOn: Binding(get: { approved.contains(item.id) }, set: { checked in
+                                if checked { approved.insert(item.id) } else { approved.remove(item.id) }
+                            })).toggleStyle(.checkbox).fixedSize(horizontal: false, vertical: true)
+                        }
                         if !item.details.isEmpty {
                             DisclosureGroup(tx("Files and backup coverage", "Archivos y cobertura de la copia")) {
                                 ForEach(item.details, id: \.self) { group in

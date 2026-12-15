@@ -31,7 +31,9 @@ final class DeletionRecheckTests: XCTestCase {
         defer { try? f.remove() }
         let path = try f.directory("home"), sub = try f.directory("home/Library/Caches")
         let stranger = WorktreeProcessUsage.Login(uid: geteuid() + 100, groups: [])
-        let member = WorktreeProcessUsage.Login(uid: geteuid() + 100, groups: [getegid()])
+        var info = stat()
+        XCTAssertEqual(lstat(path, &info), 0)
+        let member = WorktreeProcessUsage.Login(uid: geteuid() + 100, groups: [info.st_gid])
         func search(_ login: WorktreeProcessUsage.Login) -> Bool {
             var st = stat()
             XCTAssertEqual(lstat(path, &st), 0)
@@ -76,7 +78,11 @@ final class DeletionRecheckTests: XCTestCase {
         model.filter = .all
         model.rows = [item]
         model.toggleAllSelection()
-        XCTAssertTrue(try XCTUnwrap(model.requestRemoval()?.items.first?.warning).contains(CleanupRow.sharedUseWarning))
+        let confirmation = try XCTUnwrap(model.requestRemoval())
+        XCTAssertTrue(try XCTUnwrap(confirmation.items.first?.warning).contains(CleanupRow.sharedUseWarning))
+        XCTAssertEqual(confirmation.requiredApprovals, [item.id])
+        model.performRemoval()
+        XCTAssertNotNil(model.confirmation)
         ctx.approvedLoginUsers = item.otherLoginUsers
         var unavailable = ctx
         unavailable.liveUsage = {
@@ -147,10 +153,13 @@ final class DeletionRecheckTests: XCTestCase {
                         }
                     } catch { XCTFail("\(error)") }
                 })
-            XCTAssertNotNil(issue)
-            XCTAssertEqual(count, 1, issue ?? "")
-            XCTAssertEqual(WTCases.text(wt + "/" + survivor), "unique " + survivor)
-            XCTAssertTrue(wtExists(wt + "/.git"))
+            XCTAssertNil(issue)
+            XCTAssertGreaterThan(count, 1)
+            XCTAssertFalse(wtExists(wt))
+            let backups = CleanupBackups.list(repos: [], trashLog: URL(fileURLWithPath: sb.base + "/log"))
+            let backup = try XCTUnwrap(backups.first { $0.ref == ref })
+            let branch = try CleanupBackups.restoreAsBranch(backup).get()
+            for draft in drafts { XCTAssertEqual(try sb.git(["show", branch + ":" + draft]), "unique " + draft) }
         }
     }
 
@@ -252,14 +261,21 @@ final class DeletionRecheckTests: XCTestCase {
         try child.run()
         defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
         XCTAssertEqual(output.fileHandleForReading.readData(ofLength: 1), Data([66]))
-        var preview = try row(sb)
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let ctx = f.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+            logURL: URL(fileURLWithPath: sb.base + "/log"), readOnly: true, liveProcesses: true)
+        let preview = try XCTUnwrap(scan.rows.first)
         XCTAssertEqual(preview.node.pinnedInventory?.aggregateCount, 1)
-        let usage = try XCTUnwrap(WorktreeProcessUsage.capture())
-        preview.processUsers = usage.users(in: wt)
-        preview.processOwner = try XCTUnwrap(preview.processUsers.first { $0.pid == child.processIdentifier })
+        XCTAssertTrue(preview.processUsers.contains { $0.pid == child.processIdentifier })
+        XCTAssertNotNil(preview.node.pinnedInventory?.digests[Data(file.utf8)])
         XCTAssertFalse(CleanupItem.worktree(preview).visible(in: .safe))
         input.fileHandleForWriting.write(Data([1]))
         XCTAssertEqual(output.fileHandleForReading.readData(ofLength: 1), Data([67]))
+        // Keep the dirty mapping live. No close, fsync or extra write may help the comparison.
+        XCTAssertNil(preview.confirmedInventory(isCancelled: { false }))
+        XCTAssertEqual(WTCases.text(wt + "/" + file), "CAAAA")
         let model = CleanupModel()
         model.filter = .all
         model.worktrees = [preview]
@@ -367,6 +383,21 @@ final class DeletionRecheckTests: XCTestCase {
         let copies = try XCTUnwrap(model.visibleSections.first { $0.id == "worktrees" })
         XCTAssertEqual(copies.children.flatMap(\.children).count, 1)
         XCTAssertTrue(model.canToggle(try XCTUnwrap(copies.children.first?.children.first)))
+    }
+
+    func testGroupedHardLinkMetadataChangeNeedsNewApproval() throws {
+        let (sb, wt) = try fixture()
+        let path = wt + "/node_modules/pkg/patch"
+        try sb.write("node_modules/pkg/patch", "draft", in: wt)
+        try fm.linkItem(atPath: path, toPath: path + "-alias")
+        let preview = try row(sb)
+        XCTAssertNotNil(preview.confirmedInventory(isCancelled: { false }))
+        var st = stat()
+        XCTAssertEqual(lstat(path, &st), 0)
+        XCTAssertEqual(chmod(path, (st.st_mode & 0o777) ^ 0o100), 0)
+        XCTAssertEqual(chmod(path, st.st_mode & 0o777), 0)
+        XCTAssertNil(preview.confirmedInventory(isCancelled: { false }))
+        XCTAssertEqual(WTCases.text(path), "draft")
     }
 
     func testOwnershipRequiredForSafe() throws {

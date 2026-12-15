@@ -284,19 +284,14 @@ enum CleanupFS {
                 continue
             }
             if let reason = stopBeforeRemoval() { return problems + [reason] }
-            var nextProbe: TimeInterval = 0
             var inspectionFailed = false
             func begin() -> Bool {
                 guard !inspectionFailed else { return false }
-                // Poll injected providers for every entry. A live probe walks the VM
-                // regions of all processes, so bound its reuse during a long traversal.
-                if context.liveUsage != nil && ProcessInfo.processInfo.systemUptime < nextProbe { return true }
                 guard let latest = context.busyPaths(for: path), Set(latest) == Set(busy),
                       outsideCheckout(fd, home: context.home), verifyRoot(root) else {
                     inspectionFailed = true
                     return false
                 }
-                nextProbe = ProcessInfo.processInfo.systemUptime + 0.25
                 return true
             }
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
@@ -330,19 +325,25 @@ enum CleanupFS {
     }
 
     static func deletePinnedFolder(_ dir: WorktreeRegenerableDir, approved: Identity, ctx: CleanupContext,
-                                   beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil) -> String? {
+                                   cacheRoot: Bool = false, beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil) -> String? {
         guard allowedPath(dir.path, home: ctx.home) == dir.path,
               let identity = dir.identity, let inventory = dir.pinnedInventory,
               Identity.read(dir.path) == approved, approved.device == homeDevice(ctx.home) else {
             return tx("Could not verify the folder.", "No se pudo verificar la carpeta.")
         }
         beforeDelete?(dir.path)
+        var started = false
         return WorktreeCleanupCore.deletePinnedTree(dir.path, identity: identity, inventory: inventory,
-                                                   isCancelled: ctx.isCancelled, beforeFirstUnlink: {
+                                                   isCancelled: ctx.isCancelled, beforeEachUnlink: { parent in
+            // The initial cache walk rejects unknown recovery folders. Once our
+            // own isolation holders exist, check the actual parent chain instead.
             guard let users = ctx.busyPaths(for: dir.path), !CacheSourceSupport.overlaps(dir.path, any: users),
-                  validate?() != false else {
+                  WorktreeDirectoryID.read(dir.path) == identity,
+                  !cacheRoot || outsideCheckout(parent, home: ctx.home),
+                  (cacheRoot && started) || validate?() != false else {
                 throw WorktreeCleanupError(message: tx("The folder changed or is in use.", "La carpeta cambió o está en uso."))
             }
+            started = true
         })
     }
 

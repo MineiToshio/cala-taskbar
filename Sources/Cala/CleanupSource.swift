@@ -68,9 +68,19 @@ struct CleanupRow: Identifiable, Equatable {
     var otherLoginUsers: Set<uid_t> = []
     var sharedUseApproved = false
     var usageInspectionFailed = false
-    var isUnverified: Bool { verificationFailed || usageInspectionFailed || !otherLoginUsers.isEmpty }
+    var activeUser: WorktreeProcessUsage.Owner?
+    var isUnverified: Bool { verificationFailed || usageInspectionFailed || activeUser != nil || !otherLoginUsers.isEmpty }
     static var sharedUseWarning: String {
         tx("May be in use by another user of this Mac.", "Puede estar en uso por otro usuario de este Mac.")
+    }
+
+    mutating func reviewActiveUser(_ user: WorktreeProcessUsage.Owner?) {
+        guard let user else { return }
+        activeUser = user
+        autoMarkable = false
+        if warning?.contains(user.label) != true {
+            warning = [warning, user.label].compactMap { $0 }.joined(separator: " · ")
+        }
     }
 
     mutating func reviewSharedUse(_ users: Set<uid_t>) {
@@ -123,7 +133,7 @@ struct CleanupRow: Identifiable, Equatable {
     }
 
     /// Includes only selectable, recognized safe rows that opt into automatic selection.
-    var isRecommended: Bool { autoMarkable && recognized && safety == .safe && isSelectable }
+    var isRecommended: Bool { !isUnverified && autoMarkable && recognized && safety == .safe && isSelectable }
 
     func appBlockReason(_ apps: [RunningAppInfo]) -> String? {
         if let owner = cacheOwner, let app = apps.first(where: { $0.ownsCache(named: owner) }) {

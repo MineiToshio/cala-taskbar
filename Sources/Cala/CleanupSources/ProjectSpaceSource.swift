@@ -92,7 +92,8 @@ struct ProjectSpaceSource: CleanupSource {
                   let relative = WorktreeCleanupCore.relative(offered.path, to: root),
                   CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
                   WorktreeDirectoryID.read(offered.path) == offered.identity,
-                  let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled, deferGenerated: ctx.deferProjectInventory),
+                  let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled,
+                    deferGenerated: ctx.deferProjectInventory, activeFiles: row.activeUser == nil ? [] : ctx.scanUsage?.wait()?.activeFiles(in: offered.path) ?? []),
                   WorktreeDirectoryID.read(offered.path) == offered.identity,
                   offered.pinnedInventory.map({ $0.agrees(with: inventory) }) ?? !row.needsDependencyInventory else { return nil }
             var pinned = offered
@@ -145,11 +146,17 @@ struct ProjectSpaceSource: CleanupSource {
                 continue
             }
             let bytes = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
+            var started = false
             if let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete, validate: {
-                // deletePinnedTree already checked the full inventory. Re-read Git
-                // and the manifests after the process probe without hashing it again.
-                return WorktreeCleanupCore.regenerableDirs(wt: root, only: path, pinInventory: false,
-                                                            isCancelled: ctx.isCancelled).first == markers
+                guard let permission = markers.projectPermission,
+                      WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission,
+                      WorktreeDirectoryID.read(path) == markers.identity else { return false }
+                if !started {
+                    guard WorktreeCleanupCore.regenerableDirs(wt: root, only: path, pinInventory: false,
+                                                              isCancelled: ctx.isCancelled).first == markers else { return false }
+                    started = true
+                }
+                return true
             }) {
                 problems.append(path + ": " + problem)
             } else { freedBytes += bytes }

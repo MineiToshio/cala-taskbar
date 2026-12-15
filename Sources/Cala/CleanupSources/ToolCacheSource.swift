@@ -106,7 +106,7 @@ struct ToolCacheSource: CleanupSource {
                     tx("Could not verify the npm cache again. Scan again.", "No se pudo volver a verificar la caché de npm. Vuelve a analizar.")])
             }
             let bytes = CleanupMeasure.exact(row.paths, excluding: [], isCancelled: ctx.isCancelled)
-            let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, validate: {
+            let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, cacheRoot: true, validate: {
                 CleanupFS.isAcceptableRoot(folder.path, home: ctx.home) && !CacheSourceSupport.isConfigurationPath(folder.path, ctx)
             })
             return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0 },

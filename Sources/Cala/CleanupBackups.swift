@@ -4,7 +4,7 @@ import Foundation
 struct CalaBackup: Identifiable, Equatable {
     /// Distinguishes saved work, legacy stashes, orphan commits, and reflog commits.
     enum Kind {
-        case work, legacyChanges, orphan, reflog
+        case work, legacyChanges, orphan, reflog, message
     }
 
     /// Uniquely identifies the ref within its repository.
@@ -18,6 +18,8 @@ struct CalaBackup: Identifiable, Equatable {
     /// The matching blob preserves config.worktree verbatim, outside the checkout tree.
     /// Never activate a saved Git configuration automatically.
     var worktreeConfigRef: String? = nil
+    var bundle: CleanupBundle?
+    var messageDirectory: URL?
 }
 
 /// Discovers saved work and restores git refs or checkouts moved to Trash.
@@ -86,7 +88,8 @@ enum CleanupBackups {
         let current = support.appendingPathComponent("Cala/trashed-worktrees.json")
         let legacy = support.appendingPathComponent("MacTaskbar/trashed-worktrees.json")
         let remembered = (try? saved(current)) ?? [:]
-        return list(repos: repos + Array(remembered.keys), trashLog: FileManager.default.fileExists(atPath: current.path) ? current : legacy)
+        let legacyRepos = WorktreeTrashLog.load(legacy).map(\.repo) + Array(((try? saved(legacy)) ?? [:]).keys)
+        return list(repos: repos + Array(remembered.keys) + legacyRepos, trashLog: current)
     }
 
     static func list(repos: [String], trashLog: URL) -> [CalaBackup] {
@@ -109,7 +112,16 @@ enum CleanupBackups {
             })
             for line in records {
                 let fields = line.components(separatedBy: "\0")
-                guard fields.count == 4, fields[3] == "commit", let seconds = TimeInterval(fields[2]),
+                guard fields.count == 4 else { continue }
+                if fields[3] == "blob", fields[0] == "refs/cala-backups/admin/COMMIT_EDITMSG/" + fields[1] {
+                    // Message refs remain recoverable when their private bundle expires.
+                    backups.append(CalaBackup(repoRoot: repo, ref: fields[0], sha: fields[1],
+                        name: "COMMIT_EDITMSG · " + (repo as NSString).lastPathComponent,
+                        kind: .message, date: .distantPast,
+                        messageDirectory: trashLog.deletingLastPathComponent().appendingPathComponent(CleanupBundle.folder)))
+                    continue
+                }
+                guard fields[3] == "commit", let seconds = TimeInterval(fields[2]),
                       let (name, kind) = parseRef(fields[0], sha: fields[1], repo: repo) else { continue }
                 let config = "refs/cala-backups/config/" + name + "-" + fields[1].prefix(8)
                 backups.append(CalaBackup(repoRoot: repo, ref: fields[0], sha: fields[1], name: name, kind: kind,
@@ -117,7 +129,37 @@ enum CleanupBackups {
                                           worktreeConfigRef: kind == .work && configs.contains(config) ? config : nil))
             }
         }
-        return backups.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
+        // A single missing admin blob can break for-each-ref for the entire
+        // repository. The private catalog is independent of that command.
+        var indices = Dictionary(uniqueKeysWithValues: backups.enumerated().map { ($1.id, $0) })
+        for bundle in CleanupBundle.list(support: trashLog.deletingLastPathComponent()) {
+            let record = bundle.record
+            guard includeRepo(record.repo) else { continue }
+            for (ref, oid) in record.refs {
+                let name: String, kind: CalaBackup.Kind
+                if ref == "refs/cala-backups/admin/COMMIT_EDITMSG/" + oid {
+                    name = "COMMIT_EDITMSG · " + (record.repo as NSString).lastPathComponent
+                    kind = .message
+                } else if let parsed = parseRef(ref, sha: oid, repo: record.repo) {
+                    (name, kind) = parsed
+                } else { continue }
+                var backup = CalaBackup(repoRoot: record.repo, ref: ref, sha: oid, name: name, kind: kind,
+                                        date: record.date, bundle: bundle, messageDirectory: kind == .message ? bundle.directory : nil)
+                if kind == .work {
+                    let config = ref.replacingOccurrences(of: "/work/", with: "/config/")
+                    if record.refs[config] != nil { backup.worktreeConfigRef = config }
+                }
+                if let index = indices[backup.id] {
+                    if backups[index].bundle == nil { backups[index] = backup }
+                } else {
+                    indices[backup.id] = backups.count
+                    backups.append(backup)
+                }
+            }
+        }
+        return backups.sorted {
+            if ($0.kind == .message) != ($1.kind == .message) { return $1.kind == .message }
+            return $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
     }
 
     private static func parseRef(_ ref: String, sha: String, repo: String) -> (String, CalaBackup.Kind)? {
@@ -150,11 +192,36 @@ enum CleanupBackups {
     }
 
     /// Git creates the branch atomically. Only a name collision retries with the next suffix.
-    static func restoreAsBranch(_ b: CalaBackup) -> Result<String, WorktreeCleanupError> {
-        guard let (name, kind) = parseRef(b.ref, sha: b.sha, repo: b.repoRoot) else { return .failure(.init(message: tx("Invalid backup reference.", "Referencia de copia inválida."))) }
+    static func restoreAsBranch(_ b: CalaBackup, discardAfterSuccess: Bool = true) -> Result<String, WorktreeCleanupError> {
+        if let bundle = b.bundle {
+            do {
+                guard bundle.record.refs[b.ref] == b.sha, bundle.record.repo == b.repoRoot else {
+                    throw WorktreeCleanupError(message: "Invalid recovery record")
+                }
+                do {
+                    try WorktreeCleanupCore.verifyPublished(bundle.record.refs, config: nil, repo: b.repoRoot)
+                } catch {
+                    // Import every tip together, including staged work and administrative blobs.
+                    try bundle.restore()
+                }
+            } catch {
+                return .failure(.init(message: tx("Could not recover this copy. The private backup was kept.",
+                                                   "No se pudo recuperar esta copia. Se conservó la copia privada.")))
+            }
+        }
         let current = WorktreeGit.readText(["show-ref", "--verify", "--hash", b.ref], cwd: b.repoRoot)
         guard current.status == 0, current.out == b.sha + "\n" else {
             return .failure(.init(message: tx("The saved copy changed. Scan again.", "La copia guardada cambió. Vuelve a analizar.")))
+        }
+        if b.kind == .message {
+            guard let directory = b.messageDirectory,
+                  let file = try? CleanupBundle.exportMessage(directory: directory, repo: b.repoRoot, ref: b.ref, oid: b.sha) else {
+                return .failure(.init(message: tx("Could not recover the draft message.", "No se pudo recuperar el borrador del mensaje.")))
+            }
+            return .success(file)
+        }
+        guard let (name, kind) = parseRef(b.ref, sha: b.sha, repo: b.repoRoot) else {
+            return .failure(.init(message: tx("Invalid backup reference.", "Referencia de copia inválida.")))
         }
         var commit = b.sha
         if kind == .legacyChanges {
@@ -169,7 +236,10 @@ enum CleanupBackups {
         while true {
             let branch = number == 1 ? base : base + "-\(number)"
             let r = WorktreeGit.run(["branch", "--no-track", "--", branch, commit], cwd: b.repoRoot)
-            if r.status == 0 { return .success(branch) }
+            if r.status == 0 {
+                if discardAfterSuccess && kind == .work { b.bundle?.discard() }
+                return .success(branch)
+            }
             guard WorktreeGit.readText(["show-ref", "--verify", "--quiet", "refs/heads/" + branch], cwd: b.repoRoot).status == 0 else {
                 if base.hasPrefix("cala/") {
                     base = "cala-restaurado-" + b.sha.prefix(12)
@@ -187,7 +257,7 @@ enum CleanupBackups {
     static func restoreWorktree(_ b: CalaBackup, at path: String) -> Result<String, WorktreeCleanupError> {
         let failure = WorktreeCleanupError(message: tx("Choose a new location to restore the copy.", "Se necesita una ruta nueva para recuperar la copia."))
         let parent = (path as NSString).deletingLastPathComponent
-        guard path.hasPrefix("/"), !path.utf8.contains(0), !WorktreeCleanupCore.pathExists(path),
+        guard b.kind != .message, path.hasPrefix("/"), !path.utf8.contains(0), !WorktreeCleanupCore.pathExists(path),
               WorktreeCleanupCore.isRealDirectory(parent) else { return .failure(failure) }
         var template = (parent + "/.cala-restore-XXXXXX").utf8CString
         guard let temp = template.withUnsafeMutableBufferPointer({ mkdtemp($0.baseAddress!).map { String(cString: $0) } })
@@ -196,7 +266,7 @@ enum CleanupBackups {
         defer { if WorktreeDirectoryID.read(temp) == temporaryID { _ = rmdir(temp) } }
         let checkout = temp + "/checkout"
         do {
-            let branch = try restoreAsBranch(b).get()
+            let branch = try restoreAsBranch(b, discardAfterSuccess: false).get()
             let r = WorktreeGit.run(["-c", "worktree.useRelativePaths=false", "-c", "core.hooksPath=/dev/null",
                                      "worktree", "add", "--", checkout, branch], cwd: b.repoRoot)
             guard r.status == 0 else {
@@ -218,6 +288,7 @@ enum CleanupBackups {
             }
             do { try Data((WorktreeCleanupCore.realPath(parent) + "/" + (path as NSString).lastPathComponent + "/.git\n").utf8).write(to: backlink, options: .atomic) }
             catch { return .failure(.init(message: tx("The copy was restored at \(path), but its Git record could not be updated.", "Se recuperó la copia en \(path), pero no se pudo actualizar su registro de Git."))) }
+            if b.kind == .work { b.bundle?.discard() }
             return .success(path)
         } catch { return .failure(.init(message: tx("Could not restore the checkout.", "No se pudo restaurar la copia."))) }
     }

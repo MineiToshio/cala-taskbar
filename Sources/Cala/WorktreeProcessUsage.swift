@@ -139,6 +139,16 @@ struct WorktreeProcessUsage {
         users(in: path).min { $0.pid < $1.pid }
     }
 
+    /// Pin bytes as well as metadata on the small subset of generated files
+    /// with live mappings or descriptors, even if their parent is collapsed.
+    func activeFiles(in path: String) -> Set<Data> {
+        let prefix = WorktreeCleanupCore.realPath(path) + "/"
+        return Set(paths.compactMap { candidate in
+            guard candidate.hasPrefix(prefix) else { return nil }
+            return Data(candidate.dropFirst(prefix.count).utf8)
+        })
+    }
+
     func users(in path: String) -> Set<Owner> {
         let root = WorktreeCleanupCore.realPath(path)
         var found = owners[root] ?? []

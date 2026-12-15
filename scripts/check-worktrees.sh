@@ -13,7 +13,7 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-worktrees" \
-    "$core" Sources/Cala/{CalendarText,WorktreeProcessUsage,CleanupFS,CleanupSource,CleanupRules,ToolProcess,ProjectDiscovery}.swift \
+    "$core" Sources/Cala/{CalendarText,WorktreeProcessUsage,CleanupBundle,CleanupFS,CleanupSource,CleanupRules,ToolProcess,ProjectDiscovery}.swift \
     Sources/Cala/{ProjectsCore,ProjectsTokenCore,VercelCore,VercelBilling,ProjectIconCore,Formatting}.swift \
     Sources/Cala/CleanupSources/AgentHistorySource.swift \
     Sources/Cala/CleanupSources/XDGCacheSource.swift Sources/Cala/{CleanupEngine,DiskEstimate}.swift \

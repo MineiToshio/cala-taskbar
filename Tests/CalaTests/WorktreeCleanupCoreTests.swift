@@ -53,6 +53,7 @@ final class WTSandbox {
     let repo: String
 
     init(withRepo: Bool = true) throws {
+        CleanupBundle.applicationSupport = { URL(fileURLWithPath: $0).deletingLastPathComponent() }
         // Keep the developer's global git config out of the fixtures (and out of the code under test).
         if WTSandbox.live.isEmpty {
             WTSandbox.savedEnv = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"].map { key in
@@ -2653,6 +2654,8 @@ extension WorktreeCleanupCoreTests {
         try FileManager.default.linkItem(atPath: folder + "/a", toPath: folder + "/b")
         let id = try XCTUnwrap(WorktreeDirectoryID.read(folder))
         let inventory = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(folder))
+        let one = try XCTUnwrap(CleanupFS.Identity.read(folder + "/a"))
+        XCTAssertEqual(inventory.allocatedBytes, one.allocatedBytes)
         XCTAssertNil(WorktreeCleanupCore.deletePinnedTree(folder, identity: id, inventory: inventory))
         XCTAssertFalse(wtExists(folder))
     }

@@ -55,6 +55,7 @@ final class WTSandbox {
     let repo: String
 
     init(withRepo: Bool = true) throws {
+        CleanupBundle.applicationSupport = { URL(fileURLWithPath: $0).deletingLastPathComponent() }
         // Keep the developer's global git config out of the fixtures (and out of the code under test).
         if WTSandbox.live.isEmpty {
             WTSandbox.savedEnv = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"].map { key in

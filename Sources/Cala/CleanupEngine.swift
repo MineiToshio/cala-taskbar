@@ -240,6 +240,7 @@ final class CleanupEngine {
                     added[index].canonicalSelectionRoots = roots
                     if !roots.isEmpty, let scan = ctx.scanUsage {
                         if let usage = scan.wait(), !usage.ownInspectionFailed {
+                            added[index].reviewActiveUser(roots.lazy.compactMap { usage.owner(in: $0) }.first)
                             added[index].reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
                         } else {
                             added[index].usageInspectionFailed = true
@@ -305,6 +306,7 @@ final class CleanupEngine {
                 measured.estimate = self.measure(measured, ctx, during: pass, refresh: true)
                 if measured.estimate != nil, let source { measured = source.prepareMeasured(measured, context) }
             }
+            measured.reviewActiveUser(row.activeUser)
             measured.reviewSharedUse(row.otherLoginUsers)
             if row.usageInspectionFailed {
                 measured.usageInspectionFailed = true
@@ -429,6 +431,7 @@ final class CleanupEngine {
                 let projects = refreshedProjects ?? []
                 context.refreshProjects = { projects }
             }
+            guard row.otherLoginUsers.isEmpty || row.sharedUseApproved else { return skipped(CleanupRow.sharedUseWarning) }
             context.approvedLoginUsers = row.sharedUseApproved ? row.otherLoginUsers : []
             context.deferChecks = false
             var browserOpened = false
