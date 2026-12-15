@@ -65,6 +65,22 @@ struct CleanupRow: Identifiable, Equatable {
     /// Non-actionable discoveries are excluded from the cleanup window.
     var blockedReason: String? = nil
     var verificationFailed = false
+    var otherLoginUsers: Set<uid_t> = []
+    var sharedUseApproved = false
+    var usageInspectionFailed = false
+    var isUnverified: Bool { verificationFailed || usageInspectionFailed || !otherLoginUsers.isEmpty }
+    static var sharedUseWarning: String {
+        tx("May be in use by another user of this Mac.", "Puede estar en uso por otro usuario de este Mac.")
+    }
+
+    mutating func reviewSharedUse(_ users: Set<uid_t>) {
+        guard !users.isEmpty else { return }
+        otherLoginUsers = users
+        autoMarkable = false
+        if warning?.contains(Self.sharedUseWarning) != true {
+            warning = [warning, Self.sharedUseWarning].compactMap { $0 }.joined(separator: " · ")
+        }
+    }
     /// Project display metadata, or the activity date of a single conversation.
     var projectName: String? = nil
     var lastUsed: Date? = nil
@@ -165,7 +181,17 @@ struct CleanupContext {
     let ownBundleID: String?
     /// Nil means the busy paths could not be determined and direct deletion is disallowed.
     private let resourceUsage: (String) -> [String]?
-    func busyPaths(for resource: String) -> [String]? { resourceUsage(resource) }
+    var scanUsage: CleanupLookup<WorktreeProcessUsage?>?
+    var liveUsage: (() -> WorktreeProcessUsage?)?
+    var approvedLoginUsers = Set<uid_t>()
+
+    func busyPaths(for resource: String) -> [String]? {
+        guard let liveUsage else { return resourceUsage(resource) }
+        guard let identity = CleanupFS.Identity.read(resource), let usage = liveUsage(),
+              !usage.ownInspectionFailed, usage.otherUsers(in: resource).isSubset(of: approvedLoginUsers),
+              CleanupFS.Identity.read(resource) == identity else { return nil }
+        return usage.owner(in: resource) == nil ? [] : [resource]
+    }
     var refreshProjects: () -> [DiscoveredProject]
     private let loadProjects: () -> [DiscoveredProject]
     var projects: [DiscoveredProject] { loadProjects() }

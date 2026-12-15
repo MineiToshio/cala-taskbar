@@ -4,6 +4,65 @@ import CryptoKit
 
 /// Validates cleanup paths and applies filesystem actions without following symlinks.
 enum CleanupFS {
+    /// Verify the exact sequence returned by cat-file --batch, including its
+    /// length framing. Stream payloads so large blobs never accumulate in memory.
+    final class GitObjects {
+        private var expected: Data
+        private var header = Data()
+        private var oid = Data()
+        private var remaining: Int?
+        private var sha1 = Insecure.SHA1()
+        private var sha256 = SHA256()
+
+        init(_ ids: Data) { expected = ids }
+
+        var complete: Bool { expected.isEmpty && remaining == nil && header.isEmpty }
+
+        func consume(_ bytes: ArraySlice<UInt8>) -> Bool {
+            var chunk = bytes
+            while !chunk.isEmpty {
+                if let count = remaining {
+                    if count > 0 {
+                        let size = min(count, chunk.count)
+                        chunk.prefix(size).withUnsafeBytes {
+                            if oid.count == 40 { sha1.update(bufferPointer: $0) }
+                            else { sha256.update(bufferPointer: $0) }
+                        }
+                        remaining = count - size
+                        chunk = chunk.dropFirst(size)
+                        continue
+                    }
+                    guard chunk.removeFirst() == 10 else { return false }
+                    let digest = oid.count == 40 ? Data(sha1.finalize()) : Data(sha256.finalize())
+                    let hex = Array("0123456789abcdef".utf8)
+                    for (i, byte) in digest.enumerated() {
+                        guard oid[2 * i] == hex[Int(byte >> 4)], oid[2 * i + 1] == hex[Int(byte & 15)] else { return false }
+                    }
+                    remaining = nil
+                } else {
+                    let end = chunk.firstIndex(of: 10) ?? chunk.endIndex
+                    header.append(contentsOf: chunk[..<end])
+                    guard header.count <= 128 else { return false }
+                    if end == chunk.endIndex { return true }
+                    chunk = chunk[(end + 1)...]
+                    let fields = header.split(separator: 32)
+                    guard fields.count == 3, [40, 64].contains(fields[0].count),
+                          let count = Int(String(decoding: fields[2], as: UTF8.self)), count >= 0,
+                          expected.starts(with: fields[0]), expected.dropFirst(fields[0].count).first == 10 else { return false }
+                    oid = Data(fields[0])
+                    expected = expected.dropFirst(oid.count + 1)
+                    var prefix = Data(header.dropFirst(oid.count + 1))
+                    prefix.append(0)
+                    if oid.count == 40 { sha1 = Insecure.SHA1(); sha1.update(data: prefix) }
+                    else { sha256 = SHA256(); sha256.update(data: prefix) }
+                    remaining = count
+                    header.removeAll(keepingCapacity: true)
+                }
+            }
+            return true
+        }
+    }
+
     /// Read exactly the pinned length without disturbing another reader's offset.
     static func digest(_ fd: Int32, size: Int64, isCancelled: () -> Bool) -> Data? {
         guard size >= 0 else { return nil }
@@ -225,12 +284,19 @@ enum CleanupFS {
                 continue
             }
             if let reason = stopBeforeRemoval() { return problems + [reason] }
-            var started = false
+            var nextProbe: TimeInterval = 0
+            var inspectionFailed = false
             func begin() -> Bool {
-                if started { return true }
+                guard !inspectionFailed else { return false }
+                // Poll injected providers for every entry. A live probe walks the VM
+                // regions of all processes, so bound its reuse during a long traversal.
+                if context.liveUsage != nil && ProcessInfo.processInfo.systemUptime < nextProbe { return true }
                 guard let latest = context.busyPaths(for: path), Set(latest) == Set(busy),
-                      outsideCheckout(fd, home: context.home), verifyRoot(root) else { return false }
-                started = true
+                      outsideCheckout(fd, home: context.home), verifyRoot(root) else {
+                    inspectionFailed = true
+                    return false
+                }
+                nextProbe = ProcessInfo.processInfo.systemUptime + 0.25
                 return true
             }
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
@@ -611,7 +677,7 @@ enum CleanupFS {
             for name in names {
                 if isCancelled() { return cancelled }
                 let issue = remove(at: fd, name: name, path: path + "/" + name, isolation: isolation, begin: begin)
-                if firstProblem == nil { firstProblem = issue }
+                if let issue { return issue }
             }
             return firstProblem
         }

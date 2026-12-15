@@ -31,25 +31,52 @@ enum CleanupBackups {
     }
 
     private static func saved(_ log: URL) throws -> [String: Set<String>] {
-        let url = registry(log)
-        guard WorktreeCleanupCore.pathExists(url.path) else {
+        let fd = open(registry(log).path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
             if errno == ENOENT { return [:] }
             throw CocoaError(.fileReadUnknown)
         }
-        guard WorktreeCleanupCore.owned(url.path, directory: false) else { throw CocoaError(.fileReadNoPermission) }
-        return try JSONDecoder().decode([String: Set<String>].self, from: Data(contentsOf: url))
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == geteuid(), st.st_mode & S_IFMT == S_IFREG else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let bytes = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data()
+        return try JSONDecoder().decode([String: Set<String>].self, from: bytes)
     }
 
     static func remember(repo: String, ref: String, trashLog: URL) throws {
         try recoveryLock.withLock {
+            let url = registry(trashLog), folder = url.deletingLastPathComponent().path
+            let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
+            if !WorktreeCleanupCore.pathExists(folder), errno == ENOENT {
+                let parent = open((folder as NSString).deletingLastPathComponent, flags)
+                guard parent >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+                defer { close(parent) }
+                guard mkdirat(parent, (folder as NSString).lastPathComponent, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            }
+            let dir = open(folder, flags)
+            guard dir >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+            defer { close(dir) }
+            var info = stat()
+            guard fstat(dir, &info) == 0, info.st_uid == geteuid(), CleanupFS.stillAtPath(dir, folder) else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
             var index = try saved(trashLog)
-            guard index[repo, default: []].insert(ref).inserted else { return }
-            let url = registry(trashLog)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(index).write(to: url, options: .atomic)
-            let file = try FileHandle(forWritingTo: url)
-            defer { try? file.close() }
-            try file.synchronize()
+            if index[repo, default: []].insert(ref).inserted {
+                let tmp = ".saved-" + UUID().uuidString
+                let fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+                defer { close(fd) }
+                let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                try file.write(contentsOf: JSONEncoder().encode(index))
+                try file.synchronize()
+                guard CleanupFS.stillAtPath(dir, folder), renameat(dir, tmp, dir, url.lastPathComponent) == 0,
+                      fsync(dir) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            }
+            guard CleanupFS.stillAtPath(dir, folder), try saved(trashLog) == index,
+                  list(repos: [], trashLog: trashLog, includeRepo: { $0 == repo }).contains(where: { $0.ref == ref && $0.kind == .work })
+            else { throw CocoaError(.fileReadUnknown) }
         }
     }
 
@@ -137,13 +164,18 @@ enum CleanupBackups {
             commit = r.out.trimmingCharacters(in: .newlines)
         }
         let shortName = name.utf8.count > 200 ? "worktree" : name
-        let base = "cala/restaurado-" + shortName + "-" + b.sha.prefix(8)
+        var base = "cala/restaurado-" + shortName + "-" + b.sha.prefix(8)
         var number = 1
         while true {
             let branch = number == 1 ? base : base + "-\(number)"
             let r = WorktreeGit.run(["branch", "--no-track", "--", branch, commit], cwd: b.repoRoot)
             if r.status == 0 { return .success(branch) }
             guard WorktreeGit.readText(["show-ref", "--verify", "--quiet", "refs/heads/" + branch], cwd: b.repoRoot).status == 0 else {
+                if base.hasPrefix("cala/") {
+                    base = "cala-restaurado-" + b.sha.prefix(12)
+                    number = 1
+                    continue
+                }
                 return .failure(.init(message: tx("Could not create the branch.", "No se pudo crear la rama.")))
             }
             number += 1

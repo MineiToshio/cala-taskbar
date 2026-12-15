@@ -879,7 +879,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(confirmation.items.count, 1)
         let item = try XCTUnwrap(confirmation.lockedItems.first)
         XCTAssertEqual(item.warning, "Bloqueado: manual")
-        XCTAssertEqual(item.inUseWarning, "En uso. La sesión activa dejará de funcionar.")
+        XCTAssertEqual(item.inUseWarning, "En uso. La sesión se detendrá. Se pueden perder los cambios que escriba después de confirmar.")
         XCTAssertEqual(confirmation.inUseItems.map(\.id), [wt])
         XCTAssertEqual(confirmation.defaultFocus, .cancel)
     }
@@ -1671,9 +1671,9 @@ final class CleanupTests: XCTestCase {
             calls += 1
             return calls == 1 ? [] : [wtReal(two) + "/.build/debug/app.o"]   // a program opened it meanwhile
         })
-        // Initial check, before snapshot, before publication, and after publication for the first copy.
-        // The second copy is already busy at its initial check.
-        XCTAssertEqual(calls, 5)
+        // The first copy is checked again between top-level entries. The second
+        // is already busy at its initial check.
+        XCTAssertGreaterThan(calls, 5)
         XCTAssertEqual(outcome.removed, [rows[0].id])
         XCTAssertEqual(outcome.problems.count, 1, "\(outcome.problems)")
         XCTAssertTrue(wtExists(two + "/.build/debug/app.o"), "the copy in use is untouched")

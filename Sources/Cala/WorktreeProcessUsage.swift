@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Darwin.membership
 
 struct WorktreeProcessUsage {
     struct Owner: Hashable {
@@ -13,26 +14,107 @@ struct WorktreeProcessUsage {
     private let paths: [String]
     let watchers: [Owner]
     let inaccessible: Int
-    let otherLoginInaccessible: Bool
-    let ownInspectionFailed: Bool
+    struct Login {
+        let uid: uid_t
+        let groups: Set<gid_t>?
 
-    func mayBeUsedByAnotherLogin(_ path: String) -> Bool {
-        otherLoginInaccessible && Self.sharedLocation(path)
+        init(uid: uid_t, groups: Set<gid_t>? = nil) {
+            self.uid = uid
+            self.groups = groups ?? Self.memberships(uid)
+        }
+
+        private static func memberships(_ uid: uid_t) -> Set<gid_t>? {
+            var user = passwd(), result: UnsafeMutablePointer<passwd>?
+            var buffer = [CChar](repeating: 0, count: 16384)
+            return buffer.withUnsafeMutableBufferPointer { bytes in
+                guard getpwuid_r(uid, &user, bytes.baseAddress!, bytes.count, &result) == 0, result != nil else { return nil }
+                var count: Int32 = 128
+                var groups = [Int32](repeating: 0, count: Int(count))
+                if getgrouplist(user.pw_name, Int32(bitPattern: user.pw_gid), &groups, &count) < 0 {
+                    guard count > 0, count <= 65536 else { return nil }
+                    groups = [Int32](repeating: 0, count: Int(count))
+                    guard getgrouplist(user.pw_name, Int32(bitPattern: user.pw_gid), &groups, &count) == 0 else { return nil }
+                }
+                return Set(groups.prefix(Int(count)).map { gid_t(bitPattern: $0) }).union([user.pw_gid])
+            }
+        }
+
+        private func matches(_ qualifier: UnsafeMutableRawPointer) -> Bool? {
+            var id = qualifier.loadUnaligned(as: uuid_t.self)
+            if UUID(uuid: id).uuidString == "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C" { return true } // everyone
+            var value: id_t = 0, type: Int32 = 0
+            guard mbr_uuid_to_id(&id, &value, &type) == 0 else { return nil }
+            if type == ID_TYPE_UID { return uid == value }
+            if type == ID_TYPE_GID { return groups?.contains(value) }
+            return nil
+        }
+
+        func canSearch(_ path: String, _ st: stat) -> Bool {
+            let mode = st.st_mode
+            let posix: Bool
+            if st.st_uid == uid { posix = mode & S_IXUSR != 0 }
+            else if let groups { posix = mode & (groups.contains(st.st_gid) ? S_IXGRP : S_IXOTH) != 0 }
+            else { posix = mode & (S_IXGRP | S_IXOTH) != 0 }
+            guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else { return errno == ENOENT ? posix : true }
+            defer { acl_free(UnsafeMutableRawPointer(acl)) }
+            var which = ACL_FIRST_ENTRY
+            while true {
+                var entry: acl_entry_t?, permissions: acl_permset_t?, flags: acl_flagset_t?
+                var tag = ACL_EXTENDED_DENY
+                guard acl_get_entry(acl, Int32(which.rawValue), &entry) == 0, let entry else {
+                    return errno == EINVAL ? posix : true
+                }
+                which = ACL_NEXT_ENTRY
+                guard acl_get_tag_type(entry, &tag) == 0,
+                      acl_get_permset(entry, &permissions) == 0, let permissions,
+                      acl_get_flagset_np(UnsafeMutableRawPointer(entry), &flags) == 0, let flags else { return true }
+                if acl_get_perm_np(permissions, ACL_SEARCH) == 0 || acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) == 1 { continue }
+                guard let qualifier = acl_get_qualifier(entry) else { return true }
+                defer { acl_free(qualifier) }
+                if let applies = matches(qualifier) {
+                    if applies { return tag == ACL_EXTENDED_ALLOW }
+                } else if tag == ACL_EXTENDED_ALLOW { return true }
+            }
+        }
     }
 
-    static func sharedLocation(_ path: String) -> Bool {
-        var path = WorktreeCleanupCore.realPath(path)
-        while path != "/" && !path.isEmpty {
-            var st = stat()
-            guard lstat(path, &st) == 0 else { return true }
-            if st.st_uid == geteuid(), st.st_mode & S_IFMT == S_IFDIR, st.st_mode & 0o011 == 0 {
-                if let acl = acl_get_file(path, ACL_TYPE_EXTENDED) {
-                    acl_free(UnsafeMutableRawPointer(acl))
-                } else if errno == ENOENT { return false }
-            }
-            path = (path as NSString).deletingLastPathComponent
+    let otherLogins: [Login]
+    var otherLoginInaccessible: Bool { !otherLogins.isEmpty }
+    let ownInspectionFailed: Bool
+
+    init(owners: [String: Set<Owner>], watchers: [Owner], inaccessible: Int,
+         otherLogins: [Login], ownInspectionFailed: Bool) {
+        self.owners = owners
+        paths = owners.keys.sorted()
+        self.watchers = watchers
+        self.inaccessible = inaccessible
+        self.otherLogins = otherLogins
+        self.ownInspectionFailed = ownInspectionFailed
+    }
+
+    func otherUsers(in path: String) -> Set<uid_t> {
+        Set(otherLogins.compactMap { Self.sharedLocation(path, login: $0) ? $0.uid : nil })
+    }
+
+    func mayBeUsedByAnotherLogin(_ path: String) -> Bool {
+        otherLogins.contains { Self.sharedLocation(path, login: $0) }
+    }
+
+    static func sharedLocation(_ path: String, login: Login? = nil) -> Bool {
+        guard let login else {
+            let users = Set((processIDs() ?? []).compactMap(uid).filter { $0 >= 501 && $0 != geteuid() })
+            return users.isEmpty ? sharedLocation(path, login: Login(uid: .max, groups: []))
+                                 : users.contains { sharedLocation(path, login: Login(uid: $0)) }
         }
-        return true
+        var current = WorktreeCleanupCore.realPath(path)
+        guard current.hasPrefix("/") else { return true }
+        while true {
+            var st = stat()
+            guard lstat(current, &st) == 0 else { return true }
+            if st.st_mode & S_IFMT == S_IFDIR && !login.canSearch(current, st) { return false }
+            if current == "/" { return true }
+            current = (current as NSString).deletingLastPathComponent
+        }
     }
 
     private static func uid(_ pid: pid_t) -> uid_t? {
@@ -101,7 +183,7 @@ struct WorktreeProcessUsage {
         }
 
         let ownPID = getpid(), lock = NSLock()
-        var otherLogin = false, unresolved = Set<pid_t>()
+        var otherLogins = Set<uid_t>(), unresolved = Set<pid_t>()
         let workers = min(12, pids.count)
         var next = 0
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
@@ -168,16 +250,24 @@ struct WorktreeProcessUsage {
                     if failed || redacted {
                         if let user {
                             inaccessible += 1
-                            if user >= 501 && user != geteuid() { otherLogin = true }
-                            if failed && user == geteuid() { unresolved.insert(pid) }
+                            if user >= 501 && user != geteuid() { otherLogins.insert(user) }
+                            if user == geteuid() && (failed || !isSystemService(binary)) { unresolved.insert(pid) }
                         } else { unresolved.insert(pid) }
                     }
                 }
             }
         }
         guard !isCancelled(), !owners.isEmpty else { return nil }
-        return Self(owners: owners, paths: owners.keys.sorted(), watchers: watchers, inaccessible: inaccessible,
-                    otherLoginInaccessible: otherLogin, ownInspectionFailed: unresolved.contains(where: stillRunning))
+        return Self(owners: owners, watchers: watchers, inaccessible: inaccessible,
+                    otherLogins: otherLogins.map { Login(uid: $0) }, ownInspectionFailed: unresolved.contains(where: stillRunning))
+    }
+
+    // Only protected Apple services can redact an individual system vnode.
+    // A name alone never exempts a process from inspection.
+    private static func isSystemService(_ path: String) -> Bool {
+        var st = stat()
+        return (path.hasPrefix("/System/Library/") || path.hasPrefix("/usr/libexec/"))
+            && lstat(path, &st) == 0 && st.st_uid == 0 && st.st_mode & S_IFMT == S_IFREG
     }
 
     private static func processIDs() -> [pid_t]? {
@@ -191,14 +281,14 @@ struct WorktreeProcessUsage {
         return pids.prefix(Int(received)).filter { $0 > 0 }
     }
 
-    private static func descriptors(_ pid: pid_t, into fds: inout [proc_fdinfo], skipInaccessible: Bool = false) -> Int? {
+    private static func descriptors(_ pid: pid_t, into fds: inout [proc_fdinfo]) -> Int? {
         let stride = MemoryLayout<proc_fdinfo>.stride
         while true {
             let bytes = Int32(fds.count * stride)
             errno = 0
             let size = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, bytes) }
             if size <= 0 {
-                return errno == 0 || skipInaccessible ? 0 : nil
+                return errno == 0 ? 0 : nil
             }
             if size == bytes {
                 guard fds.count < 131_072 else { return nil }
@@ -210,18 +300,31 @@ struct WorktreeProcessUsage {
         }
     }
 
+    static func uninspectableSystemUID(_ user: uid_t?) -> Bool {
+        guard let user else { return false }
+        return user < 501 && user != geteuid()
+    }
+
     /// Docker needs the bound UNIX listener, not a process holding a vnode.
     static func listenerExecutable(_ socket: String) -> String? {
         guard let pids = processIDs() else { return nil }
         var fds = [proc_fdinfo](repeating: .init(), count: 64)
         var listener: String?
         for pid in pids {
-            guard let count = descriptors(pid, into: &fds, skipInaccessible: true) else { return nil }
+            guard let count = descriptors(pid, into: &fds) else {
+                if !stillRunning(pid) { continue }
+                guard uninspectableSystemUID(uid(pid)) else { return nil }
+                continue
+            }
             for fd in fds.prefix(count) where fd.proc_fdtype == PROX_FDTYPE_SOCKET {
                 var info = socket_fdinfo()
                 let size = Int32(MemoryLayout.size(ofValue: info))
-                guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size,
-                      info.psi.soi_family == AF_UNIX, Int32(info.psi.soi_options) & SO_ACCEPTCONN != 0 else { continue }
+                guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size else {
+                    if errno == EBADF || errno == ESRCH || !stillRunning(pid) { continue }
+                    guard uninspectableSystemUID(uid(pid)) else { return nil }
+                    continue
+                }
+                guard info.psi.soi_family == AF_UNIX, Int32(info.psi.soi_options) & SO_ACCEPTCONN != 0 else { continue }
                 let bound = withUnsafeBytes(of: &info.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path) {
                     String(bytes: $0.prefix { $0 != 0 }, encoding: .utf8)
                 }

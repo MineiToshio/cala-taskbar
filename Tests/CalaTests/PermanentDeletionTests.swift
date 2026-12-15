@@ -272,7 +272,7 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertTrue(wtExists(wt + "/node_modules/package/.git"))
     }
 
-    func testSharedLoginAndLateLockNeedIndividualClick() throws {
+    func testSharedLoginAllowsBulkButLateLockNeedsIndividualClick() throws {
         let (sb, wt) = try fixture()
         let model = CleanupModel()
         _ = model.beginWindowSession()
@@ -295,10 +295,10 @@ final class PermanentDeletionTests: XCTestCase {
         model.restoreChoices()
         XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
         model.toggleAllSelection()
-        XCTAssertTrue(model.worktreePlan.isEmpty)
-        let leaf = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
-        model.toggleSelection(leaf)
-        XCTAssertTrue(try XCTUnwrap(model.worktreePlan.deletions.first).individuallyApproved)
+        XCTAssertEqual(model.worktreePlan.deletions.count, 1)
+        XCTAssertFalse(try XCTUnwrap(model.worktreePlan.deletions.first).individuallyApproved)
+        XCTAssertFalse(CleanupItem.worktree(row).visible(in: .safe))
+        XCTAssertTrue(WorktreeRemoval.run(model.worktreePlan, busy: { [] }, finishedOnly: true).removed.isEmpty)
         XCTAssertTrue(try XCTUnwrap(model.requestRemoval()?.items.first?.warning).contains(try XCTUnwrap(row.sharedUseWarning)))
         model.closeWindow()
     }

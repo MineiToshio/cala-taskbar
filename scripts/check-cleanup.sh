@@ -16,7 +16,7 @@ sources=(
 for source in "${sources[@]}"; do
     [[ -f $source ]] || { print -u2 "FAIL $source is missing"; exit 1; }
     if /usr/bin/grep -E '^[[:space:]]*(@[[:alnum:]_]+[[:space:]]+)*import([[:space:]]|$)' "$source" |
-        /usr/bin/grep -Eqv '^import (Foundation|Darwin|CryptoKit)[[:space:]]*$'; then
+        /usr/bin/grep -Eqv '^import (Foundation|Darwin(\.membership)?|CryptoKit)[[:space:]]*$'; then
         print -u2 "FAIL $source must only import Foundation, Darwin or CryptoKit"
         exit 1
     fi

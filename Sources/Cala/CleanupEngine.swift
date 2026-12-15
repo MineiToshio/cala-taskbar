@@ -238,6 +238,15 @@ final class CleanupEngine {
                         if seen.insert(canonical).inserted { roots.append(canonical) }
                     }
                     added[index].canonicalSelectionRoots = roots
+                    if !roots.isEmpty, let scan = ctx.scanUsage {
+                        if let usage = scan.wait(), !usage.ownInspectionFailed {
+                            added[index].reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
+                        } else {
+                            added[index].usageInspectionFailed = true
+                            added[index].autoMarkable = false
+                            added[index].warning = tx("File use could not be checked.", "No se pudo comprobar el uso de los archivos.")
+                        }
+                    }
                 }
                 for row in added {
                     for path in row.paths + row.measureRoots where claimed.insert(path).inserted {
@@ -295,6 +304,12 @@ final class CleanupEngine {
             if measured.operation != .none || row.operation == .none {
                 measured.estimate = self.measure(measured, ctx, during: pass, refresh: true)
                 if measured.estimate != nil, let source { measured = source.prepareMeasured(measured, context) }
+            }
+            measured.reviewSharedUse(row.otherLoginUsers)
+            if row.usageInspectionFailed {
+                measured.usageInspectionFailed = true
+                measured.autoMarkable = false
+                measured.warning = row.warning ?? measured.warning
             }
             measured.isMeasuring = false
             var delivered = false
@@ -414,6 +429,7 @@ final class CleanupEngine {
                 let projects = refreshedProjects ?? []
                 context.refreshProjects = { projects }
             }
+            context.approvedLoginUsers = row.sharedUseApproved ? row.otherLoginUsers : []
             context.deferChecks = false
             var browserOpened = false
             if row.source == .browsers, let browsers {

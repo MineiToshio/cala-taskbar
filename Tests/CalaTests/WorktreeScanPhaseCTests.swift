@@ -82,7 +82,8 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         XCTAssertTrue(failed.canSelectForCleanup)
         XCTAssertNil(failed.confirmedInventory(isCancelled: { false }))
         try FileManager.default.removeItem(atPath: path + "/node_modules/package/.git")
-        XCTAssertNotNil(failed.confirmedInventory(isCancelled: { false }))
+        XCTAssertNil(failed.confirmedInventory(isCancelled: { false }))
+        XCTAssertNotNil(failed.retryInventory(isCancelled: { false }))
     }
 
     func testFullScanBudgetWithLargeIgnoredTrees() throws {
