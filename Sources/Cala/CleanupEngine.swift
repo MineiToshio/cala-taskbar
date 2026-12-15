@@ -486,6 +486,12 @@ final class CleanupEngine {
                     return browserOpened
                 }
             }
+            if context.browserIsRunning == nil {
+                context.runningApps = ctx.refreshRunningApps()
+                if let reason = row.appBlockReason(context.runningApps) {
+                    return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
+                }
+            }
             if let snapshot, !row.processUsers.isEmpty {
                 let roots = CleanupRules.preparedSelectionRoots(row)
                 let current = row.users(in: snapshot, roots: roots)
@@ -497,12 +503,6 @@ final class CleanupEngine {
                     return skipped(user + " · " + tx("Could not safely close this process.", "No se pudo cerrar el proceso de forma segura."))
                 }
                 context.stoppedProcesses = current
-            }
-            if context.browserIsRunning == nil {
-                context.runningApps = ctx.refreshRunningApps()
-                if let reason = row.appBlockReason(context.runningApps) {
-                    return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
-                }
             }
             guard measureOutcome else { return .init(result: source.perform(row, context)) }
             let result = source.perform(row, context)

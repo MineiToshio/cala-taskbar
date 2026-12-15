@@ -556,7 +556,7 @@ enum Cleanup {
 
     /// The last barrier holds our own traversal descriptors. Inspect other processes only.
     static func busyPaths(for path: String) -> [String]? {
-        busyPaths(for: path, includeSelf: true)
+        busyPaths(for: path, includeSelf: false)
     }
 
     static func busyPaths(for path: String, includeSelf: Bool,
@@ -1572,9 +1572,9 @@ final class CleanupModel: ObservableObject {
         if progressive {
             context.previewCache = CleanupPreviewCache(directory: AppPaths.supportDirectory.appendingPathComponent("cleanup-scan", isDirectory: true))
             context.codexThreadIndex = codexIndex
-            context.scanUsage = usageLookup ?? CleanupLookup { WorktreeProcessUsage.capture(includeSelf: true, isCancelled: { token.isCancelled }) }
+            context.scanUsage = usageLookup ?? CleanupLookup { WorktreeProcessUsage.capture(isCancelled: { token.isCancelled }) }
         }
-        context.liveUsage = { WorktreeProcessUsage.capture(includeSelf: true) }
+        context.liveUsage = { WorktreeProcessUsage.capture() }
         context.deferChecks = progressive
         context.deferProjectInventory = progressive
         context.loadConfiguredProjects = {
@@ -1616,7 +1616,7 @@ final class CleanupModel: ObservableObject {
         scanReview()
         let engine = self.engine
         let worktreeEngine = self.worktreeEngine
-        let usageLookup = CleanupLookup { WorktreeProcessUsage.capture(includeSelf: true, isCancelled: { token.isCancelled }) }
+        let usageLookup = CleanupLookup { WorktreeProcessUsage.capture(isCancelled: { token.isCancelled }) }
         let contextTask = CleanupLookup {
             Self.context(config: config, serverPaths: serverPaths, apps: apps, ownBundleID: ownBundleID,
                          token: token, progressive: true, usageLookup: usageLookup)
@@ -1903,7 +1903,7 @@ final class CleanupModel: ObservableObject {
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let trashed = WorktreeTrashLog.load(logURL)
         var codexHome = paths.expandingHome(ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex") ?? ""
-        let usage = liveProcesses ? (ctx.scanUsage?.wait() ?? WorktreeProcessUsage.capture(includeSelf: true, isCancelled: ctx.isCancelled)) : nil
+        let usage = liveProcesses ? (ctx.scanUsage?.wait() ?? WorktreeProcessUsage.capture(isCancelled: ctx.isCancelled)) : nil
         if let usage {
             CleanupTiming.processes(watchers: usage.watchers.map { "\($0.name)(\($0.pid))" }, inaccessible: usage.inaccessible)
         }
@@ -2444,7 +2444,7 @@ final class CleanupModel: ObservableObject {
             let before = freeBytes()
             let snapshot: WorktreeProcessUsage?
             if let capture = removal.context?.liveUsage { snapshot = capture() }
-            else if runWorktrees == nil && !plan.isEmpty { snapshot = WorktreeProcessUsage.capture(includeSelf: true) }
+            else if runWorktrees == nil && !plan.isEmpty { snapshot = WorktreeProcessUsage.capture() }
             else { snapshot = nil }
             var outcome = WorktreeRemoval.Outcome()
             if !plan.isEmpty {

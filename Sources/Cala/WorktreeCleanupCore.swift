@@ -1700,6 +1700,20 @@ enum WorktreeCleanupCore {
         return Set(list.out.split(separator: 0).map { Data($0) })
     }
 
+    /// The only non-file exception is the verified Git registration pointer.
+    private static func covered(_ inventory: PinnedInventory, by raw: RawTree, ignored: Set<Data>) -> Bool {
+        let physical = inventory.files.subtracting([Data(".git".utf8)])
+        let omitted = Set(raw.omitted.keys.map { Data($0.utf8) })
+        var stored = Set<Data>()
+        for record in raw.records.split(separator: 0) {
+            guard let tab = record.firstIndex(of: 9),
+                  stored.insert(Data(record[record.index(after: tab)...])).inserted else { return false }
+        }
+        let losses = ignored.union(omitted)
+        return losses.isSubset(of: physical) && stored.isDisjoint(with: losses)
+            && physical.subtracting(losses).isSubset(of: stored)
+    }
+
     private static var unsafeStore: WorktreeCleanupError {
         .init(message: tx("Kept the worktree. Its Git storage is shared, redirected, incomplete or belongs to another user.",
                           "Se conservó el worktree. Su almacenamiento de Git es compartido, está redirigido o incompleto, o pertenece a otro usuario."))
@@ -1838,8 +1852,8 @@ enum WorktreeCleanupCore {
             return name + ": " + tx("In use", "En uso")
         }
         guard matchesScan(node) else { return name + ": " + snapshotChanged.message }
-        let omitted = node.omittedFiles.sorted().joined(separator: ", ")
         guard approvedLoss || (node.omittedFiles.isEmpty && node.ignoredFiles == 0 && approved.metadataCount == 0) else {
+            let omitted = node.omittedFiles.sorted().joined(separator: ", ")
             return name + ": " + tx("Kept because some files would be lost", "Se conservó porque se perderían archivos")
                 + (omitted.isEmpty ? "." : ": " + omitted)
         }
@@ -1871,17 +1885,11 @@ enum WorktreeCleanupCore {
                 }
             }
             let saved = try saveWork(node, objectEnv: staging.environment, temporaryDirectory: temporaryDirectory)
-            let savedPaths = Set(saved.raw.records.split(separator: 0).compactMap { record in
-                record.firstIndex(of: 9).map { Data(record[record.index(after: $0)...]) }
-            })
-            let omittedPaths = Set(saved.raw.omitted.keys.map { Data($0.utf8) })
-            let gitMarker = Data(".git".utf8)
+            // Ignore rules and the snapshot budget may have changed since the
+            // confirmation. Compare the paths already in memory before publishing.
             guard admin == (saved.index as NSString).deletingLastPathComponent,
                   Set(saved.raw.omitted.keys).isSubset(of: node.omittedFiles),
-                  approved.entries.allSatisfy({ path, entry in
-                      entry.isDirectory || path == gitMarker || savedPaths.contains(path)
-                          || node.ignoredPaths.contains(path) || omittedPaths.contains(path)
-                  }) else { throw snapshotChanged }
+                  covered(approved, by: saved.raw, ignored: node.ignoredPaths) else { throw snapshotChanged }
             beforeSnapshotVerification?(p)
             try validate(saved, node: node)
             guard WorktreeDirectoryID.read(staging.directory.path) == staging.identity else { throw snapshotChanged }
@@ -1910,11 +1918,19 @@ enum WorktreeCleanupCore {
             }
             guard matchesScan(node) else { throw snapshotChanged }
             var removed = 0, lost = 0, deletedFiles = 0
+            var deletedWithoutBackup = [String]()
             let totalFiles = progress.map { _ in approved.fileCount }
             let error = deletePinnedTree(p, identity: expected, inventory: approved, linkedWorktree: true,
                 didUnlink: { relative, directory in
                     removed += 1
-                    if !directory && (node.ignoredPaths.contains(Data(relative.utf8)) || saved.raw.omitted[relative] != nil) { lost += 1 }
+                    if !directory {
+                        if saved.raw.omitted[relative] != nil {
+                            deletedWithoutBackup.append(relative)
+                            lost += 1
+                        } else if node.ignoredPaths.contains(Data(relative.utf8)) {
+                            lost += 1
+                        }
+                    }
                     afterUnlink?(relative.isEmpty ? p : p + "/" + relative)
                     if let totalFiles, !directory {
                         deletedFiles += 1
@@ -1946,6 +1962,10 @@ enum WorktreeCleanupCore {
                                 : tx("Could not prevent expiry. Recover the private backup now.", "No se pudo evitar la caducidad. Recupera la copia privada ahora.")))
                 }
             }
+            if !deletedWithoutBackup.isEmpty {
+                warnings?(name + ": " + tx("Large files deleted without a backup: ",
+                                           "Archivos grandes eliminados sin copia: ") + deletedWithoutBackup.sorted().joined(separator: ", "))
+            }
             if let error {
                 guard removed > 0 else { return name + ": " + error }
                 return name + ": " + tx("Partial deletion. Removed \(removed) entries, including \(lost) ignored or oversized files. The private backup is available in Recover a worktree… ",
@@ -1953,10 +1973,6 @@ enum WorktreeCleanupCore {
                     + saved.ref + ". " + error
             }
         } catch { return name + ": " + error.localizedDescription }
-        if !omitted.isEmpty {
-            warnings?(name + ": " + tx("Large files deleted without a backup: ",
-                                       "Archivos grandes eliminados sin copia: ") + omitted)
-        }
         return nil
     }
 
@@ -2364,7 +2380,7 @@ enum WorktreeCleanupCore {
         let commit: String
     }
 
-    private static var snapshotChanged: WorktreeCleanupError { WorktreeCleanupError(message: tx("Files changed while taking the snapshot. Scan again.", "Los archivos cambiaron durante la instantánea. Vuelve a analizar.")) }
+    private static var snapshotChanged: WorktreeCleanupError { WorktreeCleanupError(message: tx("The files changed. Scan again.", "Los archivos cambiaron. Vuelve a analizar.")) }
     static var beforeSnapshotVerification: ((String) -> Void)?
 
     /// Hash the original regular-file bytes and symlink payloads. No clean filter, line-ending conversion,
