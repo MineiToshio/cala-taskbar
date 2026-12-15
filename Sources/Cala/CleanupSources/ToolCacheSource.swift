@@ -161,7 +161,7 @@ struct ToolCacheSource: CleanupSource {
         return CacheSourceSupport.perform(approved, fresh: [checked], ctx: ctx)
     }
 
-    private static var sharedStore: String {
+    static var sharedStore: String {
         tx("This shared cache cannot be pruned safely. Its files were kept.",
            "Se conservaron los archivos porque esta caché es compartida.")
     }

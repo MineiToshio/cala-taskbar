@@ -107,7 +107,11 @@ struct WorktreeNode: Equatable {
     var verdict: WorktreeVerdict = .error("not scanned")
     var groupVerdict: WorktreeVerdict = .error("not scanned")
     /// Dependency and cache folders of this worktree (not of its inner worktrees) that can be emptied.
-    var regenerable: [WorktreeRegenerableDir] = []
+    var regenerable: [WorktreeRegenerableDir] = [] {
+        didSet {
+            if !ignoredPaths.isEmpty { updateIgnoredLossSummary() }
+        }
+    }
     /// Newest of the last commit, the worktree's index and its HEAD reflog: when someone last worked here.
     var lastActivity: Date? = nil
     var ignoredActivityIncomplete = false
@@ -123,11 +127,15 @@ struct WorktreeNode: Equatable {
     var scanFiles: WorktreeCleanupCore.ScanFiles?
     var untrackedPaths = Set<Data>()
     var ignoredPaths = Set<Data>() {
-        didSet {
-            ignoredLossSummary = CleanupTiming.measure("ignored loss summary") { WorktreeIgnoredLossSummary(ignoredPaths) }
-        }
+        didSet { updateIgnoredLossSummary() }
     }
     private(set) var ignoredLossSummary = WorktreeIgnoredLossSummary([])
+    private mutating func updateIgnoredLossSummary() {
+        let folders = Set(regenerable.compactMap { WorktreeCleanupCore.relative($0.path, to: path) })
+        ignoredLossSummary = CleanupTiming.measure("ignored loss summary") {
+            WorktreeIgnoredLossSummary(ignoredPaths, regenerableFolders: folders)
+        }
+    }
     var ignoredFiles: Int { ignoredPaths.count }
     var mayExceedSnapshotLimits: Bool {
         var remaining = CleanupLimits.snapshotMaxBytes
@@ -156,31 +164,62 @@ struct WorktreeIgnoredLossSummary: Equatable {
     let folders: [Folder]
     let explicitPaths: [Data]
 
-    init(_ paths: Set<Data>) {
-        let generated: Set<Data> = Set([
-            "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".vite",
-            ".venv", "venv", ".build", "build", "dist", "target", ".dart_tool", ".gradle",
-            ".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
-        ].map { Data($0.utf8) })
+    let rebuildFolders: [String]
+
+    // Linked worktrees don't have pinned dependency folders. Preserve the scan's
+    // display-only classification of ignored dependency and build directories.
+    private static let generatedNames = Set([
+        "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".vite",
+        ".venv", "venv", ".build", "build", "dist", "target", ".dart_tool", ".gradle",
+        ".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"
+    ].map { Data($0.utf8) })
+
+    private static let buildOutputNames = Set([".next", ".nuxt", ".svelte-kit", ".build", ".turbo", ".parcel-cache"].map { Data($0.utf8) })
+    private static let directSourceExtensions = Set(["ts", "tsx", "jsx", "swift", "py"].map { Data($0.utf8) })
+    private static let patchExtensions = Set(["patch", "diff"].map { Data($0.utf8) })
+
+    init(_ paths: Set<Data>, regenerableFolders: Set<String> = []) {
+        let generated = Set(regenerableFolders.map { Data($0.utf8) })
         var counts: [Data: (total: Int, generated: Int)] = [:]
+        var rebuilt = Set<Data>()
         var explicit: [Data] = []
         for path in paths {
             guard let slash = path.firstIndex(of: 47) else { explicit.append(path); continue }
             let top = path.prefix(upTo: slash)
             let leaf = path.suffix(from: path.index(after: path.lastIndex(of: 47) ?? slash))
-            let known = !leaf.starts(with: ".env".utf8) && (generated.contains(top)
-                || path.suffix(from: slash).split(separator: 47).dropLast(path.last == 47 ? 0 : 1).contains {
-                    generated.contains($0)
-                })
+            // Environment files, patches and loose source drafts may be someone's work.
+            // Name them explicitly even when a surrounding ignored folder usually rebuilds.
+            let parent = Self.generatedParent(of: path, known: generated)
+            let fileExtension = leaf.lastIndex(of: 46).map { leaf.suffix(from: leaf.index(after: $0)) }
+            let parentName = parent?.split(separator: 47).last
+            let looseSource = parent.map { $0.count + leaf.count + 1 == path.count } == true
+                && parentName.map(Self.buildOutputNames.contains) == true
+                && fileExtension.map(Self.directSourceExtensions.contains) == true
+            let keepExplicit = leaf.starts(with: ".env".utf8) || fileExtension.map(Self.patchExtensions.contains) == true || looseSource
+            let directory = keepExplicit ? nil : parent
             counts[top, default: (0, 0)].total += 1
-            if known { counts[top, default: (0, 0)].generated += 1 }
-            else { explicit.append(path) }
+            if let directory {
+                rebuilt.insert(directory)
+                counts[top, default: (0, 0)].generated += 1
+            } else {
+                explicit.append(path)
+            }
         }
         folders = counts.keys.sorted { $0.lexicographicallyPrecedes($1) }.compactMap { path in
             counts[path].map { .init(path: String(decoding: path, as: UTF8.self),
                                      count: $0.total, regenerable: $0.total == $0.generated, regenerableCount: $0.generated) }
         }
         explicitPaths = explicit.sorted { $0.lexicographicallyPrecedes($1) }
+        rebuildFolders = rebuilt.map { String(decoding: $0, as: UTF8.self) }.sorted()
+    }
+    private static func generatedParent(of path: Data, known: Set<Data>) -> Data? {
+        var start = path.startIndex
+        for separator in path.indices where path[separator] == 47 {
+            let prefix = path.prefix(upTo: separator)
+            if generatedNames.contains(path[start..<separator]) || known.contains(prefix) { return prefix }
+            start = path.index(after: separator)
+        }
+        return nil
     }
 }
 

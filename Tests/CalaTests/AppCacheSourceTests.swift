@@ -453,7 +453,7 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertEqual(confirmation.browserNames, open ? ["Chrome"] : [])
         if open {
             XCTAssertEqual(confirmation.defaultFocus, .cancel)
-            XCTAssertTrue(confirmation.browserQuitNotice?.hasPrefix(tx("Cala will quit and reopen: Chrome", "Cala cerrará y volverá a abrir: Chrome")) == true)
+            XCTAssertTrue(confirmation.browserQuitNotice?.hasPrefix(tx("Cala will quit and reopen Chrome", "Cala cerrará y volverá a abrir Chrome")) == true)
         }
         if openedLater { browser.apps = running }
         browser.onQuit = {

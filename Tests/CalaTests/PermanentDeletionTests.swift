@@ -259,7 +259,7 @@ final class PermanentDeletionTests: XCTestCase {
         wait(for: [ready], timeout: 5)
         let confirmation = try XCTUnwrap(model.confirmation)
         let warning = try XCTUnwrap(confirmation.items.first?.warning)
-        XCTAssertTrue(warning.contains(tx("This worktree will be kept.", "Se conservará este worktree.")))
+        XCTAssertTrue(confirmation.items.first?.facts.contains { $0.symbol == "checkmark.shield" && $0.kind == .loss } == true)
         let finished = expectation(description: "kept with explanation")
         model.performRemoval(runWorktrees: { plan in
             XCTAssertEqual(plan.deletions.first?.inventoryRetryFailed, true)
@@ -289,6 +289,7 @@ final class PermanentDeletionTests: XCTestCase {
         try sb.git(["worktree", "unlock", wt])
         row = try preview(sb)
         row.otherLoginUnknown = true
+        row.otherLoginUsers = [geteuid() + 1]
         model.worktrees = [row]
         model.restoreChoices()
         XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
@@ -297,7 +298,9 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(model.worktreePlan.deletions.first).individuallyApproved)
         XCTAssertFalse(CleanupItem.worktree(row).visible(in: .safe))
         XCTAssertTrue(WorktreeRemoval.run(model.worktreePlan, busy: { [] }, finishedOnly: true).removed.isEmpty)
-        XCTAssertTrue(try XCTUnwrap(model.requestRemoval()?.items.first?.warning).contains(try XCTUnwrap(row.sharedUseWarning)))
+        let confirmation = try XCTUnwrap(model.requestRemoval())
+        XCTAssertEqual(Set(confirmation.accounts.map(\.id)), row.otherLoginUsers)
+        XCTAssertEqual(confirmation.requiredApprovals, [row.id])
         model.closeWindow()
     }
 

@@ -1960,7 +1960,9 @@ extension WorktreeCleanupCoreTests {
         model.filter = .all
         model.restoreChoices()
         XCTAssertTrue(model.actions.isEmpty)
-        XCTAssertEqual(model.visibleSections.first?.children.first?.children.first?.detail, row.warning)
+        let leaf = try XCTUnwrap(model.visibleSections.first?.children.first)
+        XCTAssertTrue(leaf.facts.contains { $0.kind == .loss && $0.detail?.contains(huge) == true })
+        XCTAssertNil(leaf.inlineDetail)
         XCTAssertTrue(try XCTUnwrap(node.changes.first { $0.path == huge }).fingerprint.hasSuffix(":-"))
         XCTAssertEqual(try WorktreeCleanupCore.snapshot(node), [huge])
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)

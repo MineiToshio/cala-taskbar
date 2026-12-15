@@ -45,7 +45,9 @@ final class FastDeletionTests: XCTestCase {
         model.worktrees = [row]
         model.toggleAllSelection()
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.processQuitNotice, tx("Cala will close: sleep (pid \(pid))", "Cala cerrará: sleep (pid \(pid))"))
+        let notice = try XCTUnwrap(confirmation.processQuitNotice)
+        XCTAssertTrue(notice.hasPrefix(tx("Cala will quit sleep (pid \(pid))", "Cala cerrará sleep (pid \(pid))")))
+        XCTAssertTrue(notice.contains(row.displayName))
         let plan = model.worktreePlan, log = URL(fileURLWithPath: sb.base + "/log")
         XCTAssertTrue(WorktreeRemoval.runLive(plan, snapshot: usage, allowTermination: false, recoveryLog: log).removed.isEmpty)
         XCTAssertTrue(process.isRunning)

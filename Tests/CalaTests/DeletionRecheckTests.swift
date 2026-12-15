@@ -75,8 +75,9 @@ final class DeletionRecheckTests: XCTestCase {
             model.rows = [row]
             model.filter = .all
             let section = try XCTUnwrap(model.visibleSections.first)
-            XCTAssertEqual(section.reachableLoginUsers, [login.uid])
-            XCTAssertNotNil(section.sharedAccessNote)
+            XCTAssertEqual(section.items.flatMap(\.reachableUsers), [login.uid])
+            XCTAssertEqual(model.visibleReachableUsers, [login.uid])
+            XCTAssertTrue(model.visibleLoginAccess.isEmpty)
             XCTAssertEqual(row.observedOtherLoginUsers, observed ? [uid] : [])
             XCTAssertEqual(row.activeUser, observed ? owner : nil)
             XCTAssertFalse(row.isUnverified)
@@ -109,7 +110,8 @@ final class DeletionRecheckTests: XCTestCase {
         model.rows = [item]
         model.toggleAllSelection()
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertTrue(try XCTUnwrap(confirmation.items.first?.warning).contains(CleanupRow.sharedUseWarning))
+        XCTAssertEqual(confirmation.accounts.map(\.id), [login.uid])
+        XCTAssertEqual(confirmation.approvedItems(by: [login.uid]), [item.id])
         XCTAssertEqual(confirmation.requiredApprovals, [item.id])
         model.performRemoval()
         XCTAssertNotNil(model.confirmation)
@@ -302,8 +304,8 @@ final class DeletionRecheckTests: XCTestCase {
         let model = CleanupModel()
         model.filter = .all
         model.worktrees = [preview]
-        model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first?.children.first))
-        let warning = try XCTUnwrap(model.requestRemoval()?.items.first?.inUseWarning)
+        model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first))
+        let warning = try XCTUnwrap(model.requestRemoval()?.processQuitNotice)
         XCTAssertTrue(warning.contains("after you confirm") || warning.contains("después de confirmar"))
         model.closeWindow()
         input.fileHandleForWriting.closeFile()
@@ -370,7 +372,7 @@ final class DeletionRecheckTests: XCTestCase {
         model.worktrees = [pending]
         model.toggleAllSelection()
         XCTAssertFalse(model.hasSelectionIntent)
-        model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first?.children.first))
+        model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first))
         XCTAssertTrue(model.hasSelectionIntent)
         var pinned = pending.pinInventory(isCancelled: { false })
         pinned.measuringSize = false
@@ -404,8 +406,8 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertTrue(problems.contains { $0.repoRoot == wt })
         XCTAssertTrue(model.visibleSections.contains { $0.id == "scan-issues" })
         let copies = try XCTUnwrap(model.visibleSections.first { $0.id == "worktrees" })
-        XCTAssertEqual(copies.children.flatMap(\.children).count, 1)
-        XCTAssertTrue(model.canToggle(try XCTUnwrap(copies.children.first?.children.first)))
+        XCTAssertEqual(copies.children.count, 1)
+        XCTAssertTrue(model.canToggle(try XCTUnwrap(copies.children.first)))
     }
 
     func testGroupedHardLinkMetadataNeedsNoNewApproval() throws {

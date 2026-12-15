@@ -24,7 +24,7 @@ final class CleanupTests: XCTestCase {
         let completed = expectation(description: "finished")
         let confirmation = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(confirmation.total.freed, 1024)
-        XCTAssertEqual(confirmation.items.map(\.title), ["\(copy.repoName) · \(copy.displayName)"])
+        XCTAssertEqual(confirmation.items.map(\.title), ["\(copy.repoName) › \(copy.displayName)"])
         XCTAssertEqual(confirmation.defaultFocus, .cancel, "A manual worktree requires review")
         // Progressive updates can change the live selection with the sheet open.
         model.actions.removeAll()
@@ -168,7 +168,7 @@ final class CleanupTests: XCTestCase {
             XCTAssertTrue(section.items.allSatisfy(model.canSelect))
             XCTAssertEqual(Set(section.children.map(\.title)), ["Chrome", "Brave"])
             let chromeGroup = try XCTUnwrap(section.children.first { $0.items.count == 2 })
-            XCTAssertEqual(chromeGroup.detail, "Cala cerrará Chrome y lo volverá a abrir")
+            XCTAssertEqual(chromeGroup.detail, "Cala cerrará Chrome y lo volverá a abrir.")
             let pageCategory = try XCTUnwrap(chromeGroup.children.first)
             XCTAssertTrue(model.canToggle(chromeGroup))
             XCTAssertEqual(model.groupSelection(section), .on)
@@ -676,7 +676,7 @@ final class CleanupTests: XCTestCase {
         programming = try XCTUnwrap(model.visibleSections.first)
         let xcode = try XCTUnwrap(programming.children.first)
         XCTAssertTrue(model.expansion.isExpanded(programming))
-        XCTAssertFalse(model.expansion.isExpanded(xcode))
+        XCTAssertTrue(model.expansion.isExpanded(xcode))
         model.expansion.toggle(programming)
         model.expansion.toggle(xcode)
 
@@ -687,7 +687,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(temporary.id, "temporary")
         XCTAssertTrue(model.expansion.isExpanded(temporary))
         XCTAssertFalse(model.expansion.isExpanded(programming))
-        XCTAssertTrue(model.expansion.isExpanded(xcode))
+        XCTAssertFalse(model.expansion.isExpanded(xcode))
 
         let groups = model.visibleSections.flatMap(\.expandableNodes)
         XCTAssertFalse(model.expansion.allExpanded(groups))
@@ -764,11 +764,12 @@ final class CleanupTests: XCTestCase {
         model.filter = .all
         let allTools = try XCTUnwrap(model.visibleSections.first?.children.first)
         XCTAssertEqual(allTools.items.map(\.id), [pnpm.id])
-        XCTAssertEqual(allTools.children.last?.detail, pnpm.warning)
+        XCTAssertNil(allTools.children.last?.inlineDetail)
+        XCTAssertEqual(allTools.children.last?.status?.detail, pnpm.warning)
         XCTAssertTrue(model.canToggleAll)
         model.toggleSelection(allTools)
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertEqual(confirmation.warnedItems.map(\.id), [pnpm.id])
+        XCTAssertTrue(confirmation.items.first?.facts.contains { $0.detail == pnpm.warning } == true)
     }
 
     func testEveryVisibleWorktreeIsSelectableAndOnlySafeCopiesArePrechecked() throws {
@@ -789,7 +790,7 @@ final class CleanupTests: XCTestCase {
         model.restoreChoices()
         let safeProject = try XCTUnwrap(model.visibleSections.first?.children.first)
         XCTAssertEqual(safeProject.children.map(\.title), ["finished"])
-        XCTAssertNil(safeProject.badge)
+        XCTAssertNil(safeProject.status)
         XCTAssertTrue(safeProject.items.allSatisfy(model.canSelect))
         XCTAssertEqual(model.worktreePlan.deletions.map(\.displayName), ["finished"])
         XCTAssertEqual(model.groupSelection(safeProject), .on)
@@ -812,7 +813,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(Set(model.worktreePlan.deletions.map(\.displayName)), Set(names))
         XCTAssertEqual(model.groupSelection(allProject), .on)
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.warnedItems.count, 4)
+        XCTAssertEqual(confirmation.warnedItems.count, 3)
         XCTAssertEqual(confirmation.inUseItems.map(\.id), Array(model.worktrees[2...3]).map(\.id))
         XCTAssertEqual(confirmation.unverifiedItems.map(\.id), [model.worktrees[4].id])
         XCTAssertTrue(confirmation.items.allSatisfy { $0.source == .worktrees })
@@ -844,7 +845,7 @@ final class CleanupTests: XCTestCase {
         let section = try XCTUnwrap(model.visibleSections.first)
         let project = try XCTUnwrap(section.children.first)
         let leaf = try XCTUnwrap(project.children.first { $0.id == locked })
-        XCTAssertEqual(leaf.badge, "Bloqueado: offline disk")
+        XCTAssertEqual(leaf.status?.label, "Bloqueado")
         for group in [section, project] {
             model.toggleSelection(group)
             XCTAssertEqual(Set(model.actions.keys), [clean])
@@ -857,7 +858,7 @@ final class CleanupTests: XCTestCase {
         model.toggleAllSelection()
         XCTAssertEqual(Set(model.actions.keys), [locked])
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.lockedItems.map(\.warning), ["Bloqueado: offline disk"])
+        XCTAssertTrue(confirmation.lockedItems.first?.warning?.contains("«offline disk»") == true)
         XCTAssertTrue(confirmation.inUseItems.isEmpty)
         XCTAssertEqual(confirmation.defaultFocus, .cancel)
     }
@@ -870,16 +871,18 @@ final class CleanupTests: XCTestCase {
         model.filter = .all
         model.worktrees = [WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, wt),
                                        deleteBytes: 100, observedInUse: true)]
-        let leaf = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
-        XCTAssertEqual(leaf.warning, "Bloqueado: manual · En uso ahora")
+        let leaf = try XCTUnwrap(model.visibleSections.first?.children.first)
+        XCTAssertEqual(leaf.status?.label, "Bloqueado")
+        XCTAssertEqual(leaf.facts.first { $0.kind == .process }?.label, "En uso")
+        XCTAssertNil(leaf.inlineDetail)
         model.toggleAllSelection()
         XCTAssertTrue(model.actions.isEmpty)
         model.toggleSelection(leaf)
         let confirmation = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(confirmation.items.count, 1)
         let item = try XCTUnwrap(confirmation.lockedItems.first)
-        XCTAssertEqual(item.warning, "Bloqueado: manual")
-        XCTAssertEqual(item.inUseWarning, "En uso. La sesión se detendrá. Se pueden perder los cambios que escriba después de confirmar.")
+        XCTAssertTrue(item.warning?.contains("«manual»") == true)
+        XCTAssertTrue(item.facts.contains { $0.kind == .process && $0.label == "En uso" })
         XCTAssertEqual(confirmation.inUseItems.map(\.id), [wt])
         XCTAssertEqual(confirmation.defaultFocus, .cancel)
     }
@@ -908,12 +911,12 @@ final class CleanupTests: XCTestCase {
             let model = CleanupModel()
             model.filter = .all
             model.worktrees = [row]
-            let leaf = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
-            let warning = try XCTUnwrap(leaf.detail)
-            XCTAssertTrue(warning.contains("2 archivos superan el límite de la copia"))
+            let leaf = try XCTUnwrap(model.visibleSections.first?.children.first)
+            XCTAssertNil(leaf.inlineDetail)
+            let warning = try XCTUnwrap(leaf.facts.compactMap(\.detail).first { $0.contains("2 archivos superan el límite de la copia") })
             model.toggleSelection(leaf)
             let confirmation = try XCTUnwrap(model.requestRemoval())
-            XCTAssertEqual(confirmation.unverifiedItems.map(\.warning), [locked ? "Bloqueado: manual · " + warning : warning])
+            XCTAssertTrue(confirmation.unverifiedItems.first?.warning?.contains(warning) == true)
             XCTAssertTrue(confirmation.inUseItems.isEmpty)
             XCTAssertEqual(confirmation.lockedItems.map(\.id), locked ? [path] : [])
             let fixture = try CleanupShardFixture()
@@ -960,7 +963,7 @@ final class CleanupTests: XCTestCase {
             model.restoreChoices()
             XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
             model.filter = .all
-            model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first?.children.first))
+            model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first))
             XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).defaultFocus, .cancel)
             let outcome = WorktreeRemoval.run(model.worktreePlan, busy: usage, finishedOnly: true)
             if kind == "unknown" {
@@ -1512,7 +1515,7 @@ final class CleanupTests: XCTestCase {
         let model = CleanupModel()
         model.filter = .all
         model.worktrees = [try XCTUnwrap(measuring)]
-        let item = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
+        let item = try XCTUnwrap(model.visibleSections.first?.children.first)
         XCTAssertTrue(model.canSelect(try XCTUnwrap(item.item)))
         model.toggleSelection(item)
         XCTAssertEqual(model.groupSelection(item), .on)
