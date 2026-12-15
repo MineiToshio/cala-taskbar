@@ -240,7 +240,7 @@ final class CleanupEngine {
                     added[index].canonicalSelectionRoots = roots
                     if !roots.isEmpty, let scan = ctx.scanUsage {
                         if let usage = scan.wait(), !usage.ownInspectionFailed {
-                            added[index].reviewActiveUser(roots.lazy.compactMap { usage.owner(in: $0) }.first)
+                            added[index].reviewActiveUsers(row.users(in: usage, roots: roots))
                             added[index].reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
                         } else {
                             added[index].usageInspectionFailed = true
@@ -306,7 +306,7 @@ final class CleanupEngine {
                 measured.estimate = self.measure(measured, ctx, during: pass, refresh: true)
                 if measured.estimate != nil, let source { measured = source.prepareMeasured(measured, context) }
             }
-            measured.reviewActiveUser(row.activeUser)
+            measured.reviewActiveUsers(row.processUsers)
             measured.reviewSharedUse(row.otherLoginUsers)
             if row.usageInspectionFailed {
                 measured.usageInspectionFailed = true
@@ -408,6 +408,8 @@ final class CleanupEngine {
             if finished.previous == pass.current { didChangeDiscovery?(approvedPass, finished.current) }
             performLock.unlock()
         }
+        // All rows and source checks share this single pre-deletion capture.
+        let snapshot = ctx.liveUsage?()
         var refreshedProjects: [DiscoveredProject]?
         func performRow(_ row: CleanupRow, refreshedProjects: inout [DiscoveredProject]?) -> Execution {
             func skipped(_ problem: String) -> Execution {
@@ -434,6 +436,7 @@ final class CleanupEngine {
             }
             var context = self.context(for: row, in: ctx)
             context.deletionProgress = progress
+            if ctx.liveUsage != nil { context.liveUsage = { snapshot } }
             if row.source == .projects {
                 if refreshedProjects == nil { refreshedProjects = ctx.refreshProjects() }
                 let projects = refreshedProjects ?? []
@@ -454,6 +457,18 @@ final class CleanupEngine {
                     browserOpened = browsers.isRunning(row, browserContext)
                     return browserOpened
                 }
+            }
+            if let snapshot, !row.processUsers.isEmpty {
+                let roots = CleanupRules.preparedSelectionRoots(row)
+                let current = row.users(in: snapshot, roots: roots)
+                guard !snapshot.ownInspectionFailed, current.isSubset(of: row.processUsers),
+                      roots.allSatisfy({ snapshot.otherUsers(in: $0).isSubset(of: context.approvedLoginUsers) }),
+                      current.isEmpty || (context.allowProcessTermination && row.processUsers.allSatisfy(\.canTerminate)
+                          && row.matchesProcessRoots(roots) && WorktreeProcessUsage.terminate(current)) else {
+                    let user = row.activeUser?.label ?? tx("In use", "En uso")
+                    return skipped(user + " · " + tx("Could not safely close this process.", "No se pudo cerrar el proceso de forma segura."))
+                }
+                context.stoppedProcesses = current
             }
             if context.browserIsRunning == nil {
                 context.runningApps = ctx.refreshRunningApps()
@@ -535,7 +550,7 @@ final class CleanupEngine {
                     : CleanupRules.operationRoots(row).map(WorktreeCleanupCore.realPath)
                 if let usage, !usage.ownInspectionFailed {
                     let roots = row.canonicalSelectionRoots ?? []
-                    row.reviewActiveUser(roots.lazy.compactMap { usage.owner(in: $0) }.first)
+                    row.reviewActiveUsers(row.users(in: usage, roots: roots))
                     row.reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
                 } else if ctx.liveUsage != nil {
                     row.usageInspectionFailed = true

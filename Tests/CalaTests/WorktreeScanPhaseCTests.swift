@@ -44,29 +44,24 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         XCTAssertFalse(commands.contains("hash-object"))
     }
 
-    func testIgnoredContentsHashedAtConfirmationAndSameSizeEditRefused() throws {
+    func testIgnoredLossIsShownWithoutRehashingAtConfirmation() throws {
         let sandbox = try WTSandbox(), path = sandbox.repo + "/.claude/worktrees/task"
         try sandbox.addWorktree(path, branch: "task")
         let file = "node_modules/package/patch"
         try sandbox.write(file, "draft", in: path)
         let row = try XCTUnwrap(scan(sandbox).first)
-        XCTAssertNil(row.ignoredDigests)
         XCTAssertEqual(row.node.pinnedInventory?.aggregateCount, 1)
         XCTAssertNotNil(row.snapshotWarning)
         XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
         let approved = try XCTUnwrap(row.confirmedInventory(isCancelled: { false }))
-        XCTAssertEqual(approved.ignoredDigests?[Data(file.utf8)]?.count, 32)
+        XCTAssertTrue(approved.lossDetails.joined().contains(file))
         let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path + "/" + file)[.modificationDate] as? Date)
         try sandbox.write(file, "saved", in: path)
         try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: path + "/" + file)
-        XCTAssertNil(row.confirmedInventory(isCancelled: { false }))
-        for candidate in [row, approved] {
-            let outcome = WorktreeRemoval.run(.init(deletions: [candidate]), busy: { [] }, finishedOnly: true)
-            XCTAssertTrue(outcome.removed.isEmpty)
-            XCTAssertFalse(outcome.problems.isEmpty)
-            XCTAssertEqual(WTCases.text(path + "/" + file), "saved")
-            XCTAssertTrue(WTCases.calaRefs(sandbox).isEmpty)
-        }
+        XCTAssertNotNil(row.confirmedInventory(isCancelled: { false }))
+        let result = WorktreeRemoval.run(.init(deletions: [approved]), busy: { [] }, finishedOnly: true)
+        XCTAssertEqual(result.removed, [path], result.problems.joined())
+        XCTAssertFalse(wtExists(path))
     }
 
     func testIgnoredTreeChecksNestedGitAndDoesNotFollowLinks() throws {
@@ -76,7 +71,7 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         try FileManager.default.createSymbolicLink(atPath: path + "/node_modules/alias", withDestinationPath: sandbox.repo)
         let row = try XCTUnwrap(scan(sandbox).first)
         XCTAssertEqual(row.node.ignoredFiles, 2)
-        XCTAssertEqual(row.confirmedInventory(isCancelled: { false })?.ignoredDigests?.count, 1)
+        XCTAssertNotNil(row.confirmedInventory(isCancelled: { false }))
         try sandbox.write("node_modules/package/.git", "foreign", in: path)
         let failed = try XCTUnwrap(scan(sandbox).first)
         XCTAssertTrue(failed.canSelectForCleanup)

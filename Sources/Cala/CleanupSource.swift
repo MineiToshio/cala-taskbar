@@ -68,15 +68,34 @@ struct CleanupRow: Identifiable, Equatable {
     var otherLoginUsers: Set<uid_t> = []
     var sharedUseApproved = false
     var usageInspectionFailed = false
-    var activeUser: WorktreeProcessUsage.Owner?
+    var processUsers = Set<WorktreeProcessUsage.Owner>()
+    var activeUser: WorktreeProcessUsage.Owner? { processUsers.min { $0.pid < $1.pid } }
     var isUnverified: Bool { verificationFailed || usageInspectionFailed || activeUser != nil || !otherLoginUsers.isEmpty }
     static var sharedUseWarning: String {
         tx("May be in use by another user of this Mac.", "Puede estar en uso por otro usuario de este Mac.")
     }
 
-    mutating func reviewActiveUser(_ user: WorktreeProcessUsage.Owner?) {
-        guard let user else { return }
-        activeUser = user
+    func users(in usage: WorktreeProcessUsage, roots: [String]) -> Set<WorktreeProcessUsage.Owner> {
+        let users = Set(roots.flatMap { usage.users(in: $0) })
+        // History scopes reserve whole stores for overlap checks. Only a selected
+        // conversation can authorize closing a process.
+        guard !users.isEmpty, conversationItems != nil else { return users }
+        return Set(paths.flatMap { usage.users(in: $0) })
+    }
+
+    func matchesProcessRoots(_ roots: [String]) -> Bool {
+        if let items = conversationItems {
+            return !items.isEmpty && items.flatMap(\.paths) == paths && items.allSatisfy { $0.matchesProcessRoots($0.paths) }
+        }
+        return !roots.isEmpty && roots.allSatisfy { path in
+            guard let expected = identities[path] else { return false }
+            return CleanupFS.Identity.read(path) == expected
+        }
+    }
+
+    mutating func reviewActiveUsers(_ users: Set<WorktreeProcessUsage.Owner>) {
+        processUsers = users
+        guard let user = activeUser else { return }
         autoMarkable = false
         if warning?.contains(user.label) != true {
             warning = [warning, user.label].compactMap { $0 }.joined(separator: " · ")
@@ -186,9 +205,9 @@ enum CleanupDeletionPhase: String {
 
     var title: String {
         switch self {
-        case .checking: return tx("Checking that files aren’t in use…", "Comprobando que no esté en uso…")
-        case .backingUp: return tx("Saving a backup…", "Guardando copia de seguridad…")
-        case .verifying: return tx("Verifying the backup…", "Verificando la copia…")
+        case .checking: return tx("Closing processes…", "Cerrando procesos…")
+        case .backingUp: return tx("Saving a backup…", "Guardando copia…")
+        case .verifying: return tx("Checking the backup…", "Comprobando la copia…")
         case .deleting: return tx("Deleting files…", "Borrando archivos…")
         }
     }
@@ -212,13 +231,15 @@ struct CleanupContext {
     var scanUsage: CleanupLookup<WorktreeProcessUsage?>?
     var liveUsage: (() -> WorktreeProcessUsage?)?
     var approvedLoginUsers = Set<uid_t>()
+    var stoppedProcesses = Set<WorktreeProcessUsage.Owner>()
+    var allowProcessTermination = false
 
     func busyPaths(for resource: String) -> [String]? {
         guard let liveUsage else { return resourceUsage(resource) }
         guard let identity = CleanupFS.Identity.read(resource), let usage = liveUsage(),
               !usage.ownInspectionFailed, usage.otherUsers(in: resource).isSubset(of: approvedLoginUsers),
               CleanupFS.Identity.read(resource) == identity else { return nil }
-        return usage.owner(in: resource) == nil ? [] : [resource]
+        return usage.users(in: resource).isSubset(of: stoppedProcesses) ? [] : [resource]
     }
     var refreshProjects: () -> [DiscoveredProject]
     private let loadProjects: () -> [DiscoveredProject]

@@ -690,8 +690,8 @@ extension WTCases {
         expect(text(wt + "/late.txt") == "late work\n", "the late file must survive")
     }
 
-    // 2b. An edit that keeps the size, or a lane config rewritten again, after the user saw the list: refuse.
-    static func r2ChangedContentSinceScanRefuses() throws {
+    // 2b. In-place edits are included in the snapshot taken at deletion.
+    static func r2ChangedContentSinceScanSaved() throws {
         let sb = try WTSandbox()
         let u = sb.base + "/u", l = sb.base + "/l"
         try sb.addWorktree(u, branch: "u")
@@ -703,9 +703,11 @@ extension WTCases {
         expect(un.verdict == .unique && ln.verdict == .unique, "\(describe(un)) \(describe(ln))")
         try sb.write("notes.txt", "xyz\n", in: u)   // same size
         try sb.write("config/service.json", "{\n  \"port\": 3102,\n  \"name\": \"web\"\n}\n", in: l)
-        expect(WorktreeCleanupCore.remove(un, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true) != nil, "same-size edit: refuse")
-        expect(WorktreeCleanupCore.remove(ln, repoRoot: sb.repo, busyDirs: []) != nil, "lane config changed: refuse")
-        expect(text(u + "/notes.txt") == "xyz\n" && wtExists(l + "/config/service.json"), "nothing deleted")
+        expect(WorktreeCleanupCore.remove(un, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true) == nil, "same-size edit")
+        let ref = try XCTUnwrap(calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":notes.txt"]), "xyz")
+        expect(WorktreeCleanupCore.remove(ln, repoRoot: sb.repo, busyDirs: []) != nil, "missing confirmation")
+        expect(wtExists(l + "/config/service.json"), "unconfirmed work remains")
     }
 
     // 3. skip-worktree and assume-unchanged hide edits from git status: they are unique.
@@ -1859,7 +1861,7 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     // Review regressions.
     func testFix1ForeignRepoInsideGeneratedFolderBlocks() throws { try WTCases.r1ForeignInsideGenerated() }
     func testFix2CleanWorktreeIsRemovedWithoutForce() throws { try WTCases.r2CleanRemovedWithoutForce() }
-    func testFix2ContentChangedSinceScanRefuses() throws { try WTCases.r2ChangedContentSinceScanRefuses() }
+    func testFix2ContentChangedSinceScanIsSaved() throws { try WTCases.r2ChangedContentSinceScanSaved() }
     func testFix3SkipWorktreeAndAssumeUnchangedEditsAreUnique() throws { try WTCases.r3HiddenTrackedEditsAreUnique() }
     func testFix4GeneratedOnlyByUnambiguousNameOrIgnoredEntryItself() throws { try WTCases.r4GeneratedByName() }
     func testFix5UnknownBusyDirectoriesRemoveNothing() throws { try WTCases.r5UnknownBusyRemovesNothing() }
@@ -2338,22 +2340,20 @@ extension WorktreeCleanupCoreTests {
         }
     }
 
-    func testRawBytesAreRecheckedAfterSnapshotBeforeDeletion() throws {
+    func testNoRehashBetweenSnapshotAndDeletion() throws {
         let sb = try WTSandbox()
         let wt = sb.base + "/working"
         try sb.addWorktree(wt, branch: "working")
         try sb.write("draft", "first", in: wt)
         let node = try WTCases.node(sb, wt)
-        let objects = try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])
         WorktreeCleanupCore.beforeSnapshotVerification = { _ in
             do { try sb.write("draft", "later", in: wt) } catch { XCTFail(error.localizedDescription) }
         }
         let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
-        XCTAssertNotNil(problem)
-        XCTAssertEqual(try String(contentsOfFile: wt + "/draft"), "later")
-        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
-        XCTAssertEqual(try sb.git(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]), objects)
-        XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
+        XCTAssertNil(problem)
+        XCTAssertFalse(wtExists(wt))
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":draft"]), "first")
     }
 
     func testGitDeadlineKillsDescendantHoldingStderrAfterParentExit() throws {
@@ -2388,7 +2388,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertFalse(WTCases.calaRefs(sb).isEmpty)
     }
 
-    func testSaveAfterSnapshotKeepsWorktreeAndCache() throws {
+    func testEditBeforeSnapshotIsSaved() throws {
         let sb = try WTSandbox(), wt = sb.base + "/config"
         try sb.write(".git/info/exclude", ".build/\n")
         try sb.write("Package.swift", "// package")
@@ -2399,13 +2399,12 @@ extension WorktreeCleanupCoreTests {
         let node = try WTCases.node(sb, wt)
         XCTAssertEqual(node.verdict, .unique)
         XCTAssertTrue(node.regenerable.isEmpty)
-        XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true, beforeDelete: {
+        XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true, beforeDelete: {
             try sb.write("config/ports.env", "PORT=3500\n", in: wt)
         }))
-        XCTAssertNil(WTCases.trashed(sb, "config"))
-        XCTAssertEqual(WTCases.text(wt + "/config/ports.env"), "PORT=3500\n")
-        XCTAssertEqual(WTCases.text(wt + "/.build/debug/app.o"), "output")
-        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
+        XCTAssertFalse(wtExists(wt))
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":config/ports.env"]), "PORT=3500")
     }
 
     func testPackagePatchPredatingInstallMarkerCannotBeEmptied() throws {
@@ -2522,7 +2521,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertNil(WTCases.trashed(sb, "clean"))
         XCTAssertEqual(WTCases.text(wt + "/.env"), "saved at the last moment")
         XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
-        XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
+        XCTAssertFalse(WTCases.calaRefs(sb).isEmpty)
     }
 
     func testFinishedWorktreeWithNodeModulesBinSymlinkIsRecoverable() throws {
@@ -2678,17 +2677,17 @@ extension WorktreeCleanupCoreTests {
         XCTAssertFalse(wtExists(folder))
     }
 
-    func testHardLinkCountCannotChangeOutsidePinnedTraversal() throws {
+    func testHardLinkCountChangeDoesNotChangeIdentity() throws {
         let sb = try WTSandbox(), folder = sb.base + "/node_modules"
         try sb.write("a", "shared", in: folder)
         let outside = sb.base + "/outside"
         try FileManager.default.linkItem(atPath: folder + "/a", toPath: outside)
         let id = try XCTUnwrap(WorktreeDirectoryID.read(folder))
         let inventory = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(folder))
-        XCTAssertNotNil(WorktreeCleanupCore.deletePinnedTree(folder, identity: id, inventory: inventory, beforeEntry: {
+        XCTAssertNil(WorktreeCleanupCore.deletePinnedTree(folder, identity: id, inventory: inventory, beforeEntry: {
             if $0 == folder + "/a" { XCTAssertEqual(unlink(outside), 0) }
         }))
-        XCTAssertEqual(WTCases.text(folder + "/a"), "shared")
+        XCTAssertFalse(wtExists(folder))
     }
 
     func testCollapsedUntrackedDirectoryWarnsAboutLargeDescendants() throws {

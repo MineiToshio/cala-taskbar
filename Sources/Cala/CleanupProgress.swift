@@ -460,6 +460,12 @@ struct CleanupDeletionView: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
+                    if let warnings = progress.completion?.result.integrityWarnings {
+                        ForEach(warnings.indices, id: \.self) { index in
+                            Label(warnings[index], systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout.weight(.medium)).foregroundStyle(.orange)
+                        }
+                    }
                     ForEach(progress.items) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.name).font(.callout.weight(.medium))

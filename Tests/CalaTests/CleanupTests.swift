@@ -995,11 +995,7 @@ final class CleanupTests: XCTestCase {
         let sb = try WTSandbox(), path = sb.base + "/started"
         try sb.addWorktree(path, branch: "started")
         let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 1024)
-        var calls = 0
-        let result = WorktreeRemoval.run(.init(deletions: [row]), busy: {
-            calls += 1
-            return calls == 1 ? [] : [path]
-        }, finishedOnly: true)
+        let result = WorktreeRemoval.run(.init(deletions: [row]), busy: { [path] }, finishedOnly: true)
         XCTAssertTrue(result.removed.isEmpty)
         XCTAssertTrue(wtExists(path))
     }
@@ -1537,7 +1533,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(wtExists(late))
     }
 
-    func testWorktreeThatStopsBeingFinishedIsKept() throws {
+    func testUnrelatedMainBranchChangeDoesNotInvalidateCheckout() throws {
         let sb = try WTSandbox(), path = sb.base + "/finished"
         try sb.write("project.txt", "new work")
         try sb.commit("Integrated work")
@@ -1550,8 +1546,10 @@ final class CleanupTests: XCTestCase {
         }
         defer { WorktreeCleanupCore.beforeRemoveHook = nil }
         let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], finishedOnly: true)
-        XCTAssertNotNil(problem)
-        XCTAssertTrue(wtExists(path))
+        XCTAssertNil(problem)
+        XCTAssertFalse(wtExists(path))
+        let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
+        XCTAssertEqual(try sb.git(["show", ref + ":project.txt"]), "new work")
     }
 
     func testReviewUsesAllocatedSizeAndIgnoresSymlinksAndPlaceholders() throws {
@@ -1670,9 +1668,7 @@ final class CleanupTests: XCTestCase {
             calls += 1
             return calls == 1 ? [] : [wtReal(two) + "/.build/debug/app.o"]   // a program opened it meanwhile
         })
-        // The first copy is checked again between top-level entries. The second
-        // is already busy at its initial check.
-        XCTAssertGreaterThan(calls, 5)
+        XCTAssertEqual(calls, 2)
         XCTAssertEqual(outcome.removed, [rows[0].id])
         XCTAssertEqual(outcome.problems.count, 1, "\(outcome.problems)")
         XCTAssertTrue(wtExists(two + "/.build/debug/app.o"), "the copy in use is untouched")

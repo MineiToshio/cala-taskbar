@@ -130,7 +130,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/late.patch"))
     }
 
-    func testDeepEditBetweenSizingAndConfirmationKeepsDraft() throws {
+    func testDeepEditBetweenSizingAndConfirmationNeedsNoNewApproval() throws {
         let checkout = try project("checkout", folder: false)
         try fixture.write(Data(".next/\n".utf8), at: "checkout/.gitignore")
         let draft = "checkout/.next/deep/borrador.tsx"
@@ -147,18 +147,18 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try fixture.write(Data("other".utf8), at: draft)
         ctx.deferProjectInventory = false
         let checked = source.prepareMeasured(row, ctx)
-        XCTAssertEqual(checked.operation, .none)
-        XCTAssertFalse(source.perform(checked, ctx).done)
-        XCTAssertEqual(try String(contentsOfFile: fixture.home + "/" + draft), "other")
+        XCTAssertTrue(checked.isSelectable)
+        XCTAssertTrue(source.perform(checked, ctx).done)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/" + draft))
     }
 
-    func testConfirmationDisplaysExactSizeOfPinnedProject() throws {
+    func testConfirmationReusesScannedProjectEstimate() throws {
         let checkout = try project("checkout")
         var ctx = fixture.context(projects: [checkout])
         ctx.deferChecks = true
         ctx.deferProjectInventory = true
         let row = try progressiveOffer(ProjectSpaceSource(), ctx)
-        let exactBytes = DiskEstimate.reclaimable(roots: row.measureRoots)
+        let scannedBytes = try XCTUnwrap(row.estimate?.bytes)
         let model = CleanupModel(scanContext: ctx)
         model.rows = [row]
         model.setSelected(row.id, true)
@@ -169,10 +169,10 @@ final class ProjectSpaceSourceTests: XCTestCase {
         wait(for: [pinned], timeout: 5)
 
         let confirmation = try XCTUnwrap(model.confirmation)
-        XCTAssertEqual(confirmation.items.first?.estimated, false)
-        XCTAssertEqual(confirmation.items.first?.bytes, exactBytes)
-        XCTAssertEqual(confirmation.total.freed, exactBytes)
-        XCTAssertEqual(confirmation.total.estimatedFreed, 0)
+        XCTAssertEqual(confirmation.items.first?.estimated, true)
+        XCTAssertEqual(confirmation.items.first?.bytes, scannedBytes)
+        XCTAssertEqual(confirmation.total.freed, 0)
+        XCTAssertEqual(confirmation.total.estimatedFreed, scannedBytes)
     }
 
     func testPerformDeletesWholeDirectoryWithoutTouchingTrash() throws {
@@ -321,7 +321,8 @@ final class ProjectSpaceSourceTests: XCTestCase {
         wait(for: [ready], timeout: 5)
         let confirmation = try XCTUnwrap(model.confirmation)
         XCTAssertEqual(confirmation.unverifiedItems.map(\.id), [offer.id])
-        XCTAssertEqual(confirmation.total.freed, DiskEstimate.reclaimable(roots: [checkout.repoRoot + "/node_modules"]))
+        let remaining = try XCTUnwrap(offer.dependencyFolders.first { $0.path.hasSuffix("/node_modules") })
+        XCTAssertEqual(confirmation.total.estimatedFreed, remaining.pinnedInventory?.allocatedBytes)
         ctx.deferProjectInventory = false
         let pinned = source.prepareMeasured(offer, ctx)
         XCTAssertEqual(pinned.paths, [checkout.repoRoot + "/node_modules"])
@@ -361,7 +362,8 @@ final class ProjectSpaceSourceTests: XCTestCase {
             try fixture.write(Data([42]), at: relativePatch)
             let result = source.perform(approved, ctx)
             XCTAssertFalse(result.done)
-            XCTAssertEqual(result.freedBytes, 0)
+            // Siblings visited before the unapproved entry may already be gone.
+            XCTAssertNotNil(result.freedBytes)
             XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/" + relativePatch))
         }
     }

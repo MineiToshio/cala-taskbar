@@ -2,6 +2,41 @@
 
 X identifica la revisión de Codex y O la de Opus. Las rutas de implementación parten de `Sources/Cala/`. Las pruebas están en `Tests/CalaTests/`. Las reproducciones usan repositorios, archivos y herramientas de prueba temporales.
 
+## Modo rápido (fast mode) · 1.5.50
+
+Por decisión del propietario, la confirmación autoriza el borrado definitivo de las entradas identificadas durante el análisis. Esta sección sustituye las decisiones anteriores sobre comprobaciones repetidas. Las tablas siguientes documentan revisiones históricas.
+
+### Qué se conserva
+
+- El análisis calcula los avisos de archivos que se perderán, incluidos los ignorados y los que superan el límite de la copia. La confirmación muestra esos avisos y reutiliza las estimaciones de las dependencias.
+- Antes de empezar se comprueba la identidad de la raíz. Para un worktree también se revisan los metadatos de `HEAD`, índice y registro de Git. El recorrido usa descriptores, abre directorios sin seguir enlaces y compara dispositivo, inodo y tipo mediante `fstatat(AT_SYMLINK_NOFOLLOW)` justo antes de cada `unlinkat`. Los enlaces se quitan sin abrir sus destinos. Hasta cuatro trabajadores borran directorios independientes. Una entrada nueva o sustituida puede dejar un borrado parcial, que se refleja en el resultado.
+- Antes de quitar la primera entrada del worktree, Cala publica las referencias de recuperación y guarda y verifica un bundle incremental privado. Al terminar ejecuta una sola comprobación de la instantánea con `git rev-list --objects --no-object-names --missing=error`. Si falla o cambia la referencia, muestra un aviso destacado y guarda un marcador `.keep`. Si no puede guardarlo, pide recuperar la copia de inmediato.
+- La caducidad a los 30 días exige ausencia de ese marcador y que `verifyPublished` valide las referencias y sus objetos en el repositorio. Un error conserva el bundle. La recuperación que solo dispone de Git verifica los objetos antes de crear la rama o exportar el mensaje.
+
+### Procesos y consentimiento
+
+«Seguros» excluye los elementos en uso, bloqueados, sin verificar o accesibles por otra cuenta. En «Todos» la fila identifica al proceso y la confirmación enumera los nombres y PID que Cala podrá cerrar. La advertencia de acceso por otra cuenta sigue requiriendo aprobación por fila.
+
+Hay una única captura de procesos al iniciar el borrado. Aunque falte la ruta del ejecutable, Cala intenta leer el directorio de trabajo, los descriptores y los mapeos. Una lectura incompleta de un proceso ajeno al elemento no bloquea el resto. Para recorrer mapeos de archivos, Cala prueba [PROC_PIDREGIONPATHINFO2 de Darwin](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h) y conserva la consulta anterior si el sistema no admite esa opción.
+
+Cala compara los procesos actuales con los aprobados y vuelve a verificar usuario, hora de inicio y ejecutable antes de cada señal. Registra cada intento de cierre, envía SIGTERM y da hasta dos segundos antes de enviar SIGKILL a los supervivientes. Si encuentra un proceso nuevo o protegido, conserva la fila e indica el motivo. Nunca envía señales a Cala, launchd, procesos del sistema ni procesos de otra cuenta.
+
+### Qué se retiró y qué riesgo queda
+
+Se retiraron el segundo cálculo de huellas del contenido, la nueva aprobación por ediciones sobre el mismo inodo, las capturas por entrada o lote y las comprobaciones de Git entre hermanos. La verificación se limita a los objetos de recuperación y prescinde de un `fsck` de todo el repositorio. Un proceso iniciado después de la captura o una escritura posterior a la instantánea puede perder cambios. La comprobación de identidad y el borrado son dos llamadas consecutivas al sistema, sin garantía de atomicidad entre ambas.
+
+### Pruebas anteriores ajustadas o sustituidas
+
+| Casos anteriores | Motivo y cobertura actual |
+|---|---|
+| `testIgnoredContentsHashedAtConfirmationAndSameSizeEditRefused`, `testMappedWriterWarningAndNestedMetadata`, `testMappedEditsDuringReviewAndPublication`, `testGroupedHardLinkMetadataChangeNeedsNewApproval` | Se comprueban los avisos, la detección de mapeos y la identidad sin repetir huellas de contenido. |
+| `testFix2ContentChangedSinceScanRefuses`, `testRawBytesAreRecheckedAfterSnapshotBeforeDeletion`, `testSaveAfterSnapshotKeepsWorktreeAndCache` | Se verifica qué versión contiene la copia según el momento de la escritura. |
+| `testHardLinkCountCannotChangeOutsidePinnedTraversal`, `testHardLinkRewrite`, `testDeepEditBetweenSizingAndConfirmationKeepsDraft`, `testXcodePersonalRewrite` | Cambiar los bytes o el contador de enlaces del mismo inodo ya no exige otra confirmación. |
+| `testNewUserAfterSecondDirectoryChild`, `testLateCacheUserAndProjectIndexStopRemainingEntries`, `testCacheStopsAtFirstFailedInspection`, `testNewProcessDuringDeletionStopsTheRest`, `testCacheBecomesBusyAtRemoval`, `testIdleApprovalDoesNotAuthorizeAnInUseWorktree` | Se verifica la captura única antes del borrado, el rechazo de usuarios nuevos en esa captura y el cierre autorizado de procesos hijos. |
+| `testWorktreeThatStopsBeingFinishedIsKept`, `testLockAfterFirstUnlink`, `testLostSnapshotBetweenTopLevelEntries` | Se comprueba la copia del checkout elegido, el registro si cambia un bloqueo y el aviso final si faltan objetos o referencias. |
+| `testConfirmationDisplaysExactSizeOfPinnedProject`, `testUnverifiedProjectOnlyConfirmsRemainingFoldersInsideItsRoot`, `testRejectsNestedPatchAddedAfterOffer` | Se reutiliza el tamaño estimado de las raíces aceptadas y se conserva la entrada nueva aunque ya se hayan borrado hermanos. |
+| `testIsolatedUnlinkCost` | `FastDeletionTests.testTenThousandFilesComparedWithRM` mide el flujo completo en un worktree y una caché temporales, separa la copia y usa controles idénticos con `/bin/rm -rf`. |
+
 ## Tercera ronda sobre ae8556d
 
 La revisión de Opus pasó en ese commit. Esta tabla recoge las correcciones de la tercera revisión de Codex y las decisiones D1 a D3. Las tablas de rondas anteriores conservan las líneas y el diseño de sus respectivos commits.

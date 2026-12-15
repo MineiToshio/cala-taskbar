@@ -209,6 +209,9 @@ enum CleanupBackups {
                                                    "No se pudo recuperar esta copia. Se conservó la copia privada.")))
             }
         }
+        if b.bundle == nil, (try? WorktreeCleanupCore.verifyObjects([b.ref: b.sha], repo: b.repoRoot)) == nil {
+            return .failure(.init(message: tx("Git could not verify the saved objects.", "Git no pudo verificar los objetos guardados.")))
+        }
         let current = WorktreeGit.readText(["show-ref", "--verify", "--hash", b.ref], cwd: b.repoRoot)
         guard current.status == 0, current.out == b.sha + "\n" else {
             return .failure(.init(message: tx("The saved copy changed. Scan again.", "La copia guardada cambió. Vuelve a analizar.")))

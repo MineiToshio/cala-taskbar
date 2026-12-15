@@ -125,13 +125,46 @@ struct CleanupBundle: Equatable {
             CleanupFS.isolatedUnlink(parent: dir, name: name, path: directory.path + "/" + name,
                                      expected: info, isCancelled: { false }, digest: expected) == nil
         }
-        return remove(file, data, record.digest) && remove(json, metadata, digest) && fsync(dir) == 0
+        guard remove(file, data, record.digest), remove(json, metadata, digest) else { return false }
+        let marker = key + ".keep"
+        let fd = Self.privateFile(dir, marker)
+        if fd >= 0 {
+            defer { close(fd) }
+            var pinned = stat(), current = stat()
+            guard fstat(fd, &pinned) == 0, pinned.st_size == 0,
+                  fstatat(dir, marker, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  CleanupFS.Identity(pinned).matches(current), unlinkat(dir, marker, 0) == 0 else { return false }
+        }
+        return fsync(dir) == 0
+    }
+
+    // Keep the catalog immutable. A durable companion marker overrides age,
+    // including if a later repair makes the repository pass verification.
+    func preventExpiry() -> Bool {
+        let dir = Self.openDirectory(directory)
+        guard dir >= 0 else { return false }
+        defer { close(dir) }
+        let fd = Self.privateFile(dir, key + ".keep", create: true)
+        guard fd >= 0 else { return errno == EEXIST }
+        defer { close(fd) }
+        return fsync(fd) == 0 && fsync(dir) == 0
+    }
+
+    var mayExpire: Bool {
+        let dir = Self.openDirectory(directory)
+        guard dir >= 0 else { return false }
+        defer { close(dir) }
+        var info = stat()
+        return fstatat(dir, key + ".keep", &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
     }
 
     @discardableResult
     static func prune(support: URL, now: Date = Date()) -> Set<String> {
         var removed = Set<String>()
         for bundle in list(support: support) where now.timeIntervalSince(bundle.record.date) >= lifetime {
+            guard bundle.mayExpire,
+                  (try? WorktreeCleanupCore.verifyPublished(bundle.record.refs, config: nil, repo: bundle.record.repo)) != nil,
+                  bundle.mayExpire else { continue }
             if bundle.discard() { removed.insert(bundle.key) }
         }
         return removed

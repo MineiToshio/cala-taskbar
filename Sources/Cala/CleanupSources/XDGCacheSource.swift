@@ -208,11 +208,7 @@ enum CacheSourceSupport {
         }
         let available = Set(eligible)
         let roots = offered.filter { root in
-            let prefix = root + "/"
-            guard available.contains(root), row.identities[root] != nil, row.identities[root] == fresh.identities[root] else { return false }
-            let original = row.identities.filter { $0.key.hasPrefix(prefix) }
-            let current = fresh.identities.filter { $0.key.hasPrefix(prefix) }
-            return original == current
+            available.contains(root) && row.identities[root] != nil && row.identities[root] == fresh.identities[root]
         }
         let changed = calendarText("The cache changed.", "La caché cambió.")
         guard !roots.isEmpty else { return .init(rowID: row.id, done: false, problems: [changed]) }

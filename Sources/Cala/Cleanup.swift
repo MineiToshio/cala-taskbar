@@ -41,8 +41,6 @@ struct WorktreeRow: Identifiable, Equatable {
     var processOwner: WorktreeProcessUsage.Owner?
     var processUsers = Set<WorktreeProcessUsage.Owner>()
     var inventoryIssue: WorktreeVerificationIssue?
-    // Confirmation completes the preview digests for generated files. Links use their raw targets.
-    var ignoredDigests: [Data: Data]?
     var sizeUnavailable = false
     var checkingState = false
     var measuringSize = false
@@ -117,8 +115,6 @@ struct WorktreeRow: Identifiable, Equatable {
 
     var inspectionDetail: String? {
         let messages = [ownerWarning, node.filterReview?.text, verificationReason, snapshotWarning,
-                        node.pinnedInventory?.deferredContents == true
-                            ? tx("Build files will be checked before confirmation.", "Se revisarán los archivos generados antes de confirmar.") : nil,
                         checkingState ? tx("Checking ignored files…", "Revisando archivos ignorados…") : nil,
                         measuringSize ? CleanupWindowText.calculating : nil]
             .compactMap { $0 }
@@ -183,10 +179,10 @@ struct WorktreeRow: Identifiable, Equatable {
 
     var displayName: String { node.branch ?? (node.head.isEmpty ? name : String(node.head.prefix(7))) }
 
-    func pinInventory(activeFiles: Set<Data> = [], isCancelled: () -> Bool) -> WorktreeRow {
+    func pinInventory(isCancelled: () -> Bool) -> WorktreeRow {
         var row = self
         if canDelete {
-            WorktreeCleanupCore.previewDeletion(&row.node, activeFiles: activeFiles, isCancelled: isCancelled)
+            WorktreeCleanupCore.previewDeletion(&row.node, isCancelled: isCancelled)
             if row.node.pinnedInventory == nil, !isCancelled() {
                 row.inventoryIssue = .init(.inventory, .unavailable)
             }
@@ -194,25 +190,10 @@ struct WorktreeRow: Identifiable, Equatable {
         return row
     }
 
-    func confirmedInventory(isCancelled: @escaping () -> Bool,
-                            progress: @escaping (Int) -> Void = { _ in }) -> WorktreeRow? {
-        guard node.cleanupClassification || inventoryIssue != nil else { return self }
-        guard let approved = node.pinnedInventory else { return nil }
-        var row = self
-        var count = 0
-        WorktreeCleanupCore.pinForDeletion(&row.node, isCancelled: isCancelled) { key, _, _ in
-            if node.ignoredPaths.contains(key) {
-                count += 1
-                if count % 256 == 0 { progress(count) }
-            }
-            return true
-        }
-        guard !isCancelled(), let full = row.node.pinnedInventory else { return nil }
-        guard approved.agrees(with: full), row.node.adminInventory == node.adminInventory,
-              row.node.ignoredPaths == node.ignoredPaths, row.node.untrackedPaths == node.untrackedPaths,
-              row.node.omittedFiles == node.omittedFiles else { return nil }
-        row.ignoredDigests = full.digests.filter { row.node.ignoredPaths.contains($0.key) }
-        return row
+    func confirmedInventory(isCancelled: () -> Bool) -> WorktreeRow? {
+        guard !isCancelled(), node.pinnedInventory != nil,
+              WorktreeCleanupCore.matchesScan(node) else { return nil }
+        return self
     }
 
     /// A first successful pin is a new offer, never approval of the failed one.
@@ -410,6 +391,7 @@ enum WorktreeRemoval {
         var removed: [String] = []
         var emptied: [String] = []
         var problems: [String] = []
+        var integrityWarnings: [String] = []
         var deletedBytes: [String: Int64] = [:]
     }
 
@@ -431,13 +413,20 @@ enum WorktreeRemoval {
         return [row.id]
     }
 
-    static func runLive(_ plan: WorktreePlan, shouldStart: ((WorktreeRow) -> Bool)? = nil,
+    static func runLive(_ plan: WorktreePlan, snapshot: WorktreeProcessUsage?, allowTermination: Bool,
+                        recoveryLog: URL, shouldStart: ((WorktreeRow) -> Bool)? = nil,
                         progress: ((CleanupDeletionUpdate) -> Void)? = nil,
                         didFinish: ((WorktreeRow, Bool, Int64, String?) -> Void)? = nil) -> Outcome {
         run(plan, usage: { path in
-            guard let row = plan.deletions.first(where: { $0.id == path }) else { return nil }
-            return approvedUsage(row, snapshot: WorktreeProcessUsage.capture())
-        }, finishedOnly: true, recoveryLog: trashLogURL, shouldStart: shouldStart, progress: progress, didFinish: didFinish)
+            guard let row = plan.deletions.first(where: { $0.id == path }),
+                  let usage = approvedUsage(row, snapshot: snapshot) else { return nil }
+            guard !usage.isEmpty else { return [] }
+            guard allowTermination, let snapshot, row.processUsers.allSatisfy(\.canTerminate),
+                  WorktreeCleanupCore.matchesScan(row.node),
+                  row.node.ownershipVerified, row.node.otherOwner == nil else { return nil }
+            progress?(.phase(.checking))
+            return WorktreeProcessUsage.terminate(snapshot.users(in: path)) ? [] : nil
+        }, finishedOnly: true, recoveryLog: recoveryLog, shouldStart: shouldStart, progress: progress, didFinish: didFinish)
     }
 
     static func run(_ plan: WorktreePlan, busy: @escaping () -> [String]?, finishedOnly: Bool = false) -> Outcome {
@@ -471,13 +460,7 @@ enum WorktreeRemoval {
                 recordProblem(reason, note: proposed.displayName + " · " + reason)
                 continue
             }
-            // Non-window callers may pass the scanned plan directly.
-            guard let row = proposed.ignoredDigests == nil ? proposed.confirmedInventory(isCancelled: { false }) : proposed,
-                  row.snapshotWarning == proposed.snapshotWarning else {
-                let reason = tx("Files changed. Scan again.", "Los archivos cambiaron. Vuelve a analizar.")
-                recordProblem(reason, note: proposed.displayName + " · " + reason)
-                continue
-            }
+            let row = proposed
             // Only the copy named in the confirmation may bypass the idle check.
             let approvedBusy = finishedOnly && row.isInUse
             func checkedUsage() -> [String]? {
@@ -485,16 +468,18 @@ enum WorktreeRemoval {
                 if !approvedBusy && paths.contains(where: { CacheSourceSupport.contains($0, in: path) }) { return nil }
                 return paths
             }
-            guard CleanupFS.allowedPath(path, home: home) == path, let busyDirs = checkedUsage(), !finishedOnly || (row.canDelete && row.node.pinnedInventory != nil
-                && !row.checkingState && !row.measuringSize) else {
-                recordProblem(unavailable)
+            guard CleanupFS.allowedPath(path, home: home) == path,
+                  !finishedOnly || (row.canDelete && row.node.pinnedInventory != nil && !row.checkingState && !row.measuringSize),
+                  let busyDirs = checkedUsage() else {
+                let reason = row.processOwner.map { $0.label + " · " + tx("Could not safely close this process.", "No se pudo cerrar el proceso de forma segura.") } ?? unavailable
+                recordProblem(reason, note: row.processOwner == nil ? nil : row.displayName + " · " + reason)
                 continue
             }
             let issue = WorktreeCleanupCore.remove(row.node, repoRoot: row.repoRoot, confirmed: true,
                 busyDirs: busyDirs, finishedOnly: finishedOnly, approvedBusy: approvedBusy,
                 approvedLocked: finishedOnly && row.isLocked, approvedUnverified: finishedOnly && row.isUnverified, approvedLoss: row.snapshotWarning != nil,
                 checkAvailability: {
-                    guard checkedUsage() != nil, CleanupFS.sameVolumeAsHome(path, home: home),
+                    guard CleanupFS.sameVolumeAsHome(path, home: home),
                           WorktreeDirectoryID.read(path) == row.node.identity else {
                         throw WorktreeCleanupError(message: unavailable)
                     }
@@ -507,6 +492,7 @@ enum WorktreeRemoval {
                     }
                 }, deletionRoots: plan.affectedRoots + plan.otherDeletionRoots,
                    bundleSupport: recoveryLog?.deletingLastPathComponent(), warnings: { out.problems.append($0) },
+                   integrityFailure: { out.integrityWarnings.append($0) },
                    progress: progress, recordDeletedBytes: { bytes += $0 })
             if let issue {
                 let note = CleanupText.worktreeProblem(issue)
@@ -879,6 +865,7 @@ struct CleanupConfirmation: Identifiable {
         var estimated = false
         var locked = false
         var inUse = false
+        var protectedProcess = false
         var unverified = false
         var details: [String] = []
         var loginUsers = Set<uid_t>()
@@ -899,7 +886,11 @@ struct CleanupConfirmation: Identifiable {
         }
 
         var inUseWarning: String? {
-            inUse ? tx("In use. The session will stop. Changes it writes after you confirm may be lost.", "En uso. La sesión se detendrá. Se pueden perder los cambios que escriba después de confirmar.") : nil
+            if protectedProcess {
+                return tx("In use. Cala can’t close this process safely and will keep this item.",
+                          "En uso. Cala no puede cerrar este proceso de forma segura y conservará el elemento.")
+            }
+            return inUse ? tx("In use. The session will stop. Changes it writes after you confirm may be lost.", "En uso. La sesión se detendrá. Se pueden perder los cambios que escriba después de confirmar.") : nil
         }
     }
 
@@ -908,6 +899,7 @@ struct CleanupConfirmation: Identifiable {
     let items: [Item]
     let includesRecentConversations: Bool
     let browserNames: [String]
+    let processQuitNotice: String?
     let approvedBrowserIDs: Set<String>
 
     var browserQuitNotice: String? {
@@ -918,6 +910,10 @@ struct CleanupConfirmation: Identifiable {
     }
 
     init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = []) {
+        let owners = (worktrees.map(\.processUsers) + offers.map(\.processUsers))
+            .filter { $0.allSatisfy(\.canTerminate) }.reduce(into: Set<WorktreeProcessUsage.Owner>()) { $0.formUnion($1) }
+        let names = owners.sorted { $0.pid < $1.pid }.map { "\($0.name) (pid \($0.pid))" }.joined(separator: ", ")
+        processQuitNotice = names.isEmpty ? nil : tx("Cala will close: \(names)", "Cala cerrará: \(names)")
         approvedBrowserIDs = Set(offers.flatMap { $0.openBrowserIDs(apps) })
         browserNames = Set(offers.filter { !$0.openBrowserIDs(apps).isEmpty }.map(\.title)).sorted()
         self.total = total
@@ -934,7 +930,8 @@ struct CleanupConfirmation: Identifiable {
             }
             return Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: warning,
                  bytes: row.deleteBytes, source: .worktrees,
-                 locked: row.isLocked, inUse: row.isInUse, unverified: row.isUnverified, details: row.lossDetails, loginUsers: row.otherLoginUsers)
+                 locked: row.isLocked, inUse: row.isInUse, protectedProcess: !row.processUsers.allSatisfy(\.canTerminate),
+                 unverified: row.isUnverified, details: row.lossDetails, loginUsers: row.otherLoginUsers)
         } + Self.offerItems(offers)
         includesRecentConversations = offers.contains { $0.conversationFilter == .allExceptOpen }
     }
@@ -948,7 +945,10 @@ struct CleanupConfirmation: Identifiable {
                 return Item(id: id, title: "\(row.title) · \(category.title)", warning: shared?.warning ?? row.warning,
                             bytes: profiles.compactMap { $0.estimate?.bytes }.reduce(0, +),
                             source: .browsers,
-                            estimated: profiles.contains { $0.estimate?.kind != .exact }, unverified: profiles.contains(where: \.isUnverified),
+                            estimated: profiles.contains { $0.estimate?.kind != .exact },
+                            inUse: profiles.contains { !$0.processUsers.isEmpty },
+                            protectedProcess: profiles.contains { !$0.processUsers.allSatisfy(\.canTerminate) },
+                            unverified: profiles.contains(where: \.isUnverified),
                             loginUsers: Set(profiles.flatMap(\.otherLoginUsers)))
             }
             var warning = row.warning
@@ -958,6 +958,7 @@ struct CleanupConfirmation: Identifiable {
             }
             return Item(id: row.id, title: row.confirmationName, warning: warning, bytes: row.estimate?.bytes,
                         source: row.source, needsExtraReview: row.needsExtraReview, estimated: row.estimate?.kind != .exact,
+                        inUse: !row.processUsers.isEmpty, protectedProcess: !row.processUsers.allSatisfy(\.canTerminate),
                         unverified: row.isUnverified, loginUsers: row.otherLoginUsers)
         }
     }
@@ -990,6 +991,7 @@ struct CleanupResult: Identifiable {
     var skipped: Int
     var codexWasOpen = false
     var cleanupNotes: [String] = []
+    var integrityWarnings: [String] = []
     var breakdown: CleanupDeletionBreakdown? = nil
     var title: String { CleanupWindowText.done }
     var measured = true
@@ -1305,7 +1307,8 @@ final class CleanupModel: ObservableObject {
     }
 
     func appBlockReason(_ row: CleanupRow) -> String? {
-        row.openBrowserIDs(runningApps).isEmpty ? row.appBlockReason(runningApps) : nil
+        if filter == .all && !row.processUsers.isEmpty { return nil }
+        return row.openBrowserIDs(runningApps).isEmpty ? row.appBlockReason(runningApps) : nil
     }
 
     func canSelect(_ row: CleanupRow) -> Bool {
@@ -1541,9 +1544,9 @@ final class CleanupModel: ObservableObject {
                      refreshProjects: { ProjectDiscovery.discover(inputs, isCancelled: { false }) },
                      loadProjects: loadProjects)
         if progressive {
-            context.scanUsage = usageLookup ?? CleanupLookup { WorktreeProcessUsage.capture(isCancelled: { token.isCancelled }) }
+            context.scanUsage = usageLookup ?? CleanupLookup { WorktreeProcessUsage.capture(includeSelf: true, isCancelled: { token.isCancelled }) }
         }
-        context.liveUsage = { WorktreeProcessUsage.capture() }
+        context.liveUsage = { WorktreeProcessUsage.capture(includeSelf: true) }
         context.deferChecks = progressive
         context.deferProjectInventory = progressive
         context.loadConfiguredProjects = {
@@ -1585,7 +1588,7 @@ final class CleanupModel: ObservableObject {
         scanReview()
         let engine = self.engine
         let worktreeEngine = self.worktreeEngine
-        let usageLookup = CleanupLookup { WorktreeProcessUsage.capture(isCancelled: { token.isCancelled }) }
+        let usageLookup = CleanupLookup { WorktreeProcessUsage.capture(includeSelf: true, isCancelled: { token.isCancelled }) }
         let contextTask = CleanupLookup {
             Self.context(config: config, serverPaths: serverPaths, apps: apps, ownBundleID: ownBundleID,
                          token: token, progressive: true, usageLookup: usageLookup)
@@ -1864,7 +1867,7 @@ final class CleanupModel: ObservableObject {
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let trashed = WorktreeTrashLog.load(logURL)
         var codexHome = paths.expandingHome(ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex") ?? ""
-        let usage = liveProcesses ? (ctx.scanUsage?.wait() ?? WorktreeProcessUsage.capture(isCancelled: ctx.isCancelled)) : nil
+        let usage = liveProcesses ? (ctx.scanUsage?.wait() ?? WorktreeProcessUsage.capture(includeSelf: true, isCancelled: ctx.isCancelled)) : nil
         if let usage {
             CleanupTiming.processes(watchers: usage.watchers.map { "\($0.name)(\($0.pid))" }, inaccessible: usage.inaccessible)
         }
@@ -1946,8 +1949,7 @@ final class CleanupModel: ObservableObject {
                             inventory.addOperation {
                                 guard !ctx.isCancelled() else { return }
                                 var row = WorktreeGit.withCancellation(ctx.isCancelled) {
-                                    classified.pinInventory(activeFiles: classified.isInUse ? usage?.activeFiles(in: classified.id) ?? [] : [],
-                                                            isCancelled: ctx.isCancelled)
+                                    classified.pinInventory(isCancelled: ctx.isCancelled)
                                 }
                                 row.checkingState = false
                                 publish(row)
@@ -2199,6 +2201,7 @@ final class CleanupModel: ObservableObject {
         let offers: [CleanupRow]
         let context: CleanupContext?
         let approvedBrowserIDs: Set<String>
+        let allowTermination: Bool
     }
 
     @discardableResult
@@ -2207,8 +2210,9 @@ final class CleanupModel: ObservableObject {
         let offers = selectedRows
         let total = summary, apps = runningApps
         var selectedPlan = worktreePlan
-        guard filter == .all || (!offers.contains { !$0.otherLoginUsers.isEmpty }
-            && !selectedPlan.deletions.contains { $0.otherLoginUnknown }) else { return nil }
+        let allowTermination = filter == .all
+        guard allowTermination || (!offers.contains { !$0.otherLoginUsers.isEmpty || !$0.processUsers.isEmpty }
+            && !selectedPlan.deletions.contains { $0.otherLoginUnknown || $0.isInUse }) else { return nil }
         selectedPlan.otherDeletionRoots = offers.flatMap(\.measureRoots)
         let plan = selectedPlan
         guard offers.isEmpty || scanContext != nil else { return nil }
@@ -2216,11 +2220,11 @@ final class CleanupModel: ObservableObject {
         deletionProgress.value = nil
         let details = CleanupConfirmation(offers: offers, worktrees: plan.deletions, total: total, apps: apps)
         approvedRemoval = Removal(plan: plan, offers: offers, context: scanContext,
-                                  approvedBrowserIDs: details.approvedBrowserIDs)
+                                  approvedBrowserIDs: details.approvedBrowserIDs, allowTermination: allowTermination)
         isConfirming = true
         confirmation = details
         let needsProjectCheck = offers.contains(where: \.needsDependencyInventory)
-        let needsWorktreeCheck = plan.deletions.contains { $0.node.cleanupClassification || $0.inventoryIssue != nil }
+        let needsWorktreeCheck = plan.deletions.contains { $0.inventoryIssue != nil }
         if needsWorktreeCheck || needsProjectCheck {
             let token = ModuleCancellation()
             preparation = token
@@ -2231,13 +2235,7 @@ final class CleanupModel: ObservableObject {
                 var prepared = plan
                 for (index, row) in plan.deletions.enumerated() {
                     let name = row.displayName
-                    func progress(_ count: Int) {
-                        DispatchQueue.main.async {
-                            guard self.preparation === token else { return }
-                            self.preparationDetail = "\(name) · \(count) / \(row.node.ignoredFiles)"
-                        }
-                    }
-                    progress(0)
+                    guard row.inventoryIssue != nil else { continue }
                     if let refreshed = row.retryInventory(isCancelled: { token.isCancelled }) {
                         DispatchQueue.main.async {
                             guard self.preparation === token else { return }
@@ -2254,22 +2252,7 @@ final class CleanupModel: ObservableObject {
                         }
                         return
                     }
-                    guard let checked = WorktreeGit.withCancellation({ token.isCancelled }, {
-                        row.confirmedInventory(isCancelled: { token.isCancelled }, progress: progress)
-                    }) else {
-                        if row.inventoryIssue != nil {
-                            prepared.deletions[index].inventoryRetryFailed = true
-                            continue
-                        }
-                        DispatchQueue.main.async {
-                            guard self.preparation === token else { return }
-                            self.discardConfirmation()
-                            self.message = name + " · " + tx("Files changed or could not be verified. Scan again.",
-                                                            "Los archivos cambiaron o no se pudieron verificar. Vuelve a analizar.")
-                        }
-                        return
-                    }
-                    prepared.deletions[index] = checked
+                    prepared.deletions[index].inventoryRetryFailed = true
                 }
                 let checkedPlan = prepared
                 var pinned = offers
@@ -2280,13 +2263,8 @@ final class CleanupModel: ObservableObject {
                     pinned = offers.map { row in
                         row.needsDependencyInventory ? ProjectSpaceSource().prepareMeasured(row, check) : row
                     }
-                    let exact = pinned.filter { $0.estimate?.kind == .exact }
-                    let roots = exact.flatMap { row in
-                        row.measureRoots.map { DiskEstimate.Root(path: $0, excluding: row.measureExcluding) }
-                    } + plan.deletions.map { DiskEstimate.Root(path: $0.id, excluding: []) }
-                    let additive = exact.filter { $0.measureRoots.isEmpty }.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
-                    let bytes = DiskEstimate.reclaimable(selection: roots, isCancelled: check.isCancelled) + additive
-                    pinnedTotal = CleanupSummary(freed: bytes, estimatedFreed: Self.estimates(pinned), incomplete: total.incomplete)
+                    pinnedTotal = CleanupSummary(freed: total.freed, estimatedFreed: Self.estimates(pinned),
+                                                 isProvisional: total.isProvisional, incomplete: total.incomplete)
                 }
                 let checkedOffers = pinned, checkedTotal = pinnedTotal
                 DispatchQueue.main.async {
@@ -2294,7 +2272,7 @@ final class CleanupModel: ObservableObject {
                     guard zip(offers, checkedOffers).allSatisfy({ original, checked in
                         guard checked.isSelectable, checked.operation != .none else { return false }
                         guard original.needsDependencyInventory else { return true }
-                        guard checked.estimate?.kind == .exact, !checked.paths.isEmpty else { return false }
+                        guard checked.estimate != nil, !checked.paths.isEmpty else { return false }
                         return checked.paths == original.paths || (original.verificationFailed
                             && Set(checked.paths).isSubset(of: original.paths))
                     }) else {
@@ -2304,7 +2282,7 @@ final class CleanupModel: ObservableObject {
                         return
                     }
                     self.approvedRemoval = Removal(plan: checkedPlan, offers: checkedOffers, context: context,
-                                                   approvedBrowserIDs: details.approvedBrowserIDs)
+                                                   approvedBrowserIDs: details.approvedBrowserIDs, allowTermination: allowTermination)
                     self.confirmation = CleanupConfirmation(offers: checkedOffers, worktrees: checkedPlan.deletions, total: checkedTotal, apps: apps)
                     self.preparingConfirmation = false
                 }
@@ -2387,6 +2365,10 @@ final class CleanupModel: ObservableObject {
         let engine = self.engine
         DispatchQueue.global(qos: .utility).async {
             let before = freeBytes()
+            let snapshot: WorktreeProcessUsage?
+            if let capture = removal.context?.liveUsage { snapshot = capture() }
+            else if runWorktrees == nil && !plan.isEmpty { snapshot = WorktreeProcessUsage.capture(includeSelf: true) }
+            else { snapshot = nil }
             var outcome = WorktreeRemoval.Outcome()
             if !plan.isEmpty {
                 if let runWorktrees {
@@ -2397,7 +2379,8 @@ final class CleanupModel: ObservableObject {
                                    reason: outcome.problems.first, kept: false)
                     }
                 } else {
-                    outcome = WorktreeRemoval.runLive(plan, shouldStart: { run.begin(worktreeItem($0)) },
+                    outcome = WorktreeRemoval.runLive(plan, snapshot: snapshot, allowTermination: removal.allowTermination,
+                        recoveryLog: WorktreeRemoval.trashLogURL, shouldStart: { run.begin(worktreeItem($0)) },
                         progress: run.report, didFinish: { _, deleted, bytes, problem in
                             run.finish(deleted: deleted, bytes: bytes, reason: problem)
                         })
@@ -2408,6 +2391,8 @@ final class CleanupModel: ObservableObject {
             var discovery: (previous: UUID, current: UUID)?
             if var context = removal.context, !offers.isEmpty {
                 context.now = Date()
+                if context.liveUsage != nil { context.liveUsage = { snapshot } }
+                context.allowProcessTermination = removal.allowTermination
                 context.isCancelled = { false }
                 let session = CleanupBrowserSession(approved: removal.approvedBrowserIDs, controller: WorkspaceBrowserController())
                 // Wait for a canceled offer scan to leave the engine before rotating approvals.
@@ -2432,7 +2417,8 @@ final class CleanupModel: ObservableObject {
             let notes = outcome.problems + executions.filter { !$0.result.done }.flatMap { $0.result.problems }
             let result = CleanupResult(freed: freed ?? 0, browserIssues: browsers, skipped: skipped,
                                        codexWasOpen: executions.contains { $0.result.codexSkippedItems > 0 },
-                                       cleanupNotes: notes, breakdown: run.snapshot().breakdown, measured: freed != nil)
+                                       cleanupNotes: notes, integrityWarnings: outcome.integrityWarnings,
+                                       breakdown: run.snapshot().breakdown, measured: freed != nil)
             run.complete(.init(result: result, removedWorktrees: removed, processedOfferIDs: executions.map(\.result.rowID),
                                discovery: discovery))
         }
@@ -2642,7 +2628,8 @@ extension CleanupModel {
         else { subtitle = nil }
 
         let badge: String?
-        if row.isCodexHistory { badge = tx("Forever", "Para siempre") }
+        if let owner = row.activeUser { badge = owner.label }
+        else if row.isCodexHistory { badge = tx("Forever", "Para siempre") }
         else if row.isUnverified { badge = CleanupWindowText.unverified }
         else if let warning = row.warning, !warning.isEmpty {
             badge = row.needsExtraReview ? tx("May hold data", "Pueden tener datos") : tx("Review", "Revisar")
@@ -3560,6 +3547,10 @@ private struct CleanupConfirmationView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if let line = confirmation.total.provisionalLine { Text(line).foregroundStyle(.secondary) }
             if let line = confirmation.total.estimateLine { Text(line).foregroundStyle(.secondary) }
+            if let notice = confirmation.processQuitNotice {
+                Label(notice, systemImage: "power")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let notice = confirmation.browserQuitNotice {
                 Label(notice, systemImage: "arrow.clockwise")
                     .fixedSize(horizontal: false, vertical: true)

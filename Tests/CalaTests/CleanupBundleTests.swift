@@ -144,66 +144,25 @@ final class CleanupBundleTests: XCTestCase {
         }
     }
 
-    func testNewUserAfterSecondDirectoryChild() throws {
-        let (sb, wt) = try fixture()
-        for i in 1...14 { try sb.write("drafts/item-\(i)", "notes \(i)", in: wt) }
-        let busy = WTSandbox.usage(at: wt)
-        var started = false, seen = false, count = 0, later = 0
-        let usage = { started ? busy : WTSandbox.idleUsage }
-        let result = Core.remove(try WTCases.node(sb, wt), repoRoot: sb.repo, confirmed: true, busyDirs: [],
-            checkAvailability: {
-                seen = usage().owner(in: wt) != nil
-                if seen { throw WorktreeCleanupError(message: "busy") }
-            }, afterUnlink: { path in
-                if started { later += 1; return }
-                if path.hasPrefix(wt + "/drafts/") {
-                    count += 1
-                    if count == 2 { started = true }
-                }
-            })
-        XCTAssertNotNil(result)
-        XCTAssertTrue(seen)
-        XCTAssertEqual(later, 0)
-        XCTAssertEqual(try fm.contentsOfDirectory(atPath: wt + "/drafts").count, 12)
+    func testExpiryKeepsBundleIfPublishedRefOrObjectIsMissing() throws {
+        for missingRef in [true, false] {
+            let sb = try WTSandbox(), support = URL(fileURLWithPath: sb.base)
+            let refs = try snapshot(sb, at: sb.repo)
+            let saved = try save(sb, refs: refs)
+            let (ref, oid) = try XCTUnwrap(refs.first)
+            if missingRef { try sb.git(["update-ref", "-d", ref]) }
+            else { try drop(oid, sb) }
+            XCTAssertTrue(CleanupBundle.prune(support: support, now: .distantFuture).isEmpty)
+            XCTAssertEqual(CleanupBundle.list(support: support), [saved])
+        }
     }
 
-    func testLateCacheUserAndProjectIndexStopRemainingEntries() throws {
-        for project in [true, false] {
-            let (sb, _) = try fixture()
-            let f = try CleanupShardFixture()
-            defer { try? f.remove() }
-            let root = project ? sb.repo + "/node_modules" : f.home + "/cache/test"
-            try sb.write("package.json", "{}")
-            try sb.commit("layout")
-            for name in ["a","b","c","d"] { try sb.write(name, "draft " + name, in: root) }
-            var ctx = f.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
-            let busy = WTSandbox.usage(at: root)
-            var started = false
-            ctx.isCancelled = {
-                if !started, let entries = try? self.fm.contentsOfDirectory(atPath: root),
-                   let box = entries.first(where: { $0.hasPrefix(".cala-recovery-") }),
-                   entries.filter({ $0.count == 1 }).count == 3,
-                   (try? self.fm.contentsOfDirectory(atPath: root + "/" + box).isEmpty) == true {
-                    started = true
-                    do {
-                        if project { try sb.git(["add", "-f"] + entries.filter { $0.count == 1 }.map { "node_modules/" + $0 }) }
-                    } catch { XCTFail("\(error)") }
-                }
-                return false
-            }
-            if project {
-                let source = ProjectSpaceSource()
-                let row = try XCTUnwrap(source.discover(ctx).first)
-                XCTAssertFalse(source.perform(row, ctx).done)
-                XCTAssertEqual(try sb.git(["ls-files", "node_modules"]).split(separator: "\n").count, 3)
-            } else {
-                ctx.liveUsage = { started ? busy : WTSandbox.idleUsage }
-                ctx.approvedEntries = try XCTUnwrap(CleanupFS.cacheInventory(root, ctx) { _, _ in true })
-                XCTAssertFalse(CleanupFS.emptyContents(roots: [root], keep: [], context: ctx).isEmpty)
-            }
-            XCTAssertTrue(started)
-            XCTAssertEqual(try fm.contentsOfDirectory(atPath: root).count, 3)
-        }
+    func testExpiryOverrideSurvivesRepair() throws {
+        let sb = try WTSandbox(), support = URL(fileURLWithPath: sb.base)
+        let saved = try save(sb, refs: snapshot(sb, at: sb.repo))
+        XCTAssertTrue(saved.preventExpiry())
+        XCTAssertTrue(CleanupBundle.prune(support: support, now: .distantFuture).isEmpty)
+        XCTAssertEqual(CleanupBundle.list(support: support), [saved])
     }
 
     func testNestedDependencyLayoutRechecksManifestAndLock() throws {

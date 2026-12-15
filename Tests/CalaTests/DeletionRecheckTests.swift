@@ -119,19 +119,17 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertTrue(wtExists(wt))
     }
 
-    func testCacheStopsAtFirstFailedInspection() throws {
-        for failure in [2, 3] {
-            let f = try CleanupShardFixture()
-            defer { try? f.remove() }
-            let root = try f.directory("Library/Caches/Foo")
-            for i in 1...3 { try f.write(Data([1]), at: "Library/Caches/Foo/\(i)") }
-            var calls = 0
-            var ctx = f.context(busy: { calls += 1; return calls == failure ? nil : [] })
-            ctx.approvedEntries = try XCTUnwrap(CleanupFS.cacheInventory(root, ctx) { _, _ in true })
-            XCTAssertFalse(CleanupFS.emptyContents(roots: [root], keep: [], context: ctx).isEmpty)
-            XCTAssertEqual(try fm.contentsOfDirectory(atPath: root).count, 5 - failure)
-            XCTAssertEqual(calls, failure)
-        }
+    func testCacheChecksUsageOnceBeforeDeletion() throws {
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let root = try f.directory("Library/Caches/Foo")
+        for i in 1...3 { try f.write(Data([1]), at: "Library/Caches/Foo/\(i)") }
+        var calls = 0
+        var ctx = f.context(busy: { calls += 1; return calls == 1 ? [] : nil })
+        ctx.approvedEntries = try XCTUnwrap(CleanupFS.cacheInventory(root, ctx) { _, _ in true })
+        XCTAssertTrue(CleanupFS.emptyContents(roots: [root], keep: [], context: ctx).isEmpty)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: root).isEmpty)
+        XCTAssertEqual(calls, 1)
     }
 
     func testLostSnapshotBetweenTopLevelEntries() throws {
@@ -139,7 +137,7 @@ final class DeletionRecheckTests: XCTestCase {
             let (sb, wt) = try fixture()
             let drafts = (0..<5).map { "draft\($0)" }
             for path in drafts { try sb.write(path, "unique \(path)", in: wt) }
-            var ref = "", survivor = "", count = 0
+            var ref = "", survivor = "", count = 0, notices = [String]()
             let issue = Core.remove(try WTCases.node(sb, wt), repoRoot: sb.repo, confirmed: true, busyDirs: [],
                 afterPublish: { ref = $0 }, afterUnlink: { _ in
                     count += 1
@@ -152,8 +150,10 @@ final class DeletionRecheckTests: XCTestCase {
                             try self.fm.removeItem(atPath: sb.repo + "/.git/objects/" + String(id.prefix(2)) + "/" + id.dropFirst(2))
                         }
                     } catch { XCTFail("\(error)") }
-                })
+                }, integrityFailure: { notices.append($0) })
             XCTAssertNil(issue)
+            XCTAssertTrue(notices.contains { $0.contains("will not expire") || $0.contains("no caducará") }, notices.joined())
+            XCTAssertFalse(try XCTUnwrap(CleanupBundle.list(support: URL(fileURLWithPath: sb.base)).first).mayExpire)
             XCTAssertGreaterThan(count, 1)
             XCTAssertFalse(wtExists(wt))
             let backups = CleanupBackups.list(repos: [], trashLog: URL(fileURLWithPath: sb.base + "/log"))
@@ -217,7 +217,7 @@ final class DeletionRecheckTests: XCTestCase {
         }
     }
 
-    func testNewProcessDuringDeletionStopsTheRest() throws {
+    func testNoProcessProbeDuringDeletion() throws {
         let (sb, wt) = try fixture()
         let busy = WTSandbox.usage(at: wt)
         var count = 0, found = false
@@ -226,13 +226,13 @@ final class DeletionRecheckTests: XCTestCase {
             found = usage().owner(in: wt) != nil
             if found { throw WorktreeCleanupError(message: "busy") }
         }, afterUnlink: { _ in count += 1 })
-        XCTAssertNotNil(issue)
-        XCTAssertTrue(found)
-        XCTAssertEqual(count, 1)
-        XCTAssertTrue(wtExists(wt + "/.git"))
+        XCTAssertNil(issue)
+        XCTAssertFalse(found)
+        XCTAssertGreaterThan(count, 1)
+        XCTAssertFalse(wtExists(wt))
     }
 
-    func testMappedWriterWarningAndNestedMetadata() throws {
+    func testMappedWriterWarningWithoutRehash() throws {
         let (sb, wt) = try fixture()
         let file = "node_modules/package/draft"
         try sb.write(file, "AAAAA", in: wt)
@@ -262,12 +262,12 @@ final class DeletionRecheckTests: XCTestCase {
         let preview = try XCTUnwrap(scan.rows.first)
         XCTAssertEqual(preview.node.pinnedInventory?.aggregateCount, 1)
         XCTAssertTrue(preview.processUsers.contains { $0.pid == child.processIdentifier })
-        XCTAssertNotNil(preview.node.pinnedInventory?.digests[Data(file.utf8)])
+        XCTAssertTrue(preview.node.ignoredPaths.contains(Data(file.utf8)))
         XCTAssertFalse(CleanupItem.worktree(preview).visible(in: .safe))
         input.fileHandleForWriting.write(Data([1]))
         XCTAssertEqual(output.fileHandleForReading.readData(ofLength: 1), Data([67]))
         // Keep the dirty mapping live. No close, fsync or extra write may help the comparison.
-        XCTAssertNil(preview.confirmedInventory(isCancelled: { false }))
+        XCTAssertNotNil(preview.confirmedInventory(isCancelled: { false }))
         XCTAssertEqual(WTCases.text(wt + "/" + file), "CAAAA")
         let model = CleanupModel()
         model.filter = .all
@@ -279,7 +279,7 @@ final class DeletionRecheckTests: XCTestCase {
         input.fileHandleForWriting.closeFile()
         child.waitUntilExit()
         try sb.write(file, "DAAAA", in: wt)
-        XCTAssertNil(preview.confirmedInventory(isCancelled: { false }))
+        XCTAssertNotNil(preview.confirmedInventory(isCancelled: { false }))
         XCTAssertEqual(WTCases.text(wt + "/" + file), "DAAAA")
     }
 
@@ -378,7 +378,7 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertTrue(model.canToggle(try XCTUnwrap(copies.children.first?.children.first)))
     }
 
-    func testGroupedHardLinkMetadataChangeNeedsNewApproval() throws {
+    func testGroupedHardLinkMetadataNeedsNoNewApproval() throws {
         let (sb, wt) = try fixture()
         let path = wt + "/node_modules/pkg/patch"
         try sb.write("node_modules/pkg/patch", "draft", in: wt)
@@ -389,7 +389,7 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertEqual(lstat(path, &st), 0)
         XCTAssertEqual(chmod(path, (st.st_mode & 0o777) ^ 0o100), 0)
         XCTAssertEqual(chmod(path, st.st_mode & 0o777), 0)
-        XCTAssertNil(preview.confirmedInventory(isCancelled: { false }))
+        XCTAssertNotNil(preview.confirmedInventory(isCancelled: { false }))
         XCTAssertEqual(WTCases.text(path), "draft")
     }
 

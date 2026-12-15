@@ -83,9 +83,9 @@ final class WorktreeDeletionTests: XCTestCase {
             var checks = 0
             let result = WorktreeRemoval.run(.init(deletions: [row]), usage: { _ in
                 checks += 1
-                return checks == 1 ? (busy ? [wt] : []) : nil
+                return nil
             }, finishedOnly: true)
-            XCTAssertGreaterThan(checks, 1)
+            XCTAssertEqual(checks, 1)
             XCTAssertFalse(result.problems.isEmpty)
             XCTAssertTrue(result.removed.isEmpty)
             XCTAssertTrue(wtExists(wt + "/README.md"))
@@ -231,7 +231,7 @@ final class WorktreeDeletionTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: root + "/leaf"), "new")
     }
 
-    func testHardLinkRewrite() throws {
+    func testHardLinkRewriteKeepsIdentity() throws {
         let sb = try WTSandbox(), wt = sb.base + "/links"
         try sb.write("a", "first", in: wt)
         XCTAssertEqual(link(wt + "/a", wt + "/b"), 0)
@@ -251,10 +251,9 @@ final class WorktreeDeletionTests: XCTestCase {
                 XCTAssertEqual(futimens(fd, [st.st_atimespec, st.st_mtimespec]), 0)
             }
         })
-        XCTAssertNotNil(error)
+        XCTAssertNil(error)
         XCTAssertEqual(visited, 2)
-        let remaining = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: wt).first)
-        XCTAssertEqual(try String(contentsOfFile: wt + "/" + remaining), "other")
+        XCTAssertFalse(wtExists(wt))
     }
 
     func testRedirectedAncestorAndIndex() throws {

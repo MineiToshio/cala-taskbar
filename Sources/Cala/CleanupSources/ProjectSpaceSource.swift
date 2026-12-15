@@ -86,7 +86,8 @@ struct ProjectSpaceSource: CleanupSource {
         var checked = row
         if row.needsDependencyInventory && !ctx.deferProjectInventory {
             checked = pin(row, ctx)
-            checked.estimate = checked.paths.isEmpty ? nil : CacheSourceSupport.measure(checked, ctx)
+            let sizes = checked.dependencyFolders.compactMap { $0.pinnedInventory?.allocatedBytes }
+            checked.estimate = sizes.isEmpty ? nil : .init(bytes: sizes.reduce(0, +), kind: .upTo)
         }
         checked.needsDependencyInventory = ctx.deferProjectInventory
         return checked
@@ -99,10 +100,8 @@ struct ProjectSpaceSource: CleanupSource {
                   let relative = WorktreeCleanupCore.relative(offered.path, to: root),
                   CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
                   WorktreeDirectoryID.read(offered.path) == offered.identity,
-                  let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled,
-                    deferGenerated: ctx.deferProjectInventory, activeFiles: row.activeUser == nil ? [] : ctx.scanUsage?.wait()?.activeFiles(in: offered.path) ?? []),
-                  WorktreeDirectoryID.read(offered.path) == offered.identity,
-                  offered.pinnedInventory.map({ $0.agrees(with: inventory) }) ?? !row.needsDependencyInventory else { return nil }
+                  let inventory = offered.pinnedInventory ?? WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled),
+                  WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
             var pinned = offered
             pinned.pinnedInventory = inventory
             return pinned
@@ -130,21 +129,20 @@ struct ProjectSpaceSource: CleanupSource {
               ctx.sameVolumeAsHome(root), let project = ctx.refreshProjects().first(where: { $0.repoRoot == root }) else { return unavailable }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         guard paths.directory(root)?.path == root else { return unavailable }
-        let activity = lastActivity(project)
-        let fresh = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: false, isCancelled: ctx.isCancelled)
-        let lastUsed = activity.flatMap { lastDependencyActivity(fresh.map(\.path), since: $0) }
-        // Deleting a verified sibling changes the parent mtime. An explicitly reviewed group
-        // still needs unchanged markers, directory identities, inventories and an idle process check.
-        guard !ctx.isCancelled(), !first.verifiedLock || lastUsed == row.lastUsed else { return unavailable }
+        // The scan's newest activity may belong to another group in this
+        // project. Only more recent activity on the selected roots is a veto.
+        if first.verifiedLock, let scanned = row.lastUsed {
+            guard let latest = lastDependencyActivity(planned, since: project.lastOpened ?? .distantPast),
+                  latest <= scanned else { return unavailable }
+        }
+        guard !ctx.isCancelled() else { return unavailable }
 
         let claimed = protectedPaths(ctx)
         var problems: [String] = []
         var freedBytes: Int64 = 0
         for offered in row.dependencyFolders {
             let path = offered.path
-            var markers = offered
-            markers.pinnedInventory = nil
-            guard offered.pinnedInventory != nil, fresh.contains(markers),
+            guard offered.pinnedInventory != nil,
                   let approved = row.identities[path],
                   CleanupFS.Identity.read(path) == approved,
                   eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx),
@@ -152,17 +150,10 @@ struct ProjectSpaceSource: CleanupSource {
                 problems.append(path + ": " + tx("The folder is in use or could not be verified.", "La carpeta está en uso o no se pudo verificar."))
                 continue
             }
-            var started = false
             if let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete, validate: {
-                guard let permission = markers.projectPermission,
-                      WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission,
-                      WorktreeDirectoryID.read(path) == markers.identity else { return false }
-                if !started {
-                    guard WorktreeCleanupCore.regenerableDirs(wt: root, only: path, pinInventory: false,
-                                                              isCancelled: ctx.isCancelled).first == markers else { return false }
-                    started = true
-                }
-                return true
+                guard let permission = offered.projectPermission else { return false }
+                return WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission
+                    && WorktreeDirectoryID.read(path) == offered.identity
             }, recordDeletedBytes: { freedBytes += $0 }) {
                 problems.append(path + ": " + problem)
             }

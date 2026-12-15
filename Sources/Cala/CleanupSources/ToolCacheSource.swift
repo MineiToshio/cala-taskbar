@@ -97,7 +97,7 @@ struct ToolCacheSource: CleanupSource {
         guard row.source == id, row.isSelectable, let cache = Cache(rowID: row.id), !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false)
         }
-        let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }.map { validated($0, ctx) }
+        let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }
         guard cache != .pnpm, cache != .uv else {
             return .init(rowID: row.id, done: false, problems: [Self.sharedStore])
         }
@@ -106,21 +106,25 @@ struct ToolCacheSource: CleanupSource {
         guard let current = checkBusyPaths(in: rediscovered, verification).first, !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false, problems: [tx("The cache is no longer available.", "La caché ya no está disponible.")])
         }
+        guard current.paths == row.paths, row.paths.allSatisfy({ path in
+            row.identities[path] != nil && CleanupFS.Identity.read(path) == row.identities[path]
+        }) else {
+            return .init(rowID: row.id, done: false, problems: [tx("The cache changed.", "La caché cambió.")])
+        }
         if cache == .npm, row.verificationFailed {
-            guard current.isSelectable, current.verificationFailed, let folder = row.dependencyFolders.first,
-                  row.dependencyFolders == current.dependencyFolders, row.identities == current.identities,
+            guard current.isSelectable, let folder = row.dependencyFolders.first,
                   row.paths == [folder.path], row.operation == .removeItems(row.paths),
                   let approved = row.identities[folder.path] else {
                 return .init(rowID: row.id, done: false, problems: [current.blockedReason ??
                     tx("Could not verify the npm cache again. Scan again.", "No se pudo volver a verificar la caché de npm. Vuelve a analizar.")])
             }
             var bytes: Int64 = 0
-            let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, cacheRoot: true, validate: {
+            let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, validate: {
                 CleanupFS.isAcceptableRoot(folder.path, home: ctx.home) && !CacheSourceSupport.isConfigurationPath(folder.path, ctx)
             }, recordDeletedBytes: { bytes += $0 })
-            return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0 }, freedBytes: bytes)
+            return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0.map { "npm · " + $0 } }, freedBytes: bytes)
         }
-        guard current.isSelectable, row.identities == current.identities, current.safety == row.safety, current.paths == row.paths,
+        guard current.isSelectable, current.safety == row.safety,
               row.operation == current.operation, case let .commands(commands) = current.operation else {
             return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? tx("The cache changed. Scan again.", "La caché cambió. Vuelve a buscarla.")])
         }
@@ -130,6 +134,7 @@ struct ToolCacheSource: CleanupSource {
         guard !commands.isEmpty else { return .init(rowID: row.id, done: false) }
         var approved = row, checked = current
         approved.operation = .emptyContents(roots: row.paths, keep: [])
+        checked.identities = row.identities
         checked.operation = approved.operation
         return CacheSourceSupport.perform(approved, fresh: [checked], ctx: ctx)
     }

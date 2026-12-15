@@ -85,36 +85,6 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertTrue(wtExists(wt + "/draft"))
     }
 
-    func testMappedEditsDuringReviewAndPublication() throws {
-        for rel in ["node_modules/draft", "draft"] {
-            let (sb, wt) = try fixture()
-            try sb.write(rel, "AAAAA", in: wt)
-            let fd = open(wt + "/" + rel, O_RDWR)
-            let ptr = try XCTUnwrap(mmap(nil, 5, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0))
-            close(fd)
-            guard ptr != MAP_FAILED else { return XCTFail("mmap") }
-            defer { munmap(ptr, 5) }
-            ptr.storeBytes(of: UInt8(66), as: UInt8.self)
-            let row = try preview(sb)
-            if rel == "draft" {
-                let approved = try XCTUnwrap(row.confirmedInventory(isCancelled: { false }))
-                var reached = false
-                let error = Core.remove(approved.node, repoRoot: sb.repo, confirmed: true, busyDirs: [], afterPublish: { _ in
-                    reached = true
-                    ptr.storeBytes(of: UInt8(67), as: UInt8.self)
-                })
-                XCTAssertTrue(reached, error ?? "")
-                XCTAssertNotNil(error)
-            } else {
-                ptr.storeBytes(of: UInt8(67), as: UInt8.self)
-                XCTAssertNil(row.confirmedInventory(isCancelled: { false }))
-            }
-            XCTAssertEqual(WTCases.text(wt + "/" + rel), "CAAAA")
-            let usage = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [getpid()]))
-            XCTAssertTrue(usage.users(in: wt).contains { $0.pid == getpid() })
-        }
-    }
-
     func testRewriteAtIsolationRestoresName() throws {
         let (sb, wt) = try fixture()
         try sb.write("draft", "first", in: wt)
@@ -152,16 +122,17 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertEqual(WTCases.text(dir + "/draft"), "foreign")
     }
 
-    func testLockAfterFirstUnlink() throws {
+    func testLockAfterFirstUnlinkPreservesRegistration() throws {
         let (sb, wt) = try fixture()
+        let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
         var count = 0
         let result = Core.remove(try WTCases.node(sb, wt), repoRoot: sb.repo, confirmed: true, busyDirs: [], afterUnlink: { _ in
             count += 1
             if count == 1 { XCTAssertEqual(wtRun("/usr/bin/git", ["worktree", "lock", wt], cwd: sb.repo).status, 0) }
         })
-        XCTAssertNotNil(result)
-        XCTAssertEqual(count, 1, result ?? "")
-        XCTAssertTrue(wtExists(wt + "/.git"))
+        XCTAssertNil(result)
+        XCTAssertGreaterThan(count, 1)
+        XCTAssertTrue(wtExists(admin + "/locked"))
     }
 
     func testWorktreeProgressCountsFilesFromTheApprovedInventory() throws {
@@ -186,7 +157,7 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertFalse(wtExists(wt))
         XCTAssertTrue(phases.contains(.backingUp))
         XCTAssertTrue(phases.contains(.verifying))
-        XCTAssertEqual(phases.last, .deleting)
+        XCTAssertEqual(phases, [.backingUp, .deleting, .verifying])
         XCTAssertEqual(counts, (0...total).map { .init(deleted: $0, total: total) })
     }
 
@@ -222,7 +193,7 @@ final class PermanentDeletionTests: XCTestCase {
         }
     }
 
-    func testCacheBecomesBusyAtRemoval() throws {
+    func testCacheDoesNotProbeAgainAfterRemovalStarts() throws {
         let fixture = try CleanupShardFixture()
         defer { try? fixture.remove() }
         let root = try fixture.directory("Library/Caches/temporary")
@@ -234,8 +205,8 @@ final class PermanentDeletionTests: XCTestCase {
             return nil
         })
         XCTAssertTrue(busy)
-        XCTAssertFalse(result.problems.isEmpty)
-        XCTAssertTrue(wtExists(root + "/local"))
+        XCTAssertTrue(result.problems.isEmpty)
+        XCTAssertFalse(wtExists(root + "/local"))
     }
 
     func testFirstRowWithLiveProcesses() throws {
@@ -245,7 +216,7 @@ final class PermanentDeletionTests: XCTestCase {
         let projects = [DiscoveredProject(repoRoot: sb.repo, origins: [.userFolders])]
         var ctx = f.context(projects: projects)
         ctx.loadConfiguredProjects = { projects }
-        ctx.scanUsage = CleanupLookup { WTSandbox.idleUsage }
+        ctx.scanUsage = CleanupLookup { WorktreeProcessUsage.capture(includeSelf: true) }
         var first: TimeInterval?
         let start = ProcessInfo.processInfo.systemUptime
         _ = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
@@ -257,7 +228,7 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2)
     }
 
-    func testXcodePersonalRewrite() throws {
+    func testXcodeInPlaceRewriteNeedsNoNewApproval() throws {
         let f = try CleanupShardFixture()
         defer { try? f.remove() }
         let ctx = f.context(), path = "Library/Developer/Xcode/DerivedData/Example/Build/draft"
@@ -270,8 +241,8 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertEqual(pwrite(fd, "other", 5, 0), 5)
         XCTAssertEqual(futimens(fd, [info.st_atimespec, info.st_mtimespec]), 0)
         close(fd)
-        XCTAssertFalse(source.perform(row, ctx).done)
-        XCTAssertEqual(WTCases.text(f.home + "/" + path), "other")
+        XCTAssertTrue(source.perform(row, ctx).done)
+        XCTAssertFalse(wtExists(f.home + "/" + path))
     }
 
     func testFailedInventoryRetriedAndReported() throws {
@@ -424,28 +395,5 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertTrue(ran.isEmpty, "a read-only Cala git call executed the repository's gpg.program")
     }
 
-    /// Cost of isolated unlink compared with a plain recursive removal.
-    func testIsolatedUnlinkCost() throws {
-        let base = wtReal(NSTemporaryDirectory()) + "/reviewo-" + UUID().uuidString
-        defer { try? FileManager.default.removeItem(atPath: base) }
-        func make(_ dir: String) throws {
-            for d in 0..<50 {
-                let sub = dir + "/d\(d)"
-                try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
-                for f in 0..<100 { try Data("x".utf8).write(to: URL(fileURLWithPath: sub + "/f\(f)")) }
-            }
-        }
-        let a = base + "/a", b = base + "/b"
-        try make(a); try make(b)
-        let inventory = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(a))
-        let identity = try XCTUnwrap(WorktreeDirectoryID.read(a))
-        var start = Date()
-        let issue = WorktreeCleanupCore.deletePinnedTree(a, identity: identity, inventory: inventory)
-        let pinned = Date().timeIntervalSince(start)
-        start = Date()
-        try FileManager.default.removeItem(atPath: b)
-        let plain = Date().timeIntervalSince(start)
-        XCTAssertNil(issue)
-        print("5000 files: deletePinnedTree \(pinned)s (issue \(issue ?? "nil")), FileManager.removeItem \(plain)s")
-    }
+
 }

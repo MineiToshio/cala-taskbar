@@ -7,7 +7,7 @@ struct XcodeSource: CleanupSource {
 
     func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] { discover(ctx) }
 
-    func discover(_ ctx: CleanupContext) -> [CleanupRow] {
+    private func candidates(_ ctx: CleanupContext) -> [String] {
         let derived = WorktreeCleanupCore.realPath(ctx.home) + "/Library/Developer/Xcode/DerivedData"
         guard !ctx.isCancelled(), CacheSourceSupport.isRealDirectory(derived), ctx.sameVolumeAsHome(derived) else { return [] }
         let shared = ["ModuleCache.noindex", "SDKStatCaches.noindex", "SymbolCache.noindex"]
@@ -17,11 +17,14 @@ struct XcodeSource: CleanupSource {
         let candidates = shared.map { derived + "/" + $0 }
             + projects.flatMap { project in output.map { derived + "/" + project + "/" + $0 } }
         let protected = ctx.claimed + CacheSourceSupport.protectedDataPaths(ctx) + CacheSourceSupport.modelStoragePaths(ctx)
-        let local = candidates.filter {
+        return candidates.filter {
             !ctx.isCancelled() && CacheSourceSupport.isRealDirectory($0) && ctx.sameVolumeAsHome($0)
                 && !CacheSourceSupport.overlaps($0, any: protected)
         }.sorted()
-        let (roots, identities) = CacheSourceSupport.verifiedDirectories(local, layout: "xcode", ctx: ctx)
+    }
+
+    func discover(_ ctx: CleanupContext) -> [CleanupRow] {
+        let (roots, identities) = CacheSourceSupport.verifiedDirectories(candidates(ctx), layout: "xcode", ctx: ctx)
         guard !roots.isEmpty else { return [] }
         let offer = CleanupRow(id: "xcode:derived-data", source: id, title: "Xcode",
                                detail: "DerivedData",
@@ -44,10 +47,14 @@ struct XcodeSource: CleanupSource {
         if let reason = row.appBlockReason(current.runningApps) {
             return .init(rowID: row.id, done: false, problems: [reason])
         }
-        let fresh = discover(current)
-        if let reason = row.appBlockReason(ctx.refreshRunningApps()) {
-            return .init(rowID: row.id, done: false, problems: [reason])
-        }
-        return CacheSourceSupport.perform(row, fresh: fresh, ctx: current)
+        // The scan already validated the contents. Recheck the selected roots
+        // only. The descriptor walk compares every entry with its scanned inode.
+        let available = Set(candidates(current))
+        guard row.id == "xcode:derived-data", row.source == id,
+              case let .emptyContents(roots, _) = row.operation, roots == row.paths,
+              roots.allSatisfy({ root in
+                  available.contains(root) && row.identities[root] != nil && row.identities[root] == CleanupFS.Identity.read(root)
+              }) else { return .init(rowID: row.id, done: false) }
+        return CacheSourceSupport.perform(row, fresh: [row], ctx: current)
     }
 }

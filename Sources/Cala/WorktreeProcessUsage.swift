@@ -6,8 +6,69 @@ struct WorktreeProcessUsage {
     struct Owner: Hashable {
         let pid: pid_t
         let name: String
+        var identity: Identity?
+
+        var canTerminate: Bool {
+            guard pid > 1, pid != getpid(), let identity, identity.uid >= 501,
+                  identity.uid == geteuid(), identity.uid == getuid(), !identity.executable.isEmpty else { return false }
+            let binary = identity.executable
+            return !binary.hasPrefix("/System/") && !binary.hasPrefix("/usr/libexec/")
+                && !binary.hasPrefix("/sbin/") && !binary.hasPrefix("/usr/sbin/")
+                && name != "launchd" && name != "Cala"
+        }
 
         var label: String { tx("In use by \(name) (pid \(pid))", "En uso por \(name) (pid \(pid))") }
+    }
+
+    struct Identity: Hashable {
+        let uid: uid_t
+        let seconds: UInt64
+        let microseconds: UInt64
+        let executable: String
+
+        static func read(_ pid: pid_t, binary: String? = nil) -> Identity? {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout.size(ofValue: info))
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  info.pbi_pid == pid, info.pbi_status != SZOMB, info.pbi_uid == info.pbi_ruid else { return nil }
+            return .init(uid: info.pbi_uid, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec,
+                         executable: binary ?? executablePath(pid))
+        }
+    }
+
+    private static func executablePath(_ pid: pid_t) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
+        return String(cString: buffer)
+    }
+
+    /// The caller supplies exactly the identities displayed by the confirmation.
+    /// Recheck even between TERM and KILL. Never signal a replacement process.
+    static func terminate(_ users: Set<Owner>) -> Bool {
+        guard !users.isEmpty else { return true }
+        guard users.allSatisfy(\.canTerminate) else { return false }
+        func signal(_ user: Owner, _ number: Int32) -> Bool {
+            guard stillRunning(user.pid) else { return true }
+            guard Identity.read(user.pid) == user.identity else { return false }
+            let result = kill(user.pid, number)
+            let gone = result != 0 && errno == ESRCH
+            NSLog("Cala cleanup signal %d pid %d (%@) result %d", number, user.pid, user.name, result)
+            return result == 0 || gone
+        }
+        func wait(_ pending: Set<Owner>, seconds: Double) -> Set<Owner> {
+            let deadline = ProcessInfo.processInfo.systemUptime + seconds
+            var remaining = pending
+            repeat {
+                remaining = remaining.filter { stillRunning($0.pid) }
+                if remaining.isEmpty { break }
+                usleep(10_000)
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            return remaining
+        }
+        guard users.allSatisfy({ signal($0, SIGTERM) }) else { return false }
+        let survivors = wait(users, seconds: 2)
+        guard survivors.allSatisfy({ signal($0, SIGKILL) }) else { return false }
+        return wait(survivors, seconds: 0.5).isEmpty
     }
 
     private let owners: [String: Set<Owner>]
@@ -139,16 +200,6 @@ struct WorktreeProcessUsage {
         users(in: path).min { $0.pid < $1.pid }
     }
 
-    /// Pin bytes as well as metadata on the small subset of generated files
-    /// with live mappings or descriptors, even if their parent is collapsed.
-    func activeFiles(in path: String) -> Set<Data> {
-        let prefix = WorktreeCleanupCore.realPath(path) + "/"
-        return Set(paths.compactMap { candidate in
-            guard candidate.hasPrefix(prefix) else { return nil }
-            return Data(candidate.dropFirst(prefix.count).utf8)
-        })
-    }
-
     func users(in path: String) -> Set<Owner> {
         let root = WorktreeCleanupCore.realPath(path)
         var found = owners[root] ?? []
@@ -167,15 +218,26 @@ struct WorktreeProcessUsage {
         return found
     }
 
+    // Darwin's PROC_PIDREGIONPATHINFO2 uses the same structure as
+    // PROC_PIDREGIONPATHINFO, but skips anonymous VM regions in the kernel.
+    // Probe with our own executable and fall back on older systems.
+    private static let regionFlavor: Int32 = {
+        let mappedVnodes: Int32 = 22
+        var region = proc_regionwithpathinfo()
+        let size = Int32(MemoryLayout.size(ofValue: region))
+        return proc_pidinfo(getpid(), mappedVnodes, 0, &region, size) == size
+            && region.prp_prinfo.pri_size > 0 ? mappedVnodes : PROC_PIDREGIONPATHINFO
+    }()
+
     /// A caller inspecting a known group can supply its PIDs. Cleanup safety checks use the full process list.
-    static func capture(includeSelf: Bool = false, pids: [pid_t]? = nil, isCancelled: () -> Bool = { false }) -> Self? {
+    static func capture(includeSelf: Bool = false, pids: [pid_t]? = nil, executable: (pid_t) -> String = executablePath, isCancelled: () -> Bool = { false }) -> Self? {
         CleanupTiming.measure("worktree processes") {
             guard let pids = pids ?? processIDs(), !pids.isEmpty else { return nil }
-            return inspect(pids, includeSelf: includeSelf, isCancelled: isCancelled)
+            return inspect(pids, includeSelf: includeSelf, executable: executable, isCancelled: isCancelled)
         }
     }
 
-    private static func inspect(_ pids: [pid_t], includeSelf: Bool, isCancelled: () -> Bool) -> Self? {
+    private static func inspect(_ pids: [pid_t], includeSelf: Bool, executable: (pid_t) -> String, isCancelled: () -> Bool) -> Self? {
         var owners: [String: Set<Owner>] = [:], watchers: [Owner] = []
         var inaccessible = 0
         func record(_ path: String, owner: Owner) {
@@ -196,7 +258,7 @@ struct WorktreeProcessUsage {
         }
 
         let ownPID = getpid(), lock = NSLock()
-        var otherLogins = Set<uid_t>(), unresolved = Set<pid_t>()
+        var otherLogins = Set<uid_t>()
         let workers = min(12, pids.count)
         var next = 0
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
@@ -215,15 +277,13 @@ struct WorktreeProcessUsage {
                 var nameBuffer = [CChar](repeating: 0, count: 256)
                 let nameSize = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
                 let name = nameSize > 0 ? String(cString: nameBuffer) : tx("process", "proceso")
-                let owner = Owner(pid: pid, name: name)
-                var executable = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-                let hasPath = proc_pidpath(pid, &executable, UInt32(executable.count)) > 0
-                let binary = String(cString: executable)
-                if hasPath { paths.insert(binary) }
-                var redacted = false
+                let binary = executable(pid)
+                let identity = Identity.read(pid, binary: binary)
+                let owner = Owner(pid: pid, name: name, identity: identity)
+                if !binary.isEmpty { paths.insert(binary) }
                 var cwd = proc_vnodepathinfo()
                 let cwdSize = Int32(MemoryLayout.size(ofValue: cwd))
-                var failed = !hasPath
+                var failed = false
                 if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &cwd, cwdSize) == cwdSize {
                     paths.insert(vnodePath(&cwd.pvi_cdir))
                 } else { failed = true }
@@ -234,17 +294,13 @@ struct WorktreeProcessUsage {
                         if proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &vnode, size) == size {
                             paths.insert(vnodePath(&vnode.pvip))
                         } else if errno != EBADF && errno != ENOENT && errno != ESRCH {
-                            // macOS redacts individual protected vnodes even from
-                            // readable system services. Keep all other evidence.
-                            if errno == EPERM && (binary.hasPrefix("/System/Library/") || binary.hasPrefix("/usr/libexec/")) {
-                                redacted = true
-                            } else { failed = true }
+                            failed = true
                         }
                     }
                 } else { failed = true }
                 var address: UInt64 = 0
                 while true {
-                    guard proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &region, regionSize) == regionSize else {
+                    guard proc_pidinfo(pid, regionFlavor, address, &region, regionSize) == regionSize else {
                         // EINVAL at the top of the address space ends a successful walk.
                         if address == 0 || errno != EINVAL { failed = true }
                         break
@@ -254,33 +310,22 @@ struct WorktreeProcessUsage {
                     guard !overflow, end > address else { failed = true; break }
                     address = end
                 }
-                let user = failed || redacted ? uid(pid) : nil
+                let user = failed ? identity?.uid ?? uid(pid) : nil
                 let watcher = isWatcher(name, arguments: name == "git" ? arguments(pid) : [])
                 lock.withLock {
                     // Observer names are diagnostic only. A renamed process cannot opt out.
                     if watcher { watchers.append(owner) }
                     for path in paths { record(path, owner: owner) }
-                    if failed || redacted {
-                        if let user {
-                            inaccessible += 1
-                            if user >= 501 && user != geteuid() { otherLogins.insert(user) }
-                            if user == geteuid() && (failed || !isSystemService(binary)) { unresolved.insert(pid) }
-                        } else { unresolved.insert(pid) }
-                    }
+                    // A redacted process cannot veto unrelated roots. Retain
+                    // every readable path and the scoped other-login warning.
+                    if failed || binary.isEmpty { inaccessible += 1 }
+                    if let user, user >= 501 && user != geteuid() { otherLogins.insert(user) }
                 }
             }
         }
-        guard !isCancelled(), !owners.isEmpty else { return nil }
+        guard !isCancelled() else { return nil }
         return Self(owners: owners, watchers: watchers, inaccessible: inaccessible,
-                    otherLogins: otherLogins.map { Login(uid: $0) }, ownInspectionFailed: unresolved.contains(where: stillRunning))
-    }
-
-    // Only protected Apple services can redact an individual system vnode.
-    // A name alone never exempts a process from inspection.
-    private static func isSystemService(_ path: String) -> Bool {
-        var st = stat()
-        return (path.hasPrefix("/System/Library/") || path.hasPrefix("/usr/libexec/"))
-            && lstat(path, &st) == 0 && st.st_uid == 0 && st.st_mode & S_IFMT == S_IFREG
+                    otherLogins: otherLogins.map { Login(uid: $0) }, ownInspectionFailed: false)
     }
 
     private static func processIDs() -> [pid_t]? {

@@ -103,13 +103,7 @@ enum CleanupFS {
 
         let changedSeconds: Int
         let changedNanos: Int
-        var digest: Data?
-
-        func matches(_ info: stat) -> Bool {
-            var observed = Identity(info)
-            observed.digest = digest
-            return self == observed
-        }
+        func matches(_ info: stat) -> Bool { self == Identity(info) }
 
         init(_ info: stat) {
             changedSeconds = info.st_mode & S_IFMT == S_IFREG ? info.st_ctimespec.tv_sec : 0
@@ -169,12 +163,7 @@ enum CleanupFS {
                     excluding(path + "/" + relative)
                     continue
                 }
-                var pin = Identity(entry)
-                if pin.type == S_IFREG {
-                    guard let bytes = content(fd, name, entry, ctx.isCancelled) else { return false }
-                    pin.digest = bytes
-                }
-                result[path + "/" + relative] = pin
+                result[path + "/" + relative] = Identity(entry)
                 if entry.st_mode & S_IFMT == S_IFDIR {
                     let child = openat(fd, name, directoryFlags)
                     guard child >= 0 else { return false }
@@ -275,7 +264,7 @@ enum CleanupFS {
                 problems.append(problem(root, tx("The folder is on another volume.", "La carpeta está en otro volumen.")))
                 continue
             }
-            guard outsideCheckout(fd, home: context.home), treeWithoutCheckout(fd, isCancelled: context.isCancelled) else {
+            guard outsideCheckout(fd, home: context.home), context.approvedEntries != nil || treeWithoutCheckout(fd, isCancelled: context.isCancelled) else {
                 problems.append(problem(root, protectedTree))
                 continue
             }
@@ -284,29 +273,30 @@ enum CleanupFS {
                 continue
             }
             if let reason = stopBeforeRemoval() { return problems + [reason] }
-            var inspectionFailed = false
-            var reportedDeletion = false
-            func begin() -> Bool {
-                guard !inspectionFailed else { return false }
-                guard let latest = context.busyPaths(for: path), Set(latest) == Set(busy),
-                      outsideCheckout(fd, home: context.home), verifyRoot(root) else {
-                    inspectionFailed = true
-                    return false
-                }
-                if !reportedDeletion {
-                    context.deletionProgress?(.phase(.deleting))
-                    reportedDeletion = true
-                }
-                return true
-            }
+            context.deletionProgress?(.phase(.deleting))
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
             if kept.contains(where: { contains($0, rootKey) }) { continue }
+            if let approved = context.approvedEntries {
+                let prefix = path + "/"
+                let exclusions = Set(kept.filter { contains(rootKey, $0) })
+                let parents = CleanupRules.PathIndex(Array(exclusions))
+                if let issue = unlinkContents(fd, device: device, isCancelled: context.isCancelled,
+                    skip: { !exclusions.isEmpty && exclusions.contains(pathKey(prefix + $0)) },
+                    retain: { !exclusions.isEmpty && parents.overlaps([prefix + $0]) },
+                    lookup: { relative in
+                    guard let pin = approved[prefix + relative], pin.device == device else { return nil }
+                    return (pin.inode, pin.type)
+                }, removed: { _, st in
+                    if st.st_nlink == 1 || st.st_mode & S_IFMT == S_IFDIR { record(Int64(st.st_blocks) * 512) }
+                }) { problems.append(problem(path, issue)) }
+                continue
+            }
             let walk = Removal(
                 approved: context.approvedEntries, device: device, home: context.home,
                 keep: kept.filter { contains(rootKey, $0) },
                 busy: scopedBusy, isCancelled: context.isCancelled, record: record
             )
-            if let issue = walk.empty(fd, path: path, begin: begin) { problems.append(issue) }
+            if let issue = walk.empty(fd, path: path) { problems.append(issue) }
         }
         return problems
     }
@@ -332,7 +322,7 @@ enum CleanupFS {
     }
 
     static func deletePinnedFolder(_ dir: WorktreeRegenerableDir, approved: Identity, ctx: CleanupContext,
-                                   cacheRoot: Bool = false, beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil,
+                                   beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil,
                                    recordDeletedBytes: ((Int64) -> Void)? = nil) -> String? {
         guard allowedPath(dir.path, home: ctx.home) == dir.path,
               let identity = dir.identity, let inventory = dir.pinnedInventory,
@@ -340,20 +330,110 @@ enum CleanupFS {
             return tx("Could not verify the folder.", "No se pudo verificar la carpeta.")
         }
         beforeDelete?(dir.path)
-        var started = false
+        guard let users = ctx.busyPaths(for: dir.path), !CacheSourceSupport.overlaps(dir.path, any: users),
+              WorktreeDirectoryID.read(dir.path) == identity, validate?() != false else {
+            return tx("The folder changed or is in use.", "La carpeta cambió o está en uso.")
+        }
         return WorktreeCleanupCore.deletePinnedTree(dir.path, identity: identity, inventory: inventory,
-                                                   isCancelled: ctx.isCancelled, beforeEachUnlink: { parent in
-            // The initial cache walk rejects unknown recovery folders. Once our
-            // own isolation holders exist, check the actual parent chain instead.
-            guard let users = ctx.busyPaths(for: dir.path), !CacheSourceSupport.overlaps(dir.path, any: users),
-                  WorktreeDirectoryID.read(dir.path) == identity,
-                  !cacheRoot || outsideCheckout(parent, home: ctx.home),
-                  (cacheRoot && started) || validate?() != false else {
-                throw WorktreeCleanupError(message: tx("The folder changed or is in use.", "La carpeta cambió o está en uso."))
+            isCancelled: ctx.isCancelled, willDelete: ctx.deletionProgress.map { progress in { progress(.phase(.deleting)) } },
+            recordDeletedBytes: recordDeletedBytes)
+    }
+
+    /// Open each directory relative to its pinned parent. Only the final stat and
+    /// unlink touch ordinary leaves. Never traverse a symlink or cross a device.
+    static func unlinkContents(_ root: Int32, device: dev_t, isCancelled: () -> Bool,
+                               skip: (String) -> Bool = { _ in false },
+                               retain: (String) -> Bool = { _ in false },
+                               lookup: (String) -> (inode: ino_t, type: mode_t)?,
+                               removed: (String, stat) -> Void) -> String? {
+        let changed = tx("An item changed. Remaining files were kept.", "Un elemento cambió. Se conservaron los archivos restantes.")
+        let user = geteuid()
+        let lock = NSLock()
+        typealias Child = (name: String, relative: String, inode: ino_t, type: mode_t)
+        func visit(_ fd: Int32, _ prefix: String, parallel: Bool) -> String? {
+            let listing = dup(fd)
+            guard listing >= 0 else { return changed }
+            guard let dir = fdopendir(listing) else { close(listing); return changed }
+            defer { closedir(dir) }
+            var children: [Child] = []
+            var marker: Child?
+            while true {
+                errno = 0
+                guard let item = readdir(dir) else {
+                    if errno != 0 { return changed }
+                    break
+                }
+                guard let name = withUnsafeBytes(of: item.pointee.d_name, {
+                    String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }) else { return changed }
+                if name == "." || name == ".." { continue }
+                let relative = prefix + name
+                if skip(relative) { continue }
+                guard let pin = lookup(relative), pin.inode == item.pointee.d_ino else { return changed }
+                let child = (name, relative, pin.inode, pin.type)
+                if name == ".git" { marker = child } else { children.append(child) }
             }
-            started = true
-        }, willDelete: ctx.deletionProgress.map { progress in { progress(.phase(.deleting)) } },
-           recordDeletedBytes: recordDeletedBytes)
+            func remove(_ child: Child, parallel: Bool) -> String? {
+                let (name, relative, inode, type) = child
+                guard !isCancelled() else { return cancelled }
+                var info = stat()
+                if type == S_IFDIR {
+                    let child = openat(fd, name, directoryFlags)
+                    guard child >= 0 else { return changed }
+                    defer { close(child) }
+                    guard fstat(child, &info) == 0, info.st_dev == device, info.st_ino == inode,
+                          info.st_uid == user else { return changed }
+                    if let issue = visit(child, relative + "/", parallel: parallel) { return issue }
+                    if retain(relative) { return nil }
+                }
+                if name == ".git" {
+                    // Leave the checkout registered if new files arrived during deletion.
+                    rewinddir(dir)
+                    while true {
+                        errno = 0
+                        guard let entry = readdir(dir) else {
+                            if errno != 0 { return changed }
+                            break
+                        }
+                        let leaf = withUnsafeBytes(of: entry.pointee.d_name) {
+                            String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                        }
+                        guard leaf == "." || leaf == ".." || leaf == ".git" else { return changed }
+                    }
+                }
+                guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == device,
+                      info.st_ino == inode, info.st_mode & S_IFMT == type, info.st_uid == user else { return changed }
+                guard unlinkat(fd, name, type == S_IFDIR ? AT_REMOVEDIR : 0) == 0 else {
+                    return problem(relative, String(cString: strerror(errno)))
+                }
+                lock.withLock { removed(relative, info) }
+                return nil
+            }
+            // Disjoint package directories can drain concurrently. Fan out only
+            // once per branch, and finish all workers before removing .git.
+            if !parallel, children.count >= 8, children.allSatisfy({ $0.type == S_IFDIR }) {
+                var next = 0, failure: String?
+                DispatchQueue.concurrentPerform(iterations: 4) { _ in
+                    while let child = lock.withLock({ () -> Child? in
+                        guard failure == nil, next < children.count else { return nil }
+                        defer { next += 1 }
+                        return children[next]
+                    }) {
+                        if let issue = remove(child, parallel: true) {
+                            lock.withLock { failure = failure ?? issue }
+                            break
+                        }
+                    }
+                }
+                if let failure { return failure }
+            } else {
+                for child in children {
+                    if let issue = remove(child, parallel: parallel) { return issue }
+                }
+            }
+            return marker.flatMap { remove($0, parallel: parallel) }
+        }
+        return visit(root, "", parallel: false)
     }
 
     /// A directory descriptor remains valid even after a rename out of the approved tree.
@@ -649,14 +729,7 @@ enum CleanupFS {
         let isCancelled: () -> Bool
         var record: ((Int64) -> Void)?
 
-        private func reclaimableBytes(at path: String, info: stat) -> Int64 {
-            let identity = Identity(info)
-            guard record != nil, info.st_nlink == 1, Identity.read(path) == identity else { return 0 }
-            let bytes = DiskEstimate.reclaimable(roots: [path], excluding: [], isCancelled: isCancelled)
-            return Identity.read(path) == identity ? bytes : 0
-        }
-
-        func empty(_ fd: Int32, path: String, begin: () -> Bool) -> String? {
+        func empty(_ fd: Int32, path: String) -> String? {
             guard outsideCheckout(fd, home: home) else { return problem(path, protectedTree) }
             let listingFD = openat(fd, ".", directoryFlags)
             guard listingFD >= 0 else { return problem(path, tx("Could not read the folder.", "No se pudo leer la carpeta.")) }
@@ -683,17 +756,15 @@ enum CleanupFS {
                 }
                 if name != ".", name != ".." { names.append(name) }
             }
-            let isolation = Isolation(fd, path)
             for name in names {
                 if isCancelled() { return cancelled }
-                let issue = remove(at: fd, name: name, path: path + "/" + name, isolation: isolation, begin: begin)
+                let issue = remove(at: fd, name: name, path: path + "/" + name)
                 if let issue { return issue }
             }
             return firstProblem
         }
 
-        func remove(at parent: Int32, name: String, path: String,
-                    isolation: Isolation? = nil, begin: () -> Bool = { true }) -> String? {
+        func remove(at parent: Int32, name: String, path: String) -> String? {
             if isCancelled() { return cancelled }
             guard pathKey(name) != ".git", !isRecoveryName(name), hasNoGitMarker(parent) else { return problem(path, protectedTree) }
             let key = pathKey(path)
@@ -707,16 +778,12 @@ enum CleanupFS {
             if (info.st_mode & S_IFMT) != S_IFDIR {
                 if keepDescendant { return nil }
                 guard outsideCheckout(parent, home: home) else { return problem(path, protectedTree) }
-                let bytes = reclaimableBytes(at: path, info: info)
+                let bytes = info.st_nlink == 1 ? Int64(info.st_blocks) * 512 : 0
                 guard !isCancelled(), CleanupFS.stillAtPath(parent, (path as NSString).deletingLastPathComponent),
                       entry(at: parent, name: name).map(Identity.init) == Identity(info) else {
                     return problem(path, tx("The item changed.", "El elemento cambió."))
                 }
-                guard begin() else { return problem(path, busyUnavailable) }
-                if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: info, isCancelled: isCancelled,
-                                              digest: approved?[path]?.digest, isolation: isolation) {
-                    return problem(path, issue)
-                }
+                guard unlinkat(parent, name, 0) == 0 else { return problem(path, String(cString: strerror(errno))) }
                 record?(bytes)
                 return nil
             }
@@ -728,17 +795,14 @@ enum CleanupFS {
             guard fstat(fd, &opened) == 0, sameEntry(info, opened) else {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
-            if let issue = empty(fd, path: path, begin: begin) { return issue }
+            if let issue = empty(fd, path: path) { return issue }
             if keepDescendant { return nil }
             if isCancelled() { return cancelled }
             guard outsideCheckout(fd, home: home), CleanupFS.stillAtPath(fd, path),
                   let current = entry(at: parent, name: name), Identity(opened) == Identity(current) else {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
-            guard begin() else { return problem(path, busyUnavailable) }
-            if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: current, isCancelled: isCancelled, isolation: isolation) {
-                return problem(path, issue)
-            }
+            guard unlinkat(parent, name, AT_REMOVEDIR) == 0 else { return problem(path, String(cString: strerror(errno))) }
             record?(Int64(current.st_blocks) * 512)
             return nil
         }
