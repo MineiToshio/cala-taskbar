@@ -116,6 +116,8 @@ struct WorktreeNode: Equatable {
     var cleanupClassification = false
 
     var omittedFiles = Set<String>()
+    // Ephemeral porcelain/index facts, consumed by the background size and loss pass.
+    var scanFiles: WorktreeCleanupCore.ScanFiles?
     var ignoredPaths = Set<Data>()
     var ignoredFiles: Int { ignoredPaths.count }
     var mayExceedSnapshotLimits: Bool {
@@ -388,7 +390,10 @@ enum WorktreeGit {
         if readOnly, let cwd, let root = trustedReadPath(cwd) {
             options += ["-c", "safe.directory=" + root]
         }
-        let phase = args.starts(with: ["worktree", "list"]) ? "git worktree list" : "git " + (args.first ?? "read")
+        // Filter overrides precede the subcommand. Count status under its own name even with LFS configured.
+        var command = args[...]
+        while command.first == "-c" { command = command.dropFirst(2) }
+        let phase = command.starts(with: ["worktree", "list"]) ? "git worktree list" : "git " + (command.first ?? "read")
         return CleanupTiming.measure(phase) {
             runProcess(executable, options + args, cwd: cwd, env: env, timeout: timeout, input: input,
                        files: files, inputFile: inputFile, cwdFD: cwdFD, isCancelled: cancelled)
@@ -751,6 +756,7 @@ enum WorktreeCleanupCore {
             node.verificationIssue = status.issue
             problem = problem ?? status.issue?.text
             node.filterReview = status.filterReview
+            node.scanFiles = status.files
             let admin = ctx.adminDir(for: e.path)
             node.adminPath = admin
             let activity = ctx.indexedAdmins == nil
@@ -836,7 +842,14 @@ enum WorktreeCleanupCore {
     /// Status code of tracked files git hides with skip-worktree or assume-unchanged.
     static let hiddenStatus = "S"
 
+    struct ScanFiles: Equatable {
+        var listed = Set<Data>()
+        var ignored = Set<Data>()
+        var directories = Set<Data>()
+    }
+
     private struct ClassificationStatus {
+        var files: ScanFiles?
         var issue: WorktreeVerificationIssue?
         var filterReview: WorktreeFilterReview?
     }
@@ -911,7 +924,7 @@ enum WorktreeCleanupCore {
             ls = WorktreeGit.readText(["ls-files", "-v", "-z"], cwd: wt, timeout: 300)
         }
         let st = WorktreeGit.readText(options + ["status", classificationOnly ? "--ignore-submodules=dirty" : "--ignore-submodules=none",
-                                                "--porcelain=v1", "-z", classificationOnly ? "--untracked-files=normal" : "--untracked-files=all",
+                                                "--porcelain=v1", "-z", "--untracked-files=all",
                                                 "--ignored=matching"], cwd: wt)
         if st.status != 0 || readWarning(st.err) != nil {
             status.issue = .init(git: .status, stderr: st.err)
@@ -972,7 +985,16 @@ enum WorktreeCleanupCore {
                 if lstat(full, &st) == 0 { recordActivity(st) }
             }
         }
+        if classificationOnly && ls.status == 0 && st.status == 0 && readWarning(st.err) == nil {
+            status.files = ScanFiles(listed: Set(ls.out.split(separator: "\0").map { Data($0.dropFirst(2).utf8) }))
+        }
         for (code, path) in parseStatusXY(st.out) {
+            if code == "!!" {
+                if path.hasSuffix("/") { status.files?.directories.insert(Data(path.dropLast().utf8)) }
+                else { status.files?.ignored.insert(Data(path.utf8)) }
+            } else if code == "??" {
+                status.files?.listed.insert(Data(path.utf8))
+            }
             var xy = code
             if classificationOnly, filtered.contains(path), xy.last == "M", !xy.contains("U") {
                 xy = String(xy.prefix(1)) + " "
@@ -1515,14 +1537,40 @@ enum WorktreeCleanupCore {
         }
     }
 
+    /// The window needs the exact names that would be lost, but never authorizes unlink
+    /// from a preview. Full Git reconciliation is repeated independently at confirmation.
+    static func previewDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool) {
+        guard let files = node.scanFiles else {
+            // Status failed or issued a warning. Preserve the previous manual review path.
+            pinForDeletion(&node, isCancelled: isCancelled)
+            return
+        }
+        node.scanFiles = nil
+        guard let id = node.identity, WorktreeDirectoryID.read(node.path) == id,
+              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled) else { return }
+        let inventory = CleanupTiming.measure("worktree inventory and size") {
+            readPinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled, preview: files)
+        }
+        guard let inventory, inventory.identity == id else { return }
+        if node.mayExceedSnapshotLimits || node.verificationProblem != nil || node.filterReview != nil {
+            guard let raw = try? rawTree(node, store: false) else { return }
+            node.omittedFiles = Set(raw.omitted.keys)
+        }
+        guard !isCancelled(), WorktreeDirectoryID.read(node.path) == id else { return }
+        node.ignoredPaths = inventory.previewLosses
+        node.adminInventory = metadata
+        node.pinnedInventory = inventory
+    }
+
     /// Called on scan workers only. Use the same raw-blob accounting as the snapshot
     /// for potentially oversized or unverified checkouts, including hidden edits.
-    static func pinForDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool = { false }) {
+    static func pinForDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool = { false },
+                               checkFile: FileCheck? = nil) {
         node.pinnedInventory = nil
         node.adminInventory = nil
         guard let identity = node.identity, WorktreeDirectoryID.read(node.path) == identity,
               let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled),
-              let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled),
+              let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled, checkFile: checkFile),
               let ignored = ignoredLosses(node.path) else { return }
         // An ignore rule proves exclusion from Git, never that the contents can be recreated.
         // Reconcile byte-for-byte so that normalization or a collapsed Git entry cannot hide a file.
@@ -1566,7 +1614,7 @@ enum WorktreeCleanupCore {
                        approvedLocked: Bool = false, approvedUnverified: Bool = false, approvedLoss: Bool = false,
                        checkAvailability: (() throws -> Void)? = nil, beforeDelete: (() throws -> Void)? = nil,
                        afterPublish: ((String) throws -> Void)? = nil, afterUnlink: ((String) -> Void)? = nil,
-                       warnings: ((String) -> Void)? = nil) -> String? {
+                       checkFile: FileCheck? = nil, warnings: ((String) -> Void)? = nil) -> String? {
         let name = node.name, p = node.path
         guard confirmed, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
         guard let busyDirs else { return name + ": could not check which folders are in use" }
@@ -1581,7 +1629,7 @@ enum WorktreeCleanupCore {
         }
         if let why = blocker(node.verdict) { return name + ": " + why }
         if let problem = node.verificationProblem, !approvedUnverified { return name + ": " + problem }
-        guard let approved = node.pinnedInventory else { return name + ": " + snapshotChanged.message }
+        guard let approved = node.pinnedInventory, !approved.isPreview else { return name + ": " + snapshotChanged.message }
         beforeRemoveHook?(p)
         let fresh = scan(repoRoot: repoRoot, busyDirs: approvedBusy ? [] : busyDirs, only: p, pinInventory: !node.cleanupClassification)
         if let error = fresh.error { return name + ": " + error }
@@ -1640,7 +1688,7 @@ enum WorktreeCleanupCore {
             let refs = try publish(saved, registration: registration, repo: fresh.repoRoot, staging: staging)
             try afterPublish?(saved.ref)
             var removed = 0, lost = 0
-            let error = deletePinnedTree(p, identity: expected, inventory: approved, linkedWorktree: true,
+            let error = deletePinnedTree(p, identity: expected, inventory: approved, linkedWorktree: true, checkFile: checkFile,
                 beforeFirstUnlink: {
                     guard ignoredLosses(p) == node.ignoredPaths,
                           covered(approved, by: saved.raw, ignored: node.ignoredPaths) else { throw snapshotChanged }
@@ -2258,21 +2306,49 @@ enum WorktreeCleanupCore {
         fileprivate let identity: WorktreeDirectoryID
         fileprivate let entries: [Data: Entry]
         let allocatedBytes: Int64
+        fileprivate var previewLosses = Set<Data>()
+        // One compact, lossless sequence per collapsed directory. The full pin must
+        // account for every byte name and version, irrespective of enumeration order.
+        fileprivate var aggregates: [Data: Data] = [:]
+        var aggregateCount: Int { aggregates.count }
+        var isPreview = false
+
+        func agrees(with full: Self) -> Bool {
+            if !isPreview { return self == full }
+            guard !full.isPreview, identity == full.identity, root == full.root,
+                  allocatedBytes == full.allocatedBytes, entries.allSatisfy({ full.entries[$0.key] == $0.value }) else { return false }
+            var count = entries.count
+            for records in aggregates.values {
+                var cursor = records.startIndex
+                while cursor < records.endIndex {
+                    guard let sep = records[cursor...].firstIndex(of: 0),
+                          let end = records[(sep + 1)...].firstIndex(of: 0),
+                          let entry = full.entries[Data(records[cursor..<sep])],
+                          entry.version.utf8.elementsEqual(records[(sep + 1)..<end]),
+                          entry.linkTarget == nil, entry.hardLinkHash == nil, !entry.isDirectory else { return false }
+                    cursor = end + 1
+                    count += 1
+                }
+            }
+            return count == full.entries.count
+        }
 
         var fileCount: Int { entries.values.lazy.filter { !$0.isDirectory }.count }
         var metadataCount: Int { entries.values.lazy.filter { $0.hasMetadata || $0.hardLinkHash != nil }.count }
         fileprivate var files: Set<Data> { Set(entries.compactMap { $0.value.isDirectory ? nil : $0.key }) }
     }
 
+    typealias FileCheck = (Data, Int32, Int64) -> Bool
+
     static func pinnedInventory(_ dir: String, linkedWorktree: Bool = false,
-                               isCancelled: () -> Bool = { false }) -> PinnedInventory? {
+                               isCancelled: () -> Bool = { false }, checkFile: FileCheck? = nil) -> PinnedInventory? {
         CleanupTiming.measure("inventory pinning") {
-            readPinnedInventory(dir, linkedWorktree: linkedWorktree, isCancelled: isCancelled)
+            readPinnedInventory(dir, linkedWorktree: linkedWorktree, isCancelled: isCancelled, checkFile: checkFile)
         }
     }
 
     private static func readPinnedInventory(_ dir: String, linkedWorktree: Bool,
-                                           isCancelled: () -> Bool) -> PinnedInventory? {
+                                           isCancelled: () -> Bool, preview: ScanFiles? = nil, checkFile: FileCheck? = nil) -> PinnedInventory? {
         guard !dir.split(separator: "/").contains(where: { CleanupFS.isRecoveryName(String($0)) }),
               let id = WorktreeDirectoryID.read(dir) else { return nil }
         let fd = verifiedRoot(dir, identity: id)
@@ -2282,7 +2358,25 @@ enum WorktreeCleanupCore {
         guard fstat(fd, &root) == 0, CleanupFS.stillAtPath(fd, dir) else { return nil }
         var entries: [Data: PinnedInventory.Entry] = [:]
         var allocated: Int64 = 0
-        func visit(_ parent: Int32, _ prefix: String, _ expected: stat) -> Bool {
+        var losses = Set<Data>(), aggregates: [Data: Data] = [:]
+        func visit(_ parent: Int32, _ prefix: String, _ expected: stat, aggregate: Data? = nil) -> Bool {
+            if let aggregate {
+                return bulkIgnored(parent, expected: expected, isCancelled: isCancelled) { name, st in
+                    let rel = prefix + name
+                    guard st.st_dev == id.device, name.lowercased() != ".git", !CleanupFS.isRecoveryName(name) else { return false }
+                    if st.st_mode & S_IFMT == S_IFREG && st.st_nlink == 1 {
+                        let key = Data(rel.utf8)
+                        guard losses.insert(key).inserted else { return false }
+                        allocated += Int64(st.st_blocks) * 512
+                        aggregates[aggregate, default: Data()].append(key)
+                        aggregates[aggregate]!.append(0)
+                        aggregates[aggregate]!.append(contentsOf: entryVersion(st).utf8)
+                        aggregates[aggregate]!.append(0)
+                        return true
+                    }
+                    return inspect(parent, name, rel, aggregate)
+                }
+            }
             let listing = dup(parent)
             guard listing >= 0 else { return false }
             guard let directory = fdopendir(listing) else { close(listing); return false }
@@ -2297,62 +2391,136 @@ enum WorktreeCleanupCore {
                     String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
                 }) else { return false }
                 if name == "." || name == ".." { continue }
-                let rel = prefix + name
-                var st = stat()
-                guard !CleanupFS.isRecoveryName(name),
-                      fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0, st.st_dev == id.device,
-                      !isArchivesDirectory(dir + "/" + rel),
-                      name.lowercased() != ".git" || (linkedWorktree && rel == ".git" && st.st_mode & S_IFMT == S_IFREG)
-                else { return false }
-                let birth = st.st_birthtimespec
-                var entry = PinnedInventory.Entry(version: fileVersion(st) + ":\(birth.tv_sec).\(birth.tv_nsec)")
-                switch st.st_mode & S_IFMT {
-                case S_IFDIR:
-                    let child = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
-                    guard child >= 0 else { return false }
-                    defer { close(child) }
-                    var opened = stat()
-                    guard fstat(child, &opened) == 0, sameMovedEntry(st, opened),
-                          visit(child, rel + "/", st) else { return false }
-                    entry.isDirectory = true
-                case S_IFLNK:
-                    guard let target = readLink(at: parent, name: name) else { return false }
-                    entry.linkTarget = target
-                case S_IFREG:
-                    allocated += Int64(st.st_blocks) * 512
-                    if st.st_nlink > 1 {
-                        guard let hash = hardLinkHash(parent, name, st) else { return false }
-                        entry.hardLinkHash = hash
-                    }
-                    if linkedWorktree && rel != ".git" {
-                        let file = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-                        guard file >= 0 else { return false }
-                        defer { close(file) }
-                        var opened = stat()
-                        guard fstat(file, &opened) == 0, sameMovedEntry(st, opened) else { return false }
-                        let count = flistxattr(file, nil, 0, 0)
-                        guard count >= 0 else { return false }
-                        if count > 0 {
-                            // macOS stamps even brand-new files with its own provenance flag.
-                            var names = [CChar](repeating: 0, count: count)
-                            guard flistxattr(file, &names, count, 0) == count else { return false }
-                            entry.hasMetadata = names != Array("com.apple.provenance".utf8CString)
-                        }
-                    }
-                default: return false
-                }
-                var current = stat()
-                guard fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
-                      sameMovedEntry(current, st), fileVersion(current) == fileVersion(st),
-                      entries.updateValue(entry, forKey: Data(rel.utf8)) == nil else { return false }
+                guard inspect(parent, name, prefix + name, nil) else { return false }
             }
             return false
+        }
+        func inspect(_ parent: Int32, _ name: String, _ rel: String, _ aggregate: Data?) -> Bool {
+            var st = stat()
+            guard !CleanupFS.isRecoveryName(name),
+                  fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0, st.st_dev == id.device,
+                  !isArchivesDirectory(dir + "/" + rel),
+                  name.lowercased() != ".git" || (linkedWorktree && rel == ".git" && st.st_mode & S_IFMT == S_IFREG)
+            else { return false }
+            let key = Data(rel.utf8)
+            var entry = PinnedInventory.Entry(version: entryVersion(st))
+            var group = aggregate
+            if let preview {
+                if st.st_mode & S_IFMT == S_IFDIR {
+                    if preview.directories.contains(key) { group = key }
+                } else if group != nil || preview.ignored.contains(key) {
+                    guard losses.insert(key).inserted else { return false }
+                } else if rel != ".git" && !preview.listed.contains(key) {
+                    return false
+                }
+            }
+            switch st.st_mode & S_IFMT {
+            case S_IFDIR:
+                let child = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+                guard child >= 0 else { return false }
+                defer { close(child) }
+                var opened = stat()
+                guard fstat(child, &opened) == 0, sameMovedEntry(st, opened),
+                      visit(child, rel + "/", st, aggregate: group) else { return false }
+                entry.isDirectory = true
+            case S_IFLNK:
+                guard let target = readLink(at: parent, name: name) else { return false }
+                entry.linkTarget = target
+            case S_IFREG:
+                allocated += Int64(st.st_blocks) * 512
+                if st.st_nlink > 1 {
+                    guard let hash = hardLinkHash(parent, name, st) else { return false }
+                    entry.hardLinkHash = hash
+                }
+                if linkedWorktree && rel != ".git" {
+                    let file = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                    guard file >= 0 else { return false }
+                    defer { close(file) }
+                    var opened = stat()
+                    guard fstat(file, &opened) == 0, sameMovedEntry(st, opened),
+                          checkFile?(key, file, opened.st_size) != false else { return false }
+                    let count = flistxattr(file, nil, 0, 0)
+                    guard count >= 0 else { return false }
+                    if count > 0 {
+                        // macOS stamps even brand-new files with its own provenance flag.
+                        var names = [CChar](repeating: 0, count: count)
+                        guard flistxattr(file, &names, count, 0) == count else { return false }
+                        entry.hasMetadata = names != Array("com.apple.provenance".utf8CString)
+                    }
+                }
+            default: return false
+            }
+            var current = stat()
+            guard fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  sameMovedEntry(current, st), fileVersion(current) == fileVersion(st),
+                  entries.updateValue(entry, forKey: key) == nil else { return false }
+            return true
         }
         guard visit(fd, "", root), !isCancelled(), CleanupFS.stillAtPath(fd, dir),
               WorktreeDirectoryID.read(dir) == id else { return nil }
         let m = root.st_mtimespec
         let version = "\(id.device):\(id.inode):\(id.birthSeconds):\(id.birthNanoseconds):\(root.st_mode):\(root.st_size):\(m.tv_sec).\(m.tv_nsec)"
-        return PinnedInventory(root: version, identity: id, entries: entries, allocatedBytes: allocated)
+        guard preview?.ignored.isSubset(of: losses) != false else { return nil }
+        return PinnedInventory(root: version, identity: id, entries: entries, allocatedBytes: allocated,
+                               previewLosses: losses, aggregates: aggregates, isPreview: preview != nil)
+    }
+
+    private static func entryVersion(_ st: stat) -> String {
+        let birth = st.st_birthtimespec
+        return fileVersion(st) + ":\(birth.tv_sec).\(birth.tv_nsec)"
+    }
+
+    // Read metadata in directory batches. Only directories, links and exceptional
+    // entries require individual descriptor checks. Never open a regular file here.
+    private static func bulkIgnored(_ fd: Int32, expected: stat, isCancelled: () -> Bool,
+                                    accept: (String, stat) -> Bool) -> Bool {
+        var attrs = attrlist()
+        attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrs.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE)
+        attrs.commonattr |= attrgroup_t(ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME)
+        attrs.commonattr |= attrgroup_t(ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID)
+        attrs.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
+        let capacity = 32 * 1024
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 8)
+        defer { buffer.deallocate() }
+        while !isCancelled() {
+            let count = getattrlistbulk(fd, &attrs, buffer.baseAddress, capacity, 0)
+            if count == 0 {
+                var current = stat()
+                return fstat(fd, &current) == 0 && fileVersion(current) == fileVersion(expected)
+            }
+            guard count > 0 else { return false }
+            var start = 0
+            for _ in 0..<count {
+                guard start <= capacity - 4 else { return false }
+                let length = Int(buffer.loadUnaligned(fromByteOffset: start, as: UInt32.self))
+                guard length >= 100, length <= capacity - start else { return false }
+                // Darwin packs requested fields in attribute bit order, aligned to four bytes.
+                let result = buffer.loadUnaligned(fromByteOffset: start + 4, as: attribute_set_t.self)
+                guard result.commonattr == attrs.commonattr else { return false }
+                let ref = buffer.loadUnaligned(fromByteOffset: start + 24, as: attrreference_t.self)
+                let first = 24 + Int(ref.attr_dataoffset), last = first + Int(ref.attr_length) - 1
+                guard first >= 100, last > first, last < length, buffer[start + last] == 0,
+                      let name = String(bytes: buffer[(start + first)..<(start + last)], encoding: .utf8),
+                      name != ".", name != "..", !name.utf8.contains(0), !name.contains("/") else { return false }
+                var st = stat()
+                st.st_dev = buffer.loadUnaligned(fromByteOffset: start + 32, as: dev_t.self)
+                st.st_birthtimespec = buffer.loadUnaligned(fromByteOffset: start + 40, as: timespec.self)
+                st.st_mtimespec = buffer.loadUnaligned(fromByteOffset: start + 56, as: timespec.self)
+                st.st_ctimespec = buffer.loadUnaligned(fromByteOffset: start + 72, as: timespec.self)
+                st.st_mode = buffer.loadUnaligned(fromByteOffset: start + 88, as: mode_t.self)
+                st.st_ino = buffer.loadUnaligned(fromByteOffset: start + 92, as: ino_t.self)
+                if st.st_mode & S_IFMT == S_IFREG {
+                    guard result.fileattr == attrs.fileattr, first >= 120 else { return false }
+                    st.st_nlink = nlink_t(clamping: buffer.loadUnaligned(fromByteOffset: start + 100, as: UInt32.self))
+                    st.st_blocks = buffer.loadUnaligned(fromByteOffset: start + 104, as: Int64.self) / 512
+                    st.st_size = buffer.loadUnaligned(fromByteOffset: start + 112, as: off_t.self)
+                }
+                guard accept(name, st) else { return false }
+                start += length
+            }
+        }
+        return false
     }
 
     private static func hardLinkHash(_ parent: Int32, _ name: String, _ st: stat) -> String? {
@@ -2785,12 +2953,12 @@ enum WorktreeCleanupCore {
     /// Leave the Git marker until last so a failed pass can still be inspected as a checkout.
     static func deletePinnedTree(_ path: String, identity: WorktreeDirectoryID, inventory: PinnedInventory,
                                  linkedWorktree: Bool = false, isCancelled: () -> Bool = { false },
-                                 beforeEntry: ((String) -> Void)? = nil,
+                                 checkFile: FileCheck? = nil, beforeEntry: ((String) -> Void)? = nil,
                                  beforeFirstUnlink: (() throws -> Void)? = nil,
                                  didUnlink: ((String, Data) -> Void)? = nil) -> String? {
         let changed = tx("The folder changed. Scan again.", "La carpeta cambió. Vuelve a analizar.")
         guard CacheSourceSupport.absolutePath(path) == path,
-              pinnedInventory(path, linkedWorktree: linkedWorktree, isCancelled: isCancelled) == inventory,
+              pinnedInventory(path, linkedWorktree: linkedWorktree, isCancelled: isCancelled, checkFile: checkFile) == inventory,
               WorktreeDirectoryID.read(path) == identity else { return changed }
         let parts = path.split(separator: "/").map(String.init)
         guard let name = parts.last else { return changed }
