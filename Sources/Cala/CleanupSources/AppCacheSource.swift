@@ -87,6 +87,16 @@ struct AppCacheSource: CleanupSource {
         return CacheSourceSupport.checkUsage([row], ctx).first
     }
 
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
+        rows.compactMap { row in
+            guard let category = BrowserCacheCategory(rowID: row.id),
+                  let browser = CleanupBrowserCache.all.first(where: { row.id.hasPrefix($0.rowID + ":") }) else { return nil }
+            let profile = String(row.id.dropFirst(browser.rowID.count + category.rawValue.count + 2))
+            guard browser.profiles(home: ctx.home).contains(profile) else { return nil }
+            return discover(browser, profile: profile, ctx, categories: [category]).first
+        }
+    }
+
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
         row.estimate ?? CacheSourceSupport.measure(row, ctx)
     }

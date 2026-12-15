@@ -84,6 +84,8 @@ struct AgentHistorySource: CleanupSource {
         return [store.claude, store.codex].compactMap { $0 }
     }
 
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] { discover(ctx) }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         let store = HistoryStore(ctx)
         let items = store.discover()
@@ -161,16 +163,15 @@ struct AgentHistorySource: CleanupSource {
                   fresh.row == item else { skipped += 1; continue }
             switch fresh.row.operation {
             case let .removeItems(paths):
-                let issues = CleanupFS.removeItems(paths, context: actionContext)
-                if issues.isEmpty {
-                    freed += fresh.row.estimate?.bytes ?? 0
-                } else {
+                let issues = CleanupFS.removeItems(paths, context: actionContext, recordDeletedBytes: { freed += $0 })
+                if !issues.isEmpty {
                     failed += 1
                     problems += issues
                 }
             case let .commands(commands):
                 // Repeat after the database and transcript checks, immediately before launching the CLI.
                 guard !codexIsRunning(ctx) else { codexSkipped += 1; continue }
+                if !commands.isEmpty { ctx.deletionProgress?(.phase(.deleting)) }
                 guard let command = commands.first, store.run(command) != nil else {
                     failed += 1
                     problems.append(tx("Codex could not delete the conversation.", "Codex no pudo borrar la conversación."))
@@ -194,7 +195,8 @@ struct AgentHistorySource: CleanupSource {
             problems.append(tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped))
         }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed,
-                     skippedItems: skipped + failed + codexSkipped, codexSkippedItems: codexSkipped)
+                     skippedItems: skipped + failed + codexSkipped, codexSkippedItems: codexSkipped,
+                     deletionWasBlocked: failed == 0 && skipped + codexSkipped > 0)
     }
 }
 

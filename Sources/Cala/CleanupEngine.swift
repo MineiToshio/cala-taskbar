@@ -384,25 +384,32 @@ final class CleanupEngine {
     }
 
     func performMeasured(_ rows: [CleanupRow], _ ctx: CleanupContext,
-                         browsers: BrowserCleanupHandling? = nil) -> [Execution] {
-        execute(rows, ctx, measureOutcome: true, browsers: browsers)
+                         browsers: BrowserCleanupHandling? = nil,
+                         shouldStart: ((CleanupRow) -> Bool)? = nil,
+                         progress: ((CleanupDeletionUpdate) -> Void)? = nil,
+                         didFinish: ((Execution) -> Void)? = nil,
+                         didChangeDiscovery: ((UUID, UUID) -> Void)? = nil) -> [Execution] {
+        execute(rows, ctx, measureOutcome: true, browsers: browsers, shouldStart: shouldStart,
+                progress: progress, didFinish: didFinish, didChangeDiscovery: didChangeDiscovery)
     }
 
     private func execute(_ rows: [CleanupRow], _ ctx: CleanupContext, measureOutcome: Bool,
-                         browsers: BrowserCleanupHandling? = nil) -> [Execution] {
+                         browsers: BrowserCleanupHandling? = nil,
+                         shouldStart: ((CleanupRow) -> Bool)? = nil,
+                         progress: ((CleanupDeletionUpdate) -> Void)? = nil,
+                         didFinish: ((Execution) -> Void)? = nil,
+                         didChangeDiscovery: ((UUID, UUID) -> Void)? = nil) -> [Execution] {
         performLock.lock()
-        let approvedPass = cache.startGeneration(clearMeasurements: true).previous
+        let pass = cache.startGeneration(clearMeasurements: true)
+        let approvedPass = pass.previous
         defer {
             browsers?.reopen()
-            cache.invalidate()
+            let finished = cache.startGeneration(clearMeasurements: true)
+            if finished.previous == pass.current { didChangeDiscovery?(approvedPass, finished.current) }
             performLock.unlock()
         }
         var refreshedProjects: [DiscoveredProject]?
-        return rows.enumerated().sorted {
-            let left = Self.executionOrder($0.element)
-            let right = Self.executionOrder($1.element)
-            return left == right ? $0.offset < $1.offset : left < right
-        }.map { _, row in
+        func performRow(_ row: CleanupRow, refreshedProjects: inout [DiscoveredProject]?) -> Execution {
             func skipped(_ problem: String) -> Execution {
                 .init(result: .init(rowID: row.id, done: false, problems: [problem]))
             }
@@ -426,6 +433,7 @@ final class CleanupEngine {
                 return skipped(tx("The Xcode archives were kept.", "Se conservaron los archivos de Xcode."))
             }
             var context = self.context(for: row, in: ctx)
+            context.deletionProgress = progress
             if row.source == .projects {
                 if refreshedProjects == nil { refreshedProjects = ctx.refreshProjects() }
                 let projects = refreshedProjects ?? []
@@ -462,6 +470,20 @@ final class CleanupEngine {
             }
             return execution
         }
+
+        let ordered = rows.enumerated().sorted {
+            let left = Self.executionOrder($0.element)
+            let right = Self.executionOrder($1.element)
+            return left == right ? $0.offset < $1.offset : left < right
+        }
+        var results: [Execution] = []
+        for (_, row) in ordered {
+            guard shouldStart?(row) != false else { break }
+            let execution = performRow(row, refreshedProjects: &refreshedProjects)
+            results.append(execution)
+            didFinish?(execution)
+        }
+        return results
     }
 
     private func context(for row: CleanupRow, in ctx: CleanupContext) -> CleanupContext {
@@ -469,6 +491,61 @@ final class CleanupEngine {
         var seen = Set(ctx.claimed)
         for path in row.discovery?.claimed ?? [] where seen.insert(path).inserted { context.claimed.append(path) }
         return context
+    }
+
+    static func refreshGroup(for row: CleanupRow) -> String {
+        let group: String
+        switch row.source {
+        case .projects: group = row.revealPath ?? row.id
+        case .browsers: group = row.requiresClosedApps.first ?? row.id
+        case .docker, .agentHistory, .xcode: group = ""
+        default: group = row.id
+        }
+        return row.source.rawValue + ":" + group
+    }
+
+    /// Recheck existing candidates in the affected groups. The caller merges them by ID.
+    func recheckAfterRemoval(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
+        guard !rows.isEmpty, !ctx.isCancelled() else { return [] }
+        let pass = cache.beginPass()
+        let usage = ctx.liveUsage?()
+        let groups = Dictionary(grouping: rows, by: Self.refreshGroup)
+        var refreshed: [CleanupRow] = []
+        for group in groups.values {
+            guard let first = group.first, let source = source(for: first.source),
+                  !ctx.isCancelled(), cache.isCurrent(pass) else { continue }
+            var context = self.context(for: first, in: ctx)
+            context.now = Date()
+            context.deferChecks = true
+            context.isCancelled = { ctx.isCancelled() || !self.cache.isCurrent(pass) }
+            let candidates = source.rediscover(group, context)
+            let indexed = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for old in group {
+                guard !context.isCancelled(), let candidate = indexed[old.id],
+                      old.discovery.map({ $0.generation == pass && $0.home == context.home }) ?? true else { continue }
+                var row = source.prepareForMeasurement(candidate, context)
+                row.discovery = old.discovery
+                if row.estimate == nil {
+                    row.estimate = self.measure(row, context, during: pass, refresh: true)
+                }
+                if row.estimate != nil { row = source.prepareMeasured(row, context) }
+                row.isMeasuring = false
+                row.canonicalSelectionRoots = row.source == .agentHistory
+                    ? (row.canonicalSelectionRoots ?? old.canonicalSelectionRoots)
+                    : CleanupRules.operationRoots(row).map(WorktreeCleanupCore.realPath)
+                if let usage, !usage.ownInspectionFailed {
+                    let roots = row.canonicalSelectionRoots ?? []
+                    row.reviewActiveUser(roots.lazy.compactMap { usage.owner(in: $0) }.first)
+                    row.reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
+                } else if ctx.liveUsage != nil {
+                    row.usageInspectionFailed = true
+                    row.autoMarkable = false
+                    row.warning = row.warning ?? tx("File use could not be checked.", "No se pudo comprobar el uso de los archivos.")
+                }
+                refreshed.append(row)
+            }
+        }
+        return !ctx.isCancelled() && cache.isCurrent(pass) ? refreshed : []
     }
 
     private static func executionOrder(_ row: CleanupRow) -> (Int, Int) {

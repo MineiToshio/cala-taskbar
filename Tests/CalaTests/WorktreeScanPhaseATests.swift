@@ -79,7 +79,7 @@ final class WorktreeScanPhaseATests: XCTestCase {
         }
 
         let start = ProcessInfo.processInfo.systemUptime
-        let snapshot = try XCTUnwrap(WorktreeProcessUsage.capture())
+        let snapshot = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [getpid(), child.processIdentifier]))
         let elapsed = ProcessInfo.processInfo.systemUptime - start
         print(String(format: "worktree process snapshot %.3f s", elapsed))
         // The scan now includes all vnode-backed VM regions, even with closed FDs.

@@ -11,6 +11,8 @@ struct DockerCleanupSource: CleanupSource {
 
     var socketListener: (String) -> String? = WorktreeProcessUsage.listenerExecutable
 
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] { discover(ctx) }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               let session = CleanupDeveloperToolSession(ctx) else { return [] }
@@ -48,10 +50,14 @@ struct DockerCleanupSource: CleanupSource {
         guard !eligible.isEmpty, let identity = row.identities[socket] else { return result }
         for batch in Self.batches(eligible) {
             guard localListener(socket, home: ctx.home),
-                  CleanupFS.Identity.read(socket) == identity else { return result }
+                  CleanupFS.Identity.read(socket) == identity else {
+                result.deletionWasBlocked = true
+                return result
+            }
             var action = batch[0]
             // Only combine targets from this row's identical, non-forced rm commands.
             action.arguments += batch.dropFirst().compactMap { $0.arguments.last }
+            ctx.deletionProgress?(.phase(.deleting))
             let output = session.run(action)
             guard session.succeeded(output) else {
                 result.problems = [session.problem(output, tool: "Docker")]
@@ -62,7 +68,10 @@ struct DockerCleanupSource: CleanupSource {
         result.freedBytes = 0
         result.done = eligible.count == approved.count
         if result.done { result.problems = [] }
-        else { result.skippedItems = approved.count - eligible.count }
+        else {
+            result.deletionWasBlocked = true
+            result.skippedItems = approved.count - eligible.count
+        }
         return result
     }
 

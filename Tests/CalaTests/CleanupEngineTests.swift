@@ -118,6 +118,24 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertEqual(result.freed, 512)
     }
 
+    func testCancellationBetweenRowsDoesNotInterruptTheActiveSource() {
+        let rows = [row(.projects, "first"), row(.projects, "second")]
+        let items = rows.map { CleanupDeletionRun.Item(id: $0.id, name: $0.title, path: nil) }
+        let run = CleanupDeletionRun(items: items, logger: { _ in })
+        let source = StubSource(id: .projects, act: { row, context in
+            XCTAssertEqual(row.id, rows[0].id)
+            run.requestCancel()
+            XCTAssertFalse(context.isCancelled())
+            return .init(rowID: row.id, done: true, freedBytes: 42)
+        })
+        let results = CleanupEngine(sources: [source]).performMeasured(rows, context(),
+            shouldStart: { row in run.begin(items.first { $0.id == row.id }!) },
+            progress: run.report, didFinish: { run.finish(deleted: $0.result.done, bytes: $0.freed, reason: nil) })
+        XCTAssertEqual(results.map(\.result.rowID), [rows[0].id])
+        XCTAssertEqual(run.snapshot().state(for: items[0]), .deleted(42))
+        XCTAssertEqual(run.snapshot().state(for: items[1]), .pending)
+    }
+
     func testEmptyContentsMeasuresOnlySuccessfulUnlinksAndKeepsExternalHardLinks() throws {
         let root = try directory("cache")
         let removed = try write("cache/removed")

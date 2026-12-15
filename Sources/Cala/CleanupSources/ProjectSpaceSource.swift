@@ -5,6 +5,13 @@ struct ProjectSpaceSource: CleanupSource {
     let id: CleanupSourceID = .projects
     var beforeDelete: ((String) -> Void)? = nil
 
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
+        let roots = Set(rows.compactMap(\.revealPath))
+        var scoped = ctx
+        scoped.scopedProjects = ctx.projects.filter { roots.contains($0.repoRoot) }
+        return discover(scoped)
+    }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard !ctx.projects.isEmpty, !ctx.isCancelled() else { return [] }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
@@ -145,7 +152,6 @@ struct ProjectSpaceSource: CleanupSource {
                 problems.append(path + ": " + tx("The folder is in use or could not be verified.", "La carpeta está en uso o no se pudo verificar."))
                 continue
             }
-            let bytes = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
             var started = false
             if let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete, validate: {
                 guard let permission = markers.projectPermission,
@@ -157,9 +163,9 @@ struct ProjectSpaceSource: CleanupSource {
                     started = true
                 }
                 return true
-            }) {
+            }, recordDeletedBytes: { freedBytes += $0 }) {
                 problems.append(path + ": " + problem)
-            } else { freedBytes += bytes }
+            }
         }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems,
                      freedBytes: freedBytes, skippedItems: problems.count)

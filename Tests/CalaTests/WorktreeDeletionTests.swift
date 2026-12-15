@@ -100,13 +100,12 @@ final class WorktreeDeletionTests: XCTestCase {
             let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
             let node = try WTCases.node(sb, wt)
             var published = false
-            let child = Process()
-            defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+            let busy = WTSandbox.usage(at: wt)
+            let usage = { published ? busy : WTSandbox.idleUsage }
             let issue = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [],
                 checkAvailability: {
-                    if change == "usage" {
-                        let snapshot = try XCTUnwrap(WorktreeProcessUsage.capture())
-                        if snapshot.owner(in: wt) != nil { throw WorktreeCleanupError(message: "busy") }
+                    if change == "usage", usage().owner(in: wt) != nil {
+                        throw WorktreeCleanupError(message: "busy")
                     }
                 }, afterPublish: { _ in
                     switch change {
@@ -116,11 +115,7 @@ final class WorktreeDeletionTests: XCTestCase {
                         let id = try sb.git(["commit-tree", "HEAD^{tree}", "-m", "new head"])
                         try sb.git(["update-ref", "refs/heads/topic", id])
                     case "registration": try sb.write("gitdir", sb.base + "/other/.git\n", in: admin)
-                    default:
-                        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-                        child.arguments = ["60"]
-                        child.currentDirectoryURL = URL(fileURLWithPath: wt)
-                        try child.run()
+                    default: break
                     }
                     published = true
                 })

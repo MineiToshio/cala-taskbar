@@ -110,7 +110,7 @@ final class PermanentDeletionTests: XCTestCase {
                 XCTAssertNil(row.confirmedInventory(isCancelled: { false }))
             }
             XCTAssertEqual(WTCases.text(wt + "/" + rel), "CAAAA")
-            let usage = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true))
+            let usage = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [getpid()]))
             XCTAssertTrue(usage.users(in: wt).contains { $0.pid == getpid() })
         }
     }
@@ -164,13 +164,39 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertTrue(wtExists(wt + "/.git"))
     }
 
+    func testWorktreeProgressCountsFilesFromTheApprovedInventory() throws {
+        let (sb, wt) = try fixture()
+        try sb.write("nested/extra.txt", "saved", in: wt)
+        let total = try sb.git(["ls-files", "--cached", "--others", "--exclude-standard", "-z"], in: wt)
+            .split(separator: "\0").count + 1 // Git's worktree marker is also a file.
+        let checkoutBytes = DiskEstimate.reclaimable(roots: [wt])
+        var deletedBytes: Int64 = 0
+        var phases: [CleanupDeletionPhase] = []
+        var counts: [CleanupDeletionRun.Files] = []
+        let issue = Core.remove(try WTCases.node(sb, wt), repoRoot: sb.repo, confirmed: true, busyDirs: [],
+                                progress: { update in
+            switch update {
+            case let .phase(phase): phases.append(phase)
+            case let .filesDeleted(deleted, total): counts.append(.init(deleted: deleted, total: total))
+            }
+        }, recordDeletedBytes: { deletedBytes += $0 })
+        XCTAssertNil(issue)
+        XCTAssertGreaterThanOrEqual(deletedBytes, checkoutBytes)
+        XCTAssertGreaterThan(deletedBytes, 0)
+        XCTAssertFalse(wtExists(wt))
+        XCTAssertTrue(phases.contains(.backingUp))
+        XCTAssertTrue(phases.contains(.verifying))
+        XCTAssertEqual(phases.last, .deleting)
+        XCTAssertEqual(counts, (0...total).map { .init(deleted: $0, total: total) })
+    }
+
     func testPruneRetainsOnlyIndex() throws {
         let (sb, wt) = try fixture()
         try sb.write("stage", "only in index", in: wt)
         try sb.git(["add", "stage"], in: wt)
         try fm.removeItem(atPath: wt)
         let entry = try XCTUnwrap(Core.scan(repoRoot: sb.repo, busyDirs: [], readOnly: true).prunable.first)
-        let result = Core.prune([entry], repoRoot: sb.repo)
+        let result = Core.prune([entry], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         XCTAssertFalse(result.values.compactMap { $0 }.isEmpty)
         XCTAssertTrue(wtExists(entry.adminDir + "/index"))
     }
@@ -219,6 +245,7 @@ final class PermanentDeletionTests: XCTestCase {
         let projects = [DiscoveredProject(repoRoot: sb.repo, origins: [.userFolders])]
         var ctx = f.context(projects: projects)
         ctx.loadConfiguredProjects = { projects }
+        ctx.scanUsage = CleanupLookup { WTSandbox.idleUsage }
         var first: TimeInterval?
         let start = ProcessInfo.processInfo.systemUptime
         _ = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
@@ -370,7 +397,10 @@ final class PermanentDeletionTests: XCTestCase {
         defer { process.terminate() }
         usleep(300_000)
         let node = try WTCases.node(sb, wt)
-        let busy = try XCTUnwrap(Cleanup.busyPaths(for: wt))
+        let busy = try XCTUnwrap(Cleanup.busyPaths(for: wt, includeSelf: false, processUsage: {
+            WorktreeProcessUsage.capture(includeSelf: $0, pids: [process.processIdentifier])
+        }))
+        XCTAssertEqual(busy, [wt])
         let issue = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: busy, approvedLoss: true)
         XCTAssertNotNil(issue, "deleted a worktree whose executable is running")
     }

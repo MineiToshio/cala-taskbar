@@ -49,6 +49,10 @@ func wtRun(_ executable: String, _ arguments: [String], cwd: String? = nil) -> (
 }
 
 final class WTSandbox {
+    static var idleUsage: WorktreeProcessUsage {
+        .init(owners: [:], watchers: [], inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+    }
+
     static var live: [WTSandbox] = []
     static var savedEnv: [(String, String?)] = []
     let base: String
@@ -470,7 +474,7 @@ enum WTCases {
         let fakeLocked = WorktreePrunable(path: lk, reason: "fake", adminDir: sb.repo + "/.git/worktrees/lk", onUnmountedVolume: false)
         expect(wtExists(fakeLive.adminDir) && wtExists(fakeLocked.adminDir), "fixture: admin dirs exist")
 
-        let outcomes = WorktreeCleanupCore.prune([px, py, fakeLive, fakeLocked], repoRoot: sb.repo)
+        let outcomes = WorktreeCleanupCore.prune([px, py, fakeLive, fakeLocked], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         let ox = outcome(outcomes, px)
         expect(ox != nil, "x should have an outcome, got \(outcomes)")
         if let inner = ox { expect(inner == nil, "x should be pruned cleanly, got \(String(describing: inner))") }

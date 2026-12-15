@@ -5,6 +5,8 @@ struct XcodeSource: CleanupSource {
     let id: CleanupSourceID = .xcode
     private let xcodeBundleID = "com.apple.dt.Xcode"
 
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] { discover(ctx) }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         let derived = WorktreeCleanupCore.realPath(ctx.home) + "/Library/Developer/Xcode/DerivedData"
         guard !ctx.isCancelled(), CacheSourceSupport.isRealDirectory(derived), ctx.sameVolumeAsHome(derived) else { return [] }

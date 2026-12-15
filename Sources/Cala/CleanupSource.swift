@@ -181,6 +181,24 @@ struct RunningAppInfo: Hashable {
 }
 
 /// Supplies the home, tools, and state used to discover, measure, and revalidate offers.
+enum CleanupDeletionPhase: String {
+    case checking, backingUp, verifying, deleting
+
+    var title: String {
+        switch self {
+        case .checking: return tx("Checking that files aren’t in use…", "Comprobando que no esté en uso…")
+        case .backingUp: return tx("Saving a backup…", "Guardando copia de seguridad…")
+        case .verifying: return tx("Verifying the backup…", "Verificando la copia…")
+        case .deleting: return tx("Deleting files…", "Borrando archivos…")
+        }
+    }
+}
+
+enum CleanupDeletionUpdate {
+    case phase(CleanupDeletionPhase)
+    case filesDeleted(Int, total: Int)
+}
+
 struct CleanupContext {
     let home: String
     let environment: LoginEnvironment
@@ -204,7 +222,8 @@ struct CleanupContext {
     }
     var refreshProjects: () -> [DiscoveredProject]
     private let loadProjects: () -> [DiscoveredProject]
-    var projects: [DiscoveredProject] { loadProjects() }
+    var scopedProjects: [DiscoveredProject]?
+    var projects: [DiscoveredProject] { scopedProjects ?? loadProjects() }
     var deferChecks = false
     var deferToolValidation = false
     var loadConfiguredProjects: () -> [DiscoveredProject] = { [] }
@@ -214,6 +233,7 @@ struct CleanupContext {
     var now: Date
     var isCancelled: () -> Bool
     var approvedEntries: [String: CleanupFS.Identity]?
+    var deletionProgress: ((CleanupDeletionUpdate) -> Void)?
     let sameVolumeAsHome: (String) -> Bool
     /// Paths already offered by earlier sources in the discovery order.
     var claimed: [String] = []
@@ -253,6 +273,8 @@ struct CleanupRunResult: Equatable {
     var freedBytes: Int64? = nil
     var skippedItems: Int? = nil
     var codexSkippedItems: Int = 0
+    /// A fresh safety check kept some targets, even if others in the row were deleted.
+    var deletionWasBlocked = false
 }
 
 /// Discovers, measures, and executes cleanup offers for one source.
@@ -265,6 +287,9 @@ protocol CleanupSource {
 
     /// Discovers offers off the main thread without deleting or downloading anything.
     func discover(_ ctx: CleanupContext) -> [CleanupRow]
+
+    /// Recheck the given rows in a single affected group after deletion.
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow]
 
     /// Finish classification on the measurement queue before exposing a candidate.
     func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow
@@ -280,6 +305,13 @@ protocol CleanupSource {
 }
 
 extension CleanupSource {
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
+        rows.map { old in
+            var row = old
+            row.estimate = nil
+            return row
+        }
+    }
     func discoveryRoots(_ ctx: CleanupContext) -> [String]? { nil }
     func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow { row }
     func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow { row }

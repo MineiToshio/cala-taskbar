@@ -147,23 +147,18 @@ final class CleanupBundleTests: XCTestCase {
     func testNewUserAfterSecondDirectoryChild() throws {
         let (sb, wt) = try fixture()
         for i in 1...14 { try sb.write("drafts/item-\(i)", "notes \(i)", in: wt) }
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        child.arguments = ["30"]
-        child.currentDirectoryURL = URL(fileURLWithPath: wt)
-        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let busy = WTSandbox.usage(at: wt)
         var started = false, seen = false, count = 0, later = 0
+        let usage = { started ? busy : WTSandbox.idleUsage }
         let result = Core.remove(try WTCases.node(sb, wt), repoRoot: sb.repo, confirmed: true, busyDirs: [],
             checkAvailability: {
-                if started {
-                    seen = WorktreeProcessUsage.capture()?.users(in: wt).contains { $0.pid == child.processIdentifier } == true
-                    if seen { throw WorktreeCleanupError(message: "busy") }
-                }
+                seen = usage().owner(in: wt) != nil
+                if seen { throw WorktreeCleanupError(message: "busy") }
             }, afterUnlink: { path in
                 if started { later += 1; return }
                 if path.hasPrefix(wt + "/drafts/") {
                     count += 1
-                    if count == 2 { do { try child.run(); started = true } catch { XCTFail("\(error)") } }
+                    if count == 2 { started = true }
                 }
             })
         XCTAssertNotNil(result)
@@ -182,11 +177,7 @@ final class CleanupBundleTests: XCTestCase {
             try sb.commit("layout")
             for name in ["a","b","c","d"] { try sb.write(name, "draft " + name, in: root) }
             var ctx = f.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
-            let child = Process()
-            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-            child.arguments = ["30"]
-            child.currentDirectoryURL = URL(fileURLWithPath: root)
-            defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+            let busy = WTSandbox.usage(at: root)
             var started = false
             ctx.isCancelled = {
                 if !started, let entries = try? self.fm.contentsOfDirectory(atPath: root),
@@ -196,7 +187,6 @@ final class CleanupBundleTests: XCTestCase {
                     started = true
                     do {
                         if project { try sb.git(["add", "-f"] + entries.filter { $0.count == 1 }.map { "node_modules/" + $0 }) }
-                        else { try child.run() }
                     } catch { XCTFail("\(error)") }
                 }
                 return false
@@ -207,7 +197,7 @@ final class CleanupBundleTests: XCTestCase {
                 XCTAssertFalse(source.perform(row, ctx).done)
                 XCTAssertEqual(try sb.git(["ls-files", "node_modules"]).split(separator: "\n").count, 3)
             } else {
-                ctx.liveUsage = { WorktreeProcessUsage.capture() }
+                ctx.liveUsage = { started ? busy : WTSandbox.idleUsage }
                 ctx.approvedEntries = try XCTUnwrap(CleanupFS.cacheInventory(root, ctx) { _, _ in true })
                 XCTAssertFalse(CleanupFS.emptyContents(roots: [root], keep: [], context: ctx).isEmpty)
             }

@@ -219,21 +219,13 @@ final class DeletionRecheckTests: XCTestCase {
 
     func testNewProcessDuringDeletionStopsTheRest() throws {
         let (sb, wt) = try fixture()
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        child.currentDirectoryURL = URL(fileURLWithPath: wt)
-        child.arguments = ["30"]
-        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let busy = WTSandbox.usage(at: wt)
         var count = 0, found = false
+        let usage = { count == 0 ? WTSandbox.idleUsage : busy }
         let issue = Core.remove(try WTCases.node(sb, wt), repoRoot: sb.repo, confirmed: true, busyDirs: [], checkAvailability: {
-            if count > 0 {
-                found = WorktreeProcessUsage.capture()?.users(in: wt).contains { $0.pid == child.processIdentifier } == true
-                if found { throw WorktreeCleanupError(message: "busy") }
-            }
-        }, afterUnlink: { _ in
-            count += 1
-            if count == 1 { do { try child.run() } catch { XCTFail("\(error)") } }
-        })
+            found = usage().owner(in: wt) != nil
+            if found { throw WorktreeCleanupError(message: "busy") }
+        }, afterUnlink: { _ in count += 1 })
         XCTAssertNotNil(issue)
         XCTAssertTrue(found)
         XCTAssertEqual(count, 1)
@@ -263,7 +255,8 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertEqual(output.fileHandleForReading.readData(ofLength: 1), Data([66]))
         let f = try CleanupShardFixture()
         defer { try? f.remove() }
-        let ctx = f.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        var ctx = f.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        ctx.scanUsage = CleanupLookup { WorktreeProcessUsage.capture(pids: [child.processIdentifier]) }
         let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
             logURL: URL(fileURLWithPath: sb.base + "/log"), readOnly: true, liveProcesses: true)
         let preview = try XCTUnwrap(scan.rows.first)

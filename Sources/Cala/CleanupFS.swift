@@ -285,12 +285,17 @@ enum CleanupFS {
             }
             if let reason = stopBeforeRemoval() { return problems + [reason] }
             var inspectionFailed = false
+            var reportedDeletion = false
             func begin() -> Bool {
                 guard !inspectionFailed else { return false }
                 guard let latest = context.busyPaths(for: path), Set(latest) == Set(busy),
                       outsideCheckout(fd, home: context.home), verifyRoot(root) else {
                     inspectionFailed = true
                     return false
+                }
+                if !reportedDeletion {
+                    context.deletionProgress?(.phase(.deleting))
+                    reportedDeletion = true
                 }
                 return true
             }
@@ -307,7 +312,8 @@ enum CleanupFS {
     }
 
     /// Removes explicitly named entries. If process inspection fails, nothing is removed.
-    static func removeItems(_ paths: [String], context: CleanupContext) -> [String] {
+    static func removeItems(_ paths: [String], context: CleanupContext,
+                            recordDeletedBytes: ((Int64) -> Void)? = nil) -> [String] {
         // Preflight every member before deleting the first transcript or companion.
         let issues = changeItems(paths, context: context) { parent, name, path, _ in
             guard let info = entry(at: parent, name: name),
@@ -318,14 +324,16 @@ enum CleanupFS {
         }
         guard issues.isEmpty else { return issues }
         return changeItems(paths, context: context) { parent, name, path, device in
-            Removal(approved: context.approvedEntries, device: device, home: context.home,
-                    keep: [], busy: [], isCancelled: context.isCancelled)
+            context.deletionProgress?(.phase(.deleting))
+            return Removal(approved: context.approvedEntries, device: device, home: context.home,
+                    keep: [], busy: [], isCancelled: context.isCancelled, record: recordDeletedBytes)
                 .remove(at: parent, name: name, path: path)
         }
     }
 
     static func deletePinnedFolder(_ dir: WorktreeRegenerableDir, approved: Identity, ctx: CleanupContext,
-                                   cacheRoot: Bool = false, beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil) -> String? {
+                                   cacheRoot: Bool = false, beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil,
+                                   recordDeletedBytes: ((Int64) -> Void)? = nil) -> String? {
         guard allowedPath(dir.path, home: ctx.home) == dir.path,
               let identity = dir.identity, let inventory = dir.pinnedInventory,
               Identity.read(dir.path) == approved, approved.device == homeDevice(ctx.home) else {
@@ -344,7 +352,8 @@ enum CleanupFS {
                 throw WorktreeCleanupError(message: tx("The folder changed or is in use.", "La carpeta cambió o está en uso."))
             }
             started = true
-        })
+        }, willDelete: ctx.deletionProgress.map { progress in { progress(.phase(.deleting)) } },
+           recordDeletedBytes: recordDeletedBytes)
     }
 
     /// A directory descriptor remains valid even after a rename out of the approved tree.

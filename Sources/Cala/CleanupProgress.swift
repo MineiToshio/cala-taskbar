@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 
 /// Count completed sources, then give partial credit for their measured rows.
@@ -136,6 +137,396 @@ struct CleanupSkeleton: View {
             if !reduceMotion {
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { pulse = true }
             }
+        }
+    }
+}
+
+struct CleanupDeletionBreakdown: Equatable {
+    struct Estimate: Equatable {
+        var bytes: Int64 = 0
+        var incomplete = false
+
+        var text: String {
+            let size = diskBytes(bytes)
+            if !incomplete { return size }
+            if bytes > 0 { return tx("At least \(size)", "Al menos \(size)") }
+            return tx("Size unavailable", "Tamaño no disponible")
+        }
+
+        mutating func add(_ estimated: Int64?) {
+            incomplete = incomplete || estimated == nil
+            bytes = Self.sum(bytes, estimated ?? 0)
+        }
+
+        static func sum(_ a: Int64, _ b: Int64) -> Int64 {
+            let (value, overflow) = a.addingReportingOverflow(b)
+            return overflow ? Int64.max : value
+        }
+    }
+
+    var selected: Estimate
+    var deleted: Int64
+    var retained = Estimate()
+    var pending = Estimate()
+}
+
+/// The deletion worker records every transition. The sheet samples the latest state.
+final class CleanupDeletionRun: @unchecked Sendable {
+    struct Item: Identifiable {
+        let id: String
+        let name: String
+        let path: String?
+        var estimatedBytes: Int64? = nil
+    }
+
+    struct Files: Equatable {
+        let deleted: Int
+        let total: Int
+    }
+
+    enum State: Equatable {
+        case pending
+        case running(CleanupDeletionPhase, Files?)
+        case deleted(Int64)
+        case kept(String)
+        case failed(String)
+    }
+
+    struct Completion {
+        let result: CleanupResult
+        let removedWorktrees: Set<String>
+        let processedOfferIDs: [String]
+        var discovery: (previous: UUID, current: UUID)? = nil
+    }
+
+    struct Snapshot {
+        let items: [Item]
+        let selectedEstimate: CleanupDeletionBreakdown.Estimate
+        var states: [String: State] = [:]
+        var deletedBytes: [String: Int64] = [:]
+        var current: Item?
+        var deleted = 0
+        var kept = 0
+        var failed = 0
+        var freed: Int64 = 0
+        var elapsed = 0
+        var cancellationRequested = false
+        var completion: Completion?
+        var count: Int { deleted + kept + failed }
+        var pending: Int { items.count - count - (current == nil ? 0 : 1) }
+
+        func state(for item: Item) -> State { states[item.id] ?? .pending }
+
+        func remainingEstimate(for item: Item) -> Int64? {
+            item.estimatedBytes.map { max(0, $0 - (deletedBytes[item.id] ?? 0)) }
+        }
+
+        var breakdown: CleanupDeletionBreakdown {
+            var totals = CleanupDeletionBreakdown(selected: selectedEstimate, deleted: freed)
+            for item in items {
+                switch state(for: item) {
+                case .kept, .failed: totals.retained.add(remainingEstimate(for: item))
+                case .pending, .running: totals.pending.add(remainingEstimate(for: item))
+                case .deleted: break
+                }
+            }
+            return totals
+        }
+    }
+
+    private struct Active {
+        let item: Item
+        let started: TimeInterval
+        var phases: [(CleanupDeletionPhase, TimeInterval)] = [(.checking, 0)]
+        var files: Files?
+        var phase: CleanupDeletionPhase { phases.last?.0 ?? .checking }
+    }
+
+    private let lock = NSLock()
+    private let clock: () -> TimeInterval
+    private let logger: (String) -> Void
+    private let started: TimeInterval
+    private var latest: Snapshot
+    private var active: Active?
+    private var revision = 0
+
+    init(items: [Item], selection: CleanupSummary? = nil, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         logger: @escaping (String) -> Void = log) {
+        self.clock = clock
+        self.logger = logger
+        started = clock()
+        var estimate = CleanupDeletionBreakdown.Estimate()
+        if let selection {
+            estimate.bytes = CleanupDeletionBreakdown.Estimate.sum(selection.freed, selection.estimatedFreed)
+            estimate.incomplete = selection.incomplete || selection.isProvisional
+        } else {
+            for item in items { estimate.add(item.estimatedBytes) }
+        }
+        latest = Snapshot(items: items, selectedEstimate: estimate)
+    }
+
+    func requestCancel() {
+        lock.withLock {
+            guard !latest.cancellationRequested, latest.completion == nil else { return }
+            latest.cancellationRequested = true
+            revision += 1
+        }
+    }
+
+    /// Only call between items. The cancellation flag never reaches the deletion routines.
+    func begin(_ item: Item) -> Bool {
+        lock.withLock {
+            guard !latest.cancellationRequested, latest.completion == nil, active == nil,
+                  latest.state(for: item) == .pending else { return false }
+            active = Active(item: item, started: clock())
+            latest.current = item
+            latest.states[item.id] = .running(.checking, nil)
+            revision += 1
+            return true
+        }
+    }
+
+    func report(_ update: CleanupDeletionUpdate) {
+        lock.withLock {
+            guard let item = active?.item else { return }
+            switch update {
+            case let .phase(phase):
+                guard let current = active, current.phase != phase else { return }
+                active?.phases.append((phase, clock() - current.started))
+            case let .filesDeleted(deleted, total):
+                active?.files = Files(deleted: deleted, total: total)
+            }
+            if let active { latest.states[item.id] = .running(active.phase, active.files) }
+            revision += 1
+        }
+    }
+
+    func finish(deleted: Bool, bytes: Int64, reason: String?, kept: Bool? = nil) {
+        let line: String? = lock.withLock {
+            guard let active else { return nil }
+            let state: State
+            let logResult: String
+            let bytes = max(0, bytes)
+            if deleted {
+                state = .deleted(bytes)
+                latest.deleted += 1
+                logResult = "deleted bytes=\(bytes)"
+            } else if kept ?? (active.phase == .checking) {
+                state = .kept(reason ?? tx("The item changed or could not be checked.", "El elemento cambió o no se pudo comprobar."))
+                latest.kept += 1
+                logResult = "kept reason=safety check"
+            } else {
+                state = .failed(reason ?? tx("Cala could not complete the operation.", "Cala no pudo completar la operación."))
+                latest.failed += 1
+                switch active.phase {
+                case .checking: logResult = "failed reason=preparation"
+                case .backingUp: logResult = "failed reason=backup creation"
+                case .verifying: logResult = "failed reason=backup verification"
+                case .deleting: logResult = "failed reason=file or tool operation"
+                }
+            }
+            latest.states[active.item.id] = state
+            latest.deletedBytes[active.item.id] = bytes
+            latest.freed = CleanupDeletionBreakdown.Estimate.sum(latest.freed, bytes)
+            latest.current = nil
+            self.active = nil
+            revision += 1
+            return Self.logLine(item: active.item, start: active.started,
+                                phases: active.phases, result: logResult, elapsed: clock() - active.started)
+        }
+        if let line { logger(line) }
+    }
+
+    func complete(_ completion: Completion) {
+        lock.withLock {
+            latest.elapsed = Int(max(0, clock() - started))
+            latest.completion = completion
+            revision += 1
+        }
+    }
+
+    func snapshot() -> Snapshot {
+        lock.withLock { snapshotLocked() }
+    }
+
+    private func snapshotLocked() -> Snapshot {
+        var snapshot = latest
+        if snapshot.completion == nil { snapshot.elapsed = Int(max(0, clock() - started)) }
+        return snapshot
+    }
+
+    func observe(_ receive: @escaping (Snapshot) -> Void) {
+        sample(after: .now(), previous: nil, receive)
+    }
+
+    private func sample(after deadline: DispatchTime, previous: (revision: Int, elapsed: Int)?,
+                        _ receive: @escaping (Snapshot) -> Void) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline) {
+            let (snapshot, revision) = self.lock.withLock { (self.snapshotLocked(), self.revision) }
+            let current = (revision, snapshot.elapsed)
+            guard previous?.revision != revision || previous?.elapsed != snapshot.elapsed else {
+                self.sample(after: .now() + .milliseconds(100), previous: current, receive)
+                return
+            }
+            DispatchQueue.main.async {
+                receive(snapshot)
+                // Schedule from delivery so a busy main queue cannot accumulate a burst of updates.
+                if snapshot.completion == nil {
+                    self.sample(after: .now() + .milliseconds(100), previous: current, receive)
+                }
+            }
+        }
+    }
+
+    private static func logLine(item: Item, start: TimeInterval, phases: [(CleanupDeletionPhase, TimeInterval)],
+                                result: String, elapsed: TimeInterval) -> String {
+        // Filesystem and tool errors can include arbitrary paths. Log the operation that stopped instead.
+        let rawName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pathLike = rawName.hasPrefix("/") || rawName.hasPrefix("~/") || rawName.contains("file://")
+            || rawName.contains(" /") || rawName.contains(" ~/") || rawName.contains("\\")
+        let name = pathLike ? "<path>" : Redactor.clean(rawName).components(separatedBy: .controlCharacters).joined(separator: " ")
+        let hash = item.path.map {
+            SHA256.hash(data: Data($0.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        } ?? "-"
+        let timeline = phases.map { phase, offset in "\(phase.rawValue)@\(String(format: "%.3f", offset))s" }
+        return "cleanup item=\(String(name.prefix(160)).debugDescription) path=\(hash) start_uptime=\(String(format: "%.3f", start))"
+            + " phases=\(timeline.joined(separator: ",")) result=\(result) elapsed=\(String(format: "%.3f", elapsed))s"
+    }
+}
+
+final class CleanupDeletionObservation: ObservableObject {
+    @Published var value: CleanupDeletionRun.Snapshot?
+}
+
+struct CleanupDeletionView: View {
+    @ObservedObject var observation: CleanupDeletionObservation
+    let cancel: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        if let progress = observation.value {
+            content(progress)
+        } else {
+            ProgressView(tx("Freeing up space…", "Liberando espacio…"))
+                .padding(22)
+                .frame(width: 560)
+                .interactiveDismissDisabled()
+        }
+    }
+
+    private func content(_ progress: CleanupDeletionRun.Snapshot) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let completion = progress.completion {
+                Text(progress.cancellationRequested && progress.pending > 0
+                     ? tx("Cleanup canceled", "Limpieza cancelada") : completion.result.title)
+                    .font(.title2.weight(.semibold))
+                Text(tx("Deleted: \(progress.deleted) · Kept: \(progress.kept) · Failed: \(progress.failed) · Pending: \(progress.pending)",
+                        "Borrados: \(progress.deleted) · Conservados: \(progress.kept) · Fallidos: \(progress.failed) · Pendientes: \(progress.pending)"))
+                    .font(.callout.monospacedDigit())
+            } else {
+                Text(tx("Freeing up space…", "Liberando espacio…")).font(.headline)
+                if let current = progress.current, case let .running(phase, files) = progress.state(for: current) {
+                    Text(current.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                    Text(phase.title).font(.callout)
+                    if let files, files.total > 0 {
+                        ProgressView(value: Double(files.deleted), total: Double(files.total)) {
+                            Text(tx("\(files.deleted) of \(files.total) files deleted",
+                                    "\(files.deleted) de \(files.total) archivos borrados"))
+                                .font(.caption.monospacedDigit())
+                        }
+                    }
+                }
+                ProgressView(value: Double(progress.count), total: Double(max(1, progress.items.count))) {
+                    Text(tx("\(progress.count) of \(progress.items.count) done",
+                            "\(progress.count) de \(progress.items.count) listos"))
+                        .font(.caption.monospacedDigit())
+                }
+            }
+            if let result = progress.completion?.result, let breakdown = result.breakdown {
+                let selected = breakdown.selected.text, deleted = diskBytes(breakdown.deleted), kept = breakdown.retained.text
+                let gained = result.measured ? diskBytes(result.freed) : tx("Unavailable", "No disponible")
+                Text(tx("Selected (estimated) \(selected) · Deleted \(deleted) · Kept \(kept) · Free space gained \(gained)",
+                        "Seleccionado (estimado) \(selected) · Borrado \(deleted) · Conservado \(kept) · Espacio libre ganado \(gained)"))
+                    .font(.callout.monospacedDigit())
+                if progress.pending > 0 {
+                    Text(tx("Pending (estimated): \(breakdown.pending.text)", "Pendiente (estimado): \(breakdown.pending.text)"))
+                        .font(.caption)
+                }
+                Text(tx("Free space is measured on disk. Other apps may have written files during cleanup.",
+                        "El espacio libre se mide en el disco. Otras apps pueden haber escrito archivos durante la limpieza."))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                metrics(progress)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(progress.items) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.name).font(.callout.weight(.medium))
+                            Text(stateText(progress.state(for: item), remaining: progress.remainingEstimate(for: item)))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    if let notes = progress.completion?.result.notes, !notes.isEmpty {
+                        DisclosureGroup(tx("Cleanup details", "Detalles de la limpieza")) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(notes.indices, id: \.self) { index in
+                                    Text(notes[index]).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }.font(.callout)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 220)
+            HStack {
+                if progress.completion == nil, progress.cancellationRequested {
+                    Text(tx("Stopping after the current item finishes…", "Se detendrá cuando termine el elemento actual…"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if progress.completion != nil {
+                    Button(CleanupWindowText.done, action: dismiss).keyboardShortcut(.defaultAction)
+                } else {
+                    Button(CleanupWindowText.cancel, action: cancel)
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(progress.cancellationRequested)
+                }
+            }
+        }
+        .progressViewStyle(.linear)
+        .padding(22)
+        .frame(width: 560)
+        .interactiveDismissDisabled(progress.completion == nil)
+    }
+
+    private func metrics(_ progress: CleanupDeletionRun.Snapshot) -> some View {
+        let size = diskBytes(progress.freed)
+        let duration = Duration.seconds(progress.elapsed).formatted(.time(pattern: .hourMinuteSecond))
+        return HStack {
+            Text(progress.completion?.result.freedText ?? tx("Freed so far: \(size)", "Liberado hasta ahora: \(size)"))
+            Spacer()
+            Text(tx("Elapsed: \(duration)", "Tiempo transcurrido: \(duration)"))
+        }
+        .font(.callout.monospacedDigit())
+    }
+
+    private func stateText(_ state: CleanupDeletionRun.State, remaining: Int64?) -> String {
+        switch state {
+        case .pending: return tx("Pending", "Pendiente")
+        case .running: return tx("In progress", "En curso")
+        case let .deleted(bytes):
+            let size = diskBytes(bytes)
+            return tx("Deleted · \(size) freed", "Borrado · \(size) liberados")
+        case let .kept(reason):
+            let size = CleanupDeletionBreakdown.Estimate(bytes: remaining ?? 0, incomplete: remaining == nil).text
+            return tx("Kept · \(size) (estimated) · \(reason)", "Conservado · \(size) (estimado) · \(reason)")
+        case let .failed(reason):
+            let size = CleanupDeletionBreakdown.Estimate(bytes: remaining ?? 0, incomplete: remaining == nil).text
+            return tx("Failed · \(size) kept (estimated) · \(reason)", "Falló · \(size) conservados (estimado) · \(reason)")
         }
     }
 }

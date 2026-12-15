@@ -47,6 +47,15 @@ func wtRun(_ executable: String, _ arguments: [String], cwd: String? = nil) -> (
 }
 
 final class WTSandbox {
+    static var idleUsage: WorktreeProcessUsage {
+        .init(owners: [:], watchers: [], inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+    }
+
+    static func usage(at path: String) -> WorktreeProcessUsage {
+        .init(owners: [WorktreeCleanupCore.realPath(path): [.init(pid: 42, name: "Test editor")]],
+              watchers: [], inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+    }
+
     static var live: [WTSandbox] = []
     static var savedEnv: [(String, String?)] = []
     let base: String
@@ -482,7 +491,7 @@ enum WTCases {
         let fakeLocked = WorktreePrunable(path: lk, reason: "fake", adminDir: sb.repo + "/.git/worktrees/lk", onUnmountedVolume: false)
         expect(wtExists(fakeLive.adminDir) && wtExists(fakeLocked.adminDir), "fixture: admin dirs exist")
 
-        let outcomes = WorktreeCleanupCore.prune([px, py, fakeLive, fakeLocked], repoRoot: sb.repo)
+        let outcomes = WorktreeCleanupCore.prune([px, py, fakeLive, fakeLocked], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         let ox = outcome(outcomes, px)
         expect(ox != nil, "x should have an outcome, got \(outcomes)")
         if let inner = ox { expect(inner == nil, "x should be pruned cleanly, got \(String(describing: inner))") }
@@ -777,7 +786,16 @@ extension WTCases {
             expect(false, "prunable entry missing"); return
         }
         expect(entry.orphanCommits == 1, "one commit on no branch, got \(entry.orphanCommits)")
-        let result = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo)
+        let busy = WorktreeProcessUsage(owners: [entry.adminDir: [.init(pid: 42, name: "Git")]], watchers: [],
+                                        inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+        let unknown = WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 1,
+                                           otherLogins: [], ownInspectionFailed: true)
+        for usage in [busy, unknown, nil] as [WorktreeProcessUsage?] {
+            let refused = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo, processUsage: { usage })
+            expect(refused[entry.path] != .some(nil), "Pruning must stop when the Git record is in use or use is unknown.")
+            expect(wtExists(entry.adminDir), "The Git record must still exist.")
+        }
+        let result = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         expect(result[entry.path] == .some(nil), "pruned, got \(result)")
         let ref = "refs/cala-backups/orphan/gone-" + String(head.prefix(8))
         let target = wtRun("/usr/bin/git", ["rev-parse", "--verify", "-q", ref], cwd: sb.repo)
@@ -842,7 +860,7 @@ extension WTCases {
         // Once its folder is gone, cleaning the entry keeps the reflog-only commit in a cala-backups ref first.
         try FileManager.default.removeItem(atPath: l)
         guard let entry = scan(sb).prunable.first(where: { $0.path.hasSuffix("/lost") }) else { expect(false, "entry missing"); return }
-        expect(WorktreeCleanupCore.prune([entry], repoRoot: sb.repo)[entry.path] == .some(nil), "pruned")
+        expect(WorktreeCleanupCore.prune([entry], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })[entry.path] == .some(nil), "pruned")
         let ref = "refs/cala-backups/reflog/lost-" + String(lost.prefix(8))
         let target = wtRun("/usr/bin/git", ["rev-parse", "--verify", "-q", ref], cwd: sb.repo)
         expect(target.out.trimmingCharacters(in: .whitespacesAndNewlines) == lost, "\(ref) keeps the reflog commit, got \(target.out)")
@@ -856,7 +874,7 @@ extension WTCases {
         try FileManager.default.removeItem(atPath: holder)
         guard let entry = scan(sb).prunable.first(where: { $0.path.hasSuffix("/disk/w") }) else { expect(false, "missing"); return }
         expect(entry.onUnmountedVolume, "parent folder missing: treated as unmounted")
-        let result = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo)
+        let result = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         expect(result[entry.path] != .some(nil), "not pruned, got \(result)")
         expect(wtExists(entry.adminDir), "admin folder kept")
     }
@@ -1605,13 +1623,13 @@ extension WTCases {
         expect(!result.prunable.contains { $0.path.hasSuffix("/mine") }, "another lock is not offered for cleaning")
         expect(wtRun("/usr/bin/git", ["worktree", "add", "-q", sb.base + "/again", "gone-branch"], cwd: sb.repo).status != 0,
                "the branch is reserved while the entry exists")
-        let pruned = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo)
+        let pruned = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         expect(pruned[entry.path] == .some(nil), "cleaned, got \(pruned)")
         expect(listEntry(sb, wt).isEmpty, "git forgot the entry")
         try sb.git(["worktree", "add", "-q", sb.base + "/again", "gone-branch"])
         var fake = WorktreePrunable(path: wtReal(sb.base) + "/mine", reason: "in the Trash", adminDir: "", onUnmountedVolume: false)
         fake.trashLocked = true
-        let refused = WorktreeCleanupCore.prune([fake], repoRoot: sb.repo)
+        let refused = WorktreeCleanupCore.prune([fake], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         expect(refused[fake.path] != .some(nil), "a lock with another reason is never lifted, got \(refused)")
         expect(listEntry(sb, other).contains("locked my disk"), "that lock stays")
     }
@@ -1757,7 +1775,7 @@ extension WTCases {
         expect(listEntry(sb, wt).contains("locked"), "a plain folder at the path keeps the lock")
         expect(result.prunable.contains { $0.path.hasSuffix("/back") && $0.trashLocked }, "still listed as in the Trash")
         expect(!result.roots.contains { $0.path.hasSuffix("/back") }, "and not as a copy")
-        let refused = WorktreeCleanupCore.prune(result.prunable.filter { $0.path.hasSuffix("/back") }, repoRoot: sb.repo)
+        let refused = WorktreeCleanupCore.prune(result.prunable.filter { $0.path.hasSuffix("/back") }, repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         expect(refused.values.allSatisfy { $0 != nil }, "nor cleaned while something is at its path, got \(refused)")
 
         try FileManager.default.removeItem(atPath: wt)
@@ -2782,7 +2800,7 @@ extension WorktreeCleanupCoreTests {
         XCTAssertTrue(WTCases.calaRefs(sb).isEmpty)
         try FileManager.default.removeItem(atPath: wt)
         let prunable = try XCTUnwrap(WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: []).prunable.first)
-        _ = WorktreeCleanupCore.prune([prunable], repoRoot: sb.repo)
+        _ = WorktreeCleanupCore.prune([prunable], repoRoot: sb.repo, processUsage: { WTSandbox.idleUsage })
         XCTAssertTrue(wtExists(admin))
     }
 }

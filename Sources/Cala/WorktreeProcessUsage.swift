@@ -167,12 +167,15 @@ struct WorktreeProcessUsage {
         return found
     }
 
-    static func capture(includeSelf: Bool = false, isCancelled: () -> Bool = { false }) -> Self? {
-        CleanupTiming.measure("worktree processes") { inspect(includeSelf: includeSelf, isCancelled: isCancelled) }
+    /// A caller inspecting a known group can supply its PIDs. Cleanup safety checks use the full process list.
+    static func capture(includeSelf: Bool = false, pids: [pid_t]? = nil, isCancelled: () -> Bool = { false }) -> Self? {
+        CleanupTiming.measure("worktree processes") {
+            guard let pids = pids ?? processIDs(), !pids.isEmpty else { return nil }
+            return inspect(pids, includeSelf: includeSelf, isCancelled: isCancelled)
+        }
     }
 
-    private static func inspect(includeSelf: Bool, isCancelled: () -> Bool) -> Self? {
-        guard let pids = processIDs() else { return nil }
+    private static func inspect(_ pids: [pid_t], includeSelf: Bool, isCancelled: () -> Bool) -> Self? {
         var owners: [String: Set<Owner>] = [:], watchers: [Owner] = []
         var inaccessible = 0
         func record(_ path: String, owner: Owner) {

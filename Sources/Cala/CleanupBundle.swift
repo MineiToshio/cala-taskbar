@@ -156,7 +156,7 @@ struct CleanupBundle: Equatable {
     }
 
     static func save(repo: String, refs: [String: String], support: URL, excluding roots: [String],
-                     verificationEnvironment: [String: String]) throws -> Self {
+                     verificationEnvironment: [String: String], verifying: (() -> Void)? = nil) throws -> Self {
         let url = support.appendingPathComponent(folder, isDirectory: true)
         let path = url.path
         guard !roots.contains(where: {
@@ -199,6 +199,7 @@ struct CleanupBundle: Equatable {
         })
         guard result.status == 0, fsync(fd) == 0, let digest = checksum(fd) else { throw unavailable }
         let record = Record(repo: repo, refs: refs, date: Date(), digest: digest)
+        verifying?()
         try check(fd, record, unpack: verificationEnvironment)
         let metadata = privateFile(dir, key + ".json", create: true)
         guard metadata >= 0 else { throw unavailable }

@@ -1600,15 +1600,14 @@ final class CleanupTests: XCTestCase {
         let idle = try fixture.directory("idle")
         let busy = try fixture.directory("in use")
         let file = try fixture.file("in use/á")
-        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
-        defer { try? handle.close() }
-        XCTAssertEqual(Cleanup.busyPaths(for: busy), [busy])
-        let root = open(idle, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        XCTAssertGreaterThanOrEqual(root, 0)
-        if root >= 0 { close(root) }
-        XCTAssertEqual(Cleanup.busyPaths(for: file), [file])
-        XCTAssertNil(Cleanup.busyPaths(for: fixture.home + "/missing"))
-        XCTAssertEqual(Cleanup.busyPaths(for: idle), [])
+        let usage = WTSandbox.usage(at: file)
+        func paths(_ path: String) -> [String]? {
+            Cleanup.busyPaths(for: path, includeSelf: true, processUsage: { _ in usage })
+        }
+        XCTAssertEqual(paths(busy), [busy])
+        XCTAssertEqual(paths(file), [file])
+        XCTAssertNil(paths(fixture.home + "/missing"))
+        XCTAssertEqual(paths(idle), [])
     }
 
     func testConfigurationPointsToProjectSearchInCalaMenu() throws {

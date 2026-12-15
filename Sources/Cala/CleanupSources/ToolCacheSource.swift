@@ -32,6 +32,15 @@ struct ToolCacheSource: CleanupSource {
         }.map(restrictSharedStore)
     }
 
+    func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
+        var deferred = ctx
+        deferred.deferToolValidation = true
+        return rows.compactMap { row in
+            guard let cache = Cache(rowID: row.id) else { return nil }
+            return discover(cache.tool, deferred).first { $0.id == row.id }
+        }
+    }
+
     private func restrictSharedStore(_ row: CleanupRow) -> CleanupRow {
         guard row.id == Cache.pnpm.rowID || row.id == Cache.uv.rowID else { return row }
         var blocked = row
@@ -105,12 +114,11 @@ struct ToolCacheSource: CleanupSource {
                 return .init(rowID: row.id, done: false, problems: [current.blockedReason ??
                     tx("Could not verify the npm cache again. Scan again.", "No se pudo volver a verificar la caché de npm. Vuelve a analizar.")])
             }
-            let bytes = CleanupMeasure.exact(row.paths, excluding: [], isCancelled: ctx.isCancelled)
+            var bytes: Int64 = 0
             let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, cacheRoot: true, validate: {
                 CleanupFS.isAcceptableRoot(folder.path, home: ctx.home) && !CacheSourceSupport.isConfigurationPath(folder.path, ctx)
-            })
-            return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0 },
-                         freedBytes: problem == nil ? bytes : 0)
+            }, recordDeletedBytes: { bytes += $0 })
+            return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0 }, freedBytes: bytes)
         }
         guard current.isSelectable, row.identities == current.identities, current.safety == row.safety, current.paths == row.paths,
               row.operation == current.operation, case let .commands(commands) = current.operation else {
