@@ -118,6 +118,7 @@ struct WorktreeNode: Equatable {
     var cleanupClassification = false
 
     var omittedFiles = Set<String>()
+    var previewMetadataCount: Int?
     // Ephemeral porcelain/index facts, consumed by the background size and loss pass.
     var scanFiles: WorktreeCleanupCore.ScanFiles?
     var untrackedPaths = Set<Data>()
@@ -1070,15 +1071,11 @@ enum WorktreeCleanupCore {
         raw += hiddenChanges(wt: wt, head: head, candidates: hiddenCandidates).map { RawEntry(path: $0, status: hiddenStatus, isDir: false) }
 
         if classificationOnly {
-            // The fingerprint still binds the user's approval to the data later snapshotted.
-            let targets = raw.filter { !$0.isDir && $0.status != "D" && !$0.path.contains("\n")
-                && fileSize(wt + "/" + $0.path) <= CleanupLimits.snapshotMaxFile }
-            let hashes = worktreeHashes(wt: wt, paths: targets.map(\.path))
             let rows = raw.map { entry in
                 let path = wt + "/" + entry.path
                 return WorktreeFileChange(path: entry.path, status: entry.status, kind: .unique, matchedRef: nil,
                                           added: 0, removed: 0, bytes: entry.isDir ? 0 : fileSize(path),
-                                          fingerprint: fingerprint(path, hash: hashes[entry.path]))
+                                          fingerprint: fingerprint(path, hash: nil))
             }
             return .success((rows, [], sampledActivity, activityBudgetExhausted))
         }
@@ -1557,6 +1554,92 @@ enum WorktreeCleanupCore {
         }
     }
 
+    /// Reconcile the status listing with a physical, metadata-only walk.
+    /// Registration pins are small and bind the preview to the same Git index at confirmation.
+    static func previewWorktree(_ node: inout WorktreeNode, isCancelled: () -> Bool) -> Int64? {
+        guard let files = node.scanFiles, let id = node.identity, WorktreeDirectoryID.read(node.path) == id,
+              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled) else { return nil }
+        let path = node.path
+        var bytes: Int64 = 0
+        var links = Set<ino_t>()
+        var ignored = Set<Data>()
+        var ignoredPrefix: String?
+        var complete = true
+        var metadataCount = 0
+        let pathLength = path.utf8.count
+        let provenance = Array("com.apple.provenance".utf8CString)
+        func inspect(_ absolute: String, _ kind: Int32, _ info: stat?) -> Bool {
+            guard let info, info.st_dev == id.device, info.st_uid == geteuid() else {
+                complete = false
+                return false
+            }
+            if absolute == path { return kind == FTS_D }
+            let name = String(decoding: absolute.utf8.dropFirst(pathLength + 1), as: UTF8.self)
+            let leaf = name.split(separator: "/").last ?? ""
+            guard !CleanupFS.isRecoveryName(String(leaf)),
+                  leaf.lowercased() != ".git" || (name == ".git" && kind == FTS_F) else {
+                complete = false
+                return false
+            }
+            if ignoredPrefix.map({ !name.hasPrefix($0) }) == true { ignoredPrefix = nil }
+            let key = Data(name.utf8)
+            if kind == FTS_D {
+                if ignoredPrefix == nil && files.directories.contains(key) { ignoredPrefix = name + "/" }
+                return true
+            }
+            guard kind == FTS_F || kind == FTS_SL || kind == FTS_SLNONE else {
+                complete = false
+                return false
+            }
+            if ignoredPrefix != nil || files.ignored.contains(key) { ignored.insert(key) }
+            else if name != ".git", !files.listed.contains(key) {
+                complete = false
+                return false
+            }
+            if kind == FTS_F {
+                if info.st_nlink == 1 || links.insert(info.st_ino).inserted { bytes += Int64(info.st_blocks) * 512 }
+                if name != ".git", ignoredPrefix == nil || info.st_nlink > 1 {
+                    let count = listxattr(absolute, nil, 0, XATTR_NOFOLLOW)
+                    if count < 0 { complete = false; return false }
+                    if count == 0 {
+                        if info.st_nlink > 1 { metadataCount += 1 }
+                    } else {
+                        var names = [CChar](repeating: 0, count: count)
+                        guard listxattr(absolute, &names, count, XATTR_NOFOLLOW) == count else {
+                            complete = false
+                            return false
+                        }
+                        if info.st_nlink > 1 || names != provenance { metadataCount += 1 }
+                    }
+                }
+            }
+            return false
+        }
+        let bulkComplete = walkMetadata(path, isCancelled: { !complete || isCancelled() }, inspect)
+        if !bulkComplete, complete, !isCancelled() {
+            bytes = 0
+            links.removeAll()
+            ignored.removeAll()
+            ignoredPrefix = nil
+            metadataCount = 0
+            walk(path, shouldContinue: { complete && !isCancelled() }, inspect)
+        }
+        guard complete, !isCancelled(), files.ignored.isSubset(of: ignored), WorktreeDirectoryID.read(path) == id else { return nil }
+        var remaining = CleanupLimits.snapshotMaxBytes
+        var omitted = Set<String>()
+        for change in node.changes where !change.status.contains("D") && change.status != "!!" {
+            let cost = CleanupLimits.snapshotCost(change.bytes)
+            if change.bytes > CleanupLimits.snapshotMaxFile || cost > remaining { omitted.insert(change.path) }
+            else { remaining -= cost }
+        }
+        node.omittedFiles = omitted
+        node.untrackedPaths = files.untracked
+        node.ignoredPaths = ignored
+        node.adminInventory = metadata
+        node.previewMetadataCount = metadataCount
+        return matchesScan(node) ? bytes : nil
+    }
+
     /// Capture loss names and entry identities once, on the scan workers.
     static func previewDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool) {
         guard let files = node.scanFiles else {
@@ -1788,7 +1871,17 @@ enum WorktreeCleanupCore {
                 }
             }
             let saved = try saveWork(node, objectEnv: staging.environment, temporaryDirectory: temporaryDirectory)
-            guard admin == (saved.index as NSString).deletingLastPathComponent else { throw snapshotChanged }
+            let savedPaths = Set(saved.raw.records.split(separator: 0).compactMap { record in
+                record.firstIndex(of: 9).map { Data(record[record.index(after: $0)...]) }
+            })
+            let omittedPaths = Set(saved.raw.omitted.keys.map { Data($0.utf8) })
+            let gitMarker = Data(".git".utf8)
+            guard admin == (saved.index as NSString).deletingLastPathComponent,
+                  Set(saved.raw.omitted.keys).isSubset(of: node.omittedFiles),
+                  approved.entries.allSatisfy({ path, entry in
+                      entry.isDirectory || path == gitMarker || savedPaths.contains(path)
+                          || node.ignoredPaths.contains(path) || omittedPaths.contains(path)
+                  }) else { throw snapshotChanged }
             beforeSnapshotVerification?(p)
             try validate(saved, node: node)
             guard WorktreeDirectoryID.read(staging.directory.path) == staging.identity else { throw snapshotChanged }
@@ -2670,13 +2763,44 @@ enum WorktreeCleanupCore {
 
     // Read metadata in directory batches. Only directories, links and exceptional
     // entries require individual descriptor checks. Never open a regular file here.
+    /// Bulk metadata traversal, using one no-follow descriptor per directory.
+    static func walkMetadata(_ root: String, isCancelled: () -> Bool,
+                             _ visit: (String, Int32, stat?) -> Bool) -> Bool {
+        let fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var rootInfo = stat()
+        guard fstat(fd, &rootInfo) == 0, visit(root, FTS_D, rootInfo) else { return false }
+
+        func scan(_ fd: Int32, _ path: String, _ info: stat) -> Bool {
+            bulkIgnored(fd, expected: info, isCancelled: isCancelled) { name, entry in
+                let childPath = path + "/" + name
+                switch entry.st_mode & S_IFMT {
+                case S_IFDIR:
+                    guard visit(childPath, FTS_D, entry), entry.st_dev == rootInfo.st_dev else { return true }
+                    let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    guard child >= 0 else { return false }
+                    defer { close(child) }
+                    var opened = stat()
+                    return fstat(child, &opened) == 0 && opened.st_ino == entry.st_ino
+                        && opened.st_dev == entry.st_dev && scan(child, childPath, opened)
+                case S_IFREG: _ = visit(childPath, FTS_F, entry)
+                case S_IFLNK: _ = visit(childPath, FTS_SL, entry)
+                default: _ = visit(childPath, FTS_NS, nil)
+                }
+                return !isCancelled()
+            }
+        }
+        return scan(fd, root, rootInfo)
+    }
+
     private static func bulkIgnored(_ fd: Int32, expected: stat, isCancelled: () -> Bool,
                                     accept: (String, stat) -> Bool) -> Bool {
         var attrs = attrlist()
         attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attrs.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE)
         attrs.commonattr |= attrgroup_t(ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME)
-        attrs.commonattr |= attrgroup_t(ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID)
+        attrs.commonattr |= attrgroup_t(ATTR_CMN_OWNERID | ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID)
         attrs.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
         let capacity = 32 * 1024
         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 8)
@@ -2692,13 +2816,13 @@ enum WorktreeCleanupCore {
             for _ in 0..<count {
                 guard start <= capacity - 4 else { return false }
                 let length = Int(buffer.loadUnaligned(fromByteOffset: start, as: UInt32.self))
-                guard length >= 100, length <= capacity - start else { return false }
+                guard length >= 104, length <= capacity - start else { return false }
                 // Darwin packs requested fields in attribute bit order, aligned to four bytes.
                 let result = buffer.loadUnaligned(fromByteOffset: start + 4, as: attribute_set_t.self)
                 guard result.commonattr == attrs.commonattr else { return false }
                 let ref = buffer.loadUnaligned(fromByteOffset: start + 24, as: attrreference_t.self)
                 let first = 24 + Int(ref.attr_dataoffset), last = first + Int(ref.attr_length) - 1
-                guard first >= 100, last > first, last < length, buffer[start + last] == 0,
+                guard first >= 104, last > first, last < length, buffer[start + last] == 0,
                       let name = String(bytes: buffer[(start + first)..<(start + last)], encoding: .utf8),
                       name != ".", name != "..", !name.utf8.contains(0), !name.contains("/") else { return false }
                 var st = stat()
@@ -2706,13 +2830,14 @@ enum WorktreeCleanupCore {
                 st.st_birthtimespec = buffer.loadUnaligned(fromByteOffset: start + 40, as: timespec.self)
                 st.st_mtimespec = buffer.loadUnaligned(fromByteOffset: start + 56, as: timespec.self)
                 st.st_ctimespec = buffer.loadUnaligned(fromByteOffset: start + 72, as: timespec.self)
-                st.st_mode = buffer.loadUnaligned(fromByteOffset: start + 88, as: mode_t.self)
-                st.st_ino = buffer.loadUnaligned(fromByteOffset: start + 92, as: ino_t.self)
+                st.st_uid = buffer.loadUnaligned(fromByteOffset: start + 88, as: uid_t.self)
+                st.st_mode = buffer.loadUnaligned(fromByteOffset: start + 92, as: mode_t.self)
+                st.st_ino = buffer.loadUnaligned(fromByteOffset: start + 96, as: ino_t.self)
                 if st.st_mode & S_IFMT == S_IFREG {
-                    guard result.fileattr == attrs.fileattr, first >= 120 else { return false }
-                    st.st_nlink = nlink_t(clamping: buffer.loadUnaligned(fromByteOffset: start + 100, as: UInt32.self))
-                    st.st_blocks = buffer.loadUnaligned(fromByteOffset: start + 104, as: Int64.self) / 512
-                    st.st_size = buffer.loadUnaligned(fromByteOffset: start + 112, as: off_t.self)
+                    guard result.fileattr == attrs.fileattr, first >= 124 else { return false }
+                    st.st_nlink = nlink_t(clamping: buffer.loadUnaligned(fromByteOffset: start + 104, as: UInt32.self))
+                    st.st_blocks = buffer.loadUnaligned(fromByteOffset: start + 108, as: Int64.self) / 512
+                    st.st_size = buffer.loadUnaligned(fromByteOffset: start + 116, as: off_t.self)
                 }
                 guard accept(name, st) else { return false }
                 start += length

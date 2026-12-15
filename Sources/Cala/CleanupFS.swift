@@ -192,6 +192,16 @@ enum CleanupFS {
             || [".pem", ".key", ".conf", ".toml", ".ini", ".cfg"].contains(where: key.hasSuffix)
     }
 
+    static func previewCacheRoot(_ path: String, home: String) -> Identity? {
+        guard allowedPath(path, home: home) == path else { return nil }
+        let fd = openDirectory(path)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == getuid(), outsideCheckout(fd, home: home) else { return nil }
+        return Identity(info)
+    }
+
     static func isAcceptableRoot(_ path: String, home: String) -> Bool {
         guard let path = allowedPath(path, home: home) else { return false }
         let fd = openDirectory(path)

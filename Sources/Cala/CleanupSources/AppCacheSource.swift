@@ -60,7 +60,15 @@ struct AppCacheSource: CleanupSource {
                        markers: [String: CleanupFS.Identity], reserved: [String], _ ctx: CleanupContext) -> CleanupRow? {
         var roots: [String] = [], excluded: [String] = []
         var identities = markers
-        for root in browser.paths(for: category, profile: profile, home: ctx.home) where !ctx.isCancelled() {
+        let preview = ctx.deferChecks && ctx.previewCache != nil
+        for root in browser.paths(for: category, profile: profile, home: ctx.home, preview: preview) where !ctx.isCancelled() {
+            if ctx.deferChecks, ctx.previewCache != nil {
+                guard !CacheSourceSupport.overlaps(root, any: reserved),
+                      let identity = browser.preview(root, category: category, ctx) else { continue }
+                roots.append(root)
+                identities[root] = identity
+                continue
+            }
             var skipped: [String] = []
             guard !CacheSourceSupport.overlaps(root, any: reserved),
                   let entries = browser.inventory(root, category: category, ctx, excluding: { skipped.append($0) }),
@@ -76,7 +84,11 @@ struct AppCacheSource: CleanupSource {
                              safety: .safe, recognized: true, autoMarkable: true,
                              requiresClosedApps: browser.bundleIDs,
                              operation: .emptyContents(roots: roots, keep: excluded), identities: identities)
-        if ctx.deferChecks {
+        if ctx.deferChecks, ctx.previewCache != nil {
+            // The sample verifies the cache root. The action only removes files
+            // whose cache format is individually verified at confirmation.
+            row.needsCacheInventory = true
+        } else if ctx.deferChecks {
             let bytes = identities.reduce(Int64(0)) { $0 + (markers[$1.key] == nil ? $1.value.allocatedBytes : 0) }
             row.estimate = .init(bytes: bytes, kind: .upTo)
         }
@@ -98,7 +110,12 @@ struct AppCacheSource: CleanupSource {
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
-        row.estimate ?? CacheSourceSupport.measure(row, ctx)
+        if row.needsCacheInventory, let cache = ctx.previewCache {
+            let sizes = row.measureRoots.compactMap { cache.allocation($0, isCancelled: ctx.isCancelled) }
+            guard sizes.count == row.measureRoots.count else { return nil }
+            return .init(bytes: sizes.reduce(0, +), kind: .upTo)
+        }
+        return row.estimate ?? CacheSourceSupport.measure(row, ctx)
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
@@ -123,7 +140,22 @@ struct AppCacheSource: CleanupSource {
         }
         var approved = row
         var verified = fresh
-        if ctx.browserClosedByCala || row.estimate?.kind == .upTo {
+        if row.needsCacheInventory {
+            guard let markers = browser.markers(profile, current),
+                  markers.allSatisfy({ path, pin in
+                      fresh.identities[path] == pin && (row.identities[path] == pin ||
+                          (ctx.browserClosedByCala && pin.type == S_IFREG))
+                  }), row.measureRoots.allSatisfy({ root in
+                      row.identities[root] != nil && row.identities[root] == fresh.identities[root]
+                  }) else { return .init(rowID: row.id, done: false) }
+            // Authorize only the verified files in the selected roots.
+            let roots = row.measureRoots
+            let pins = fresh.identities.filter { path, _ in
+                markers[path] != nil || roots.contains { CacheSourceSupport.contains(path, in: $0) }
+            }
+            approved.identities = pins
+            verified.operation = .emptyContents(roots: roots, keep: fresh.measureExcluding)
+        } else if ctx.browserClosedByCala || row.estimate?.kind == .upTo {
             // A graceful quit rewrites Preferences and cache indexes. Re-pin the profile
             // markers only inside the original directory. Never expand the approved files.
             guard let markers = browser.markers(profile, current),
@@ -180,18 +212,19 @@ private struct CleanupBrowserCache {
         return CacheSourceSupport.children(base) + (chromium ? [""] : [])
     }
 
-    func paths(for category: BrowserCacheCategory, profile: String, home: String) -> [String] {
+    func paths(for category: BrowserCacheCategory, profile: String, home: String, preview: Bool = false) -> [String] {
         let base = home + "/Library/Caches/" + caches + (profile.isEmpty ? "" : "/" + profile)
         let roots: [String]
         switch category {
         case .pages:
             let leaf = base + (chromium ? "/Cache" : "/cache2/entries")
             let modern = leaf + "/Cache_Data"
-            roots = [chromium && CacheSourceSupport.isRealDirectory(modern) ? modern : leaf]
+            let modernExists = preview ? WorktreeCleanupCore.isRealDirectory(modern) : CacheSourceSupport.isRealDirectory(modern)
+            roots = [chromium && modernExists ? modern : leaf]
         case .code:
             roots = chromium ? [base + "/Code Cache/js", base + "/Code Cache/wasm"] : []
         }
-        return roots.filter(CacheSourceSupport.isRealDirectory)
+        return preview ? roots : roots.filter(CacheSourceSupport.isRealDirectory)
     }
 
     // macOS may deny reading Preferences. Pin only metadata from the corresponding
@@ -216,6 +249,33 @@ private struct CleanupBrowserCache {
                   info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG, info.st_dev == home.st_dev else { continue }
             result[path] = CleanupFS.Identity(info)
             if name == names.first || result.count >= 3 { return result }
+        }
+        return nil
+    }
+
+    func preview(_ root: String, category: BrowserCacheCategory, _ ctx: CleanupContext) -> CleanupFS.Identity? {
+        guard !CacheSourceSupport.isConfigurationPath(root, ctx),
+              let identity = CleanupFS.previewCacheRoot(root, home: ctx.home) else { return nil }
+        func recognized(_ relative: String) -> Bool {
+            let path = root + "/" + relative
+            guard let item = CleanupFS.Identity.read(path), item.type == S_IFREG, item.device == identity.device else { return false }
+            return verifiedFile(path, item, checks: { fd in
+                chromium ? chromiumFile(relative, fd: fd, size: item.size, code: category == .code)
+                    : firefoxFile(relative, fd: fd, size: item.size)
+            })
+        }
+        if chromium && (recognized("index") || recognized("index-dir/the-real-index")) { return identity }
+        let fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        guard let directory = fdopendir(fd) else { close(fd); return nil }
+        defer { closedir(directory) }
+        var attempts = 0
+        while attempts < 32, !ctx.isCancelled(), let entry = readdir(directory) {
+            guard Int(entry.pointee.d_namlen) == (chromium ? 18 : 40), let name = withUnsafeBytes(of: entry.pointee.d_name, {
+                String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+            }) else { continue }
+            attempts += 1
+            if recognized(name) { return identity }
         }
         return nil
     }

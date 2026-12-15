@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -22,7 +23,7 @@ struct ToolCacheSource: CleanupSource {
         queue.waitUntilAllOperationsAreFinished()
         guard !ctx.isCancelled() else { return [] }
         var claimed = ctx.claimed
-        let candidates = results.orderedRows()
+        let candidates = results.orderedRows().compactMap { preview($0, ctx) }
         let rows = ctx.deferToolValidation ? candidates : candidates.map { validated($0, ctx) }
         return checkBusyPaths(in: rows, ctx).filter { row in
             guard row.isSelectable || (row.id == Cache.npm.rowID && row.blockedReason != nil),
@@ -37,8 +38,18 @@ struct ToolCacheSource: CleanupSource {
         deferred.deferToolValidation = true
         return rows.compactMap { row in
             guard let cache = Cache(rowID: row.id) else { return nil }
-            return discover(cache.tool, deferred).first { $0.id == row.id }
+            return discover(cache.tool, deferred).first { $0.id == row.id }.flatMap { preview($0, deferred) }
         }
+    }
+
+    private func preview(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow? {
+        guard ctx.deferChecks, ctx.previewCache != nil else { return row }
+        guard let path = row.paths.first, !CacheSourceSupport.isConfigurationPath(path, ctx),
+              let identity = CleanupFS.previewCacheRoot(path, home: ctx.home) else { return nil }
+        var offer = row
+        offer.identities = [path: identity]
+        offer.needsCacheInventory = true
+        return offer
     }
 
     private func restrictSharedStore(_ row: CleanupRow) -> CleanupRow {
@@ -51,7 +62,8 @@ struct ToolCacheSource: CleanupSource {
     }
 
     func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
-        ctx.deferToolValidation ? restrictSharedStore(validated(row, ctx)) : row
+        if row.needsCacheInventory { return row }
+        return ctx.deferToolValidation ? restrictSharedStore(validated(row, ctx)) : row
     }
 
     private func validated(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
@@ -84,6 +96,10 @@ struct ToolCacheSource: CleanupSource {
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
         guard let cache = Cache(rowID: row.id) else { return nil }
+        if row.needsCacheInventory, let estimates = ctx.previewCache {
+            guard let path = row.paths.first, let bytes = estimates.allocation(path, isCancelled: ctx.isCancelled) else { return nil }
+            return .init(bytes: bytes, kind: .upTo)
+        }
         if ctx.deferChecks, [.pnpm, .yarn, .pip, .uv].contains(cache), !row.identities.isEmpty {
             return .init(bytes: row.identities.values.reduce(0) { $0 + $1.allocatedBytes }, kind: .upTo)
         }
@@ -97,13 +113,17 @@ struct ToolCacheSource: CleanupSource {
         guard row.source == id, row.isSelectable, let cache = Cache(rowID: row.id), !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false)
         }
-        let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }
+        var queryContext = ctx
+        queryContext.deferToolValidation = row.needsCacheInventory
+        let rediscovered = discover(cache.tool, queryContext).filter { $0.id == row.id }
         guard cache != .pnpm, cache != .uv else {
             return .init(rowID: row.id, done: false, problems: [Self.sharedStore])
         }
         var verification = ctx
         verification.deferChecks = false
-        guard let current = checkBusyPaths(in: rediscovered, verification).first, !ctx.isCancelled() else {
+        guard let fresh = rediscovered.first,
+              let current = checkBusyPaths(in: [row.needsCacheInventory ? validated(fresh, verification) : fresh], verification).first,
+              !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false, problems: [tx("The cache is no longer available.", "La caché ya no está disponible.")])
         }
         guard current.paths == row.paths, row.paths.allSatisfy({ path in
@@ -111,9 +131,10 @@ struct ToolCacheSource: CleanupSource {
         }) else {
             return .init(rowID: row.id, done: false, problems: [tx("The cache changed.", "La caché cambió.")])
         }
-        if cache == .npm, row.verificationFailed {
-            guard current.isSelectable, let folder = row.dependencyFolders.first,
-                  row.paths == [folder.path], row.operation == .removeItems(row.paths),
+        if cache == .npm, row.verificationFailed || (row.needsCacheInventory && current.verificationFailed) {
+            let checked = row.needsCacheInventory ? current : row
+            guard current.isSelectable, let folder = checked.dependencyFolders.first,
+                  row.paths == [folder.path], checked.operation == .removeItems(row.paths),
                   let approved = row.identities[folder.path] else {
                 return .init(rowID: row.id, done: false, problems: [current.blockedReason ??
                     tx("Could not verify the npm cache again. Scan again.", "No se pudo volver a verificar la caché de npm. Vuelve a analizar.")])
@@ -133,8 +154,9 @@ struct ToolCacheSource: CleanupSource {
         // approved inodes. Use the same descriptor-based removal as other caches.
         guard !commands.isEmpty else { return .init(rowID: row.id, done: false) }
         var approved = row, checked = current
+        if row.needsCacheInventory { approved.identities = current.identities }
         approved.operation = .emptyContents(roots: row.paths, keep: [])
-        checked.identities = row.identities
+        checked.identities = approved.identities
         checked.operation = approved.operation
         return CacheSourceSupport.perform(approved, fresh: [checked], ctx: ctx)
     }
@@ -333,7 +355,10 @@ struct ToolCacheSource: CleanupSource {
 
     private func root(_ raw: String, _ ctx: CleanupContext) -> Root? {
         guard let path = Self.candidatePath(raw, ctx),
-              ctx.sameVolumeAsHome(path), isAcceptableRoot(path, ctx.home) else { return nil }
+              ctx.sameVolumeAsHome(path) else { return nil }
+        if ctx.previewCache != nil, ctx.deferChecks || ctx.deferToolValidation {
+            guard CleanupFS.previewCacheRoot(path, home: ctx.home) != nil else { return nil }
+        } else if !isAcceptableRoot(path, ctx.home) { return nil }
         return .init(path: path, sameVolume: ctx.sameVolumeAsHome(path))
     }
 
@@ -359,8 +384,43 @@ struct ToolCacheSource: CleanupSource {
 
     private func query(_ executable: String, _ arguments: [String], timeout: TimeInterval = 10,
                        environment: [String: String] = [:], _ ctx: CleanupContext) -> ToolOutput? {
+        let cache = ctx.deferChecks ? ctx.previewCache : nil
+        let key = ([executable] + arguments).joined(separator: "\0")
+        let settings = ctx.environment.variables.filter { name, _ in
+            let key = name.lowercased()
+            return ["home", "path", "xdg_", "npm", "pnpm", "yarn", "bun", "pip", "uv_", "go", "corepack"]
+                .contains { key.hasPrefix($0) }
+        }
+        let environmentText = settings.sorted(by: { $0.key < $1.key }).map { $0.key + "=" + $0.value }.joined(separator: "\0")
+        let environmentKey = SHA256.hash(data: Data(environmentText.utf8)).map { String(format: "%02x", $0) }.joined()
+        let config = [".npmrc", ".yarnrc", ".yarnrc.yml", ".config/pnpm/rc", ".config/pip/pip.conf",
+                      ".pip/pip.conf", "Library/Application Support/pip/pip.conf", ".config/uv/uv.toml",
+                      ".config/go/env", ".bunfig.toml", "bunfig.toml"].map { ctx.home + "/" + $0 }
+        let paths = config + [executable, WorktreeCleanupCore.realPath(executable), "/etc/npmrc", "/etc/pip.conf"]
+            + settings.values.filter { $0.hasPrefix("/") && !$0.contains(":") }
+        func inputs() -> [String: CleanupPreviewCache.Version] {
+            var result: [String: CleanupPreviewCache.Version] = [:]
+            for path in paths {
+                if let version = CleanupPreviewCache.Version.read(path) { result[path] = version }
+            }
+            return result
+        }
+        let versions = cache == nil ? [:] : inputs()
+        if let hit = cache?.tool(key), hit.environmentKey == environmentKey, hit.inputs == versions,
+           Date().timeIntervalSince(hit.checked) < CleanupLimits.rescanAfter {
+            return hit.status == 0
+                ? .init(status: 0, stdout: hit.stdout, stderr: hit.cacheDisabled ? "cache is disabled" : "", timedOut: false, launchFailed: false)
+                : nil
+        }
         let output = run(Self.command(executable, arguments, timeout: timeout, environment: environment), ctx)
-        return Self.succeeded(output) && !ctx.isCancelled() ? output : nil
+        guard !ctx.isCancelled() else { return nil }
+        let success = Self.succeeded(output)
+        if let cache, !output.launchFailed, !output.timedOut, versions == inputs() {
+            let disabled = (output.stdout + "\n" + output.stderr).localizedCaseInsensitiveContains("cache is disabled")
+            cache.storeTool(.init(inputs: versions, environmentKey: environmentKey, stdout: success ? output.stdout : "",
+                                  status: output.status, cacheDisabled: disabled, checked: Date()), key: key)
+        }
+        return success ? output : nil
     }
 
     private static func command(_ executable: String, _ arguments: [String], timeout: TimeInterval,

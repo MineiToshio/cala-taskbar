@@ -12,6 +12,17 @@ struct ProjectSpaceSource: CleanupSource {
         return discover(scoped)
     }
 
+    func discoverPreview(_ ctx: CleanupContext, publish: ([CleanupRow]) -> Void) -> [CleanupRow] {
+        guard ctx.previewCache != nil else { return discover(ctx) }
+        var configured = ctx
+        configured.scopedProjects = ctx.loadConfiguredProjects()
+        if configured.scopedProjects?.isEmpty == false {
+            let preview = discover(configured)
+            if !preview.isEmpty { publish(preview) }
+        }
+        return discover(ctx)
+    }
+
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard !ctx.projects.isEmpty, !ctx.isCancelled() else { return [] }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
@@ -19,9 +30,9 @@ struct ProjectSpaceSource: CleanupSource {
         let rows = parallelMap(ctx.projects, ctx.isCancelled) { project -> [CleanupRow]? in
             let root = project.repoRoot
             guard paths.directory(root)?.path == root, ctx.sameVolumeAsHome(root) else { return nil }
-            let activity = lastActivity(project)
             let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: !ctx.deferChecks, isCancelled: ctx.isCancelled)
-            let lastUsed = activity.flatMap { lastDependencyActivity(dirs.map(\.path), since: $0) }
+            guard !dirs.isEmpty else { return nil }
+            let lastUsed = lastActivity(project, preview: ctx.previewCache != nil).flatMap { lastDependencyActivity(dirs.map(\.path), since: $0) }
             var identities: [String: CleanupFS.Identity] = [:]
             let approved = dirs.filter { dir in
                 guard eligible(dir.path, in: root, paths: paths, claimed: claimed, ctx: ctx),
@@ -69,12 +80,20 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
-        pin(row, ctx)
+        guard ctx.deferProjectInventory, ctx.previewCache != nil else { return pin(row, ctx) }
+        var preview = row
+        preview.needsDependencyInventory = true
+        return preview
     }
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
         guard !ctx.isCancelled(), !row.dependencyFolders.isEmpty else { return nil }
         guard ctx.deferProjectInventory else { return row.estimate ?? CacheSourceSupport.measure(row, ctx) }
+        if let cache = ctx.previewCache {
+            let sizes = row.measureRoots.compactMap { cache.allocation($0, isCancelled: ctx.isCancelled) }
+            guard sizes.count == row.measureRoots.count else { return nil }
+            return .init(bytes: sizes.reduce(0, +), kind: .upTo)
+        }
         // The same walk supplies the allocation ceiling and the versions being offered.
         let sizes = row.dependencyFolders.compactMap { $0.pinnedInventory?.allocatedBytes }
         guard sizes.count == row.dependencyFolders.count else { return nil }
@@ -162,10 +181,10 @@ struct ProjectSpaceSource: CleanupSource {
                      freedBytes: freedBytes, skippedItems: problems.count)
     }
 
-    private func lastActivity(_ project: DiscoveredProject) -> Date? {
+    private func lastActivity(_ project: DiscoveredProject, preview: Bool) -> Date? {
         let root = project.repoRoot
         guard let modified = WorktreeCleanupCore.modificationTime(root) else { return nil }
-        let scan = WorktreeCleanupCore.scanMainProject(repoRoot: root)
+        let scan = WorktreeCleanupCore.scanMainProject(repoRoot: root, activityOnly: preview)
         guard scan.error == nil else { return nil }
         // A directory's date is a veto for recent changes, rather than proof of historical use.
         guard let use = [project.lastOpened, scan.lastActivity].compactMap({ $0 }).max() else { return nil }

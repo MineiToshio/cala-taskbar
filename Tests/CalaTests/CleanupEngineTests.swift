@@ -364,6 +364,105 @@ final class CleanupEngineTests: XCTestCase {
         wait(for: [slow, finished], timeout: 4)
     }
 
+    func testSectionPreviewPublishesWhileEarlierClaimsArePending() {
+        let blocked = DispatchSemaphore(value: 0)
+        let preview = expectation(description: "browser rows visible while tool discovery is blocked")
+        let verified = expectation(description: "final browser rows respect tool claims")
+        let finished = expectation(description: "scan finished")
+        let tool = row(.toolCaches, "tool", paths: [home + "/shared"])
+        let cache = row(.browsers, "browser", paths: [home + "/shared/browser"])
+        let toolSource = StubSource(id: .toolCaches, find: { _ in
+            XCTAssertEqual(blocked.wait(timeout: .now() + 5), .success)
+            return [tool]
+        })
+        let browserSource = StubSource(id: .browsers, find: { _ in [cache] })
+        let engine = CleanupEngine(sources: [toolSource, browserSource])
+        var context = context()
+        context.deferChecks = true
+        let scan = context
+        DispatchQueue.global().async {
+            engine.scanProgressively(scan, include: { _ in true }, onBatch: { category, rows in
+                if category == .browsers {
+                    XCTAssertEqual(rows.first?.operation, CleanupOperation.none)
+                    XCTAssertEqual(rows.first?.safety, .showOnly)
+                    verified.fulfill()
+                }
+            }, onPreview: { category, rows in
+                if category == .browsers {
+                    XCTAssertEqual(rows.first?.id, cache.id)
+                    XCTAssertEqual(rows.first?.awaitingClaims, true)
+                    preview.fulfill()
+                }
+            }, onRow: { _ in })
+            finished.fulfill()
+        }
+        wait(for: [preview], timeout: 2)
+        blocked.signal()
+        wait(for: [verified, finished], timeout: 4)
+    }
+
+    func testTranscriptIndexInvalidatesChangedSizeAndTimestamp() throws {
+        let url = URL(fileURLWithPath: try write("transcript.jsonl"))
+        let cache = URL(fileURLWithPath: try directory("metadata"))
+        let activity = Date(timeIntervalSince1970: 123456)
+        let summary = CleanupTranscriptIndex.Summary(activity: activity, cwd: home, bytes: 4096)
+        func version() -> stat {
+            var info = stat()
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            return info
+        }
+        let first = CleanupTranscriptIndex(directory: cache)
+        XCTAssertEqual(first.summary(url.path, info: version(), refresh: true) { summary }, summary)
+        first.save()
+        let warm = CleanupTranscriptIndex(directory: cache)
+        XCTAssertEqual(warm.summary(url.path, info: version(), refresh: false) { XCTFail("Unexpected read"); return nil }, summary)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([10]))
+        try handle.close()
+        XCTAssertNil(warm.summary(url.path, info: version(), refresh: false) { XCTFail("Unexpected preview read"); return nil })
+        XCTAssertEqual(warm.summary(url.path, info: version(), refresh: true) { summary }, summary)
+        warm.save()
+
+        let changedDate = Date(timeIntervalSince1970: 123460)
+        try FileManager.default.setAttributes([.modificationDate: changedDate], ofItemAtPath: url.path)
+        let changed = CleanupTranscriptIndex(directory: cache)
+        XCTAssertNil(changed.summary(url.path, info: version(), refresh: false) { XCTFail("Unexpected preview read"); return nil })
+        let refreshed = CleanupTranscriptIndex.Summary(activity: changedDate, cwd: home, bytes: 4096)
+        XCTAssertEqual(changed.summary(url.path, info: version(), refresh: true) { refreshed }, refreshed)
+    }
+
+    func testSyntheticProgressiveScanBudget() throws {
+        let cache = CleanupPreviewCache(directory: URL(fileURLWithPath: try directory("metadata")))
+        let groups: [CleanupSourceID] = [.browsers, .projects, .toolCaches]
+        for source in groups {
+            for number in 0..<1_000 { _ = try write(source.rawValue + "/sample-\(number)") }
+        }
+        let sources = groups.map { source in
+            let folder = home + "/" + source.rawValue
+            let row = row(source, "sample", paths: [folder])
+            return StubSource(id: source, find: { _ in [row] }, size: { _, ctx in
+                cache.allocation(folder, isCancelled: ctx.isCancelled).map { .init(bytes: $0, kind: .upTo) }
+            })
+        }
+        var scan = context()
+        scan.deferChecks = true
+        let engine = CleanupEngine(sources: sources)
+        for _ in 0..<2 {
+            let started = ProcessInfo.processInfo.systemUptime
+            var measured = Set<String>()
+            engine.scanProgressively(scan, include: { _ in true }, onBatch: { _, rows in
+                XCTAssertFalse(rows.isEmpty)
+                XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 2)
+            }, onPreview: { _, _ in }, onRow: { row in
+                XCTAssertGreaterThan(row.estimate?.bytes ?? 0, 0)
+                measured.insert(row.id)
+            })
+            XCTAssertEqual(measured.count, groups.count)
+            XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 4)
+        }
+    }
+
     func testProgressiveScanShowsCachedSizeAndRefreshesIt() {
         let count = Counter()
         let offer = row(.toolCaches, "cache")

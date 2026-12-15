@@ -119,6 +119,7 @@ struct CleanupRow: Identifiable, Equatable {
     var estimate: CleanupEstimate? = nil
     /// A cached estimate may be displayed until the current scan finishes measuring.
     var isMeasuring = false
+    var awaitingClaims = false
     var operation: CleanupOperation
     var revealPath: String? = nil
 
@@ -136,6 +137,7 @@ struct CleanupRow: Identifiable, Equatable {
     var dockerVolumeCreation: [String: String] = [:]
     var dependencyFolders: [WorktreeRegenerableDir] = []
     var needsDependencyInventory = false
+    var needsCacheInventory = false
     /// Frozen, individually revalidated actions behind a conversation filter.
     var conversationItems: [CleanupRow]? = nil
 
@@ -245,6 +247,8 @@ struct CleanupContext {
     private let loadProjects: () -> [DiscoveredProject]
     var scopedProjects: [DiscoveredProject]?
     var projects: [DiscoveredProject] { scopedProjects ?? loadProjects() }
+    var previewCache: CleanupPreviewCache?
+    var codexThreadIndex: CleanupLookup<[String: [CodexCleanupThread]]?>?
     var deferChecks = false
     var deferToolValidation = false
     var loadConfiguredProjects: () -> [DiscoveredProject] = { [] }
@@ -309,6 +313,9 @@ protocol CleanupSource {
     /// Discovers offers off the main thread without deleting or downloading anything.
     func discover(_ ctx: CleanupContext) -> [CleanupRow]
 
+    /// Can publish a partial list while the complete list is still being discovered.
+    func discoverPreview(_ ctx: CleanupContext, publish: ([CleanupRow]) -> Void) -> [CleanupRow]
+
     /// Recheck the given rows in a single affected group after deletion.
     func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow]
 
@@ -326,6 +333,8 @@ protocol CleanupSource {
 }
 
 extension CleanupSource {
+    func discoverPreview(_ ctx: CleanupContext, publish: ([CleanupRow]) -> Void) -> [CleanupRow] { discover(ctx) }
+
     func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
         rows.map { old in
             var row = old

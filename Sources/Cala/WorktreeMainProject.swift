@@ -11,7 +11,7 @@ struct MainProjectScan: Equatable {
 }
 
 extension WorktreeCleanupCore {
-    static func scanMainProject(repoRoot: String) -> MainProjectScan {
+    static func scanMainProject(repoRoot: String, activityOnly: Bool = false) -> MainProjectScan {
         let root = realPath(repoRoot)
         var result = MainProjectScan(repoRoot: root, regenerable: [], otherIgnoredDirs: [], untrackedDirs: [])
         guard !overlapsArchives(root) else { result.error = tx("Xcode archives", "Archivos de Xcode"); return result }
@@ -32,7 +32,7 @@ extension WorktreeCleanupCore {
             guard canInspectStatus(root) else {
                 throw WorktreeCleanupError(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git."))
             }
-            let tracked = Set(try read(["ls-files", "-z"]).split(separator: "\0").map(String.init))
+            let tracked = activityOnly ? [] : Set(try read(["ls-files", "-z"]).split(separator: "\0").map(String.init))
             let status = try read(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status",
                                    "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"])
             var ignored: [String] = [], untracked: [String] = []
@@ -45,10 +45,11 @@ extension WorktreeCleanupCore {
                     let date = Date(timeIntervalSince1970: t)
                     result.lastActivity = max(result.lastActivity ?? date, date)
                 }
-                guard path.hasSuffix("/"), realDirectoryChain(wt: root, rel: rel) else { continue }
+                guard !activityOnly, path.hasSuffix("/"), realDirectoryChain(wt: root, rel: rel) else { continue }
                 if xy == "!!" { ignored.append(rel) }
                 if xy == "??" { untracked.append(root + "/" + rel) }
             }
+            if activityOnly { return result }
             result.regenerable = regenerableDirs(wt: root, ignored: ignored, tracked: tracked, childRels: children)
             let safe = Set(result.regenerable.map(\.path))
             result.otherIgnoredDirs = ignored.map { root + "/" + $0 }.filter { !safe.contains($0) }.sorted()

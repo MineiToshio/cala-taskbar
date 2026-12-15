@@ -50,11 +50,15 @@ enum ProjectDiscovery {
     private static let transcriptPrefix = 65_536
 
     private struct RolloutVersion: Codable, Equatable {
+        let device: dev_t
+        let inode: ino_t
         let size: Int64
         let seconds: Int
         let nanoseconds: Int
 
         init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
             size = info.st_size
             seconds = info.st_mtimespec.tv_sec
             nanoseconds = info.st_mtimespec.tv_nsec
@@ -90,12 +94,14 @@ enum ProjectDiscovery {
 
     /// Resolves candidates to real local main checkouts, sorted by latest known activity.
     static func discover(_ i: Inputs, isCancelled: @escaping () -> Bool, rolloutCacheURL: URL? = nil,
+                         indexedRollouts: (() -> [String: String])? = nil,
                          onConfigured: ([DiscoveredProject]) -> Void = { _ in }) -> [DiscoveredProject] {
-        discover(i, services: .live, isCancelled: isCancelled, rolloutCacheURL: rolloutCacheURL, onConfigured: onConfigured)
+        discover(i, services: .live, isCancelled: isCancelled, rolloutCacheURL: rolloutCacheURL, indexedRollouts: indexedRollouts, onConfigured: onConfigured)
     }
 
     static func discover(_ i: Inputs, services: Services, isCancelled: @escaping () -> Bool,
-                         rolloutCacheURL: URL? = nil, onConfigured: ([DiscoveredProject]) -> Void = { _ in }) -> [DiscoveredProject] {
+                         rolloutCacheURL: URL? = nil, indexedRollouts: (() -> [String: String])? = nil,
+                         onConfigured: ([DiscoveredProject]) -> Void = { _ in }) -> [DiscoveredProject] {
         guard services.gitAvailable, !isCancelled() else { onConfigured([]); return [] }
         let paths = CleanupDiscoveryPaths(home: i.home, isLocal: services.isLocal)
         let claude = paths.expandingHome(i.claudeDir)
@@ -138,9 +144,10 @@ enum ProjectDiscovery {
         }
         if let codex {
             if let rolloutCacheURL, !isCancelled() { loadRolloutCache(rolloutCacheURL) }
+            let indexed = indexedRollouts?()
             history += CleanupTiming.measure("Codex rollout discovery") {
                 ["sessions", "archived_sessions"].flatMap {
-                    codexHistory(codex + "/" + $0, paths: paths, services: services, isCancelled: isCancelled)
+                    codexHistory(codex + "/" + $0, paths: paths, services: services, indexed: indexed, isCancelled: isCancelled)
                 }
             }
             if let rolloutCacheURL, !isCancelled() { saveRolloutCache(rolloutCacheURL, codex: codex) }
@@ -268,7 +275,7 @@ enum ProjectDiscovery {
     }
 
     private static func codexHistory(_ root: String, paths: CleanupDiscoveryPaths, services: Services,
-                                     isCancelled: () -> Bool) -> [Candidate] {
+                                     indexed: [String: String]?, isCancelled: () -> Bool) -> [Candidate] {
         guard let directory = paths.directory(root),
               let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         else { return [] }
@@ -305,6 +312,8 @@ enum ProjectDiscovery {
                 let cwd: String?
                 if let cached, cached.version == version {
                     cwd = cached.cwd
+                } else if let project = indexed?[path] {
+                    cwd = project
                 } else {
                     guard let file = paths.regularFile(path),
                           let data = CleanupTiming.measure("Codex rollout cwd read", { services.read(file, transcriptPrefix) })

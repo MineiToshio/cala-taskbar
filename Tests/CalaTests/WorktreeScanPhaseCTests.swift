@@ -14,6 +14,7 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         let projects = [DiscoveredProject(repoRoot: sandbox.repo, origins: [.userFolders])]
         var context = fixture.context(projects: projects)
         context.loadConfiguredProjects = { projects }
+        context.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: sandbox.base + "/cache"))
         return CleanupModel.scanRepos(context, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
             logURL: URL(fileURLWithPath: sandbox.base + "/log"), readOnly: true).rows
     }
@@ -50,7 +51,7 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         let file = "node_modules/package/patch"
         try sandbox.write(file, "draft", in: path)
         let row = try XCTUnwrap(scan(sandbox).first)
-        XCTAssertEqual(row.node.pinnedInventory?.aggregateCount, 1)
+        XCTAssertNil(row.node.pinnedInventory)
         XCTAssertNotNil(row.snapshotWarning)
         XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
         let approved = try XCTUnwrap(row.confirmedInventory(isCancelled: { false }))
@@ -101,7 +102,7 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         XCTAssertLessThan(elapsed, 15)
         XCTAssertEqual(rows.count, 2)
         for row in rows {
-            XCTAssertEqual(row.node.pinnedInventory?.aggregateCount, 1)
+            XCTAssertNil(row.node.pinnedInventory)
             XCTAssertEqual(row.node.ignoredFiles, 20_000)
             XCTAssertNotNil(row.snapshotWarning)
             XCTAssertGreaterThan(try XCTUnwrap(row.deleteBytes), 0)

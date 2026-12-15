@@ -31,6 +31,7 @@ struct CleanupScanProgress {
 
     mutating func finish(_ source: CleanupSourceID) {
         fractions[source] = 1
+        pending.removeValue(forKey: source)
         recordIfComplete()
     }
 
@@ -68,7 +69,22 @@ struct CleanupScanProgress {
             return tx("Analyzing worktrees · \(worktrees.done) of \(worktrees.total)",
                       "Analizando worktrees · \(worktrees.done) de \(worktrees.total)")
         }
-        let next = Self.sources.first { fractions[$0] == nil } ?? Self.sources.first { fractions[$0] != 1 }
+        let sizing = Self.sources.filter { pending[$0] != nil }.compactMap { source -> String? in
+            switch source {
+            case .browsers: return tx("browser caches", "cachés de navegadores")
+            case .projects: return tx("project dependencies", "dependencias de proyectos")
+            case .toolCaches: return tx("tool caches", "cachés de herramientas")
+            case .xcode: return "Xcode"
+            case .docker: return "Docker"
+            case .agentHistory: return tx("conversations", "conversaciones")
+            default: return nil
+            }
+        } + (worktrees.total > 0 && loading("worktrees") ? ["worktrees"] : [])
+        if !sizing.isEmpty {
+            let names = sizing.joined(separator: ", ")
+            return tx("Measuring " + names, "Midiendo " + names)
+        }
+        let next = Self.sources.first { fractions[$0] != 1 }
         switch next {
         case .browsers: return tx("Measuring browser caches", "Midiendo cachés de navegadores")
         case .agentHistory: return tx("Looking for old conversations", "Buscando conversaciones antiguas")

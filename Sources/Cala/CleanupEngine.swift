@@ -160,6 +160,7 @@ final class CleanupEngine {
 
     /// Emits cumulative rows in discovery order and passes earlier claims to subsequent sources.
     func discoverAll(_ ctx: CleanupContext, onBatch: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
+                     onPreview: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
                      onRows: ([CleanupRow]) -> Void) {
         let pass = cache.startGeneration().current
         var context = ctx
@@ -175,9 +176,19 @@ final class CleanupEngine {
         var prefetched: [CleanupSourceID: (roots: [String], lookup: CleanupLookup<[CleanupRow]>)] = [:]
         if ctx.deferChecks {
             for source in sources where sources.filter({ $0.id == source.id }).count == 1 {
-                guard let roots = source.discoveryRoots(initial) else { continue }
-                prefetched[source.id] = (roots, CleanupLookup {
-                    CleanupTiming.measure(source.id.rawValue + " discovery") { source.discover(initial) }
+                let roots = source.discoveryRoots(initial)
+                guard roots != nil || onPreview != nil, source.id != .worktrees, source.id != .appCaches else { continue }
+                prefetched[source.id] = (roots ?? [], CleanupLookup {
+                    func publish(_ rows: [CleanupRow]) {
+                        self.cache.deliver(pass) {
+                            if !initial.isCancelled() { onPreview?(source.id, rows) }
+                        }
+                    }
+                    let discovered = CleanupTiming.measure(source.id.rawValue + " discovery") {
+                        onPreview == nil ? source.discover(initial) : source.discoverPreview(initial, publish: publish)
+                    }
+                    publish(discovered)
+                    return discovered
                 })
             }
         }
@@ -196,9 +207,15 @@ final class CleanupEngine {
             for source in candidates {
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
                 let discovered: [CleanupRow]
-                if let early = prefetched[source.id],
-                   !early.roots.contains(where: { CacheSourceSupport.overlaps($0, any: context.claimed) }) {
-                    discovered = early.lookup.wait()
+                if let early = prefetched[source.id] {
+                    let candidates = early.lookup.wait()
+                    let occupied = Array(context.claimed.dropFirst(initial.claimed.count))
+                    let roots = early.roots.isEmpty ? candidates.flatMap { $0.paths + $0.measureRoots } : early.roots
+                    if !roots.contains(where: { CacheSourceSupport.overlaps($0, any: occupied) }) {
+                        discovered = candidates
+                    } else {
+                        discovered = CleanupTiming.measure(source.id.rawValue + " discovery with claims") { source.discover(context) }
+                    }
                 } else {
                     discovered = CleanupTiming.measure(source.id.rawValue + " discovery") { source.discover(context) }
                 }
@@ -267,12 +284,23 @@ final class CleanupEngine {
     /// Queues each discovery batch immediately. Cached sizes are visible while fresh work is queued.
     func scanProgressively(_ ctx: CleanupContext, include: @escaping (CleanupRow) -> Bool,
                            onBatch: @escaping (CleanupSourceID, [CleanupRow]) -> Void,
+                           onPreview: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
                            onRow: @escaping (CleanupRow) -> Void) {
         let pending = DispatchGroup()
         // Reserve tool roots in priority order, but let browsers and other sources
         // proceed while individual tool inventories are verified on workers.
         var progressive = ctx
         progressive.deferToolValidation = ctx.deferChecks
+        let publish: ((CleanupSourceID, [CleanupRow]) -> Void)? = onPreview.map { publish in
+            { category, rows in
+                publish(category, rows.filter(include).map {
+                    var row = self.preview($0, ctx)
+                    row.awaitingClaims = true
+                    row.isMeasuring = true
+                    return row
+                })
+            }
+        }
         discoverAll(progressive, onBatch: { category, rows in
             let offers = rows.filter(include)
             onBatch(category, offers.map { self.preview($0, ctx) })
@@ -283,7 +311,7 @@ final class CleanupEngine {
                     pending.leave()
                 }
             }
-        }) { _ in }
+        }, onPreview: publish) { _ in }
         pending.wait()
     }
 

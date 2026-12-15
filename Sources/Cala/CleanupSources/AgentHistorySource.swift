@@ -38,6 +38,16 @@ fileprivate struct HistoryItem {
     var allocated: [String: Int64] = [:]
 }
 
+struct CodexCleanupThread: Decodable {
+    let root_id: String
+    let id: String
+    let updated_at: Double
+    let archived: Int
+    let rollout_path: String
+    let path_count: Int
+    let cwd: String?
+}
+
 struct AgentHistorySource: CleanupSource {
     let id: CleanupSourceID = .agentHistory
     private let codexCLIIsRunning: () -> Bool
@@ -79,6 +89,20 @@ struct AgentHistorySource: CleanupSource {
         } || codexCLIIsRunning()
     }
 
+    static func readCodexIndex(_ ctx: CleanupContext) -> [String: [CodexCleanupThread]]? {
+        HistoryStore(ctx).threadStates()
+    }
+
+    static func projectDirectories(_ threads: [String: [CodexCleanupThread]]) -> [String: String] {
+        var directories: [String: String] = [:]
+        for thread in threads.values.joined() where thread.path_count == 1 {
+            guard let cwd = thread.cwd, cwd.hasPrefix("/") else { continue }
+            directories[thread.rollout_path] = cwd
+            if thread.rollout_path.hasSuffix(".jsonl") { directories[thread.rollout_path + ".zst"] = cwd }
+        }
+        return directories
+    }
+
     func discoveryRoots(_ ctx: CleanupContext) -> [String]? {
         let store = HistoryStore(ctx)
         return [store.claude, store.codex].compactMap { $0 }
@@ -87,8 +111,17 @@ struct AgentHistorySource: CleanupSource {
     func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] { discover(ctx) }
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
+        discoverPreview(ctx) { _ in }
+    }
+
+    func discoverPreview(_ ctx: CleanupContext, publish: ([CleanupRow]) -> Void) -> [CleanupRow] {
         let store = HistoryStore(ctx)
-        let items = store.discover()
+        let items = store.discover { items in publish(rows(items, store, pending: true)) }
+        return rows(items, store, pending: false)
+    }
+
+    private func rows(_ items: [HistoryItem], _ store: HistoryStore, pending: Bool) -> [CleanupRow] {
+        let ctx = store.ctx
         guard !ctx.isCancelled() else { return [] }
         return AgentConversationFilter.allCases.flatMap { filter in
             [false, true].map { codex -> CleanupRow in
@@ -118,7 +151,8 @@ struct AgentHistorySource: CleanupSource {
                                   paths: paths,
                                   safety: selected.isEmpty ? .showOnly : filter.isSafe ? .safe : .review,
                                   recognized: true, autoMarkable: false, conversationFilter: filter,
-                                  estimate: .init(bytes: bytes, kind: .exact),
+                                  estimate: .init(bytes: bytes, kind: ctx.previewCache == nil ? .exact : .upTo),
+                                  isMeasuring: pending,
                                   operation: selected.isEmpty ? .none : codex ? .commands(commands) : .removeItems(paths),
                                   canonicalSelectionRoots: scopes, conversationItems: selected)
             }
@@ -160,7 +194,9 @@ struct AgentHistorySource: CleanupSource {
                 actionContext = checked
             }
             guard let fresh = store.recheck(item), filter.includes(fresh, now: ctx.now),
-                  fresh.row == item else { skipped += 1; continue }
+                  fresh.row.paths == item.paths, fresh.row.identities == item.identities,
+                  fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
+                  fresh.row.detail == item.detail else { skipped += 1; continue }
             switch fresh.row.operation {
             case let .removeItems(paths):
                 let issues = CleanupFS.removeItems(paths, context: actionContext, recordDeletedBytes: { freed += $0 })
@@ -200,6 +236,49 @@ struct AgentHistorySource: CleanupSource {
     }
 }
 
+/// Transcript summaries are hints for the window. Deletion reads the sources again.
+final class CleanupTranscriptIndex: @unchecked Sendable {
+    struct Summary: Codable, Equatable {
+        let activity: Date?
+        let cwd: String?
+        let bytes: Int64
+    }
+
+    private struct Entry: Codable {
+        let version: CleanupPreviewCache.Version
+        let summary: Summary
+    }
+
+    private let url: URL
+    private let lock = NSLock()
+    private let previous: [String: Entry]
+    private var current: [String: Entry] = [:]
+
+    init(directory: URL) {
+        url = directory.appendingPathComponent("cleanup-transcripts-v1.json")
+        previous = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+    }
+
+    func summary(_ path: String, info: stat, refresh: Bool, read: () -> Summary?) -> Summary? {
+        let version = CleanupPreviewCache.Version(info)
+        if let hit = previous[path], hit.version == version {
+            lock.withLock { current[path] = hit }
+            return hit.summary
+        }
+        guard refresh, let summary = read(), CleanupPreviewCache.Version.read(path) == version else { return nil }
+        lock.withLock { current[path] = .init(version: version, summary: summary) }
+        return summary
+    }
+
+    func save() {
+        let entries = lock.withLock { current }
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
 /// A per-pass reader. Only successful desktop metadata decodes are reused, and only
 /// while the file identity is unchanged. Live PIDs and directory contents are refreshed.
 private final class HistoryStore {
@@ -212,10 +291,15 @@ private final class HistoryStore {
     private let fractional = ISO8601DateFormatter()
     private var codexTool: String?
     private var indexColumns = [String: Set<String>]()
+    private let transcripts: CleanupTranscriptIndex?
+    private let previewDevice: dev_t?
 
     init(_ ctx: CleanupContext) {
         self.ctx = ctx
+        transcripts = ctx.deferChecks ? ctx.previewCache.map { CleanupTranscriptIndex(directory: $0.directory) } : nil
         home = WorktreeCleanupCore.realPath(ctx.home)
+        var homeInfo = stat()
+        previewDevice = transcripts != nil && stat(home, &homeInfo) == 0 ? homeInfo.st_dev : nil
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         func store(_ key: String, defaultFolder: String) -> String? {
             let raw = ctx.environment.variables[key] ?? ctx.home + "/" + defaultFolder
@@ -235,56 +319,95 @@ private final class HistoryStore {
         var unknownActivity = Set<String>()
     }
 
-    private struct ThreadState: Decodable {
-        let root_id: String
-        let id: String
-        let updated_at: Double
-        let archived: Int
-        let rollout_path: String
-        let path_count: Int
-    }
 
     private func quiet(_ info: stat) -> Bool {
         let modified = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
         return ctx.now.timeIntervalSince1970 - modified >= 900
     }
 
-    func discover() -> [HistoryItem] {
-        var result = [HistoryItem]()
-        if let claude, let projects = names(claude + "/projects"), let state = claudeState() {
-            for slug in projects where allowedName(slug) {
-                if ctx.isCancelled() { return [] }
-                let root = claude + "/projects/" + slug
-                for name in names(root) ?? [] where name.hasSuffix(".jsonl") {
-                    if ctx.isCancelled() { return [] }
-                    if let item = claudeItem(root + "/" + name, state: state) { result.append(item) }
-                }
-            }
-        }
-        guard let files = rolloutFiles(), !files.isEmpty, let tool = verifiedCodex(), !ctx.isCancelled() else { return result }
-        guard let codex, let lockNames = names(codex + "/thread-writer-locks") else { return result }
-        let locks = Set(lockNames)
-        let ids = files.keys.sorted()
-        func add(_ ids: ArraySlice<String>, using threads: [String: [ThreadState]]) {
-            for id in ids {
-                guard !ctx.isCancelled() else { return }
-                if let item = codexItem(id, threads: threads[id], files: files, tool: tool, locks: locks) {
-                    result.append(item)
-                }
-            }
-        }
-        if let threads = threadStates() {
-            add(ids[...], using: threads)
-        } else {
-            // Very large databases can exceed the subprocess output bound. Keep
-            // individual groups eligible by falling back to bounded root batches.
+    func discover(publish: ([HistoryItem]) -> Void) -> [HistoryItem] {
+        let live = CleanupLookup { self.claudeSessions() }
+        let files = CleanupTiming.measure("Codex rollout paths") { rolloutFiles() ?? [:] }
+        let tool = files.isEmpty ? nil : verifiedCodex()
+        let locks = codex.flatMap { names($0 + "/thread-writer-locks") }.map(Set.init)
+        let threads: [String: [CodexCleanupThread]]
+        if tool == nil || locks == nil { threads = [:] }
+        else if let index = ctx.codexThreadIndex { threads = index.wait() ?? [:] }
+        else if let indexed = threadStates() { threads = indexed }
+        else if transcripts == nil {
+            // Standalone discovery can still read a store larger than the bulk output limit.
+            var groups: [String: [CodexCleanupThread]] = [:]
+            let ids = files.keys.sorted()
             for start in stride(from: 0, to: ids.count, by: 128) {
-                guard !ctx.isCancelled() else { return [] }
-                let batch = ids[start..<min(start + 128, ids.count)]
-                if let threads = threadStates(Array(batch)) { add(batch, using: threads) }
+                if ctx.isCancelled() { return [] }
+                let batch = Array(ids[start..<min(start + 128, ids.count)])
+                if let read = threadStates(batch) { groups.merge(read) { first, _ in first } }
+            }
+            threads = groups
+        } else { threads = [:] }
+
+        func codexHistory(_ id: String, refresh: Bool) -> HistoryItem? {
+            guard let tool, let locks else { return nil }
+            return codexItem(id, threads: threads[id], files: files, tool: tool, locks: locks, refresh: refresh)
+        }
+        let ids = threads.keys.sorted()
+        if transcripts == nil {
+            let (paths, state) = live.wait()
+            let claude = paths.compactMap { ctx.isCancelled() ? nil : claudeItem($0, state: state) }
+            return claude + ids.compactMap { ctx.isCancelled() ? nil : codexHistory($0, refresh: true) }
+        }
+
+        let codexIndexed = CleanupTiming.measure("indexed Codex offers") {
+            collect(ids, workers: 5) { codexHistory($0, refresh: false) }
+        }
+        if !codexIndexed.isEmpty { publish(ids.compactMap { codexIndexed[$0] }) }
+        let refreshed = CleanupLookup {
+            self.collect(ids.filter { codexIndexed[$0] == nil }, workers: CleanupLimits.progressiveWorkers) { codexHistory($0, refresh: true) }
+        }
+        let (paths, state) = live.wait()
+        let claudeIndexed = CleanupTiming.measure("indexed Claude offers") {
+            collect(paths, workers: 3) { claudeItem($0, state: state, refresh: false) }
+        }
+        publish(paths.compactMap { claudeIndexed[$0] } + ids.compactMap { codexIndexed[$0] })
+        let claudeRefreshed = collect(paths.filter { claudeIndexed[$0] == nil }, workers: 3) {
+            claudeItem($0, state: state, refresh: true)
+        }
+        let codexRefreshed = refreshed.wait()
+        if !ctx.isCancelled() { transcripts?.save() }
+        return paths.compactMap { claudeIndexed[$0] ?? claudeRefreshed[$0] }
+            + ids.compactMap { codexIndexed[$0] ?? codexRefreshed[$0] }
+    }
+
+    private func collect(_ keys: [String], workers limit: Int,
+                         read: (String) -> HistoryItem?) -> [String: HistoryItem] {
+        let lock = NSLock()
+        var results = [String: HistoryItem]()
+        let workers = min(limit, keys.count)
+        if workers == 0 { return results }
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            var local = [String: HistoryItem]()
+            for offset in stride(from: worker, to: keys.count, by: workers) {
+                if ctx.isCancelled() { break }
+                let key = keys[offset]
+                local[key] = read(key)
+            }
+            lock.withLock { results.merge(local) { first, _ in first } }
+        }
+        return results
+    }
+
+    private func claudeSessions() -> ([String], ClaudeState?) {
+        var claudePaths: [String] = []
+        let state = CleanupTiming.measure("Claude session state") { claudeState() }
+        if let claude, let projects = names(claude + "/projects"), state != nil {
+            for slug in projects where allowedName(slug) {
+                if ctx.isCancelled() { return ([], nil) }
+                let root = claude + "/projects/" + slug
+                claudePaths += (names(root) ?? []).filter { $0.hasSuffix(".jsonl") }.map { root + "/" + $0 }
             }
         }
-        return result
+
+        return (claudePaths, state)
     }
 
     /// Finish checking use before taking the final session and metadata snapshot.
@@ -412,14 +535,15 @@ private final class HistoryStore {
         return nil
     }
 
-    private func claudeItem(_ path: String, state currentState: @autoclosure () -> ClaudeState?) -> HistoryItem? {
+    private func claudeItem(_ path: String, state currentState: @autoclosure () -> ClaudeState?,
+                            refresh: Bool = true) -> HistoryItem? {
         guard let claude else { return nil }
         let parts = path.dropFirst((claude + "/projects/").count).split(separator: "/")
         guard parts.count == 2, allowedName(String(parts[0])), path.hasSuffix(".jsonl") else { return nil }
         let id = String(parts[1].dropLast(6)).lowercased()
         guard UUID(uuidString: id) != nil, let info = eligibleFile(path),
-              var activity = transcriptActivity(path), let state = currentState(), !state.open.contains(id),
-              !state.unknownActivity.contains(id) else { return nil }
+              let state = currentState(), !state.open.contains(id), !state.unknownActivity.contains(id),
+              var activity = transcriptSummary(path, info, refresh: refresh)?.activity else { return nil }
         activity = max(activity, state.activity[id] ?? .distantPast)
         let sibling = String(path.dropLast(6))
         var roots = [path]
@@ -439,7 +563,7 @@ private final class HistoryStore {
                 bytes += Int64(entry.st_blocks) * 512
                 if name.hasPrefix(sibling + "/subagents/"), entry.st_mode & S_IFMT == S_IFREG,
                    name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zst") {
-                    guard let latest = transcriptActivity(name), lstat(name, &entry) == 0, expected.matches(entry) else { return nil }
+                    guard let latest = transcriptSummary(name, entry, refresh: refresh)?.activity, lstat(name, &entry) == 0, expected.matches(entry) else { return nil }
                     activity = max(activity, latest)
                 }
             }
@@ -456,9 +580,10 @@ private final class HistoryStore {
     private func eligibleFile(_ path: String) -> stat? {
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
-              quiet(info), ctx.sameVolumeAsHome(path),
-              !CacheSourceSupport.overlaps(path, any: ctx.claimed),
-              let handle = readHandle(path) else { return nil }
+              quiet(info), info.st_flags & UInt32(SF_DATALESS) == 0,
+              !CacheSourceSupport.overlaps(path, any: ctx.claimed) else { return nil }
+        if let previewDevice { return info.st_dev == previewDevice ? info : nil }
+        guard ctx.sameVolumeAsHome(path), let handle = readHandle(path) else { return nil }
         var opened = stat()
         guard fstat(handle.fileDescriptor, &opened) == 0, CleanupFS.Identity(opened) == CleanupFS.Identity(info) else { return nil }
         return info
@@ -472,15 +597,27 @@ private final class HistoryStore {
         return HistoryItem(row: row, activity: activity, archived: archived)
     }
 
-    /// Verify the opening Codex session record and read the last message, skipping trailing bookkeeping.
-    private func transcriptActivity(_ path: String, codexID: String? = nil) -> Date? {
-        CleanupTiming.measure("conversation parsing") { readTranscriptActivity(path, codexID: codexID) }
+    private func transcriptSummary(_ path: String, _ info: stat, codexID: String? = nil,
+                                   cwd: String? = nil, refresh: Bool) -> CleanupTranscriptIndex.Summary? {
+        func read() -> CleanupTranscriptIndex.Summary {
+            var project = cwd
+            let activity = CleanupTiming.measure(path.hasSuffix(".zst") ? "decode zstd transcript" : "read transcript tail") {
+                readTranscriptActivity(path, version: .init(info), codexID: codexID, cwd: &project)
+            }
+            return .init(activity: activity, cwd: project, bytes: Int64(info.st_blocks) * 512)
+        }
+        if let transcripts { return transcripts.summary(path, info: info, refresh: refresh) { read() } }
+        return read()
     }
 
     private static let transcriptTailLimit = 8 * 1024 * 1024
 
-    private func readTranscriptActivity(_ path: String, codexID: String?) -> Date? {
+    private func readTranscriptActivity(_ path: String, version: CleanupPreviewCache.Version,
+                                        codexID: String?, cwd: inout String?) -> Date? {
         guard let handle = readHandle(path) else { return nil }
+        var opened = stat()
+        guard fstat(handle.fileDescriptor, &opened) == 0, CleanupPreviewCache.Version(opened) == version,
+              opened.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
         do {
             if path.hasSuffix(".zst") {
                 #if SWIFT_PACKAGE
@@ -490,35 +627,54 @@ private final class HistoryStore {
                 var blocks: [Data] = []
                 var retained = 0
                 var clipped = false
-                var needsHeader = codexID != nil
+                var first = 0
+                var needsHeader = true
                 while !reader.finished {
                     guard !ctx.isCancelled() else { return nil }
-                    var tail = try reader.read(upTo: 128 * 1024)
+                    let tail = try reader.read(upTo: 128 * 1024)
                     if needsHeader {
-                        guard let headerEnd = tail.firstIndex(of: 10), let codexID,
-                              validCodexHeader(tail[..<headerEnd], id: codexID) else { return nil }
-                        tail = Data(tail[tail.index(after: headerEnd)...])
+                        guard let headerEnd = tail.firstIndex(of: 10),
+                              transcriptHeader(tail[..<headerEnd], codexID: codexID, cwd: &cwd) else { return nil }
                         needsHeader = false
                     }
                     if !tail.isEmpty { blocks.append(tail); retained += tail.count }
-                    while let first = blocks.first, retained - first.count >= Self.transcriptTailLimit {
-                        retained -= blocks.removeFirst().count
+                    while first < blocks.count, retained - blocks[first].count >= Self.transcriptTailLimit {
+                        retained -= blocks[first].count
+                        blocks[first] = Data()
+                        first += 1
                         clipped = true
+                    }
+                    if first >= 64 {
+                        blocks.removeFirst(first)
+                        first = 0
                     }
                 }
                 guard !needsHeader else { return nil }
-                let tail = blocks.reduce(into: Data()) { $0.append($1) }
-                return try timestamp(in: tail.suffix(Self.transcriptTailLimit),
-                                     startIsBoundary: !clipped && retained <= Self.transcriptTailLimit, codex: codexID != nil)
+                // Most transcripts have their last message in the final block.
+                var tail = Data()
+                for index in blocks.indices.dropFirst(first).reversed() {
+                    tail = blocks[index] + tail
+                    let boundary = !clipped && index == first && tail.count <= Self.transcriptTailLimit
+                    if let activity = try timestamp(in: tail.suffix(Self.transcriptTailLimit),
+                                                    startIsBoundary: boundary, codex: codexID != nil) { return activity }
+                    if tail.count >= Self.transcriptTailLimit { break }
+                }
+                return nil
                 #else
                 // The standalone cleanup smoke check does not link Cala's Zstd reader.
                 return nil
                 #endif
             }
-            if let codexID {
-                guard let prefix = try handle.read(upToCount: 128 * 1024), let headerEnd = prefix.firstIndex(of: 10),
-                      validCodexHeader(prefix[..<headerEnd], id: codexID) else { return nil }
-            }
+            if let prefix = try handle.read(upToCount: codexID == nil ? 16 * 1024 : 128 * 1024),
+               let headerEnd = prefix.firstIndex(of: 10) {
+                guard transcriptHeader(prefix[..<headerEnd], codexID: codexID, cwd: &cwd) else { return nil }
+                if codexID == nil, cwd == nil {
+                    for line in prefix.suffix(from: headerEnd + 1).split(separator: 10, maxSplits: 8) {
+                        _ = transcriptHeader(line, codexID: nil, cwd: &cwd)
+                        if cwd != nil { break }
+                    }
+                }
+            } else if codexID != nil { return nil }
             let end = try handle.seekToEnd()
             let limit = min(end, UInt64(Self.transcriptTailLimit))
             var length = min(limit, 16 * 1024)
@@ -533,12 +689,17 @@ private final class HistoryStore {
         return nil
     }
 
-    private func validCodexHeader(_ data: Data, id: String) -> Bool {
-        guard let record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              record["type"] as? String == "session_meta",
-              let payload = record["payload"] as? [String: Any],
-              let internalID = (payload["id"] as? String)?.lowercased() else { return false }
-        return internalID == id
+    private func transcriptHeader(_ data: Data, codexID: String?, cwd: inout String?) -> Bool {
+        let record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let codexID {
+            guard record?["type"] as? String == "session_meta",
+                  let payload = record?["payload"] as? [String: Any],
+                  (payload["id"] as? String)?.lowercased() == codexID else { return false }
+            cwd = (payload["cwd"] as? String) ?? cwd
+        } else {
+            cwd = (record?["cwd"] as? String) ?? cwd
+        }
+        return true
     }
 
     private func timestamp(in data: Data, startIsBoundary: Bool, codex: Bool) throws -> Date? {
@@ -615,7 +776,7 @@ private final class HistoryStore {
 
     /// Read the index once per discovery, with the live WAL visible. Execution
     /// restricts the same query to the approved root and its descendants.
-    private func threadStates(_ ids: [String]? = nil) -> [String: [ThreadState]]? {
+    func threadStates(_ ids: [String]? = nil) -> [String: [CodexCleanupThread]]? {
         guard let codex, let files = names(codex) else { return nil }
         let stores = files.filter { $0.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil }
         guard let latest = stores.max(by: { $0.compare($1, options: .numeric) == .orderedAscending }) else { return nil }
@@ -668,6 +829,7 @@ private final class HistoryStore {
             ? "max(t.updated_at, coalesce(t.updated_at_ms / 1000.0, 0))"
             : "t.updated_at"
         let limit = ids.map { "AND id IN (" + $0.map { "'" + $0 + "'" }.joined(separator: ",") + ")" } ?? ""
+        let cwd = columns.contains("cwd") ? "t.cwd" : "NULL"
         let sql = """
             WITH RECURSIVE edges(parent, child) AS (\(edges.joined(separator: " UNION "))),
             family(root, member) AS (
@@ -682,7 +844,7 @@ private final class HistoryStore {
             ),
             paths(path, copies) AS (SELECT path, count(*) FROM normalized GROUP BY path)
             SELECT family.root AS root_id, family.member AS id, \(activity) AS updated_at,
-                \(archive) AS archived, t.rollout_path,
+                \(archive) AS archived, t.rollout_path, \(cwd) AS cwd,
                 coalesce(paths.copies, 0) AS path_count
             FROM family LEFT JOIN threads t ON t.id=family.member LEFT JOIN normalized n ON n.id=t.id LEFT JOIN paths ON paths.path=n.path
             """
@@ -691,12 +853,12 @@ private final class HistoryStore {
         let decoder = JSONDecoder()
         // A missing child/index field excludes its family, not unrelated results from this batch.
         guard let rows = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [[String: Any]] else { return nil }
-        var threads: [String: [ThreadState]] = [:]
+        var threads: [String: [CodexCleanupThread]] = [:]
         var invalid = Set<String>()
         for row in rows {
             guard let root = row["root_id"] as? String else { return nil }
             guard let data = try? JSONSerialization.data(withJSONObject: row),
-                  let entry = try? decoder.decode(ThreadState.self, from: data) else {
+                  let entry = try? decoder.decode(CodexCleanupThread.self, from: data) else {
                 invalid.insert(root)
                 continue
             }
@@ -705,8 +867,8 @@ private final class HistoryStore {
         return threads.filter { !invalid.contains($0.key) }
     }
 
-    private func codexItem(_ id: String, threads: [ThreadState]?, files: [String: [String]], tool: String,
-                           locks cachedLocks: Set<String>? = nil) -> HistoryItem? {
+    private func codexItem(_ id: String, threads: [CodexCleanupThread]?, files: [String: [String]], tool: String,
+                           locks cachedLocks: Set<String>? = nil, refresh: Bool = true) -> HistoryItem? {
         guard let codex, let threads, let root = threads.first(where: { $0.id == id }) else { return nil }
         let activeIDs = [ctx.environment.variables["CODEX_THREAD_ID"], ProcessInfo.processInfo.environment["CODEX_THREAD_ID"]]
             .compactMap { $0?.lowercased() }
@@ -721,11 +883,13 @@ private final class HistoryStore {
                   identities[path] == nil, !activeIDs.contains(thread.id),
                   thread.updated_at.isFinite, thread.updated_at > 0, let info = eligibleFile(path), info.st_nlink == 1 else { return nil }
             // The index can lag behind the transcript, including for compressed rollouts.
-            guard let transcript = transcriptActivity(path, codexID: thread.id) else { return nil }
+            guard let summary = transcriptSummary(path, info, codexID: thread.id, cwd: thread.cwd, refresh: refresh),
+                  let transcript = summary.activity else { return nil }
             activity = max(activity, transcript, Date(timeIntervalSince1970: thread.updated_at))
             guard CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
             identities[path] = CleanupFS.Identity(info)
-            allocated[path] = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
+            allocated[path] = transcripts == nil
+                ? CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled) : summary.bytes
         }
         guard ctx.now.timeIntervalSince(activity) >= 900,
               let locks = cachedLocks ?? names(codex + "/thread-writer-locks").map(Set.init),

@@ -291,3 +291,131 @@ enum DiskEstimate {
         }
     }
 }
+
+/// Reuses upper bounds while a directory's identity and modification time match.
+final class CleanupPreviewCache: @unchecked Sendable {
+    struct Version: Codable, Equatable {
+        let device: Int32
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanos: Int
+        let changedSeconds: Int
+        let changedNanos: Int
+
+        init(_ st: stat) {
+            device = st.st_dev
+            inode = st.st_ino
+            size = st.st_size
+            modifiedSeconds = st.st_mtimespec.tv_sec
+            modifiedNanos = st.st_mtimespec.tv_nsec
+            changedSeconds = st.st_ctimespec.tv_sec
+            changedNanos = st.st_ctimespec.tv_nsec
+        }
+
+        static func read(_ path: String) -> Self? {
+            var info = stat()
+            return lstat(path, &info) == 0 ? .init(info) : nil
+        }
+    }
+
+    private struct Allocation: Codable {
+        let version: Version
+        let bytes: Int64
+        let measured: Date
+    }
+
+    struct ToolResult: Codable {
+        let inputs: [String: Version]
+        let environmentKey: String
+        let stdout: String
+        let status: Int32
+        let cacheDisabled: Bool
+        let checked: Date
+    }
+
+    private struct Contents: Codable {
+        var allocations: [String: Allocation] = [:]
+        var tools: [String: ToolResult] = [:]
+    }
+
+    let directory: URL
+    private let lock = NSLock()
+    private var saved: Contents?
+    private let url: URL
+
+    init(directory: URL) {
+        self.directory = directory
+        url = directory.appendingPathComponent("cleanup-previews.json")
+    }
+
+    private func load() -> Contents {
+        if let saved { return saved }
+        let contents = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Contents.self, from: $0) } ?? Contents()
+        saved = contents
+        return contents
+    }
+
+    func allocation(_ root: String, isCancelled: () -> Bool) -> Int64? {
+        guard !isCancelled(), let version = Version.read(root) else { return nil }
+        if let old = lock.withLock({ load().allocations[root] }), old.version == version,
+           Date().timeIntervalSince(old.measured) < CleanupLimits.rescanAfter { return old.bytes }
+        guard let bytes = DiskEstimate.allocatedPreview(root, isCancelled: isCancelled),
+              Version.read(root) == version else { return nil }
+        lock.withLock {
+            var contents = load()
+            contents.allocations[root] = .init(version: version, bytes: bytes, measured: Date())
+            saved = contents
+        }
+        return bytes
+    }
+
+    func tool(_ key: String) -> ToolResult? { lock.withLock { load().tools[key] } }
+
+    func storeTool(_ result: ToolResult, key: String) {
+        lock.withLock {
+            var contents = load()
+            contents.tools[key] = result
+            saved = contents
+        }
+    }
+
+    func save() {
+        lock.withLock {
+            guard var contents = saved else { return }
+            contents.allocations = contents.allocations.filter { Date().timeIntervalSince($0.value.measured) < 86_400 }
+            contents.tools = contents.tools.filter { Date().timeIntervalSince($0.value.checked) < 86_400 }
+            guard let data = try? JSONEncoder().encode(contents) else { return }
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try? data.write(to: url, options: .atomic)
+            saved = contents
+        }
+    }
+}
+
+extension DiskEstimate {
+    /// Allocated space before APFS sharing, suitable for a preview labelled “up to”.
+    static func allocatedPreview(_ root: String, isCancelled: () -> Bool) -> Int64? {
+        var bytes: Int64 = 0
+        var links = Set<ino_t>()
+        var rootInfo = stat()
+        guard lstat(root, &rootInfo) == 0, rootInfo.st_mode & S_IFMT == S_IFDIR else { return nil }
+        let device = rootInfo.st_dev
+        var complete = true
+        func count(_ path: String, _ kind: Int32, _ info: stat?) -> Bool {
+            if kind == FTS_ERR || kind == FTS_DNR || kind == FTS_NS { complete = false }
+            guard let info, info.st_dev == device else { return false }
+            if kind == FTS_F, info.st_nlink == 1 || links.insert(info.st_ino).inserted {
+                bytes += Int64(info.st_blocks) * 512
+            }
+            return kind == FTS_D
+        }
+        if WorktreeCleanupCore.walkMetadata(root, isCancelled: isCancelled, count), complete { return bytes }
+        guard !isCancelled() else { return nil }
+        bytes = 0
+        links.removeAll()
+        complete = true
+        WorktreeCleanupCore.walk(root, shouldContinue: { !isCancelled() }, count)
+        return complete && !isCancelled() ? bytes : nil
+    }
+}
