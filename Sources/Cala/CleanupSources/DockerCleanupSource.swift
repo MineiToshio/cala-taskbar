@@ -25,6 +25,10 @@ struct DockerCleanupSource: CleanupSource {
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
         var result = CleanupRunResult(rowID: row.id, done: false,
                                       problems: [tx("Docker: this option is no longer available.", "Docker: la opción ya no está disponible.")])
+        guard ["docker:containers", "docker:images"].contains(row.id) else {
+            result.problems = [Self.unbounded]
+            return result
+        }
         guard row.source == id, row.isSelectable,
               let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               var session = CleanupDeveloperToolSession(ctx),
@@ -40,12 +44,7 @@ struct DockerCleanupSource: CleanupSource {
         // A command describes one target. Intersect with the fresh inventory, never
         // expand the approval when another row or process frees a resource.
         let allowed = Set(approved)
-        let eligible = commands.filter { candidate in
-            guard allowed.contains(candidate) else { return false }
-            guard row.id == "docker:volumes" else { return true }
-            guard let name = candidate.arguments.last, let created = row.dockerVolumeCreation[name] else { return false }
-            return current.dockerVolumeCreation[name] == created
-        }
+        let eligible = commands.filter { allowed.contains($0) }
         guard !eligible.isEmpty, let identity = row.identities[socket] else { return result }
         for batch in Self.batches(eligible) {
             guard localListener(socket, home: ctx.home),
@@ -65,6 +64,11 @@ struct DockerCleanupSource: CleanupSource {
         if result.done { result.problems = [] }
         else { result.skippedItems = approved.count - eligible.count }
         return result
+    }
+
+    private static var unbounded: String {
+        tx("Docker cannot limit this operation to the items you reviewed. Nothing was deleted.",
+           "Docker no puede limitar esta operación a los elementos revisados. No se borró nada.")
     }
 
     private func discover(_ docker: String, _ session: CleanupDeveloperToolSession, home: String) -> [CleanupRow] {
@@ -143,12 +147,13 @@ struct DockerCleanupSource: CleanupSource {
         guard CleanupFS.Identity.read(socket) == identity else { return [] }
         func offer(_ key: String, _ type: String, _ title: String, _ actions: [[String]], warning: String? = nil) -> CleanupRow? {
             guard let bytes = usageByType[type], bytes > 0, !actions.isEmpty else { return nil }
+            let blocked = key == "volumes" || key == "buildCache"
             return CleanupRow(id: "docker:" + key, source: id, title: engine + " · " + title,
                               detail: tx("Docker estimates this space inside its virtual disk.",
                                          "Docker estima este espacio dentro de su disco virtual."),
-                              warning: warning, safety: warning == nil ? .safe : .review,
-                              recognized: true, autoMarkable: warning == nil, estimate: .init(bytes: bytes, kind: .upTo),
-                              operation: .commands(actions.map { .init(executable: docker, arguments: $0, timeout: 120,
+                              warning: blocked ? Self.unbounded : warning, safety: blocked ? .showOnly : .review,
+                              recognized: true, autoMarkable: false, blockedReason: blocked ? Self.unbounded : nil, estimate: .init(bytes: bytes, kind: .upTo),
+                              operation: blocked ? .none : .commands(actions.map { .init(executable: docker, arguments: $0, timeout: 120,
                                                                       extraEnvironment: endpoint) }),
                               identities: [socket: identity], dockerVolumeCreation: key == "volumes" ? volumes : [:])
         }
@@ -320,14 +325,18 @@ struct CleanupDeveloperToolSession {
     private final class WorkingDirectory {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("cala-tools-" + UUID().uuidString)
 
+        let identity: WorktreeDirectoryID
+
         init?() {
             do {
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
             } catch { return nil }
+            guard let id = WorktreeDirectoryID.read(url.path) else { return nil }
+            identity = id
         }
 
-        deinit { try? FileManager.default.removeItem(at: url) }
+        deinit { if WorktreeDirectoryID.read(url.path) == identity { _ = rmdir(url.path) } }
     }
 
     private let directory: WorkingDirectory

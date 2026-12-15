@@ -309,17 +309,17 @@ final class WorktreeDeletionTests: XCTestCase {
         }
         let leaves = try XCTUnwrap(model.visibleSections.first?.children.first?.children)
         let failed = try XCTUnwrap(leaves.first { $0.title == "failed" })
-        XCTAssertTrue(failed.diagnostic)
-        XCTAssertNil(failed.item)
-        XCTAssertFalse(model.canToggle(failed))
+        XCTAssertFalse(failed.diagnostic)
+        XCTAssertNotNil(failed.item)
+        XCTAssertTrue(model.canToggle(failed))
         XCTAssertTrue(leaves.compactMap(\.item).allSatisfy(model.canSelect))
         model.toggleAllSelection()
-        XCTAssertEqual(model.selectionCount, 2)
+        XCTAssertEqual(model.selectionCount, 3)
         model.worktrees[3].checkingState = false
         model.restoreChoices()
-        XCTAssertEqual(Set(model.worktreePlan.rows.map(\.name)), ["ready", "checking"])
+        XCTAssertEqual(Set(model.worktreePlan.rows.map(\.name)), ["ready", "failed", "checking"])
         model.toggleSelection(try XCTUnwrap(leaves.first { $0.title == "locked" }))
-        XCTAssertEqual(model.selectionCount, 3)
+        XCTAssertEqual(model.selectionCount, 4)
         model.closeWindow()
     }
 }

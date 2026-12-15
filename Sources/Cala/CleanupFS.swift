@@ -1,8 +1,36 @@
 import Darwin
 import Foundation
+import CryptoKit
 
 /// Validates cleanup paths and applies filesystem actions without following symlinks.
 enum CleanupFS {
+    /// Read exactly the pinned length without disturbing another reader's offset.
+    static func digest(_ fd: Int32, size: Int64, isCancelled: () -> Bool) -> Data? {
+        guard size >= 0 else { return nil }
+        var hash = SHA256(), offset: Int64 = 0
+        var buffer = [UInt8](repeating: 0, count: Int(min(size, 256 * 1024)))
+        while offset < size {
+            guard !isCancelled() else { return nil }
+            let n = pread(fd, &buffer, min(buffer.count, Int(size - offset)), offset)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { return nil }
+            buffer.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0.prefix(n))) }
+            offset += Int64(n)
+        }
+        return Data(hash.finalize())
+    }
+
+    static func content(_ parent: Int32, _ name: String, _ st: stat, _ cancelled: () -> Bool) -> Data? {
+        let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG, Identity(opened) == Identity(st),
+              let bytes = digest(fd, size: st.st_size, isCancelled: cancelled),
+              fstat(fd, &opened) == 0, Identity(opened) == Identity(st) else { return nil }
+        return bytes
+    }
+
     struct Identity: Equatable {
         let device: dev_t
         let inode: ino_t
@@ -14,7 +42,19 @@ enum CleanupFS {
         let modifiedSeconds: Int
         let modifiedNanos: Int
 
+        let changedSeconds: Int
+        let changedNanos: Int
+        var digest: Data?
+
+        func matches(_ info: stat) -> Bool {
+            var observed = Identity(info)
+            observed.digest = digest
+            return self == observed
+        }
+
         init(_ info: stat) {
+            changedSeconds = info.st_mode & S_IFMT == S_IFREG ? info.st_ctimespec.tv_sec : 0
+            changedNanos = info.st_mode & S_IFMT == S_IFREG ? info.st_ctimespec.tv_nsec : 0
             device = info.st_dev
             inode = info.st_ino
             birthSeconds = info.st_birthtimespec.tv_sec
@@ -70,7 +110,12 @@ enum CleanupFS {
                     excluding(path + "/" + relative)
                     continue
                 }
-                result[path + "/" + relative] = Identity(entry)
+                var pin = Identity(entry)
+                if pin.type == S_IFREG {
+                    guard let bytes = content(fd, name, entry, ctx.isCancelled) else { return false }
+                    pin.digest = bytes
+                }
+                result[path + "/" + relative] = pin
                 if entry.st_mode & S_IFMT == S_IFDIR {
                     let child = openat(fd, name, directoryFlags)
                     guard child >= 0 else { return false }
@@ -167,7 +212,7 @@ enum CleanupFS {
             defer { close(fd) }
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_dev == device,
-                  context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true else {
+                  context.approvedEntries.map({ $0[path]?.matches(info) == true }) ?? true else {
                 problems.append(problem(root, tx("The folder is on another volume.", "La carpeta está en otro volumen.")))
                 continue
             }
@@ -180,6 +225,14 @@ enum CleanupFS {
                 continue
             }
             if let reason = stopBeforeRemoval() { return problems + [reason] }
+            var started = false
+            func begin() -> Bool {
+                if started { return true }
+                guard let latest = context.busyPaths(for: path), Set(latest) == Set(busy),
+                      outsideCheckout(fd, home: context.home), verifyRoot(root) else { return false }
+                started = true
+                return true
+            }
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
             if kept.contains(where: { contains($0, rootKey) }) { continue }
             let walk = Removal(
@@ -187,7 +240,7 @@ enum CleanupFS {
                 keep: kept.filter { contains(rootKey, $0) },
                 busy: scopedBusy, isCancelled: context.isCancelled, record: record
             )
-            if let issue = walk.empty(fd, path: path) { problems.append(issue) }
+            if let issue = walk.empty(fd, path: path, begin: begin) { problems.append(issue) }
         }
         return problems
     }
@@ -197,7 +250,7 @@ enum CleanupFS {
         // Preflight every member before deleting the first transcript or companion.
         let issues = changeItems(paths, context: context) { parent, name, path, _ in
             guard let info = entry(at: parent, name: name),
-                  context.approvedEntries.map({ $0[path] == Identity(info) }) ?? true else {
+                  context.approvedEntries.map({ $0[path]?.matches(info) == true }) ?? true else {
                 return problem(path, tx("The item changed.", "El elemento cambió."))
             }
             return nil
@@ -211,7 +264,7 @@ enum CleanupFS {
     }
 
     static func deletePinnedFolder(_ dir: WorktreeRegenerableDir, approved: Identity, ctx: CleanupContext,
-                                   beforeDelete: ((String) -> Void)? = nil) -> String? {
+                                   beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil) -> String? {
         guard allowedPath(dir.path, home: ctx.home) == dir.path,
               let identity = dir.identity, let inventory = dir.pinnedInventory,
               Identity.read(dir.path) == approved, approved.device == homeDevice(ctx.home) else {
@@ -219,7 +272,12 @@ enum CleanupFS {
         }
         beforeDelete?(dir.path)
         return WorktreeCleanupCore.deletePinnedTree(dir.path, identity: identity, inventory: inventory,
-                                                   isCancelled: ctx.isCancelled)
+                                                   isCancelled: ctx.isCancelled, beforeFirstUnlink: {
+            guard let users = ctx.busyPaths(for: dir.path), !CacheSourceSupport.overlaps(dir.path, any: users),
+                  validate?() != false else {
+                throw WorktreeCleanupError(message: tx("The folder changed or is in use.", "La carpeta cambió o está en uso."))
+            }
+        })
     }
 
     /// A directory descriptor remains valid even after a rename out of the approved tree.
@@ -234,48 +292,79 @@ enum CleanupFS {
         name.hasPrefix(recoveryPrefix) && UUID(uuidString: String(name.dropFirst(recoveryPrefix.count))) != nil
     }
 
+    /// One lazily created holder per open parent. Never recurse into a holder:
+    /// an unexpected entry, or one we couldn't restore, must survive.
+    final class Isolation {
+        let holder = recoveryPrefix + UUID().uuidString
+        private(set) var fd: Int32 = -1
+        private var identity: WorktreeDirectoryID?
+        private let parent: Int32
+        private let base: String
+
+        init(_ parent: Int32, _ base: String) {
+            self.parent = parent
+            self.base = base
+        }
+
+        func prepare(device: dev_t) -> Bool {
+            if fd >= 0 { return inPlace() }
+            guard stillAtPath(parent, base), mkdirat(parent, holder, 0o700) == 0 else { return false }
+            fd = openat(parent, holder, directoryFlags)
+            var info = stat()
+            guard fd >= 0, fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+                  info.st_dev == device else { return false }
+            identity = WorktreeDirectoryID(info)
+            return inPlace()
+        }
+
+        func inPlace() -> Bool {
+            identity != nil && entry(at: parent, name: holder).flatMap(WorktreeDirectoryID.init) == identity
+                && stillAtPath(parent, base)
+        }
+
+        deinit {
+            if fd >= 0 {
+                if inPlace() { _ = unlinkat(parent, holder, AT_REMOVEDIR) }
+                close(fd)
+            }
+        }
+    }
+
     /// A public name can change even after its last fstatat. Move just that entry
     /// into a fresh sibling directory and verify what actually moved. The original
     /// parent and leaf are encoded by the layout, even if the process stops here.
     static func isolatedUnlink(parent: Int32, name: String, path: String, expected: stat,
-                               isCancelled: () -> Bool, beforeMove: (() -> Void)? = nil,
+                               isCancelled: () -> Bool, digest: Data? = nil, isolation: Isolation? = nil,
+                               authorize: (() -> Bool)? = nil, beforeMove: (() -> Void)? = nil,
                                verify: (Int32, stat) -> Bool = { _, _ in true }) -> String? {
         let changed = tx("The item changed or could not be isolated safely.", "El elemento cambió o no se pudo aislar de forma segura.")
-        let base = (path as NSString).deletingLastPathComponent
-        let holder = recoveryPrefix + UUID().uuidString
+        let space = isolation ?? Isolation(parent, (path as NSString).deletingLastPathComponent)
+        defer { withExtendedLifetime(space) {} }
         guard name != ".", name != "..", !name.isEmpty, !name.contains("/"), !isRecoveryName(name),
-              !isCancelled(), stillAtPath(parent, base), mkdirat(parent, holder, 0o700) == 0 else { return changed }
-        let fd = openat(parent, holder, directoryFlags)
-        guard fd >= 0 else { return changed }
-        defer { close(fd) }
-        var folder = stat()
-        guard fstat(fd, &folder) == 0, folder.st_uid == geteuid(), folder.st_mode & 0o077 == 0,
-              folder.st_dev == expected.st_dev, let identity = WorktreeDirectoryID(folder) else { return changed }
-        func inPlace() -> Bool {
-            stillAtPath(parent, base) && entry(at: parent, name: holder).flatMap(WorktreeDirectoryID.init) == identity
-        }
-        defer {
-            // Never recurse into a recovery directory. A nonempty one must survive.
-            if inPlace() { _ = unlinkat(parent, holder, AT_REMOVEDIR) }
-        }
+              !isCancelled(), space.prepare(device: expected.st_dev) else { return changed }
+        let fd = space.fd
         func matches(_ a: stat, _ b: stat, includingChangeTime: Bool) -> Bool {
-            Identity(a) == Identity(b) && a.st_mode == b.st_mode && a.st_nlink == b.st_nlink
+            WorktreeCleanupCore.sameMovedEntry(a, b) && a.st_size == b.st_size
+                && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+                && a.st_mode == b.st_mode && a.st_nlink == b.st_nlink
                 && a.st_uid == b.st_uid && a.st_gid == b.st_gid && a.st_flags == b.st_flags
                 && (!includingChangeTime || (a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec
                     && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec))
         }
-        guard !isCancelled(), inPlace(), let current = entry(at: parent, name: name),
+        guard !isCancelled(), let current = entry(at: parent, name: name),
               matches(expected, current, includingChangeTime: true) else { return changed }
+        let bytes = expected.st_mode & S_IFMT == S_IFREG ? digest ?? content(parent, name, current, isCancelled) : nil
+        guard expected.st_mode & S_IFMT != S_IFREG || bytes != nil else { return changed }
         beforeMove?()
         guard renameatx_np(parent, name, fd, name, UInt32(RENAME_EXCL)) == 0 else { return changed }
         // Rename updates ctime. Pin the new ctime before any further content checks.
         if let moved = entry(at: fd, name: name), matches(current, moved, includingChangeTime: false),
-           verify(fd, moved), !isCancelled(), inPlace(),
+           verify(fd, moved), bytes == nil || content(fd, name, moved, isCancelled) == bytes, !isCancelled(), space.inPlace(), authorize?() != false,
            let final = entry(at: fd, name: name), matches(moved, final, includingChangeTime: true),
            unlinkat(fd, name, final.st_mode & S_IFMT == S_IFDIR ? AT_REMOVEDIR : 0) == 0 { return nil }
         if renameatx_np(fd, name, parent, name, UInt32(RENAME_EXCL)) == 0 { return changed }
         return tx("Deletion stopped. Check the item kept at ", "Se detuvo la eliminación. Revisa el elemento conservado en ")
-            + base + "/" + holder + "/" + name
+            + (path as NSString).deletingLastPathComponent + "/" + space.holder + "/" + name
     }
 
     private static func changeItems(_ paths: [String], context: CleanupContext,
@@ -491,7 +580,7 @@ enum CleanupFS {
             return Identity.read(path) == identity ? bytes : 0
         }
 
-        func empty(_ fd: Int32, path: String) -> String? {
+        func empty(_ fd: Int32, path: String, begin: () -> Bool) -> String? {
             guard outsideCheckout(fd, home: home) else { return problem(path, protectedTree) }
             let listingFD = openat(fd, ".", directoryFlags)
             guard listingFD >= 0 else { return problem(path, tx("Could not read the folder.", "No se pudo leer la carpeta.")) }
@@ -518,15 +607,17 @@ enum CleanupFS {
                 }
                 if name != ".", name != ".." { names.append(name) }
             }
+            let isolation = Isolation(fd, path)
             for name in names {
                 if isCancelled() { return cancelled }
-                let issue = remove(at: fd, name: name, path: path + "/" + name)
+                let issue = remove(at: fd, name: name, path: path + "/" + name, isolation: isolation, begin: begin)
                 if firstProblem == nil { firstProblem = issue }
             }
             return firstProblem
         }
 
-        func remove(at parent: Int32, name: String, path: String) -> String? {
+        func remove(at parent: Int32, name: String, path: String,
+                    isolation: Isolation? = nil, begin: () -> Bool = { true }) -> String? {
             if isCancelled() { return cancelled }
             guard pathKey(name) != ".git", !isRecoveryName(name), hasNoGitMarker(parent) else { return problem(path, protectedTree) }
             let key = pathKey(path)
@@ -536,7 +627,7 @@ enum CleanupFS {
             guard let info = entry(at: parent, name: name) else {
                 return errno == ENOENT ? nil : problem(path, tx("Could not verify the item.", "No se pudo verificar el elemento."))
             }
-            guard info.st_dev == device, approved.map({ $0[path] == Identity(info) }) ?? true else { return problem(path, tx("The item changed.", "El elemento cambió.")) }
+            guard info.st_uid == geteuid(), info.st_dev == device, approved.map({ $0[path]?.matches(info) == true }) ?? true else { return problem(path, tx("The item changed.", "El elemento cambió.")) }
             if (info.st_mode & S_IFMT) != S_IFDIR {
                 if keepDescendant { return nil }
                 guard outsideCheckout(parent, home: home) else { return problem(path, protectedTree) }
@@ -545,7 +636,9 @@ enum CleanupFS {
                       entry(at: parent, name: name).map(Identity.init) == Identity(info) else {
                     return problem(path, tx("The item changed.", "El elemento cambió."))
                 }
-                if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: info, isCancelled: isCancelled) {
+                guard begin() else { return problem(path, busyUnavailable) }
+                if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: info, isCancelled: isCancelled,
+                                              digest: approved?[path]?.digest, isolation: isolation) {
                     return problem(path, issue)
                 }
                 record?(bytes)
@@ -559,14 +652,15 @@ enum CleanupFS {
             guard fstat(fd, &opened) == 0, sameEntry(info, opened) else {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
-            if let issue = empty(fd, path: path) { return issue }
+            if let issue = empty(fd, path: path, begin: begin) { return issue }
             if keepDescendant { return nil }
             if isCancelled() { return cancelled }
             guard outsideCheckout(fd, home: home), CleanupFS.stillAtPath(fd, path),
                   let current = entry(at: parent, name: name), Identity(opened) == Identity(current) else {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
-            if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: current, isCancelled: isCancelled) {
+            guard begin() else { return problem(path, busyUnavailable) }
+            if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: current, isCancelled: isCancelled, isolation: isolation) {
                 return problem(path, issue)
             }
             record?(Int64(current.st_blocks) * 512)

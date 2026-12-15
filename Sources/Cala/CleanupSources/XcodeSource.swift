@@ -1,6 +1,6 @@
 import Foundation
 
-/// Offers only verified build outputs that Xcode can regenerate.
+/// DerivedData can contain arbitrary local files, even inside Build.
 struct XcodeSource: CleanupSource {
     let id: CleanupSourceID = .xcode
     private let xcodeBundleID = "com.apple.dt.Xcode"
@@ -22,8 +22,10 @@ struct XcodeSource: CleanupSource {
         let (roots, identities) = CacheSourceSupport.verifiedDirectories(local, layout: "xcode", ctx: ctx)
         guard !roots.isEmpty else { return [] }
         let offer = CleanupRow(id: "xcode:derived-data", source: id, title: "Xcode",
-                               detail: tx("Xcode recreates these files as needed.", "Xcode los crea otra vez cuando hacen falta."),
-                               paths: roots, measureRoots: roots, safety: .safe, recognized: true, autoMarkable: true,
+                               detail: "DerivedData",
+                               warning: tx("Deletes everything in these build folders, including personal files.",
+                                           "Se borrará todo en estas carpetas de compilación, incluidos los archivos personales."),
+                               paths: roots, measureRoots: roots, safety: .review, recognized: true, autoMarkable: false,
                                requiresClosedApps: [xcodeBundleID], operation: .emptyContents(roots: roots, keep: []),
                                identities: identities)
         return CacheSourceSupport.checkUsage([offer], ctx)

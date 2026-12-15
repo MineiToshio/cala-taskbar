@@ -29,7 +29,7 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertTrue(runner.calls.isEmpty)
     }
 
-    func testNpmUsesReportedCacheAndOfficialCommand() throws {
+    func testNpmUsesPinnedFilesAndNeverRunsClean() throws {
         let cache = try directory("custom/npm/_cacache")
         runner.respond("npm", ["config", "get", "cache"], [.success(home.path + "/custom/npm\n")])
         let clean = ["cache", "clean", "--force", "--cache", home.path + "/custom/npm"]
@@ -42,11 +42,11 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertEqual(source.measure(row, ctx)?.kind, .exact)
         XCTAssertFalse(row.isRecommended)
         assertCommand(row, "npm", clean, timeout: 120)
-        XCTAssertEqual(source.perform(row, ctx), CleanupRunResult(rowID: row.id, done: true))
+        XCTAssertTrue(source.perform(row, ctx).done)
         XCTAssertEqual(runner.calls.map(\.command.arguments), [
-            ["config", "get", "cache"], ["config", "get", "cache"], clean
+            ["config", "get", "cache"], ["config", "get", "cache"]
         ])
-        XCTAssertEqual(runner.calls.map(\.command.timeout), [10, 10, 120])
+        XCTAssertEqual(runner.calls.map(\.command.timeout), [10, 10])
         for call in runner.calls {
             XCTAssertEqual(call.command.extraEnvironment, Self.fixedEnvironment)
             XCTAssertEqual(call.environment["HOME"], home.path)
@@ -272,8 +272,11 @@ final class ToolCacheSourceTests: XCTestCase {
 
         let rows = source.discover(ctx)
         XCTAssertEqual(rows.map(\.paths), [[pnpm], [uv], [pods]])
-        assertCommand(rows[0], "pnpm", ["store", "prune", "--config.cache-dir=.", "--store-dir", home.path + "/pnpm/store"], timeout: 600)
-        assertCommand(rows[1], "uv", ["cache", "prune", "--cache-dir", uv], timeout: 300)
+        for store in rows.prefix(2) {
+            XCTAssertFalse(store.isSelectable)
+            XCTAssertFalse(source.perform(store, ctx).done)
+            XCTAssertEqual(store.operation, .none)
+        }
         assertCommand(rows[2], "pod", ["cache", "clean", "--all"], timeout: 120, environment: ["CP_CACHE_DIR": pods])
         XCTAssertEqual(rows.map { source.measure($0, ctx)?.kind }, [.upTo, .upTo, .exact])
         XCTAssertFalse(rows.contains(where: \.isRecommended))
@@ -289,7 +292,7 @@ final class ToolCacheSourceTests: XCTestCase {
         var busy: [String]? = [store + "-other/a"]
         let ctx = context(["pnpm"], busy: { busy })
         let row = try XCTUnwrap(source.discover(ctx).only)
-        XCTAssertTrue(row.isSelectable)
+        XCTAssertFalse(row.isSelectable)
         for paths: [String]? in [[store], [store + "/files/ab/package"], nil] {
             busy = paths
             XCTAssertTrue(source.discover(ctx).isEmpty)
@@ -301,8 +304,8 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(source.perform(row, ctx).done)
         XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("prune") })
         runner.respond("pnpm", ["store", "path", "--store-dir", base], [.success(store)])
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertEqual(runner.calls.last?.command.arguments, clean)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments == clean })
     }
 
     func testTwoToolsClaimingOneStoreCannotBothContributeToSelection() throws {
@@ -352,15 +355,13 @@ final class ToolCacheSourceTests: XCTestCase {
         let ctx = context(["bun"])
         let row = try XCTUnwrap(source.discover(ctx).only)
 
+        try writeFile("bun/new-file")
         let previous = appLanguageOverride
         defer { appLanguageOverride = previous }
         appLanguageOverride = "es"
-        XCTAssertEqual(source.perform(row, ctx), .init(rowID: row.id, done: false, problems: ["Bun: No se pudo liberar espacio."]))
-        appLanguageOverride = "en"
-        XCTAssertEqual(source.perform(row, ctx), .init(rowID: row.id, done: false, problems: ["Bun: Could not free up space."]))
-        let cleanup = try XCTUnwrap(runner.calls.last)
-        XCTAssertEqual(cleanup.environment["BUN_INSTALL_CACHE_DIR"], path)
-        XCTAssertEqual(cleanup.environment["TMPDIR"], cleanup.cwd)
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("rm") })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path + "/new-file"))
     }
 
     func testOnlySupportedDownloadsAndGoBuildsAreOffered() throws {
@@ -370,7 +371,7 @@ final class ToolCacheSourceTests: XCTestCase {
         let rows = source.discover(context(["go", "brew", "npx", "cargo", "gradle", "mvn"]))
         let row = try XCTUnwrap(rows.only)
         XCTAssertEqual(row.id, "toolCaches:go-build")
-        XCTAssertTrue(row.isRecommended)
+        XCTAssertFalse(row.isRecommended)
         assertCommand(row, "go", ["clean", "-cache"], timeout: 300, environment: ["GOCACHE": builds])
         XCTAssertEqual(runner.calls.map(\.command.arguments), [["env", "GOCACHE"]])
     }

@@ -22,12 +22,44 @@ struct CalaBackup: Identifiable, Equatable {
 
 /// Discovers saved work and restores git refs or checkouts moved to Trash.
 enum CleanupBackups {
+    // Keep a recovery index independent of the scan cache and legacy Trash
+    // journal. A missing session must not make the final checkout disappear.
+    private static let recoveryLock = NSLock()
+
+    private static func registry(_ log: URL) -> URL {
+        log.deletingLastPathComponent().appendingPathComponent("saved-worktrees.json")
+    }
+
+    private static func saved(_ log: URL) throws -> [String: Set<String>] {
+        let url = registry(log)
+        guard WorktreeCleanupCore.pathExists(url.path) else {
+            if errno == ENOENT { return [:] }
+            throw CocoaError(.fileReadUnknown)
+        }
+        guard WorktreeCleanupCore.owned(url.path, directory: false) else { throw CocoaError(.fileReadNoPermission) }
+        return try JSONDecoder().decode([String: Set<String>].self, from: Data(contentsOf: url))
+    }
+
+    static func remember(repo: String, ref: String, trashLog: URL) throws {
+        try recoveryLock.withLock {
+            var index = try saved(trashLog)
+            guard index[repo, default: []].insert(ref).inserted else { return }
+            let url = registry(trashLog)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(index).write(to: url, options: .atomic)
+            let file = try FileHandle(forWritingTo: url)
+            defer { try? file.close() }
+            try file.synchronize()
+        }
+    }
+
     static func list(repos: [String]) -> [CalaBackup] {
         // Discovery is read-only. AppPaths.supportDirectory can migrate the old support folder.
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let current = support.appendingPathComponent("Cala/trashed-worktrees.json")
         let legacy = support.appendingPathComponent("MacTaskbar/trashed-worktrees.json")
-        return list(repos: repos, trashLog: FileManager.default.fileExists(atPath: current.path) ? current : legacy)
+        let remembered = (try? saved(current)) ?? [:]
+        return list(repos: repos + Array(remembered.keys), trashLog: FileManager.default.fileExists(atPath: current.path) ? current : legacy)
     }
 
     static func list(repos: [String], trashLog: URL) -> [CalaBackup] {
@@ -35,7 +67,8 @@ enum CleanupBackups {
     }
 
     static func list(repos: [String], trashLog: URL, includeRepo: (String) -> Bool) -> [CalaBackup] {
-        let roots = (repos + WorktreeTrashLog.load(trashLog).map(\.repo)).filter(includeRepo)
+        let remembered = (try? saved(trashLog)) ?? [:]
+        let roots = (repos + WorktreeTrashLog.load(trashLog).map(\.repo) + Array(remembered.keys)).filter(includeRepo)
         var backups: [CalaBackup] = []
         for repo in Set(roots.map(WorktreeCleanupCore.realPath)) where WorktreeCleanupCore.isRealDirectory(repo) {
             let result = WorktreeGit.run(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(objecttype)",
@@ -75,10 +108,10 @@ enum CleanupBackups {
         for (tag, type) in [("-work", CalaBackup.Kind.work), ("-changes", .legacyChanges), ("-reflog", .reflog)] where name.hasSuffix(tag) {
             if type == .legacyChanges {
                 // stash create writes W(H,I), with an index commit I whose only parent is H.
-                let w = WorktreeGit.readText(["show", "-s", "--format=%P", sha], cwd: repo)
+                let w = WorktreeGit.readText(["show", "--no-show-signature", "--no-ext-diff", "--no-textconv", "-s", "--format=%P", sha], cwd: repo)
                 let parents = w.out.split(whereSeparator: \.isWhitespace)
                 guard w.status == 0, parents.count == 2 else { break }
-                let index = WorktreeGit.readText(["show", "-s", "--format=%P%n%s", String(parents[1])], cwd: repo)
+                let index = WorktreeGit.readText(["show", "--no-show-signature", "--no-ext-diff", "--no-textconv", "-s", "--format=%P%n%s", String(parents[1])], cwd: repo)
                 guard index.status == 0, index.out.hasPrefix(String(parents[0]) + "\nindex on ") else { break }
             }
             name = String(name.dropLast(tag.count))
@@ -103,7 +136,8 @@ enum CleanupBackups {
             guard r.status == 0 else { return .failure(.init(message: tx("Could not restore the copy.", "No se pudo recuperar la copia."))) }
             commit = r.out.trimmingCharacters(in: .newlines)
         }
-        let base = "cala/restaurado-" + name + "-" + b.sha.prefix(8)
+        let shortName = name.utf8.count > 200 ? "worktree" : name
+        let base = "cala/restaurado-" + shortName + "-" + b.sha.prefix(8)
         var number = 1
         while true {
             let branch = number == 1 ? base : base + "-\(number)"
@@ -126,7 +160,8 @@ enum CleanupBackups {
         var template = (parent + "/.cala-restore-XXXXXX").utf8CString
         guard let temp = template.withUnsafeMutableBufferPointer({ mkdtemp($0.baseAddress!).map { String(cString: $0) } })
         else { return .failure(failure) }
-        defer { _ = rmdir(temp) }
+        guard let temporaryID = WorktreeDirectoryID.read(temp) else { return .failure(failure) }
+        defer { if WorktreeDirectoryID.read(temp) == temporaryID { _ = rmdir(temp) } }
         let checkout = temp + "/checkout"
         do {
             let branch = try restoreAsBranch(b).get()
@@ -142,11 +177,12 @@ enum CleanupBackups {
                 return .failure(.init(message: tx("The copy was kept at \(checkout).", "Se conservó la copia en \(checkout).")))
             }
             let backlink = URL(fileURLWithPath: String(admin.out.dropLast())).appendingPathComponent("gitdir")
+            guard let checkoutID = WorktreeDirectoryID.read(checkout) else { return .failure(failure) }
             beforePublish?(path)
-            guard renamex_np(checkout, path, UInt32(RENAME_EXCL)) == 0 else {
-                let cleanup = WorktreeGit.run(["worktree", "remove", "--", checkout], cwd: b.repoRoot)
-                if cleanup.status != 0 { return .failure(.init(message: tx("The copy was kept at \(checkout).", "Se conservó la copia en \(checkout)."))) }
-                return .failure(.init(message: tx("The destination is in use. Branch \(branch) was saved.", "El destino está ocupado. La rama \(branch) está guardada.")))
+            guard WorktreeDirectoryID.read(temp) == temporaryID, WorktreeDirectoryID.read(checkout) == checkoutID,
+                  renamex_np(checkout, path, UInt32(RENAME_EXCL)) == 0 else {
+                return .failure(.init(message: tx("The destination changed. Check the copy at \(checkout).",
+                                                  "El destino cambió. Revisa la copia en \(checkout).")))
             }
             do { try Data((WorktreeCleanupCore.realPath(parent) + "/" + (path as NSString).lastPathComponent + "/.git\n").utf8).write(to: backlink, options: .atomic) }
             catch { return .failure(.init(message: tx("The copy was restored at \(path), but its Git record could not be updated.", "Se recuperó la copia en \(path), pero no se pudo actualizar su registro de Git."))) }

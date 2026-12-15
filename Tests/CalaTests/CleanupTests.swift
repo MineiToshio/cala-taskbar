@@ -910,7 +910,7 @@ final class CleanupTests: XCTestCase {
             model.worktrees = [row]
             let leaf = try XCTUnwrap(model.visibleSections.first?.children.first?.children.first)
             let warning = try XCTUnwrap(leaf.detail)
-            XCTAssertTrue(warning.contains("Se perderán 2 archivos grandes"))
+            XCTAssertTrue(warning.contains("2 archivos superan el límite de la copia"))
             model.toggleSelection(leaf)
             let confirmation = try XCTUnwrap(model.requestRemoval())
             XCTAssertEqual(confirmation.unverifiedItems.map(\.warning), [locked ? "Bloqueado: manual · " + warning : warning])
@@ -922,7 +922,8 @@ final class CleanupTests: XCTestCase {
             model.performRemoval(runWorktrees: { plan in
                 WorktreeRemoval.run(plan, usage: { _ in [] }, finishedOnly: true, home: fixture.home)
             }, finished: { completed.fulfill() })
-            wait(for: [completed], timeout: 10)
+            // Two 100 MB files now require an isolated byte check as well as Git verification.
+            wait(for: [completed], timeout: 30)
             let result = try XCTUnwrap(model.result)
             XCTAssertEqual(result.skipped, 0, result.notes.joined())
             XCTAssertFalse(wtExists(path))

@@ -29,11 +29,20 @@ struct ToolCacheSource: CleanupSource {
                   !row.measureRoots.contains(where: { CacheSourceSupport.overlaps($0, any: claimed) }) else { return false }
             claimed += row.measureRoots
             return true
-        }
+        }.map(restrictSharedStore)
+    }
+
+    private func restrictSharedStore(_ row: CleanupRow) -> CleanupRow {
+        guard row.id == Cache.pnpm.rowID || row.id == Cache.uv.rowID else { return row }
+        var blocked = row
+        blocked.blockedReason = Self.sharedStore
+        blocked.warning = Self.sharedStore
+        blocked.operation = .none
+        return blocked
     }
 
     func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
-        ctx.deferToolValidation ? validated(row, ctx) : row
+        ctx.deferToolValidation ? restrictSharedStore(validated(row, ctx)) : row
     }
 
     private func validated(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
@@ -61,15 +70,6 @@ struct ToolCacheSource: CleanupSource {
             offer.blockedReason = tx("Some npm files cannot be verified or belong to another user.",
                                      "Algunos archivos de npm no se pueden verificar o pertenecen a otro usuario.")
         }
-        if cache == .pnpm, let root = offer.paths.first,
-           offer.identities[root + "/links"] != nil || offer.identities[root + "/projects"] != nil {
-            // A global virtual store can be the live target of node_modules symlinks.
-            // Only pnpm may prune it, and only after an explicit review.
-            offer.safety = .review
-            offer.autoMarkable = false
-            offer.warning = tx("Projects may link to this shared store. Pruning it can break them until you reinstall dependencies.",
-                               "Hay proyectos que pueden usar enlaces a este almacén compartido. Si lo limpias, podrían dejar de funcionar hasta que reinstales sus dependencias.")
-        }
         return offer
     }
 
@@ -84,18 +84,13 @@ struct ToolCacheSource: CleanupSource {
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
+        if let reason = row.blockedReason { return .init(rowID: row.id, done: false, problems: [reason]) }
         guard row.source == id, row.isSelectable, let cache = Cache(rowID: row.id), !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false)
         }
         let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }.map { validated($0, ctx) }
-        if cache == .pnpm {
-            // Some versions append a version to --store-dir. Check the same executable and flags before inspecting processes.
-            guard let store = rediscovered.first, store.paths == row.paths,
-                  store.operation == row.operation, case let .commands(commands) = store.operation,
-                  let command = commands.first, let path = store.paths.first,
-                  queriedRoot(command.executable, ["store", "path"] + Self.pnpmStoreOption(path), ctx)?.path == path else {
-                return .init(rowID: row.id, done: false, problems: [tx("Could not verify the approved pnpm store.", "No se pudo verificar el almacén de pnpm aprobado.")])
-            }
+        guard cache != .pnpm, cache != .uv else {
+            return .init(rowID: row.id, done: false, problems: [Self.sharedStore])
         }
         var verification = ctx
         verification.deferChecks = false
@@ -111,7 +106,9 @@ struct ToolCacheSource: CleanupSource {
                     tx("Could not verify the npm cache again. Scan again.", "No se pudo volver a verificar la caché de npm. Vuelve a analizar.")])
             }
             let bytes = CleanupMeasure.exact(row.paths, excluding: [], isCancelled: ctx.isCancelled)
-            let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx)
+            let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, validate: {
+                CleanupFS.isAcceptableRoot(folder.path, home: ctx.home) && !CacheSourceSupport.isConfigurationPath(folder.path, ctx)
+            })
             return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0 },
                          freedBytes: problem == nil ? bytes : 0)
         }
@@ -120,32 +117,18 @@ struct ToolCacheSource: CleanupSource {
             return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? tx("The cache changed. Scan again.", "La caché cambió. Vuelve a buscarla.")])
         }
 
-        for command in commands {
-            guard !ctx.isCancelled() else { return .init(rowID: row.id, done: false) }
-            if cache == .pnpm, let root = row.paths.first {
-                for name in ["links", "projects"] {
-                    let path = root + "/" + name
-                    guard CleanupFS.Identity.read(path) == row.identities[path] else {
-                        return .init(rowID: row.id, done: false, problems: [tx("The store changed. Scan again.", "El almacén cambió. Vuelve a analizar.")])
-                    }
-                }
-            }
-            // Usage probes can block. Re-pin after them, immediately before the
-            // tool applies its own cache semantics (notably pnpm's shared store).
-            let verified = CacheSourceSupport.validated(current, layout: cache.rawValue, ctx: ctx)
-            guard verified.operation == row.operation, verified.identities == row.identities else {
-                return .init(rowID: row.id, done: false, problems: [tx("The cache changed.", "La caché cambió.")])
-            }
-            let output = run(command, ctx)
-            if !Self.succeeded(output) {
-                let error = output.timedOut ? tx("The operation timed out.", "Se agotó el tiempo de espera.")
-                    : tx("Could not free up space.", "No se pudo liberar espacio.")
-                return .init(rowID: row.id, done: false, problems: ["\(current.title): \(error)"])
-            }
-        }
-        // These commands do not consistently report reclaimed bytes. A directory size
-        // change during the command could also include changes by a different process.
-        return .init(rowID: row.id, done: true)
+        // External cleaners resolve their paths again and cannot be restricted to
+        // approved inodes. Use the same descriptor-based removal as other caches.
+        guard !commands.isEmpty else { return .init(rowID: row.id, done: false) }
+        var approved = row, checked = current
+        approved.operation = .emptyContents(roots: row.paths, keep: [])
+        checked.operation = approved.operation
+        return CacheSourceSupport.perform(approved, fresh: [checked], ctx: ctx)
+    }
+
+    private static var sharedStore: String {
+        tx("This shared cache cannot be pruned safely. Its files were kept.",
+           "Se conservaron los archivos porque esta caché es compartida.")
     }
 
     private enum Tool: CaseIterable {
@@ -305,8 +288,10 @@ struct ToolCacheSource: CleanupSource {
     ) -> CleanupRow {
         let command = Self.command(executable, arguments, timeout: timeout, environment: environment)
         return .init(id: cache.rowID, source: id, title: cache.title, detail: "",
-                     paths: [root.path], measureRoots: [root.path], safety: .safe, recognized: true,
-                     autoMarkable: cache == .goBuild, operation: .commands([command]))
+                     warning: tx("All files in this cache will be deleted, including local changes.",
+                                 "Se borrarán todos los archivos de esta caché, incluidos los cambios locales."),
+                     paths: [root.path], measureRoots: [root.path], safety: .review, recognized: true,
+                     autoMarkable: false, operation: .commands([command]))
     }
 
     private func checkBusyPaths(in rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
@@ -383,7 +368,8 @@ struct ToolCacheSource: CleanupSource {
             return .init(status: -1, stdout: "", stderr: "", timedOut: false, launchFailed: true)
         }
         let cwd = String(cString: template)
-        defer { try? FileManager.default.removeItem(atPath: cwd) }
+        let identity = WorktreeDirectoryID.read(cwd)
+        defer { if let identity, WorktreeDirectoryID.read(cwd) == identity { _ = rmdir(cwd) } }
         var environment = ctx.environment.processEnvironment(base: ProcessInfo.processInfo.environment)
         environment["HOME"] = ctx.home
         environment["PWD"] = cwd

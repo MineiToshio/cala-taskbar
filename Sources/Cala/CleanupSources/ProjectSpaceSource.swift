@@ -92,9 +92,9 @@ struct ProjectSpaceSource: CleanupSource {
                   let relative = WorktreeCleanupCore.relative(offered.path, to: root),
                   CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
                   WorktreeDirectoryID.read(offered.path) == offered.identity,
-                  let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled),
+                  let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled, deferGenerated: ctx.deferProjectInventory),
                   WorktreeDirectoryID.read(offered.path) == offered.identity,
-                  offered.pinnedInventory.map({ $0 == inventory }) ?? !row.needsDependencyInventory else { return nil }
+                  offered.pinnedInventory.map({ $0.agrees(with: inventory) }) ?? !row.needsDependencyInventory else { return nil }
             var pinned = offered
             pinned.pinnedInventory = inventory
             return pinned
@@ -123,7 +123,7 @@ struct ProjectSpaceSource: CleanupSource {
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         guard paths.directory(root)?.path == root else { return unavailable }
         let activity = lastActivity(project)
-        let fresh = WorktreeCleanupCore.regenerableDirs(wt: root, isCancelled: ctx.isCancelled)
+        let fresh = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: false, isCancelled: ctx.isCancelled)
         let lastUsed = activity.flatMap { lastDependencyActivity(fresh.map(\.path), since: $0) }
         // Deleting a verified sibling changes the parent mtime. An explicitly reviewed group
         // still needs unchanged markers, directory identities, inventories and an idle process check.
@@ -134,21 +134,23 @@ struct ProjectSpaceSource: CleanupSource {
         var freedBytes: Int64 = 0
         for offered in row.dependencyFolders {
             let path = offered.path
-            guard offered.pinnedInventory != nil, fresh.contains(offered),
+            var markers = offered
+            markers.pinnedInventory = nil
+            guard offered.pinnedInventory != nil, fresh.contains(markers),
                   let approved = row.identities[path],
                   CleanupFS.Identity.read(path) == approved,
                   eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx),
-                  let busy = ctx.busyPaths(for: path), !inUse(path, busy: busy),
                   !ctx.isCancelled() else {
                 problems.append(path + ": " + tx("The folder is in use or could not be verified.", "La carpeta está en uso o no se pudo verificar."))
                 continue
             }
             let bytes = CleanupMeasure.exact([path], excluding: [], isCancelled: ctx.isCancelled)
-            guard WorktreeCleanupCore.regenerableDirs(wt: root, only: path, isCancelled: ctx.isCancelled).first == offered else {
-                problems.append(path + ": " + tx("The folder changed before it could be deleted.", "La carpeta cambió antes de poder eliminarla."))
-                continue
-            }
-            if let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete) {
+            if let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete, validate: {
+                // deletePinnedTree already checked the full inventory. Re-read Git
+                // and the manifests after the process probe without hashing it again.
+                return WorktreeCleanupCore.regenerableDirs(wt: root, only: path, pinInventory: false,
+                                                            isCancelled: ctx.isCancelled).first == markers
+            }) {
                 problems.append(path + ": " + problem)
             } else { freedBytes += bytes }
         }

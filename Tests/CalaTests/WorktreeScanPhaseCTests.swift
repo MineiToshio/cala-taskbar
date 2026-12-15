@@ -78,8 +78,11 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         XCTAssertEqual(row.node.ignoredFiles, 2)
         XCTAssertEqual(row.confirmedInventory(isCancelled: { false })?.ignoredDigests?.count, 1)
         try sandbox.write("node_modules/package/.git", "foreign", in: path)
-        XCTAssertFalse(try XCTUnwrap(scan(sandbox).first).canSelectForCleanup)
-        XCTAssertNil(row.confirmedInventory(isCancelled: { false }))
+        let failed = try XCTUnwrap(scan(sandbox).first)
+        XCTAssertTrue(failed.canSelectForCleanup)
+        XCTAssertNil(failed.confirmedInventory(isCancelled: { false }))
+        try FileManager.default.removeItem(atPath: path + "/node_modules/package/.git")
+        XCTAssertNotNil(failed.confirmedInventory(isCancelled: { false }))
     }
 
     func testFullScanBudgetWithLargeIgnoredTrees() throws {

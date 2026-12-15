@@ -432,12 +432,12 @@ private final class HistoryStore {
                   }) else { return nil }
             for (name, expected) in entries {
                 var entry = stat()
-                guard lstat(name, &entry) == 0, CleanupFS.Identity(entry) == expected,
+                guard lstat(name, &entry) == 0, expected.matches(entry),
                       quiet(entry) else { return nil }
                 bytes += Int64(entry.st_blocks) * 512
                 if name.hasPrefix(sibling + "/subagents/"), entry.st_mode & S_IFMT == S_IFREG,
                    name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zst") {
-                    guard let latest = transcriptActivity(name), CleanupFS.Identity.read(name) == expected else { return nil }
+                    guard let latest = transcriptActivity(name), lstat(name, &entry) == 0, expected.matches(entry) else { return nil }
                     activity = max(activity, latest)
                 }
             }
@@ -730,7 +730,7 @@ private final class HistoryStore {
               !threads.contains(where: { locks.contains($0.id + ".lock") }),
               !ctx.isCancelled(), identities.allSatisfy({ path, identity in
                   var info = stat()
-                  return lstat(path, &info) == 0 && info.st_nlink == 1 && CleanupFS.Identity(info) == identity
+                  return lstat(path, &info) == 0 && info.st_nlink == 1 && identity.matches(info)
               }) else { return nil }
         guard let path = files[id]?.first else { return nil }
         let roots = [path] + allocated.keys.filter { $0 != path }.sorted()
