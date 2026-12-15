@@ -92,6 +92,77 @@ final class WorktreeScanPhaseATests: XCTestCase {
         XCTAssertNil(snapshot.owner(in: empty))
     }
 
+    func testManagedGitIsSkippedOnlyByDisplayCapture() throws {
+        let sandbox = try WTSandbox()
+        let pipe = Pipe()
+        var actions: posix_spawn_file_actions_t?
+        XCTAssertEqual(posix_spawn_file_actions_init(&actions), 0)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        XCTAssertEqual(posix_spawn_file_actions_adddup2(&actions, pipe.fileHandleForReading.fileDescriptor, STDIN_FILENO), 0)
+        XCTAssertEqual(posix_spawn_file_actions_addclose(&actions, pipe.fileHandleForWriting.fileDescriptor), 0)
+        var argv = ["/usr/bin/git", "-C", sandbox.repo, "hash-object", "--stdin"].map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        XCTAssertEqual(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0), 0)
+        var envp: [UnsafeMutablePointer<CChar>?] = [nil]
+        let (pid, status) = WorktreeProcessUsage.spawn("/usr/bin/git") {
+            posix_spawn(&$0, "/usr/bin/git", &actions, nil, &argv, &envp)
+        }
+        XCTAssertEqual(status, 0)
+        guard status == 0 else { return }
+        defer {
+            pipe.fileHandleForWriting.closeFile()
+            kill(pid, SIGTERM)
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+        }
+        let identity = try XCTUnwrap(WorktreeProcessUsage.Identity.read(pid))
+        XCTAssertEqual(identity.parentPID, getpid())
+        XCTAssertTrue(WorktreeProcessUsage.isManagedGit(pid, identity: identity))
+        var reused = identity
+        reused.parentPID = 1
+        XCTAssertFalse(WorktreeProcessUsage.isManagedGit(pid, identity: reused))
+        let wrongStart = WorktreeProcessUsage.Identity(uid: identity.uid, seconds: identity.seconds + 1,
+            microseconds: identity.microseconds, executable: identity.executable, parentPID: getpid())
+        XCTAssertFalse(WorktreeProcessUsage.isManagedGit(pid, identity: wrongStart))
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        var liveOwner: WorktreeProcessUsage.Owner?
+        repeat {
+            liveOwner = WorktreeProcessUsage.capture(pids: [pid])?.owner(in: sandbox.repo)
+            if liveOwner == nil { usleep(10_000) }
+        } while liveOwner == nil && ProcessInfo.processInfo.systemUptime < deadline
+        XCTAssertEqual(liveOwner?.pid, pid)
+        XCTAssertEqual(liveOwner?.parentPID, getpid())
+        XCTAssertNil(WorktreeProcessUsage.capture(ignoreManagedGit: true, pids: [pid])?.owner(in: sandbox.repo))
+
+        let daemon = WorktreeProcessUsage.Owner(pid: pid, name: "git", identity: identity, isGitFSMonitor: true)
+        XCTAssertTrue(daemon.label.contains("fsmonitor"))
+        XCTAssertNotEqual(daemon.label, liveOwner?.label)
+    }
+
+    func testIgnoredLossSummaryKeepsExactConfirmationPaths() throws {
+        let sandbox = try WTSandbox()
+        let path = sandbox.base + "/copy"
+        try sandbox.write(".gitignore", "node_modules/\npackages/\n.env\n")
+        try sandbox.commit("ignore")
+        try sandbox.addWorktree(path, branch: "copy")
+        let names = ["node_modules/one.js", "node_modules/two.js", "packages/app/.next/out", "packages/app/local.txt", ".env"]
+        for name in names { try sandbox.write(name, "data", in: path) }
+        let scan = WorktreeCleanupCore.scan(repoRoot: sandbox.repo, busyDirs: [], readOnly: true, pinInventory: false)
+        var node = try XCTUnwrap(scan.roots.first)
+        WorktreeCleanupCore.previewDeletion(&node, isCancelled: { false })
+        let row = WorktreeRow(repoRoot: sandbox.repo, mainBranch: scan.mainBranch, node: node)
+        XCTAssertEqual(row.ignoredLossSummary.folders, [
+            .init(path: "node_modules", count: 2, regenerable: true, regenerableCount: 2),
+            .init(path: "packages", count: 2, regenerable: false, regenerableCount: 1),
+        ])
+        XCTAssertEqual(row.ignoredLossSummary.explicitPaths, [Data(".env".utf8), Data("packages/app/local.txt".utf8)])
+        let confirmation = CleanupConfirmation(offers: [], worktrees: [row], total: .init(freed: 0))
+        for name in names {
+            XCTAssertTrue(confirmation.items.first?.details.joined(separator: "\n").contains(name) == true)
+        }
+    }
+
     func testWatcherNamesAreExcluded() {
         for name in ["mds", "mds_stores", "mdworker_shared", "fseventsd"] {
             XCTAssertTrue(WorktreeProcessUsage.isWatcher(name, arguments: []))

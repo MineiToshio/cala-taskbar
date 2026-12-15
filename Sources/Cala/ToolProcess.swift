@@ -328,9 +328,10 @@ enum ToolProcess: ToolRunning {
         }
         guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { return Self.launchError(ENOMEM) }
 
-        var pid: pid_t = 0
         let deadline = ProcessInfo.processInfo.systemUptime + c.timeout
-        let spawnError = posix_spawn(&pid, c.executable, &actions, &attributes, &argv, &envp)
+        let (pid, spawnError) = WorktreeProcessUsage.spawn(c.executable) {
+            posix_spawn(&$0, c.executable, &actions, &attributes, &argv, &envp)
+        }
         guard spawnError == 0 else { return Self.launchError(spawnError) }
         output.fileHandleForWriting.closeFile()
         errors.fileHandleForWriting.closeFile()

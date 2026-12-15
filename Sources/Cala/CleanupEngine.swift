@@ -94,9 +94,9 @@ final class CleanupLookup<Value>: @unchecked Sendable {
     private let ready = DispatchGroup()
     private var value: Value!
 
-    init(_ discover: @escaping () -> Value) {
+    init(qos: DispatchQoS.QoSClass = .userInitiated, _ discover: @escaping () -> Value) {
         ready.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: qos).async {
             self.value = discover()
             self.ready.leave()
         }
@@ -161,6 +161,7 @@ final class CleanupEngine {
     /// Emits cumulative rows in discovery order and passes earlier claims to subsequent sources.
     func discoverAll(_ ctx: CleanupContext, onBatch: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
                      onPreview: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
+                     onClassified: (() -> Void)? = nil,
                      onRows: ([CleanupRow]) -> Void) {
         let pass = cache.startGeneration().current
         var context = ctx
@@ -195,6 +196,7 @@ final class CleanupEngine {
 
         for category in CleanupSourceID.allCases where category != .worktrees && category != .appCaches {
             guard !context.isCancelled(), cache.isCurrent(pass) else { return }
+            if category == .agentHistory { onClassified?() }
             let matches = sources.filter { $0.id == category }
             // A legacy combined source may still supply browsers. Never publish generic app caches.
             let candidates: [CleanupSource]
@@ -259,6 +261,7 @@ final class CleanupEngine {
                         if let usage = scan.wait(), !usage.ownInspectionFailed {
                             added[index].reviewActiveUsers(row.users(in: usage, roots: roots))
                             added[index].reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
+                            added[index].reachableLoginUsers = Set(roots.flatMap { usage.reachableLoginUsers(in: $0) })
                         } else {
                             added[index].usageInspectionFailed = true
                             added[index].autoMarkable = false
@@ -301,17 +304,29 @@ final class CleanupEngine {
                 })
             }
         }
+        // Give interactive classification the first use of disk workers.
+        // History continues independently once the other sections have been classified.
+        var waitForClassification = ctx.deferProjectInventory && ctx.previewCache != nil
+        var deferred: [CleanupRow] = []
+        func measure(_ row: CleanupRow) {
+            pending.enter()
+            enqueueMeasurement(row, progressive) { measured in
+                if let measured { onRow(measured) }
+                pending.leave()
+            }
+        }
         discoverAll(progressive, onBatch: { category, rows in
             let offers = rows.filter(include)
             onBatch(category, offers.map { self.preview($0, ctx) })
             for row in offers where row.estimate == nil {
-                pending.enter()
-                self.enqueueMeasurement(row, progressive) { measured in
-                    if let measured { onRow(measured) }
-                    pending.leave()
-                }
+                if waitForClassification { deferred.append(row) }
+                else { measure(row) }
             }
-        }, onPreview: publish) { _ in }
+        }, onPreview: publish, onClassified: {
+            waitForClassification = false
+            deferred.forEach(measure)
+            deferred.removeAll()
+        }) { _ in }
         pending.wait()
     }
 
@@ -336,6 +351,7 @@ final class CleanupEngine {
             }
             measured.reviewActiveUsers(row.processUsers)
             measured.reviewSharedUse(row.otherLoginUsers)
+            measured.reachableLoginUsers = row.reachableLoginUsers
             if row.usageInspectionFailed {
                 measured.usageInspectionFailed = true
                 measured.autoMarkable = false
@@ -580,6 +596,7 @@ final class CleanupEngine {
                     let roots = row.canonicalSelectionRoots ?? []
                     row.reviewActiveUsers(row.users(in: usage, roots: roots))
                     row.reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
+                    row.reachableLoginUsers = Set(roots.flatMap { usage.reachableLoginUsers(in: $0) })
                 } else if ctx.liveUsage != nil {
                     row.usageInspectionFailed = true
                     row.autoMarkable = false

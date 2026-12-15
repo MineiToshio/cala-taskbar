@@ -54,6 +54,36 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertEqual(wtRun("/bin/chmod", ["-N", path], cwd: f.home).status, 0)
     }
 
+    func testReachableAccountIsSectionMetadataAndObservedAccountIsInUse() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let root = try fixture.directory("Library/Developer/Xcode/DerivedData/Example")
+        let uid = geteuid() + 1
+        let login = WorktreeProcessUsage.Login(uid: geteuid(), groups: [getegid()])
+        let owner = WorktreeProcessUsage.Owner(pid: 9000, name: "example", identity: nil, observedUID: uid)
+        let users: [String: Set<WorktreeProcessUsage.Owner>] = [root: [owner]]
+        for observed in [false, true] {
+            // Simulate reachability using the current UID so the fixture can keep its private permissions.
+            let usage = WorktreeProcessUsage(owners: observed ? users : [:], watchers: [], inaccessible: 0,
+                                             otherLogins: [], ownInspectionFailed: false, loginAccounts: [login])
+            var row = CleanupRow(id: "xcode:example", source: .xcode, title: "Example", detail: "",
+                                 paths: [root], safety: .safe, recognized: true, autoMarkable: true,
+                                 estimate: .init(bytes: 4096, kind: .exact), operation: .removeItems([root]))
+            row.reachableLoginUsers = usage.reachableLoginUsers(in: root)
+            row.reviewActiveUsers(usage.users(in: root))
+            let model = CleanupModel()
+            model.rows = [row]
+            model.filter = .all
+            let section = try XCTUnwrap(model.visibleSections.first)
+            XCTAssertEqual(section.reachableLoginUsers, [login.uid])
+            XCTAssertNotNil(section.sharedAccessNote)
+            XCTAssertEqual(row.observedOtherLoginUsers, observed ? [uid] : [])
+            XCTAssertEqual(row.activeUser, observed ? owner : nil)
+            XCTAssertFalse(row.isUnverified)
+            XCTAssertEqual(CleanupItem.offer(row).visible(in: .safe), !observed)
+        }
+    }
+
     func testCacheApprovalIsScopedToWarnedLogin() throws {
         let f = try CleanupShardFixture()
         defer { try? f.remove() }

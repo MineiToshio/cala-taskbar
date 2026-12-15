@@ -122,7 +122,12 @@ struct WorktreeNode: Equatable {
     // Ephemeral porcelain/index facts, consumed by the background size and loss pass.
     var scanFiles: WorktreeCleanupCore.ScanFiles?
     var untrackedPaths = Set<Data>()
-    var ignoredPaths = Set<Data>()
+    var ignoredPaths = Set<Data>() {
+        didSet {
+            ignoredLossSummary = CleanupTiming.measure("ignored loss summary") { WorktreeIgnoredLossSummary(ignoredPaths) }
+        }
+    }
+    private(set) var ignoredLossSummary = WorktreeIgnoredLossSummary([])
     var ignoredFiles: Int { ignoredPaths.count }
     var mayExceedSnapshotLimits: Bool {
         var remaining = CleanupLimits.snapshotMaxBytes
@@ -137,6 +142,46 @@ struct WorktreeNode: Equatable {
     }
 
     var name: String { (path as NSString).lastPathComponent }
+}
+
+/// Display data only. Deletion still checks the complete, byte-exact ignored path set.
+struct WorktreeIgnoredLossSummary: Equatable {
+    struct Folder: Equatable {
+        let path: String
+        let count: Int
+        let regenerable: Bool
+        let regenerableCount: Int
+    }
+
+    let folders: [Folder]
+    let explicitPaths: [Data]
+
+    init(_ paths: Set<Data>) {
+        let generated: Set<Data> = Set([
+            "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".vite",
+            ".venv", "venv", ".build", "build", "dist", "target", ".dart_tool", ".gradle",
+            ".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+        ].map { Data($0.utf8) })
+        var counts: [Data: (total: Int, generated: Int)] = [:]
+        var explicit: [Data] = []
+        for path in paths {
+            guard let slash = path.firstIndex(of: 47) else { explicit.append(path); continue }
+            let top = path.prefix(upTo: slash)
+            let leaf = path.suffix(from: path.index(after: path.lastIndex(of: 47) ?? slash))
+            let known = !leaf.starts(with: ".env".utf8) && (generated.contains(top)
+                || path.suffix(from: slash).split(separator: 47).dropLast(path.last == 47 ? 0 : 1).contains {
+                    generated.contains($0)
+                })
+            counts[top, default: (0, 0)].total += 1
+            if known { counts[top, default: (0, 0)].generated += 1 }
+            else { explicit.append(path) }
+        }
+        folders = counts.keys.sorted { $0.lexicographicallyPrecedes($1) }.compactMap { path in
+            counts[path].map { .init(path: String(decoding: path, as: UTF8.self),
+                                     count: $0.total, regenerable: $0.total == $0.generated, regenerableCount: $0.generated) }
+        }
+        explicitPaths = explicit.sorted { $0.lexicographicallyPrecedes($1) }
+    }
 }
 
 /// A folder inside a worktree that only an install or a build writes and that comes back by running the project
@@ -476,10 +521,11 @@ enum WorktreeGit {
         var argv = arguments.map { strdup($0) } + [nil], envp = environment.map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
         guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { return failure("out of memory") }
-        var pid: pid_t = 0
         let clock = ProcessInfo.processInfo
         let deadline = clock.systemUptime + timeout
-        let code = posix_spawn(&pid, exe, &actions, &attr, &argv, &envp)
+        let (pid, code) = WorktreeProcessUsage.spawn(exe) {
+            posix_spawn(&$0, exe, &actions, &attr, &argv, &envp)
+        }
         guard code == 0 else { return failure(String(cString: strerror(code))) }
         onSpawn?(pid)
         for stream in streams { stream.fileHandleForWriting.closeFile() }
@@ -2896,7 +2942,7 @@ enum WorktreeCleanupCore {
               manifests: ["package.json"], locks: ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]),
         .init(directories: ["Pods"], manifests: ["Podfile"], locks: ["Podfile.lock"]),
         .init(directories: [".venv", "venv"], manifests: ["pyproject.toml", "requirements.txt", "Pipfile"],
-              locks: ["uv.lock", "poetry.lock", "Pipfile.lock"]),
+              locks: ["uv.lock", "poetry.lock", "Pipfile.lock", "requirements.txt"]),
         .init(directories: ["target"], manifests: ["Cargo.toml"], locks: ["Cargo.lock"]),
         .init(directories: ["build", ".dart_tool"], manifests: ["pubspec.yaml"], locks: ["pubspec.lock"]),
         .init(directories: [".build"], manifests: ["Package.swift"], locks: ["Package.resolved"]),
@@ -2906,6 +2952,103 @@ enum WorktreeCleanupCore {
         .init(directories: ["vendor/bundle"], manifests: ["Gemfile"], locks: ["Gemfile.lock"]),
     ]
 
+    private static let nodeLocks = projectDependencyLayouts[0].locks
+    private static let workspaceMarkers = ["package.json", "pnpm-workspace.yaml"] + nodeLocks
+
+    private static func workspacePatterns(_ manifest: [String: Any]) -> [String] {
+        (manifest["workspaces"] as? [String])
+            ?? (manifest["workspaces"] as? [String: Any])?["packages"] as? [String] ?? []
+    }
+
+    private static func jsonObject(_ text: String) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+    }
+
+    // pnpm writes a top-level packages sequence and a two-space-indented importers map.
+    private static func yamlBlock(_ key: String, in text: String) -> [Substring] {
+        guard let start = text.split(whereSeparator: \.isNewline).firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces) == key + ":" && $0.first != " "
+        }) else { return [] }
+        let lines = text.split(whereSeparator: \.isNewline)
+        return Array(lines.dropFirst(start + 1).prefix { $0.first == " " || $0.first == "#" })
+    }
+
+    private static func yamlValue(_ raw: String) -> String {
+        let value = raw.trimmingCharacters(in: .whitespaces)
+        if value.hasPrefix("'"), value.hasSuffix("'") { return String(value.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'") }
+        if value.hasPrefix("\""), value.hasSuffix("\"") { return String(value.dropFirst().dropLast()) }
+        return value
+    }
+
+    private static func workspaceMatches(_ relative: String, patterns: [String]) -> Bool {
+        var included = false
+        for raw in patterns {
+            let exclude = raw.hasPrefix("!")
+            var pattern = exclude ? String(raw.dropFirst()) : raw
+            if pattern.hasPrefix("./") { pattern.removeFirst(2) }
+            while pattern.last == "/" { pattern.removeLast() }
+            guard !pattern.isEmpty else { continue }
+            let parts = pattern.split(separator: "/")
+            let path = relative.split(separator: "/")
+            func matches(_ p: Int, _ i: Int) -> Bool {
+                guard p < parts.count else { return i == path.count }
+                if parts[p] == "**" { return (i...path.count).contains { matches(p + 1, $0) } }
+                if i == path.count { return false }
+                let component = String(parts[p])
+                if let open = component.firstIndex(of: "{"), let close = component[open...].firstIndex(of: "}") {
+                    return component[component.index(after: open)..<close].split(separator: ",").contains {
+                        let alternative = String(component[..<open]) + $0 + component[component.index(after: close)...]
+                        return fnmatch(alternative, String(path[i]), FNM_PERIOD) == 0 && matches(p + 1, i + 1)
+                    }
+                }
+                return fnmatch(component, String(path[i]), FNM_PERIOD) == 0 && matches(p + 1, i + 1)
+            }
+            if matches(0, 0) { included = !exclude }
+        }
+        return included
+    }
+
+    private static func workspaceCovers(_ member: String, manifest: [String: Any], pnpm: String?,
+                                        lockName: String, lock: String) -> Bool {
+        switch lockName {
+        case "pnpm-lock.yaml":
+            guard let pnpm else { return false }
+            let patterns = yamlBlock("packages", in: pnpm).compactMap { line -> String? in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix("- ") else { return nil }
+                return yamlValue(String(trimmed.dropFirst(2)))
+            }
+            return workspaceMatches(member, patterns: patterns) && yamlBlock("importers", in: lock).contains {
+                guard $0.prefix(while: { $0 == " " }).count == 2,
+                      let entry = $0.firstIndex(of: ":") else { return false }
+                return yamlValue(String($0[..<entry])) == member
+            }
+        case "package-lock.json", "npm-shrinkwrap.json":
+            guard workspaceMatches(member, patterns: workspacePatterns(manifest)),
+                  let packages = jsonObject(lock)?["packages"] as? [String: Any] else { return false }
+            return packages[member] is [String: Any]
+        case "yarn.lock":
+            guard workspaceMatches(member, patterns: workspacePatterns(manifest)) else { return false }
+            // Yarn Classic does not record local workspaces in the lock. Berry does.
+            if lock.split(whereSeparator: \.isNewline).prefix(4).contains("# yarn lockfile v1") { return true }
+            return lock.split(whereSeparator: \.isNewline).contains {
+                !$0.hasPrefix(" ") && ($0.hasSuffix("@workspace:" + member + "\":") || $0.hasSuffix("@workspace:" + member + ":"))
+            }
+        case "bun.lock":
+            guard workspaceMatches(member, patterns: workspacePatterns(manifest)) else { return false }
+            // Bun's text lock is JSON with comments and trailing commas. Preserve quoted strings.
+            let tokens = #/"(?:[^"\\]|\\.)*"|//[^\r\n]*|/\*[\s\S]*?\*/|,(?=\s*[}\]])/#
+            let json = lock.replacing(tokens) { match in match.output.hasPrefix("\"") ? String(match.output) : "" }
+            return (jsonObject(json)?["workspaces"] as? [String: Any])?[member] is [String: Any]
+        case "bun.lockb":
+            // The legacy binary lock uses the root manifest for workspace membership.
+            return lock.hasPrefix("#!/usr/bin/env bun\nbun-lockfile-format-v0\n")
+                && workspaceMatches(member, patterns: workspacePatterns(manifest))
+        default:
+            return false
+        }
+    }
+
     // Recheck the inputs to the project decision without running Git once for
     // each generated file. pyvenv.cfg is part of the sealed inventory itself.
     static func projectPermission(wt: String, path: String) -> [String: CleanupFS.Identity]? {
@@ -2914,12 +3057,14 @@ enum WorktreeCleanupCore {
               !pathExists(git + "/index.lock"), errno == ENOENT else { return nil }
         let parent = (path as NSString).deletingLastPathComponent
         var inputs = Set<String>()
+        var checksWorkspace = false
         for layout in projectDependencyLayouts {
             for directory in layout.directories where rel == directory || rel.hasSuffix("/" + directory) {
                 // Multi-component layouts such as vendor/bundle are described
                 // by markers beside vendor, not inside it.
                 let base = String(path.dropLast(directory.count))
                 inputs.formUnion((layout.manifests + layout.locks).map { base + $0 })
+                if layout.manifests == ["package.json"] { checksWorkspace = true }
             }
         }
         inputs.formUnion([git + "/index", git + "/HEAD", git + "/config", git + "/info/exclude", git + "/packed-refs"])
@@ -2931,6 +3076,7 @@ enum WorktreeCleanupCore {
         var current = parent
         while true {
             inputs.insert(current + "/.gitignore")
+            if checksWorkspace { inputs.formUnion(workspaceMarkers.map { current + "/" + $0 }) }
             if current == wt { break }
             guard current.hasPrefix(wt + "/") else { return nil }
             current = (current as NSString).deletingLastPathComponent
@@ -2959,7 +3105,7 @@ enum WorktreeCleanupCore {
 
         let index = WorktreeGit.readData(["ls-files", "--stage", "-z"], cwd: wt)
         guard index.status == 0, let records = String(data: index.out, encoding: .utf8), !isCancelled() else { return [] }
-        let manifestNames = Set(projectDependencyLayouts.flatMap { $0.manifests + $0.locks })
+        let manifestNames = Set(projectDependencyLayouts.flatMap { $0.manifests + $0.locks } + workspaceMarkers)
         var tracked = Set<String>(), trackedParents = Set<String>()
         var blobs: [String: (hash: String, executable: Bool)] = [:]
         for record in records.split(separator: "\0") {
@@ -2989,6 +3135,52 @@ enum WorktreeCleanupCore {
             }
         }
 
+        var markerText: [String: String] = [:]
+        var attemptedMarkers = Set<String>()
+        func readMarker(_ marker: String) -> String? {
+            if attemptedMarkers.insert(marker).inserted {
+                if marker.hasSuffix("/bun.lockb") || marker == "bun.lockb" {
+                    let fd = open(wt + "/" + marker, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
+                    if fd >= 0 {
+                        defer { close(fd) }
+                        var st = stat()
+                        if fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG {
+                            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                            if let header = try? handle.read(upToCount: 48) { markerText[marker] = String(decoding: header, as: UTF8.self) }
+                        }
+                    }
+                } else {
+                    markerText[marker] = regularText(wt + "/" + marker, limit: 32 * 1024 * 1024)
+                }
+            }
+            return markerText[marker]
+        }
+        func workspaceInputs(for member: String) -> [String]? {
+            var root = (member as NSString).deletingLastPathComponent
+            while !member.isEmpty {
+                let prefix = root.isEmpty ? "" : root + "/"
+                let manifestPath = prefix + "package.json"
+                let pnpmPath = prefix + "pnpm-workspace.yaml"
+                let relevant = nodeLocks.filter { blobs[prefix + $0] != nil && headBlobs[prefix + $0] != nil }
+                if !relevant.isEmpty, let text = readMarker(manifestPath), let manifest = jsonObject(text) {
+                    let path = String(member.dropFirst(prefix.count))
+                    let manager = (manifest["packageManager"] as? String)?.components(separatedBy: "@").first
+                    for name in relevant {
+                        let kind = name.hasPrefix("pnpm") ? "pnpm" : name.hasPrefix("yarn") ? "yarn" : name.hasPrefix("bun") ? "bun" : "npm"
+                        guard manager == nil || manager == kind, let lock = readMarker(prefix + name),
+                              workspaceCovers(path, manifest: manifest, pnpm: kind == "pnpm" ? readMarker(pnpmPath) : nil,
+                                              lockName: name, lock: lock) else { continue }
+                        return [manifestPath, prefix + name] + (kind == "pnpm" ? [pnpmPath] : [])
+                    }
+                    // A declared nested workspace owns its members and cannot borrow an outer lock.
+                    if pathExists(wt + "/" + pnpmPath) || !workspacePatterns(manifest).isEmpty { return nil }
+                }
+                if root.isEmpty { break }
+                root = (root as NSString).deletingLastPathComponent
+            }
+            return nil
+        }
+
         // A shared directory (e.g. build/) is recommended only if each applicable
         // layout has its own clean, committed lock. Keep each lock with its markers.
         struct Candidate {
@@ -3004,10 +3196,14 @@ enum WorktreeCleanupCore {
                 guard projectDependencyParent(parent, in: wt) else { continue }
                 let locks = layout.locks.map { prefix + $0 }
                 let expected = layout.manifests.map { prefix + $0 } + locks
-                let markers = expected.filter { pathExists(wt + "/" + $0) }
+                var markers = expected.filter { pathExists(wt + "/" + $0) }
                 guard markers.contains(manifest) else { continue }
                 let missing = expected.contains { (headBlobs[$0] != nil || tracked.contains($0)) && !markers.contains($0) }
-                let hasLock = !missing && locks.contains { headBlobs[$0] != nil && blobs[$0] != nil }
+                var hasLock = !missing && locks.contains { headBlobs[$0] != nil && blobs[$0] != nil }
+                if !missing && !hasLock && layout.manifests == ["package.json"], let inherited = workspaceInputs(for: parent) {
+                    markers += inherited
+                    hasLock = true
+                }
                 guard markers.allSatisfy({ marker in
                     var info = stat()
                     return !marker.contains("\n") && lstat(wt + "/" + marker, &info) == 0

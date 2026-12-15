@@ -39,6 +39,79 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
+    func testWorkspaceLockfilesCoverOnlyTheirMembers() throws {
+        let locks = [
+            ("npm", "package-lock.json", #"{"packages":{"":{},"packages/app":{}}}"#),
+            ("pnpm", "pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/app:\n    dependencies: {}\n"),
+            ("yarn", "yarn.lock", "__metadata:\n  version: 8\n\"app@workspace:packages/app\":\n  version: 0.0.0\n"),
+            ("bun", "bun.lock", "{\n // workspace lock\n \"workspaces\": {\n \"packages/app\": {\"name\": \"app\",},\n },\n}"),
+        ]
+        for (manager, lockName, content) in locks {
+            let checkout = try project(manager, folder: false, lastOpened: fixture.now)
+            if lockName != "package-lock.json" { try git(["rm", "package-lock.json"], in: checkout.repoRoot) }
+            try fixture.write(Data("{\"packageManager\":\"\(manager)@1.0.0\",\"workspaces\":[\"packages/*\",\"!packages/uncovered\"]}".utf8),
+                              at: manager + "/package.json")
+            if manager == "pnpm" {
+                try fixture.write(Data("packages:\n  - 'packages/*'\n  - '!packages/uncovered'\n".utf8),
+                                  at: manager + "/pnpm-workspace.yaml")
+            }
+            try fixture.write(Data(content.utf8), at: manager + "/" + lockName)
+            try fixture.write(Data("node_modules/\n.next/\n".utf8), at: manager + "/.gitignore")
+            for member in ["app", "uncovered", "missing"] {
+                let base = manager + "/packages/" + member
+                try fixture.write(Data("{\"name\":\"\(member)\"}".utf8), at: base + "/package.json")
+                try fixture.write(Data([1]), at: base + "/node_modules/file")
+                try fixture.write(Data([1]), at: base + "/.next/file")
+            }
+            try git(["add", "."], in: checkout.repoRoot)
+            try git(["-c", "user.name=Cala Tests", "-c", "user.email=tests@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "-qm", "workspace"], in: checkout.repoRoot)
+            let ctx = fixture.context(projects: [checkout])
+            let source = ProjectSpaceSource()
+            let rows = source.discover(ctx)
+            let regenerable = try XCTUnwrap(rows.first { $0.dependencyState == .regenerable }, manager)
+            XCTAssertEqual(Set(regenerable.paths), Set(["node_modules", ".next"].map { checkout.repoRoot + "/packages/app/" + $0 }))
+            XCTAssertFalse(regenerable.isUnverified)
+            XCTAssertTrue(regenerable.recentlyUsed)
+            XCTAssertNotNil(regenerable.warning)
+            XCTAssertEqual(rows.first { $0.dependencyState == .needsVerification }?.paths.count, 4)
+
+            try fixture.write(Data("changed".utf8), at: manager + "/" + lockName)
+            XCTAssertFalse(source.perform(regenerable, ctx).done)
+            XCTAssertTrue(regenerable.paths.allSatisfy { FileManager.default.fileExists(atPath: $0) })
+        }
+    }
+
+    func testConfiguredPreviewRefreshesActivityFromProjectHistory() throws {
+        let early = try project("configured")
+        var indexed = early
+        indexed.lastOpened = fixture.now
+        var context = fixture.context(projects: [indexed])
+        context.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: fixture.home + "/index"))
+        context.deferChecks = true
+        context.loadConfiguredProjects = { [early] }
+        let rows = ProjectSpaceSource().discoverPreview(context) { preview in
+            XCTAssertFalse(preview.contains(where: \.recentlyUsed))
+        }
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertTrue(row.recentlyUsed)
+        XCTAssertEqual(row.lastUsed, fixture.now)
+        XCTAssertEqual(row.dependencyState, .regenerable)
+    }
+
+    func testVenvWithTrackedRequirementsIsRegenerable() throws {
+        let checkout = try project("python-requirements", folder: false)
+        try fixture.write(Data(".venv/\n".utf8), at: "python-requirements/.gitignore")
+        try fixture.write(Data("example==1.0\n".utf8), at: "python-requirements/requirements.txt")
+        try fixture.write(Data("home = /example\n".utf8), at: "python-requirements/.venv/pyvenv.cfg")
+        try git(["add", "."], in: checkout.repoRoot)
+        try git(["-c", "user.name=Cala Tests", "-c", "user.email=tests@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "requirements"], in: checkout.repoRoot)
+        let row = try XCTUnwrap(ProjectSpaceSource().discover(fixture.context(projects: [checkout])).first)
+        XCTAssertEqual(row.dependencyState, .regenerable)
+        XCTAssertFalse(row.isUnverified)
+    }
+
     func testDirtyMarkersRequireReviewAndUnsafeFoldersStayExcluded() throws {
         let dirty = try project("dirty")
         try fixture.write(Data("{ \"changed\": true }".utf8), at: "dirty/package.json")

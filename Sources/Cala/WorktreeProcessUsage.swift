@@ -7,6 +7,14 @@ struct WorktreeProcessUsage {
         let pid: pid_t
         let name: String
         var identity: Identity?
+        var observedUID: uid_t? = nil
+        var isGitFSMonitor = false
+
+        var parentPID: pid_t? { identity?.parentPID }
+        var otherLoginUID: uid_t? {
+            guard let uid = identity?.uid ?? observedUID, uid >= 501, uid != geteuid() else { return nil }
+            return uid
+        }
 
         var canTerminate: Bool {
             guard pid > 1, pid != getpid(), let identity, identity.uid >= 501,
@@ -17,7 +25,12 @@ struct WorktreeProcessUsage {
                 && name != "launchd" && name != "Cala"
         }
 
-        var label: String { tx("In use by \(name) (pid \(pid))", "En uso por \(name) (pid \(pid))") }
+        var label: String {
+            if isGitFSMonitor {
+                return tx("In use by Git fsmonitor (pid \(pid))", "En uso por Git fsmonitor (pid \(pid))")
+            }
+            return tx("In use by \(name) (pid \(pid))", "En uso por \(name) (pid \(pid))")
+        }
     }
 
     struct Identity: Hashable {
@@ -25,6 +38,7 @@ struct WorktreeProcessUsage {
         let seconds: UInt64
         let microseconds: UInt64
         let executable: String
+        var parentPID: pid_t? = nil
 
         static func read(_ pid: pid_t, binary: String? = nil) -> Identity? {
             var info = proc_bsdinfo()
@@ -32,7 +46,45 @@ struct WorktreeProcessUsage {
             guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
                   info.pbi_pid == pid, info.pbi_status != SZOMB, info.pbi_uid == info.pbi_ruid else { return nil }
             return .init(uid: info.pbi_uid, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec,
-                         executable: binary ?? executablePath(pid))
+                         executable: binary ?? executablePath(pid), parentPID: pid_t(info.pbi_ppid))
+        }
+    }
+
+    // Serialize registration with scan lookups so a just-spawned PID cannot
+    // be attributed before its start time is recorded. Keep recent exits for
+    // captures that started before waitpid, with identity checks for PID reuse.
+    private static let childLock = NSLock()
+    private static var gitChildren: [pid_t: (identity: Identity, seen: TimeInterval)] = [:]
+    private static var lastPrune: TimeInterval = 0
+
+    static func spawn(_ executable: String, _ launch: (inout pid_t) -> Int32) -> (pid: pid_t, status: Int32) {
+        var pid: pid_t = 0
+        guard (executable as NSString).lastPathComponent == "git" else {
+            let status = launch(&pid)
+            return (pid, status)
+        }
+        return childLock.withLock {
+            let status = launch(&pid)
+            if status == 0, let identity = Identity.read(pid) {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastPrune >= 60 {
+                    gitChildren = gitChildren.filter { now - $0.value.seen < 600 || stillRunning($0.key) }
+                    lastPrune = now
+                }
+                gitChildren[pid] = (identity, now)
+            }
+            return (pid, status)
+        }
+    }
+
+    static func isManagedGit(_ pid: pid_t, identity: Identity?) -> Bool {
+        guard let identity, identity.parentPID == getpid(),
+              (identity.executable as NSString).lastPathComponent == "git" else { return false }
+        return childLock.withLock {
+            guard let child = gitChildren[pid]?.identity else { return false }
+            // The system Git shim can exec the selected developer tool in the same process.
+            return child.uid == identity.uid && child.seconds == identity.seconds
+                && child.microseconds == identity.microseconds && child.parentPID == identity.parentPID
         }
     }
 
@@ -110,46 +162,71 @@ struct WorktreeProcessUsage {
             return nil
         }
 
-        func canSearch(_ path: String, _ st: stat) -> Bool {
+        func canSearch(_ path: String, _ st: stat, assumeAccessOnError: Bool = true) -> Bool {
             let mode = st.st_mode
             let posix: Bool
             if st.st_uid == uid { posix = mode & S_IXUSR != 0 }
             else if let groups { posix = mode & (groups.contains(st.st_gid) ? S_IXGRP : S_IXOTH) != 0 }
-            else { posix = mode & (S_IXGRP | S_IXOTH) != 0 }
-            guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else { return errno == ENOENT ? posix : true }
+            else {
+                let search = S_IXGRP | S_IXOTH
+                posix = assumeAccessOnError ? mode & search != 0 : mode & search == search
+            }
+            guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else { return errno == ENOENT ? posix : assumeAccessOnError }
             defer { acl_free(UnsafeMutableRawPointer(acl)) }
             var which = ACL_FIRST_ENTRY
             while true {
                 var entry: acl_entry_t?, permissions: acl_permset_t?, flags: acl_flagset_t?
                 var tag = ACL_EXTENDED_DENY
                 guard acl_get_entry(acl, Int32(which.rawValue), &entry) == 0, let entry else {
-                    return errno == EINVAL ? posix : true
+                    return errno == EINVAL ? posix : assumeAccessOnError
                 }
                 which = ACL_NEXT_ENTRY
                 guard acl_get_tag_type(entry, &tag) == 0,
                       acl_get_permset(entry, &permissions) == 0, let permissions,
-                      acl_get_flagset_np(UnsafeMutableRawPointer(entry), &flags) == 0, let flags else { return true }
+                      acl_get_flagset_np(UnsafeMutableRawPointer(entry), &flags) == 0, let flags else { return assumeAccessOnError }
                 if acl_get_perm_np(permissions, ACL_SEARCH) == 0 || acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) == 1 { continue }
-                guard let qualifier = acl_get_qualifier(entry) else { return true }
+                guard let qualifier = acl_get_qualifier(entry) else { return assumeAccessOnError }
                 defer { acl_free(qualifier) }
                 if let applies = matches(qualifier) {
                     if applies { return tag == ACL_EXTENDED_ALLOW }
-                } else if tag == ACL_EXTENDED_ALLOW { return true }
+                } else if tag == ACL_EXTENDED_ALLOW || !assumeAccessOnError { return assumeAccessOnError }
             }
         }
     }
 
     let otherLogins: [Login]
+    let loginAccounts: [Login]
+
+    // getpwent uses a process-wide enumeration cursor.
+    static let accountLock = NSLock()
+
+    private static func otherLoginAccounts() -> Set<uid_t> {
+        accountLock.withLock {
+            setpwent()
+            defer { endpwent() }
+            var users = Set<uid_t>()
+            while let entry = getpwent() {
+                let user = entry.pointee
+                guard user.pw_uid >= 501, user.pw_uid != geteuid(), let home = user.pw_dir else { continue }
+                let path = String(cString: home)
+                if path.hasPrefix("/"), path != "/", path != "/var/empty", path != "/nonexistent" {
+                    users.insert(user.pw_uid)
+                }
+            }
+            return users
+        }
+    }
     var otherLoginInaccessible: Bool { !otherLogins.isEmpty }
     let ownInspectionFailed: Bool
 
     init(owners: [String: Set<Owner>], watchers: [Owner], inaccessible: Int,
-         otherLogins: [Login], ownInspectionFailed: Bool) {
+         otherLogins: [Login], ownInspectionFailed: Bool, loginAccounts: [Login]? = nil) {
         self.owners = owners
         paths = owners.keys.sorted()
         self.watchers = watchers
         self.inaccessible = inaccessible
         self.otherLogins = otherLogins
+        self.loginAccounts = loginAccounts ?? otherLogins
         self.ownInspectionFailed = ownInspectionFailed
     }
 
@@ -157,22 +234,26 @@ struct WorktreeProcessUsage {
         Set(otherLogins.compactMap { Self.sharedLocation(path, login: $0) ? $0.uid : nil })
     }
 
+    func reachableLoginUsers(in path: String) -> Set<uid_t> {
+        Set(loginAccounts.compactMap { Self.sharedLocation(path, login: $0, assumeAccessOnError: false) ? $0.uid : nil })
+    }
+
     func mayBeUsedByAnotherLogin(_ path: String) -> Bool {
         otherLogins.contains { Self.sharedLocation(path, login: $0) }
     }
 
-    static func sharedLocation(_ path: String, login: Login? = nil) -> Bool {
+    static func sharedLocation(_ path: String, login: Login? = nil, assumeAccessOnError: Bool = true) -> Bool {
         guard let login else {
             let users = Set((processIDs() ?? []).compactMap(uid).filter { $0 >= 501 && $0 != geteuid() })
             return users.isEmpty ? sharedLocation(path, login: Login(uid: .max, groups: []))
                                  : users.contains { sharedLocation(path, login: Login(uid: $0)) }
         }
         var current = WorktreeCleanupCore.realPath(path)
-        guard current.hasPrefix("/") else { return true }
+        guard current.hasPrefix("/") else { return assumeAccessOnError }
         while true {
             var st = stat()
-            guard lstat(current, &st) == 0 else { return true }
-            if st.st_mode & S_IFMT == S_IFDIR && !login.canSearch(current, st) { return false }
+            guard lstat(current, &st) == 0 else { return assumeAccessOnError }
+            if st.st_mode & S_IFMT == S_IFDIR && !login.canSearch(current, st, assumeAccessOnError: assumeAccessOnError) { return false }
             if current == "/" { return true }
             current = (current as NSString).deletingLastPathComponent
         }
@@ -230,14 +311,14 @@ struct WorktreeProcessUsage {
     }()
 
     /// A caller inspecting a known group can supply its PIDs. Cleanup safety checks use the full process list.
-    static func capture(includeSelf: Bool = false, pids: [pid_t]? = nil, executable: (pid_t) -> String = executablePath, isCancelled: () -> Bool = { false }) -> Self? {
+    static func capture(includeSelf: Bool = false, ignoreManagedGit: Bool = false, pids: [pid_t]? = nil, executable: (pid_t) -> String = executablePath, isCancelled: () -> Bool = { false }) -> Self? {
         CleanupTiming.measure("worktree processes") {
             guard let pids = pids ?? processIDs(), !pids.isEmpty else { return nil }
-            return inspect(pids, includeSelf: includeSelf, executable: executable, isCancelled: isCancelled)
+            return inspect(pids, includeSelf: includeSelf, ignoreManagedGit: ignoreManagedGit, executable: executable, isCancelled: isCancelled)
         }
     }
 
-    private static func inspect(_ pids: [pid_t], includeSelf: Bool, executable: (pid_t) -> String, isCancelled: () -> Bool) -> Self? {
+    private static func inspect(_ pids: [pid_t], includeSelf: Bool, ignoreManagedGit: Bool, executable: (pid_t) -> String, isCancelled: () -> Bool) -> Self? {
         var owners: [String: Set<Owner>] = [:], watchers: [Owner] = []
         var inaccessible = 0
         func record(_ path: String, owner: Owner) {
@@ -279,7 +360,9 @@ struct WorktreeProcessUsage {
                 let name = nameSize > 0 ? String(cString: nameBuffer) : tx("process", "proceso")
                 let binary = executable(pid)
                 let identity = Identity.read(pid, binary: binary)
-                let owner = Owner(pid: pid, name: name, identity: identity)
+                let isGit = name == "git" || (binary as NSString).lastPathComponent == "git"
+                let fsmonitor = isGit && isWatcher("git", arguments: arguments(pid))
+                if ignoreManagedGit, isGit, !fsmonitor, isManagedGit(pid, identity: identity) { continue }
                 if !binary.isEmpty { paths.insert(binary) }
                 var cwd = proc_vnodepathinfo()
                 let cwdSize = Int32(MemoryLayout.size(ofValue: cwd))
@@ -310,8 +393,11 @@ struct WorktreeProcessUsage {
                     guard !overflow, end > address else { failed = true; break }
                     address = end
                 }
-                let user = failed ? identity?.uid ?? uid(pid) : nil
-                let watcher = isWatcher(name, arguments: name == "git" ? arguments(pid) : [])
+                let user = identity?.uid ?? uid(pid)
+                let watcher = fsmonitor || isWatcher(name, arguments: [])
+                // Reconfirm attribution for displayed Git owners after walking descriptors.
+                if ignoreManagedGit, isGit, let identity, Identity.read(pid) != identity { continue }
+                let owner = Owner(pid: pid, name: name, identity: identity, observedUID: user, isGitFSMonitor: fsmonitor)
                 lock.withLock {
                     // Observer names are diagnostic only. A renamed process cannot opt out.
                     if watcher { watchers.append(owner) }
@@ -319,13 +405,15 @@ struct WorktreeProcessUsage {
                     // A redacted process cannot veto unrelated roots. Retain
                     // every readable path and the scoped other-login warning.
                     if failed || binary.isEmpty { inaccessible += 1 }
-                    if let user, user >= 501 && user != geteuid() { otherLogins.insert(user) }
+                    if failed, let user, user >= 501 && user != geteuid() { otherLogins.insert(user) }
                 }
             }
         }
         guard !isCancelled() else { return nil }
+        let accounts = (ignoreManagedGit ? otherLoginAccounts() : []).union(otherLogins)
+        let logins = accounts.map { Login(uid: $0) }
         return Self(owners: owners, watchers: watchers, inaccessible: inaccessible,
-                    otherLogins: otherLogins.map { Login(uid: $0) }, ownInspectionFailed: false)
+                    otherLogins: logins.filter { otherLogins.contains($0.uid) }, ownInspectionFailed: false, loginAccounts: logins)
     }
 
     private static func processIDs() -> [pid_t]? {

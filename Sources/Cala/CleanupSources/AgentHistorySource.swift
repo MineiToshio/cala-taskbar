@@ -104,8 +104,14 @@ struct AgentHistorySource: CleanupSource {
     }
 
     func discoveryRoots(_ ctx: CleanupContext) -> [String]? {
-        let store = HistoryStore(ctx)
+        let store = HistoryStore(ctx, useIndex: false)
         return [store.claude, store.codex].compactMap { $0 }
+    }
+
+    static func prepareIndex(_ ctx: CleanupContext) {
+        CleanupTiming.measure("background conversation index") {
+            _ = HistoryStore(ctx).discover { _ in }
+        }
     }
 
     func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] { discover(ctx) }
@@ -249,33 +255,107 @@ final class CleanupTranscriptIndex: @unchecked Sendable {
         let summary: Summary
     }
 
+    private final class Reference {
+        weak var index: CleanupTranscriptIndex?
+        init(_ index: CleanupTranscriptIndex) { self.index = index }
+    }
+
+    private static let registryLock = NSLock()
+    private static var registry: [URL: Reference] = [:]
+
+    static func shared(in directory: URL) -> CleanupTranscriptIndex {
+        registryLock.withLock {
+            if let index = registry[directory]?.index { return index }
+            registry = registry.filter { $0.value.index != nil }
+            let index = CleanupTranscriptIndex(directory: directory)
+            registry[directory] = Reference(index)
+            return index
+        }
+    }
+
     private let url: URL
+    private let journal: URL
     private let lock = NSLock()
-    private let previous: [String: Entry]
-    private var current: [String: Entry] = [:]
+    private let writer = DispatchQueue(label: "cala.cleanup.transcript-index", qos: .utility)
+    private var entries: [String: Entry]
+    private var pending: [String: Entry] = [:]
+    private var nextCheckpoint = ProcessInfo.processInfo.systemUptime + 1
+    private var journalBytes: Int
 
     init(directory: URL) {
         url = directory.appendingPathComponent("cleanup-transcripts-v1.json")
-        previous = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+        journal = directory.appendingPathComponent("cleanup-transcripts-checkpoints.jsonl")
+        let decoder = JSONDecoder()
+        entries = (try? Data(contentsOf: url)).flatMap { try? decoder.decode([String: Entry].self, from: $0) } ?? [:]
+        let log = (try? Data(contentsOf: journal)) ?? Data()
+        journalBytes = log.count
+        for line in log.split(separator: 10) {
+            if let batch = try? decoder.decode([String: Entry].self, from: line) {
+                entries.merge(batch) { _, newer in newer }
+            }
+        }
     }
+
+    var isEmpty: Bool { lock.withLock { entries.isEmpty } }
 
     func summary(_ path: String, info: stat, refresh: Bool, read: () -> Summary?) -> Summary? {
         let version = CleanupPreviewCache.Version(info)
-        if let hit = previous[path], hit.version == version {
-            lock.withLock { current[path] = hit }
-            return hit.summary
-        }
+        if let hit = lock.withLock({ entries[path] }), hit.version == version { return hit.summary }
         guard refresh, let summary = read(), CleanupPreviewCache.Version.read(path) == version else { return nil }
-        lock.withLock { current[path] = .init(version: version, summary: summary) }
+        lock.withLock {
+            let entry = Entry(version: version, summary: summary)
+            entries[path] = entry
+            pending[path] = entry
+            let now = ProcessInfo.processInfo.systemUptime
+            if pending.count >= 128, now >= nextCheckpoint {
+                nextCheckpoint = now + 2
+                writer.async { self.checkpoint() }
+            }
+        }
         return summary
     }
 
     func save() {
-        let entries = lock.withLock { current }
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        try? data.write(to: url, options: .atomic)
+        writer.sync { checkpoint() }
+    }
+
+    private func checkpoint() {
+        let batch = lock.withLock {
+            let batch = pending
+            pending = [:]
+            return batch
+        }
+        guard !batch.isEmpty else { return }
+        CleanupTiming.measure("save conversation index checkpoint") {
+            do {
+                let directory = journal.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                       attributes: [.posixPermissions: 0o700])
+                let fd = open(journal.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK, 0o600)
+                guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+                let handle = FileHandle(fileDescriptor: fd)
+                defer { try? handle.close() }
+                var info = stat()
+                guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                      info.st_uid == geteuid(), info.st_nlink == 1 else { throw CocoaError(.fileWriteUnknown) }
+                // A leading newline also separates the next batch from an interrupted write.
+                var record = Data([10])
+                record.append(try JSONEncoder().encode(batch))
+                record.append(10)
+                try handle.write(contentsOf: record)
+                journalBytes += record.count
+
+                if journalBytes >= 12 * 1024 * 1024,
+                   let snapshot = lock.withLock({ pending.isEmpty ? entries : nil }) {
+                    // A crash before truncating just leaves batches already included in the snapshot.
+                    try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                    try handle.truncate(atOffset: 0)
+                    journalBytes = 0
+                }
+            } catch {
+                lock.withLock { pending.merge(batch) { newer, _ in newer } }
+            }
+        }
     }
 }
 
@@ -287,16 +367,32 @@ private final class HistoryStore {
     let claude: String?
     let codex: String?
     private var desktopCache = [String: (CleanupFS.Identity, String?, Bool, Date?)]()
-    private let iso = ISO8601DateFormatter()
-    private let fractional = ISO8601DateFormatter()
+    private final class TranscriptDates {
+        private static let key = "cala.cleanup.transcript-dates"
+        private let iso = ISO8601DateFormatter()
+        private let fractional = ISO8601DateFormatter()
+
+        init() { fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds] }
+
+        static func parse(_ value: String) -> Date? {
+            let dictionary = Thread.current.threadDictionary
+            let formatter: TranscriptDates
+            if let current = dictionary[key] as? TranscriptDates { formatter = current }
+            else {
+                formatter = TranscriptDates()
+                dictionary[key] = formatter
+            }
+            return formatter.fractional.date(from: value) ?? formatter.iso.date(from: value)
+        }
+    }
     private var codexTool: String?
     private var indexColumns = [String: Set<String>]()
     private let transcripts: CleanupTranscriptIndex?
     private let previewDevice: dev_t?
 
-    init(_ ctx: CleanupContext) {
+    init(_ ctx: CleanupContext, useIndex: Bool = true) {
         self.ctx = ctx
-        transcripts = ctx.deferChecks ? ctx.previewCache.map { CleanupTranscriptIndex(directory: $0.directory) } : nil
+        transcripts = useIndex && ctx.deferChecks ? ctx.previewCache.map { CleanupTranscriptIndex.shared(in: $0.directory) } : nil
         home = WorktreeCleanupCore.realPath(ctx.home)
         var homeInfo = stat()
         previewDevice = transcripts != nil && stat(home, &homeInfo) == 0 ? homeInfo.st_dev : nil
@@ -309,7 +405,6 @@ private final class HistoryStore {
         }
         claude = store("CLAUDE_CONFIG_DIR", defaultFolder: ".claude")
         codex = store("CODEX_HOME", defaultFolder: ".codex")
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     }
 
     private struct ClaudeState {
@@ -326,7 +421,7 @@ private final class HistoryStore {
     }
 
     func discover(publish: ([HistoryItem]) -> Void) -> [HistoryItem] {
-        let live = CleanupLookup { self.claudeSessions() }
+        let live = CleanupLookup(qos: ctx.historyIndexOnly ? .background : .userInitiated) { self.claudeSessions() }
         let files = CleanupTiming.measure("Codex rollout paths") { rolloutFiles() ?? [:] }
         let tool = files.isEmpty ? nil : verifiedCodex()
         let locks = codex.flatMap { names($0 + "/thread-writer-locks") }.map(Set.init)
@@ -357,23 +452,24 @@ private final class HistoryStore {
             return claude + ids.compactMap { ctx.isCancelled() ? nil : codexHistory($0, refresh: true) }
         }
 
+        let cacheWasEmpty = transcripts?.isEmpty == true
         let codexIndexed = CleanupTiming.measure("indexed Codex offers") {
-            collect(ids, workers: 5) { codexHistory($0, refresh: false) }
+            cacheWasEmpty ? [:] : collect(ids, workers: 5) { codexHistory($0, refresh: false) }
         }
         if !codexIndexed.isEmpty { publish(ids.compactMap { codexIndexed[$0] }) }
-        let refreshed = CleanupLookup {
-            self.collect(ids.filter { codexIndexed[$0] == nil }, workers: CleanupLimits.progressiveWorkers) { codexHistory($0, refresh: true) }
+        let refreshed = CleanupLookup(qos: ctx.historyIndexOnly ? .background : .userInitiated) {
+            self.collect(ids.filter { codexIndexed[$0] == nil }, workers: self.ctx.historyIndexOnly ? 2 : CleanupLimits.progressiveWorkers) { codexHistory($0, refresh: true) }
         }
         let (paths, state) = live.wait()
         let claudeIndexed = CleanupTiming.measure("indexed Claude offers") {
-            collect(paths, workers: 3) { claudeItem($0, state: state, refresh: false) }
+            cacheWasEmpty ? [:] : collect(paths, workers: 3) { claudeItem($0, state: state, refresh: false) }
         }
         publish(paths.compactMap { claudeIndexed[$0] } + ids.compactMap { codexIndexed[$0] })
         let claudeRefreshed = collect(paths.filter { claudeIndexed[$0] == nil }, workers: 3) {
             claudeItem($0, state: state, refresh: true)
         }
         let codexRefreshed = refreshed.wait()
-        if !ctx.isCancelled() { transcripts?.save() }
+        transcripts?.save()
         return paths.compactMap { claudeIndexed[$0] ?? claudeRefreshed[$0] }
             + ids.compactMap { codexIndexed[$0] ?? codexRefreshed[$0] }
     }
@@ -531,7 +627,7 @@ private final class HistoryStore {
         if let ms = value as? Double, ms.isFinite, ms > 0 {
             return Date(timeIntervalSince1970: ms / 1000)
         }
-        if let text = value as? String { return fractional.date(from: text) ?? iso.date(from: text) }
+        if let text = value as? String { return TranscriptDates.parse(text) }
         return nil
     }
 
@@ -606,7 +702,12 @@ private final class HistoryStore {
             }
             return .init(activity: activity, cwd: project, bytes: Int64(info.st_blocks) * 512)
         }
-        if let transcripts { return transcripts.summary(path, info: info, refresh: refresh) { read() } }
+        if let transcripts {
+            return transcripts.summary(path, info: info, refresh: refresh) {
+                let summary = read()
+                return ctx.isCancelled() ? nil : summary
+            }
+        }
         return read()
     }
 
@@ -722,7 +823,7 @@ private final class HistoryStore {
             guard codex ? codexMessage : (["user", "assistant", "system"].contains(type ?? "") || record["message"] != nil) else {
                 continue
             }
-            guard let value = record["timestamp"] as? String, let date = fractional.date(from: value) ?? iso.date(from: value) else {
+            guard let value = record["timestamp"] as? String, let date = TranscriptDates.parse(value) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             return date

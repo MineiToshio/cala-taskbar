@@ -46,6 +46,10 @@ enum CleanupOperation: Equatable {
     case projectRegenerable(repoRoot: String, dirs: [WorktreeRegenerableDir])
 }
 
+enum CleanupDependencyState: Equatable {
+    case regenerable, needsVerification
+}
+
 /// Describes one cleanup offer, including its measurement inputs and safeguards.
 struct CleanupRow: Identifiable, Equatable {
     /// A stable, language-independent identifier in the form `<source>:<key>`.
@@ -65,12 +69,15 @@ struct CleanupRow: Identifiable, Equatable {
     /// Non-actionable discoveries are excluded from the cleanup window.
     var blockedReason: String? = nil
     var verificationFailed = false
+    /// Accounts whose process access could not be fully inspected, used for deletion approval.
     var otherLoginUsers: Set<uid_t> = []
+    var reachableLoginUsers: Set<uid_t> = []
     var sharedUseApproved = false
     var usageInspectionFailed = false
     var processUsers = Set<WorktreeProcessUsage.Owner>()
     var activeUser: WorktreeProcessUsage.Owner? { processUsers.min { $0.pid < $1.pid } }
-    var isUnverified: Bool { verificationFailed || usageInspectionFailed || activeUser != nil || !otherLoginUsers.isEmpty }
+    var observedOtherLoginUsers: Set<uid_t> { Set(processUsers.compactMap(\.otherLoginUID)) }
+    var isUnverified: Bool { verificationFailed || usageInspectionFailed }
     static var sharedUseWarning: String {
         tx("May be in use by another user of this Mac.", "Puede estar en uso por otro usuario de este Mac.")
     }
@@ -106,13 +113,12 @@ struct CleanupRow: Identifiable, Equatable {
         guard !users.isEmpty else { return }
         otherLoginUsers = users
         autoMarkable = false
-        if warning?.contains(Self.sharedUseWarning) != true {
-            warning = [warning, Self.sharedUseWarning].compactMap { $0 }.joined(separator: " · ")
-        }
     }
     /// Project display metadata, or the activity date of a single conversation.
     var projectName: String? = nil
     var lastUsed: Date? = nil
+    var recentlyUsed = false
+    var dependencyState: CleanupDependencyState? = nil
     /// Identifies one of the alternative conversation offers.
     var conversationFilter: AgentConversationFilter? = nil
     /// Nil while measurement is pending.
@@ -154,7 +160,7 @@ struct CleanupRow: Identifiable, Equatable {
     }
 
     /// Includes only selectable, recognized safe rows that opt into automatic selection.
-    var isRecommended: Bool { !isUnverified && autoMarkable && recognized && safety == .safe && isSelectable }
+    var isRecommended: Bool { !isUnverified && otherLoginUsers.isEmpty && processUsers.isEmpty && autoMarkable && recognized && safety == .safe && isSelectable }
 
     func appBlockReason(_ apps: [RunningAppInfo]) -> String? {
         if let owner = cacheOwner, let app = apps.first(where: { $0.ownsCache(named: owner) }) {
@@ -249,6 +255,7 @@ struct CleanupContext {
     var projects: [DiscoveredProject] { scopedProjects ?? loadProjects() }
     var previewCache: CleanupPreviewCache?
     var codexThreadIndex: CleanupLookup<[String: [CodexCleanupThread]]?>?
+    var historyIndexOnly = false
     var deferChecks = false
     var deferToolValidation = false
     var loadConfiguredProjects: () -> [DiscoveredProject] = { [] }

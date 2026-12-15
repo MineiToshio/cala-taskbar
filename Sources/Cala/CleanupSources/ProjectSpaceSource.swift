@@ -16,18 +16,32 @@ struct ProjectSpaceSource: CleanupSource {
         guard ctx.previewCache != nil else { return discover(ctx) }
         var configured = ctx
         configured.scopedProjects = ctx.loadConfiguredProjects()
-        if configured.scopedProjects?.isEmpty == false {
-            let preview = discover(configured)
-            if !preview.isEmpty { publish(preview) }
+        let preview = discover(configured)
+        if !preview.isEmpty { publish(preview) }
+        let earlyProjects = Dictionary(configured.projects.map { ($0.repoRoot, $0) },
+                                       uniquingKeysWith: { first, _ in first })
+        let byRoot = Dictionary(grouping: preview, by: \.revealPath)
+        let projects = ctx.projects
+        // History can contribute a newer open date for a configured checkout.
+        // Only reuse rows whose activity input also survived project merging.
+        let reusable = Set(projects.compactMap { project -> String? in
+            guard let early = earlyProjects[project.repoRoot], early.lastOpened == project.lastOpened else { return nil }
+            return project.repoRoot
+        })
+        var remaining = ctx
+        remaining.scopedProjects = projects.filter { !reusable.contains($0.repoRoot) }
+        let discovered = Dictionary(grouping: discover(remaining), by: \.revealPath)
+        return projects.flatMap { project in
+            (reusable.contains(project.repoRoot) ? byRoot[project.repoRoot] : discovered[project.repoRoot]) ?? []
         }
-        return discover(ctx)
     }
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
-        guard !ctx.projects.isEmpty, !ctx.isCancelled() else { return [] }
+        let projects = ctx.projects
+        guard !projects.isEmpty, !ctx.isCancelled() else { return [] }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let claimed = protectedPaths(ctx)
-        let rows = parallelMap(ctx.projects, ctx.isCancelled) { project -> [CleanupRow]? in
+        let rows = parallelMap(projects, ctx.isCancelled) { project -> [CleanupRow]? in
             let root = project.repoRoot
             guard paths.directory(root)?.path == root, ctx.sameVolumeAsHome(root) else { return nil }
             let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: !ctx.deferChecks, isCancelled: ctx.isCancelled)
@@ -46,15 +60,13 @@ struct ProjectSpaceSource: CleanupSource {
             }
             guard !approved.isEmpty, !ctx.isCancelled() else { return nil }
             let title = URL(fileURLWithPath: root).lastPathComponent
-            let idle = lastUsed.map { isOld($0, now: ctx.now) } ?? false
+            let recent = lastUsed.map { !isOld($0, now: ctx.now) } ?? false
             return [true, false].compactMap { verified -> CleanupRow? in
                 let folders = approved.filter { $0.verifiedLock == verified }
                 guard !folders.isEmpty else { return nil }
                 let roots = folders.map(\.path)
-                let unverified = !verified || lastUsed == nil
-                let reason: String? = unverified
-                    ? tx("Could not verify the lockfile or project activity.", "No se pudo verificar el archivo de bloqueo o la actividad del proyecto.")
-                    : idle ? nil : tx("Recently used", "Usado hace poco")
+                let reason = verified ? nil : tx("Could not verify how to recreate these folders.",
+                                                  "No se pudo verificar cómo volver a generar estas carpetas.")
                 let warning = [reason, tx("All files will be permanently deleted. Local edits may be impossible to recreate.",
                                           "Se eliminarán todos los archivos para siempre. Es posible que no se puedan recuperar los cambios locales.")]
                     .compactMap { $0 }.joined(separator: " ")
@@ -62,9 +74,10 @@ struct ProjectSpaceSource: CleanupSource {
                 var row = CleanupRow(id: Self.rowID(root, verified: verified), source: .projects, title: title,
                                      detail: names, warning: warning, paths: roots, measureRoots: roots,
                                      safety: .review, recognized: true, autoMarkable: false,
-                                     verificationFailed: unverified, projectName: title, lastUsed: lastUsed, operation: .removeItems(roots),
+                                     verificationFailed: !verified, projectName: title, lastUsed: lastUsed, recentlyUsed: recent,
+                                     dependencyState: verified ? .regenerable : .needsVerification, operation: .removeItems(roots),
                                      revealPath: root, identities: identities.filter { roots.contains($0.key) },
-                                     dependencyFolders: folders)
+                                     dependencyFolders: folders, needsDependencyInventory: ctx.deferProjectInventory && ctx.previewCache != nil)
                 if !ctx.deferChecks {
                     row.estimate = CacheSourceSupport.measure(row, ctx)
                     guard (row.estimate?.bytes ?? 0) > 0 else { return nil }

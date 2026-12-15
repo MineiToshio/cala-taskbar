@@ -110,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tray.finishOnboarding()
         }
         if CommandLine.arguments.contains("--settings") { SettingsWindowController.shared.show() }
+        CleanupModel.shared.scheduleHistoryIndex(config: store.config)
         updates.start()
     }
 

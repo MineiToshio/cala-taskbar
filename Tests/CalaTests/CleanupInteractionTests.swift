@@ -1,7 +1,40 @@
+import Combine
 import XCTest
 @testable import Cala
 
 final class CleanupInteractionTests: XCTestCase {
+    func testSizeBatchUpdatesRowAndTotalsWithoutRebuildingSections() throws {
+        let model = CleanupModel()
+        model.filter = .all
+        var row = CleanupRow(id: "projects:fixture", source: .projects, title: "Fixture",
+                             detail: "", safety: .review, recognized: true, autoMarkable: false,
+                             isMeasuring: true, operation: .removeItems(["/fixture/node_modules"]),
+                             needsDependencyInventory: true)
+        model.rows = [row]
+        let section = try XCTUnwrap(model.visibleSections.first)
+        let initialBuilds = model.sectionBuildCount
+        XCTAssertTrue(model.hasPendingSize(section))
+        var localUpdates = 0, modelUpdates = 0
+        let local = model.sizeObservation(section.id).objectWillChange.sink { localUpdates += 1 }
+        let global = model.objectWillChange.sink { modelUpdates += 1 }
+        defer { local.cancel(); global.cancel() }
+
+        row.isMeasuring = false
+        row.estimate = .init(bytes: 1_234_567, kind: .upTo)
+        model.applyScannedRows(offers: [row])
+        XCTAssertEqual(model.visibleSections.first?.items.map(\.id), [row.id])
+        XCTAssertEqual(model.sectionBuildCount, initialBuilds)
+        XCTAssertEqual(model.rows, [row])
+        XCTAssertFalse(model.hasPendingSize(section))
+        XCTAssertNotNil(model.sizeLabel(section))
+        XCTAssertEqual(localUpdates, 1)
+        XCTAssertEqual(modelUpdates, 0)
+
+        model.toggleSelection(section)
+        XCTAssertEqual(model.selectedRows.first?.estimate, row.estimate)
+        XCTAssertEqual(model.summary.estimatedFreed, 1_234_567)
+    }
+
     func testWorktreeInteractionBudgetWith200Rows() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

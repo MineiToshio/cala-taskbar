@@ -104,6 +104,41 @@ final class AgentHistorySourceTests: XCTestCase {
         return Int64(info.st_blocks) * 512
     }
 
+    func testTranscriptCheckpointsSurviveAnInterruptedAppend() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let directory = URL(fileURLWithPath: try fixture.directory("index"))
+        try fixture.write(Data("one".utf8), at: "first.jsonl")
+        try fixture.write(Data("two".utf8), at: "second.jsonl")
+        let first = fixture.home + "/first.jsonl"
+        let second = fixture.home + "/second.jsonl"
+        let expected = CleanupTranscriptIndex.Summary(activity: fixture.now, cwd: nil, bytes: 4096)
+        func info(_ path: String) throws -> stat {
+            var result = stat()
+            guard lstat(path, &result) == 0 else { throw CocoaError(.fileNoSuchFile) }
+            return result
+        }
+
+        let index = CleanupTranscriptIndex(directory: directory)
+        XCTAssertEqual(index.summary(first, info: try info(first), refresh: true) { expected }, expected)
+        index.save()
+        let journal = directory.appendingPathComponent("cleanup-transcripts-checkpoints.jsonl")
+        let handle = try FileHandle(forWritingTo: journal)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{partial".utf8))
+        try handle.close()
+        XCTAssertEqual(index.summary(second, info: try info(second), refresh: true) { expected }, expected)
+        index.save()
+
+        let restored = CleanupTranscriptIndex(directory: directory)
+        for path in [first, second] {
+            XCTAssertEqual(restored.summary(path, info: try info(path), refresh: false) {
+                XCTFail("Expected a persisted summary")
+                return nil
+            }, expected)
+        }
+    }
+
     func testFourFiltersUseLastMessageAndAllocatedBytesIncludingCompanion() throws {
         let old = uuid(), week = uuid(), recent = uuid()
         let bookkeeping = "{\"type\":\"file-history-snapshot\",\"timestamp\":\"\(stamp(1))\"}\n"

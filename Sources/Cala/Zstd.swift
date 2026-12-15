@@ -388,8 +388,18 @@ final class ZstdReader {
             let source = destination - offset
             if offset >= matchLength {
                 destination.update(from: source, count: matchLength)
+            } else if offset == 1 {
+                destination.update(repeating: source.pointee, count: matchLength)
             } else {
-                for step in 0..<matchLength { destination[step] = source[step] }
+                // An overlapping match repeats its period. Copy the first period,
+                // then double the written prefix using disjoint ranges.
+                destination.update(from: source, count: offset)
+                var copied = offset
+                while copied < matchLength {
+                    let count = min(copied, matchLength - copied)
+                    (destination + copied).update(from: destination, count: count)
+                    copied += count
+                }
             }
             outPos += matchLength
         }

@@ -2,7 +2,11 @@ import Darwin
 import Foundation
 
 enum DockerLocal {
+    #if DOCKER_CHECK
     private static let accountLock = NSLock()
+    #else
+    private static let accountLock = WorktreeProcessUsage.accountLock
+    #endif
 
     static func discover(home: String = NSHomeDirectory(), preferredApp: DockerRuntime? = nil) -> DockerResolution {
         let config = DockerDiscovery.Config.read(try? Data(contentsOf: URL(fileURLWithPath: home + "/.docker/config.json")))
