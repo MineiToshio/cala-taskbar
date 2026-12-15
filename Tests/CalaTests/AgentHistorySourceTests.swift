@@ -277,6 +277,26 @@ final class AgentHistorySourceTests: XCTestCase {
         """ + "\n"
     }
 
+    func testIndexWarmupReadsTranscriptsWithoutRunningCodex() throws {
+        let id = uuid()
+        let recordedPath = try write(".codex/sessions/rollout-test-\(id).jsonl", rollout(id, days: 40))
+        let claudePath = try write(transcript(uuid()), message(40))
+        let directory = URL(fileURLWithPath: fixture.home + "/warmup-index")
+        var ctx = context()
+        ctx.historyIndexOnly = true
+        ctx.deferChecks = true
+        ctx.previewCache = CleanupPreviewCache(directory: directory)
+        AgentHistorySource.prepareIndex(ctx)
+        XCTAssertTrue(tools.calls.isEmpty)
+        let stored = CleanupTranscriptIndex(directory: directory)
+        for path in [recordedPath, claudePath] {
+            var info = stat()
+            XCTAssertEqual(lstat(path, &info), 0)
+            let summary = stored.summary(path, info: info, refresh: false) { nil }
+            XCTAssertNotNil(summary?.activity, path)
+        }
+    }
+
     @discardableResult private func index(_ entries: [(String, String, Double, Bool)], folder: String = ".codex",
                        children: [(String, String)] = []) throws -> String {
         let dbPath = fixture.home + "/" + folder + "/state_5.sqlite"

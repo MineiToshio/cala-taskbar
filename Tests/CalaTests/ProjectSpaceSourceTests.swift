@@ -112,6 +112,20 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertFalse(row.isUnverified)
     }
 
+    func testRequirementsVerifyOnlyWhenEveryPackageIsPinned() throws {
+        let checkout = try project("python-unpinned", folder: false)
+        try fixture.write(Data(".venv/\n".utf8), at: "python-unpinned/.gitignore")
+        try fixture.write(Data("home = /example\n".utf8), at: "python-unpinned/.venv/pyvenv.cfg")
+        for requirements in ["example==1.0\nother>=2\n", "example==1.*\n", "example==1.0\n-r extras.txt\n"] {
+            try fixture.write(Data(requirements.utf8), at: "python-unpinned/requirements.txt")
+            try git(["add", "."], in: checkout.repoRoot)
+            try git(["-c", "user.name=Cala Tests", "-c", "user.email=tests@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "-qm", "requirements"], in: checkout.repoRoot)
+            let row = try XCTUnwrap(ProjectSpaceSource().discover(fixture.context(projects: [checkout])).first)
+            XCTAssertEqual(row.dependencyState, .needsVerification, requirements)
+        }
+    }
+
     func testDirtyMarkersRequireReviewAndUnsafeFoldersStayExcluded() throws {
         let dirty = try project("dirty")
         try fixture.write(Data("{ \"changed\": true }".utf8), at: "dirty/package.json")

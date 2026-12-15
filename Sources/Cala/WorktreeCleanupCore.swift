@@ -131,7 +131,7 @@ struct WorktreeNode: Equatable {
     }
     private(set) var ignoredLossSummary = WorktreeIgnoredLossSummary([])
     private mutating func updateIgnoredLossSummary() {
-        let folders = Set(regenerable.compactMap { WorktreeCleanupCore.relative($0.path, to: path) })
+        let folders = Set(regenerable.filter(\.verifiedLock).compactMap { WorktreeCleanupCore.relative($0.path, to: path) })
         ignoredLossSummary = CleanupTiming.measure("ignored loss summary") {
             WorktreeIgnoredLossSummary(ignoredPaths, regenerableFolders: folders)
         }
@@ -165,14 +165,6 @@ struct WorktreeIgnoredLossSummary: Equatable {
     let explicitPaths: [Data]
 
     let rebuildFolders: [String]
-
-    // Linked worktrees don't have pinned dependency folders. Preserve the scan's
-    // display-only classification of ignored dependency and build directories.
-    private static let generatedNames = Set([
-        "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".vite",
-        ".venv", "venv", ".build", "build", "dist", "target", ".dart_tool", ".gradle",
-        ".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"
-    ].map { Data($0.utf8) })
 
     private static let buildOutputNames = Set([".next", ".nuxt", ".svelte-kit", ".build", ".turbo", ".parcel-cache"].map { Data($0.utf8) })
     private static let directSourceExtensions = Set(["ts", "tsx", "jsx", "swift", "py"].map { Data($0.utf8) })
@@ -213,11 +205,10 @@ struct WorktreeIgnoredLossSummary: Equatable {
         rebuildFolders = rebuilt.map { String(decoding: $0, as: UTF8.self) }.sorted()
     }
     private static func generatedParent(of path: Data, known: Set<Data>) -> Data? {
-        var start = path.startIndex
+        guard !known.isEmpty else { return nil }
         for separator in path.indices where path[separator] == 47 {
             let prefix = path.prefix(upTo: separator)
-            if generatedNames.contains(path[start..<separator]) || known.contains(prefix) { return prefix }
-            start = path.index(after: separator)
+            if known.contains(prefix) { return prefix }
         }
         return nil
     }
@@ -1719,6 +1710,7 @@ enum WorktreeCleanupCore {
         }
         node.omittedFiles = omitted
         node.untrackedPaths = files.untracked
+        verifyRebuildFolders(&node, ignored: ignored, isCancelled: isCancelled)
         node.ignoredPaths = ignored
         node.adminInventory = metadata
         node.previewMetadataCount = metadataCount
@@ -1745,6 +1737,7 @@ enum WorktreeCleanupCore {
         }
         guard !isCancelled(), WorktreeDirectoryID.read(node.path) == id else { return }
         node.untrackedPaths = files.untracked
+        verifyRebuildFolders(&node, ignored: inventory.previewLosses, isCancelled: isCancelled)
         node.ignoredPaths = inventory.previewLosses
         node.adminInventory = metadata
         node.pinnedInventory = inventory
@@ -1774,6 +1767,7 @@ enum WorktreeCleanupCore {
         let others = WorktreeGit.readData(["ls-files", "--others", "--exclude-standard", "-z"], cwd: node.path)
         guard others.status == 0, readWarning(others.err) == nil else { return }
         node.untrackedPaths = Set(others.out.split(separator: 0).map { Data($0) })
+        verifyRebuildFolders(&node, ignored: ignored, isCancelled: isCancelled)
         node.ignoredPaths = ignored
         node.adminInventory = metadata
         node.pinnedInventory = inventory
@@ -2991,6 +2985,15 @@ enum WorktreeCleanupCore {
         .init(directories: ["vendor/bundle"], manifests: ["Gemfile"], locks: ["Gemfile.lock"]),
     ]
 
+    private static func requirementsArePinned(_ text: String) -> Bool {
+        let exact = #"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._, -]+\])?\s*==\s*v?[0-9][A-Za-z0-9._+!-]*(?:\s*;[^#]+)?$"#
+        let lines = text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let requirement = line.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
+            return requirement.isEmpty ? nil : requirement
+        }
+        return !lines.isEmpty && lines.allSatisfy { $0.range(of: exact, options: .regularExpression) != nil }
+    }
+
     private static let nodeLocks = projectDependencyLayouts[0].locks
     private static let workspaceMarkers = ["package.json", "pnpm-workspace.yaml"] + nodeLocks
 
@@ -3135,12 +3138,32 @@ enum WorktreeCleanupCore {
 
     /// Classifies folders for verified deletion, only in the main checkout.
     static func regenerableDirs(wt: String, only target: String? = nil, pinInventory: Bool = true, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
-        guard !isCancelled(), !overlapsArchives(wt), owned(wt), owned(wt + "/.git"), realPath(wt) == wt else { return [] }
+        dependencyFolders(wt: wt, only: target, pinInventory: pinInventory, previewingLinkedCopy: false, isCancelled: isCancelled)
+    }
+
+    /// A linked copy can describe what rebuilds without offering those folders for emptying.
+    private static func verifyRebuildFolders(_ node: inout WorktreeNode, ignored: Set<Data>, isCancelled: () -> Bool) {
+        guard !ignored.isEmpty, node.cleanupClassification, node.ownershipVerified, node.children.isEmpty else { return }
+        let verified = dependencyFolders(wt: node.path, only: nil, pinInventory: false, previewingLinkedCopy: true,
+                                         isCancelled: isCancelled).filter(\.verifiedLock)
+        if node.regenerable != verified { node.regenerable = verified }
+    }
+
+    private static func dependencyFolders(wt: String, only target: String?, pinInventory: Bool,
+                                          previewingLinkedCopy: Bool, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
+        guard !isCancelled(), !overlapsArchives(wt), owned(wt),
+              owned(wt + "/.git", directory: !previewingLinkedCopy), realPath(wt) == wt else { return [] }
         let top = WorktreeGit.readText(["rev-parse", "--show-toplevel"], cwd: wt)
         guard top.status == 0, top.out == wt + "\n", !isCancelled() else { return [] }
         let list = WorktreeGit.readText(["worktree", "list", "--porcelain", "-z"], cwd: wt)
         let worktrees = RepoContext.parseList(list.out, nulSeparated: true)
-        guard list.status == 0, let main = worktrees.first, main.path == wt, !main.bare, !isCancelled() else { return [] }
+        guard list.status == 0, let main = worktrees.first, !main.bare, !isCancelled() else { return [] }
+        if previewingLinkedCopy {
+            guard worktrees.dropFirst().contains(where: { $0.path == wt && !$0.bare && $0.prunable == nil }) else { return [] }
+        } else {
+            guard main.path == wt else { return [] }
+        }
+        let otherCopies = worktrees.dropFirst().filter { $0.path != wt }
 
         let index = WorktreeGit.readData(["ls-files", "--stage", "-z"], cwd: wt)
         guard index.status == 0, let records = String(data: index.out, encoding: .utf8), !isCancelled() else { return [] }
@@ -3238,7 +3261,11 @@ enum WorktreeCleanupCore {
                 var markers = expected.filter { pathExists(wt + "/" + $0) }
                 guard markers.contains(manifest) else { continue }
                 let missing = expected.contains { (headBlobs[$0] != nil || tracked.contains($0)) && !markers.contains($0) }
-                var hasLock = !missing && locks.contains { headBlobs[$0] != nil && blobs[$0] != nil }
+                var hasLock = !missing && locks.contains { lock in
+                    guard headBlobs[lock] != nil, blobs[lock] != nil else { return false }
+                    return (lock as NSString).lastPathComponent != "requirements.txt"
+                        || readMarker(lock).map(requirementsArePinned) == true
+                }
                 if !missing && !hasLock && layout.manifests == ["package.json"], let inherited = workspaceInputs(for: parent) {
                     markers += inherited
                     hasLock = true
@@ -3253,7 +3280,7 @@ enum WorktreeCleanupCore {
                     let path = wt + "/" + rel
                     guard target == nil || target == path,
                           !trackedParents.contains(rel.lowercased()), !tracked.contains(rel),
-                          !worktrees.dropFirst().contains(where: { $0.path == path || relative(path, to: $0.path) != nil || relative($0.path, to: path) != nil }),
+                          !otherCopies.contains(where: { $0.path == path || relative(path, to: $0.path) != nil || relative($0.path, to: path) != nil }),
                           realDirectoryChain(wt: wt, rel: rel), !overlapsArchives(path) else { continue }
                     if directory == ".venv" || directory == "venv", !isRegularFile(path + "/pyvenv.cfg") { continue }
                     candidates[rel, default: []].append(Candidate(markers: Set(markers), locked: hasLock))
@@ -3266,7 +3293,7 @@ enum WorktreeCleanupCore {
             let path = wt + "/" + rel
             guard target == nil || target == path, !trackedParents.contains(rel), !tracked.contains(rel),
                   realDirectoryChain(wt: wt, rel: rel), isRegularFile(path + "/pyvenv.cfg"),
-                  !worktrees.dropFirst().contains(where: { $0.path == path || relative($0.path, to: path) != nil }) else { continue }
+                  !otherCopies.contains(where: { $0.path == path || relative($0.path, to: path) != nil }) else { continue }
             candidates[rel] = [Candidate(markers: [], locked: false)]
         }
         guard !candidates.isEmpty, !isCancelled() else { return [] }
@@ -3298,10 +3325,11 @@ enum WorktreeCleanupCore {
             let state = markers.sorted().map { marker in
                 marker + "\0" + fingerprint(wt + "/" + marker, hash: hashes[marker])
             }.joined(separator: "\0")
-            guard let permission = projectPermission(wt: wt, path: path) else { continue }
+            let verified = layouts.allSatisfy { $0.locked && $0.markers.isSubset(of: clean) }
+            let permission = previewingLinkedCopy ? nil : projectPermission(wt: wt, path: path)
+            guard previewingLinkedCopy ? verified : permission != nil else { continue }
             result.append(.init(path: path, kind: (rel as NSString).lastPathComponent, inventory: state,
-                                verifiedLock: layouts.allSatisfy { $0.locked && $0.markers.isSubset(of: clean) },
-                                identity: identity, pinnedInventory: inventory, projectPermission: permission))
+                                verifiedLock: verified, identity: identity, pinnedInventory: inventory, projectPermission: permission))
         }
         return isCancelled() ? [] : result
     }

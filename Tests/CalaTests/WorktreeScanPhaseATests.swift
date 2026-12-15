@@ -140,11 +140,31 @@ final class WorktreeScanPhaseATests: XCTestCase {
         XCTAssertNotEqual(daemon.label, liveOwner?.label)
     }
 
+    func testGitIdentityMismatchKeepsLiveOwnerWithoutSignallingIdentity() throws {
+        let sandbox = try WTSandbox()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["60"]
+        child.currentDirectoryURL = URL(fileURLWithPath: sandbox.repo)
+        try child.run()
+        defer { child.terminate(); child.waitUntilExit() }
+        let snapshot = try XCTUnwrap(WorktreeProcessUsage.capture(ignoreManagedGit: true, pids: [child.processIdentifier],
+                                                                 executable: { _ in "/fixture/git" }))
+        let owner = try XCTUnwrap(snapshot.owner(in: sandbox.repo))
+        XCTAssertEqual(owner.pid, child.processIdentifier)
+        XCTAssertNil(owner.identity)
+        XCTAssertFalse(owner.canTerminate)
+    }
+
     func testIgnoredLossSummaryKeepsExactConfirmationPaths() throws {
         let sandbox = try WTSandbox()
         let path = sandbox.base + "/copy"
-        try sandbox.write(".gitignore", "node_modules/\npackages/\n.env\n")
-        try sandbox.commit("ignore")
+        try sandbox.write(".gitignore", "node_modules/\n.next/\npackages/app/local.txt\n.env\n")
+        for parent in ["", "packages/app/"] {
+            try sandbox.write(parent + "package.json", #"{"name":"fixture","dependencies":{}}"#)
+            try sandbox.write(parent + "package-lock.json", #"{"name":"fixture","lockfileVersion":3,"packages":{}}"#)
+        }
+        try sandbox.commit("ignore and lock dependencies")
         try sandbox.addWorktree(path, branch: "copy")
         let names = ["node_modules/one.js", "node_modules/two.js", "packages/app/.next/out", "packages/app/local.txt", ".env"]
         for name in names { try sandbox.write(name, "data", in: path) }
@@ -157,6 +177,14 @@ final class WorktreeScanPhaseATests: XCTestCase {
             .init(path: "packages", count: 2, regenerable: false, regenerableCount: 1),
         ])
         XCTAssertEqual(row.ignoredLossSummary.explicitPaths, [Data(".env".utf8), Data("packages/app/local.txt".utf8)])
+        XCTAssertEqual(Set(node.regenerable.map(\.path)), Set([path + "/node_modules", path + "/packages/app/.next"]))
+        XCTAssertTrue(node.regenerable.allSatisfy { $0.verifiedLock && $0.pinnedInventory == nil && $0.projectPermission == nil })
+        try sandbox.write("package-lock.json", #"{"name":"changed"}"#, in: path)
+        let scanWithDirtyLock = WorktreeCleanupCore.scan(repoRoot: sandbox.repo, busyDirs: [], readOnly: true, pinInventory: false)
+        var dirty = try XCTUnwrap(scanWithDirtyLock.roots.first)
+        WorktreeCleanupCore.previewDeletion(&dirty, isCancelled: { false })
+        XCTAssertEqual(dirty.ignoredLossSummary.rebuildFolders, ["packages/app/.next"])
+        XCTAssertTrue(dirty.ignoredLossSummary.explicitPaths.contains(Data("node_modules/one.js".utf8)))
         let confirmation = CleanupConfirmation(offers: [], worktrees: [row], total: .init(freed: 0))
         for name in names {
             XCTAssertTrue(confirmation.items.first?.details.joined(separator: "\n").contains(name) == true)

@@ -110,7 +110,7 @@ struct AgentHistorySource: CleanupSource {
 
     static func prepareIndex(_ ctx: CleanupContext) {
         CleanupTiming.measure("background conversation index") {
-            _ = HistoryStore(ctx).discover { _ in }
+            HistoryStore(ctx).warmTranscriptIndex()
         }
     }
 
@@ -420,6 +420,20 @@ private final class HistoryStore {
         return ctx.now.timeIntervalSince1970 - modified >= 900
     }
 
+    func warmTranscriptIndex() {
+        guard transcripts != nil, !ctx.isCancelled() else { return }
+        let (paths, state) = claudeSessions()
+        _ = collect(paths, workers: 2) { claudeItem($0, state: state, refresh: true) }
+        if let files = rolloutFiles() {
+            _ = collect(files.keys.sorted(), workers: 2) { id -> CleanupTranscriptIndex.Summary? in
+                guard let paths = files[id], paths.count == 1, let path = paths.first,
+                      let info = eligibleFile(path) else { return nil }
+                return transcriptSummary(path, info, codexID: id, refresh: true)
+            }
+        }
+        transcripts?.save()
+    }
+
     func discover(publish: ([HistoryItem]) -> Void) -> [HistoryItem] {
         let live = CleanupLookup(qos: ctx.historyIndexOnly ? .background : .userInitiated) { self.claudeSessions() }
         let files = CleanupTiming.measure("Codex rollout paths") { rolloutFiles() ?? [:] }
@@ -474,14 +488,14 @@ private final class HistoryStore {
             + ids.compactMap { codexIndexed[$0] ?? codexRefreshed[$0] }
     }
 
-    private func collect(_ keys: [String], workers limit: Int,
-                         read: (String) -> HistoryItem?) -> [String: HistoryItem] {
+    private func collect<Value>(_ keys: [String], workers limit: Int,
+                                read: (String) -> Value?) -> [String: Value] {
         let lock = NSLock()
-        var results = [String: HistoryItem]()
+        var results = [String: Value]()
         let workers = min(limit, keys.count)
         if workers == 0 { return results }
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
-            var local = [String: HistoryItem]()
+            var local = [String: Value]()
             for offset in stride(from: worker, to: keys.count, by: workers) {
                 if ctx.isCancelled() { break }
                 let key = keys[offset]
@@ -841,6 +855,7 @@ private final class HistoryStore {
     }
 
     private func verifiedCodex() -> String? {
+        guard !ctx.historyIndexOnly else { return nil }
         if let codexTool { return codexTool }
         guard let tool = ctx.tools.executable("codex"),
               let help = run(.init(executable: tool, arguments: ["delete", "--help"], timeout: 5)),

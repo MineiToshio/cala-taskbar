@@ -359,7 +359,7 @@ struct WorktreeProcessUsage {
                 let nameSize = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
                 let name = nameSize > 0 ? String(cString: nameBuffer) : tx("process", "proceso")
                 let binary = executable(pid)
-                let identity = Identity.read(pid, binary: binary)
+                var identity = Identity.read(pid, binary: binary)
                 let isGit = name == "git" || (binary as NSString).lastPathComponent == "git"
                 let fsmonitor = isGit && isWatcher("git", arguments: arguments(pid))
                 if ignoreManagedGit, isGit, !fsmonitor, isManagedGit(pid, identity: identity) { continue }
@@ -395,8 +395,13 @@ struct WorktreeProcessUsage {
                 }
                 let user = identity?.uid ?? uid(pid)
                 let watcher = fsmonitor || isWatcher(name, arguments: [])
-                // Reconfirm attribution for displayed Git owners after walking descriptors.
-                if ignoreManagedGit, isGit, let identity, Identity.read(pid) != identity { continue }
+                // Keep paths from a live Git process if its identity changed during inspection.
+                // A stale identity must never authorize signalling the current PID.
+                if ignoreManagedGit, isGit, identity == nil || Identity.read(pid) != identity {
+                    guard stillRunning(pid) else { continue }
+                    identity = nil
+                    failed = true
+                }
                 let owner = Owner(pid: pid, name: name, identity: identity, observedUID: user, isGitFSMonitor: fsmonitor)
                 lock.withLock {
                     // Observer names are diagnostic only. A renamed process cannot opt out.

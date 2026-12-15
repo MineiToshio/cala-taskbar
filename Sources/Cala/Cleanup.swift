@@ -192,7 +192,8 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     func matchesPreviewLosses(_ checked: WorktreeRow) -> Bool {
-        checked.node.ignoredPaths == node.ignoredPaths && checked.node.untrackedPaths == node.untrackedPaths
+        checked.node.ignoredPaths == node.ignoredPaths && checked.ignoredLossSummary == ignoredLossSummary
+            && checked.node.untrackedPaths == node.untrackedPaths
             && checked.node.omittedFiles == node.omittedFiles
             && checked.node.pinnedInventory?.metadataCount == (node.pinnedInventory?.metadataCount ?? node.previewMetadataCount)
     }
@@ -962,10 +963,39 @@ struct CleanupConfirmation: Identifiable {
             return .rebuild
         }
 
+        func facts(in group: Consequence) -> [CleanupStatus] {
+            facts.filter { fact in
+                switch group {
+                case .locked: return fact.kind == .lock
+                case .loss: return fact.kind == .loss
+                case .git: return fact.kind == .git
+                case .rebuild: return fact.kind == .rebuild
+                }
+            }
+        }
+
+        var coverageDetails: [String] {
+            let supporting = facts.filter { fact in
+                switch fact.kind {
+                case .context: return true
+                case .git: return consequence != .git
+                case .rebuild: return consequence != .rebuild
+                case .loss, .lock, .process: return false
+                }
+            }.compactMap(\.detail)
+            return details + supporting
+        }
+
         var warning: String? {
             let warnings = facts.filter { $0.tone == .caution || $0.tone == .danger }.compactMap(\.detail)
             return warnings.isEmpty ? nil : warnings.joined(separator: " · ")
         }
+    }
+
+    struct ProcessQuit: Identifiable {
+        let id: pid_t
+        let action: String
+        let detail: String
     }
 
     let id = UUID()
@@ -973,7 +1003,10 @@ struct CleanupConfirmation: Identifiable {
     let items: [Item]
     let includesRecentConversations: Bool
     let browserNames: [String]
-    let processQuitNotice: String?
+    let processQuits: [ProcessQuit]
+    var processQuitNotice: String? {
+        processQuits.isEmpty ? nil : processQuits.map { $0.action + $0.detail }.joined(separator: "\n")
+    }
     let approvedBrowserIDs: Set<String>
     let accounts: [CleanupLoginAccess]
 
@@ -995,20 +1028,20 @@ struct CleanupConfirmation: Identifiable {
         for row in offers {
             attribute(row.processUsers, to: Self.title(row))
         }
-        let notices = affected.keys.sorted { $0.pid < $1.pid }.compactMap { owner -> String? in
+        processQuits = affected.keys.sorted { $0.pid < $1.pid }.compactMap { owner in
             guard let items = affected[owner]?.sorted().joined(separator: ", ") else { return nil }
             let process = owner.cleanupProcess
-            return tx("Cala will quit \(process), which is using \(items).", "Cala cerrará \(process), que está usando \(items).")
+            return ProcessQuit(id: owner.pid, action: tx("Cala will quit \(process)", "Cala cerrará \(process)"),
+                               detail: tx(", which is using \(items). Anything it writes after you confirm may be lost.",
+                                          ", que está usando \(items). Lo que escriba después de confirmar se puede perder."))
         }
-        processQuitNotice = notices.isEmpty ? nil : notices.joined(separator: "\n") +
-            tx(" Anything written after you confirm may be lost.", " Lo que escriban después de confirmar se puede perder.")
         approvedBrowserIDs = Set(offers.flatMap { $0.openBrowserIDs(apps) })
         browserNames = Set(offers.filter { !$0.openBrowserIDs(apps).isEmpty }.map(\.title)).sorted()
         self.total = total
         items = worktrees.map { row in
             let known = row.processUsers
             let kept = known.contains { !$0.canTerminate } || row.processOwner?.canTerminate == false
-            var facts = row.cleanupFacts(fullLosses: true).filter { $0.kind != .process || kept }
+            var facts = row.cleanupFacts(fullLosses: true, ignoredNameLimit: 6).filter { $0.kind != .process || kept }
             if row.isInUse && known.isEmpty && !kept {
                 facts.insert(.init(.caution, "power", tx("In use", "En uso"),
                                    tx("In use. Cala will keep it if it can’t verify and close the process safely.",
@@ -1053,7 +1086,9 @@ struct CleanupConfirmation: Identifiable {
             var facts: [CleanupStatus] = []
             for member in rows {
                 let kept = member.processUsers.contains { !$0.canTerminate }
-                for fact in member.cleanupFacts where fact.kind != .process || kept {
+                for fact in member.cleanupFacts {
+                    if fact.kind == .process && !kept { continue }
+                    if member.source == .projects && fact.kind == .rebuild { continue }
                     if !facts.contains(fact) { facts.append(fact) }
                 }
                 if let warning = member.additionalCleanupWarning {
@@ -1076,6 +1111,10 @@ struct CleanupConfirmation: Identifiable {
                         details: details, loginUsers: Set(rows.flatMap(\.otherLoginUsers)),
                         paths: rows.flatMap { CleanupItem.offer($0).locationPaths })
         }
+    }
+
+    func items(in group: Consequence) -> [Item] {
+        items.filter { $0.consequence == group || (group == .loss && !$0.facts(in: .loss).isEmpty) }
     }
 
     var requiredApprovals: Set<String> { Set(items.filter { !$0.loginUsers.isEmpty }.map(\.id)) }
@@ -1818,7 +1857,7 @@ final class CleanupModel: ObservableObject {
                                 projectContext: (() -> CleanupContext)? = nil) -> CleanupContext {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let runner = ToolProcess.live
-        var environment = (benchmark || projectContext != nil) ? LoginEnvironment(path: (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init),
+        var environment = (benchmark || projectContext != nil || historyIndexOnly) ? LoginEnvironment(path: (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init),
                                variables: ProcessInfo.processInfo.environment)
             : LoginEnvironment.load(home: home, runner: runner)
         let defaults = ProcessInfo.processInfo.environment
@@ -1835,7 +1874,7 @@ final class CleanupModel: ObservableObject {
         let configuredReady = DispatchGroup()
         var configured: [DiscoveredProject] = []
         if projectContext == nil && !historyIndexOnly { configuredReady.enter() }
-        let tools = ToolLocator(environment: environment, home: home, developerToolsInstalled: WorktreeGit.available)
+        let tools = ToolLocator(environment: environment, home: home, developerToolsInstalled: !historyIndexOnly && WorktreeGit.available)
         let sameVolume: (String) -> Bool = { CleanupFS.sameVolumeAsHome($0, home: home) }
         let codexIndex = progressive && projectContext == nil && !historyIndexOnly ? CleanupLookup {
             AgentHistorySource.readCodexIndex(CleanupContext(home: home, environment: environment, tools: tools,
@@ -3649,8 +3688,9 @@ private struct CleanupNodeView: View {
     }
 }
 
-private struct CleanupItemDetails: View {
+struct CleanupItemDetails: View {
     let node: CleanupNode
+    var accountName: (uid_t) -> String = CleanupLoginAccess.accountName
 
     private var path: String? { node.item?.revealPath ?? node.groupedItems.first?.revealPath ?? (node.diagnostic ? node.help : nil) }
 
@@ -3691,7 +3731,7 @@ private struct CleanupItemDetails: View {
             }
             let users = Set(node.items.flatMap { $0.loginUsers.union($0.reachableUsers) })
             if !users.isEmpty {
-                let names = users.sorted().map(CleanupLoginAccess.accountName).joined(separator: ", ")
+                let names = users.sorted().map(accountName).joined(separator: ", ")
                 Label(tx("Another account (\(names)) can open this folder.", "Otra cuenta (\(names)) puede abrir esta carpeta."),
                       systemImage: "person.2")
                     .fixedSize(horizontal: false, vertical: true)
@@ -3712,7 +3752,7 @@ private struct CleanupSizeColumn: View {
         return HStack(spacing: 5) {
             if pending { ProgressView().controlSize(.mini).accessibilityLabel(CleanupWindowText.calculating) }
             if let label = model.sizeLabel(node) {
-                if isHeader, let selected = label.selected {
+                if node.kind == .section, let selected = label.selected {
                     partialSize(selected, label: label)
                 } else {
                     Text(label.total)
@@ -3734,10 +3774,7 @@ private struct CleanupSizeColumn: View {
         return ViewThatFits(in: .horizontal) {
             Text("\(marked) \(total)").fixedSize()
             Text("\(marked)\(compactTotal)").fixedSize()
-            VStack(alignment: .trailing, spacing: 0) {
-                marked
-                total
-            }
+            Text(label.total).foregroundStyle(.secondary).fixedSize()
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(selected) \(label.totalRemainder)")
@@ -4127,6 +4164,7 @@ struct CleanupConfirmationView: View {
     let cancel: () -> Void
     let confirm: (Set<String>) -> Void
     @State private var approvedAccounts = Set<uid_t>()
+    @State private var reviewHeight: CGFloat = 490
     @FocusState private var focused: CleanupConfirmation.Focus?
 
     var body: some View {
@@ -4142,19 +4180,21 @@ struct CleanupConfirmationView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            ViewThatFits(in: .vertical) {
-                review.fixedSize(horizontal: false, vertical: true)
-                ScrollView { review }
+            ScrollView {
+                review
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { reviewHeight = $0 }
             }
-            .frame(maxHeight: 490)
+            .frame(height: min(reviewHeight, 490))
+            .scrollBounceBehavior(.basedOnSize)
 
             if !confirmation.accounts.isEmpty {
                 Divider()
-                ViewThatFits(in: .vertical) {
+                if confirmation.accounts.count <= 2 {
                     approvals.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { approvals }
+                } else {
+                    ScrollView { approvals }.frame(maxHeight: 110)
                 }
-                .frame(maxHeight: 110)
             }
 
             HStack {
@@ -4180,9 +4220,13 @@ struct CleanupConfirmationView: View {
 
     private var review: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let notice = confirmation.processQuitNotice {
+            if !confirmation.processQuits.isEmpty {
                 Label {
-                    Text(notice)
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(confirmation.processQuits) { notice in
+                            Text("\(Text(notice.action).bold())\(Text(notice.detail))")
+                        }
+                    }
                 } icon: {
                     Image(systemName: "power").foregroundStyle(CleanupStatus.Tone.caution.glyphColor)
                         .accessibilityHidden(true)
@@ -4191,6 +4235,15 @@ struct CleanupConfirmationView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(CleanupStatus.Tone.caution.glyphColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+            ForEach(confirmation.items) { item in
+                ForEach(Array(item.facts.filter { $0.kind == .process }.enumerated()), id: \.offset) { _, fact in
+                    if let detail = fact.detail {
+                        Label("\(item.title) · \(detail)", systemImage: fact.symbol)
+                            .foregroundStyle(fact.tone.textColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             if let notice = confirmation.browserQuitNotice {
                 Label(notice, systemImage: "arrow.clockwise").fixedSize(horizontal: false, vertical: true)
@@ -4205,7 +4258,7 @@ struct CleanupConfirmationView: View {
             if let line = confirmation.total.estimateLine { Text(line).foregroundStyle(.secondary) }
 
             ForEach(CleanupConfirmation.Consequence.allCases, id: \.self) { group in
-                block(group, items: confirmation.items.filter { $0.consequence == group })
+                block(group, items: confirmation.items(in: group))
             }
             coverage
         }
@@ -4215,9 +4268,9 @@ struct CleanupConfirmationView: View {
     private var approvals: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(confirmation.accounts) { account in
-                Toggle(account.approvalText, isOn: Binding(get: { approvedAccounts.contains(account.id) }, set: { checked in
+                Toggle(isOn: Binding(get: { approvedAccounts.contains(account.id) }, set: { checked in
                     if checked { approvedAccounts.insert(account.id) } else { approvedAccounts.remove(account.id) }
-                }))
+                })) { account.approvalLabel }
                 .toggleStyle(.checkbox)
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -4226,22 +4279,22 @@ struct CleanupConfirmationView: View {
     }
 
     @ViewBuilder private var coverage: some View {
-        let covered = confirmation.items.filter { item in
-            !item.details.isEmpty || item.facts.contains { $0.kind == .context && $0.tone == .neutral && $0.detail != nil }
-        }
+        let covered = confirmation.items.filter { !$0.coverageDetails.isEmpty }
         if !covered.isEmpty {
-            DisclosureGroup(tx("See files and backup coverage", "Ver archivos y cobertura de la copia")) {
+            DisclosureGroup {
                 LazyVStack(alignment: .leading, spacing: 7) {
                     ForEach(covered) { item in
                         Text(item.title).fontWeight(.medium)
-                        let context = item.facts.filter { $0.kind == .context && $0.tone == .neutral }.compactMap(\.detail)
-                        ForEach(Array((item.details + context).enumerated()), id: \.offset) { _, detail in
+                        ForEach(Array(item.coverageDetails.enumerated()), id: \.offset) { _, detail in
                             Text(detail).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
                 .padding(.top, 6)
+            } label: {
+                Text(tx("See files and backup coverage", "Ver archivos y cobertura de la copia"))
+                    .foregroundStyle(Color.accentColor)
             }
             .font(.caption)
             .tint(.accentColor)
@@ -4263,14 +4316,14 @@ struct CleanupConfirmationView: View {
                 }
                 ForEach(items) { item in
                     Divider().padding(.leading, 20)
-                    itemReview(item)
+                    itemReview(item, group: group)
                         .padding(.leading, 20)
                 }
             }
         }
     }
 
-    private func itemReview(_ item: CleanupConfirmation.Item) -> some View {
+    private func itemReview(_ item: CleanupConfirmation.Item, group: CleanupConfirmation.Consequence) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline) {
                 Text(item.title).fixedSize(horizontal: false, vertical: true)
@@ -4280,7 +4333,7 @@ struct CleanupConfirmationView: View {
                         .monospacedDigit().foregroundStyle(.secondary).fixedSize()
                 }
             }
-            let visible = item.facts.filter { $0.kind != .context || $0.tone != .neutral }
+            let visible = item.facts(in: group)
             ForEach(Array(visible.enumerated()), id: \.offset) { _, fact in
                 if let detail = fact.detail {
                     Text(detail).foregroundStyle(fact.tone.textColor)

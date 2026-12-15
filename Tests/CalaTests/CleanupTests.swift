@@ -596,6 +596,7 @@ final class CleanupTests: XCTestCase {
         let total = "≈ " + diskBytes(4_100_000_000)
         let none = try XCTUnwrap(CleanupSizeLabel(items: items) { _ in false })
         XCTAssertEqual(none.total, total)
+        XCTAssertTrue(none.total.contains("4,1 GB"))
         XCTAssertNil(none.selected)
         XCTAssertFalse(none.isFullySelected)
 
@@ -608,7 +609,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(partial.totalRemainder, "of " + total)
 
         let all = try XCTUnwrap(CleanupSizeLabel(items: items) { _ in true })
-        XCTAssertEqual(all.total, total)
+        XCTAssertEqual(all.total, "≈ " + diskBytes(4_100_000_000))
+        XCTAssertTrue(all.total.contains("4.1 GB"))
         XCTAssertNil(all.selected)
         XCTAssertTrue(all.isFullySelected)
     }

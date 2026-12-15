@@ -71,7 +71,7 @@ extension WorktreeProcessUsage.Owner {
 
 extension WorktreeRow {
     /// Ordered by the single status shown in the list. The other facts remain available in details.
-    func cleanupFacts(fullLosses: Bool = false) -> [CleanupStatus] {
+    func cleanupFacts(fullLosses: Bool = false, ignoredNameLimit: Int? = nil) -> [CleanupStatus] {
         var facts: [CleanupStatus] = []
         if isLocked {
             let reason = node.lockReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -96,8 +96,19 @@ extension WorktreeRow {
             let name = (first as NSString).lastPathComponent
             let label = more == 0 ? tx("Not backed up: \(name)", "Sin copia: \(name)")
                 : tx("Not backed up: \(name) and \(more) more", "Sin copia: \(name) y \(more) más")
-            let detail = fullLosses ? tx("Ignored by Git, deleted without a copy: ", "Ignorados por Git, se borran sin copia: ")
-                + ignored.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ", ") : label
+            let detail: String
+            if fullLosses {
+                let visible = ignored.prefix(ignoredNameLimit ?? ignored.count)
+                let names = visible.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ", ")
+                let title = ignored.count == 1
+                    ? tx("1 ignored file deleted without a copy", "1 archivo ignorado se borra sin copia")
+                    : tx("\(ignored.count) ignored files deleted without a copy", "\(ignored.count) archivos ignorados se borran sin copia")
+                let hidden = ignored.count - visible.count
+                let remainder = hidden > 0 ? tx(" and \(hidden) more", " y \(hidden) más") : ""
+                detail = title + ": " + names + remainder
+            } else {
+                detail = label
+            }
             facts.append(.init(.caution, "exclamationmark.triangle", label, detail, kind: .loss))
         }
         if !node.omittedFiles.isEmpty {
@@ -188,7 +199,7 @@ extension WorktreeRow {
         if let count = node.pinnedInventory?.metadataCount ?? node.previewMetadataCount, count > 0 {
             facts.append(.init(.neutral, "info.circle", "",
                                tx("The copy doesn’t keep extended attributes or hard links (\(count) files).",
-                                  "La copia no conserva atributos extendidos ni enlaces duros (\(count) archivos).")))
+                                  "La copia no conserva atributos extendidos ni enlaces duros (\(count) archivos)."), kind: .loss))
         }
         if !canSelectForCleanup {
             facts.insert(.init(.neutral, "minus.circle", tx("Can’t delete", "No se puede borrar"),
@@ -374,15 +385,19 @@ struct CleanupLoginAccess: Identifiable {
         let location = folder.map {
             tx(" and can open \($0), where \(count) of these items are.", " y puede abrir \($0), donde están \(count) de estos elementos.")
         } ?? tx(" and can open \(count) of these items.", " y puede abrir \(count) de estos elementos.")
-        return location + tx(" Cala can’t see what that account uses, so it will ask you once when you delete.",
-                             " Cala no puede ver qué usa esa cuenta. Te lo preguntará una sola vez al eliminar.")
+        return location + tx(" Cala can’t verify which items that account is using.",
+                             " Cala no puede comprobar qué elementos está usando esa cuenta.")
     }
 
-    var approvalText: String {
+    var approvalLabel: Text {
+        let prefix = tx("Delete even though Cala can’t check whether ", "Eliminar aunque Cala no pueda comprobar si ")
         let count = itemIDs.count
-        let location = folder.map { tx(" (in \($0))", " (en \($0))") } ?? ""
-        return tx("Delete even though Cala can’t check whether \(name) is using \(count) of these items\(location).",
-                  "Eliminar aunque Cala no pueda comprobar si \(name) está usando \(count) de estos elementos\(location).")
+        let suffix = tx(" is using \(count) of these items", " está usando \(count) de estos elementos")
+        let location = folder.map { path in
+            let unbroken = path.map(String.init).joined(separator: "\u{2060}")
+            return tx(" (in \(unbroken))", count == 1 ? " (está en \(unbroken))" : " (están en \(unbroken))")
+        } ?? ""
+        return Text("\(Text(prefix))\(Text(name).bold())\(Text(suffix + location + "."))")
     }
 
     static func accountName(_ uid: uid_t) -> String {

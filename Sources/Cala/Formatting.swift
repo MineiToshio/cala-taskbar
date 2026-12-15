@@ -1,7 +1,8 @@
 import Foundation
 
 func diskBytes(_ n: Int64) -> String {
-    ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+    let locale = appLanguage.map { Locale(identifier: $0) } ?? .current
+    return n.formatted(.byteCount(style: .file, spellsOutZero: false).locale(locale))
 }
 
 enum MemoryDisplayUnit: Equatable {
