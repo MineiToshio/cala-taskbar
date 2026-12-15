@@ -201,7 +201,7 @@ enum DiskEstimate {
             let allocated = Int64(st.st_blocks) * 512
             if st.st_nlink > 1 {
                 var tally = links[key] ?? LinkTally(nlink: Int(st.st_nlink), paths: [], path: path, allocated: allocated)
-                guard let entry = DirectoryEntry(path) else { return }
+                guard let entry = DirectoryEntry(path) else { complete = false; return }
                 tally.paths.insert(entry)
                 tally.nlink = max(tally.nlink, Int(st.st_nlink))
                 links[key] = tally
@@ -215,6 +215,7 @@ enum DiskEstimate {
             guard allocated > 0 else { return }
             guard let attrs = DiskEstimate.cloneAttrs(path) else {
                 let volume = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeSupportsFileCloningKey])
+                if volume?.volumeSupportsFileCloning != false { complete = false }
                 total += DiskEstimate.fallbackAllocation(allocated, supportsCloning: volume?.volumeSupportsFileCloning)
                 return
             }

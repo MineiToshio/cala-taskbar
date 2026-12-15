@@ -30,6 +30,7 @@ struct WorktreeRow: Identifiable, Equatable {
     var usageUnknown = false
     var observedInUse = false
     var processOwner: WorktreeProcessUsage.Owner?
+    var processUsers = Set<WorktreeProcessUsage.Owner>()
     var inventoryIssue: WorktreeVerificationIssue?
     var sizeUnavailable = false
     var checkingState = false
@@ -86,6 +87,7 @@ struct WorktreeRow: Identifiable, Equatable {
         if let issue = node.verificationIssue { return issue.text }
         if let problem = node.verificationProblem { return problem }
         if case .error(let message) = verdict { return message }
+        if sizeUnavailable { return tx("Size could not be measured", "No se pudo medir el tamaño") }
         if usageUnknown { return WorktreeVerificationIssue(.processes, .unavailable).text }
         if lastActivity == nil { return WorktreeVerificationIssue(.activity, .unavailable).text }
         return nil
@@ -100,8 +102,7 @@ struct WorktreeRow: Identifiable, Equatable {
     var inspectionDetail: String? {
         let messages = [ownerWarning, node.filterReview?.text, verificationReason, snapshotWarning,
                         checkingState ? tx("Checking ignored files…", "Revisando archivos ignorados…") : nil,
-                        measuringSize ? CleanupWindowText.calculating : nil,
-                        sizeUnavailable ? tx("Size could not be measured", "No se pudo medir el tamaño") : nil]
+                        measuringSize ? CleanupWindowText.calculating : nil]
             .compactMap { $0 }
         return messages.isEmpty ? nil : messages.joined(separator: " · ")
     }
@@ -150,6 +151,10 @@ struct WorktreeRow: Identifiable, Equatable {
             messages.append(tx("Ignored files will be lost (\(node.ignoredFiles)).",
                                "Se perderán los archivos ignorados (\(node.ignoredFiles))."))
         }
+        if let count = node.pinnedInventory?.metadataCount, count > 0 {
+            messages.append(tx("Git does not preserve extended attributes or hard links (\(count) files).",
+                               "Git no conserva los atributos extendidos ni los enlaces duros (\(count) archivos)."))
+        }
         return messages.isEmpty ? nil : messages.joined(separator: " ")
     }
 
@@ -177,7 +182,8 @@ struct WorktreeRow: Identifiable, Equatable {
         current.ignoredPaths = []
         current.omittedFiles = []
         WorktreeCleanupCore.pinForDeletion(&current, isCancelled: isCancelled)
-        return current.pinnedInventory == approved && current.ignoredPaths == node.ignoredPaths
+        return current.pinnedInventory == approved && current.adminInventory == node.adminInventory
+            && current.ignoredPaths == node.ignoredPaths
             && current.omittedFiles == node.omittedFiles
     }
 
@@ -230,7 +236,7 @@ struct WorktreeInventory: Equatable {
     var problems: [WorktreeRepoProblem] = []
     var orphans: [WorktreeOrphanEntry] = []
 
-    /// `busyKnown` false means lsof could not be read: nothing can be proven idle, so every worktree that would
+    /// `busyKnown` false means process inspection failed: nothing can be proven idle, so every worktree that would
     /// otherwise be offered counts as in use. `trashed`: copies Cala moved to the Trash.
     mutating func add(_ scan: WorktreeRepoScan, busyKnown: Bool, trashed: [WorktreeTrashRecord] = []) {
         if let error = scan.error {
@@ -358,6 +364,19 @@ enum WorktreeRemoval {
         run(plan, usage: { _ in busyDirs })
     }
 
+    static func runLive(_ plan: WorktreePlan) -> Outcome {
+        run(plan, usage: { path in
+            // The first-unlink gate holds Cala's traversal descriptors. A manual
+            // busy approval applies only to the processes observed for this copy.
+            guard let snapshot = WorktreeProcessUsage.capture() else { return nil }
+            let current = snapshot.users(in: path)
+            if current.isEmpty { return [] }
+            guard let row = plan.deletions.first(where: { $0.id == path }),
+                  current.isSubset(of: row.processUsers) else { return nil }
+            return [path]
+        }, finishedOnly: true)
+    }
+
     static func run(_ plan: WorktreePlan, busy: @escaping () -> [String]?, finishedOnly: Bool = false) -> Outcome {
         run(plan, usage: { _ in busy() }, finishedOnly: finishedOnly)
     }
@@ -370,9 +389,8 @@ enum WorktreeRemoval {
             let path = row.id
             // Only the copy named in the confirmation may bypass the idle check.
             let approvedBusy = finishedOnly && row.isInUse
-            let approvedUnknown = finishedOnly && row.usageUnknown
             func checkedUsage() -> [String]? {
-                guard let paths = usage(path) else { return approvedUnknown || approvedBusy ? [] : nil }
+                guard let paths = usage(path) else { return nil }
                 if !approvedBusy && paths.contains(where: { CacheSourceSupport.contains($0, in: path) }) { return nil }
                 return paths
             }
@@ -429,50 +447,12 @@ enum Cleanup {
         }
     }
 
-    /// Query only the selected inode or directory tree. The probe descriptor must
-    /// appear in lsof's answer before an otherwise empty result can establish disuse.
+    /// Include Cala's own open files during deletion and resource checks.
     static func busyPaths(for path: String) -> [String]? {
-        CleanupTiming.measure("lsof") { queryBusyPaths(for: path) }
-    }
-
-    static func worktreeBusyPaths(for path: String) -> [String]? {
-        guard let usage = WorktreeProcessUsage.capture() else { return nil }
+        guard let identity = CleanupFS.Identity.read(path), [S_IFDIR, S_IFREG].contains(identity.type),
+              let usage = WorktreeProcessUsage.capture(includeSelf: true),
+              CleanupFS.Identity.read(path) == identity else { return nil }
         return usage.owner(in: path) == nil ? [] : [path]
-    }
-
-    private static func queryBusyPaths(for path: String) -> [String]? {
-        let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0 else { return nil }
-        let arguments: [String]
-        switch info.st_mode & S_IFMT {
-        case S_IFDIR: arguments = ["+D", path]
-        case S_IFREG: arguments = [path]
-        default: return nil
-        }
-        let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-nP", "-Fpf"] + arguments, cwd: "/",
-                                            env: ["LC_ALL": "C", "PATH": "/usr/bin:/bin"], timeout: 20)
-        guard result.status == 0, result.err.isEmpty, result.out.last == 10,
-              let fields = String(data: result.out, encoding: .utf8) else { return nil }
-        var process: pid_t?
-        var sawProbe = false
-        var inUse = false
-        for field in fields.split(separator: "\n") {
-            switch field.first {
-            case "p":
-                guard let id = pid_t(field.dropFirst()), id > 0 else { return nil }
-                process = id
-            case "f":
-                guard let process, field.count > 1 else { return nil }
-                if process == getpid(), Int32(field.dropFirst()) == fd { sawProbe = true }
-                else { inUse = true }
-            default: return nil
-            }
-        }
-        guard sawProbe, CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
-        return inUse ? [path] : []
     }
 
 }
@@ -598,8 +578,7 @@ enum CleanupItem {
     var recommended: Bool {
         switch self {
         case .offer(let row):
-            let pendingInventory = row.needsDependencyInventory && row.isEligible && row.autoMarkable && row.recognized && row.safety == .safe
-            return (row.isRecommended || pendingInventory) && row.warning == nil && !row.verificationFailed && !row.needsExtraReview
+            return row.isRecommended && row.warning == nil && !row.verificationFailed && !row.needsExtraReview
         case .worktree(let row): return row.preselectedForCleanup()
         }
     }
@@ -663,8 +642,10 @@ struct CleanupNode: Identifiable {
 
     static func bulkItems(_ items: [CleanupItem]) -> [CleanupItem] {
         items.filter {
-            if case .worktree(let row) = $0 { return !row.isLocked && row.canSelectForCleanup }
-            return true
+            switch $0 {
+            case .worktree(let row): return !row.isLocked && row.canSelectForCleanup
+            case .offer(let row): return row.canOfferCleanup
+            }
         }
     }
 
@@ -753,8 +734,10 @@ struct CleanupSummary: Equatable {
     var freed: Int64
     var estimatedFreed: Int64 = 0
     var isProvisional = false
+    var incomplete = false
 
     var title: String {
+        if incomplete { return tx("Size unavailable", "Tamaño no disponible") }
         let size = diskBytes(freed)
         return tx("Free up \(size)", "Liberas \(size)")
     }
@@ -837,7 +820,12 @@ struct CleanupConfirmation: Identifiable {
                             source: .browsers,
                             estimated: profiles.contains { $0.estimate?.kind != .exact })
             }
-            return Item(id: row.id, title: row.confirmationName, warning: row.warning, bytes: row.estimate?.bytes,
+            var warning = row.warning
+            if row.source == .projects, !row.dependencyFolders.isEmpty {
+                let count = row.dependencyFolders.reduce(0) { $0 + ($1.pinnedInventory?.fileCount ?? 0) }
+                warning = [warning, tx("Files without backup: \(count).", "Archivos sin copia: \(count).")].compactMap { $0 }.joined(separator: " ")
+            }
+            return Item(id: row.id, title: row.confirmationName, warning: warning, bytes: row.estimate?.bytes,
                         source: row.source, needsExtraReview: row.needsExtraReview, estimated: row.estimate?.kind != .exact,
                         unverified: row.verificationFailed)
         }
@@ -855,7 +843,7 @@ struct CleanupConfirmation: Identifiable {
 
     var action: String {
         let size = diskBytes(total.freed)
-        if total.freed == 0 && total.estimatedFreed > 0 {
+        if total.incomplete || (total.freed == 0 && total.estimatedFreed > 0) {
             return items.count == 1 ? tx("Delete 1 item", "Eliminar 1 elemento")
                 : tx("Delete \(items.count) items", "Eliminar \(items.count) elementos")
         }
@@ -1055,7 +1043,6 @@ final class CleanupModel: ObservableObject {
     }
     private var previousSelection = Set<SizeKey>()
     private var isWindowOpen = false
-    private var hasOpenedWindow = false
     private var recoveredTrashPaths = Set<String>()
     private var isConfirming = false
     private var observers: [NSObjectProtocol] = []
@@ -1469,10 +1456,6 @@ final class CleanupModel: ObservableObject {
                         guard self.scanToken === token else { return }
                         self.flushUpdates()
                         self.worktrees.removeAll { !ids.contains($0.id) }
-                        self.pendingMarks = self.pendingMarks.filter { id, item in
-                            if case .worktree = item { return ids.contains(id) }
-                            return true
-                        }
                         self.worktreeProblems = issues
                         self.scanningWorktrees = false
                         self.progress.finish(.worktrees)
@@ -1561,7 +1544,10 @@ final class CleanupModel: ObservableObject {
             self.review = review
         }
         restoreChoices(refreshMeasurement: replaced)
-        if !scanning && !enrichingWorktrees { pendingMarks.removeAll() }
+        if !scanning && !enrichingWorktrees && !pendingMarks.isEmpty {
+            pendingMarks.removeAll()
+            reportCancelledMark()
+        }
         guard !scanning, !reviewing, !enrichingWorktrees else { return }
         invalidateSections()
         dependencyProjectOrder = orderedDependencyKeys(dependencyProjects(in: rows))
@@ -1633,12 +1619,13 @@ final class CleanupModel: ObservableObject {
     func beginWindowSession() -> Bool {
         guard !isWindowOpen else { return false }
         isWindowOpen = true
-        if !hasOpenedWindow {
-            filter = .all
-            hasOpenedWindow = true
-        }
         refreshSelectionSize()
         return true
+    }
+
+    private func reportCancelledMark() {
+        message = tx("A pending selection is no longer available. Review the remaining items.",
+                     "Una selección pendiente ya no está disponible. Revisa los elementos restantes.")
     }
 
     func restoreChoices(refreshMeasurement: Bool = false) {
@@ -1646,7 +1633,6 @@ final class CleanupModel: ObservableObject {
         var marks = pendingMarks
         let updatedActions = Dictionary(worktrees.compactMap { row -> (String, WorktreeAction)? in
             guard row.canSelectForCleanup else {
-                marks.removeValue(forKey: row.id)
                 return nil
             }
             guard !row.checkingState, !row.measuringSize, let identity = row.node.identity else { return nil }
@@ -1680,6 +1666,13 @@ final class CleanupModel: ObservableObject {
             return !suppressDefaults && !suppressed.contains(row.id) && CleanupItem.offer(row).recommended ? row.id : nil
         })
         if updated != selected { selected = updated }
+        if !marks.isEmpty {
+            let pending = Set(worktrees.filter { $0.canSelectForCleanup && ($0.checkingState || $0.measuringSize) }.map(\.id)
+                + windowOffers.filter { $0.isMeasuring && ($0.conversationFilter == nil || $0.conversationFilter == conversationFilter) }.map(\.id))
+            let retained = marks.filter { pending.contains($0.key) }
+            if retained.count != marks.count { reportCancelledMark() }
+            marks = retained
+        }
         if marks.count != pendingMarks.count { pendingMarks = marks }
         refreshSelectionSize(force: refreshMeasurement)
     }
@@ -1764,7 +1757,8 @@ final class CleanupModel: ObservableObject {
                                 continue
                             }
                             if liveProcesses {
-                                row.processOwner = usage?.owner(in: row.id)
+                                row.processUsers = usage?.users(in: row.id) ?? []
+                                row.processOwner = row.processUsers.min { $0.pid < $1.pid }
                                 row.usageUnknown = usage == nil
                             } else if let observed = ctx.busyPaths(for: row.id) {
                                 row.observedInUse = CacheSourceSupport.overlaps(row.id, any: observed)
@@ -1882,7 +1876,8 @@ final class CleanupModel: ObservableObject {
     }
 
     var summary: CleanupSummary {
-        CleanupSummary(freed: selectionBytes, estimatedFreed: Self.estimates(selectedRows), isProvisional: estimatingSelection)
+        CleanupSummary(freed: selectionBytes, estimatedFreed: Self.estimates(selectedRows), isProvisional: estimatingSelection,
+                       incomplete: worktreePlan.deletions.contains(where: \.sizeUnavailable))
     }
 
     private func refreshSelectionSize(force: Bool = false) {
@@ -2018,7 +2013,7 @@ final class CleanupModel: ObservableObject {
                     } + plan.deletions.map { DiskEstimate.Root(path: $0.id, excluding: []) }
                     let additive = exact.filter { $0.measureRoots.isEmpty }.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
                     let bytes = DiskEstimate.reclaimable(selection: roots, isCancelled: check.isCancelled) + additive
-                    pinnedTotal = CleanupSummary(freed: bytes, estimatedFreed: Self.estimates(pinned))
+                    pinnedTotal = CleanupSummary(freed: bytes, estimatedFreed: Self.estimates(pinned), incomplete: total.incomplete)
                 }
                 let checkedOffers = pinned, checkedTotal = pinnedTotal
                 DispatchQueue.main.async {
@@ -2064,9 +2059,7 @@ final class CleanupModel: ObservableObject {
 
     func performRemoval(
         freeBytes: @escaping () -> Int64? = CleanupModel.availableBytes,
-        runWorktrees: @escaping (WorktreePlan) -> WorktreeRemoval.Outcome = {
-            WorktreeRemoval.run($0, usage: Cleanup.worktreeBusyPaths(for:), finishedOnly: true)
-        },
+        runWorktrees: @escaping (WorktreePlan) -> WorktreeRemoval.Outcome = WorktreeRemoval.runLive,
         finished: (() -> Void)? = nil
     ) {
         guard let removal = approvedRemoval, !working, !preparingConfirmation else { return }
@@ -2688,9 +2681,13 @@ private struct CleanupNodeView: View {
         }
     }
 
-    private var checkbox: some View {
-        CleanupGroupCheckbox(title: node.title, selection: selection, enabled: !model.working && model.canToggle(node)) {
-            model.toggleSelection(node)
+    @ViewBuilder private var checkbox: some View {
+        if node.diagnostic || node.items.isEmpty {
+            Color.clear.accessibilityHidden(true)
+        } else {
+            CleanupGroupCheckbox(title: node.title, selection: selection, enabled: !model.working && model.canToggle(node)) {
+                model.toggleSelection(node)
+            }
         }
     }
 
@@ -3133,8 +3130,8 @@ private struct CleanupConfirmationView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(confirmation.action).font(.headline.monospacedDigit())
-            Text(tx("Deletion is permanent. Recover worktrees with “Recover a worktree…” (except large files).",
-                    "Se borra definitivamente. Los worktrees se pueden recuperar con «Recuperar un worktree…» (salvo archivos grandes)."))
+            Text(tx("Deletion is permanent. “Recover a worktree…” excludes ignored and oversized files, empty folders, permissions and extended attributes.",
+                    "La eliminación es permanente. «Recuperar un worktree…» excluye archivos ignorados o demasiado grandes, carpetas vacías, permisos y atributos extendidos."))
                 .fixedSize(horizontal: false, vertical: true)
             if let line = confirmation.total.provisionalLine { Text(line).foregroundStyle(.secondary) }
             if let line = confirmation.total.estimateLine { Text(line).foregroundStyle(.secondary) }

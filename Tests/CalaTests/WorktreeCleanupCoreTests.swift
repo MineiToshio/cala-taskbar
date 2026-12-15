@@ -609,7 +609,7 @@ extension WTCases {
             guard let node = find(scan(sb, busy: busy), b) else { expect(false, "b missing"); return }
             expect(node.verdict == .busy && node.groupVerdict == .busy, "\(label) inside the worktree is busy, \(describe(node))")
         }
-        let notBusy: [(String, [String]?)] = [("nil (lsof unreadable)", nil), ("empty", []),
+        let notBusy: [(String, [String]?)] = [("nil (inspection unavailable)", nil), ("empty", []),
                                               ("sibling sharing a name prefix", [b + "-other/Sources"]),
                                               ("parent folder", [sb.base]), ("elsewhere", ["/tmp"])]
         for (label, busy) in notBusy {
@@ -751,7 +751,7 @@ extension WTCases {
         expect(!WorktreeCleanupCore.isGenerated("out/", status: "!!", isDir: true, gitEntry: false), "ambiguous name found by Cala")
     }
 
-    // 5. lsof could not be read: nothing is removed.
+    // 5. process inspection failed: nothing is removed.
     static func r5UnknownBusyRemovesNothing() throws {
         let sb = try WTSandbox()
         let wt = sb.base + "/b"
@@ -2399,7 +2399,8 @@ extension WorktreeCleanupCoreTests {
         XCTAssertEqual(WTCases.change(node, "node_modules/")?.kind, .unique)
         XCTAssertNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], approvedLoss: true))
         XCTAssertFalse(wtExists(wt))
-        XCTAssertEqual(node.ignoredFiles, 0)
+        XCTAssertEqual(node.ignoredFiles, 4)
+        XCTAssertTrue(node.ignoredPaths.contains(Data("node_modules/pkg/index.js".utf8)))
         XCTAssertFalse(WTCases.calaRefs(sb).isEmpty)
     }
 

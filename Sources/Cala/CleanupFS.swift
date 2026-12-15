@@ -62,7 +62,7 @@ enum CleanupFS {
                 if name == "." || name == ".." { continue }
                 let relative = parent.isEmpty ? name : parent + "/" + name
                 let key = pathKey(name)
-                guard key != ".git", let entry = entry(at: fd, name: name),
+                guard key != ".git", !isRecoveryName(key), let entry = entry(at: fd, name: name),
                       entry.st_dev == info.st_dev else { return false }
                 guard !protectedCacheKey(key), entry.st_uid == getuid(),
                       accepts(relative, Identity(entry)) else {
@@ -192,7 +192,7 @@ enum CleanupFS {
         return problems
     }
 
-    /// Removes explicitly named entries. If lsof could not read busy paths, nothing is removed.
+    /// Removes explicitly named entries. If process inspection fails, nothing is removed.
     static func removeItems(_ paths: [String], context: CleanupContext) -> [String] {
         // Preflight every member before deleting the first transcript or companion.
         let issues = changeItems(paths, context: context) { parent, name, path, _ in
@@ -226,6 +226,56 @@ enum CleanupFS {
     static func stillAtPath(_ fd: Int32, _ path: String) -> Bool {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         return fcntl(fd, F_GETPATH, &buffer) == 0 && String(validatingUTF8: buffer) == path
+    }
+
+    private static let recoveryPrefix = ".cala-recovery-"
+
+    static func isRecoveryName(_ name: String) -> Bool {
+        name.hasPrefix(recoveryPrefix) && UUID(uuidString: String(name.dropFirst(recoveryPrefix.count))) != nil
+    }
+
+    /// A public name can change even after its last fstatat. Move just that entry
+    /// into a fresh sibling directory and verify what actually moved. The original
+    /// parent and leaf are encoded by the layout, even if the process stops here.
+    static func isolatedUnlink(parent: Int32, name: String, path: String, expected: stat,
+                               isCancelled: () -> Bool, beforeMove: (() -> Void)? = nil,
+                               verify: (Int32, stat) -> Bool = { _, _ in true }) -> String? {
+        let changed = tx("The item changed or could not be isolated safely.", "El elemento cambió o no se pudo aislar de forma segura.")
+        let base = (path as NSString).deletingLastPathComponent
+        let holder = recoveryPrefix + UUID().uuidString
+        guard name != ".", name != "..", !name.isEmpty, !name.contains("/"), !isRecoveryName(name),
+              !isCancelled(), stillAtPath(parent, base), mkdirat(parent, holder, 0o700) == 0 else { return changed }
+        let fd = openat(parent, holder, directoryFlags)
+        guard fd >= 0 else { return changed }
+        defer { close(fd) }
+        var folder = stat()
+        guard fstat(fd, &folder) == 0, folder.st_uid == geteuid(), folder.st_mode & 0o077 == 0,
+              folder.st_dev == expected.st_dev, let identity = WorktreeDirectoryID(folder) else { return changed }
+        func inPlace() -> Bool {
+            stillAtPath(parent, base) && entry(at: parent, name: holder).flatMap(WorktreeDirectoryID.init) == identity
+        }
+        defer {
+            // Never recurse into a recovery directory. A nonempty one must survive.
+            if inPlace() { _ = unlinkat(parent, holder, AT_REMOVEDIR) }
+        }
+        func matches(_ a: stat, _ b: stat, includingChangeTime: Bool) -> Bool {
+            Identity(a) == Identity(b) && a.st_mode == b.st_mode && a.st_nlink == b.st_nlink
+                && a.st_uid == b.st_uid && a.st_gid == b.st_gid && a.st_flags == b.st_flags
+                && (!includingChangeTime || (a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec
+                    && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec))
+        }
+        guard !isCancelled(), inPlace(), let current = entry(at: parent, name: name),
+              matches(expected, current, includingChangeTime: true) else { return changed }
+        beforeMove?()
+        guard renameatx_np(parent, name, fd, name, UInt32(RENAME_EXCL)) == 0 else { return changed }
+        // Rename updates ctime. Pin the new ctime before any further content checks.
+        if let moved = entry(at: fd, name: name), matches(current, moved, includingChangeTime: false),
+           verify(fd, moved), !isCancelled(), inPlace(),
+           let final = entry(at: fd, name: name), matches(moved, final, includingChangeTime: true),
+           unlinkat(fd, name, final.st_mode & S_IFMT == S_IFDIR ? AT_REMOVEDIR : 0) == 0 { return nil }
+        if renameatx_np(fd, name, parent, name, UInt32(RENAME_EXCL)) == 0 { return changed }
+        return tx("Deletion stopped. Check the item kept at ", "Se detuvo la eliminación. Revisa el elemento conservado en ")
+            + base + "/" + holder + "/" + name
     }
 
     private static func changeItems(_ paths: [String], context: CleanupContext,
@@ -314,7 +364,8 @@ enum CleanupFS {
     static func allowedPath(_ path: String, home: String) -> String? {
         guard let path = absolutePath(path), let home = absolutePath(home), home != "/" else { return nil }
         let key = pathKey(path), homeKey = pathKey(home)
-        guard !contains(key, homeKey), !overlapsArchives(path, home: home) else { return nil }
+        guard !contains(key, homeKey), !overlapsArchives(path, home: home),
+              !key.split(separator: "/").contains(where: { isRecoveryName(String($0)) }) else { return nil }
 
         let system = ["/applications", "/system", "/library", "/usr", "/bin", "/sbin", "/dev",
                       "/private/etc", "/private/var/db", homeKey + "/.trash", homeKey + "/.git"]
@@ -406,6 +457,7 @@ enum CleanupFS {
             let safe = withUnsafeBytes(of: item.pointee.d_name) { raw -> Bool in
                 let name = raw.baseAddress!.assumingMemoryBound(to: CChar.self)
                 if strcmp(name, ".") == 0 || strcmp(name, "..") == 0 { return true }
+                if isRecoveryName(String(cString: name)) { return false }
                 if type == DT_UNKNOWN {
                     var info = stat()
                     guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
@@ -476,7 +528,7 @@ enum CleanupFS {
 
         func remove(at parent: Int32, name: String, path: String) -> String? {
             if isCancelled() { return cancelled }
-            guard pathKey(name) != ".git", hasNoGitMarker(parent) else { return problem(path, protectedTree) }
+            guard pathKey(name) != ".git", !isRecoveryName(name), hasNoGitMarker(parent) else { return problem(path, protectedTree) }
             let key = pathKey(path)
             if keep.contains(key) || busy.contains(where: { contains(key, $0) }) { return nil }
             let keepDescendant = keep.contains { contains(key, $0) }
@@ -493,12 +545,11 @@ enum CleanupFS {
                       entry(at: parent, name: name).map(Identity.init) == Identity(info) else {
                     return problem(path, tx("The item changed.", "El elemento cambió."))
                 }
-                // unlinkat removes the directory entry itself, including a symbolic link.
-                if unlinkat(parent, name, 0) == 0 {
-                    record?(bytes)
-                    return nil
+                if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: info, isCancelled: isCancelled) {
+                    return problem(path, issue)
                 }
-                return errno == ENOENT ? nil : problem(path, tx("Could not delete the item.", "No se pudo borrar el elemento."))
+                record?(bytes)
+                return nil
             }
 
             let fd = openat(parent, name, directoryFlags)
@@ -515,8 +566,8 @@ enum CleanupFS {
                   let current = entry(at: parent, name: name), Identity(opened) == Identity(current) else {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
-            guard unlinkat(parent, name, AT_REMOVEDIR) == 0 else {
-                return problem(path, tx("Could not delete the folder.", "No se pudo borrar la carpeta."))
+            if let issue = isolatedUnlink(parent: parent, name: name, path: path, expected: current, isCancelled: isCancelled) {
+                return problem(path, issue)
             }
             record?(Int64(current.st_blocks) * 512)
             return nil

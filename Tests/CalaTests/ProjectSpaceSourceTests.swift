@@ -12,7 +12,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try fixture.remove()
     }
 
-    func testIdleVerifiedProjectsAreRecommended() throws {
+    func testIdleVerifiedProjectsStillWarnAboutLocalFiles() throws {
         let lastUsed = fixture.now.addingTimeInterval(-31 * 86_400)
         let projects = try ["one", "two", "three"].map { name in
             try project(name, lastOpened: lastUsed)
@@ -30,7 +30,8 @@ final class ProjectSpaceSourceTests: XCTestCase {
             XCTAssertEqual(row.measureRoots, dependencies)
             XCTAssertEqual(row.lastUsed, lastUsed)
             XCTAssertTrue(row.isSelectable)
-            XCTAssertTrue(row.isRecommended)
+            XCTAssertFalse(row.isRecommended)
+            XCTAssertNotNil(row.warning)
             let size = try XCTUnwrap(source.measure(row, ctx))
             XCTAssertEqual(size.kind, .exact)
             XCTAssertEqual(size.bytes, DiskEstimate.reclaimable(roots: dependencies))
@@ -127,6 +128,28 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try fixture.write(Data([42]), at: "checkout/node_modules/late.patch")
         XCTAssertFalse(source.perform(approved, ctx).done)
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/late.patch"))
+    }
+
+    func testDeepEditBetweenSizingAndConfirmationKeepsDraft() throws {
+        let checkout = try project("checkout", folder: false)
+        try fixture.write(Data(".next/\n".utf8), at: "checkout/.gitignore")
+        let draft = "checkout/.next/deep/borrador.tsx"
+        try fixture.write(Data("draft".utf8), at: draft)
+        var ctx = fixture.context(projects: [checkout])
+        ctx.deferChecks = true
+        ctx.deferProjectInventory = true
+        let source = ProjectSpaceSource()
+        let row = try progressiveOffer(source, ctx)
+        XCTAssertTrue(try XCTUnwrap(row.dependencyFolders.first).verifiedLock)
+        XCTAssertNotNil(row.dependencyFolders.first?.pinnedInventory)
+        XCTAssertNotNil(row.warning)
+        XCTAssertFalse(row.isRecommended)
+        try fixture.write(Data("other".utf8), at: draft)
+        ctx.deferProjectInventory = false
+        let checked = source.prepareMeasured(row, ctx)
+        XCTAssertEqual(checked.operation, .none)
+        XCTAssertFalse(source.perform(checked, ctx).done)
+        XCTAssertEqual(try String(contentsOfFile: fixture.home + "/" + draft), "other")
     }
 
     func testConfirmationDisplaysExactSizeOfPinnedProject() throws {
@@ -243,7 +266,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(approved.lastUsed), old)
         var justOpened = checkout
         justOpened.lastOpened = fixture.now.addingTimeInterval(-7 * 86_400 - 1)
-        XCTAssertTrue(try XCTUnwrap(source.discover(fixture.context(projects: [justOpened])).first).isRecommended)
+        XCTAssertFalse(try XCTUnwrap(source.discover(fixture.context(projects: [justOpened])).first).isRecommended)
         justOpened.lastOpened = fixture.now.addingTimeInterval(-7 * 86_400)
         let recent = try XCTUnwrap(source.discover(fixture.context(projects: [justOpened])).first)
         XCTAssertTrue(recent.isSelectable)
@@ -314,8 +337,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
         let source = ProjectSpaceSource(), ctx = fixture.context(projects: [checkout])
         let offers = source.discover(ctx)
         XCTAssertEqual(offers.count, 2)
-        let safe = try XCTUnwrap(offers.first(where: \.isRecommended))
-        let review = try XCTUnwrap(offers.first { $0.warning != nil })
+        XCTAssertTrue(offers.allSatisfy { !$0.isRecommended && $0.warning != nil })
+        let safe = try XCTUnwrap(offers.first { !$0.verificationFailed })
+        let review = try XCTUnwrap(offers.first { $0.verificationFailed })
         XCTAssertEqual(safe.paths, [checkout.repoRoot + "/node_modules"])
         XCTAssertEqual(review.paths, [checkout.repoRoot + "/.venv"])
         XCTAssertTrue(source.perform(safe, ctx).done)

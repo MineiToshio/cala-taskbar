@@ -89,7 +89,7 @@ struct ToolCacheSource: CleanupSource {
         }
         let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }.map { validated($0, ctx) }
         if cache == .pnpm {
-            // Some versions append a version to --store-dir. Check the same executable and flags before lsof.
+            // Some versions append a version to --store-dir. Check the same executable and flags before inspecting processes.
             guard let store = rediscovered.first, store.paths == row.paths,
                   store.operation == row.operation, case let .commands(commands) = store.operation,
                   let command = commands.first, let path = store.paths.first,

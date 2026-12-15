@@ -398,7 +398,7 @@ final class CleanupTests: XCTestCase {
 
     }
 
-    func testDeletionPreservesWorkWithoutWarningAboutGeneratedDependencies() throws {
+    func testDeletionPreservesWorkAndWarnsAboutIgnoredDependencies() throws {
         let sb = try WTSandbox()
         try sb.write("package.json", "{\"name\":\"app\"}\n")
         try sb.write("package-lock.json", "{}\n")
@@ -416,7 +416,7 @@ final class CleanupTests: XCTestCase {
         let plan = WorktreePlan.make([row], actions: [row.id: .delete])
         XCTAssertEqual(plan.deletions.map(\.id), [row.id])
         XCTAssertEqual(plan.roots, [row.id])
-        XCTAssertNil(row.snapshotWarning)
+        XCTAssertNotNil(row.snapshotWarning)
         XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
         let outcome = WorktreeRemoval.run(plan, busyDirs: [])
         XCTAssertEqual(outcome.problems, [])
@@ -467,7 +467,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(wtExists(f.parent))
     }
 
-    // Fix 5: lsof unreadable at deletion time, even for a row that looked idle: nothing removed, a translated error.
+    // Fix 5: process inspection failed at deletion time, even for a row that looked idle: nothing removed, a translated error.
     func testFix5UnknownBusyAtDeletionRemovesNothingAndSaysWhy() throws {
         let f = try nestedFixture()
         var inventory = WorktreeInventory()
@@ -550,7 +550,7 @@ final class CleanupTests: XCTestCase {
 
     }
 
-    // Busy: every path lsof reports (working folders and open files), once each; sockets and pipes are not paths.
+    // Busy: every reported path (working folders and open files), once each; sockets and pipes are not paths.
     func testCleanupTotalsSeparateExactAndReportedEstimates() {
         let model = CleanupModel()
         let permanent = CleanupRow(id: "docker:cache", source: .docker, title: "Docker", detail: "",
@@ -962,6 +962,12 @@ final class CleanupTests: XCTestCase {
             model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first?.children.first))
             XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).defaultFocus, .cancel)
             let outcome = WorktreeRemoval.run(model.worktreePlan, busy: usage, finishedOnly: true)
+            if kind == "unknown" {
+                XCTAssertTrue(outcome.removed.isEmpty)
+                XCTAssertFalse(outcome.problems.isEmpty)
+                XCTAssertTrue(wtExists(path + "/draft"))
+                continue
+            }
             XCTAssertEqual(outcome.removed, [path], outcome.problems.joined())
             XCTAssertFalse(wtExists(path))
             XCTAssertEqual(WTCases.text(sb.repo + "/outside"), "unchanged")
@@ -1190,12 +1196,12 @@ final class CleanupTests: XCTestCase {
         let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
                                          logURL: tempLog(sb), readOnly: true)
         let row = try XCTUnwrap(scan.rows.first)
-        XCTAssertTrue(row.preselectedForCleanup(now: edit))
-        XCTAssertEqual(row.node.ignoredFiles, 0)
-        XCTAssertNil(row.snapshotWarning)
+        XCTAssertFalse(row.preselectedForCleanup(now: edit))
+        XCTAssertEqual(row.node.ignoredFiles, 7)
+        XCTAssertNotNil(row.snapshotWarning)
         try sb.write(".env.local", "secret", in: path)
         let changed = try WTCases.node(sb, path)
-        XCTAssertEqual(changed.ignoredFiles, 1)
+        XCTAssertEqual(changed.ignoredFiles, 8)
     }
 
     func testWorktreeWithIncompleteActivityCheckRequiresManualSelection() throws {
@@ -1326,6 +1332,30 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(progress.loading("conversations"))
         XCTAssertGreaterThan(progress.fraction, partial)
         XCTAssertLessThan(progress.fraction, 1)
+    }
+
+    func testMissingPendingMarkDoesNotBlockMeasuredSelection() throws {
+        for result: Int64? in [nil, 0] {
+            let model = CleanupModel()
+            let ready = offer("ready", source: .browsers)
+            var pending = offer("pending", source: .browsers)
+            pending.isMeasuring = true
+            model.rows = [ready, pending]
+            model.toggleAllSelection()
+            XCTAssertFalse(model.canRemove)
+            pending.isMeasuring = false
+            pending.estimate = result.map { .init(bytes: $0, kind: .exact) }
+            model.rows = [ready, pending]
+            model.restoreChoices()
+            XCTAssertTrue(model.canRemove)
+            XCTAssertEqual(model.selectionCount, 1)
+            XCTAssertFalse(model.message.isEmpty)
+        }
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        var missing = offer("missing", source: .worktrees)
+        missing.measureRoots = [fixture.home + "/missing"]
+        XCTAssertNil(WorktreeMeasurementSource().measure(missing, fixture.context()))
     }
 
     func testMeasuringOffersCanBeCheckedWhileUnavailableAndEmptyOffersStayHidden() throws {

@@ -95,7 +95,7 @@ struct CleanupRow: Identifiable, Equatable {
     var conversationItems: [CleanupRow]? = nil
 
     var isSelectable: Bool {
-        isEligible && !dependencyFolders.contains { $0.pinnedInventory == nil }
+        isEligible && !needsDependencyInventory && !dependencyFolders.contains { $0.pinnedInventory == nil }
     }
 
     /// Tracks eligibility even while an offer's inventory is being prepared.

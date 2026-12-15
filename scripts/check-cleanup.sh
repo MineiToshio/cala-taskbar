@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 core=Sources/Cala
 sources=(
     "$core"/Cleanup{Source,FS,Engine,Rules,Backups}.swift
-    "$core"/{ToolProcess,DiskEstimate,ProjectDiscovery,WorktreeMainProject}.swift
+    "$core"/{ToolProcess,DiskEstimate,ProjectDiscovery,WorktreeMainProject,WorktreeProcessUsage}.swift
     "$core"/CleanupSources/*.swift
     "$core"/WorktreeCleanupCore.swift
     "$core"/{CalendarText,Formatting}.swift

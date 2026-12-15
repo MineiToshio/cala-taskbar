@@ -1,6 +1,6 @@
 import Foundation
 
-/// Keep verified and unverified folders separate so a missing lock cannot preselect a sibling.
+/// A clean lock identifies a layout, but cannot rule out local edits inside it.
 struct ProjectSpaceSource: CleanupSource {
     let id: CleanupSourceID = .projects
     var beforeDelete: ((String) -> Void)? = nil
@@ -33,15 +33,17 @@ struct ProjectSpaceSource: CleanupSource {
                 let folders = approved.filter { $0.verifiedLock == verified }
                 guard !folders.isEmpty else { return nil }
                 let roots = folders.map(\.path)
-                let recommend = verified && idle
                 let unverified = !verified || lastUsed == nil
-                let warning: String? = unverified
+                let reason: String? = unverified
                     ? tx("Could not verify the lockfile or project activity.", "No se pudo verificar el archivo de bloqueo o la actividad del proyecto.")
                     : idle ? nil : tx("Recently used", "Usado hace poco")
+                let warning = [reason, tx("All files will be permanently deleted. Local edits may be impossible to recreate.",
+                                          "Se eliminarán todos los archivos para siempre. Es posible que no se puedan recuperar los cambios locales.")]
+                    .compactMap { $0 }.joined(separator: " ")
                 let names = roots.compactMap { WorktreeCleanupCore.relative($0, to: root) }.joined(separator: ", ")
                 var row = CleanupRow(id: Self.rowID(root, verified: verified), source: .projects, title: title,
                                      detail: names, warning: warning, paths: roots, measureRoots: roots,
-                                     safety: recommend ? .safe : .review, recognized: true, autoMarkable: recommend,
+                                     safety: .review, recognized: true, autoMarkable: false,
                                      verificationFailed: unverified, projectName: title, lastUsed: lastUsed, operation: .removeItems(roots),
                                      revealPath: root, identities: identities.filter { roots.contains($0.key) },
                                      dependencyFolders: folders)
@@ -59,37 +61,40 @@ struct ProjectSpaceSource: CleanupSource {
         (verified ? "projects:" : "projects:review:") + root
     }
 
+    func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
+        pin(row, ctx)
+    }
+
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
+        guard !ctx.isCancelled(), !row.dependencyFolders.isEmpty else { return nil }
         guard ctx.deferProjectInventory else { return row.estimate ?? CacheSourceSupport.measure(row, ctx) }
-        // An allocation sum is a ceiling, not an APFS reclaimable measurement.
-        // It never contributes to the exact headline. Pin the full tree before confirmation.
-        var bytes: Int64 = 0
-        for root in row.measureRoots {
-            guard let device = row.identities[root]?.device else { return nil }
-            var valid = true
-            WorktreeCleanupCore.walk(root, shouldContinue: { valid && !ctx.isCancelled() }) { path, info, st in
-                guard let st, st.st_dev == device, [FTS_F, FTS_D, FTS_SL, FTS_SLNONE].contains(info),
-                      path.suffix(5).lowercased() != "/.git" else { valid = false; return false }
-                if info == FTS_F { bytes += Int64(st.st_blocks) * 512 }
-                return info == FTS_D
-            }
-            guard valid, !ctx.isCancelled() else { return nil }
-        }
-        return .init(bytes: bytes, kind: .upTo)
+        // The same walk supplies the allocation ceiling and the versions being offered.
+        let sizes = row.dependencyFolders.compactMap { $0.pinnedInventory?.allocatedBytes }
+        guard sizes.count == row.dependencyFolders.count else { return nil }
+        return .init(bytes: sizes.reduce(0, +), kind: .upTo)
     }
 
     func prepareMeasured(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
-        guard row.estimate != nil, row.dependencyFolders.contains(where: { $0.pinnedInventory == nil }) else { return row }
+        guard row.estimate != nil else { return row }
         var checked = row
+        if row.needsDependencyInventory && !ctx.deferProjectInventory {
+            checked = pin(row, ctx)
+            checked.estimate = checked.paths.isEmpty ? nil : CacheSourceSupport.measure(checked, ctx)
+        }
         checked.needsDependencyInventory = ctx.deferProjectInventory
-        if checked.needsDependencyInventory { return checked }
+        return checked
+    }
+
+    private func pin(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
+        var checked = row
         checked.dependencyFolders = row.dependencyFolders.compactMap { offered in
             guard !ctx.isCancelled(), let root = row.revealPath,
                   let relative = WorktreeCleanupCore.relative(offered.path, to: root),
                   CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
                   WorktreeDirectoryID.read(offered.path) == offered.identity,
                   let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled),
-                  WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
+                  WorktreeDirectoryID.read(offered.path) == offered.identity,
+                  offered.pinnedInventory.map({ $0 == inventory }) ?? !row.needsDependencyInventory else { return nil }
             var pinned = offered
             pinned.pinnedInventory = inventory
             return pinned
@@ -101,9 +106,6 @@ struct ProjectSpaceSource: CleanupSource {
             checked.canonicalSelectionRoots = roots
             checked.identities = checked.identities.filter { roots.contains($0.key) }
             checked.operation = roots.isEmpty ? .none : .removeItems(roots)
-        }
-        if roots != row.measureRoots || row.estimate?.kind != .exact {
-            checked.estimate = roots.isEmpty ? nil : CacheSourceSupport.measure(checked, ctx)
         }
         return checked
     }
@@ -125,8 +127,7 @@ struct ProjectSpaceSource: CleanupSource {
         let lastUsed = activity.flatMap { lastDependencyActivity(fresh.map(\.path), since: $0) }
         // Deleting a verified sibling changes the parent mtime. An explicitly reviewed group
         // still needs unchanged markers, directory identities, inventories and an idle process check.
-        guard !ctx.isCancelled(), !row.autoMarkable || (first.verifiedLock && lastUsed == row.lastUsed
-            && lastUsed.map({ isOld($0, now: ctx.now) }) == true) else { return unavailable }
+        guard !ctx.isCancelled(), !first.verifiedLock || lastUsed == row.lastUsed else { return unavailable }
 
         let claimed = protectedPaths(ctx)
         var problems: [String] = []

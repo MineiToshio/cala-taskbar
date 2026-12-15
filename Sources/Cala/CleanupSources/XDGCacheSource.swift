@@ -192,7 +192,7 @@ enum CacheSourceSupport {
 
     static func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
         guard !ctx.isCancelled() else { return nil }
-        let bytes = CleanupMeasure.exact(row.measureRoots, excluding: row.measureExcluding, isCancelled: ctx.isCancelled)
+        guard let bytes = DiskEstimate.reclaimableIfComplete(roots: row.measureRoots, excluding: row.measureExcluding, isCancelled: ctx.isCancelled) else { return nil }
         return ctx.isCancelled() ? nil : .init(bytes: bytes, kind: .exact)
     }
 

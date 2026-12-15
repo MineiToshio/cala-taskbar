@@ -9,7 +9,7 @@ struct DockerCleanupSource: CleanupSource {
 
     var defaultSocketExists: () -> Bool = { WorktreeCleanupCore.pathExists("/var/run/docker.sock") }
 
-    var socketListener: (Int32, Int32) -> String? = DockerCleanupSource.listenerExecutable
+    var socketListener: (String) -> String? = WorktreeProcessUsage.listenerExecutable
 
     func discover(_ ctx: CleanupContext) -> [CleanupRow] {
         guard let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
@@ -48,7 +48,7 @@ struct DockerCleanupSource: CleanupSource {
         }
         guard !eligible.isEmpty, let identity = row.identities[socket] else { return result }
         for batch in Self.batches(eligible) {
-            guard localListener(socket, home: ctx.home, session),
+            guard localListener(socket, home: ctx.home),
                   CleanupFS.Identity.read(socket) == identity else { return result }
             var action = batch[0]
             // Only combine targets from this row's identical, non-forced rm commands.
@@ -106,7 +106,7 @@ struct DockerCleanupSource: CleanupSource {
         let endpoint = ["DOCKER_HOST": verifiedHost]
         let socket = String(verifiedHost.dropFirst("unix://".count))
         guard let identity = CleanupFS.Identity.read(socket),
-              localListener(socket, home: home, local) else { return [] }
+              localListener(socket, home: home) else { return [] }
         let info = local.run(.init(executable: docker, arguments: [
             "info", "--format", "{{json .Name}} {{json .OperatingSystem}}"
         ], timeout: 8, extraEnvironment: endpoint))
@@ -217,7 +217,7 @@ struct DockerCleanupSource: CleanupSource {
     }
 
     /// An owned UNIX socket can still be forwarded. Check the actual listening process.
-    private func localListener(_ socket: String, home: String, _ session: CleanupDeveloperToolSession) -> Bool {
+    private func localListener(_ socket: String, home: String) -> Bool {
         guard let relative = WorktreeCleanupCore.relative(socket, to: WorktreeCleanupCore.realPath(home)) else { return false }
         func matches(_ executable: String) -> Bool {
             if relative.hasPrefix(".colima/") {
@@ -231,37 +231,8 @@ struct DockerCleanupSource: CleanupSource {
             return [".docker/run/docker.sock", "Library/Containers/com.docker.docker/Data/docker.raw.sock"].contains(relative)
                 && executable == "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
         }
-        let result = session.run(.init(executable: "/usr/sbin/lsof",
-                                       arguments: ["-nP", "-Fpuftn", "--", socket], timeout: 5))
-        guard session.succeeded(result), result.stderr.isEmpty, result.stdout.last == "\n" else { return false }
-        var pid: Int32?, fd: Int32?, owned = false, unix = false
-        var listeners = 0
-        for line in result.stdout.split(whereSeparator: \.isNewline) {
-            let value = line.dropFirst()
-            switch line.first {
-            case "p": pid = Int32(value); owned = false; fd = nil; unix = false
-            case "u": owned = UInt32(value) == getuid()
-            case "f": fd = Int32(value); unix = false
-            case "t": unix = value == "unix"
-            case "n":
-                guard value == socket, let pid, owned, unix, let fd,
-                      let executable = socketListener(pid, fd),
-                      matches(executable) else { return false }
-                listeners += 1
-            default: return false
-            }
-        }
-        return listeners == 1
-    }
-
-    private static func listenerExecutable(_ pid: Int32, _ fd: Int32) -> String? {
-        var info = socket_fdinfo()
-        let size = Int32(MemoryLayout.size(ofValue: info))
-        guard proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, size) == size,
-              info.psi.soi_family == AF_UNIX, Int32(info.psi.soi_options) & SO_ACCEPTCONN != 0 else { return nil }
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
-        return String(cString: path)
+        guard let executable = socketListener(socket) else { return false }
+        return matches(executable)
     }
 
     private static func ownedSocket(_ path: String) -> String? {
