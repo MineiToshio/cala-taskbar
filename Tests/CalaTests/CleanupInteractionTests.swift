@@ -2,7 +2,7 @@ import XCTest
 @testable import Cala
 
 final class CleanupInteractionTests: XCTestCase {
-    func testInteractionLatency() throws {
+    func testWorktreeInteractionBudgetWith200Rows() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -30,9 +30,9 @@ final class CleanupInteractionTests: XCTestCase {
         model.actions = Dictionary(uniqueKeysWithValues: model.worktrees.prefix(10).map { ($0.id, .delete) })
         model.filter = .all
         let project = try XCTUnwrap(model.visibleSections.first { $0.id == "worktrees" }?.children.first)
-        let leaf = try XCTUnwrap(model.visibleSections.first { $0.id == "conversations" }?.children.first)
+        let leaf = try XCTUnwrap(project.children.first)
         func measureInteraction(_ name: String, _ action: () -> Void) {
-            let samples = (0..<10).map { _ -> Double in
+            let samples = (0..<20).map { _ -> Double in
                 let start = DispatchTime.now().uptimeNanoseconds
                 action()
                 _ = model.visibleSections
@@ -41,7 +41,11 @@ final class CleanupInteractionTests: XCTestCase {
                 _ = model.canRemove
                 return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
             }.sorted()
-            print("cleanup 200 rows \(name) median ms \((samples[4] + samples[5]) / 2)")
+            let median = (samples[9] + samples[10]) / 2
+            let p95 = samples[18]
+            print(String(format: "cleanup 200 rows %@ median %.3f ms p95 %.3f ms", name, median, p95))
+            XCTAssertLessThan(median, 20, name)
+            XCTAssertLessThan(p95, 50, name)
         }
         measureInteraction("toggle") { model.toggleSelection(leaf) }
         XCTAssertFalse(model.selected.contains(codex.id))

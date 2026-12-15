@@ -166,12 +166,12 @@ struct CleanupContext {
     /// Nil means the busy paths could not be determined and direct deletion is disallowed.
     private let resourceUsage: (String) -> [String]?
     func busyPaths(for resource: String) -> [String]? { resourceUsage(resource) }
-    let refreshProjects: () -> [DiscoveredProject]
+    var refreshProjects: () -> [DiscoveredProject]
     private let loadProjects: () -> [DiscoveredProject]
     var projects: [DiscoveredProject] { loadProjects() }
     var deferChecks = false
     var deferToolValidation = false
-    var worktreeRootInUse: (String) -> Bool = { _ in false }
+    var loadConfiguredProjects: () -> [DiscoveredProject] = { [] }
     var browserClosedByCala = false
     var browserIsRunning: (() -> Bool)?
     var deferProjectInventory = false
@@ -266,6 +266,22 @@ enum CleanupTiming {
             }
         }
         return body()
+    }
+
+    static func event(_ phase: String, since start: Date, count: Int) {
+        guard enabled else { return }
+        NSLog("Cala cleanup %@ %.3fs (%d)", phase, Date().timeIntervalSince(start), count)
+    }
+
+    static func processes(watchers: [String], inaccessible: Int) {
+        guard enabled else { return }
+        NSLog("Cala cleanup process scan skipped %d inaccessible processes and watchers %@", inaccessible,
+              watchers.joined(separator: ", "))
+    }
+
+    static func log() {
+        guard enabled else { return }
+        for phase in drain() { NSLog("Cala cleanup %@", phase) }
     }
 
     static func drain() -> [String] {

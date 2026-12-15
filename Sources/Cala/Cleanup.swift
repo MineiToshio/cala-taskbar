@@ -8,13 +8,10 @@ import Darwin
 enum Git {
     struct Result { var out: String; var err: String; var status: Int32 }
 
-    /// Runs /usr/bin/git without ever prompting or taking optional locks. Off-main only.
+    /// Reads Git without ever prompting or taking optional locks. Off-main only.
     static func run(_ args: [String], timeout: TimeInterval = 180, environment: [String: String]? = nil) -> Result {
-        guard WorktreeGit.available else { return Result(out: "", err: "git not available", status: -1) }
-        var env = environment ?? ProcessInfo.processInfo.environment
-        env["GIT_TERMINAL_PROMPT"] = "0"; env["GIT_OPTIONAL_LOCKS"] = "0"; env["LC_ALL"] = "C"
-        let result = WorktreeGit.runProcess("/usr/bin/git", args, cwd: nil, env: env, timeout: timeout)
-        return Result(out: String(decoding: result.out, as: UTF8.self), err: result.err, status: result.status)
+        let result = WorktreeGit.readText(args, cwd: nil, timeout: timeout, environment: environment)
+        return Result(out: result.out, err: result.err, status: result.status)
     }
 }
 
@@ -32,6 +29,9 @@ struct WorktreeRow: Identifiable, Equatable {
     var deleteBytes: Int64?
     var usageUnknown = false
     var observedInUse = false
+    var processOwner: WorktreeProcessUsage.Owner?
+    var inventoryIssue: WorktreeVerificationIssue?
+    var sizeUnavailable = false
     var checkingState = false
     var measuringSize = false
     /// Estimated bytes freed by emptying its dependency and cache folders.
@@ -79,11 +79,31 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var isLocked: Bool { node.locked || verdict == .locked }
-    var isInUse: Bool { observedInUse || verdict == .busy }
+    var isInUse: Bool { processOwner != nil || observedInUse || verdict == .busy }
 
-    var isUnverified: Bool {
-        if case .error = verdict { return true }
-        return node.verificationProblem != nil || usageUnknown || lastActivity == nil
+    var verificationReason: String? {
+        if let inventoryIssue { return inventoryIssue.text }
+        if let issue = node.verificationIssue { return issue.text }
+        if let problem = node.verificationProblem { return problem }
+        if case .error(let message) = verdict { return message }
+        if usageUnknown { return WorktreeVerificationIssue(.processes, .unavailable).text }
+        if lastActivity == nil { return WorktreeVerificationIssue(.activity, .unavailable).text }
+        return nil
+    }
+
+    var isUnverified: Bool { verificationReason != nil }
+
+    var ownerWarning: String? {
+        node.otherOwner.map { tx("Belongs to another user of this Mac (\($0))", "Es de otro usuario de este Mac (\($0))") }
+    }
+
+    var inspectionDetail: String? {
+        let messages = [ownerWarning, node.filterReview?.text, verificationReason, snapshotWarning,
+                        checkingState ? tx("Checking ignored files…", "Revisando archivos ignorados…") : nil,
+                        measuringSize ? CleanupWindowText.calculating : nil,
+                        sizeUnavailable ? tx("Size could not be measured", "No se pudo medir el tamaño") : nil]
+            .compactMap { $0 }
+        return messages.isEmpty ? nil : messages.joined(separator: " · ")
     }
 
     var lockWarning: String? {
@@ -93,18 +113,23 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var warning: String? {
-        if let lockWarning {
-            return isInUse ? lockWarning + " · " + tx("In use now", "En uso ahora") : lockWarning
-        }
-        if isInUse { return tx("In use now", "En uso ahora") }
-        if isUnverified { return CleanupWindowText.unverified }
-        if let snapshotWarning { return snapshotWarning }
+        let use = processOwner?.label ?? (isInUse ? tx("In use now", "En uso ahora") : nil)
+        if let lockWarning { return [lockWarning, use].compactMap { $0 }.joined(separator: " · ") }
+        if let use { return use }
+        if !node.cleanupClassification, let snapshotWarning, !isUnverified { return snapshotWarning }
         if node.changes.contains(where: { $0.status != "!!" }) {
             return tx("Unsaved changes", "Cambios sin guardar")
         }
-        if verdict != .cleanMerged {
+        if node.orphanCommits > 0 {
+            return tx("Commits only in this worktree", "Commits solo en este worktree")
+        }
+        if node.outsideBase || (!node.cleanupClassification && verdict == .clean) {
             return tx("Not merged into " + mainBranch, "Sin integrar en " + mainBranch)
         }
+        if let ownerWarning { return ownerWarning }
+        if let filter = node.filterReview { return filter.text }
+        if isUnverified { return CleanupWindowText.unverified }
+        if let snapshotWarning { return snapshotWarning }
         if node.branch == mainBranch { return tx("Default branch", "Rama principal") }
         if !agentManaged { return tx("Outside agent folders", "Fuera de las carpetas de agentes") }
         if node.ignoredActivityIncomplete { return tx("Review recent activity", "Revisa la actividad reciente") }
@@ -129,19 +154,36 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var canSelectForCleanup: Bool {
-        canDelete && !checkingState && node.pinnedInventory != nil && (measuringSize || (deleteBytes ?? 0) > 0)
+        canDelete && inventoryIssue == nil && (checkingState || node.pinnedInventory != nil)
     }
 
     var displayName: String { node.branch ?? (node.head.isEmpty ? name : String(node.head.prefix(7))) }
 
     func pinInventory(isCancelled: () -> Bool) -> WorktreeRow {
         var row = self
-        if canDelete { WorktreeCleanupCore.pinForDeletion(&row.node, isCancelled: isCancelled) }
+        if canDelete {
+            WorktreeCleanupCore.pinForDeletion(&row.node, isCancelled: isCancelled)
+            if row.node.pinnedInventory == nil, !isCancelled() {
+                row.inventoryIssue = .init(.inventory, .unavailable)
+            }
+        }
         return row
     }
 
+    func matchesDeletionInventory(isCancelled: @escaping () -> Bool) -> Bool {
+        guard let approved = node.pinnedInventory else { return false }
+        var current = node
+        current.pinnedInventory = nil
+        current.ignoredPaths = []
+        current.omittedFiles = []
+        WorktreeCleanupCore.pinForDeletion(&current, isCancelled: isCancelled)
+        return current.pinnedInventory == approved && current.ignoredPaths == node.ignoredPaths
+            && current.omittedFiles == node.omittedFiles
+    }
+
     func preselectedForCleanup(now: Date = Date()) -> Bool {
-        agentManaged && finishedForCleanup && node.inMain && node.branch != mainBranch && !node.ignoredActivityIncomplete
+        agentManaged && !checkingState && node.otherOwner == nil && node.filterReview == nil
+            && finishedForCleanup && node.inMain && node.branch != mainBranch && !node.ignoredActivityIncomplete
             && verdict == .cleanMerged && snapshotWarning == nil && !isActive(now: now)
     }
 
@@ -393,13 +435,12 @@ enum Cleanup {
         CleanupTiming.measure("lsof") { queryBusyPaths(for: path) }
     }
 
-    /// A shell or editor working in the root is enough to mark a whole copy in use.
-    /// Only the full recursive probe can establish that a worktree is idle.
-    static func worktreeRootInUse(_ path: String) -> Bool {
-        CleanupTiming.measure("lsof root") { queryBusyPaths(for: path, rootOnly: true) == [path] }
+    static func worktreeBusyPaths(for path: String) -> [String]? {
+        guard let usage = WorktreeProcessUsage.capture() else { return nil }
+        return usage.owner(in: path) == nil ? [] : [path]
     }
 
-    private static func queryBusyPaths(for path: String, rootOnly: Bool = false) -> [String]? {
+    private static func queryBusyPaths(for path: String) -> [String]? {
         let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -407,12 +448,12 @@ enum Cleanup {
         guard fstat(fd, &info) == 0 else { return nil }
         let arguments: [String]
         switch info.st_mode & S_IFMT {
-        case S_IFDIR: arguments = rootOnly ? [path] : ["+D", path]
+        case S_IFDIR: arguments = ["+D", path]
         case S_IFREG: arguments = [path]
         default: return nil
         }
         let result = WorktreeGit.runProcess("/usr/sbin/lsof", ["-nP", "-Fpf"] + arguments, cwd: "/",
-                                            env: ["LC_ALL": "C", "PATH": "/usr/bin:/bin"], timeout: rootOnly ? 1 : 20)
+                                            env: ["LC_ALL": "C", "PATH": "/usr/bin:/bin"], timeout: 20)
         guard result.status == 0, result.err.isEmpty, result.out.last == 10,
               let fields = String(data: result.out, encoding: .utf8) else { return nil }
         var process: pid_t?
@@ -590,7 +631,7 @@ enum CleanupItem {
             return filter == .all || (row.safety == .safe && row.recognized && row.warning == nil
                 && !row.verificationFailed)
         case .worktree(let row):
-            return row.canSelectForCleanup && (filter == .all || (row.preselectedForCleanup() && row.warning == nil))
+            return filter == .all || (row.preselectedForCleanup() && row.warning == nil)
         }
     }
 }
@@ -614,11 +655,33 @@ struct CleanupNode: Identifiable {
     var item: CleanupItem? = nil
     var groupedItems: [CleanupItem] = []
 
-    var items: [CleanupItem] { item.map { [$0] } ?? groupedItems + children.flatMap(\.items) }
+    var diagnostic = false
+    var cachedItems: [CleanupItem]?
+    var selectableItems: [CleanupItem]?
+    var hasPendingMeasurements: Bool?
+    var items: [CleanupItem] { cachedItems ?? (item.map { [$0] } ?? groupedItems + children.flatMap(\.items)) }
+
+    static func bulkItems(_ items: [CleanupItem]) -> [CleanupItem] {
+        items.filter {
+            if case .worktree(let row) = $0 { return !row.isLocked && row.canSelectForCleanup }
+            return true
+        }
+    }
+
+    func cachingAggregates() -> Self {
+        var node = self
+        node.children = children.map { $0.cachingAggregates() }
+        let leaves = item.map { [$0] } ?? groupedItems + node.children.flatMap(\.items)
+        node.cachedItems = leaves
+        node.selectableItems = Self.bulkItems(leaves)
+        node.hasPendingMeasurements = leaves.contains(where: \.pending)
+        return node
+    }
     var canExpand: Bool { !children.isEmpty }
     var expandableNodes: [Self] { (canExpand ? [self] : []) + children.flatMap(\.expandableNodes) }
 
     func filtered(_ filter: CleanupFilter) -> Self? {
+        if diagnostic { return filter == .all ? self : nil }
         if let item { return item.visible(in: filter) ? self : nil }
         var node = self
         node.groupedItems = groupedItems.filter { $0.visible(in: filter) }
@@ -747,8 +810,16 @@ struct CleanupConfirmation: Identifiable {
         browserNames = Set(offers.filter { !$0.openBrowserIDs(apps).isEmpty }.map(\.title)).sorted()
         self.total = total
         items = worktrees.map { row in
-            let warning = row.isLocked ? [row.lockWarning, row.snapshotWarning].compactMap { $0 }.joined(separator: " · ")
-                : row.snapshotWarning ?? row.warning
+            let warning: String?
+            if row.node.cleanupClassification {
+                let messages = [row.warning, row.ownerWarning, row.node.filterReview?.text,
+                                row.verificationReason, row.snapshotWarning].compactMap { $0 }
+                let unique = messages.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+                warning = unique.isEmpty ? nil : unique.joined(separator: " · ")
+            } else {
+                warning = row.isLocked ? [row.lockWarning, row.snapshotWarning].compactMap { $0 }.joined(separator: " · ")
+                    : row.snapshotWarning ?? row.warning
+            }
             return Item(id: row.id, title: "\(row.repoName) · \(row.displayName)", warning: warning,
                  bytes: row.deleteBytes, source: .worktrees,
                  locked: row.isLocked, inUse: row.isInUse, unverified: row.isUnverified)
@@ -843,12 +914,35 @@ struct CleanupScanReuse {
 final class CleanupModel: ObservableObject {
     static let shared = CleanupModel()
 
-    @Published var worktrees: [WorktreeRow] = [] { didSet { invalidateOffers() } }
-    @Published var rows: [CleanupRow] = [] { didSet { invalidateOffers() } }
+    @Published var worktrees: [WorktreeRow] = [] {
+        didSet {
+            worktreeIndices = Dictionary(worktrees.enumerated().map { ($0.element.id, $0.offset) },
+                                         uniquingKeysWith: { first, _ in first })
+            invalidateOffers()
+        }
+    }
+    @Published var rows: [CleanupRow] = [] {
+        didSet {
+            offerPathIndex = nil
+            invalidateOffers()
+        }
+    }
     @Published private(set) var backups: [CalaBackup] = []
     @Published private(set) var trashedCopies: [WorktreeTrashRecord] = []
     @Published private(set) var disk: DiskInfo?
-    @Published private(set) var progress = CleanupScanProgress() { didSet { cachedSections.removeAll() } }
+    let scanProgress = CleanupProgressObservation()
+    var progress: CleanupScanProgress {
+        get { scanProgress.value }
+        set {
+            let sections = ["worktrees", "conversations", "temporary", "programming"]
+            if sections.contains(where: { progress.loading($0) != newValue.loading($0) }) {
+                invalidateSections()
+            }
+            scanProgress.value = newValue
+        }
+    }
+    @Published private(set) var worktreeProblems: [WorktreeRepoProblem] = [] { didSet { invalidateSections() } }
+    private var enrichingWorktrees = false
     @Published private(set) var scanningWorktrees = false
     @Published private(set) var scanningRows = false
     @Published private(set) var discoveringConversations = true
@@ -860,19 +954,39 @@ final class CleanupModel: ObservableObject {
     @Published var showRemoval = false
     @Published var showRecovery = false
     @Published var selected = Set<String>() {
-        didSet { if selected != oldValue { cachedSelected = nil; refreshSelectionSize() } }
+        didSet {
+            if selected != oldValue {
+                cachedSelected = nil
+                invalidateGroupSelection()
+                refreshSelectionSize()
+            }
+        }
     }
     @Published var actions: [String: WorktreeAction] = [:] {
-        didSet { if actions != oldValue { invalidateOffers(); refreshSelectionSize() } }
+        didSet {
+            if actions != oldValue {
+                cachedPlan = nil
+                invalidateGroupSelection()
+                // Section visibility depends on the overlap between selected worktrees and offered project folders.
+                let hadOverlaps = windowOfferOverlap
+                let hasOverlaps = hasWorktreeOfferOverlap()
+                if hadOverlaps != false || hasOverlaps { invalidateOffers() }
+                windowOfferOverlap = hasOverlaps
+                refreshSelectionSize()
+            }
+        }
     }
     @Published private(set) var selectionBytes: Int64 = 0
     @Published private var estimatingSelection = false
     @Published private var runningApps: [RunningAppInfo] = [] { didSet { invalidateOffers() } }
     @Published var filter: CleanupFilter = .safe {
         didSet {
-            guard oldValue != filter, filter == .safe else { return }
+            guard oldValue != filter else { return }
+            invalidateGroupSelection()
+            guard filter == .safe else { return }
             if !conversationFilter.isSafe { conversationFilter = .olderThan30Days }
-            let visible = Set(visibleSections.flatMap(\.items).map(\.id))
+            _ = visibleSections
+            let visible = cachedVisibleIDs[filter] ?? []
             actions = actions.filter { visible.contains($0.key) }
             selected.formIntersection(visible)
             pendingMarks = pendingMarks.filter { visible.contains($0.key) }
@@ -884,7 +998,7 @@ final class CleanupModel: ObservableObject {
     @Published private(set) var confirmation: CleanupConfirmation?
     @Published private(set) var preparingConfirmation = false
     @Published private(set) var conversationFilter: AgentConversationFilter = .olderThan30Days {
-        didSet { cachedSections.removeAll(); cachedSelected = nil }
+        didSet { invalidateSections(); cachedSelected = nil }
     }
 
     private var cachedPlan: WorktreePlan?
@@ -892,12 +1006,41 @@ final class CleanupModel: ObservableObject {
     private var cachedOfferIDs = Set<String>()
     private var cachedSelected: [CleanupRow]?
     private var cachedSections: [CleanupFilter: [CleanupNode]] = [:]
+    private var cachedVisibleIDs: [CleanupFilter: Set<String>] = [:]
+    private var cachedCheckAll: [CleanupFilter: [CleanupItem]] = [:]
+    private var cachedGroupSelections: [String: CleanupGroupSelection] = [:]
+    private var cachedSizeLabels: [String: CleanupSizeLabel] = [:]
+    private var windowOfferOverlap: Bool?
+    private var offerPathIndex: CleanupRules.PathIndex?
+    private var worktreeIndices: [String: Int] = [:]
+
+    private func invalidateSections() {
+        cachedSections.removeAll()
+        cachedVisibleIDs.removeAll()
+        cachedCheckAll.removeAll()
+        invalidateGroupSelection()
+    }
+
+    private func invalidateGroupSelection() {
+        cachedGroupSelections.removeAll()
+        cachedSizeLabels.removeAll()
+    }
+
+    private func hasWorktreeOfferOverlap() -> Bool {
+        let selection = worktreePlan.affectedRoots
+        guard !selection.isEmpty else { return false }
+        if offerPathIndex == nil {
+            offerPathIndex = CleanupRules.PathIndex(rows.flatMap(CleanupRules.preparedSelectionRoots))
+        }
+        return offerPathIndex?.overlaps(selection) ?? false
+    }
 
     private func invalidateOffers() {
         cachedPlan = nil
         cachedOffers = nil
         cachedSelected = nil
-        cachedSections.removeAll()
+        invalidateSections()
+        windowOfferOverlap = nil
     }
 
     private var scanToken: ModuleCancellation?
@@ -912,11 +1055,15 @@ final class CleanupModel: ObservableObject {
     }
     private var previousSelection = Set<SizeKey>()
     private var isWindowOpen = false
+    private var hasOpenedWindow = false
+    private var recoveredTrashPaths = Set<String>()
     private var isConfirming = false
     private var observers: [NSObjectProtocol] = []
     private var uncheckedGroups = Set<String>()
     private var suppressDefaults = false
-    @Published private var pendingMarks: [String: CleanupItem] = [:]
+    @Published private var pendingMarks: [String: CleanupItem] = [:] {
+        didSet { invalidateGroupSelection() }
+    }
     private var approvedRemoval: Removal?
     private var sourceChoices: [String: (row: CleanupRow, checked: Bool)] = [:]
     private var worktreeChoices: [String: (identity: WorktreeDirectoryID, warning: String?, checked: Bool)] = [:]
@@ -924,19 +1071,16 @@ final class CleanupModel: ObservableObject {
     private var scanReuse = CleanupScanReuse()
     private var dependencyProjectOrder: [String] = []
 
-    private typealias WorktreeResults = (rows: [WorktreeRow], backups: [CalaBackup], trashed: [WorktreeTrashRecord])
-
     // Keep the displayed inventory together until the replacement scan has verified it.
     private struct ScanReplacement {
         var rows: [CleanupRow] = []
-        var copies: WorktreeResults?
         var review: CleanupReview?
     }
     private var scanReplacement: ScanReplacement?
 
     // Worker callbacks can finish hundreds of measurements in a burst. Publish the
     // newest version of each row together, and flush before the final scan swap.
-    private var queuedProjects: [String: [WorktreeRow]] = [:]
+    private var queuedWorktrees: [String: WorktreeRow] = [:]
     private var queuedOffers: [String: CleanupRow] = [:]
     private var queuedProgress: (done: Int, total: Int)?
     private var scheduledFlush = false
@@ -956,12 +1100,16 @@ final class CleanupModel: ObservableObject {
             progress.worktrees = queuedProgress
             self.queuedProgress = nil
         }
-        guard !queuedOffers.isEmpty || !queuedProjects.isEmpty else { return }
-        if !queuedProjects.isEmpty {
-            let fresh = worktrees.filter { queuedProjects[$0.repoRoot] == nil }
-                + queuedProjects.keys.sorted().flatMap { queuedProjects[$0] ?? [] }
-            worktrees = Self.retainingOrder(worktrees, replacingWith: fresh, id: \.id)
-            queuedProjects.removeAll()
+        guard !queuedOffers.isEmpty || !queuedWorktrees.isEmpty else { return }
+        if !queuedWorktrees.isEmpty {
+            var updated = worktrees
+            for id in queuedWorktrees.keys.sorted() {
+                guard let row = queuedWorktrees[id] else { continue }
+                if let index = worktreeIndices[id] { updated[index] = row }
+                else { updated.append(row) }
+            }
+            worktrees = updated
+            queuedWorktrees.removeAll()
         }
         if !queuedOffers.isEmpty {
             var updatedProgress = progress
@@ -1092,15 +1240,23 @@ final class CleanupModel: ObservableObject {
     }
 
     func groupSelection(_ node: CleanupNode) -> CleanupGroupSelection {
-        let items = node.item.map { [$0] } ?? groupItems(node)
-        return .init(checked: items.filter(isSelected).count, total: items.count)
+        if let item = node.item { return isSelected(item) ? .on : .off }
+        if let cached = cachedGroupSelections[node.id] { return cached }
+        let items = groupItems(node)
+        let selection = CleanupGroupSelection(checked: items.reduce(0) { $0 + (isSelected($1) ? 1 : 0) }, total: items.count)
+        cachedGroupSelections[node.id] = selection
+        return selection
+    }
+
+    func sizeLabel(_ node: CleanupNode) -> CleanupSizeLabel? {
+        if let cached = cachedSizeLabels[node.id] { return cached }
+        let label = CleanupSizeLabel(items: node.items, isSelected: isSelected)
+        cachedSizeLabels[node.id] = label
+        return label
     }
 
     private func groupItems(_ node: CleanupNode) -> [CleanupItem] {
-        node.items.filter {
-            if case .worktree(let row) = $0 { return !row.isLocked }
-            return true
-        }
+        node.selectableItems ?? CleanupNode.bulkItems(node.items)
     }
 
     func canToggle(_ node: CleanupNode) -> Bool {
@@ -1135,7 +1291,8 @@ final class CleanupModel: ObservableObject {
     }
 
     private var checkAllItems: [CleanupItem] {
-        visibleSections.flatMap(groupItems)
+        _ = visibleSections
+        return cachedCheckAll[filter] ?? []
     }
 
     var canToggleAll: Bool { !checkAllItems.isEmpty }
@@ -1199,15 +1356,16 @@ final class CleanupModel: ObservableObject {
     }
 
     func setAction(_ id: String, _ action: WorktreeAction) {
-        guard action != .empty, let row = worktrees.first(where: { $0.id == id }), row.canSelectForCleanup else { return }
-        setItems([.worktree(row)], action == .delete)
+        guard action != .empty, let index = worktreeIndices[id], worktrees[index].canSelectForCleanup else { return }
+        setItems([.worktree(worktrees[index])], action == .delete)
     }
 
     static func context(config: Config, serverPaths: [String], apps: [RunningAppInfo],
-                                ownBundleID: String?, token: ModuleCancellation, benchmark: Bool = false, progressive: Bool = false) -> CleanupContext {
+                                ownBundleID: String?, token: ModuleCancellation, benchmark: Bool = false,
+                                progressive: Bool = false, projectContext: (() -> CleanupContext)? = nil) -> CleanupContext {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let runner = ToolProcess.live
-        var environment = benchmark ? LoginEnvironment(path: (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init),
+        var environment = (benchmark || projectContext != nil) ? LoginEnvironment(path: (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init),
                                variables: ProcessInfo.processInfo.environment)
             : LoginEnvironment.load(home: home, runner: runner)
         let defaults = ProcessInfo.processInfo.environment
@@ -1221,9 +1379,21 @@ final class CleanupModel: ObservableObject {
             codexHome: environment.variables["CODEX_HOME"] ?? home + "/.codex", diskFolders: config.diskFolders,
             userFolders: config.cleanupProjectFolders, serverPaths: serverPaths
         )
-        let discoverProjects = { ProjectDiscovery.discover(inputs, isCancelled: { token.isCancelled }) }
-        let projects = progressive ? [] : discoverProjects()
-        let projectTask = progressive ? CleanupLookup(discoverProjects) : nil
+        let configuredReady = DispatchGroup()
+        var configured: [DiscoveredProject] = []
+        if projectContext == nil { configuredReady.enter() }
+        let discoverProjects = {
+            ProjectDiscovery.discover(inputs, isCancelled: { token.isCancelled },
+                                      rolloutCacheURL: progressive ? AppPaths.supportDirectory.appendingPathComponent("codex-rollout-cwds.json") : nil,
+                                      onConfigured: {
+                configured = $0
+                configuredReady.leave()
+            })
+        }
+        let projects = progressive || projectContext != nil ? [] : discoverProjects()
+        let projectTask = progressive && projectContext == nil ? CleanupLookup(discoverProjects) : nil
+        let loadProjects = projectContext.map { deferred in { deferred().projects } }
+            ?? projectTask.map { task in { task.wait() } }
         var context = CleanupContext(home: home, environment: environment,
                      tools: ToolLocator(environment: environment, home: home, developerToolsInstalled: WorktreeGit.available),
                      runner: runner, runningApps: apps, ownBundleID: ownBundleID,
@@ -1232,16 +1402,21 @@ final class CleanupModel: ObservableObject {
                      sameVolumeAsHome: { CleanupFS.sameVolumeAsHome($0, home: home) },
                      refreshRunningApps: { runningAppsOnMain() }, resourceUsage: Cleanup.busyPaths(for:),
                      refreshProjects: { ProjectDiscovery.discover(inputs, isCancelled: { false }) },
-                     loadProjects: projectTask.map { task in { task.wait() } })
+                     loadProjects: loadProjects)
         context.deferChecks = progressive
         context.deferProjectInventory = progressive
-        if progressive { context.worktreeRootInUse = Cleanup.worktreeRootInUse }
+        context.loadConfiguredProjects = {
+            if let projectContext { return projectContext().loadConfiguredProjects() }
+            configuredReady.wait()
+            return configured
+        }
         return context
     }
 
     func scan(_ trigger: CleanupScanReuse.Trigger) {
         guard scanReuse.shouldStart(trigger, windowOpen: isWindowOpen, busy: working || isConfirming,
-                                    scanning: scanning || reviewing) else { return }
+                                    scanning: scanning || reviewing || (enrichingWorktrees && trigger != .manual)) else { return }
+        if enrichingWorktrees { cancelScan() }
         if trigger == .manual { message = "" }
         if !rows.isEmpty || !worktrees.isEmpty {
             dependencyProjectOrder = orderedDependencyKeys(dependencyProjects(in: rows))
@@ -1250,8 +1425,11 @@ final class CleanupModel: ObservableObject {
         let keepingResults = scanReplacement != nil
         scanningRows = true
         scanningWorktrees = true
+        enrichingWorktrees = true
+        invalidateSections()
         let token = ModuleCancellation()
         scanToken = token
+        recoveredTrashPaths.removeAll()
         let config = ConfigStore.shared.config
         let serverPaths = MainActor.assumeIsolated { ServersService.shared.servers?.compactMap(\.projectPath) ?? [] }
         let apps = Self.currentApps()
@@ -1262,46 +1440,64 @@ final class CleanupModel: ObservableObject {
         scanReview()
         let engine = self.engine
         let worktreeEngine = self.worktreeEngine
+        let contextTask = CleanupLookup {
+            Self.context(config: config, serverPaths: serverPaths, apps: apps, ownBundleID: ownBundleID,
+                         token: token, progressive: true)
+        }
+        worktreeScanQueue.async {
+            guard !token.isCancelled else { return }
+            let context = Self.context(config: config, serverPaths: serverPaths, apps: apps, ownBundleID: ownBundleID,
+                                       token: token, progressive: true, projectContext: contextTask.wait)
+            let copies = Self.scanRepos(context, engine: worktreeEngine, logURL: WorktreeRemoval.trashLogURL,
+                cachedRootsURL: Self.worktreeRootsURL, liveProcesses: true,
+                resolvedCodexHome: { contextTask.wait().environment.variables["CODEX_HOME"] },
+                onProgress: { done, total in
+                    guard !keepingResults else { return }
+                    DispatchQueue.main.async {
+                        guard self.scanToken === token else { return }
+                        self.queuedProgress = (done, total)
+                        self.scheduleFlush(token)
+                    }
+                }, onRow: { row in
+                    DispatchQueue.main.async {
+                        guard self.scanToken === token else { return }
+                        self.queuedWorktrees[row.id] = row
+                        self.scheduleFlush(token)
+                    }
+                }, onClassified: { ids, issues in
+                    DispatchQueue.main.async {
+                        guard self.scanToken === token else { return }
+                        self.flushUpdates()
+                        self.worktrees.removeAll { !ids.contains($0.id) }
+                        self.pendingMarks = self.pendingMarks.filter { id, item in
+                            if case .worktree = item { return ids.contains(id) }
+                            return true
+                        }
+                        self.worktreeProblems = issues
+                        self.scanningWorktrees = false
+                        self.progress.finish(.worktrees)
+                        self.finishScanUpdate()
+                    }
+                })
+            DispatchQueue.main.async {
+                guard self.scanToken === token else { return }
+                self.flushUpdates()
+                self.backups = copies.backups
+                self.trashedCopies = copies.trashed.filter { !self.recoveredTrashPaths.contains($0.path) }
+                self.enrichingWorktrees = false
+                self.finishScanUpdate()
+                CleanupTiming.log()
+            }
+        }
         offerScanQueue.async {
             guard !token.isCancelled else { return }
             let disk = DiskInfo.read()
-            DispatchQueue.main.async {
-                if self.scanToken === token { self.disk = disk }
-            }
-            let context = Self.context(config: config, serverPaths: serverPaths, apps: apps, ownBundleID: ownBundleID,
-                                       token: token, progressive: true)
+            let context = contextTask.wait()
             guard !token.isCancelled else { return }
             DispatchQueue.main.async {
-                if self.scanToken === token { self.scanContext = context }
-            }
-            self.worktreeScanQueue.async {
-                guard !token.isCancelled else { return }
-                let copies = Self.scanRepos(context, engine: worktreeEngine, logURL: WorktreeRemoval.trashLogURL,
-                    onProgress: { done, total in
-                        guard !keepingResults else { return }
-                        DispatchQueue.main.async {
-                            guard self.scanToken === token else { return }
-                            self.queuedProgress = (done, total)
-                            self.scheduleFlush(token)
-                        }
-                    }, onRows: { repo, rows in
-                        guard !keepingResults else { return }
-                        DispatchQueue.main.async {
-                            guard self.scanToken === token else { return }
-                            self.queuedProjects[repo] = rows
-                            self.scheduleFlush(token)
-                        }
-                    })
-                DispatchQueue.main.async {
-                    guard self.scanToken === token else { return }
-                    self.queuedProjects.removeAll()
-                    self.queuedProgress = nil
-                    if self.scanReplacement != nil { self.scanReplacement?.copies = copies }
-                    else { self.publishWorktrees(copies) }
-                    self.scanningWorktrees = false
-                    self.progress.finish(.worktrees)
-                    self.finishScanUpdate()
-                }
+                guard self.scanToken === token else { return }
+                self.disk = disk
+                self.scanContext = context
             }
             engine.scanProgressively(context, include: { row in
                 row.belongsInCleanupWindow
@@ -1356,24 +1552,18 @@ final class CleanupModel: ObservableObject {
             + fresh.compactMap { remaining.removeValue(forKey: id($0)) }
     }
 
-    private func publishWorktrees(_ copies: WorktreeResults) {
-        worktrees = Self.retainingOrder(worktrees, replacingWith: copies.rows, id: \.id)
-        backups = copies.backups
-        trashedCopies = copies.trashed
-    }
-
     private func finishScanUpdate() {
         let replaced = scanReplacement != nil
         if let replacement = scanReplacement {
-            guard !scanning, !reviewing, let copies = replacement.copies, let review = replacement.review else { return }
+            guard !scanningRows, !reviewing, let review = replacement.review else { return }
             scanReplacement = nil
             rows = Self.retainingOrder(rows, replacingWith: replacement.rows, id: \.id)
-            publishWorktrees(copies)
             self.review = review
         }
         restoreChoices(refreshMeasurement: replaced)
-        if !scanning { pendingMarks.removeAll() }
-        guard !scanning, !reviewing else { return }
+        if !scanning && !enrichingWorktrees { pendingMarks.removeAll() }
+        guard !scanning, !reviewing, !enrichingWorktrees else { return }
+        invalidateSections()
         dependencyProjectOrder = orderedDependencyKeys(dependencyProjects(in: rows))
         scanReuse.finished()
         scheduledFlush = false
@@ -1381,7 +1571,7 @@ final class CleanupModel: ObservableObject {
     }
 
     private func cancelScan() {
-        queuedProjects.removeAll()
+        queuedWorktrees.removeAll()
         queuedOffers.removeAll()
         queuedProgress = nil
         scheduledFlush = false
@@ -1398,6 +1588,7 @@ final class CleanupModel: ObservableObject {
         reviewToken = nil
         scanReplacement = nil
         scanningWorktrees = false
+        enrichingWorktrees = false
         scanningRows = false
         reviewing = false
         discoveringConversations = false
@@ -1442,6 +1633,10 @@ final class CleanupModel: ObservableObject {
     func beginWindowSession() -> Bool {
         guard !isWindowOpen else { return false }
         isWindowOpen = true
+        if !hasOpenedWindow {
+            filter = .all
+            hasOpenedWindow = true
+        }
         refreshSelectionSize()
         return true
     }
@@ -1450,9 +1645,14 @@ final class CleanupModel: ObservableObject {
         let suppressed = uncheckedGroups.isEmpty ? [] : Set(sections.flatMap { $0.suppressingDefaults(in: uncheckedGroups) })
         var marks = pendingMarks
         let updatedActions = Dictionary(worktrees.compactMap { row -> (String, WorktreeAction)? in
-            guard row.canSelectForCleanup, !row.measuringSize, let identity = row.node.identity else { return nil }
+            guard row.canSelectForCleanup else {
+                marks.removeValue(forKey: row.id)
+                return nil
+            }
+            guard !row.checkingState, !row.measuringSize, let identity = row.node.identity else { return nil }
             if let mark = marks.removeValue(forKey: row.id), case .worktree(let approved) = mark,
-               approved.warning == row.warning, approved.node.identity == nil || approved.node.identity == identity {
+               (approved.checkingState || approved.warning == row.warning),
+               approved.node.identity == nil || approved.node.identity == identity {
                 worktreeChoices[row.id] = (identity, row.warning, true)
             }
             let choice = worktreeChoices[row.id].flatMap {
@@ -1484,118 +1684,170 @@ final class CleanupModel: ObservableObject {
         refreshSelectionSize(force: refreshMeasurement)
     }
 
+    private static var worktreeRootsURL: URL {
+        AppPaths.supportDirectory.appendingPathComponent("worktree-scan-roots.json")
+    }
+
     static func scanRepos(_ ctx: CleanupContext, engine: CleanupEngine, logURL: URL, readOnly: Bool = false,
+                          cachedRootsURL: URL? = nil, liveProcesses: Bool = false,
+                          resolvedCodexHome: () -> String? = { nil },
                           onProgress: @escaping (Int, Int) -> Void = { _, _ in },
-                          onRows: @escaping (String, [WorktreeRow]) -> Void = { _, _ in })
+                          onRow: @escaping (WorktreeRow) -> Void = { _ in },
+                          onClassified: @escaping (Set<String>, [WorktreeRepoProblem]) -> Void = { _, _ in })
         -> (rows: [WorktreeRow], backups: [CalaBackup], trashed: [WorktreeTrashRecord]) {
         guard !ctx.isCancelled() else { return ([], [], []) }
         let started = Date()
         let paths = CleanupDiscoveryPaths(home: ctx.home)
-        var seen = Set<String>()
-        let repos = ctx.projects.compactMap { project -> String? in
-            guard paths.directory(project.repoRoot) != nil else { return nil }
-            let root = WorktreeCleanupCore.realPath(project.repoRoot)
-            return seen.insert(root).inserted ? root : nil
-        }
         let trashed = WorktreeTrashLog.load(logURL)
-        let codexHome = paths.expandingHome(ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex") ?? ""
+        var codexHome = paths.expandingHome(ctx.environment.variables["CODEX_HOME"] ?? ctx.home + "/.codex") ?? ""
+        let usage = liveProcesses ? WorktreeProcessUsage.capture(isCancelled: ctx.isCancelled) : nil
+        if let usage {
+            CleanupTiming.processes(watchers: usage.watchers.map { "\($0.name)(\($0.pid))" }, inaccessible: usage.inaccessible)
+        }
         engine.invalidateMeasurements()
+        let classification = OperationQueue()
+        classification.qualityOfService = .userInitiated
+        classification.maxConcurrentOperationCount = 3
+        let inventory = OperationQueue()
+        inventory.qualityOfService = .utility
+        inventory.maxConcurrentOperationCount = 2
         let lock = NSLock()
-        var found = WorktreeInventory()
-        var displayed: [String: [WorktreeRow]] = [:]
-        var listings: [String: [WorktreeListEntry]] = [:]
-        func parallel(_ body: (String) -> Void) {
-            let workers = min(CleanupLimits.progressiveWorkers, repos.count)
-            DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                for index in stride(from: worker, to: repos.count, by: workers) {
-                    guard !ctx.isCancelled() else { return }
-                    body(repos[index])
-                }
-            }
+        var repos: [String] = [], seen = Set<String>()
+        var rootsWithCopies = Set<String>()
+        var displayed: [String: WorktreeRow] = [:]
+        var problems: [WorktreeRepoProblem] = [], orphans: [WorktreeOrphanEntry] = []
+        var completed = 0, total = 0
+        func publishLocked(_ classified: WorktreeRow) {
+            guard !ctx.isCancelled() else { return }
+            var row = classified
+            row.agentManaged = WorktreeRow.isAgentCopy(row.id, repo: row.repoRoot, codexHome: codexHome)
+            if displayed.isEmpty { CleanupTiming.event("first worktree row", since: started, count: 1) }
+            displayed[row.id] = row
+            onRow(row)
         }
-        parallel { repo in
-            let result = RepoContext.list(repo)
-            lock.withLock {
-                switch result {
-                case .success(let entries): listings[repo] = entries
-                case .failure: found.problems.append(.init(repoRoot: repo, message: ""))
-                }
-            }
+        func publish(_ row: WorktreeRow) {
+            lock.withLock { publishLocked(row) }
         }
-        let total = listings.values.reduce(0) { count, list in
-            count + list.dropFirst().filter { !$0.bare && $0.prunable == nil }.count
-        }
-        var completed = 0
-        onProgress(0, total)
-        parallel { repo in
-            guard let listing = listings[repo], let repoKey = listing.first?.path else { return }
-            let candidates = Set(listing.dropFirst().compactMap { entry -> String? in
-                guard !entry.bare, entry.prunable == nil, WorktreeRow.isLinkedCopy(entry.path, repo: repoKey),
-                      ctx.sameVolumeAsHome(entry.path) else { return nil }
-                return entry.path
-            })
-            guard !candidates.isEmpty || trashed.contains(where: { $0.repo == repo }) ||
-                    listing.dropFirst().contains(where: { $0.locked }) else { return }
-            let scan = WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: [], readOnly: readOnly,
-                                                 pinInventory: false, listing: listing)
-            var inventory = WorktreeInventory()
-            inventory.add(scan, busyKnown: true, trashed: trashed)
-            lock.withLock {
-                found.problems += inventory.problems
-                found.orphans += inventory.orphans
-            }
-            let nodes = inventory.rows.flatMap(\.nodes).filter { candidates.contains($0.path) }
-            let workers = min(CleanupLimits.progressiveWorkers, nodes.count)
-            DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                for index in stride(from: worker, to: nodes.count, by: workers) {
-                    guard !ctx.isCancelled() else { return }
-                    let node = nodes[index]
-                    var row = WorktreeRow(repoRoot: repoKey, mainBranch: scan.mainBranch, node: node,
-                        agentManaged: WorktreeRow.isAgentCopy(node.path, repo: repoKey, codexHome: codexHome))
-                    if row.canDelete, access((row.id as NSString).deletingLastPathComponent, W_OK | X_OK) == 0 {
-                        if ctx.worktreeRootInUse(row.id) {
-                            row.observedInUse = true
-                        } else if let usage = ctx.busyPaths(for: row.id) {
-                            row.observedInUse = CacheSourceSupport.overlaps(row.id, any: usage)
-                        } else {
-                            row.usageUnknown = true
-                        }
-                        row = row.pinInventory(isCancelled: ctx.isCancelled)
-                        if row.node.pinnedInventory != nil {
-                            row.measuringSize = true
-                            lock.withLock {
-                                displayed[repo, default: []].append(row)
-                                onRows(repoKey, displayed[repo] ?? [])
-                            }
-                            engine.measureAll([Self.worktreeMeasurement(row.id)], ctx) { _, estimate in
-                                row.deleteBytes = estimate?.bytes
-                            }
-                            row.measuringSize = false
-                        }
+        func queueRepo(_ proposed: String) {
+            guard !ctx.isCancelled(), let directory = paths.directory(proposed),
+                  seen.insert(directory.path).inserted else { return }
+            let repo = directory.path
+            repos.append(repo)
+            classification.addOperation {
+                guard !ctx.isCancelled() else { return }
+                WorktreeGit.withCancellation(ctx.isCancelled) {
+                    let listing: [WorktreeListEntry]
+                    switch RepoContext.list(repo) {
+                    case .success(let entries): listing = entries
+                    case .failure(let failure):
+                        lock.withLock { problems.append(.init(repoRoot: repo, message: failure.message)) }
+                        return
                     }
+                    guard let repoKey = listing.first?.path else { return }
+                    let linked = listing.dropFirst().filter { !$0.bare && $0.prunable == nil }
                     lock.withLock {
-                        guard !ctx.isCancelled() else { return }
-                        completed += 1
+                        total += linked.count
+                        if !linked.isEmpty { rootsWithCopies.insert(repoKey) }
                         onProgress(completed, total)
-                        guard let index = displayed[repo]?.firstIndex(where: { $0.id == row.id }) else { return }
-                        if row.canSelectForCleanup { displayed[repo]?[index] = row }
-                        else { displayed[repo]?.remove(at: index) }
-                        onRows(repoKey, displayed[repo] ?? [])
+                    }
+                    guard !linked.isEmpty || trashed.contains(where: { $0.repo == repo })
+                            || listing.dropFirst().contains(where: { $0.prunable != nil || $0.locked }) else { return }
+                    let scan = WorktreeCleanupCore.scan(repoRoot: repo, busyDirs: [], readOnly: readOnly, pinInventory: false,
+                                                        listing: listing, isCancelled: ctx.isCancelled) { root, branch, node in
+                        for copy in [node] + WorktreeCleanupCore.descendants(node) {
+                            guard !ctx.isCancelled(), WorktreeRow.isLinkedCopy(copy.path, repo: root) else { continue }
+                            var row = WorktreeRow(repoRoot: root, mainBranch: branch, node: copy)
+                            guard row.canDelete, ctx.sameVolumeAsHome(row.id) else {
+                                let reason = row.verificationReason ?? tx("Contains another worktree or is outside local storage.",
+                                                                         "Contiene otro worktree o está fuera del almacenamiento local.")
+                                lock.withLock { problems.append(.init(repoRoot: row.id, message: reason)) }
+                                continue
+                            }
+                            if liveProcesses {
+                                row.processOwner = usage?.owner(in: row.id)
+                                row.usageUnknown = usage == nil
+                            } else if let observed = ctx.busyPaths(for: row.id) {
+                                row.observedInUse = CacheSourceSupport.overlaps(row.id, any: observed)
+                            } else {
+                                row.usageUnknown = true
+                            }
+                            row.checkingState = true
+                            row.measuringSize = true
+                            publish(row)
+                            let classified = row
+                            inventory.addOperation {
+                                guard !ctx.isCancelled() else { return }
+                                var row = WorktreeGit.withCancellation(ctx.isCancelled) {
+                                    classified.pinInventory(isCancelled: ctx.isCancelled)
+                                }
+                                row.checkingState = false
+                                publish(row)
+                                engine.measureAll([Self.worktreeMeasurement(row.id)], ctx) { _, estimate in
+                                    row.deleteBytes = estimate?.bytes
+                                }
+                                row.measuringSize = false
+                                row.sizeUnavailable = row.deleteBytes == nil
+                                publish(row)
+                            }
+                        }
+                    }
+                    var found = WorktreeInventory()
+                    found.add(scan, busyKnown: true, trashed: trashed)
+                    lock.withLock {
+                        problems += found.problems
+                        orphans += found.orphans
+                        completed += linked.count
+                        onProgress(completed, total)
                     }
                 }
             }
         }
-        guard !ctx.isCancelled() else { return ([], [], []) }
-        let scanned = Set(repos).subtracting(found.problems.map(\.repoRoot))
-        if !readOnly {
+
+        if let url = cachedRootsURL, let data = try? Data(contentsOf: url),
+           let cached = try? JSONDecoder().decode([String].self, from: data) {
+            cached.forEach(queueRepo)
+        }
+        if let preferred = resolvedCodexHome().flatMap(paths.expandingHome) {
+            lock.withLock {
+                if preferred != codexHome {
+                    codexHome = preferred
+                    for row in Array(displayed.values) where row.agentManaged != WorktreeRow.isAgentCopy(
+                        row.id, repo: row.repoRoot, codexHome: preferred) {
+                        publishLocked(row)
+                    }
+                }
+            }
+        }
+        ctx.loadConfiguredProjects().map(\.repoRoot).forEach(queueRepo)
+        ctx.projects.map(\.repoRoot).forEach(queueRepo)
+        classification.waitUntilAllOperationsAreFinished()
+        if !ctx.isCancelled() {
+            let ids = lock.withLock { Set(displayed.keys) }
+            CleanupTiming.event("worktrees classified", since: started, count: ids.count)
+            onClassified(ids, problems.sorted { $0.repoRoot < $1.repoRoot })
+            if let url = cachedRootsURL, let data = try? JSONEncoder().encode(rootsWithCopies.sorted()) {
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        let scanned = Set(repos).subtracting(problems.map(\.repoRoot))
+        if !readOnly, !ctx.isCancelled() {
             try? WorktreeTrashLog.update(logURL) {
                 $0 = WorktreeInventory.liveTrashRecords($0.map(WorktreeTrashLog.reconciled), scannedRepos: scanned,
-                                                        orphans: found.orphans, scanStarted: started)
+                                                        orphans: orphans, scanStarted: started)
             }
         }
-        let backups = CleanupBackups.list(repos: repos, trashLog: logURL) { paths.directory($0) != nil }
+        let backups = ctx.isCancelled() ? [] : WorktreeGit.withCancellation(ctx.isCancelled) {
+            CleanupTiming.measure("worktree backups") {
+                CleanupBackups.list(repos: repos, trashLog: logURL) { paths.directory($0) != nil }
+            }
+        }
+        if ctx.isCancelled() { inventory.cancelAllOperations() }
+        inventory.waitUntilAllOperationsAreFinished()
+        guard !ctx.isCancelled() else { return ([], [], []) }
         let records = WorktreeTrashLog.load(logURL).filter(WorktreeTrashLog.inTrash).sorted { $0.date > $1.date }
-        return (repos.flatMap { displayed[$0] ?? [] }, backups, records)
+        CleanupTiming.event("worktree inventories and sizes completed", since: started, count: displayed.count)
+        return (displayed.values.sorted { ($0.repoRoot, $0.id) < ($1.repoRoot, $1.id) }, backups, records)
     }
 
     private static func worktreeMeasurement(_ path: String) -> CleanupRow {
@@ -1605,8 +1857,10 @@ final class CleanupModel: ObservableObject {
 
     var worktreePlan: WorktreePlan {
         if let cachedPlan { return cachedPlan }
-        let plan = WorktreePlan.make(worktrees.filter {
-            actions[$0.id] == .delete && !$0.measuringSize && $0.canSelectForCleanup
+        let copies = actions.keys.compactMap { worktreeIndices[$0] }.sorted().map { worktrees[$0] }
+        let plan = WorktreePlan.make(copies.filter {
+            actions[$0.id] == .delete && !$0.measuringSize && !$0.checkingState
+                && $0.node.pinnedInventory != nil && $0.canSelectForCleanup
         }, actions: actions)
         cachedPlan = plan
         return plan
@@ -1704,7 +1958,7 @@ final class CleanupModel: ObservableObject {
                     : tx("Cala could not put the worktree back.", "Cala no pudo devolver el worktree a su carpeta original.")
                 if problem == nil {
                     self.trashedCopies.removeAll { $0.path == record.path }
-                    self.scanReplacement?.copies?.trashed.removeAll { $0.path == record.path }
+                    self.recoveredTrashPaths.insert(record.path)
                 }
             }
         }
@@ -1728,26 +1982,48 @@ final class CleanupModel: ObservableObject {
                                   approvedBrowserIDs: details.approvedBrowserIDs)
         isConfirming = true
         confirmation = details
-        if offers.contains(where: \.needsDependencyInventory), let context = scanContext {
+        let needsProjectCheck = offers.contains(where: \.needsDependencyInventory)
+        let needsWorktreeCheck = plan.deletions.contains { $0.node.cleanupClassification }
+        if needsWorktreeCheck || needsProjectCheck {
             let token = ModuleCancellation()
             preparation = token
             preparingConfirmation = true
+            let context = scanContext
             DispatchQueue.global(qos: .userInitiated).async {
-                var check = context
-                check.deferProjectInventory = false
-                check.isCancelled = { token.isCancelled }
-                let pinned = offers.map { row in
-                    row.needsDependencyInventory ? ProjectSpaceSource().prepareMeasured(row, check) : row
+                let valid = WorktreeGit.withCancellation({ token.isCancelled }) {
+                    plan.deletions.allSatisfy { row in
+                        !row.node.cleanupClassification || row.matchesDeletionInventory(isCancelled: { token.isCancelled })
+                    }
                 }
-                let exact = pinned.filter { $0.estimate?.kind == .exact }
-                let roots = exact.flatMap { row in
-                    row.measureRoots.map { DiskEstimate.Root(path: $0, excluding: row.measureExcluding) }
-                } + plan.deletions.map { DiskEstimate.Root(path: $0.id, excluding: []) }
-                let additive = exact.filter { $0.measureRoots.isEmpty }.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
-                let bytes = DiskEstimate.reclaimable(selection: roots, isCancelled: check.isCancelled) + additive
+                if !valid {
+                    DispatchQueue.main.async {
+                        guard self.preparation === token else { return }
+                        self.discardConfirmation()
+                        self.message = tx("A worktree changed. Scan again to check which files would be lost.",
+                                          "Cambió un worktree. Vuelve a analizar para comprobar qué archivos se perderían.")
+                    }
+                    return
+                }
+                var pinned = offers
+                var pinnedTotal = total
+                if needsProjectCheck, var check = context {
+                    check.deferProjectInventory = false
+                    check.isCancelled = { token.isCancelled }
+                    pinned = offers.map { row in
+                        row.needsDependencyInventory ? ProjectSpaceSource().prepareMeasured(row, check) : row
+                    }
+                    let exact = pinned.filter { $0.estimate?.kind == .exact }
+                    let roots = exact.flatMap { row in
+                        row.measureRoots.map { DiskEstimate.Root(path: $0, excluding: row.measureExcluding) }
+                    } + plan.deletions.map { DiskEstimate.Root(path: $0.id, excluding: []) }
+                    let additive = exact.filter { $0.measureRoots.isEmpty }.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
+                    let bytes = DiskEstimate.reclaimable(selection: roots, isCancelled: check.isCancelled) + additive
+                    pinnedTotal = CleanupSummary(freed: bytes, estimatedFreed: Self.estimates(pinned))
+                }
+                let checkedOffers = pinned, checkedTotal = pinnedTotal
                 DispatchQueue.main.async {
                     guard self.preparation === token else { return }
-                    guard zip(offers, pinned).allSatisfy({ original, checked in
+                    guard zip(offers, checkedOffers).allSatisfy({ original, checked in
                         guard checked.isSelectable, checked.operation != .none else { return false }
                         guard original.needsDependencyInventory else { return true }
                         guard checked.estimate?.kind == .exact, !checked.paths.isEmpty else { return false }
@@ -1759,10 +2035,9 @@ final class CleanupModel: ObservableObject {
                                           "Cambió una carpeta de proyecto. Vuelve a analizar antes de liberar espacio.")
                         return
                     }
-                    self.approvedRemoval = Removal(plan: plan, offers: pinned, context: context,
+                    self.approvedRemoval = Removal(plan: plan, offers: checkedOffers, context: context,
                                                    approvedBrowserIDs: details.approvedBrowserIDs)
-                    let pinnedTotal = CleanupSummary(freed: bytes, estimatedFreed: Self.estimates(pinned))
-                    self.confirmation = CleanupConfirmation(offers: pinned, worktrees: plan.deletions, total: pinnedTotal, apps: apps)
+                    self.confirmation = CleanupConfirmation(offers: checkedOffers, worktrees: plan.deletions, total: checkedTotal, apps: apps)
                     self.preparingConfirmation = false
                 }
             }
@@ -1790,7 +2065,7 @@ final class CleanupModel: ObservableObject {
     func performRemoval(
         freeBytes: @escaping () -> Int64? = CleanupModel.availableBytes,
         runWorktrees: @escaping (WorktreePlan) -> WorktreeRemoval.Outcome = {
-            WorktreeRemoval.run($0, usage: Cleanup.busyPaths(for:), finishedOnly: true)
+            WorktreeRemoval.run($0, usage: Cleanup.worktreeBusyPaths(for:), finishedOnly: true)
         },
         finished: (() -> Void)? = nil
     ) {
@@ -1845,11 +2120,13 @@ extension CleanupModel {
     var visibleSections: [CleanupNode] {
         if let cached = cachedSections[filter] { return cached }
         let result = sections.compactMap { section -> CleanupNode? in
-            if let visible = section.filtered(filter) { return visible }
+            if let visible = section.filtered(filter) { return visible.cachingAggregates() }
             guard showsScanProgress && scanning && progress.loading(section.id) else { return nil }
             return CleanupNode(id: section.id, title: section.title, kind: .section)
         }
         cachedSections[filter] = result
+        cachedVisibleIDs[filter] = Set(result.flatMap(\.items).map(\.id))
+        cachedCheckAll[filter] = result.flatMap(groupItems)
         return result
     }
 
@@ -1874,11 +2151,15 @@ extension CleanupModel {
             detail: tx("Browsers recreate these files as needed.", "Los navegadores vuelven a crear estos archivos."),
             children: browserGroups)
 
-        let projects = Dictionary(grouping: worktrees.filter(\.canSelectForCleanup), by: \.repoRoot)
+        let projects = Dictionary(grouping: worktrees, by: \.repoRoot)
+        let issues = worktreeProblems.map { problem in
+            CleanupNode(id: "worktree-problem:" + problem.repoRoot, title: problem.repoName,
+                        warning: CleanupWindowText.unverified, detail: problem.message, help: problem.repoRoot, diagnostic: true)
+        }
         let copies = CleanupNode(id: "worktrees", title: "Worktrees", kind: .section,
             detail: tx("Git saves a snapshot before deletion. Ignored files and files over the limits are lost.",
                        "Git guarda una copia antes de eliminar. Se pierden los archivos ignorados y los que superan los límites."),
-            children: projects.keys.sorted().compactMap { path in projects[path].map { worktreeProject(path, $0) } })
+            children: projects.keys.sorted().compactMap { path in projects[path].map { worktreeProject(path, $0) } } + issues)
 
         let histories = offers.filter { $0.conversationFilter != nil && CleanupItem.offer($0).visible(in: filter) }
         let current = histories.filter { $0.conversationFilter == conversationFilter }
@@ -1971,8 +2252,10 @@ extension CleanupModel {
                     date: row.lastActivity.map { CleanupWindowText.age($0) },
                     badge: row.node.omittedFiles.count > 0 && !row.isLocked && !row.isInUse && !row.isUnverified
                         ? tx("Large files", "Archivos grandes") : row.cleanupState,
-                    warning: row.warning, detail: row.snapshotWarning,
-                    help: row.id, item: .worktree(row))
+                    warning: row.warning,
+                    detail: row.node.cleanupClassification ? row.inspectionDetail : row.snapshotWarning ?? row.inspectionDetail,
+                    help: [row.id, row.inspectionDetail].compactMap { $0 }.joined(separator: "\n"),
+                    item: row.canSelectForCleanup ? .worktree(row) : nil, diagnostic: !row.canSelectForCleanup)
             }
         let safe = rows.filter { $0.preselectedForCleanup() }.count
         let reviewing = leaves.filter { $0.warning != nil }.count
@@ -2471,11 +2754,11 @@ private struct CleanupNodeView: View {
 
     private var sizeColumn: some View {
         let items = node.items
-        let pending = items.contains(where: \.pending)
+        let pending = node.hasPendingMeasurements ?? items.contains(where: \.pending)
         let isHeader = node.kind != .item || node.item == nil
         return HStack(spacing: 5) {
             if pending { ProgressView().controlSize(.mini).accessibilityLabel(CleanupWindowText.calculating) }
-            if let label = CleanupSizeLabel(items: items, isSelected: model.isSelected) {
+            if let label = model.sizeLabel(node) {
                 if isHeader, let selected = label.selected {
                     partialSize(selected, label: label)
                 } else {
@@ -2550,7 +2833,7 @@ struct CleanupView: View {
                 resultSheet(result)
             } else if model.preparingConfirmation {
                 VStack(spacing: 14) {
-                    ProgressView(tx("Verifying project folders…", "Verificando carpetas de proyectos…"))
+                    ProgressView(tx("Checking files before deletion…", "Revisando los archivos antes de eliminarlos…"))
                     Button(CleanupWindowText.cancel) {
                         model.discardConfirmation()
                         model.showRemoval = false
@@ -2599,7 +2882,7 @@ struct CleanupView: View {
                 .padding(.top, 3)
             }
             if model.showsScanProgress {
-                CleanupProgressView(progress: model.progress)
+                CleanupProgressView(observation: model.scanProgress)
             }
             if let disk = model.disk { diskStatus(disk, summary: summary) }
             if let line = summary.estimateLine { hint(line) }

@@ -30,12 +30,13 @@ enum ProjectDiscovery {
         var isLocal: (URL) -> Bool = CleanupDiscoveryPaths.isLocal
         var read: (URL, Int) -> Data? = readPrefix
         var parallelGit = false
+        var cacheRollouts = false
 
         static var live: Self {
             .init(gitAvailable: WorktreeGit.available, git: { arguments, directory in
-                let result = WorktreeGit.run(arguments, cwd: directory, timeout: 10)
+                let result = WorktreeGit.readText(arguments, cwd: directory, timeout: 10)
                 return result.status == 0 ? result.out : nil
-            }, parallelGit: true)
+            }, parallelGit: true, cacheRollouts: true)
         }
     }
 
@@ -48,59 +49,120 @@ enum ProjectDiscovery {
     private static let metadataLimit = 40_000_000
     private static let transcriptPrefix = 65_536
 
-    /// Resolves candidates to real local main checkouts, sorted by latest known activity.
-    static func discover(_ i: Inputs, isCancelled: () -> Bool) -> [DiscoveredProject] {
-        guard !isCancelled() else { return [] }
-        return discover(i, services: .live, isCancelled: isCancelled)
+    private struct RolloutVersion: Codable, Equatable {
+        let size: Int64
+        let seconds: Int
+        let nanoseconds: Int
+
+        init(_ info: stat) {
+            size = info.st_size
+            seconds = info.st_mtimespec.tv_sec
+            nanoseconds = info.st_mtimespec.tv_nsec
+        }
+
+        var date: Date { Date(timeIntervalSince1970: Double(seconds) + Double(nanoseconds) / 1e9) }
     }
 
-    static func discover(_ i: Inputs, services: Services, isCancelled: () -> Bool) -> [DiscoveredProject] {
-        guard services.gitAvailable, !isCancelled() else { return [] }
+    private struct RolloutRecord: Codable {
+        let version: RolloutVersion
+        let cwd: String?
+    }
+
+    private static let rolloutLock = NSLock()
+    private static var rolloutCache: [String: RolloutRecord] = [:]
+    private static var loadedRolloutCaches = Set<URL>()
+
+    private static func loadRolloutCache(_ url: URL) {
+        rolloutLock.withLock {
+            guard loadedRolloutCaches.insert(url).inserted,
+                  let data = try? Data(contentsOf: url),
+                  let saved = try? JSONDecoder().decode([String: RolloutRecord].self, from: data) else { return }
+            rolloutCache.merge(saved) { current, _ in current }
+        }
+    }
+
+    private static func saveRolloutCache(_ url: URL, codex: String) {
+        let scoped = rolloutLock.withLock { rolloutCache.filter { $0.key.hasPrefix(codex + "/") } }
+        guard let data = try? JSONEncoder().encode(scoped) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// Resolves candidates to real local main checkouts, sorted by latest known activity.
+    static func discover(_ i: Inputs, isCancelled: @escaping () -> Bool, rolloutCacheURL: URL? = nil,
+                         onConfigured: ([DiscoveredProject]) -> Void = { _ in }) -> [DiscoveredProject] {
+        discover(i, services: .live, isCancelled: isCancelled, rolloutCacheURL: rolloutCacheURL, onConfigured: onConfigured)
+    }
+
+    static func discover(_ i: Inputs, services: Services, isCancelled: @escaping () -> Bool,
+                         rolloutCacheURL: URL? = nil, onConfigured: ([DiscoveredProject]) -> Void = { _ in }) -> [DiscoveredProject] {
+        guard services.gitAvailable, !isCancelled() else { onConfigured([]); return [] }
         let paths = CleanupDiscoveryPaths(home: i.home, isLocal: services.isLocal)
         let claude = paths.expandingHome(i.claudeDir)
-        let codex = paths.expandingHome(i.codexHome)
-        var candidates: [Candidate] = []
-
-        if let claude {
-            let directory = URL(fileURLWithPath: claude, isDirectory: true)
-            let configLocations = [directory.deletingLastPathComponent(), directory]
-            for location in configLocations {
-                if let (_, json) = readJSON(location.appendingPathComponent(".claude.json"), paths: paths, services: services),
-                   let projects = json as? [String: Any], let entries = projects["projects"] as? [String: Any] {
-                    candidates += entries.keys.map { Candidate(path: $0, origin: .claudeConfig) }
-                }
-            }
-            candidates += claudeHistory(claude + "/projects", paths: paths, services: services, isCancelled: isCancelled)
-        }
-
-        if !isCancelled(), let codex, let directory = paths.permittedPath(codex) {
-            if let url = metadataFile(URL(fileURLWithPath: directory + "/config.toml"), paths: paths),
-               let data = services.read(url, metadataLimit), data.count < metadataLimit,
-               let toml = String(data: data, encoding: .utf8) {
-                candidates += codexConfigPaths(toml).map { Candidate(path: $0, origin: .codexConfig) }
-            }
-            for folder in ["sessions", "archived_sessions"] {
-                candidates += codexHistory(directory + "/" + folder, paths: paths, services: services, isCancelled: isCancelled)
-            }
-        }
-
-        candidates += editorCandidates(paths: paths, services: services, isCancelled: isCancelled)
-        candidates += jetBrainsCandidates(paths: paths, services: services, isCancelled: isCancelled)
+        let codex = paths.expandingHome(i.codexHome).flatMap { paths.permittedPath($0) }
+        var configured: [Candidate] = []
 
         for (origin, roots) in [(ProjectOrigin.servers, i.serverPaths), (.diskFolders, i.diskFolders), (.userFolders, i.userFolders)] {
             for root in roots {
-                guard !isCancelled() else { return [] }
+                guard !isCancelled() else { onConfigured([]); return [] }
                 guard let expanded = paths.expandingHome(root), let directory = paths.directory(expanded, allowSymlinks: true) else {
                     continue
                 }
-                candidates += ProjectsCore.configuredCloneCandidates([directory.path]).map { Candidate(path: $0, origin: origin) }
+                configured += ProjectsCore.configuredCloneCandidates([directory.path]).map { Candidate(path: $0, origin: origin) }
             }
         }
-        return resolve(candidates, paths: paths, services: services, isCancelled: isCancelled)
+
+        if let claude {
+            let directory = URL(fileURLWithPath: claude, isDirectory: true)
+            for location in [directory.deletingLastPathComponent(), directory] {
+                if let (_, json) = readJSON(location.appendingPathComponent(".claude.json"), paths: paths, services: services),
+                   let projects = json as? [String: Any], let entries = projects["projects"] as? [String: Any] {
+                    configured += entries.keys.map { Candidate(path: $0, origin: .claudeConfig) }
+                }
+            }
+        }
+        if let codex, let url = metadataFile(URL(fileURLWithPath: codex + "/config.toml"), paths: paths),
+           let data = services.read(url, metadataLimit), data.count < metadataLimit,
+           let toml = String(data: data, encoding: .utf8) {
+            configured += codexConfigPaths(toml).map { Candidate(path: $0, origin: .codexConfig) }
+        }
+
+        var resolvedPaths: [String: String] = [:]
+        let explicit = CleanupTiming.measure("configured projects") {
+            resolve(configured, paths: paths, services: services, resolvedPaths: &resolvedPaths, isCancelled: isCancelled)
+        }
+        onConfigured(explicit)
+        var history: [Candidate] = []
+        if let claude {
+            history += claudeHistory(claude + "/projects", paths: paths, services: services, isCancelled: isCancelled)
+        }
+        if let codex {
+            if let rolloutCacheURL, !isCancelled() { loadRolloutCache(rolloutCacheURL) }
+            history += CleanupTiming.measure("Codex rollout discovery") {
+                ["sessions", "archived_sessions"].flatMap {
+                    codexHistory(codex + "/" + $0, paths: paths, services: services, isCancelled: isCancelled)
+                }
+            }
+            if let rolloutCacheURL, !isCancelled() { saveRolloutCache(rolloutCacheURL, codex: codex) }
+        }
+        history += editorCandidates(paths: paths, services: services, isCancelled: isCancelled)
+        history += jetBrainsCandidates(paths: paths, services: services, isCancelled: isCancelled)
+        let discovered = resolve(history, paths: paths, services: services, resolvedPaths: &resolvedPaths, isCancelled: isCancelled)
+        guard !isCancelled() else { return [] }
+        var merged = Dictionary(uniqueKeysWithValues: explicit.map { ($0.repoRoot, $0) })
+        for var project in discovered {
+            if let old = merged[project.repoRoot] {
+                project.origins.formUnion(old.origins)
+                project.lastOpened = [old.lastOpened, project.lastOpened].compactMap { $0 }.max()
+            }
+            merged[project.repoRoot] = project
+        }
+        return merged.values.sorted(by: mostRecentFirst)
     }
 
     private static func resolve(_ candidates: [Candidate], paths: CleanupDiscoveryPaths, services: Services,
-                                isCancelled: () -> Bool) -> [DiscoveredProject] {
+                                resolvedPaths: inout [String: String],
+                                isCancelled: @escaping () -> Bool) -> [DiscoveredProject] {
         var byPath: [String: DiscoveredProject] = [:]
         for candidate in candidates {
             guard !isCancelled() else { return [] }
@@ -115,7 +177,7 @@ enum ProjectDiscovery {
         }
 
         let order = byPath.values.sorted(by: mostRecentFirst)
-        let checkouts = lookup(order.map(\.repoRoot), parallel: services.parallelGit, isCancelled: isCancelled) { candidate in
+        let checkouts = lookup(order.map(\.repoRoot).filter { resolvedPaths[$0] == nil }, parallel: services.parallelGit, isCancelled: isCancelled) { candidate in
             guard let top = services.git(["rev-parse", "--show-toplevel"], candidate) else { return nil }
             return paths.directory(removingFinalNewline(top), allowSymlinks: true)?.path
         }
@@ -124,10 +186,11 @@ enum ProjectDiscovery {
                   let main = mainCheckout(list) else { return nil }
             return paths.directory(main, allowSymlinks: true)?.path
         }
+        for (candidate, checkout) in checkouts { resolvedPaths[candidate] = mainByCheckout[checkout] }
         var projects: [String: DiscoveredProject] = [:]
         for candidate in order {
             guard !isCancelled() else { return [] }
-            guard let checkout = checkouts[candidate.repoRoot], let main = mainByCheckout[checkout] else { continue }
+            guard let main = resolvedPaths[candidate.repoRoot] else { continue }
             if var existing = projects[main] {
                 existing.origins.formUnion(candidate.origins)
                 if let date = candidate.lastOpened, existing.lastOpened.map({ $0 < date }) ?? true {
@@ -141,7 +204,7 @@ enum ProjectDiscovery {
         return isCancelled() ? [] : projects.values.sorted(by: mostRecentFirst)
     }
 
-    private static func lookup(_ keys: [String], parallel: Bool, isCancelled: () -> Bool,
+    private static func lookup(_ keys: [String], parallel: Bool, isCancelled: @escaping () -> Bool,
                                read: (String) -> String?) -> [String: String] {
         let workers = min(keys.count, parallel ? CleanupLimits.progressiveWorkers : 1)
         guard workers > 0 else { return [:] }
@@ -151,7 +214,9 @@ enum ProjectDiscovery {
             for index in stride(from: worker, to: keys.count, by: workers) {
                 guard !isCancelled() else { return }
                 let key = keys[index]
-                if let result = read(key) { lock.withLock { results[key] = result } }
+                if let result = WorktreeGit.withCancellation(isCancelled, { read(key) }) {
+                    lock.withLock { results[key] = result }
+                }
             }
         }
         return results
@@ -220,6 +285,11 @@ enum ProjectDiscovery {
                   file.path.hasSuffix(".jsonl") || file.path.hasSuffix(".jsonl.zst") else { continue }
             rollouts.append(file.path)
         }
+        if services.cacheRollouts {
+            let prefix = directory.path + "/"
+            let live = Set(rollouts)
+            rolloutLock.withLock { rolloutCache = rolloutCache.filter { !$0.key.hasPrefix(prefix) || live.contains($0.key) } }
+        }
         guard !rollouts.isEmpty else { return [] }
         let workers = min(rollouts.count, services.parallelGit ? CleanupLimits.progressiveWorkers : 1)
         let lock = NSLock()
@@ -227,9 +297,26 @@ enum ProjectDiscovery {
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
             for index in stride(from: worker, to: rollouts.count, by: workers) {
                 guard !isCancelled() else { return }
-                guard let dated = paths.datedFile(rollouts[index]),
-                      let cwd = transcriptCWD(dated.url, claude: false, services: services), cwd.hasPrefix("/") else { continue }
-                lock.withLock { newest[cwd] = max(newest[cwd] ?? .distantPast, dated.date) }
+                let path = rollouts[index]
+                var info = stat()
+                guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+                let version = RolloutVersion(info)
+                let cached = services.cacheRollouts ? rolloutLock.withLock { rolloutCache[path] } : nil
+                let cwd: String?
+                if let cached, cached.version == version {
+                    cwd = cached.cwd
+                } else {
+                    guard let file = paths.regularFile(path),
+                          let data = CleanupTiming.measure("Codex rollout cwd read", { services.read(file, transcriptPrefix) })
+                    else { continue }
+                    cwd = codexCWD(data)
+                    if services.cacheRollouts {
+                        rolloutLock.withLock { rolloutCache[path] = .init(version: version, cwd: cwd) }
+                    }
+                }
+                if let cwd, cwd.hasPrefix("/") {
+                    lock.withLock { newest[cwd] = max(newest[cwd] ?? .distantPast, version.date) }
+                }
             }
         }
         return isCancelled() ? [] : newest.map { Candidate(path: $0.key, origin: .codexHistory, date: $0.value) }
@@ -242,12 +329,16 @@ enum ProjectDiscovery {
                 if let record = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
                    let cwd = record["cwd"] as? String, cwd.hasPrefix("/") { return cwd }
             }
-        } else if let record = (try? JSONSerialization.jsonObject(with: data[..<(data.firstIndex(of: 10) ?? data.endIndex)])) as? [String: Any],
-                  record["type"] as? String == "session_meta",
-                  let payload = record["payload"] as? [String: Any] {
-            return payload["cwd"] as? String
+        } else {
+            return codexCWD(data)
         }
         return nil
+    }
+
+    private static func codexCWD(_ data: Data) -> String? {
+        guard let record = (try? JSONSerialization.jsonObject(with: data[..<(data.firstIndex(of: 10) ?? data.endIndex)])) as? [String: Any],
+              record["type"] as? String == "session_meta", let payload = record["payload"] as? [String: Any] else { return nil }
+        return payload["cwd"] as? String
     }
 
     /// The folder name loses separators and punctuation. Accept it only if one existing directory matches.

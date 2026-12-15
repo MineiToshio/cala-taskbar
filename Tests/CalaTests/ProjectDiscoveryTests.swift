@@ -266,6 +266,40 @@ final class ProjectDiscoveryTests: XCTestCase {
         XCTAssertTrue(gitCalls.isEmpty)
     }
 
+    func testConfiguredProjectsArriveBeforeHistoryAndRolloutCacheTracksChanges() throws {
+        let configured = try repo("configured"), first = try repo("first"), next = try repo("next")
+        try fixture.write(Data("[projects.\"\(configured)\"]\ntrust_level = \"trusted\"\n".utf8),
+                          at: ".codex/config.toml")
+        let rollout = ".codex/sessions/rollout-cache-test.jsonl"
+        func writeRollout(_ path: String) throws {
+            try fixture.json(["type": "session_meta", "payload": ["cwd": path]], at: rollout)
+        }
+        var reads = 0
+        var delivered = false
+        func scan() -> [DiscoveredProject] {
+            delivered = false
+            return discover(cacheRollouts: true, onConfigured: {
+                XCTAssertEqual($0.map(\.repoRoot), [configured])
+                delivered = true
+            }, read: { url, _ in
+                if url.lastPathComponent.hasPrefix("rollout-") {
+                    XCTAssertTrue(delivered)
+                    reads += 1
+                }
+                return try? Data(contentsOf: url)
+            })
+        }
+        try writeRollout(first)
+        XCTAssertEqual(Set(scan().map(\.repoRoot)), [configured, first])
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(Set(scan().map(\.repoRoot)), [configured, first])
+        XCTAssertEqual(reads, 1)
+        try writeRollout(next)
+        try fixture.date(rollout, fixture.now)
+        XCTAssertEqual(Set(scan().map(\.repoRoot)), [configured, next])
+        XCTAssertEqual(reads, 2)
+    }
+
     private func repo(_ path: String, main: String? = nil) throws -> String {
         let checkout = try fixture.directory(path)
         checkouts[checkout] = main ?? checkout
@@ -277,6 +311,7 @@ final class ProjectDiscoveryTests: XCTestCase {
     }
 
     private func discover(gitAvailable: Bool = true, isLocal: @escaping (URL) -> Bool = { _ in true },
+                          cacheRollouts: Bool = false, onConfigured: ([DiscoveredProject]) -> Void = { _ in },
                           read: ((URL, Int) -> Data?)? = nil) -> [DiscoveredProject] {
         var services = ProjectDiscovery.Services(gitAvailable: gitAvailable, git: { arguments, path in
             self.gitCalls.append(path)
@@ -291,7 +326,8 @@ final class ProjectDiscoveryTests: XCTestCase {
             return "worktree \(main)\0HEAD hash\0branch refs/heads/main\0\0"
         }, isLocal: isLocal)
         if let read { services.read = read }
-        return ProjectDiscovery.discover(inputs, services: services, isCancelled: { false })
+        services.cacheRollouts = cacheRollouts
+        return ProjectDiscovery.discover(inputs, services: services, isCancelled: { false }, onConfigured: onConfigured)
     }
 }
 

@@ -33,15 +33,26 @@ enum DiskEstimate {
     }
 
     static func reclaimable(selection: [Root], isCancelled: () -> Bool) -> Int64 {
+        measure(selection: selection, isCancelled: isCancelled)?.bytes ?? 0
+    }
+
+    static func reclaimableIfComplete(roots: [String], excluding: [String], isCancelled: () -> Bool) -> Int64? {
+        let selection = roots.map { Root(path: $0, excluding: excluding) }
+        guard let result = measure(selection: selection, isCancelled: isCancelled), result.complete else { return nil }
+        return result.bytes
+    }
+
+    private static func measure(selection: [Root], isCancelled: () -> Bool) -> (bytes: Int64, complete: Bool)? {
         var walker = Walker()
         for root in selection {
             let excluded = Set(root.excluding.map(pathKey))
-            guard !isCancelled() else { return 0 }
+            guard !isCancelled() else { return nil }
             let key = pathKey(root.path)
             guard !excluded.contains(where: { $0 == "/" || key == $0 || key.hasPrefix($0 + "/") }) else { continue }
-            guard walker.walk(root.path, excluding: excluded, isCancelled: isCancelled) else { return 0 }
+            guard walker.walk(root.path, excluding: excluded, isCancelled: isCancelled) else { return nil }
         }
-        return walker.finish(isCancelled: isCancelled)
+        let total = walker.finish(isCancelled: isCancelled)
+        return isCancelled() ? nil : (total, walker.complete)
     }
 
     private static func pathKey(_ path: String) -> String {
@@ -136,15 +147,20 @@ enum DiskEstimate {
         var links: [InodeKey: LinkTally] = [:]
         var clones = CloneFamilies()
         var total: Int64 = 0
+        var complete = true
 
         mutating func walk(_ root: String, excluding: Set<String>, isCancelled: () -> Bool) -> Bool {
-            guard let cRoot = strdup(root) else { return true }
+            guard let cRoot = strdup(root) else { complete = false; return true }
             defer { free(cRoot) }
             var argv: [UnsafeMutablePointer<CChar>?] = [cRoot, nil]
-            guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return true }
+            guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { complete = false; return true }
             defer { fts_close(fts) }
-            while let entry = fts_read(fts) {
-                guard !isCancelled() else { return false }
+            while !isCancelled() {
+                errno = 0
+                guard let entry = fts_read(fts) else {
+                    if errno != 0 { complete = false }
+                    return true
+                }
                 let info = Int32(entry.pointee.fts_info)
                 if !excluding.isEmpty, excluding.contains(DiskEstimate.pathKey(String(cString: entry.pointee.fts_path))) {
                     if info == FTS_D { fts_set(fts, entry, FTS_SKIP) }
@@ -153,8 +169,10 @@ enum DiskEstimate {
                 switch info {
                 case FTS_SL, FTS_SLNONE:
                     continue
-                case FTS_DP, FTS_DNR, FTS_ERR, FTS_NS, FTS_NSOK, FTS_DC:
-                    // Post-order visit, unreadable, or cycle: nothing (more) to count.
+                case FTS_DP:
+                    continue
+                case FTS_DNR, FTS_ERR, FTS_NS, FTS_NSOK, FTS_DC:
+                    complete = false
                     if info == FTS_DNR, let st = entry.pointee.fts_statp?.pointee {
                         countOther(st)
                     }
@@ -162,7 +180,7 @@ enum DiskEstimate {
                 default:
                     break
                 }
-                guard let st = entry.pointee.fts_statp?.pointee else { continue }
+                guard let st = entry.pointee.fts_statp?.pointee else { complete = false; continue }
                 if (st.st_mode & S_IFMT) == S_IFREG {
                     let path = String(cString: entry.pointee.fts_path)
                     countRegular(st, path: path)
@@ -170,7 +188,7 @@ enum DiskEstimate {
                     countOther(st)
                 }
             }
-            return true
+            return false
         }
 
         private mutating func countOther(_ st: stat) {

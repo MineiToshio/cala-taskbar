@@ -380,6 +380,7 @@ final class CleanupEngine {
             cache.invalidate()
             performLock.unlock()
         }
+        var refreshedProjects: [DiscoveredProject]?
         return rows.enumerated().sorted {
             let left = Self.executionOrder($0.element)
             let right = Self.executionOrder($1.element)
@@ -408,6 +409,11 @@ final class CleanupEngine {
                 return skipped(tx("The Xcode archives were kept.", "Se conservaron los archivos de Xcode."))
             }
             var context = self.context(for: row, in: ctx)
+            if row.source == .projects {
+                if refreshedProjects == nil { refreshedProjects = ctx.refreshProjects() }
+                let projects = refreshedProjects ?? []
+                context.refreshProjects = { projects }
+            }
             context.deferChecks = false
             var browserOpened = false
             if row.source == .browsers, let browsers {

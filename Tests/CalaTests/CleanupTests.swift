@@ -514,9 +514,10 @@ final class CleanupTests: XCTestCase {
         let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [])
         let node = try XCTUnwrap(WTCases.find(scan, wt))
         let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: scan.mainBranch, node: node)
-        XCTAssertTrue(copy.finishedForCleanup)
+        XCTAssertTrue(copy.canSelectForCleanup)
         XCTAssertFalse(copy.preselectedForCleanup(now: .distantFuture))
-        XCTAssertEqual(copy.cleanupState, "Sin integrar en main")
+        XCTAssertEqual(copy.node.verificationIssue?.step, .base)
+        XCTAssertTrue(try XCTUnwrap(copy.verificationReason).contains("no se encontró la rama principal"))
     }
 
     func testRepoErrorBecomesItsOwnRowAndCoreMessagesAreTranslated() {
@@ -952,7 +953,7 @@ final class CleanupTests: XCTestCase {
             let scan = CleanupModel.scanRepos(context, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
                                                logURL: tempLog(sb), readOnly: true)
             let row = try XCTUnwrap(scan.rows.first)
-            XCTAssertEqual(row.warning, kind == "locked" ? "Bloqueado: manual" : kind == "busy" ? "En uso ahora" : "No se pudo verificar")
+            XCTAssertEqual(row.warning, kind == "locked" ? "Bloqueado: manual" : kind == "busy" ? "En uso ahora" : "Cambios sin guardar")
             let model = CleanupModel()
             model.worktrees = [row]
             model.restoreChoices()
@@ -1232,16 +1233,17 @@ final class CleanupTests: XCTestCase {
         var published = Set<String>()
         var batches = 0
         let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
-                                          logURL: tempLog(sb), readOnly: true, onRows: { _, rows in
-            let ids = Set(rows.map(\.id))
-            XCTAssertTrue(published.isSubset(of: ids))
-            XCTAssertTrue(rows.allSatisfy { !$0.checkingState && $0.canSelectForCleanup })
-            XCTAssertTrue(rows.filter { $0.id == paths[1] }.allSatisfy(\.isInUse))
-            XCTAssertTrue(rows.filter { $0.id == paths[2] }.allSatisfy { $0.warning != nil })
-            published = ids
+                                          logURL: tempLog(sb), readOnly: true, onRow: { row in
+            if published.insert(row.id).inserted {
+                XCTAssertTrue(row.checkingState && row.measuringSize)
+                XCTAssertNil(row.node.pinnedInventory)
+            }
+            XCTAssertTrue(row.canSelectForCleanup)
+            if row.id == paths[1] { XCTAssertTrue(row.isInUse) }
+            if row.id == paths[2] { XCTAssertNotNil(row.warning) }
             batches += 1
         })
-        XCTAssertEqual(batches, paths.count * 2)
+        XCTAssertEqual(batches, paths.count * 3)
         XCTAssertEqual(published, Set(paths))
         XCTAssertEqual(published, Set(scan.rows.map(\.id)))
         let model = CleanupModel()
@@ -1370,10 +1372,9 @@ final class CleanupTests: XCTestCase {
                                  now: base.now, isCancelled: { false }, sameVolumeAsHome: { _ in true })
         var sawFinal = false
         let result = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
-                                           logURL: tempLog(sb), readOnly: true, onRows: { repo, rows in
-            XCTAssertEqual(repo, sb.repo)
-            XCTAssertTrue(rows.allSatisfy { $0.repoRoot == repo })
-            sawFinal = sawFinal || rows.contains { !$0.checkingState && $0.finishedForCleanup }
+                                           logURL: tempLog(sb), readOnly: true, onRow: { row in
+            XCTAssertEqual(row.repoRoot, sb.repo)
+            sawFinal = sawFinal || (!row.checkingState && row.finishedForCleanup)
         })
         XCTAssertTrue(sawFinal)
         XCTAssertEqual(result.rows.map(\.id), [path])
@@ -1478,8 +1479,8 @@ final class CleanupTests: XCTestCase {
         let engine = CleanupEngine(sources: [WorktreeMeasurementSource()])
         let log = URL(fileURLWithPath: sb.base + "/progressive-trash.json")
         var measuring: WorktreeRow?
-        let result = CleanupModel.scanRepos(ctx, engine: engine, logURL: log, readOnly: true, onRows: { _, rows in
-            measuring = rows.first(where: \.measuringSize) ?? measuring
+        let result = CleanupModel.scanRepos(ctx, engine: engine, logURL: log, readOnly: true, onRow: { row in
+            if row.measuringSize && !row.checkingState { measuring = row }
         })
         let model = CleanupModel()
         model.filter = .all
@@ -1570,11 +1571,9 @@ final class CleanupTests: XCTestCase {
         let file = try fixture.file("in use/á")
         let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
         defer { try? handle.close() }
-        XCTAssertFalse(Cleanup.worktreeRootInUse(busy), "An open descendant still requires the recursive probe")
         XCTAssertEqual(Cleanup.busyPaths(for: busy), [busy])
         let root = open(idle, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         XCTAssertGreaterThanOrEqual(root, 0)
-        XCTAssertTrue(Cleanup.worktreeRootInUse(idle))
         if root >= 0 { close(root) }
         XCTAssertEqual(Cleanup.busyPaths(for: file), [file])
         XCTAssertNil(Cleanup.busyPaths(for: fixture.home + "/missing"))
@@ -1641,9 +1640,9 @@ final class CleanupTests: XCTestCase {
             calls += 1
             return calls == 1 ? [] : [wtReal(two) + "/.build/debug/app.o"]   // a program opened it meanwhile
         })
-        // Initial check, before snapshot and before publication for the first copy.
+        // Initial check, before snapshot, before publication, and after publication for the first copy.
         // The second copy is already busy at its initial check.
-        XCTAssertEqual(calls, 4)
+        XCTAssertEqual(calls, 5)
         XCTAssertEqual(outcome.removed, [rows[0].id])
         XCTAssertEqual(outcome.problems.count, 1, "\(outcome.problems)")
         XCTAssertTrue(wtExists(two + "/.build/debug/app.o"), "the copy in use is untouched")

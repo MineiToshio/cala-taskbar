@@ -40,9 +40,9 @@ final class CleanupTimingTests: XCTestCase {
             }
             let copies = CleanupModel.scanRepos(context, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
                                                 logURL: support.appendingPathComponent("trashed-worktrees.json"),
-                                                readOnly: true, onRows: { _, rows in
+                                                readOnly: true, liveProcesses: true, onRow: { row in
                 lock.withLock {
-                    for row in rows where first[row.id] == nil {
+                    if first[row.id] == nil {
                         first[row.id] = first.count
                         log("First #\(first[row.id]!) \(describe(row))")
                     }

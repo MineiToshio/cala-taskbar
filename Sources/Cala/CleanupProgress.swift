@@ -88,8 +88,13 @@ struct CleanupScanProgress {
     }
 }
 
+final class CleanupProgressObservation: ObservableObject {
+    @Published var value = CleanupScanProgress()
+}
+
 struct CleanupProgressView: View {
-    let progress: CleanupScanProgress
+    @ObservedObject var observation: CleanupProgressObservation
+    private var progress: CleanupScanProgress { observation.value }
     var body: some View {
         ProgressView(value: progress.fraction) {
             HStack {

@@ -17,7 +17,7 @@ extension WorktreeCleanupCore {
         guard !overlapsArchives(root) else { result.error = tx("Xcode archives", "Archivos de Xcode"); return result }
         do {
             func read(_ args: [String]) throws -> String {
-                let r = WorktreeGit.runData(args, cwd: root)
+                let r = WorktreeGit.readData(args, cwd: root)
                 guard r.status == 0, readWarning(r.err) == nil, let value = String(data: r.out, encoding: .utf8) else {
                     throw WorktreeCleanupError(message: tx("Could not check the main checkout.", "No se pudo revisar la copia principal."))
                 }

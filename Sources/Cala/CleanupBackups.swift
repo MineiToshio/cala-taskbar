@@ -75,10 +75,10 @@ enum CleanupBackups {
         for (tag, type) in [("-work", CalaBackup.Kind.work), ("-changes", .legacyChanges), ("-reflog", .reflog)] where name.hasSuffix(tag) {
             if type == .legacyChanges {
                 // stash create writes W(H,I), with an index commit I whose only parent is H.
-                let w = WorktreeGit.run(["show", "-s", "--format=%P", sha], cwd: repo)
+                let w = WorktreeGit.readText(["show", "-s", "--format=%P", sha], cwd: repo)
                 let parents = w.out.split(whereSeparator: \.isWhitespace)
                 guard w.status == 0, parents.count == 2 else { break }
-                let index = WorktreeGit.run(["show", "-s", "--format=%P%n%s", String(parents[1])], cwd: repo)
+                let index = WorktreeGit.readText(["show", "-s", "--format=%P%n%s", String(parents[1])], cwd: repo)
                 guard index.status == 0, index.out.hasPrefix(String(parents[0]) + "\nindex on ") else { break }
             }
             name = String(name.dropLast(tag.count))
@@ -92,7 +92,7 @@ enum CleanupBackups {
     /// Git creates the branch atomically. Only a name collision retries with the next suffix.
     static func restoreAsBranch(_ b: CalaBackup) -> Result<String, WorktreeCleanupError> {
         guard let (name, kind) = parseRef(b.ref, sha: b.sha, repo: b.repoRoot) else { return .failure(.init(message: tx("Invalid backup reference.", "Referencia de copia inválida."))) }
-        let current = WorktreeGit.run(["show-ref", "--verify", "--hash", b.ref], cwd: b.repoRoot)
+        let current = WorktreeGit.readText(["show-ref", "--verify", "--hash", b.ref], cwd: b.repoRoot)
         guard current.status == 0, current.out == b.sha + "\n" else {
             return .failure(.init(message: tx("The saved copy changed. Scan again.", "La copia guardada cambió. Vuelve a analizar.")))
         }
@@ -109,7 +109,7 @@ enum CleanupBackups {
             let branch = number == 1 ? base : base + "-\(number)"
             let r = WorktreeGit.run(["branch", "--no-track", "--", branch, commit], cwd: b.repoRoot)
             if r.status == 0 { return .success(branch) }
-            guard WorktreeGit.run(["show-ref", "--verify", "--quiet", "refs/heads/" + branch], cwd: b.repoRoot).status == 0 else {
+            guard WorktreeGit.readText(["show-ref", "--verify", "--quiet", "refs/heads/" + branch], cwd: b.repoRoot).status == 0 else {
                 return .failure(.init(message: tx("Could not create the branch.", "No se pudo crear la rama.")))
             }
             number += 1
@@ -137,7 +137,7 @@ enum CleanupBackups {
             }
             // Resolve the backlink while the checkout is private. Updating only the known admin file
             // after publication avoids reopening (or writing into) a replacement at the chosen path.
-            let admin = WorktreeGit.run(["rev-parse", "--absolute-git-dir"], cwd: checkout)
+            let admin = WorktreeGit.readText(["rev-parse", "--absolute-git-dir"], cwd: checkout)
             guard admin.status == 0, admin.out.hasPrefix("/"), admin.out.hasSuffix("\n") else {
                 return .failure(.init(message: tx("The copy was kept at \(checkout).", "Se conservó la copia en \(checkout).")))
             }

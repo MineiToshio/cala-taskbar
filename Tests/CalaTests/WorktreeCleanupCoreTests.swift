@@ -868,7 +868,8 @@ extension WTCases {
         try sb.addWorktree(wt, branch: "feature", from: "develop")
         let result = scan(sb)
         guard let node = find(result, wt) else { expect(false, "missing"); return }
-        expect(!node.inMain && node.verdict == .clean, "no main branch: clean, never merged, \(describe(node))")
+        expect(!node.inMain && node.changes.isEmpty, "no main branch: clean files, never merged, \(describe(node))")
+        expect(node.verificationIssue?.step == .base, "the missing base requires review, \(describe(node))")
         expect(result.mainBranch != "develop", "the current branch is not taken for main, got \(result.mainBranch)")
     }
 }
