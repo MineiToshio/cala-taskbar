@@ -95,6 +95,55 @@ final class CleanupPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testScanIssuesOnlyAppearInAllWhenThereAreProblems() throws {
+        try inSpanish {
+            let model = CleanupModel()
+            XCTAssertTrue(model.progress.loading("programming"))
+            XCTAssertFalse(model.progress.loading("scan-issues"))
+            model.filter = .all
+            XCTAssertTrue(model.visibleSections.isEmpty)
+
+            let problem = WorktreeRepoProblem(repoRoot: "/fixture/acme-web", message: "Git no responde.")
+            model.applyWorktreeClassification([], [problem])
+            model.filter = .safe
+            XCTAssertTrue(model.visibleSections.isEmpty)
+
+            model.filter = .all
+            let section = try XCTUnwrap(model.visibleSections.first)
+            XCTAssertEqual(model.visibleSections.map(\.id), ["scan-issues"])
+            XCTAssertEqual(section.inlineDetail,
+                           "Cala no pudo revisar estos proyectos, así que no ofrece sus worktrees. Aquí no se borra nada.")
+            let row = try XCTUnwrap(section.children.first)
+            XCTAssertEqual(row.title, "acme-web")
+            XCTAssertEqual(row.rowStatus?.label, problem.message)
+            XCTAssertEqual(row.facts.compactMap(\.detail), [problem.message])
+            XCTAssertTrue(row.items.isEmpty)
+
+            model.applyWorktreeClassification([], [])
+            XCTAssertTrue(model.visibleSections.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testWorktreeDetailsUseFullTitleAndKnownRebuildSize() throws {
+        try inSpanish {
+            var row = try worktree("acme-web", "feat/payments", bytes: 2_000_000_000)
+            row.node.regenerable = [
+                .init(path: row.id + "/node_modules", kind: "node_modules", verifiedLock: true)
+            ]
+            row.node.ignoredPaths = [Data("node_modules/index.js".utf8)]
+            XCTAssertTrue(row.cleanupFacts(fullLosses: true).contains { $0.detail == "Se regenera: node_modules" })
+            row.node.regenerable[0].previewAllocatedBytes = 1_600_000_000
+            let model = CleanupModel()
+            model.filter = .all
+            model.worktrees = [row, try worktree("acme-web", "main-fix", bytes: 100)]
+            let node = try XCTUnwrap(model.visibleSections.flatMap(descendants).first { $0.id == row.id })
+            XCTAssertEqual(node.displayTitle, "acme-web › feat/payments")
+            XCTAssertTrue(row.cleanupFacts(fullLosses: true).contains { $0.detail == "Se regenera: node_modules · 1,6 GB" })
+        }
+    }
+
+    @MainActor
     func testDirectionARowStructureShowsOneStatusAndNoRepeatedWarnings() throws {
         try inSpanish {
             let (model, _) = try fixture()

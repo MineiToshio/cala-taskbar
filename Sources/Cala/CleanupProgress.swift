@@ -54,7 +54,8 @@ struct CleanupScanProgress {
         case "worktrees": return fractions[.worktrees] != 1
         case "conversations": return fractions[.agentHistory] != 1
         case "temporary": return fractions[.browsers] != 1
-        default: return [CleanupSourceID.projects, .toolCaches, .docker, .xcode].contains { fractions[$0] != 1 }
+        case "programming": return [CleanupSourceID.projects, .toolCaches, .docker, .xcode].contains { fractions[$0] != 1 }
+        default: return false
         }
     }
 

@@ -188,12 +188,12 @@ extension WorktreeRow {
         }
         if !ignoredLossSummary.rebuildFolders.isEmpty {
             let folders = ignoredLossSummary.rebuildFolders.joined(separator: ", ")
-            let foldersWithSizes = regenerable.filter {
+            let rebuildFolders = regenerable.filter {
                 guard let relative = WorktreeCleanupCore.relative($0.path, to: id) else { return false }
-                return ignoredLossSummary.rebuildFolders.contains(relative)
+                return $0.verifiedLock && ignoredLossSummary.rebuildFolders.contains(relative)
             }
-            let bytes = foldersWithSizes.compactMap { $0.pinnedInventory?.allocatedBytes }
-            let suffix = bytes.isEmpty ? "" : " · \(diskBytes(bytes.reduce(0, +)))"
+            let bytes = rebuildFolders.compactMap { $0.previewAllocatedBytes ?? $0.pinnedInventory?.allocatedBytes }
+            let suffix = !bytes.isEmpty && bytes.count == rebuildFolders.count ? " · \(diskBytes(bytes.reduce(0, +)))" : ""
             facts.append(.rebuilds(tx("Rebuilds: \(folders)", "Se regenera: \(folders)") + suffix))
         }
         if let count = node.pinnedInventory?.metadataCount ?? node.previewMetadataCount, count > 0 {

@@ -179,6 +179,7 @@ final class WorktreeScanPhaseATests: XCTestCase {
         XCTAssertEqual(row.ignoredLossSummary.explicitPaths, [Data(".env".utf8), Data("packages/app/local.txt".utf8)])
         XCTAssertEqual(Set(node.regenerable.map(\.path)), Set([path + "/node_modules", path + "/packages/app/.next"]))
         XCTAssertTrue(node.regenerable.allSatisfy { $0.verifiedLock && $0.pinnedInventory == nil && $0.projectPermission == nil })
+        XCTAssertTrue(node.regenerable.allSatisfy { ($0.previewAllocatedBytes ?? 0) > 0 })
         try sandbox.write("package-lock.json", #"{"name":"changed"}"#, in: path)
         let scanWithDirtyLock = WorktreeCleanupCore.scan(repoRoot: sandbox.repo, busyDirs: [], readOnly: true, pinInventory: false)
         var dirty = try XCTUnwrap(scanWithDirtyLock.roots.first)

@@ -2968,7 +2968,7 @@ extension CleanupModel {
                     indexSizeNodes(node)
                     return [node]
                 }
-                guard showsScanProgress && scanning && progress.loading(id) else { return [] }
+                guard section.children.isEmpty, showsScanProgress && scanning && progress.loading(id) else { return [] }
                 return [CleanupNode(id: id, title: section.title, kind: .section)]
             }
             sectionParts[filter, default: [:]][id] = part
@@ -3048,12 +3048,14 @@ extension CleanupModel {
                 children: projects.keys.sorted().compactMap { path in projects[path].map { worktreeProject(path, $0) } })
         case "scan-issues":
             let issues = worktreeProblems.map { problem in
-                CleanupNode(id: "worktree-problem:" + problem.repoRoot, title: problem.repoName,
-                            status: .unverified(problem.message, label: tx("Couldn’t scan", "No se pudo analizar")),
-                            facts: [.unverified(problem.message, label: tx("Couldn’t scan", "No se pudo analizar"))],
-                            help: problem.repoRoot, diagnostic: true)
-        }
-            return CleanupNode(id: id, title: tx("Scan issues", "Problemas del análisis"), kind: .section, children: issues)
+                let reason = CleanupStatus.unverified(problem.message, label: problem.message)
+                return CleanupNode(id: "worktree-problem:" + problem.repoRoot, title: problem.repoName,
+                                   status: reason, facts: [reason], help: problem.repoRoot, diagnostic: true)
+            }
+            return CleanupNode(id: id, title: tx("Scan issues", "Problemas del análisis"), kind: .section,
+                detail: tx("Cala couldn’t check these projects, so it doesn’t offer their worktrees. Nothing here is deleted.",
+                           "Cala no pudo revisar estos proyectos, así que no ofrece sus worktrees. Aquí no se borra nada."),
+                children: issues)
         case "conversations":
             let histories = offers.filter { $0.conversationFilter != nil && (removalDetails[$0.id] != nil || CleanupItem.offer($0).visible(in: filter)) }
             let current = histories.filter { $0.conversationFilter == conversationFilter }
@@ -3142,7 +3144,7 @@ extension CleanupModel {
                 let facts = row.cleanupFacts()
                 return CleanupNode(id: row.id, title: row.displayName,
                     date: row.lastActivity.map { CleanupWindowText.age($0) },
-                    status: facts.first, facts: facts, projectPrefix: rows.count == 1 ? name : nil,
+                    status: facts.first, facts: facts, projectPrefix: name,
                     removalResults: removalDetails[row.id].map { [$0] } ?? [], help: row.id,
                     item: row.canSelectForCleanup ? .worktree(row) : nil, diagnostic: !row.canSelectForCleanup)
             }
@@ -3624,7 +3626,7 @@ private struct CleanupNodeView: View {
 
     private func titleLabel(underlined: Bool) -> some View {
         HStack(spacing: 7) {
-            if let project = node.projectPrefix {
+            if indent == 0, let project = node.projectPrefix {
                 Text(project).foregroundStyle(.secondary)
                 Image(systemName: "chevron.right").font(.system(size: 8)).foregroundStyle(.tertiary).accessibilityHidden(true)
             }

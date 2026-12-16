@@ -227,6 +227,7 @@ struct WorktreeRegenerableDir: Equatable {
     var identity: WorktreeDirectoryID?
     var pinnedInventory: WorktreeCleanupCore.PinnedInventory?
     var projectPermission: [String: CleanupFS.Identity]?
+    var previewAllocatedBytes: Int64?
 }
 
 /// Include birth time so a stale registration also rejects a recycled inode.
@@ -3145,8 +3146,31 @@ enum WorktreeCleanupCore {
     private static func verifyRebuildFolders(_ node: inout WorktreeNode, ignored: Set<Data>, isCancelled: () -> Bool) {
         guard !ignored.isEmpty, node.cleanupClassification, node.ownershipVerified, node.children.isEmpty else { return }
         let verified = dependencyFolders(wt: node.path, only: nil, pinInventory: false, previewingLinkedCopy: true,
-                                         isCancelled: isCancelled).filter(\.verifiedLock)
+                                         isCancelled: isCancelled).filter(\.verifiedLock).map { folder in
+            var folder = folder
+            folder.previewAllocatedBytes = rebuildFolderSize(folder, isCancelled: isCancelled)
+            return folder
+        }
         if node.regenerable != verified { node.regenerable = verified }
+    }
+
+    private static func rebuildFolderSize(_ folder: WorktreeRegenerableDir, isCancelled: () -> Bool) -> Int64? {
+        guard let identity = folder.identity, WorktreeDirectoryID.read(folder.path) == identity else { return nil }
+        var bytes: Int64 = 0
+        var links = Set<ino_t>()
+        var complete = true
+        let walked = walkMetadata(folder.path, isCancelled: { !complete || isCancelled() }) { _, kind, info in
+            guard let info, info.st_dev == identity.device else {
+                complete = false
+                return false
+            }
+            if kind == FTS_F, info.st_nlink == 1 || links.insert(info.st_ino).inserted {
+                bytes += Int64(info.st_blocks) * 512
+            }
+            return kind == FTS_D
+        }
+        guard walked, complete, !isCancelled(), WorktreeDirectoryID.read(folder.path) == identity else { return nil }
+        return bytes
     }
 
     private static func dependencyFolders(wt: String, only target: String?, pinInventory: Bool,
