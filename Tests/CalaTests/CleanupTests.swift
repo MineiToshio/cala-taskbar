@@ -1729,3 +1729,34 @@ extension CleanupTests {
         XCTAssertFalse(WTCases.listEntry(sb, wt).contains("locked"))
     }
 }
+
+final class CleanupFocusReturnTests: XCTestCase {
+    func testTakesFocusBackOnceWhenRelaunchedBrowserActivatesAfterCleanup() {
+        var focus = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
+        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: false, now: 102))
+        XCTAssertTrue(focus.shouldRestore(activatedIsRelaunched: true, now: 103))
+        // A later switch by the owner is never fought.
+        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: true, now: 104))
+    }
+
+    func testLeavesFocusAloneWhenCalaWasNotInFront() {
+        var focus = CleanupFocusReturn(calaWasActive: false, launchedAt: 100)
+        XCTAssertTrue(focus.isExpired(now: 100))
+        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: true, now: 101))
+    }
+
+    func testIgnoresActivationLongAfterTheLaunch() {
+        var focus = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
+        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: true, now: 100 + CleanupFocusReturn.window + 1))
+        XCTAssertTrue(focus.isExpired(now: 100 + CleanupFocusReturn.window + 1))
+    }
+
+    func testRespectsAnOwnerSwitchButNotASelfActivationWhileReading() {
+        var switched = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
+        // Cmd-Tab, a Dock click or a click on another window just happened.
+        XCTAssertFalse(switched.shouldRestore(activatedIsRelaunched: true, secondsSinceUserInput: 0.2, now: 105))
+        var reading = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
+        XCTAssertTrue(reading.shouldRestore(activatedIsRelaunched: true, secondsSinceUserInput: 12, now: 105))
+        XCTAssertFalse(reading.shouldRestore(activatedIsRelaunched: true, secondsSinceUserInput: 30, now: 106))
+    }
+}

@@ -2683,7 +2683,11 @@ final class CleanupModel: ObservableObject {
             self.applyRemoval(snapshot, completion: completion)
             self.result = completion.result
             self.working = false
-            if finished == nil { DiskService.shared.invalidateMeasurements() }
+            if finished == nil {
+                DiskService.shared.invalidateMeasurements()
+                // The owner is reading the result: if another app grabs the focus on its own, take it back once.
+                CleanupFocusReturnWatcher(relaunched: nil, calaWasActive: NSApplication.shared.isActive).start()
+            }
             self.recheckRemoval(snapshot, plan: plan, offers: offers, context: removal.context, finished: rechecked)
             finished?()
         }
@@ -3346,6 +3350,13 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
             model.scan(.reopen)
             model.pruneBackups(support: WorktreeRemoval.trashLogURL.deletingLastPathComponent())
         }
+    }
+
+    /// Returns the open window to the front without rescanning or touching its content.
+    func bringToFront() {
+        guard let window, window.isVisible, !window.isMiniaturized else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
     }
 
     func handleApplicationReopen() -> Bool {

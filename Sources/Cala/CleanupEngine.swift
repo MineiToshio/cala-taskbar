@@ -126,6 +126,38 @@ struct BrowserCleanupIssue: Hashable {
     }
 }
 
+/// Something other than the owner can push Cala's cleanup window behind other apps while the result is
+/// being read: a relaunched browser activating itself, another tool starting a window on the same desktop.
+/// An accessory app has no Dock icon to come back from, so the window is simply lost. This decides when to
+/// take the focus back: only if Cala was frontmost when the guard started, only for a *different* app that
+/// activates within `window` seconds, only when the owner did not just click or type (so Cmd-Tab, a Dock
+/// click or a click on another window are respected), and only once, so it never fights.
+struct CleanupFocusReturn {
+    static let window: TimeInterval = 30
+    /// A deliberate switch always follows a click, key or gesture within this many seconds.
+    static let userInputGrace: TimeInterval = 2
+    let calaWasActive: Bool
+    let launchedAt: TimeInterval
+    private(set) var restored = false
+
+    init(calaWasActive: Bool, launchedAt: TimeInterval) {
+        self.calaWasActive = calaWasActive
+        self.launchedAt = launchedAt
+    }
+
+    func isExpired(now: TimeInterval) -> Bool {
+        !calaWasActive || restored || now - launchedAt > Self.window
+    }
+
+    /// `secondsSinceUserInput` is infinite when the caller does not care (a relaunched browser is never the owner's doing).
+    mutating func shouldRestore(activatedIsRelaunched: Bool, secondsSinceUserInput: TimeInterval = .infinity,
+                                now: TimeInterval) -> Bool {
+        guard activatedIsRelaunched, secondsSinceUserInput >= Self.userInputGrace, !isExpired(now: now) else { return false }
+        restored = true
+        return true
+    }
+}
+
 enum BrowserPreparation {
     case alreadyIdle, closed, blocked(BrowserCleanupIssue.Reason)
 }
