@@ -7,15 +7,9 @@ struct WorktreeProcessUsage {
         let pid: pid_t
         let name: String
         var identity: Identity?
-        var observedUID: uid_t? = nil
         var isGitFSMonitor = false
 
         var parentPID: pid_t? { identity?.parentPID }
-        var otherLoginUID: uid_t? {
-            guard let uid = identity?.uid ?? observedUID, uid >= 501, uid != geteuid() else { return nil }
-            return uid
-        }
-
         var canTerminate: Bool {
             guard pid > 1, pid != getpid(), let identity, identity.uid >= 501,
                   identity.uid == geteuid(), identity.uid == getuid(), !identity.executable.isEmpty else { return false }
@@ -194,60 +188,62 @@ struct WorktreeProcessUsage {
         }
     }
 
-    let otherLogins: [Login]
     let loginAccounts: [Login]
-
-    // getpwent uses a process-wide enumeration cursor.
-    static let accountLock = NSLock()
-
-    private static func otherLoginAccounts() -> Set<uid_t> {
-        accountLock.withLock {
-            setpwent()
-            defer { endpwent() }
-            var users = Set<uid_t>()
-            while let entry = getpwent() {
-                let user = entry.pointee
-                guard user.pw_uid >= 501, user.pw_uid != geteuid(), let home = user.pw_dir else { continue }
-                let path = String(cString: home)
-                if path.hasPrefix("/"), path != "/", path != "/var/empty", path != "/nonexistent" {
-                    users.insert(user.pw_uid)
-                }
-            }
-            return users
-        }
-    }
-    var otherLoginInaccessible: Bool { !otherLogins.isEmpty }
+    private let uninspectableUsers: [Login]
     let ownInspectionFailed: Bool
 
     init(owners: [String: Set<Owner>], watchers: [Owner], inaccessible: Int,
-         otherLogins: [Login], ownInspectionFailed: Bool, loginAccounts: [Login]? = nil) {
+         loginAccounts: [Login], ownInspectionFailed: Bool, uninspectableUsers: [Login] = []) {
         self.owners = owners
         paths = owners.keys.sorted()
         self.watchers = watchers
         self.inaccessible = inaccessible
-        self.otherLogins = otherLogins
-        self.loginAccounts = loginAccounts ?? otherLogins
+        self.loginAccounts = loginAccounts
+        self.uninspectableUsers = uninspectableUsers
         self.ownInspectionFailed = ownInspectionFailed
     }
 
-    func otherUsers(in path: String) -> Set<uid_t> {
-        Set(otherLogins.compactMap { Self.sharedLocation(path, login: $0) ? $0.uid : nil })
-    }
+    // Account and session records each have a process-wide enumeration cursor.
+    static let accountLock = NSLock()
+    private static let sessionLock = NSLock()
 
-    func reachableLoginUsers(in path: String) -> Set<uid_t> {
-        Set(loginAccounts.compactMap { Self.sharedLocation(path, login: $0, assumeAccessOnError: false) ? $0.uid : nil })
-    }
-
-    func mayBeUsedByAnotherLogin(_ path: String) -> Bool {
-        otherLogins.contains { Self.sharedLocation(path, login: $0) }
-    }
-
-    static func sharedLocation(_ path: String, login: Login? = nil, assumeAccessOnError: Bool = true) -> Bool {
-        guard let login else {
-            let users = Set((processIDs() ?? []).compactMap(uid).filter { $0 >= 501 && $0 != geteuid() })
-            return users.isEmpty ? sharedLocation(path, login: Login(uid: .max, groups: []))
-                                 : users.contains { sharedLocation(path, login: Login(uid: $0)) }
+    private static func terminalLoginUIDs() -> Set<uid_t> {
+        sessionLock.withLock {
+            setutxent()
+            defer { endutxent() }
+            var users = Set<uid_t>()
+            while let session = getutxent() {
+                guard session.pointee.ut_type == USER_PROCESS else { continue }
+                var name = session.pointee.ut_user
+                let uid = withUnsafeBytes(of: &name) { bytes -> uid_t? in
+                    guard let start = bytes.baseAddress?.assumingMemoryBound(to: CChar.self),
+                          strnlen(start, bytes.count) < bytes.count else { return nil }
+                    var account = passwd(), result: UnsafeMutablePointer<passwd>?
+                    var buffer = [CChar](repeating: 0, count: 16_384)
+                    guard getpwnam_r(start, &account, &buffer, buffer.count, &result) == 0, result != nil else { return nil }
+                    return account.pw_uid
+                }
+                if let uid, uid >= 501, uid != geteuid() { users.insert(uid) }
+            }
+            return users
         }
+    }
+
+    func sharedUsers(in path: String, home: String) -> Set<uid_t> {
+        let root = WorktreeCleanupCore.realPath(path), privateRoot = WorktreeCleanupCore.realPath(home)
+        guard root != privateRoot, WorktreeCleanupCore.relative(root, to: privateRoot) == nil else { return [] }
+        return Set(loginAccounts.compactMap { login in
+            guard login.uid != geteuid(), Self.sharedLocation(root, login: login) else { return nil }
+            return login.uid
+        })
+    }
+
+    // Pruning Git registrations has no per-row approval, so keep its conservative process check.
+    func registrationMayBeInUse(_ path: String) -> Bool {
+        uninspectableUsers.contains { Self.sharedLocation(path, login: $0) }
+    }
+
+    static func sharedLocation(_ path: String, login: Login, assumeAccessOnError: Bool = true) -> Bool {
         var current = WorktreeCleanupCore.realPath(path)
         guard current.hasPrefix("/") else { return assumeAccessOnError }
         while true {
@@ -339,7 +335,7 @@ struct WorktreeProcessUsage {
         }
 
         let ownPID = getpid(), lock = NSLock()
-        var otherLogins = Set<uid_t>()
+        var guiLogins = Set<uid_t>(), uninspectableUIDs = Set<uid_t>()
         let workers = min(12, pids.count)
         var next = 0
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
@@ -358,6 +354,10 @@ struct WorktreeProcessUsage {
                 var nameBuffer = [CChar](repeating: 0, count: 256)
                 let nameSize = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
                 let name = nameSize > 0 ? String(cString: nameBuffer) : tx("process", "proceso")
+                // Fast user switching keeps the other user’s loginwindow alive.
+                if name == "loginwindow", let user = uid(pid), user >= 501, user != geteuid() {
+                    lock.withLock { _ = guiLogins.insert(user) }
+                }
                 let binary = executable(pid)
                 var identity = Identity.read(pid, binary: binary)
                 let isGit = name == "git" || (binary as NSString).lastPathComponent == "git"
@@ -393,7 +393,6 @@ struct WorktreeProcessUsage {
                     guard !overflow, end > address else { failed = true; break }
                     address = end
                 }
-                let user = identity?.uid ?? uid(pid)
                 let watcher = fsmonitor || isWatcher(name, arguments: [])
                 // Keep paths from a live Git process if its identity changed during inspection.
                 // A stale identity must never authorize signalling the current PID.
@@ -402,23 +401,22 @@ struct WorktreeProcessUsage {
                     identity = nil
                     failed = true
                 }
-                let owner = Owner(pid: pid, name: name, identity: identity, observedUID: user, isGitFSMonitor: fsmonitor)
+                let owner = Owner(pid: pid, name: name, identity: identity, isGitFSMonitor: fsmonitor)
+                let inaccessibleUID = failed ? identity?.uid ?? uid(pid) : nil
                 lock.withLock {
                     // Observer names are diagnostic only. A renamed process cannot opt out.
                     if watcher { watchers.append(owner) }
                     for path in paths { record(path, owner: owner) }
-                    // A redacted process cannot veto unrelated roots. Retain
-                    // every readable path and the scoped other-login warning.
                     if failed || binary.isEmpty { inaccessible += 1 }
-                    if failed, let user, user >= 501 && user != geteuid() { otherLogins.insert(user) }
+                    if let user = inaccessibleUID, user >= 501, user != geteuid() { uninspectableUIDs.insert(user) }
                 }
             }
         }
         guard !isCancelled() else { return nil }
-        let accounts = (ignoreManagedGit ? otherLoginAccounts() : []).union(otherLogins)
-        let logins = accounts.map { Login(uid: $0) }
+        let logins = guiLogins.union(terminalLoginUIDs()).map { Login(uid: $0) }
         return Self(owners: owners, watchers: watchers, inaccessible: inaccessible,
-                    otherLogins: logins.filter { otherLogins.contains($0.uid) }, ownInspectionFailed: false, loginAccounts: logins)
+                    loginAccounts: logins, ownInspectionFailed: false,
+                    uninspectableUsers: uninspectableUIDs.map { Login(uid: $0) })
     }
 
     private static func processIDs() -> [pid_t]? {

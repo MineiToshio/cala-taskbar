@@ -364,7 +364,8 @@ final class CleanupEngineTests: XCTestCase {
         wait(for: [slow, finished], timeout: 4)
     }
 
-    func testSectionPreviewPublishesWhileEarlierClaimsArePending() {
+    func testSectionPreviewPublishesWhileEarlierClaimsArePending() throws {
+        _ = try directory("shared/browser")
         let blocked = DispatchSemaphore(value: 0)
         let preview = expectation(description: "browser rows visible while tool discovery is blocked")
         let verified = expectation(description: "final browser rows respect tool claims")

@@ -125,6 +125,70 @@ enum CleanupFS {
         }
     }
 
+    static func owner(of path: String, lookup: (String, uid_t) -> uid_t) -> uid_t? {
+        var info = stat()
+        return lstat(path, &info) == 0 ? lookup(path, info.st_uid) : nil
+    }
+
+    static var foreignFilesMessage: String {
+        tx("Has files from another account and was not deleted.", "Tiene archivos de otra cuenta, no se borró.")
+    }
+
+    enum OwnershipCheck: Equatable {
+        case complete, missing, incomplete, foreign(uid_t)
+
+        var problem: String? {
+            switch self {
+            case .complete, .missing: return nil
+            case .incomplete: return CleanupFS.incompleteInventoryMessage
+            case .foreign: return CleanupFS.foreignFilesMessage
+            }
+        }
+    }
+
+    static var incompleteInventoryMessage: String {
+        tx("Could not check everything, so it was not deleted.", "No se pudo revisar todo, no se borró.")
+    }
+
+    /// Require a complete physical walk before allowing any unlink in a root.
+    static func checkOwnership(in path: String, lookup: (String, uid_t) -> uid_t,
+                               isCancelled: () -> Bool) -> OwnershipCheck {
+        var root = stat()
+        guard lstat(path, &root) == 0 else { return errno == ENOENT ? .missing : .incomplete }
+        func owner(_ path: String, _ info: stat) -> uid_t {
+            info.st_uid == getuid() ? lookup(path, info.st_uid) : info.st_uid
+        }
+        let rootOwner = owner(path, root)
+        if rootOwner != getuid() { return .foreign(rootOwner) }
+        guard !isCancelled() else { return .incomplete }
+        guard root.st_mode & S_IFMT == S_IFDIR else { return .complete }
+
+        var result: OwnershipCheck = .complete
+        func inspect(_ path: String, _ kind: Int32, _ info: stat?) -> Bool {
+            guard let info, info.st_dev == root.st_dev,
+                  kind != FTS_DNR, kind != FTS_ERR, kind != FTS_NS, kind != FTS_NSOK, kind != FTS_DC else {
+                result = .incomplete
+                return false
+            }
+            let uid = owner(path, info)
+            if uid != getuid() { result = .foreign(uid) }
+            return result == .complete && kind == FTS_D
+        }
+        func stopped() -> Bool { result != .complete || isCancelled() }
+        if !WorktreeCleanupCore.walkMetadata(path, isCancelled: stopped, inspect) {
+            if case .foreign = result { return result }
+            guard !isCancelled() else { return .incomplete }
+            result = .complete
+            WorktreeCleanupCore.walk(path, shouldContinue: { !stopped() }, inspect)
+        }
+        guard result == .complete else { return result }
+        var current = stat()
+        guard !isCancelled(), lstat(path, &current) == 0, sameEntry(root, current),
+              root.st_ctimespec.tv_sec == current.st_ctimespec.tv_sec,
+              root.st_ctimespec.tv_nsec == current.st_ctimespec.tv_nsec else { return .incomplete }
+        return .complete
+    }
+
     /// Inspect the offered entries through directory descriptors. Any incomplete listing
     /// makes the entire root informational, including when a mount or checkout is encountered.
     static func cacheInventory(_ path: String, _ ctx: CleanupContext, excluding: ((String) -> Void)? = nil,
@@ -141,7 +205,7 @@ enum CleanupFS {
         var info = stat()
         guard fstat(fd, &info) == 0, outsideCheckout(fd, home: ctx.home) else { return nil }
         var result = [path: Identity(info)]
-        func scan(_ fd: Int32, _ parent: String) -> Bool {
+        func scan(_ fd: Int32, _ parent: String, retained: Bool = false) -> Bool {
             let listing = openat(fd, ".", directoryFlags)
             guard listing >= 0 else { return false }
             guard let dir = fdopendir(listing) else { close(listing); return false }
@@ -155,26 +219,33 @@ enum CleanupFS {
                 if name == "." || name == ".." { continue }
                 let relative = parent.isEmpty ? name : parent + "/" + name
                 let key = pathKey(name)
-                guard key != ".git", !isRecoveryName(key), let entry = entry(at: fd, name: name),
-                      entry.st_dev == info.st_dev else { return false }
-                guard !protectedCacheKey(key), entry.st_uid == getuid(),
-                      accepts(relative, Identity(entry)) else {
-                    guard let excluding else { return false }
-                    excluding(path + "/" + relative)
-                    continue
+                let absolute = path + "/" + relative
+                guard let entry = entry(at: fd, name: name), entry.st_dev == info.st_dev,
+                      entry.st_uid == getuid(), ctx.entryOwner(absolute, entry.st_uid) == getuid() else { return false }
+                let pinned: Bool
+                if retained {
+                    pinned = false
+                } else {
+                    guard key != ".git", !isRecoveryName(key) else { return false }
+                    let identity = Identity(entry)
+                    pinned = !protectedCacheKey(key) && accepts(relative, identity)
+                    if pinned { result[absolute] = identity }
+                    else {
+                        guard let excluding else { return false }
+                        excluding(absolute)
+                    }
                 }
-                result[path + "/" + relative] = Identity(entry)
                 if entry.st_mode & S_IFMT == S_IFDIR {
                     let child = openat(fd, name, directoryFlags)
                     guard child >= 0 else { return false }
                     defer { close(child) }
                     var opened = stat()
-                    guard fstat(child, &opened) == 0, sameEntry(entry, opened), scan(child, relative) else { return false }
+                    guard fstat(child, &opened) == 0, sameEntry(entry, opened), scan(child, relative, retained: !pinned) else { return false }
                 }
             }
             return false
         }
-        guard info.st_uid == getuid(), scan(fd, "") else { return nil }
+        guard info.st_uid == getuid(), ctx.entryOwner(path, info.st_uid) == getuid(), scan(fd, "") else { return nil }
         return result
     }
 
@@ -243,6 +314,13 @@ enum CleanupFS {
                               record: @escaping (Int64) -> Void) -> [String] {
         guard !roots.isEmpty else { return [] }
         guard !context.isCancelled() else { return [cancelled] }
+        if roots.count > 1 {
+            for path in roots {
+                if let reason = checkOwnership(in: path, lookup: context.entryOwner, isCancelled: context.isCancelled).problem {
+                    return [problem(path, reason)]
+                }
+            }
+        }
         guard let device = homeDevice(context.home) else { return [homeUnavailable] }
         var problems: [String] = []
         for root in roots {
@@ -251,6 +329,27 @@ enum CleanupFS {
                 problems.append(problem(root, tx("The folder cannot be emptied safely.", "La carpeta no se puede vaciar de forma segura.")))
                 continue
             }
+            let scannedRoot = Identity.read(path)
+            let ownership = checkOwnership(in: path, lookup: context.entryOwner, isCancelled: context.isCancelled)
+            guard ownership == .complete else {
+                return problems + [problem(path, ownership.problem ?? incompleteInventoryMessage)]
+            }
+            if context.approvedEntries == nil {
+                let checked: Bool = {
+                    let fd = openDirectory(path)
+                    guard fd >= 0 else { return false }
+                    defer { close(fd) }
+                    var info = stat()
+                    return fstat(fd, &info) == 0 && scannedRoot?.matches(info) == true
+                        && outsideCheckout(fd, home: context.home) && treeWithoutCheckout(fd, isCancelled: context.isCancelled)
+                }()
+                guard checked else {
+                    problems.append(problem(root, protectedTree))
+                    continue
+                }
+            }
+            // The ownership walk has closed its descriptors. Opening the root before
+            // checking use could make Cala's own descriptor look like an active writer.
             guard let busy = context.busyPaths(for: path) else {
                 problems.append(problem(path, busyUnavailable))
                 continue
@@ -269,12 +368,12 @@ enum CleanupFS {
             }
             defer { close(fd) }
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_dev == device,
+            guard fstat(fd, &info) == 0, scannedRoot?.matches(info) == true, info.st_uid == getuid(), info.st_dev == device,
                   context.approvedEntries.map({ $0[path]?.matches(info) == true }) ?? true else {
                 problems.append(problem(root, tx("The folder is on another volume.", "La carpeta está en otro volumen.")))
                 continue
             }
-            guard outsideCheckout(fd, home: context.home), context.approvedEntries != nil || treeWithoutCheckout(fd, isCancelled: context.isCancelled) else {
+            guard outsideCheckout(fd, home: context.home) else {
                 problems.append(problem(root, protectedTree))
                 continue
             }
@@ -283,6 +382,9 @@ enum CleanupFS {
                 continue
             }
             if let reason = stopBeforeRemoval() { return problems + [reason] }
+            guard stillAtPath(fd, path), !context.isCancelled() else {
+                return problems + [problem(path, incompleteInventoryMessage)]
+            }
             context.deletionProgress?(.phase(.deleting))
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
             if kept.contains(where: { contains($0, rootKey) }) { continue }
@@ -315,8 +417,15 @@ enum CleanupFS {
 
     /// Removes explicitly named entries. If process inspection fails, nothing is removed.
     static func removeItems(_ paths: [String], context: CleanupContext,
+                            approvedProcesses: Set<WorktreeProcessUsage.Owner> = [],
+                            verifySession: @escaping (Bool) -> Bool = { _ in true },
                             recordDeletedBytes: ((Int64) -> Void)? = nil) -> [String] {
         // Preflight every member before deleting the first transcript or companion.
+        for path in paths {
+            if let reason = checkOwnership(in: path, lookup: context.entryOwner, isCancelled: context.isCancelled).problem {
+                return [problem(path, reason)]
+            }
+        }
         let issues = changeItems(paths, context: context) { parent, name, path, _ in
             guard let info = entry(at: parent, name: name),
                   context.approvedEntries.map({ $0[path]?.matches(info) == true }) ?? true else {
@@ -325,7 +434,34 @@ enum CleanupFS {
             return nil
         }
         guard issues.isEmpty else { return issues }
-        return changeItems(paths, context: context) { parent, name, path, device in
+        return changeItems(paths, context: context, beforeFirstRemoval: {
+            var closedProcesses = false
+            if let capture = context.liveUsage {
+                guard let users = context.processUsers(for: paths, capture: capture) else { return busyUnavailable }
+                if !users.isEmpty {
+                    guard context.allowProcessTermination, users.isSubset(of: approvedProcesses),
+                          approvedProcesses.allSatisfy(\.canTerminate),
+                          let entries = context.approvedEntries, paths.allSatisfy({ entries[$0] != nil && Identity.read($0) == entries[$0] }),
+                          WorktreeProcessUsage.terminate(users) else { return itemInUse }
+                    closedProcesses = true
+                }
+            } else {
+                for path in paths {
+                    guard let busy = context.busyPaths(for: path) else { return busyUnavailable }
+                    let root = pathKey(path)
+                    if busy.compactMap(absolutePath).map(pathKey).contains(where: { contains(root, $0) }) { return itemInUse }
+                }
+            }
+            guard verifySession(closedProcesses) else { return itemInUse }
+            guard closedProcesses else { return nil }
+            // Check again after shutdown and session revalidation, before any member is unlinked.
+            guard let capture = context.liveUsage,
+                  let users = context.processUsers(for: paths, capture: capture) else { return busyUnavailable }
+            guard users.isEmpty else {
+                return tx("The item is in use again and was kept.", "El elemento volvió a estar en uso y se conservó.")
+            }
+            return nil
+        }) { parent, name, path, device in
             context.deletionProgress?(.phase(.deleting))
             return Removal(approved: context.approvedEntries, device: device, home: context.home,
                     keep: [], busy: [], isCancelled: context.isCancelled, record: recordDeletedBytes)
@@ -343,6 +479,8 @@ enum CleanupFS {
             return tx("Could not verify the folder.", "No se pudo verificar la carpeta.")
         }
         beforeDelete?(dir.path)
+        let ownership = checkOwnership(in: dir.path, lookup: ctx.entryOwner, isCancelled: ctx.isCancelled)
+        guard ownership == .complete else { return ownership.problem ?? incompleteInventoryMessage }
         guard let users = ctx.busyPaths(for: dir.path), !CacheSourceSupport.overlaps(dir.path, any: users),
               WorktreeDirectoryID.read(dir.path) == identity, validate?() != false else {
             return tx("The folder changed or is in use.", "La carpeta cambió o está en uso.")
@@ -540,26 +678,19 @@ enum CleanupFS {
     }
 
     private static func changeItems(_ paths: [String], context: CleanupContext,
+                                    beforeFirstRemoval: (() -> String?)? = nil,
                                     action: (Int32, String, String, dev_t) -> String?) -> [String] {
         guard !paths.isEmpty else { return [] }
         guard !context.isCancelled() else { return [cancelled] }
         guard let device = homeDevice(context.home) else { return [homeUnavailable] }
 
         var problems: [String] = []
+        let removing = beforeFirstRemoval != nil
+        var beforeFirstRemoval = beforeFirstRemoval
         for requested in paths {
             if context.isCancelled() { return problems + [cancelled] }
             guard let path = allowedPath(requested, home: context.home), context.sameVolumeAsHome(path) else {
                 problems.append(problem(requested, tx("The item cannot be changed safely.", "El elemento no se puede modificar de forma segura.")))
-                continue
-            }
-            guard let busy = context.busyPaths(for: path) else {
-                problems.append(problem(path, busyUnavailable))
-                continue
-            }
-            let busyPaths = busy.compactMap(absolutePath).map(pathKey)
-            let key = pathKey(path)
-            guard !busyPaths.contains(where: { contains(key, $0) }) else {
-                problems.append(problem(path, tx("The item is in use.", "El elemento está en uso.")))
                 continue
             }
             let issue = withParent(of: path) { parent, name -> String? in
@@ -580,18 +711,29 @@ enum CleanupFS {
                         return problem(path, protectedTree)
                     }
                 }
+                if removing {
+                    let ownership = checkOwnership(in: path, lookup: context.entryOwner, isCancelled: context.isCancelled)
+                    guard ownership == .complete else { return problem(path, ownership.problem ?? incompleteInventoryMessage) }
+                }
+                if let reason = beforeFirstRemoval?() { return problem(path, reason) }
                 guard let current = entry(at: parent, name: name), sameEntry(info, current),
+                      context.approvedEntries.map({ $0[path]?.matches(current) == true }) ?? true,
                       !context.isCancelled() else { return problem(path, tx("The item changed or the operation was canceled.", "El elemento cambió o se canceló la operación.")) }
                 guard outsideCheckout(parent, home: context.home) else { return problem(path, protectedTree) }
+                beforeFirstRemoval = nil
                 return action(parent, name, path, device)
             } ?? problem(path, tx("The folder containing the item changed or is unavailable.", "La carpeta que contiene el elemento no está disponible o cambió."))
-            if let issue { problems.append(issue) }
+            if let issue {
+                problems.append(issue)
+                if beforeFirstRemoval != nil { break }
+            }
         }
         return problems
     }
 
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
     private static var busyUnavailable: String { tx("Could not check which files are in use.", "No se pudo comprobar qué archivos están en uso.") }
+    private static var itemInUse: String { tx("The item is in use.", "El elemento está en uso.") }
     private static var protectedTree: String { tx("The folder contains Git work or its contents could not be checked.", "La carpeta contiene trabajo de Git o no se pudo comprobar su contenido.") }
     private static var homeUnavailable: String { tx("Could not verify the home folder.", "No se pudo verificar la carpeta de inicio.") }
     private static var cancelled: String { tx("The operation was canceled.", "Se canceló la operación.") }

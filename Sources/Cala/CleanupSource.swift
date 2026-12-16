@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Orders cleanup rows by the level of review they require.
 enum CleanupSafety: Int, Comparable {
@@ -50,6 +51,94 @@ enum CleanupDependencyState: Equatable {
     case regenerable, needsVerification
 }
 
+struct CleanupSharedAccess: Equatable {
+    var users = Set<uid_t>()
+    var recentUsers = Set<uid_t>()
+    private(set) var usersByRoot: [String: Set<uid_t>]?
+
+    init(users: Set<uid_t> = [], recentUsers: Set<uid_t> = []) {
+        self.users = users
+        self.recentUsers = recentUsers
+    }
+
+    init(roots: [String], activityRoots: [String] = [], usage: WorktreeProcessUsage, context: CleanupContext) {
+        let reachable = Self.reachability(roots, usage: usage, home: context.home)
+        usersByRoot = reachable
+        users = Set(reachable.values.flatMap { $0 })
+        guard !users.isEmpty else { return }
+        let oldest = context.now.timeIntervalSince1970 - 86_400
+        func inspect(_ path: String, _ info: stat) {
+            let owner = context.entryOwner(path, info.st_uid)
+            if users.contains(owner), Double(info.st_mtimespec.tv_sec) >= oldest {
+                recentUsers.insert(owner)
+            }
+        }
+        for root in Set(roots + activityRoots).sorted().prefix(16) {
+            for suffix in ["/.git/index", "/.git/logs/HEAD", "/index", "/logs/HEAD"] {
+                var info = stat()
+                let path = root + suffix
+                if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG { inspect(path, info) }
+            }
+            let fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            guard let directory = fdopendir(fd) else { close(fd); continue }
+            defer { closedir(directory) }
+            for _ in 0..<64 {
+                guard let entry = readdir(directory) else { break }
+                let name = withUnsafeBytes(of: entry.pointee.d_name) {
+                    String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                guard let name, name != ".", name != ".." else { continue }
+                var info = stat()
+                if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+                    inspect(root + "/" + name, info)
+                }
+            }
+        }
+    }
+
+    private static func reachability(_ roots: [String], usage: WorktreeProcessUsage, home: String) -> [String: Set<uid_t>] {
+        var reachable: [String: Set<uid_t>] = [:]
+        for root in Set(roots) {
+            let users = usage.sharedUsers(in: root, home: home)
+            if !users.isEmpty { reachable[root] = users }
+        }
+        return reachable
+    }
+
+    func matches(_ roots: [String], usage: WorktreeProcessUsage, home: String) -> Bool {
+        let reachable = Self.reachability(roots, usage: usage, home: home)
+        if let usersByRoot { return reachable == usersByRoot }
+        return Set(reachable.values.flatMap { $0 }) == users
+    }
+
+    func sameReachability(as other: Self) -> Bool {
+        users == other.users && (users.isEmpty || usersByRoot == other.usersByRoot)
+    }
+
+    func approvedUsers(for path: String) -> Set<uid_t> {
+        if let usersByRoot { return usersByRoot[path] ?? [] }
+        return users
+    }
+
+    static func accountName(_ uid: uid_t) -> String? {
+        var account = passwd(), result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: 16_384)
+        guard getpwuid_r(uid, &account, &buffer, buffer.count, &result) == 0, result != nil else { return nil }
+        if let gecos = account.pw_gecos,
+           let displayName = String(cString: gecos).split(separator: ",", omittingEmptySubsequences: false).first,
+           !displayName.isEmpty {
+            return String(displayName)
+        }
+        return account.pw_name.map { String(cString: $0) }
+    }
+
+    static func names(for users: Set<uid_t>, lookup: (uid_t) -> String?) -> String {
+        let names = users.sorted().map { lookup($0) ?? tx("another account", "otra cuenta") }
+        return Set(names).sorted().joined(separator: ", ")
+    }
+}
+
 /// Describes one cleanup offer, including its measurement inputs and safeguards.
 struct CleanupRow: Identifiable, Equatable {
     /// A stable, language-independent identifier in the form `<source>:<key>`.
@@ -69,14 +158,11 @@ struct CleanupRow: Identifiable, Equatable {
     /// Non-actionable discoveries are excluded from the cleanup window.
     var blockedReason: String? = nil
     var verificationFailed = false
-    /// Accounts whose process access could not be fully inspected, used for deletion approval.
-    var otherLoginUsers: Set<uid_t> = []
-    var reachableLoginUsers: Set<uid_t> = []
+    var sharedAccess = CleanupSharedAccess()
     var sharedUseApproved = false
     var usageInspectionFailed = false
     var processUsers = Set<WorktreeProcessUsage.Owner>()
     var activeUser: WorktreeProcessUsage.Owner? { processUsers.min { $0.pid < $1.pid } }
-    var observedOtherLoginUsers: Set<uid_t> { Set(processUsers.compactMap(\.otherLoginUID)) }
     var isUnverified: Bool { verificationFailed || usageInspectionFailed }
     static var sharedUseWarning: String {
         tx("May be in use by another user of this Mac.", "Puede estar en uso por otro usuario de este Mac.")
@@ -109,11 +195,6 @@ struct CleanupRow: Identifiable, Equatable {
         }
     }
 
-    mutating func reviewSharedUse(_ users: Set<uid_t>) {
-        guard !users.isEmpty else { return }
-        otherLoginUsers = users
-        autoMarkable = false
-    }
     /// Project display metadata, or the activity date of a single conversation.
     var projectName: String? = nil
     var lastUsed: Date? = nil
@@ -160,7 +241,7 @@ struct CleanupRow: Identifiable, Equatable {
     }
 
     /// Includes only selectable, recognized safe rows that opt into automatic selection.
-    var isRecommended: Bool { !isUnverified && otherLoginUsers.isEmpty && processUsers.isEmpty && autoMarkable && recognized && safety == .safe && isSelectable }
+    var isRecommended: Bool { !isUnverified && sharedAccess.users.isEmpty && processUsers.isEmpty && autoMarkable && recognized && safety == .safe && isSelectable }
 
     func appBlockReason(_ apps: [RunningAppInfo]) -> String? {
         if let owner = cacheOwner, let app = apps.first(where: { $0.ownsCache(named: owner) }) {
@@ -238,15 +319,32 @@ struct CleanupContext {
     private let resourceUsage: (String) -> [String]?
     var scanUsage: CleanupLookup<WorktreeProcessUsage?>?
     var liveUsage: (() -> WorktreeProcessUsage?)?
-    var approvedLoginUsers = Set<uid_t>()
+    var approvedSharedAccess = CleanupSharedAccess()
+    /// Allows tests to simulate ownership without changing the real filesystem UID.
+    var entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }
+
+    func ownsRoot(_ path: String) -> Bool {
+        CleanupFS.owner(of: path, lookup: entryOwner) == getuid()
+    }
     var allowProcessTermination = false
 
     func busyPaths(for resource: String) -> [String]? {
         guard let liveUsage else { return resourceUsage(resource) }
-        guard let identity = CleanupFS.Identity.read(resource), let usage = liveUsage(),
-              !usage.ownInspectionFailed, usage.otherUsers(in: resource).isSubset(of: approvedLoginUsers),
-              CleanupFS.Identity.read(resource) == identity else { return nil }
-        return usage.users(in: resource).isEmpty ? [] : [resource]
+        guard let users = processUsers(for: [resource], capture: liveUsage) else { return nil }
+        return users.isEmpty ? [] : [resource]
+    }
+
+    /// Bind one fresh process snapshot to all roots of the same deletion.
+    func processUsers(for roots: [String], capture: () -> WorktreeProcessUsage?) -> Set<WorktreeProcessUsage.Owner>? {
+        let identities = roots.compactMap(CleanupFS.Identity.read)
+        guard identities.count == roots.count, let usage = capture(), !usage.ownInspectionFailed else { return nil }
+        var users = Set<WorktreeProcessUsage.Owner>()
+        for (root, identity) in zip(roots, identities) {
+            guard usage.sharedUsers(in: root, home: home) == approvedSharedAccess.approvedUsers(for: root),
+                  CleanupFS.Identity.read(root) == identity else { return nil }
+            users.formUnion(usage.users(in: root))
+        }
+        return users
     }
     var refreshProjects: () -> [DiscoveredProject]
     private let loadProjects: () -> [DiscoveredProject]

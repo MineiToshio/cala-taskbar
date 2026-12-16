@@ -495,6 +495,163 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(try codexRow(.allExceptOpen, source.discover(context())).paths, [unrelatedPath])
     }
 
+    func testPrivateConversationDeletionCapturesOncePerItem() throws {
+        let single = try write(transcript(uuid()), message(50))
+        let withCompanion = uuid()
+        let transcriptWithCompanion = try write(transcript(withCompanion), message(50))
+        let child = try write(".claude/projects/project/" + withCompanion + "/subagents/agent.jsonl", message(50))
+        let engine = CleanupEngine(sources: [source])
+        var ctx = context()
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let selection = try row(.olderThan30Days, rows)
+        let items = try XCTUnwrap(selection.conversationItems)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(Set(selection.paths), [single, transcriptWithCompanion, ((child as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent])
+        var presentAtCapture: [Set<String>] = []
+        ctx.liveUsage = {
+            presentAtCapture.append(Set(selection.paths.filter { FileManager.default.fileExists(atPath: $0) }))
+            return WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
+        }
+        let result = try XCTUnwrap(engine.perform([selection], ctx).first)
+        XCTAssertTrue(result.done, result.problems.joined(separator: "\n"))
+        XCTAssertEqual(presentAtCapture, [Set(selection.paths), Set(items[1].paths)])
+        XCTAssertTrue(selection.paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
+    }
+
+    func testRestartedProcessAfterTerminationKeepsEntireConversation() throws {
+        let id = uuid()
+        let path = try write(transcript(id), message(50))
+        let companion = ".claude/projects/project/" + id
+        let child = try write(companion + "/subagents/agent.jsonl", message(50))
+        let directory = URL(fileURLWithPath: fixture.home + "/" + companion)
+        let original = Process(), replacement = Process()
+        for process in [original, replacement] {
+            process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            process.arguments = ["60"]
+            process.currentDirectoryURL = directory
+        }
+        let restarted = DispatchGroup()
+        restarted.enter()
+        original.terminationHandler = { _ in
+            defer { restarted.leave() }
+            do { try replacement.run() }
+            catch { XCTFail("Could not restart fixture process: \(error)") }
+        }
+        try original.run()
+        defer {
+            if original.isRunning { original.terminate() }
+            original.waitUntilExit()
+            if restarted.wait(timeout: .now() + 5) == .success, replacement.isRunning {
+                replacement.terminate()
+                replacement.waitUntilExit()
+            }
+        }
+        let originalPID = original.processIdentifier
+        let initial = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [originalPID]))
+        XCTAssertEqual(initial.users(in: directory.path).map(\.pid), [originalPID])
+
+        let engine = CleanupEngine(sources: [source])
+        var ctx = context()
+        ctx.scanUsage = CleanupLookup { initial }
+        ctx.allowProcessTermination = true
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let selection = try row(.olderThan30Days, rows)
+        XCTAssertEqual(selection.processUsers.map(\.pid), [originalPID])
+        var captures = 0
+        ctx.liveUsage = {
+            captures += 1
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: child))
+            if captures == 1 { return initial }
+            XCTAssertFalse(original.isRunning)
+            guard restarted.wait(timeout: .now() + 5) == .success, replacement.isRunning else {
+                XCTFail("The replacement process did not start")
+                return nil
+            }
+            let replacementPID = replacement.processIdentifier
+            XCTAssertNotEqual(replacementPID, originalPID)
+            let usage = WorktreeProcessUsage.capture(pids: [replacementPID])
+            XCTAssertEqual(usage?.users(in: directory.path).map(\.pid), [replacementPID])
+            return usage
+        }
+
+        var beganDeleting = false
+        let execution = try XCTUnwrap(engine.performMeasured([selection], ctx, progress: { update in
+            if case .phase(.deleting) = update { beganDeleting = true }
+        }).first)
+        XCTAssertEqual(captures, 2)
+        XCTAssertFalse(original.isRunning)
+        XCTAssertTrue(replacement.isRunning)
+        XCTAssertFalse(beganDeleting)
+        XCTAssertFalse(execution.result.done)
+        XCTAssertEqual(execution.result.skippedItems, 1)
+        XCTAssertEqual(execution.freed, 0)
+        let kept = tx("The item is in use again and was kept.", "El elemento volvió a estar en uso y se conservó.")
+        XCTAssertTrue(execution.result.problems.contains { $0.contains(kept) })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: child))
+    }
+
+    func testFinalCaptureChecksCompanionBeforeUnlinkingTranscript() throws {
+        let id = uuid()
+        let path = try write(transcript(id), message(50))
+        let child = try write(".claude/projects/project/" + id + "/subagents/agent.jsonl", message(50))
+        var ctx = context()
+        let selection = try row(.olderThan30Days, source.discover(ctx))
+        let owner = WorktreeProcessUsage.Owner(pid: getpid(), name: "Fixture")
+        var captures = 0
+        ctx.liveUsage = {
+            captures += 1
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: child))
+            return WorktreeProcessUsage(owners: [child: [owner]], watchers: [], inaccessible: 0,
+                                        loginAccounts: [], ownInspectionFailed: false)
+        }
+        let result = source.perform(selection, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(captures, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: child))
+    }
+
+    func testFirstCaptureRejectsAChangeToTheSharedScopeBeforeUnlink() throws {
+        let store = "/private/tmp/" + uuid()
+        defer { try? FileManager.default.removeItem(atPath: store) }
+        let oldPaths = try ["a-private", "b-reachable"].map { project in
+            let directory = store + "/projects/" + project
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+            let path = directory + "/" + uuid() + ".jsonl"
+            try Data(message(50).utf8).write(to: URL(fileURLWithPath: path))
+            return path
+        }
+        for directory in [store, store + "/projects", store + "/projects/b-reachable"] {
+            XCTAssertEqual(chmod(directory, 0o755), 0)
+        }
+        XCTAssertEqual(chmod(store + "/projects/a-private", 0o700), 0)
+        let login = WorktreeProcessUsage.Login(uid: geteuid() + 100, groups: [getegid()])
+        XCTAssertFalse(WorktreeProcessUsage.sharedLocation(oldPaths[0], login: login))
+        XCTAssertTrue(WorktreeProcessUsage.sharedLocation(oldPaths[1], login: login))
+        let engine = CleanupEngine(sources: [source])
+        var ctx = context(variables: ["CLAUDE_CONFIG_DIR": store])
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let selection = try row(.olderThan30Days, rows)
+        XCTAssertEqual(selection.paths, oldPaths)
+        XCTAssertTrue(selection.sharedAccess.users.isEmpty)
+        var captures = 0
+        ctx.liveUsage = {
+            captures += 1
+            return WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 0,
+                                        loginAccounts: [login], ownInspectionFailed: false)
+        }
+        let result = try XCTUnwrap(engine.perform([selection], ctx).first)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(captures, 1)
+        XCTAssertTrue(oldPaths.allSatisfy { FileManager.default.fileExists(atPath: $0) })
+    }
+
     func testSessionOpenedDuringBusyCheckStaysOutOfTrash() throws {
         let id = uuid()
         let path = try write(transcript(id), message(50))

@@ -54,100 +54,314 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertEqual(wtRun("/bin/chmod", ["-N", path], cwd: f.home).status, 0)
     }
 
-    func testReachableAccountIsSectionMetadataAndObservedAccountIsInUse() throws {
-        let fixture = try CleanupShardFixture()
-        defer { try? fixture.remove() }
-        let root = try fixture.directory("Library/Developer/Xcode/DerivedData/Example")
-        let uid = geteuid() + 1
-        let login = WorktreeProcessUsage.Login(uid: geteuid(), groups: [getegid()])
-        let owner = WorktreeProcessUsage.Owner(pid: 9000, name: "example", identity: nil, observedUID: uid)
-        let users: [String: Set<WorktreeProcessUsage.Owner>] = [root: [owner]]
-        for observed in [false, true] {
-            // Simulate reachability using the current UID so the fixture can keep its private permissions.
-            let usage = WorktreeProcessUsage(owners: observed ? users : [:], watchers: [], inaccessible: 0,
-                                             otherLogins: [], ownInspectionFailed: false, loginAccounts: [login])
-            var row = CleanupRow(id: "xcode:example", source: .xcode, title: "Example", detail: "",
-                                 paths: [root], safety: .safe, recognized: true, autoMarkable: true,
-                                 estimate: .init(bytes: 4096, kind: .exact), operation: .removeItems([root]))
-            row.reachableLoginUsers = usage.reachableLoginUsers(in: root)
-            row.reviewActiveUsers(usage.users(in: root))
-            let model = CleanupModel()
-            model.rows = [row]
-            model.filter = .all
-            let section = try XCTUnwrap(model.visibleSections.first)
-            XCTAssertEqual(section.items.flatMap(\.reachableUsers), [login.uid])
-            XCTAssertEqual(model.visibleReachableUsers, [login.uid])
-            XCTAssertTrue(model.visibleLoginAccess.isEmpty)
-            XCTAssertEqual(row.observedOtherLoginUsers, observed ? [uid] : [])
-            XCTAssertEqual(row.activeUser, observed ? owner : nil)
-            XCTAssertFalse(row.isUnverified)
-            XCTAssertEqual(CleanupItem.offer(row).visible(in: .safe), !observed)
-        }
+    private func loginUsage(_ uid: uid_t, failed: Bool = false) -> WorktreeProcessUsage {
+        .init(owners: [:], watchers: [], inaccessible: 1, loginAccounts: [.init(uid: uid, groups: [getegid()])],
+              ownInspectionFailed: failed)
     }
 
-    func testCacheApprovalIsScopedToWarnedLogin() throws {
+    func testHomeItemNeedsNoSharedLabelOrApproval() throws {
         let f = try CleanupShardFixture()
         defer { try? f.remove() }
         let rel = "Library/Developer/Xcode/DerivedData/App/Build/local"
         try f.write(Data("draft".utf8), at: rel)
         var ctx = f.context()
         ctx.deferChecks = true
-        // Simulate a login with access to the private test tree without changing a real account.
-        let login = WorktreeProcessUsage.Login(uid: geteuid(), groups: [getegid()])
-        let usage = WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 1, otherLogins: [login], ownInspectionFailed: false)
+        let usage = loginUsage(geteuid() + 100)
         ctx.scanUsage = CleanupLookup { usage }
         ctx.liveUsage = { usage }
         let engine = CleanupEngine(sources: [XcodeSource()])
         var rows = [CleanupRow]()
         engine.discoverAll(ctx) { rows = $0 }
-        var item = try XCTUnwrap(rows.first)
-        item.estimate = .init(bytes: 4096, kind: .exact)
-        XCTAssertEqual(item.otherLoginUsers, [login.uid])
-        XCTAssertFalse(CleanupItem.offer(item).visible(in: .safe))
-        XCTAssertFalse(XcodeSource().perform(item, ctx).done)
-        let model = CleanupModel(scanContext: ctx)
-        model.filter = .all
-        model.rows = [item]
-        model.toggleAllSelection()
-        XCTAssertEqual(model.selectedLoginAccess.map(\.id), [login.uid])
-        XCTAssertEqual(model.selectedLoginAccess.first?.itemIDs, [item.id])
-        XCTAssertNil(model.requestRemoval())
-        XCTAssertNotNil(model.requestRemoval(approvedAccounts: [login.uid]))
-        model.discardConfirmation()
-        ctx.approvedLoginUsers = item.otherLoginUsers
-        var unavailable = ctx
-        unavailable.liveUsage = {
-            WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 2, otherLogins: [login], ownInspectionFailed: true)
-        }
-        XCTAssertFalse(XcodeSource().perform(item, unavailable).done)
-        XCTAssertTrue(wtExists(f.home + "/" + rel))
-        ctx.approvedLoginUsers = []
-        item.sharedUseApproved = true
+        let item = try XCTUnwrap(rows.first)
+        XCTAssertNil(item.sharedAccess.label(accountName: { _ in "Account" }))
         XCTAssertTrue(try XCTUnwrap(engine.perform([item], ctx).first).done)
         XCTAssertFalse(wtExists(f.home + "/" + rel))
     }
 
+    func testReachableOutsideHomeRequiresManualSelectionAndShowsRecentActivity() throws {
+        let scratch = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString).path
+        let home = scratch + "/home", shared = scratch + "/shared"
+        defer { try? fm.removeItem(atPath: scratch) }
+        for path in [home, shared] {
+            try fm.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        }
+        XCTAssertEqual(chmod(scratch, 0o755), 0)
+        let owner = geteuid() + 100
+        let usage = loginUsage(owner)
+        let env = LoginEnvironment(path: [], variables: [:])
+        var ctx = CleanupContext(home: home, environment: env, tools: ToolLocator(environment: env, home: home, developerToolsInstalled: false),
+                                 runner: ToolProcess.live, runningApps: [], ownBundleID: nil,
+                                 projects: [], now: Date(), isCancelled: { false }, sameVolumeAsHome: { _ in true })
+        XCTAssertTrue(WorktreeProcessUsage.sharedLocation(shared, login: .init(uid: owner, groups: [getegid()]),
+                                                         assumeAccessOnError: false))
+        XCTAssertEqual(usage.sharedUsers(in: home, home: home), [])
+        let row = CleanupRow(id: "toolCaches:sample", source: .toolCaches, title: "Cache", detail: "",
+                             paths: [shared], measureRoots: [shared], safety: .safe, recognized: true, autoMarkable: true,
+                             estimate: .init(bytes: 2_000_000, kind: .exact), operation: .emptyContents(roots: [shared], keep: []),
+                             identities: [shared: try XCTUnwrap(CleanupFS.Identity.read(shared))])
+        let previous = appLanguageOverride
+        appLanguageOverride = "es"
+        defer { appLanguageOverride = previous }
+        let name: (uid_t) -> String? = { "Cuenta \($0)" }
+        let engine = CleanupEngine(sources: [SharedTestSource(row: row)])
+        ctx.scanUsage = CleanupLookup { usage }
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let item = try XCTUnwrap(rows.first)
+        XCTAssertEqual(item.sharedAccess.label(accountName: name), "Compartido")
+        XCTAssertTrue(item.sharedAccess.help(accountName: name)?.contains("fuera de tu carpeta personal") == true)
+        XCTAssertFalse(item.isRecommended)
+        let model = CleanupModel(scanContext: ctx, accountName: name)
+        model.rows = rows
+        model.restoreChoices()
+        model.toggleAllSelection()
+        XCTAssertTrue(model.selected.isEmpty)
+        XCTAssertTrue(model.visibleSections.isEmpty)
+        model.filter = .all
+        model.toggleAllSelection()
+        XCTAssertTrue(model.selected.isEmpty)
+        model.setSelected(item.id, true)
+        XCTAssertNotNil(model.requestRemoval()?.sharedNotice)
+        ctx.liveUsage = { usage }
+        XCTAssertFalse(try XCTUnwrap(engine.perform([item], ctx).first).done)
+        var approved = item
+        approved.discovery = nil
+        approved.sharedUseApproved = true
+        ctx.liveUsage = { self.loginUsage(owner + 1) }
+        XCTAssertFalse(try XCTUnwrap(engine.perform([approved], ctx).first).done)
+        ctx.liveUsage = { usage }
+        XCTAssertTrue(try XCTUnwrap(engine.perform([approved], ctx).first).done)
+
+        let repo = scratch + "/repo", index = repo + "/.git/index"
+        try fm.createDirectory(atPath: repo + "/.git", withIntermediateDirectories: true)
+        try Data([1]).write(to: URL(fileURLWithPath: index))
+        ctx.entryOwner = { path, uid in path == index ? owner : uid }
+        let access = CleanupSharedAccess(roots: [shared], activityRoots: [repo], usage: usage, context: ctx)
+        XCTAssertEqual(access.label(accountName: name), "Compartido · Cuenta \(owner) lo usó hace poco")
+        ctx.now.addTimeInterval(2 * 86_400)
+        XCTAssertTrue(CleanupSharedAccess(roots: [shared], activityRoots: [repo], usage: usage, context: ctx).recentUsers.isEmpty)
+    }
+
+    private struct SharedTestSource: CleanupSource {
+        let row: CleanupRow
+        let id = CleanupSourceID.toolCaches
+        func discover(_ ctx: CleanupContext) -> [CleanupRow] { [row] }
+        func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? { row.estimate }
+        func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult { .init(rowID: row.id, done: true) }
+    }
+
     func testIncompleteInspectionCannotApproveWorktreeOrListener() throws {
         let (sb, wt) = try fixture()
-        var candidate = try row(sb)
-        let login = WorktreeProcessUsage.Login(uid: geteuid(), groups: [])
-        func usage(failed: Bool) -> WorktreeProcessUsage {
-            .init(owners: [:], watchers: [], inaccessible: 1, otherLogins: [login], ownInspectionFailed: failed)
-        }
-        candidate.otherLoginUnknown = true
-        candidate.otherLoginUsers = [login.uid]
-        XCTAssertNil(WorktreeRemoval.approvedUsage(candidate, snapshot: usage(failed: false)))
-        candidate.sharedUseApproved = true
-        XCTAssertEqual(WorktreeRemoval.approvedUsage(candidate, snapshot: usage(failed: false)), [])
-        XCTAssertNil(WorktreeRemoval.approvedUsage(candidate, snapshot: usage(failed: true)))
+        let candidate = try row(sb)
+        XCTAssertEqual(WorktreeRemoval.approvedUsage(candidate, snapshot: loginUsage(geteuid() + 100)), [])
+        XCTAssertNil(WorktreeRemoval.approvedUsage(candidate, snapshot: loginUsage(geteuid() + 100, failed: true)))
         XCTAssertNil(WorktreeRemoval.approvedUsage(candidate, snapshot: nil))
-        candidate.otherLoginUsers = []
-        XCTAssertNil(WorktreeRemoval.approvedUsage(candidate, snapshot: usage(failed: false)))
         XCTAssertFalse(WorktreeProcessUsage.uninspectableSystemUID(nil))
         XCTAssertFalse(WorktreeProcessUsage.uninspectableSystemUID(geteuid()))
         XCTAssertFalse(WorktreeProcessUsage.uninspectableSystemUID(501))
         XCTAssertTrue(WorktreeProcessUsage.uninspectableSystemUID(1))
         XCTAssertTrue(wtExists(wt))
+    }
+
+    func testForeignWorktreeRootIsHiddenAndCounted() throws {
+        let (sb, wt) = try fixture()
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let foreign = geteuid() + 100
+        var ctx = f.context()
+        ctx.entryOwner = { path, uid in path == wt ? foreign : uid }
+        let scan = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: []),
+            logURL: URL(fileURLWithPath: sb.base + "/log"), readOnly: true, onlyRepos: [sb.repo],
+            onRow: { _ in XCTFail("A foreign worktree was streamed") })
+        XCTAssertTrue(scan.rows.isEmpty)
+        XCTAssertTrue(scan.hidden[sb.repo]?[wt] == foreign)
+        XCTAssertTrue(wtExists(wt))
+        let previous = appLanguageOverride
+        appLanguageOverride = "es"
+        defer { appLanguageOverride = previous }
+        let model = CleanupModel(accountName: { _ in nil })
+        model.hiddenWorktrees = scan.hidden
+        XCTAssertNil(model.hiddenWorktreeFootnote)
+        model.filter = .all
+        XCTAssertEqual(model.hiddenWorktreeFootnote, "1 worktree es de otra cuenta. Bórralo desde esa cuenta.")
+        XCTAssertTrue(model.visibleSections.isEmpty)
+    }
+
+    func testMixedOwnershipCacheOmittedAtScanAndKeptAfterConfirmation() throws {
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let base = "Library/Developer/Xcode/DerivedData/App/Build"
+        try f.write(Data([1]), at: base + "/mine")
+        var ctx = f.context()
+        let foreignFile = f.home + "/" + base + "/nested/theirs"
+        ctx.entryOwner = { path, uid in path == foreignFile ? uid + 100 : uid }
+        let engine = CleanupEngine(sources: [XcodeSource()])
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let offer = try XCTUnwrap(rows.first)
+        try f.write(Data([2]), at: base + "/nested/theirs")
+        let result = try XCTUnwrap(engine.perform([offer], ctx).first)
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(result.deletionWasBlocked)
+        XCTAssertEqual(result.problems, [CleanupFS.foreignFilesMessage])
+        XCTAssertTrue(wtExists(foreignFile))
+        XCTAssertTrue(wtExists(f.home + "/" + base + "/mine"))
+        engine.discoverAll(ctx) { rows = $0 }
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testMixedOwnershipWorktreeLockedAtScanAndKeptAfterConfirmation() throws {
+        let (sb, wt) = try fixture()
+        try sb.write("node_modules/pkg/same-owner", "generated", in: wt)
+        let approved = try row(sb)
+        let path = wt + "/node_modules/pkg/foreign"
+        let foreign = geteuid() + 100
+        try sb.write("node_modules/pkg/foreign", "generated by another account", in: wt)
+        let lookup: (String, uid_t) -> uid_t = { name, uid in name == path ? foreign : uid }
+        let issue = Core.remove(approved.node, repoRoot: sb.repo, confirmed: true, busyDirs: [],
+                                approvedLoss: true, entryOwner: lookup)
+        XCTAssertTrue(issue?.contains(CleanupFS.foreignFilesMessage) == true)
+        XCTAssertTrue(wtExists(path))
+        XCTAssertTrue(wtExists(wt + "/node_modules/pkg/same-owner"))
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        var ctx = f.context()
+        ctx.entryOwner = lookup
+        let scanned = CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: []),
+            logURL: URL(fileURLWithPath: sb.base + "/log"), readOnly: true, onlyRepos: [sb.repo])
+        let locked = try XCTUnwrap(scanned.rows.first)
+        XCTAssertEqual(locked.node.foreignFilesOwner, foreign)
+        XCTAssertFalse(locked.canSelectForCleanup)
+        XCTAssertFalse(locked.preselectedForCleanup())
+    }
+
+    func testIncompleteOwnershipWalkKeepsWholeXcodeRoot() throws {
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let relative = "Library/Developer/Xcode/DerivedData/App/Build"
+        try f.write(Data([1]), at: relative + "/first")
+        try f.write(Data([2]), at: relative + "/unreadable/theirs")
+        let root = f.home + "/" + relative
+        var context = f.context()
+        let source = XcodeSource()
+        let row = try XCTUnwrap(source.discover(context).first)
+        context.entryOwner = { path, uid in path == root + "/unreadable/theirs" ? uid + 100 : uid }
+        XCTAssertEqual(chmod(root + "/unreadable", 0), 0)
+        defer { chmod(root + "/unreadable", 0o755) }
+        let result = source.perform(row, context)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.freedBytes, 0)
+        XCTAssertTrue(result.problems.contains { $0.contains(CleanupFS.incompleteInventoryMessage) })
+        XCTAssertTrue(wtExists(root + "/first"))
+        XCTAssertEqual(chmod(root + "/unreadable", 0o755), 0)
+        XCTAssertTrue(wtExists(root + "/unreadable/theirs"))
+    }
+
+    func testStatusWarningOrErrorLocksMixedWorktreeDuringScan() throws {
+        for warning in [true, false] {
+            let (sb, wt) = try fixture()
+            let f = try CleanupShardFixture()
+            defer { try? f.remove() }
+            let nested = wt + "/private"
+            try sb.write("private/unreadable", "keep", in: wt)
+            try sb.write("node_modules/foreign", "keep", in: wt)
+            if warning { XCTAssertEqual(chmod(nested, 0), 0) }
+            else {
+                let index = try sb.git(["rev-parse", "--git-path", "index"], in: wt)
+                try Data("broken index".utf8).write(to: URL(fileURLWithPath: index))
+            }
+            defer { chmod(nested, 0o755) }
+            var context = f.context()
+            context.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: f.home + "/previews"))
+            context.entryOwner = { path, uid in path == wt + "/node_modules/foreign" ? uid + 100 : uid }
+            let scan = CleanupModel.scanRepos(context, engine: CleanupEngine(sources: []),
+                logURL: URL(fileURLWithPath: sb.base + "/log"), readOnly: true, onlyRepos: [sb.repo],
+                onRow: { XCTAssertFalse($0.canSelectForCleanup) })
+            let locked = try XCTUnwrap(scan.rows.first)
+            let issue = try XCTUnwrap(locked.statusBlock)
+            let model = CleanupModel()
+            model.filter = .all
+            model.worktrees = [locked]
+            let leaf = try XCTUnwrap(model.visibleSections.first?.children.first)
+            XCTAssertTrue(leaf.facts.contains { $0.kind == .lock && $0.detail == issue.text })
+            XCTAssertFalse(model.canToggle(leaf))
+            model.toggleSelection(leaf)
+            XCTAssertNil(model.requestRemoval())
+            if !warning { XCTAssertEqual(locked.node.foreignFilesOwner, getuid() + 100) }
+            XCTAssertTrue(wtExists(wt + "/README.md"))
+        }
+    }
+
+    func testUncertainGroupAccessOutsideHomeIsSharedAtScanAndExecution() throws {
+        let parent = "/private/tmp/" + UUID().uuidString
+        defer { try? fm.removeItem(atPath: parent) }
+        let home = parent + "/home", outside = parent + "/shared"
+        try fm.createDirectory(atPath: home, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(parent, 0o755), 0)
+        for path in [home, outside] { XCTAssertEqual(chmod(path, 0o750), 0) }
+        let unknown = WorktreeProcessUsage.Login(uid: .max - 10)
+        XCTAssertNil(unknown.groups)
+        let usage = WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 1, loginAccounts: [unknown], ownInspectionFailed: false)
+        XCTAssertEqual(usage.sharedUsers(in: home, home: home), [])
+        XCTAssertEqual(usage.sharedUsers(in: outside, home: home), [unknown.uid])
+        var ctx = CleanupContext(home: home, environment: .init(path: [], variables: [:]),
+            tools: ToolLocator(environment: .init(path: [], variables: [:]), home: home, developerToolsInstalled: false),
+            runner: ToolProcess.live, runningApps: [], ownBundleID: nil, projects: [], now: Date(),
+            isCancelled: { false }, sameVolumeAsHome: { _ in true })
+        let access = CleanupSharedAccess(roots: [outside], usage: usage, context: ctx)
+        XCTAssertEqual(access.users, [unknown.uid])
+        ctx.liveUsage = { usage }
+        XCTAssertNil(ctx.busyPaths(for: outside))
+        ctx.approvedSharedAccess = access
+        XCTAssertEqual(ctx.busyPaths(for: outside), [])
+    }
+
+    func testFinalAppAndWorktreeProcessChecksFollowOwnershipWalk() throws {
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let relative = "Library/Developer/Xcode/DerivedData/App/Build/child"
+        try f.write(Data([1]), at: relative)
+        let path = f.home + "/" + relative
+        var busy = false, opened = false
+        let base = f.context()
+        var context = CleanupContext(home: base.home, environment: base.environment, tools: base.tools, runner: base.runner,
+            runningApps: [], ownBundleID: nil, projects: [], now: base.now, isCancelled: { false },
+            sameVolumeAsHome: base.sameVolumeAsHome, refreshRunningApps: {
+                opened ? [.init(bundleID: "com.apple.dt.Xcode", name: "Xcode", executableName: "Xcode")] : []
+            }, resourceUsage: { busy ? [$0] : [] })
+        let source = XcodeSource()
+        let row = try XCTUnwrap(source.discover(context).first)
+        context.entryOwner = { name, uid in
+            if name == path { opened = true }
+            return uid
+        }
+        let result = source.perform(row, context)
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(result.problems.contains { $0.contains("Xcode") })
+        XCTAssertTrue(wtExists(path))
+        opened = false
+        context.entryOwner = { name, uid in
+            if name == path { busy = true }
+            return uid
+        }
+        XCTAssertFalse(source.perform(row, context).done)
+        XCTAssertTrue(wtExists(path))
+
+        let (sb, wt) = try fixture()
+        let node = try XCTUnwrap(Core.scan(repoRoot: sb.repo, busyDirs: []).roots.first)
+        var backedUp = false, ownershipChecked = false, idleChecked = false
+        let issue = Core.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [], beforeFirstUnlink: {
+            XCTAssertTrue(ownershipChecked)
+            idleChecked = true
+            throw WorktreeCleanupError(message: "busy test fixture")
+        }, afterPublish: { _ in backedUp = true }, entryOwner: { path, uid in
+            if backedUp && path == wt + "/README.md" { ownershipChecked = true }
+            return uid
+        })
+        XCTAssertTrue(idleChecked)
+        XCTAssertNotNil(issue)
+        XCTAssertTrue(wtExists(wt + "/README.md"))
     }
 
     func testCacheChecksUsageOnceBeforeDeletion() throws {

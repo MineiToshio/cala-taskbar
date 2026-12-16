@@ -29,12 +29,9 @@ struct WorktreeRow: Identifiable, Equatable {
     /// Size of the physical copy, including nested worktrees.
     var deleteBytes: Int64?
     var usageUnknown = false
-    var otherLoginUnknown = false
     var individuallyApproved = false
     var inventoryRetryFailed = false
-    var otherLoginUsers = Set<uid_t>()
-    var reachableLoginUsers = Set<uid_t>()
-    var observedOtherLoginUsers: Set<uid_t> { Set(processUsers.compactMap(\.otherLoginUID)) }
+    var sharedAccess = CleanupSharedAccess()
     var ignoredLossSummary: WorktreeIgnoredLossSummary { node.ignoredLossSummary }
     var sharedUseApproved = false
     var requiresIndividualApproval: Bool { isLocked }
@@ -86,7 +83,7 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var finishedForCleanup: Bool {
-        canDelete && !isLocked && !isInUse && !isUnverified && !otherLoginUnknown && (node.pinnedInventory != nil || node.previewMetadataCount != nil)
+        canSelectForCleanup && !isLocked && !isInUse && !isUnverified && sharedAccess.users.isEmpty && (node.pinnedInventory != nil || node.previewMetadataCount != nil)
     }
 
     var isLocked: Bool { node.locked || verdict == .locked }
@@ -164,16 +161,20 @@ struct WorktreeRow: Identifiable, Equatable {
         return messages.isEmpty ? nil : messages.joined(separator: " ")
     }
 
+    var statusBlock: WorktreeVerificationIssue? {
+        node.verificationIssue?.step == .status ? node.verificationIssue : nil
+    }
+
     var canSelectForCleanup: Bool {
-        canDelete
+        canDelete && node.foreignFilesOwner == nil && statusBlock == nil
     }
 
     var displayName: String { node.branch ?? (node.head.isEmpty ? name : String(node.head.prefix(7))) }
 
-    func pinInventory(isCancelled: () -> Bool) -> WorktreeRow {
+    func pinInventory(isCancelled: () -> Bool, entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }) -> WorktreeRow {
         var row = self
         if canDelete {
-            WorktreeCleanupCore.previewDeletion(&row.node, isCancelled: isCancelled)
+            WorktreeCleanupCore.previewDeletion(&row.node, isCancelled: isCancelled, entryOwner: entryOwner)
             if row.node.pinnedInventory == nil, !isCancelled() {
                 row.inventoryIssue = .init(.inventory, .unavailable)
             }
@@ -181,11 +182,13 @@ struct WorktreeRow: Identifiable, Equatable {
         return row
     }
 
-    func prepareInventory(isCancelled: () -> Bool) -> WorktreeRow? {
+    func prepareInventory(isCancelled: () -> Bool, entryOwner: (String, uid_t) -> uid_t = { _, uid in uid },
+                          onForeignOwner: ((uid_t) -> Void)? = nil) -> WorktreeRow? {
         guard !isCancelled(), WorktreeCleanupCore.matchesScan(node) else { return nil }
         if node.pinnedInventory != nil { return self }
         guard inventoryIssue == nil else { return nil }
-        var checked = pinInventory(isCancelled: isCancelled)
+        var checked = pinInventory(isCancelled: isCancelled, entryOwner: entryOwner)
+        if let uid = checked.node.foreignFilesOwner { onForeignOwner?(uid) }
         guard let pin = checked.node.pinnedInventory, checked.node.adminInventory == node.adminInventory else { return nil }
         checked.deleteBytes = pin.allocatedBytes
         return checked
@@ -398,11 +401,12 @@ enum WorktreeRemoval {
         run(plan, usage: { _ in busyDirs })
     }
 
-    static func approvedUsage(_ row: WorktreeRow, snapshot: WorktreeProcessUsage?) -> Set<WorktreeProcessUsage.Owner>? {
+    static func approvedUsage(_ row: WorktreeRow, snapshot: WorktreeProcessUsage?,
+                              home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Set<WorktreeProcessUsage.Owner>? {
         // A shared-location warning covers only the logins named by that scan.
         // It cannot approve a failure to inspect our own processes or a new writer.
         guard let snapshot, !snapshot.ownInspectionFailed,
-              snapshot.otherUsers(in: row.id).isSubset(of: row.sharedUseApproved ? row.otherLoginUsers : []) else { return nil }
+              snapshot.sharedUsers(in: row.id, home: home) == (row.sharedUseApproved ? row.sharedAccess.users : []) else { return nil }
         let current = snapshot.users(in: row.id)
         if current.isEmpty { return [] }
         guard row.isInUse, current.isSubset(of: row.processUsers) else { return nil }
@@ -412,11 +416,13 @@ enum WorktreeRemoval {
     static func runLive(_ plan: WorktreePlan, captureUsage: @escaping () -> WorktreeProcessUsage?, allowTermination: Bool,
                         recoveryLog: URL, shouldStart: ((WorktreeRow) -> Bool)? = nil,
                         progress: ((CleanupDeletionUpdate) -> Void)? = nil,
+                        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+                        entryOwner: @escaping (String, uid_t) -> uid_t = { _, uid in uid },
                         didFinish: ((WorktreeRow, Bool, Int64, String?, Bool) -> Void)? = nil) -> Outcome {
         let rows = Dictionary(plan.deletions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return run(plan, usage: { path in
             let snapshot = captureUsage()
-            guard let row = rows[path], let usage = approvedUsage(row, snapshot: snapshot) else { return nil }
+            guard let row = rows[path], let usage = approvedUsage(row, snapshot: snapshot, home: home) else { return nil }
             guard !usage.isEmpty else { return [] }
             guard allowTermination, row.processUsers.allSatisfy(\.canTerminate),
                   WorktreeCleanupCore.matchesScan(row.node),
@@ -424,8 +430,9 @@ enum WorktreeRemoval {
             progress?(.phase(.checking))
             guard WorktreeDirectoryID.read(path) == row.node.identity else { return nil }
             return WorktreeProcessUsage.terminate(usage) ? [] : nil
-        }, finishedOnly: true, recoveryLog: recoveryLog, shouldStart: shouldStart, progress: progress,
-           confirmIdleBeforeUnlink: { row in approvedUsage(row, snapshot: captureUsage()) == [] }, didFinish: didFinish)
+        }, finishedOnly: true, home: home, recoveryLog: recoveryLog, shouldStart: shouldStart, progress: progress,
+           confirmIdleBeforeUnlink: { row in approvedUsage(row, snapshot: captureUsage(), home: home) == [] },
+           entryOwner: entryOwner, didFinish: didFinish)
     }
 
     static func run(_ plan: WorktreePlan, busy: @escaping () -> [String]?, finishedOnly: Bool = false) -> Outcome {
@@ -437,6 +444,7 @@ enum WorktreeRemoval {
                     recoveryLog: URL? = nil, shouldStart: ((WorktreeRow) -> Bool)? = nil,
                     progress: ((CleanupDeletionUpdate) -> Void)? = nil,
                     confirmIdleBeforeUnlink: ((WorktreeRow) -> Bool)? = nil,
+                    entryOwner: @escaping (String, uid_t) -> uid_t = { _, uid in uid },
                     didFinish: ((WorktreeRow, Bool, Int64, String?, Bool) -> Void)? = nil) -> Outcome {
         var out = Outcome()
         let unavailable = tx("The worktree is in use or unavailable.", "El worktree está en uso o no está disponible.")
@@ -455,7 +463,7 @@ enum WorktreeRemoval {
                 out.problems.append(note ?? reason)
             }
             let path = proposed.id
-            guard !proposed.inventoryRetryFailed, !proposed.otherLoginUnknown || proposed.sharedUseApproved,
+            guard proposed.statusBlock == nil, !proposed.inventoryRetryFailed, proposed.sharedAccess.users.isEmpty || proposed.sharedUseApproved,
                   !proposed.requiresIndividualApproval || proposed.individuallyApproved else {
                 let reason = proposed.verificationReason ?? proposed.warning ?? unavailable
                 recordProblem(reason, note: proposed.displayName + " · " + reason)
@@ -498,7 +506,7 @@ enum WorktreeRemoval {
                 }, deletionRoots: plan.affectedRoots + plan.otherDeletionRoots,
                    bundleSupport: recoveryLog?.deletingLastPathComponent(), warnings: { out.problems.append($0) },
                    integrityFailure: { out.integrityWarnings.append($0) },
-                   progress: progress, recordDeletedBytes: { bytes += $0 })
+                   progress: progress, recordDeletedBytes: { bytes += $0 }, entryOwner: entryOwner)
             if let issue {
                 let note = CleanupText.worktreeProblem(issue)
                 let prefix = row.node.name + ": "
@@ -552,7 +560,7 @@ enum Cleanup {
     static func busyPaths(for path: String, includeSelf: Bool,
                           processUsage: (Bool) -> WorktreeProcessUsage? = { WorktreeProcessUsage.capture(includeSelf: $0) }) -> [String]? {
         guard let identity = CleanupFS.Identity.read(path), [S_IFDIR, S_IFREG].contains(identity.type),
-              let usage = processUsage(includeSelf), !usage.ownInspectionFailed, !usage.mayBeUsedByAnotherLogin(path),
+              let usage = processUsage(includeSelf), !usage.ownInspectionFailed, usage.sharedUsers(in: path, home: FileManager.default.homeDirectoryForCurrentUser.path).isEmpty,
               CleanupFS.Identity.read(path) == identity else { return nil }
         return usage.owner(in: path) == nil ? [] : [path]
     }
@@ -704,13 +712,34 @@ enum CleanupItem {
         return id
     }
 
+    func matchesSharedSelection(_ other: Self) -> Bool {
+        guard id == other.id, sharedAccess.sameReachability(as: other.sharedAccess) else { return false }
+        switch (self, other) {
+        case let (.offer(a), .offer(b)):
+            return a.source == b.source && a.paths == b.paths && a.measureRoots == b.measureRoots
+                && a.identities == b.identities && a.operation == b.operation && a.warning == b.warning
+                && a.canonicalSelectionRoots == b.canonicalSelectionRoots
+                && a.conversationFilter == b.conversationFilter && a.conversationItems == b.conversationItems
+                && a.dependencyFolders == b.dependencyFolders && a.revealPath == b.revealPath
+                && !a.usageInspectionFailed && !b.usageInspectionFailed
+        case let (.worktree(a), .worktree(b)):
+            return a.repoRoot == b.repoRoot && a.node.identity == b.node.identity
+                && a.node.head == b.node.head && a.node.adminPath == b.node.adminPath
+                && a.node.adminInventory == b.node.adminInventory && a.node.pinnedInventory == b.node.pinnedInventory
+                && a.node.lockIdentity == b.node.lockIdentity && a.warning == b.warning
+                && !a.usageUnknown && !b.usageUnknown
+        default:
+            return false
+        }
+    }
+
     func visible(in filter: CleanupFilter) -> Bool {
         switch self {
         case .offer(let row):
-            guard row.canOfferCleanup, filter == .all || !row.awaitingClaims else { return false }
-            if let age = row.conversationFilter { return filter == .all || (age.isSafe && !row.isUnverified && row.otherLoginUsers.isEmpty && row.processUsers.isEmpty) }
+            guard row.canOfferCleanup, filter == .all || (!row.awaitingClaims && !row.needsCacheInventory) else { return false }
+            if let age = row.conversationFilter { return filter == .all || (age.isSafe && !row.isUnverified && row.sharedAccess.users.isEmpty && row.processUsers.isEmpty) }
             return filter == .all || (row.safety == .safe && row.recognized && row.warning == nil
-                && !row.isUnverified && row.otherLoginUsers.isEmpty && row.processUsers.isEmpty)
+                && !row.isUnverified && row.sharedAccess.users.isEmpty && row.processUsers.isEmpty)
         case .worktree(let row):
             return filter == .all || (row.preselectedForCleanup() && row.warning == nil)
         }
@@ -769,12 +798,15 @@ struct CleanupNode: Identifiable {
     }
 
     var diagnostic = false
+    var diagnosticSharedAccess: CleanupSharedAccess?
+    var rowSharedAccess: CleanupSharedAccess? { item?.sharedAccess ?? diagnosticSharedAccess }
     var cachedItems: [CleanupItem]?
     var selectableItems: [CleanupItem]?
     var items: [CleanupItem] { cachedItems ?? (item.map { [$0] } ?? groupedItems + children.flatMap(\.items)) }
 
     static func bulkItems(_ items: [CleanupItem]) -> [CleanupItem] {
         items.filter {
+            guard $0.sharedAccess.users.isEmpty else { return false }
             switch $0 {
             case .worktree(let row): return !row.requiresIndividualApproval && row.canSelectForCleanup
             case .offer(let row): return row.canOfferCleanup
@@ -795,6 +827,7 @@ struct CleanupNode: Identifiable {
     var expandableNodes: [Self] { (canExpand ? [self] : []) + children.flatMap(\.expandableNodes) }
 
     func filtered(_ filter: CleanupFilter) -> Self? {
+        if filter == .safe, rowSharedAccess?.users.isEmpty == false { return nil }
         if diagnostic { return filter == .all || removalDetail != nil ? self : nil }
         if let item { return item.visible(in: filter) || removalDetail != nil ? self : nil }
         var node = self
@@ -916,13 +949,28 @@ struct CleanupConfirmation: Identifiable {
     let itemsWithLosses: Int
     let approvedBrowserIDs: Set<String>
     private let quitNames: [String]
+    let sharedNotice: String?
 
-    init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = []) {
+    init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = [],
+         accountName: (uid_t) -> String? = CleanupSharedAccess.accountName) {
         self.total = total
         count = worktrees.count + Set(offers.map { CleanupItem.offer($0).selectionID }).count
         itemsWithLosses = worktrees.filter(\.hasUnbackedLoss).count
             + Set(offers.filter(\.hasUnbackedLoss).map { CleanupItem.offer($0).selectionID }).count
 
+        let shared = (offers.map(CleanupItem.offer) + worktrees.map(CleanupItem.worktree)).filter { !$0.sharedAccess.users.isEmpty }
+        if shared.isEmpty {
+            sharedNotice = nil
+        } else {
+            let count = Set(shared.map(\.selectionID)).count
+            let accounts = Set(shared.flatMap { $0.sharedAccess.users })
+            let names = CleanupSharedAccess.names(for: accounts, lookup: accountName)
+            sharedNotice = accounts.count == 1
+                ? tx("In shared folders (\(count)): if \(names) is using them, they will stop working for that account.",
+                     "En carpetas compartidas (\(count)): si \(names) los está usando, dejarán de funcionarle.")
+                : tx("In shared folders (\(count)): if \(names) are using them, they will stop working for those accounts.",
+                     "En carpetas compartidas (\(count)): si \(names) los están usando, dejarán de funcionarles.")
+        }
         let openBrowsers = offers.map { ($0.title, $0.openBrowserIDs(apps)) }.filter { !$0.1.isEmpty }
         approvedBrowserIDs = Set(openBrowsers.flatMap { $0.1 })
         let users = worktrees.map(\.processUsers) + offers.map(\.processUsers)
@@ -1034,11 +1082,14 @@ final class CleanupModel: ObservableObject {
     var worktrees: [WorktreeRow] {
         get { worktreeRows }
         set {
+            let marked = Set(actions.keys).union(pendingMarks.keys).union(sharedChoices.keys)
+            let previous = worktreeRows.filter { marked.contains($0.id) }.map(CleanupItem.worktree)
             objectWillChange.send()
             worktreeRows = newValue
             worktreeIndices = Dictionary(newValue.enumerated().map { ($0.element.id, $0.offset) },
                                          uniquingKeysWith: { first, _ in first })
             invalidateOffers(in: ["worktrees"])
+            reconcileSharedMarks(previous)
         }
     }
 
@@ -1047,10 +1098,13 @@ final class CleanupModel: ObservableObject {
     var rows: [CleanupRow] {
         get { offerRows }
         set {
+            let marked = selected.union(pendingMarks.keys).union(sharedChoices.keys)
+            let previous = offerRows.filter { marked.contains($0.id) }.map(CleanupItem.offer)
             objectWillChange.send()
             offerRows = newValue
             indexOffers()
             invalidateOffers()
+            reconcileSharedMarks(previous)
         }
     }
 
@@ -1140,6 +1194,9 @@ final class CleanupModel: ObservableObject {
             guard oldValue != filter else { return }
             invalidateGroupSelection()
             guard filter == .safe else { return }
+            sharedChoices.removeAll()
+            cachedPlan = nil
+            cachedSelected = nil
             if !conversationFilter.isSafe { conversationFilter = .olderThan30Days }
             _ = visibleSections
             let visible = cachedVisibleIDs[filter] ?? []
@@ -1167,8 +1224,6 @@ final class CleanupModel: ObservableObject {
     private(set) var selectionSizeRevision = 0
     private(set) var sectionBuildCount = 0
     private var cachedVisibleIDs: [CleanupFilter: Set<String>] = [:]
-    private var cachedLoginAccess: [CleanupFilter: [CleanupLoginAccess]] = [:]
-    private var cachedReachableUsers: [CleanupFilter: Set<uid_t>] = [:]
     private var cachedCheckAll: [CleanupFilter: [CleanupItem]] = [:]
     private var cachedGroupSelections: [String: CleanupGroupSelection] = [:]
     private var cachedSizeLabels: [String: CleanupSizeLabel] = [:]
@@ -1188,8 +1243,6 @@ final class CleanupModel: ObservableObject {
         cachedSections.removeAll()
         cachedVisibleIDs.removeAll()
         cachedCheckAll.removeAll()
-        cachedLoginAccess.removeAll()
-        cachedReachableUsers.removeAll()
         invalidateGroupSelection()
     }
 
@@ -1236,10 +1289,31 @@ final class CleanupModel: ObservableObject {
         didSet { invalidateGroupSelection() }
     }
     private var approvedRemoval: Removal?
+    private var sharedChoices: [String: CleanupItem] = [:]
+    private var invalidatedSharedMarks = Set<String>()
     private var sourceChoices: [String: (row: CleanupRow, checked: Bool)] = [:]
     private var individualChoices: [String: WorktreeRow] = [:] { didSet { cachedPlan = nil } }
     private var worktreeChoices: [String: (identity: WorktreeDirectoryID, warning: String?, loginUsers: Set<uid_t>, checked: Bool)] = [:]
-    private let accountName: (uid_t) -> String
+    let accountName: (uid_t) -> String?
+    @Published var hiddenWorktrees: [String: [String: uid_t]] = [:]
+
+    var hiddenWorktreeFootnote: String? {
+        guard filter == .all else { return nil }
+        let copies = hiddenWorktrees.values.reduce(into: [String: uid_t]()) { all, repo in
+            all.merge(repo) { uid, _ in uid }
+        }
+        let counts = Dictionary(grouping: copies.values, by: accountName)
+        guard !counts.isEmpty else { return nil }
+        return counts.keys.sorted { ($0 ?? "") < ($1 ?? "") }.map { name in
+            let count = counts[name, default: []].count
+            let owner = name ?? tx("another account", "otra cuenta")
+            return count == 1
+                ? tx("1 worktree belongs to \(owner). Delete it from that account.",
+                     "1 worktree es de \(owner). Bórralo desde esa cuenta.")
+                : tx("\(count) worktrees belong to \(owner). Delete them from that account.",
+                     "\(count) worktrees son de \(owner). Bórralos desde esa cuenta.")
+        }.joined(separator: " ")
+    }
     let engine: CleanupEngine
     private var scanReuse = CleanupScanReuse()
     private var dependencyProjectOrder: [String] = []
@@ -1306,9 +1380,11 @@ final class CleanupModel: ObservableObject {
         CleanupTiming.measure("main apply row batch") {
             var changedSections = Set<String>(), measuredIDs = Set<String>()
             var reconcile = false, selectedSizeChanged = false
+            var previousMarks: [CleanupItem] = []
             for row in offers {
                 guard let index = offerIndices[row.id] else { continue }
                 let old = offerRows[index]
+                if selected.contains(old.id) || pendingMarks[old.id] != nil || sharedChoices[old.id] != nil { previousMarks.append(.offer(old)) }
                 var comparison = old
                 comparison.estimate = row.estimate
                 comparison.isMeasuring = row.isMeasuring
@@ -1333,6 +1409,7 @@ final class CleanupModel: ObservableObject {
                     continue
                 }
                 let old = worktreeRows[index]
+                if actions[old.id] != nil || pendingMarks[old.id] != nil || sharedChoices[old.id] != nil { previousMarks.append(.worktree(old)) }
                 var comparison = old
                 comparison.deleteBytes = row.deleteBytes
                 comparison.emptyBytes = row.emptyBytes
@@ -1354,6 +1431,7 @@ final class CleanupModel: ObservableObject {
                 offerPathIndex = nil
                 invalidateOffers(in: changedSections)
             }
+            reconcileSharedMarks(previousMarks)
             if selectedSizeChanged {
                 cachedPlan = nil
                 cachedSelected = nil
@@ -1419,7 +1497,7 @@ final class CleanupModel: ObservableObject {
 
     init(selectionEstimator: CleanupSelectionEstimator = .init(), runningApps: [RunningAppInfo] = [],
          scanContext: CleanupContext? = nil, cleanupSources: [CleanupSource]? = nil,
-         accountName: @escaping (uid_t) -> String = CleanupLoginAccess.accountName) {
+         accountName: @escaping (uid_t) -> String? = CleanupSharedAccess.accountName) {
         self.accountName = accountName
         self.runningApps = runningApps
         self.scanContext = scanContext
@@ -1490,20 +1568,23 @@ final class CleanupModel: ObservableObject {
 
     func chooseConversation(_ filter: AgentConversationFilter) {
         guard filter != conversationFilter, availableConversationFilters.contains(filter) else { return }
-        let keepClaude = conversationOffers.contains { !$0.isCodexHistory && selected.contains($0.id) }
+        let keepClaude = conversationOffers.contains {
+            !$0.isCodexHistory && $0.sharedAccess.users.isEmpty && selected.contains($0.id)
+        }
         for row in conversationOffers {
+            sharedChoices.removeValue(forKey: row.id)
             sourceChoices.removeValue(forKey: row.id)
             pendingMarks.removeValue(forKey: row.id)
         }
         conversationFilter = filter
         if keepClaude {
-            setSelected(conversationOffers.filter { !$0.isCodexHistory }, true)
+            setItems(conversationOffers.filter { !$0.isCodexHistory }.map(CleanupItem.offer), true)
         }
         restoreChoices()
     }
 
     func checkConversation(_ checked: Bool) {
-        if let row = conversationOffers.first(where: { !$0.isCodexHistory }) { setSelected([row], checked) }
+        if let row = conversationOffers.first(where: { !$0.isCodexHistory }) { setSelected(row.id, checked) }
     }
 
     func isSelected(_ item: CleanupItem) -> Bool {
@@ -1515,6 +1596,7 @@ final class CleanupModel: ObservableObject {
     }
 
     func canSelect(_ item: CleanupItem) -> Bool {
+        if !item.sharedAccess.users.isEmpty && (filter != .all || item.pending) { return false }
         switch item {
         case .offer(let row): return canSelect(row)
         case .worktree(let row): return row.canSelectForCleanup
@@ -1548,12 +1630,7 @@ final class CleanupModel: ObservableObject {
 
     func toggleSelection(_ node: CleanupNode) {
         if let item = node.item {
-            guard canSelect(item) else { return }
-            if case .worktree(let row) = item, row.requiresIndividualApproval {
-                guard filter == .all else { return }
-                individualChoices[row.id] = isSelected(item) ? nil : row
-            }
-            setItems([item], !isSelected(item))
+            setIndividualItem(item, !isSelected(item))
             return
         }
         let items = groupItems(node)
@@ -1589,6 +1666,7 @@ final class CleanupModel: ObservableObject {
             suppressDefaults = true
             sourceChoices.removeAll()
             let manual = Set(worktrees.filter(\.requiresIndividualApproval).map(\.id))
+            sharedChoices = sharedChoices.filter { manual.contains($0.key) }
             worktreeChoices = worktreeChoices.filter { manual.contains($0.key) }
             pendingMarks = pendingMarks.filter { manual.contains($0.key) }
             selected = []
@@ -1600,18 +1678,68 @@ final class CleanupModel: ObservableObject {
 
     func setSelected(_ id: String, _ on: Bool) {
         guard let row = rows.first(where: { $0.id == id }) else { return }
-        setSelected([row], on)
+        setIndividualItem(.offer(row), on)
     }
 
     func setSelected(_ offers: [CleanupRow], _ on: Bool) {
         setItems(offers.map(CleanupItem.offer), on)
     }
 
-    private func setItems(_ items: [CleanupItem], _ on: Bool) {
+    private func hasSharedApproval(_ item: CleanupItem) -> Bool {
+        guard !item.sharedAccess.users.isEmpty else { return true }
+        return filter == .all && sharedChoices[item.id]?.matchesSharedSelection(item) == true
+    }
+
+    private func setIndividualItem(_ shown: CleanupItem, _ on: Bool) {
+        let item = currentItem(shown)
+        if on {
+            guard canSelect(item) else { return }
+            if !item.sharedAccess.users.isEmpty {
+                guard !shown.sharedAccess.users.isEmpty, shown.matchesSharedSelection(item) else { return }
+                sharedChoices[item.id] = item
+            }
+        }
+        if case .worktree(let row) = item, row.requiresIndividualApproval {
+            guard filter == .all, case .worktree(let displayed) = shown,
+                  !on || displayed.isLocked && displayed.node.lockIdentity == row.node.lockIdentity else { return }
+            individualChoices[row.id] = on ? displayed : nil
+        }
+        setItems([item], on, individually: true)
+    }
+
+    private func reconcileSharedMarks(_ previous: [CleanupItem]) {
+        let invalid = Set(previous.compactMap { old -> String? in
+            let current: CleanupItem?
+            switch old {
+            case .offer: current = offerIndices[old.id].map { .offer(offerRows[$0]) }
+            case .worktree: current = worktreeIndices[old.id].map { .worktree(worktreeRows[$0]) }
+            }
+            let hasSharedAccess = !old.sharedAccess.users.isEmpty || current.map { !$0.sharedAccess.users.isEmpty } == true
+            guard hasSharedAccess, current.map({ old.matchesSharedSelection($0) }) != true else { return nil }
+            return old.id
+        })
+        guard !invalid.isEmpty else { return }
+        invalidatedSharedMarks.formUnion(invalid)
+        for id in invalid {
+            sharedChoices.removeValue(forKey: id)
+            individualChoices.removeValue(forKey: id)
+            sourceChoices.removeValue(forKey: id)
+            worktreeChoices.removeValue(forKey: id)
+            pendingMarks.removeValue(forKey: id)
+        }
+        selected.subtract(invalid)
+        actions = actions.filter { !invalid.contains($0.key) }
+    }
+
+    private func setItems(_ items: [CleanupItem], _ on: Bool, individually: Bool = false) {
         var updated = selected, updatedActions = actions, marks = pendingMarks
         for old in items {
             let item = currentItem(old)
-            if !on {
+            if on {
+                if !item.sharedAccess.users.isEmpty && (!individually || !hasSharedApproval(item)) { continue }
+                invalidatedSharedMarks.remove(item.id)
+            } else {
+                sharedChoices.removeValue(forKey: item.id)
                 updated.remove(item.id)
                 updatedActions.removeValue(forKey: item.id)
                 marks.removeValue(forKey: item.id)
@@ -1630,7 +1758,7 @@ final class CleanupModel: ObservableObject {
                 }
             case .worktree(let row):
                 if row.canSelectForCleanup, let identity = row.node.identity {
-                    worktreeChoices[row.id] = (identity, row.warning, row.otherLoginUsers, on)
+                    worktreeChoices[row.id] = (identity, row.warning, row.sharedAccess.users, on)
                     if on { updatedActions[row.id] = .delete }
                 } else if !on {
                     worktreeChoices.removeValue(forKey: row.id)
@@ -1644,12 +1772,7 @@ final class CleanupModel: ObservableObject {
 
     func setAction(_ id: String, _ action: WorktreeAction) {
         guard action != .empty, let index = worktreeIndices[id], worktrees[index].canSelectForCleanup else { return }
-        let row = worktrees[index]
-        if row.requiresIndividualApproval {
-            guard filter == .all else { return }
-            individualChoices[id] = action == .delete ? row : nil
-        }
-        setItems([.worktree(row)], action == .delete)
+        setIndividualItem(.worktree(worktrees[index]), action == .delete)
     }
 
     private var historyWarmup: ModuleCancellation?
@@ -1814,6 +1937,7 @@ final class CleanupModel: ObservableObject {
             DispatchQueue.main.async {
                 guard self.scanToken === token else { return }
                 self.flushUpdates()
+                self.hiddenWorktrees = copies.hidden
                 self.backups = copies.backups
                 self.trashedCopies = copies.trashed.filter { !self.recoveredTrashPaths.contains($0.path) }
                 self.enrichingWorktrees = false
@@ -1997,21 +2121,20 @@ final class CleanupModel: ObservableObject {
         let suppressed = uncheckedGroups.isEmpty ? [] : Set(sections.flatMap { $0.suppressingDefaults(in: uncheckedGroups) })
         var marks = pendingMarks
         let updatedActions = Dictionary(worktrees.compactMap { row -> (String, WorktreeAction)? in
-            guard row.canSelectForCleanup else {
-                return nil
-            }
+            guard row.canSelectForCleanup, !invalidatedSharedMarks.contains(row.id),
+                  hasSharedApproval(.worktree(row)) else { return nil }
             guard !row.checkingState, !row.measuringSize, let identity = row.node.identity else { return nil }
             if let mark = marks.removeValue(forKey: row.id), case .worktree(let approved) = mark,
                approved.requiresIndividualApproval == row.requiresIndividualApproval,
                (!row.requiresIndividualApproval || hasIndividualApproval(row)),
                (approved.checkingState || approved.warning == row.warning),
-               approved.otherLoginUsers == row.otherLoginUsers,
+               approved.sharedAccess.users == row.sharedAccess.users,
                approved.node.identity == nil || approved.node.identity == identity {
-                worktreeChoices[row.id] = (identity, row.warning, row.otherLoginUsers, true)
+                worktreeChoices[row.id] = (identity, row.warning, row.sharedAccess.users, true)
             }
             guard !row.requiresIndividualApproval || hasIndividualApproval(row) else { return nil }
             let choice = worktreeChoices[row.id].flatMap {
-                $0.identity == identity && (!$0.checked || ($0.warning == row.warning && $0.loginUsers == row.otherLoginUsers))
+                $0.identity == identity && (!$0.checked || ($0.warning == row.warning && $0.loginUsers == row.sharedAccess.users))
                     ? $0.checked : nil
             }
             guard choice ?? (row.warning == nil && !suppressDefaults && !suppressed.contains(row.id) && row.preselectedForCleanup()) else { return nil }
@@ -2020,17 +2143,18 @@ final class CleanupModel: ObservableObject {
 
         if updatedActions != actions { actions = updatedActions }
         let updated = Set(windowOffers.map(currentOffer).compactMap { row -> String? in
-            guard !row.isMeasuring, row.conversationFilter == nil || row.conversationFilter == conversationFilter else { return nil }
+            guard !row.isMeasuring, row.conversationFilter == nil || row.conversationFilter == conversationFilter,
+                  !invalidatedSharedMarks.contains(row.id), hasSharedApproval(.offer(row)) else { return nil }
             if let mark = marks.removeValue(forKey: row.id), case .offer(let approved) = mark {
                 if approved.warning == row.warning, approved.operation == row.operation, approved.paths == row.paths,
                    approved.identities == row.identities, approved.safety == row.safety,
-                   approved.otherLoginUsers == row.otherLoginUsers {
+                   approved.sharedAccess.users == row.sharedAccess.users {
                     sourceChoices[row.id] = (row, true)
                 }
             }
             if let choice = sourceChoices[row.id], choice.row.identities == row.identities,
                choice.row.paths == row.paths, choice.row.operation == row.operation, choice.row.warning == row.warning,
-               choice.row.otherLoginUsers == row.otherLoginUsers,
+               choice.row.sharedAccess.users == row.sharedAccess.users,
                choice.row.dockerVolumeCreation == row.dockerVolumeCreation,
                choice.row.dependencyFolders == row.dependencyFolders, choice.row.conversationItems == row.conversationItems {
                 return choice.checked ? row.id : nil
@@ -2064,8 +2188,8 @@ final class CleanupModel: ObservableObject {
                           onProgress: @escaping (Int, Int) -> Void = { _, _ in },
                           onRow: @escaping (WorktreeRow) -> Void = { _ in },
                           onClassified: @escaping (Set<String>, [WorktreeRepoProblem]) -> Void = { _, _ in })
-        -> (rows: [WorktreeRow], backups: [CalaBackup], trashed: [WorktreeTrashRecord]) {
-        guard !ctx.isCancelled() else { return ([], [], []) }
+        -> (rows: [WorktreeRow], backups: [CalaBackup], trashed: [WorktreeTrashRecord], hidden: [String: [String: uid_t]]) {
+        guard !ctx.isCancelled() else { return ([], [], [], [:]) }
         let started = Date()
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         let trashed = WorktreeTrashLog.load(logURL)
@@ -2086,6 +2210,7 @@ final class CleanupModel: ObservableObject {
         var repos: [String] = [], seen = Set<String>()
         var rootsWithCopies = Set<String>(), classifiedRepos = Set<String>()
         var displayed: [String: WorktreeRow] = [:]
+        var hidden: [String: [String: uid_t]] = [:]
         var problems: [WorktreeRepoProblem] = [], orphans: [WorktreeOrphanEntry] = []
         var completed = 0, total = 0
         func publishLocked(_ classified: WorktreeRow) {
@@ -2128,6 +2253,11 @@ final class CleanupModel: ObservableObject {
                                                         listing: listing, isCancelled: ctx.isCancelled) { root, branch, node in
                         for copy in [node] + WorktreeCleanupCore.descendants(node) {
                             guard !ctx.isCancelled(), WorktreeRow.isLinkedCopy(copy.path, repo: root) else { continue }
+                            guard let uid = CleanupFS.owner(of: copy.path, lookup: ctx.entryOwner) else { continue }
+                            guard uid == getuid() else {
+                                lock.withLock { hidden[root, default: [:]][copy.path] = uid }
+                                continue
+                            }
                             var row = WorktreeRow(repoRoot: root, mainBranch: branch, node: copy)
                             guard row.canDelete, ctx.sameVolumeAsHome(row.id) else {
                                 let reason = row.verificationReason ?? tx("Contains another worktree or is outside local storage.",
@@ -2139,9 +2269,10 @@ final class CleanupModel: ObservableObject {
                                 row.processUsers = usage?.users(in: row.id) ?? []
                                 row.processOwner = row.processUsers.min { $0.pid < $1.pid }
                                 row.usageUnknown = usage?.ownInspectionFailed ?? true
-                                row.otherLoginUsers = usage?.otherUsers(in: row.id) ?? []
-                                row.otherLoginUnknown = !row.otherLoginUsers.isEmpty
-                                row.reachableLoginUsers = usage?.reachableLoginUsers(in: row.id) ?? []
+                                if let usage {
+                                    row.sharedAccess = CleanupSharedAccess(roots: [row.id],
+                                        activityRoots: [row.repoRoot, row.node.adminPath].compactMap { $0 }, usage: usage, context: ctx)
+                                }
                             } else if let observed = ctx.busyPaths(for: row.id) {
                                 row.observedInUse = CacheSourceSupport.overlaps(row.id, any: observed)
                             } else {
@@ -2156,14 +2287,14 @@ final class CleanupModel: ObservableObject {
                                 var row = classified
                                 if ctx.previewCache != nil {
                                     row.deleteBytes = CleanupTiming.measure("worktree loss and size preview") {
-                                        WorktreeCleanupCore.previewWorktree(&row.node, isCancelled: ctx.isCancelled)
+                                        WorktreeCleanupCore.previewWorktree(&row.node, isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner)
                                     }
                                     if row.deleteBytes == nil && !ctx.isCancelled() {
                                         row.inventoryIssue = .init(.inventory, .unavailable)
                                     }
                                 } else {
                                     row = WorktreeGit.withCancellation(ctx.isCancelled) {
-                                        classified.pinInventory(isCancelled: ctx.isCancelled)
+                                        classified.pinInventory(isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner)
                                     }
                                     row.checkingState = false
                                     publish(row)
@@ -2248,16 +2379,16 @@ final class CleanupModel: ObservableObject {
         }
         if ctx.isCancelled() { inventory.cancelAllOperations() }
         inventory.waitUntilAllOperationsAreFinished()
-        guard !ctx.isCancelled() else { return ([], [], []) }
+        guard !ctx.isCancelled() else { return ([], [], [], [:]) }
         let records = WorktreeTrashLog.load(logURL).filter(WorktreeTrashLog.inTrash).sorted { $0.date > $1.date }
         CleanupTiming.event("worktree inventories and sizes completed", since: started, count: displayed.count)
-        return (displayed.values.sorted { ($0.repoRoot, $0.id) < ($1.repoRoot, $1.id) }, backups, records)
+        return (displayed.values.sorted { ($0.repoRoot, $0.id) < ($1.repoRoot, $1.id) }, backups, records, hidden)
     }
 
     private func hasIndividualApproval(_ row: WorktreeRow) -> Bool {
         guard let prior = individualChoices[row.id] else { return false }
         return prior.node.identity == row.node.identity && prior.lockWarning == row.lockWarning
-            && prior.otherLoginUnknown == row.otherLoginUnknown && prior.otherLoginUsers == row.otherLoginUsers
+            && prior.sharedAccess.users == row.sharedAccess.users
             && prior.node.head == row.node.head
             && (!row.isLocked || (prior.node.lockIdentity != nil && prior.node.lockIdentity == row.node.lockIdentity
                 && row.node.lockIdentity == row.node.adminPath.flatMap { CleanupFS.Identity.read($0 + "/locked") }))
@@ -2268,7 +2399,8 @@ final class CleanupModel: ObservableObject {
         let copies = actions.keys.compactMap { worktreeIndices[$0] }.sorted().map { worktrees[$0] }
         let plan = WorktreePlan.make(copies.filter {
             actions[$0.id] == .delete && !$0.measuringSize && !$0.checkingState
-                && $0.canSelectForCleanup && (!$0.requiresIndividualApproval || hasIndividualApproval($0))
+                && $0.canSelectForCleanup && hasSharedApproval(.worktree($0))
+                && (!$0.requiresIndividualApproval || hasIndividualApproval($0))
         }.map { row in
             var copy = row
             copy.individuallyApproved = hasIndividualApproval(row)
@@ -2282,7 +2414,8 @@ final class CleanupModel: ObservableObject {
         guard !selected.isEmpty else { return [] }
         if let cachedSelected { return cachedSelected }
         let eligible = windowOffers.map(currentOffer).filter {
-            !$0.isMeasuring && selected.contains($0.id) && ($0.conversationFilter == nil || $0.conversationFilter == conversationFilter)
+            !$0.isMeasuring && selected.contains($0.id) && hasSharedApproval(.offer($0))
+                && ($0.conversationFilter == nil || $0.conversationFilter == conversationFilter)
         }
         let result = CleanupRules.withoutPreparedOverlaps(eligible)
         cachedSelected = result
@@ -2424,33 +2557,27 @@ final class CleanupModel: ObservableObject {
         let allowTermination: Bool
     }
 
-    var selectedLoginAccess: [CleanupLoginAccess] {
-        loginAccess(for: selectedRows.map(CleanupItem.offer) + worktreePlan.deletions.map(CleanupItem.worktree), id: \.id)
-    }
-
     @discardableResult
-    func requestRemoval(approvedAccounts: Set<uid_t> = []) -> CleanupConfirmation? {
+    func requestRemoval() -> CleanupConfirmation? {
         guard canRemove else { return nil }
         var offers = selectedRows
         var plan = worktreePlan
         let allowTermination = filter == .all
-        guard allowTermination || (!offers.contains { !$0.otherLoginUsers.isEmpty || !$0.processUsers.isEmpty }
-            && !plan.deletions.contains { $0.otherLoginUnknown || $0.isInUse }) else { return nil }
+        guard allowTermination || (!offers.contains { !$0.sharedAccess.users.isEmpty || !$0.processUsers.isEmpty }
+            && !plan.deletions.contains { !$0.sharedAccess.users.isEmpty || $0.isInUse }) else { return nil }
         guard offers.isEmpty || scanContext != nil else { return nil }
-        guard offers.allSatisfy({ $0.otherLoginUsers.isSubset(of: approvedAccounts) }),
-              plan.deletions.allSatisfy({ $0.otherLoginUsers.isSubset(of: approvedAccounts) }) else { return nil }
         for i in offers.indices {
-            offers[i].sharedUseApproved = !offers[i].otherLoginUsers.isEmpty
+            offers[i].sharedUseApproved = !offers[i].sharedAccess.users.isEmpty && hasSharedApproval(.offer(offers[i]))
         }
         for i in plan.deletions.indices {
             let row = plan.deletions[i]
-            plan.deletions[i].sharedUseApproved = row.otherLoginUnknown && !row.otherLoginUsers.isEmpty
+            plan.deletions[i].sharedUseApproved = !row.sharedAccess.users.isEmpty && hasSharedApproval(.worktree(row))
         }
         plan.otherDeletionRoots = offers.flatMap(\.measureRoots)
 
         result = nil
         deletionProgress.value = nil
-        let details = CleanupConfirmation(offers: offers, worktrees: plan.deletions, total: summary, apps: runningApps)
+        let details = CleanupConfirmation(offers: offers, worktrees: plan.deletions, total: summary, apps: runningApps, accountName: accountName)
         approvedRemoval = Removal(plan: plan, offers: offers, context: scanContext,
                                   approvedBrowserIDs: details.approvedBrowserIDs, allowTermination: allowTermination)
         isConfirming = true
@@ -2487,7 +2614,15 @@ final class CleanupModel: ObservableObject {
                 plan.deletions[i].inventoryRetryFailed = true
                 continue
             }
-            guard let checked = row.prepareInventory(isCancelled: isCancelled) else {
+            var foreignOwner: uid_t?
+            let entryOwner = removal.context?.entryOwner ?? { _, uid in uid }
+            guard let checked = row.prepareInventory(isCancelled: isCancelled, entryOwner: entryOwner,
+                                                     onForeignOwner: { foreignOwner = $0 }) else {
+                if let foreignOwner {
+                    var refreshed = row
+                    refreshed.node.foreignFilesOwner = foreignOwner
+                    throw RemovalCheckFailure(id: row.id, message: CleanupFS.foreignFilesMessage, refreshed: refreshed)
+                }
                 throw RemovalCheckFailure(id: row.id,
                     message: tx("The worktree changed. Scan again before cleaning.",
                                 "Cambió el worktree. Vuelve a analizar antes de liberar espacio."))
@@ -2567,7 +2702,7 @@ final class CleanupModel: ObservableObject {
                             self.pendingMarks[failure.id] = nil
                             self.individualChoices[failure.id] = nil
                             self.worktreeChoices[failure.id] = refreshed.node.identity.map {
-                                ($0, refreshed.warning, refreshed.otherLoginUsers, false)
+                                ($0, refreshed.warning, refreshed.sharedAccess.users, false)
                             }
                             if let i = self.worktreeIndices[failure.id] { self.worktrees[i] = refreshed }
                         }
@@ -2603,7 +2738,9 @@ final class CleanupModel: ObservableObject {
                     let capture = removal.context?.liveUsage ?? { WorktreeProcessUsage.capture() }
                     outcome = WorktreeRemoval.runLive(plan, captureUsage: capture, allowTermination: removal.allowTermination,
                         recoveryLog: WorktreeRemoval.trashLogURL, shouldStart: { run.begin(worktreeItem($0)) },
-                        progress: run.report, didFinish: { _, deleted, bytes, problem, keptBeforeUnlink in
+                        progress: run.report,
+                        home: removal.context?.home ?? FileManager.default.homeDirectoryForCurrentUser.path,
+                        entryOwner: removal.context?.entryOwner ?? { _, uid in uid }, didFinish: { _, deleted, bytes, problem, keptBeforeUnlink in
                             run.finish(deleted: deleted, bytes: bytes, reason: problem, kept: keptBeforeUnlink ? true : nil)
                         })
                 }
@@ -2740,7 +2877,13 @@ final class CleanupModel: ObservableObject {
                 }
                 if let copies {
                     let newCopies = Dictionary(copies.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                    self.worktrees = self.worktrees.map { newCopies[$0.id] ?? $0 }
+                    let hiddenPaths = Set(copies.hidden.values.flatMap { $0.keys })
+                    self.worktrees = self.worktrees.filter { !hiddenPaths.contains($0.id) }.map { old in
+                        guard var current = newCopies[old.id] else { return old }
+                        if current.usageUnknown { current.sharedAccess = old.sharedAccess }
+                        return current
+                    }
+                    for repo in repos { self.hiddenWorktrees[repo] = copies.hidden[repo] }
                     self.backups = (self.backups.filter { !repos.contains($0.repoRoot) } + copies.backups)
                         .sorted { $0.date > $1.date }
                 }
@@ -2778,31 +2921,6 @@ extension CleanupModel {
         return result
     }
 
-    var visibleLoginAccess: [CleanupLoginAccess] {
-        if let access = cachedLoginAccess[filter] { return access }
-        let access = loginAccess(for: visibleSections.flatMap(\.items), id: \.selectionID)
-        cachedLoginAccess[filter] = access
-        return access
-    }
-
-    private func loginAccess(for items: [CleanupItem], id: (CleanupItem) -> String) -> [CleanupLoginAccess] {
-        var accounts: [uid_t: [(id: String, paths: [String])]] = [:]
-        for item in items {
-            for uid in item.loginUsers {
-                accounts[uid, default: []].append((id(item), item.locationPaths))
-            }
-        }
-        return accounts.keys.sorted().map { CleanupLoginAccess(uid: $0, items: accounts[$0] ?? [], name: accountName($0)) }
-    }
-
-    var visibleReachableUsers: Set<uid_t> {
-        if let users = cachedReachableUsers[filter] { return users }
-        let users = Set(visibleSections.flatMap(\.items).flatMap(\.reachableUsers))
-            .subtracting(visibleLoginAccess.map(\.id))
-        cachedReachableUsers[filter] = users
-        return users
-    }
-
     private func indexSizeNodes(_ node: CleanupNode) {
         for item in node.items { sizeNodesByRow[item.id, default: []].insert(node.id) }
         for child in node.children { indexSizeNodes(child) }
@@ -2827,13 +2945,14 @@ extension CleanupModel {
             let browserGroups = browserProfiles.keys.sorted().compactMap { key -> CleanupNode? in
                 guard let profiles = browserProfiles[key], let first = profiles.first else { return nil }
                 let categories = Dictionary(grouping: profiles) { BrowserCacheCategory(rowID: $0.id) ?? .pages }
-                let children = BrowserCacheCategory.allCases.compactMap { category -> CleanupNode? in
+                let children = BrowserCacheCategory.allCases.compactMap { category -> [CleanupNode]? in
                     guard let rows = categories[category] else { return nil }
-                    let details = rows.compactMap { removalDetails[$0.id] }
-                    return CleanupNode(id: "browser:" + key + ":" + category.rawValue, title: category.title,
-                                       removalResults: details,
-                                       groupedItems: rows.map(CleanupItem.offer))
-                }
+                    let ordinary = rows.filter { $0.sharedAccess.users.isEmpty }
+                    let details = ordinary.compactMap { removalDetails[$0.id] }
+                    let categoryNode = CleanupNode(id: "browser:" + key + ":" + category.rawValue, title: category.title,
+                                                   removalResults: details, groupedItems: ordinary.map(CleanupItem.offer))
+                    return [categoryNode].filter { !$0.groupedItems.isEmpty } + rows.filter { !$0.sharedAccess.users.isEmpty }.map(offerNode)
+                }.flatMap { $0 }
                 let quitNote = first.openBrowserIDs(runningApps).isEmpty ? nil :
                     tx("Cala will quit \(first.title) and reopen it.", "Cala cerrará \(first.title) y lo volverá a abrir.")
                 return CleanupNode(id: "browser:" + key, title: first.title, kind: .group,
@@ -2859,7 +2978,10 @@ extension CleanupModel {
                            "Cala no pudo revisar estos proyectos, así que no ofrece sus worktrees. Aquí no se borra nada."),
                 children: issues)
         case "conversations":
-            let histories = offers.filter { $0.conversationFilter != nil && (removalDetails[$0.id] != nil || CleanupItem.offer($0).visible(in: filter)) }
+            let histories = offers.filter {
+                $0.conversationFilter != nil && (filter == .all || $0.sharedAccess.users.isEmpty)
+                    && (removalDetails[$0.id] != nil || CleanupItem.offer($0).visible(in: filter))
+            }
             let current = histories.filter { $0.conversationFilter == conversationFilter }
                 .sorted { !$0.isCodexHistory && $1.isCodexHistory }
             return CleanupNode(id: id, title: CleanupWindowText.conversations, kind: .section,
@@ -2948,7 +3070,8 @@ extension CleanupModel {
                     date: row.lastActivity.map { CleanupWindowText.age($0) },
                     status: facts.first, facts: facts, projectPrefix: name,
                     removalResults: removalDetails[row.id].map { [$0] } ?? [], help: row.id,
-                    item: row.canSelectForCleanup ? .worktree(row) : nil, diagnostic: !row.canSelectForCleanup)
+                    item: row.canSelectForCleanup ? .worktree(row) : nil, diagnostic: !row.canSelectForCleanup,
+                    diagnosticSharedAccess: row.canSelectForCleanup ? nil : row.sharedAccess)
             }
         if let only = leaves.first, leaves.count == 1 { return only }
         return CleanupNode(id: "worktree-project:" + path, title: name,
@@ -3438,6 +3561,10 @@ private struct CleanupNodeView: View {
             if let subtitle = node.subtitle {
                 Text(subtitle).underline(underlined).font(.caption).foregroundStyle(.secondary)
             }
+            if let label = node.rowSharedAccess?.label(accountName: model.accountName) {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("cleanup-shared-label")
+            }
         }
         .lineLimit(1)
         .accessibilityElement(children: .combine)
@@ -3458,7 +3585,7 @@ private struct CleanupNodeView: View {
         .accessibilityLabel(tx("Details for \(node.displayTitle)", "Detalles de \(node.displayTitle)"))
         .accessibilityHint(node.facts.first?.detail ?? tx("Shows what happens when you delete this item.", "Muestra qué pasa al eliminar este elemento."))
         .popover(isPresented: $showingInfo, arrowEdge: .bottom) {
-            CleanupItemDetails(node: node)
+            CleanupItemDetails(node: node, accountName: model.accountName)
         }
     }
 
@@ -3500,7 +3627,7 @@ private struct CleanupNodeView: View {
 
 struct CleanupItemDetails: View {
     let node: CleanupNode
-    var accountName: (uid_t) -> String = CleanupLoginAccess.accountName
+    var accountName: (uid_t) -> String? = CleanupSharedAccess.accountName
 
     private var path: String? { node.item?.revealPath ?? node.groupedItems.first?.revealPath ?? (node.diagnostic ? node.help : nil) }
 
@@ -3539,12 +3666,8 @@ struct CleanupItemDetails: View {
                     }
                 }
             }
-            let users = Set(node.items.flatMap { $0.loginUsers.union($0.reachableUsers) })
-            if !users.isEmpty {
-                let names = users.sorted().map(accountName).joined(separator: ", ")
-                Label(tx("Another account (\(names)) can open this folder.", "Otra cuenta (\(names)) puede abrir esta carpeta."),
-                      systemImage: "person.2")
-                    .fixedSize(horizontal: false, vertical: true)
+            if let help = node.rowSharedAccess?.help(accountName: accountName) {
+                Label(help, systemImage: "person.2").fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -3609,19 +3732,16 @@ private struct CleanupInventoryTitle: View {
 
 struct CleanupView: View {
     @ObservedObject var model: CleanupModel
-    @State private var approvedAccounts: [CleanupLoginAccess] = []
     var disk: DiskInfo? = nil
     var recordFrame: ((String, CGRect) -> Void)? = nil
     @State private var pendingDiscard: CalaBackup?
 
     var body: some View {
         let sections = model.visibleSections
-        let selectedAccess = model.selectedLoginAccess
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 header(sections)
                 toolbar(sections)
-                sharedAccessBanner(selectedAccess)
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 10)
@@ -3640,12 +3760,14 @@ struct CleanupView: View {
                         }
                         .cleanupCard()
                         .modifier(CleanupFrameProbe(id: section.id, record: recordFrame))
+                        if section.id == "worktrees" { hiddenWorktreeFootnote }
                     }
                     if sections.isEmpty && !model.scanning {
                         Text(tx("There’s nothing to clean up with this filter.", "No hay elementos para liberar con este filtro."))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)
                     }
+                    if !sections.contains(where: { $0.id == "worktrees" }) { hiddenWorktreeFootnote }
                     reviewSection
                 }
                 .padding(.horizontal, 24)
@@ -3654,7 +3776,7 @@ struct CleanupView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
-            footer(selectedAccess).background(.primary.opacity(0.025))
+            footer.background(.primary.opacity(0.025))
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .sheet(isPresented: $model.showRemoval, onDismiss: {
@@ -3672,8 +3794,13 @@ struct CleanupView: View {
             }
         }
         .sheet(isPresented: $model.showRecovery) { recovery }
-        .onChange(of: selectedAccess) { _, access in
-            approvedAccounts.removeAll { !access.contains($0) }
+    }
+
+    @ViewBuilder private var hiddenWorktreeFootnote: some View {
+        if let footnote = model.hiddenWorktreeFootnote {
+            Text(footnote).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
+                .accessibilityIdentifier("cleanup-hidden-worktrees")
+                .modifier(CleanupFrameProbe(id: "hidden-worktrees", record: recordFrame))
         }
     }
 
@@ -3755,44 +3882,6 @@ struct CleanupView: View {
         .font(.callout)
         .padding(.horizontal, 4)
         .disabled(model.working)
-    }
-
-    @ViewBuilder private func sharedAccessBanner(_ selectedAccess: [CleanupLoginAccess]) -> some View {
-        let accounts = model.visibleLoginAccess
-        let reachable = model.visibleReachableUsers
-        if !accounts.isEmpty || !reachable.isEmpty {
-            Label {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(accounts) { account in
-                        let title = tx("Another account is signed in (\(account.name))", "Otra cuenta tiene la sesión abierta (\(account.name))")
-                        Text("\(Text(title).fontWeight(.medium).foregroundStyle(Color.primary))\(Text(account.bannerText))")
-                    }
-                    ForEach(selectedAccess) { account in
-                        Toggle(isOn: Binding(get: { approvedAccounts.contains(account) }, set: { checked in
-                            approvedAccounts.removeAll { $0.id == account.id }
-                            if checked { approvedAccounts.append(account) }
-                        })) { account.approvalLabel }
-                        .toggleStyle(.checkbox)
-                        .disabled(model.working)
-                    }
-                    if !reachable.isEmpty {
-                        Text(tx("Some of these folders are accessible to another account on this Mac.",
-                                "Otra cuenta de este Mac puede acceder a algunas de estas carpetas."))
-                    }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "person.2").accessibilityHidden(true)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.primary.opacity(0.08)).allowsHitTesting(false) }
-            .accessibilityIdentifier("cleanup-account-banner")
-        }
     }
 
     private var reviewSection: some View {
@@ -3878,7 +3967,7 @@ struct CleanupView: View {
         .accessibilityHint(tx("Open in Finder", "Abrir en Finder"))
     }
 
-    private func footer(_ selectedAccess: [CleanupLoginAccess]) -> some View {
+    private var footer: some View {
         HStack(spacing: 14) {
             CleanupTextLink {
                 model.showRecovery = true
@@ -3901,15 +3990,13 @@ struct CleanupView: View {
                 }
             }
             Button {
-                let accounts = Set(selectedAccess.filter { approvedAccounts.contains($0) }.map(\.id))
-                model.showRemoval = model.requestRemoval(approvedAccounts: accounts) != nil
-                if model.showRemoval { approvedAccounts.removeAll() }
+                model.showRemoval = model.requestRemoval() != nil
             } label: {
                 Text(CleanupWindowText.freeUp).frame(minWidth: 110)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(!model.canRemove || !selectedAccess.allSatisfy { approvedAccounts.contains($0) })
+            .disabled(!model.canRemove)
         }
         .padding(.horizontal, 18)
         .frame(minHeight: 58)
@@ -4000,6 +4087,7 @@ struct CleanupConfirmationView: View {
                 Text(confirmation.deletionNotice)
                 if let notice = confirmation.lossNotice { Text(notice) }
                 if let notice = confirmation.processQuitNotice { Text(notice) }
+                if let notice = confirmation.sharedNotice { Text(notice) }
             }
             HStack(spacing: 8) {
                 Spacer()

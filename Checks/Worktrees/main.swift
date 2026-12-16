@@ -50,7 +50,7 @@ func wtRun(_ executable: String, _ arguments: [String], cwd: String? = nil) -> (
 
 final class WTSandbox {
     static var idleUsage: WorktreeProcessUsage {
-        .init(owners: [:], watchers: [], inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+        .init(owners: [:], watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
     }
 
     static var live: [WTSandbox] = []

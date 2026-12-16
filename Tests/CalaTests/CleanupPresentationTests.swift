@@ -22,8 +22,8 @@ final class CleanupPresentationTests: XCTestCase {
         node.lastActivity = Date(timeIntervalSinceNow: -days * 86_400)
         node.previewMetadataCount = 0
         return WorktreeRow(repoRoot: "\(root)/\(project)", mainBranch: "main", node: node,
-                           agentManaged: true, deleteBytes: bytes, otherLoginUnknown: shared,
-                           otherLoginUsers: shared ? [accountID] : [])
+                           agentManaged: true, deleteBytes: bytes,
+                           sharedAccess: .init(users: shared ? [accountID] : []))
     }
 
     private func dependency(_ project: String, _ name: String, days: Double = 5, bytes: Int64,
@@ -32,7 +32,7 @@ final class CleanupPresentationTests: XCTestCase {
         let path = "\(projectPath)/\(name)"
         return CleanupRow(id: "projects:" + path, source: .projects, title: project, detail: name,
                           paths: [path], measureRoots: [path], safety: .review, recognized: true, autoMarkable: false,
-                          verificationFailed: !lock, otherLoginUsers: shared ? [accountID] : [],
+                          verificationFailed: !lock, sharedAccess: .init(users: shared ? [accountID] : []),
                           projectName: project, lastUsed: Date(timeIntervalSinceNow: -days * 86_400),
                           dependencyState: lock ? .regenerable : .needsVerification,
                           estimate: .init(bytes: bytes, kind: .upTo), operation: .removeItems([path]),
@@ -53,6 +53,7 @@ final class CleanupPresentationTests: XCTestCase {
                                matchedRef: nil, added: 0, removed: 0, bytes: 64, fingerprint: "")
         }
         var payments = try worktree("acme-web", "feat/payments", days: 4, bytes: 2_180_000_000)
+        payments.sharedAccess.recentUsers = [accountID]
         payments.node.regenerable = ["node_modules", ".next"].map {
             .init(path: payments.id + "/" + $0, kind: $0, verifiedLock: true)
         }
@@ -83,13 +84,14 @@ final class CleanupPresentationTests: XCTestCase {
 
         let model = CleanupModel(accountName: accountName)
         model.filter = .all
+        model.hiddenWorktrees = [root + "/acme-web": ["one": accountID, "two": accountID]]
         model.worktrees = [busy, payments, merged, locked, timeout, unmerged, safe]
         model.rows = [notes, modules, python, web, design]
         let selected = [busy, payments, merged]
         model.actions = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, .delete) })
         model.selected = [notes.id, python.id]
         let confirmation = CleanupConfirmation(offers: [notes, python], worktrees: selected,
-                                               total: .init(freed: 8_000_000_000, estimatedFreed: 1_142_300_000))
+                                               total: .init(freed: 8_000_000_000, estimatedFreed: 1_142_300_000), accountName: accountName)
         return (model, confirmation)
     }
 
@@ -152,12 +154,12 @@ final class CleanupPresentationTests: XCTestCase {
             XCTAssertEqual(leaves.count, 12)
             XCTAssertTrue(leaves.allSatisfy { $0.status != nil && $0.inlineDetail == nil })
             XCTAssertTrue(nodes.filter { $0.kind != .item }.allSatisfy { $0.status == nil && model.expansion.isExpanded($0) })
-            XCTAssertEqual(model.visibleLoginAccess.map(\.name), [accountName(accountID)])
-            XCTAssertEqual(model.visibleLoginAccess.first?.itemIDs.count, 9)
-            XCTAssertFalse(try XCTUnwrap(model.visibleLoginAccess.first).bannerText.contains("preguntará"))
+            XCTAssertEqual(leaves.compactMap { $0.rowSharedAccess?.label(accountName: accountName) }.count, 9)
+            XCTAssertEqual(model.hiddenWorktreeFootnote, "2 worktrees son de \(accountName(accountID)). Bórralos desde esa cuenta.")
             XCTAssertEqual(leaves.first { $0.title == "cleanup-ui" }?.status?.label, "En uso: git")
             XCTAssertEqual(leaves.first { $0.title == "feat/payments" }?.status?.label, "Sin copia: .env y 2 más")
-            XCTAssertEqual(leaves.first { $0.title == "chore/deps" }?.status?.label, "Git no responde")
+            XCTAssertEqual(leaves.first { $0.title == "chore/deps" }?.status?.label, "Bloqueado")
+            XCTAssertTrue(leaves.first { $0.title == "chore/deps" }?.facts.contains { $0.label == "Git no responde" } == true)
             XCTAssertEqual(leaves.first { $0.title == "tools/scraper/.venv" }?.status?.label, "Sin lockfile")
             XCTAssertEqual(leaves.first { $0.title == "27b521c" }?.displayTitle, "notes-app › 27b521c")
             XCTAssertEqual(leaves.filter { $0.status?.tone == .ok }.map(\.title), ["fix/crash-on-launch"])
@@ -215,25 +217,24 @@ final class CleanupPresentationTests: XCTestCase {
         }
     }
 
-    func testSharedSelectionRequiresBothAccountsForEachAffectedItem() throws {
-        let second = accountID + 1
-        let firstOnly = dependency("sample", "node_modules", bytes: 100, shared: true)
-        var both = dependency("another", "node_modules", bytes: 100, shared: true)
-        both.otherLoginUsers.insert(second)
-        let scratch = try CleanupShardFixture()
-        defer { try? scratch.remove() }
-        let model = CleanupModel(scanContext: scratch.context(), accountName: accountName)
-        model.filter = .all
-        model.rows = [firstOnly, both]
-        model.setSelected(firstOnly.id, true)
-        model.setSelected(both.id, true)
-        XCTAssertEqual(model.selectedLoginAccess.map(\.itemIDs), [[firstOnly.id, both.id], [both.id]])
-        XCTAssertNil(model.requestRemoval(approvedAccounts: [accountID]))
-        XCTAssertNil(model.requestRemoval(approvedAccounts: [second]))
-        XCTAssertEqual(model.requestRemoval(approvedAccounts: [accountID, second])?.count, 2)
-        model.discardConfirmation()
-        model.setSelected(both.id, false)
-        XCTAssertEqual(model.requestRemoval(approvedAccounts: [accountID])?.count, 1)
+    func testConfirmationNoticeCountsOnlyMarkedSharedRows() throws {
+        try inSpanish {
+            let scratch = try CleanupShardFixture()
+            defer { try? scratch.remove() }
+            let local = dependency("local", "node_modules", bytes: 100)
+            let shared = dependency("shared", "node_modules", bytes: 100, shared: true)
+            let unmarked = dependency("unmarked", "node_modules", bytes: 100, shared: true)
+            let model = CleanupModel(scanContext: scratch.context(), accountName: accountName)
+            model.filter = .all
+            model.rows = [local, shared, unmarked]
+            model.toggleAllSelection()
+            XCTAssertEqual(model.selected, [local.id])
+            XCTAssertNil(try XCTUnwrap(model.requestRemoval()).sharedNotice)
+            model.discardConfirmation()
+            model.setSelected(shared.id, true)
+            XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).sharedNotice,
+                "En carpetas compartidas (1): si \(accountName(accountID)) los está usando, dejarán de funcionarle.")
+        }
     }
 
     func testIgnoredFoldersUsePathBoundariesAndKeepEnvironmentFilesVisible() throws {
@@ -279,8 +280,25 @@ final class CleanupPresentationTests: XCTestCase {
             let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             let output = root.appendingPathComponent(".build-a/ux-snap")
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-            let content = CleanupView(model: model, disk: .init(total: 994_000_000_000, available: 182_000_000_000, purgeable: 0))
+            var frames: [String: CGRect] = [:]
+            let content = CleanupView(model: model,
+                                      disk: .init(total: 994_000_000_000, available: 182_000_000_000, purgeable: 0),
+                                      recordFrame: { frames[$0] = $1 })
             try render(content, to: output.appendingPathComponent("todos.png"))
+            let worktreesTop = try XCTUnwrap(frames["worktrees"]).minY
+            XCTAssertLessThan(try XCTUnwrap(frames["hidden-worktrees"]).maxY, 742)
+            let privateModel = CleanupModel(accountName: accountName)
+            privateModel.filter = .all
+            privateModel.worktrees = model.worktrees.map { row in
+                var row = row
+                row.sharedAccess = .init()
+                return row
+            }
+            let privateHost = makeHost(CleanupView(model: privateModel,
+                disk: .init(total: 994_000_000_000, available: 182_000_000_000, purgeable: 0),
+                recordFrame: { if $0 == "worktrees" { frames[$0] = $1 } }))
+            settleLayout(privateHost)
+            XCTAssertEqual(try XCTUnwrap(frames["worktrees"]).minY, worktreesTop, accuracy: 1)
             let node = try XCTUnwrap(model.visibleSections.flatMap(descendants).first { $0.title == "feat/payments" })
             let popoverBackground = Color(nsColor: .windowBackgroundColor)
             try render(content.overlay(alignment: .topLeading) {

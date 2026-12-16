@@ -415,6 +415,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertNotNil(model.requestRemoval())
         let reduced = try XCTUnwrap(source.recheckInventory(offer, ctx))
         XCTAssertEqual(reduced.paths, [checkout.repoRoot + "/node_modules"])
+        XCTAssertEqual(reduced.detail, "node_modules")
         XCTAssertEqual(reduced.dependencyFolders.count, 1)
         XCTAssertEqual(reduced.estimate?.bytes, reduced.dependencyFolders.first?.pinnedInventory?.allocatedBytes)
         XCTAssertLessThan(reduced.estimate?.bytes ?? .max, try XCTUnwrap(offer.estimate?.bytes))

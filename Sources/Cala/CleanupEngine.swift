@@ -158,6 +158,17 @@ final class CleanupEngine {
 
     func invalidateMeasurements() { cache.invalidate() }
 
+    private func ownedRoots(_ row: CleanupRow, _ context: CleanupContext) -> Bool {
+        let roots = CleanupRules.operationRoots(row)
+        if row.source == .projects, let repo = row.revealPath, !context.ownsRoot(repo) { return false }
+        return roots.allSatisfy(context.ownsRoot)
+    }
+
+    private func sharedAccess(_ row: CleanupRow, _ usage: WorktreeProcessUsage, _ context: CleanupContext) -> CleanupSharedAccess {
+        let activity = row.source == .projects ? [row.revealPath].compactMap { $0 } : []
+        return CleanupSharedAccess(roots: CleanupRules.operationRoots(row), activityRoots: activity, usage: usage, context: context)
+    }
+
     /// Emits cumulative rows in discovery order and passes earlier claims to subsequent sources.
     func discoverAll(_ ctx: CleanupContext, onBatch: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
                      onPreview: ((CleanupSourceID, [CleanupRow]) -> Void)? = nil,
@@ -224,7 +235,7 @@ final class CleanupEngine {
                 var added = discovered.filter { row in
                     if category == .browsers && source.id == .appCaches && row.source != .browsers { return false }
                     if row.source == .appCaches { return false }
-                    return rowIDs.insert(row.id).inserted
+                    return ownedRoots(row, context) && rowIDs.insert(row.id).inserted
                 }
                 guard !context.isCancelled(), cache.isCurrent(pass) else { return }
                 guard !added.isEmpty else { continue }
@@ -260,8 +271,7 @@ final class CleanupEngine {
                     if !roots.isEmpty, let scan = ctx.scanUsage {
                         if let usage = scan.wait(), !usage.ownInspectionFailed {
                             added[index].reviewActiveUsers(row.users(in: usage, roots: roots))
-                            added[index].reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
-                            added[index].reachableLoginUsers = Set(roots.flatMap { usage.reachableLoginUsers(in: $0) })
+                            added[index].sharedAccess = sharedAccess(row, usage, context)
                         } else {
                             added[index].usageInspectionFailed = true
                             added[index].autoMarkable = false
@@ -296,8 +306,10 @@ final class CleanupEngine {
         progressive.deferToolValidation = ctx.deferChecks
         let publish: ((CleanupSourceID, [CleanupRow]) -> Void)? = onPreview.map { publish in
             { category, rows in
-                publish(category, rows.filter(include).map {
+                let usage = ctx.scanUsage?.wait()
+                publish(category, rows.filter { include($0) && self.ownedRoots($0, ctx) }.map {
                     var row = self.preview($0, ctx)
+                    if let usage { row.sharedAccess = self.sharedAccess(row, usage, ctx) }
                     row.awaitingClaims = true
                     row.isMeasuring = true
                     return row
@@ -350,8 +362,7 @@ final class CleanupEngine {
                 if measured.estimate != nil, let source { measured = source.prepareMeasured(measured, context) }
             }
             measured.reviewActiveUsers(row.processUsers)
-            measured.reviewSharedUse(row.otherLoginUsers)
-            measured.reachableLoginUsers = row.reachableLoginUsers
+            measured.sharedAccess = context.scanUsage?.wait().map { self.sharedAccess(measured, $0, context) } ?? row.sharedAccess
             if row.usageInspectionFailed {
                 measured.usageInspectionFailed = true
                 measured.autoMarkable = false
@@ -483,8 +494,23 @@ final class CleanupEngine {
                 let projects = refreshedProjects ?? []
                 context.refreshProjects = { projects }
             }
-            guard row.otherLoginUsers.isEmpty || row.sharedUseApproved else { return skipped(CleanupRow.sharedUseWarning) }
-            context.approvedLoginUsers = row.sharedUseApproved ? row.otherLoginUsers : []
+            let operationRoots = CleanupRules.operationRoots(row)
+            let foreignRoot = row.source == .projects && row.revealPath.flatMap {
+                CleanupFS.owner(of: $0, lookup: ctx.entryOwner)
+            }.map { $0 != getuid() } == true
+            func kept(_ message: String) -> Execution {
+                .init(result: .init(rowID: row.id, done: false, problems: [message], deletionWasBlocked: true))
+            }
+            if foreignRoot { return kept(CleanupFS.foreignFilesMessage) }
+            for path in operationRoots {
+                let ownership = CleanupFS.checkOwnership(in: path, lookup: ctx.entryOwner, isCancelled: ctx.isCancelled)
+                if let reason = ownership.problem { return kept(reason) }
+            }
+            if !row.sharedAccess.users.isEmpty {
+                guard row.sharedUseApproved,
+                      row.matchesProcessRoots(operationRoots) else { return kept(CleanupRow.sharedUseWarning) }
+            }
+            context.approvedSharedAccess = row.sharedUseApproved ? row.sharedAccess : .init()
             context.deferChecks = false
             var browserOpened = false
             if row.source == .browsers, let browsers {
@@ -506,11 +532,18 @@ final class CleanupEngine {
                 }
             }
             let roots = CleanupRules.preparedSelectionRoots(row)
-            if let capture = context.liveUsage, !roots.isEmpty {
+            // Direct history removal authorizes processes per conversation, after preflight.
+            let checksUsePerConversation: Bool
+            if case .removeItems = row.operation, row.conversationItems != nil {
+                checksUsePerConversation = true
+            } else {
+                checksUsePerConversation = false
+            }
+            if !checksUsePerConversation, let capture = context.liveUsage, !roots.isEmpty {
                 let inUse = tx("In use or could not verify use. This item was kept.",
                                "Está en uso o no se pudo comprobar su uso. Se conservó este elemento.")
                 guard let snapshot = capture(), !snapshot.ownInspectionFailed,
-                      roots.allSatisfy({ snapshot.otherUsers(in: $0).isSubset(of: context.approvedLoginUsers) }) else {
+                      context.approvedSharedAccess.matches(operationRoots, usage: snapshot, home: context.home) else {
                     return skipped(row.title + ": " + inUse)
                 }
                 let current = row.users(in: snapshot, roots: roots)
@@ -587,6 +620,7 @@ final class CleanupEngine {
             let indexed = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             for old in group {
                 guard !context.isCancelled(), let candidate = indexed[old.id],
+                      ownedRoots(candidate, context),
                       old.discovery.map({ $0.generation == pass && $0.home == context.home }) ?? true else { continue }
                 var row = source.prepareForMeasurement(candidate, context)
                 row.discovery = old.discovery
@@ -601,9 +635,9 @@ final class CleanupEngine {
                 if let usage, !usage.ownInspectionFailed {
                     let roots = row.canonicalSelectionRoots ?? []
                     row.reviewActiveUsers(row.users(in: usage, roots: roots))
-                    row.reviewSharedUse(Set(roots.flatMap { usage.otherUsers(in: $0) }))
-                    row.reachableLoginUsers = Set(roots.flatMap { usage.reachableLoginUsers(in: $0) })
+                    row.sharedAccess = sharedAccess(row, usage, context)
                 } else if ctx.liveUsage != nil {
+                    row.sharedAccess = old.sharedAccess
                     row.usageInspectionFailed = true
                     row.autoMarkable = false
                     row.warning = row.warning ?? tx("File use could not be checked.", "No se pudo comprobar el uso de los archivos.")

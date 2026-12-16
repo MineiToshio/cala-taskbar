@@ -82,6 +82,73 @@ final class CleanupRemovalRefreshTests: XCTestCase {
                                                        pending: .init(bytes: 8192)))
     }
 
+    func testLateSharedRefreshInvalidatesBulkSelectionAndRequiresNewIndividualClick() throws {
+        let (model, id) = try refreshWithNewSharedAccess()
+        XCTAssertFalse(model.selected.contains(id))
+        XCTAssertNil(model.requestRemoval())
+        model.toggleAllSelection()
+        XCTAssertFalse(model.selected.contains(id))
+        model.setSelected(id, true)
+        XCTAssertNotNil(model.requestRemoval()?.sharedNotice)
+        model.discardConfirmation()
+
+        let original = try XCTUnwrap(model.rows.first)
+        for change: (inout CleanupRow) -> Void in [
+            { $0.sharedAccess.users.insert(60_002) },
+            { $0.identities["/fixture"] = CleanupFS.Identity.read(NSTemporaryDirectory()) },
+            { $0.operation = .emptyContents(roots: ["/fixture"], keep: []) }
+        ] {
+            var changed = original
+            change(&changed)
+            model.rows = [changed]
+            XCTAssertTrue(model.selected.isEmpty)
+            XCTAssertNil(model.requestRemoval())
+            model.rows = [original]
+            model.restoreChoices()
+            XCTAssertTrue(model.selected.isEmpty)
+            model.setSelected(id, true)
+        }
+    }
+
+    func testSharedRemovalResultNeverAppearsInSafe() throws {
+        let (model, id) = try refreshWithNewSharedAccess()
+        let section = try XCTUnwrap(model.visibleSections.first)
+        let row = try XCTUnwrap(section.children.first?.children.first)
+        XCTAssertNotNil(row.removalDetail)
+        model.toggleSelection(row)
+        XCTAssertTrue(model.selected.contains(id))
+        model.filter = .safe
+        XCTAssertFalse(model.visibleSections.flatMap(\.items).contains { $0.id == id })
+        XCTAssertFalse(model.selected.contains(id))
+        model.setSelected(id, true)
+        XCTAssertFalse(model.selected.contains(id))
+        XCTAssertNil(model.requestRemoval())
+    }
+
+    private func refreshWithNewSharedAccess() throws -> (CleanupModel, String) {
+        let row = offer("late-shared", bytes: 8192)
+        let source = Source(id: .xcode, action: { _, _ in
+            .init(rowID: row.id, done: false, problems: ["Became shared."], deletionWasBlocked: true)
+        }, recheck: { rows in
+            rows.map {
+                var current = $0
+                current.sharedAccess.users = [60_001]
+                return current
+            }
+        })
+        let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+        model.filter = .all
+        model.rows = [row]
+        model.toggleAllSelection()
+        XCTAssertTrue(model.selected.contains(row.id))
+        XCTAssertNil(try XCTUnwrap(model.requestRemoval()).sharedNotice)
+        let refreshed = expectation(description: "refresh applies shared reachability")
+        model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() })
+        wait(for: [refreshed], timeout: 5)
+        XCTAssertEqual(model.rows.first?.sharedAccess.users, [60_001])
+        return (model, row.id)
+    }
+
     private func offer(_ name: String, source: CleanupSourceID = .xcode, bytes: Int64) -> CleanupRow {
         .init(id: source.rawValue + ":" + name, source: source, title: name, detail: "",
               safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: bytes, kind: .reported),

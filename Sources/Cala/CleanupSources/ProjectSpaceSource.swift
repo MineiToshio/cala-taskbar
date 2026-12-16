@@ -43,8 +43,8 @@ struct ProjectSpaceSource: CleanupSource {
         let claimed = protectedPaths(ctx)
         let rows = parallelMap(projects, ctx.isCancelled) { project -> [CleanupRow]? in
             let root = project.repoRoot
-            guard paths.directory(root)?.path == root, ctx.sameVolumeAsHome(root) else { return nil }
-            let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: !ctx.deferChecks, isCancelled: ctx.isCancelled)
+            guard paths.directory(root)?.path == root, ctx.ownsRoot(root), ctx.sameVolumeAsHome(root) else { return nil }
+            let dirs = WorktreeCleanupCore.regenerableDirs(wt: root, pinInventory: !ctx.deferChecks, isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner)
             guard !dirs.isEmpty else { return nil }
             let lastUsed = lastActivity(project, preview: ctx.previewCache != nil).flatMap { lastDependencyActivity(dirs.map(\.path), since: $0) }
             var identities: [String: CleanupFS.Identity] = [:]
@@ -109,12 +109,12 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     /// The measured offer owns the approval. A fresh inventory may narrow it.
-    func recheckInventory(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow? {
+    func recheckInventory(_ row: CleanupRow, _ ctx: CleanupContext, onForeignOwner: ((uid_t) -> Void)? = nil) -> CleanupRow? {
         var folders: [WorktreeRegenerableDir] = []
         for offered in row.dependencyFolders {
             guard !ctx.isCancelled(), let approved = offered.pinnedInventory else { return nil }
             if WorktreeDirectoryID.read(offered.path) != offered.identity { continue }
-            guard let checked = pin(offered, in: row, ctx), let current = checked.pinnedInventory,
+            guard let checked = pin(offered, in: row, ctx, onForeignOwner: onForeignOwner), let current = checked.pinnedInventory,
                   approved.covers(current) else { return nil }
             folders.append(checked)
         }
@@ -125,12 +125,13 @@ struct ProjectSpaceSource: CleanupSource {
         return checked
     }
 
-    private func pin(_ offered: WorktreeRegenerableDir, in row: CleanupRow, _ ctx: CleanupContext) -> WorktreeRegenerableDir? {
+    private func pin(_ offered: WorktreeRegenerableDir, in row: CleanupRow, _ ctx: CleanupContext,
+                     onForeignOwner: ((uid_t) -> Void)? = nil) -> WorktreeRegenerableDir? {
         guard !ctx.isCancelled(), let root = row.revealPath,
               let relative = WorktreeCleanupCore.relative(offered.path, to: root),
               CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
               WorktreeDirectoryID.read(offered.path) == offered.identity,
-              let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled),
+              let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner, onForeignOwner: onForeignOwner),
               WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
         var pinned = offered
         pinned.pinnedInventory = inventory
@@ -145,6 +146,9 @@ struct ProjectSpaceSource: CleanupSource {
         row.paths = roots
         row.measureRoots = roots
         row.canonicalSelectionRoots = roots
+        if let repo = row.revealPath {
+            row.detail = roots.compactMap { WorktreeCleanupCore.relative($0, to: repo) }.joined(separator: ", ")
+        }
         row.identities = row.identities.filter { roots.contains($0.key) }
         row.operation = roots.isEmpty ? .none : .removeItems(roots)
     }
@@ -167,10 +171,17 @@ struct ProjectSpaceSource: CleanupSource {
               ctx.sameVolumeAsHome(root), let project = ctx.refreshProjects().first(where: { $0.repoRoot == root }) else { return unavailable }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
         guard paths.directory(root)?.path == root else { return unavailable }
-        guard let current = recheckInventory(row, ctx) else {
+        var foreignOwner: uid_t?
+        guard let current = recheckInventory(row, ctx, onForeignOwner: { foreignOwner = $0 }) else {
+            if foreignOwner != nil {
+                return .init(rowID: row.id, done: false, problems: [CleanupFS.foreignFilesMessage], deletionWasBlocked: true)
+            }
             let changed = tx("\(row.title): changed since the scan and was kept.",
                              "\(row.title): cambió desde el análisis, no se borró.")
             return .init(rowID: row.id, done: false, problems: [changed], freedBytes: 0, deletionWasBlocked: true)
+        }
+        if !row.sharedAccess.users.isEmpty && current.paths != planned {
+            return .init(rowID: row.id, done: false, problems: [CleanupRow.sharedUseWarning], deletionWasBlocked: true)
         }
         // The scan's newest activity may belong to another group in this
         // project. Only more recent activity on the selected roots is a veto.
@@ -251,7 +262,7 @@ struct ProjectSpaceSource: CleanupSource {
     private func eligible(_ path: String, in root: String, paths: CleanupDiscoveryPaths,
                           claimed: [String], ctx: CleanupContext) -> Bool {
         WorktreeCleanupCore.relative(path, to: root) != nil && paths.directory(path)?.path == path
-            && ctx.sameVolumeAsHome(path) && !CleanupFS.overlapsArchives(path, home: ctx.home)
+            && ctx.ownsRoot(path) && ctx.sameVolumeAsHome(path) && !CleanupFS.overlapsArchives(path, home: ctx.home)
             && !CacheSourceSupport.overlaps(path, any: claimed)
     }
 

@@ -181,20 +181,18 @@ final class CleanupBundleTests: XCTestCase {
         XCTAssertNotEqual(Core.projectPermission(wt: sb.repo, path: path), permission)
     }
 
-    func testBulkSelectionNeedsSeparateNamedApproval() throws {
+    func testSharedWorktreeRequiresManualSelection() throws {
         let (sb, wt) = try fixture()
         let model = CleanupModel()
         var row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, wt))
-        row.otherLoginUsers = [geteuid()]
-        row.otherLoginUnknown = true
+        row.sharedAccess.users = [geteuid() + 1]
         model.filter = .all
         model.worktrees = [row]
         model.toggleAllSelection()
-        XCTAssertEqual(model.selectedLoginAccess.map(\.id), [geteuid()])
-        XCTAssertEqual(model.selectedLoginAccess.first?.itemIDs, [wt])
+        XCTAssertTrue(model.worktreePlan.isEmpty)
         XCTAssertNil(model.requestRemoval())
-        model.performRemoval(runWorktrees: { _ in XCTFail("automatic approval"); return .init() })
-        XCTAssertNotNil(model.requestRemoval(approvedAccounts: [geteuid()]))
+        model.setAction(wt, .delete)
+        XCTAssertNotNil(model.requestRemoval()?.sharedNotice)
         let done = expectation(description: "approved")
         model.performRemoval(runWorktrees: { plan in
             XCTAssertTrue(plan.deletions.first?.sharedUseApproved == true)
@@ -219,7 +217,7 @@ final class CleanupBundleTests: XCTestCase {
         var ctx = f.context()
         ctx.deferChecks = true
         let usage = WorktreeProcessUsage(owners: [f.home + "/" + rel: [.init(pid: 789, name: "editor")]],
-            watchers: [], inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+            watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
         ctx.scanUsage = CleanupLookup { usage }
         let engine = CleanupEngine(sources: [AppCacheSource()])
         var rows = [CleanupRow]()

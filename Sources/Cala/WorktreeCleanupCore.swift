@@ -101,6 +101,7 @@ struct WorktreeNode: Equatable {
     var verificationIssue: WorktreeVerificationIssue?
     var filterReview: WorktreeFilterReview?
     var otherOwner: String?
+    var foreignFilesOwner: uid_t?
     var ownershipVerified = false
     var lockIdentity: CleanupFS.Identity?
     var outsideBase = false
@@ -1633,9 +1634,16 @@ enum WorktreeCleanupCore {
 
     /// Reconcile the status listing with a physical, metadata-only walk.
     /// Registration pins are small and bind the preview to the same Git index at confirmation.
-    static func previewWorktree(_ node: inout WorktreeNode, isCancelled: () -> Bool) -> Int64? {
+    static func previewWorktree(_ node: inout WorktreeNode, isCancelled: () -> Bool,
+                                entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }) -> Int64? {
+        if node.verificationIssue?.step == .status {
+            inspectOwnershipWithoutStatus(&node, isCancelled: isCancelled, entryOwner: entryOwner)
+            return nil
+        }
+        var foreignOwner: uid_t?
+        defer { node.foreignFilesOwner = foreignOwner }
         guard let files = node.scanFiles, let id = node.identity, WorktreeDirectoryID.read(node.path) == id,
-              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled) else { return nil }
+              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled, entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }) else { return nil }
         let path = node.path
         var bytes: Int64 = 0
         var links = Set<ino_t>()
@@ -1646,7 +1654,10 @@ enum WorktreeCleanupCore {
         let pathLength = path.utf8.count
         let provenance = Array("com.apple.provenance".utf8CString)
         func inspect(_ absolute: String, _ kind: Int32, _ info: stat?) -> Bool {
-            guard let info, info.st_dev == id.device, info.st_uid == geteuid() else {
+            guard let info, info.st_dev == id.device else { complete = false; return false }
+            let owner = entryOwner(absolute, info.st_uid)
+            guard info.st_uid == geteuid(), owner == geteuid() else {
+                foreignOwner = info.st_uid == geteuid() ? owner : info.st_uid
                 complete = false
                 return false
             }
@@ -1719,17 +1730,25 @@ enum WorktreeCleanupCore {
     }
 
     /// Capture loss names and entry identities once, on the scan workers.
-    static func previewDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool) {
+    static func previewDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool,
+                                entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }) {
+        if node.verificationIssue?.step == .status {
+            inspectOwnershipWithoutStatus(&node, isCancelled: isCancelled, entryOwner: entryOwner)
+            return
+        }
+        var foreignOwner: uid_t?
+        defer { if let foreignOwner { node.foreignFilesOwner = foreignOwner } }
         guard let files = node.scanFiles else {
             // Status failed or issued a warning. Preserve the previous manual review path.
-            pinForDeletion(&node, isCancelled: isCancelled)
+            pinForDeletion(&node, isCancelled: isCancelled, entryOwner: entryOwner)
             return
         }
         node.scanFiles = nil
         guard let id = node.identity, WorktreeDirectoryID.read(node.path) == id,
-              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled) else { return }
+              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled, entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }) else { return }
         let inventory = CleanupTiming.measure("worktree inventory and size") {
-            readPinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled, preview: files)
+            readPinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled, preview: files,
+                                entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 })
         }
         guard let inventory, inventory.identity == id else { return }
         if node.mayExceedSnapshotLimits || node.verificationProblem != nil || node.filterReview != nil {
@@ -1744,14 +1763,28 @@ enum WorktreeCleanupCore {
         node.pinnedInventory = inventory
     }
 
+    private static func inspectOwnershipWithoutStatus(_ node: inout WorktreeNode, isCancelled: () -> Bool,
+                                                      entryOwner: (String, uid_t) -> uid_t) {
+        for path in [node.path] + [node.adminPath].compactMap({ $0 }) {
+            if case .foreign(let uid) = CleanupFS.checkOwnership(in: path, lookup: entryOwner, isCancelled: isCancelled) {
+                node.foreignFilesOwner = uid
+                return
+            }
+        }
+    }
+
     /// Called on scan workers only. Use the same raw-blob accounting as the snapshot
     /// for potentially oversized or unverified checkouts, including hidden edits.
-    static func pinForDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool = { false }) {
+    static func pinForDeletion(_ node: inout WorktreeNode, isCancelled: () -> Bool = { false },
+                               entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }) {
+        var foreignOwner: uid_t?
+        defer { node.foreignFilesOwner = foreignOwner }
         node.pinnedInventory = nil
         node.adminInventory = nil
         guard let identity = node.identity, WorktreeDirectoryID.read(node.path) == identity,
-              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled),
-              let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled),
+              let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled, entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
+              let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled,
+                                              entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
               let ignored = ignoredLosses(node.path) else { return }
         // An ignore rule proves exclusion from Git, never that the contents can be recreated.
         // Reconcile byte-for-byte so that normalization or a collapsed Git entry cannot hide a file.
@@ -1912,7 +1945,8 @@ enum WorktreeCleanupCore {
                        deletionRoots: [String] = [], bundleSupport: URL? = nil, temporaryDirectory: URL = FileManager.default.temporaryDirectory,
                        warnings: ((String) -> Void)? = nil, integrityFailure: ((String) -> Void)? = nil,
                        progress: ((CleanupDeletionUpdate) -> Void)? = nil,
-                       recordDeletedBytes: ((Int64) -> Void)? = nil) -> String? {
+                       recordDeletedBytes: ((Int64) -> Void)? = nil,
+                       entryOwner: @escaping (String, uid_t) -> uid_t = { _, uid in uid }) -> String? {
         let name = node.name, p = node.path
         guard confirmed, node.children.isEmpty else { return name + ": " + tx("View only", "Solo mostrar") }
         guard let busyDirs else { return name + ": could not check which folders are in use" }
@@ -1929,6 +1963,14 @@ enum WorktreeCleanupCore {
         if let problem = node.verificationProblem, !approvedUnverified { return name + ": " + problem }
         guard let approved = node.pinnedInventory else { return name + ": " + snapshotChanged.message }
         beforeRemoveHook?(p)
+        func ownershipProblem() -> String? {
+            for path in [p] + [node.adminPath].compactMap({ $0 }) {
+                let check = CleanupFS.checkOwnership(in: path, lookup: entryOwner, isCancelled: { false })
+                if check != .complete { return check.problem ?? CleanupFS.incompleteInventoryMessage }
+            }
+            return nil
+        }
+        if let reason = ownershipProblem() { return name + ": " + reason }
         guard approvedBusy || !busyDirs.contains(where: { CacheSourceSupport.contains($0, in: p) }) else {
             return name + ": " + tx("In use", "En uso")
         }
@@ -2004,15 +2046,22 @@ enum WorktreeCleanupCore {
             let error = deletePinnedTree(p, identity: expected, inventory: approved, linkedWorktree: true,
                 beforeFirstUnlink: {
                     do {
-                        try beforeFirstUnlink?()
+                        if let reason = ownershipProblem() { throw WorktreeCleanupError(message: reason) }
                         guard snapshotVersionsMatch(saved.raw.versions, at: p) else {
                             throw WorktreeCleanupError(message: tx("The worktree changed during backup and was kept.",
                                                                     "El worktree cambió durante el respaldo y se conservó."))
                         }
+                        try beforeFirstUnlink?()
                     } catch {
                         keptBeforeUnlink?()
                         throw error
                     }
+                }, validateEntry: { relative, info in
+                    let key = Data(relative.utf8)
+                    if let version = saved.raw.hardLinkVersions[key] {
+                        return snapshotVersion(info, ignoringChangeTime: true) == version
+                    }
+                    return saved.raw.versions[key].map { snapshotVersion(info) == $0 } ?? true
                 }, didUnlink: { relative, directory in
                     removed += 1
                     if !directory {
@@ -2452,6 +2501,8 @@ enum WorktreeCleanupCore {
     private struct RawTree: Equatable {
         var records = Data()
         var versions: [Data: String] = [:]
+        // Unlinking another name of an inode legitimately changes its ctime.
+        var hardLinkVersions: [Data: String] = [:]
         var omitted: [String: String] = [:]
         var budgetUsed: Int64 = 0
 
@@ -2535,7 +2586,9 @@ enum WorktreeCleanupCore {
                 }
                 var current = stat()
                 guard fstat(file.fd, &current) == 0, entryVersion(current) == entryVersion(file.info) else { throw snapshotChanged }
-                raw.versions[Data(file.path.utf8)] = entryVersion(current)
+                let key = Data(file.path.utf8)
+                raw.versions[key] = entryVersion(current)
+                if current.st_nlink > 1 { raw.hardLinkVersions[key] = snapshotVersion(current, ignoringChangeTime: true) }
                 records.append((file.path, file.mode, id))
             }
             if !pending.isEmpty, try hashes(pending.map(\.fd), write: true) != pending.map(\.id) {
@@ -2605,10 +2658,11 @@ enum WorktreeCleanupCore {
         return raw
     }
 
-    private static func snapshotVersion(_ info: stat) -> String {
+    private static func snapshotVersion(_ info: stat, ignoringChangeTime: Bool = false) -> String {
         // The bulk metadata walk reports sizes only for regular files.
         var info = info
         if info.st_mode & S_IFMT == S_IFLNK { info.st_size = 0 }
+        if ignoringChangeTime { info.st_ctimespec = timespec() }
         return entryVersion(info)
     }
 
@@ -2781,21 +2835,32 @@ enum WorktreeCleanupCore {
     }
 
     static func pinnedInventory(_ dir: String, linkedWorktree: Bool = false,
-                                isCancelled: () -> Bool = { false }) -> PinnedInventory? {
+                                isCancelled: () -> Bool = { false },
+                                entryOwner: (String, uid_t) -> uid_t = { _, uid in uid },
+                                onForeignOwner: ((uid_t) -> Void)? = nil) -> PinnedInventory? {
         CleanupTiming.measure("inventory pinning") {
-            readPinnedInventory(dir, linkedWorktree: linkedWorktree, isCancelled: isCancelled)
+            readPinnedInventory(dir, linkedWorktree: linkedWorktree, isCancelled: isCancelled,
+                                entryOwner: entryOwner, onForeignOwner: onForeignOwner)
         }
     }
 
     private static func readPinnedInventory(_ dir: String, linkedWorktree: Bool,
-                                           isCancelled: () -> Bool, preview: ScanFiles? = nil) -> PinnedInventory? {
+                                           isCancelled: () -> Bool, preview: ScanFiles? = nil,
+                                           entryOwner: (String, uid_t) -> uid_t = { _, uid in uid },
+                                           onForeignOwner: ((uid_t) -> Void)? = nil) -> PinnedInventory? {
         guard !dir.split(separator: "/").contains(where: { CleanupFS.isRecoveryName(String($0)) }),
               let id = WorktreeDirectoryID.read(dir) else { return nil }
         let fd = verifiedRoot(dir, identity: id)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var root = stat()
-        guard fstat(fd, &root) == 0, root.st_uid == geteuid(), CleanupFS.stillAtPath(fd, dir) else { return nil }
+        func owned(_ path: String, _ uid: uid_t) -> Bool {
+            let owner = uid == geteuid() ? entryOwner(path, uid) : uid
+            guard owner != geteuid() else { return true }
+            onForeignOwner?(owner)
+            return false
+        }
+        guard fstat(fd, &root) == 0, owned(dir, root.st_uid), CleanupFS.stillAtPath(fd, dir) else { return nil }
         var entries: [Data: PinnedInventory.Entry] = [:]
         var allocated: Int64 = 0
         var losses = Set<Data>(), aggregateCount = 0
@@ -2804,7 +2869,8 @@ enum WorktreeCleanupCore {
             if let aggregate {
                 return bulkIgnored(parent, expected: expected, isCancelled: isCancelled) { name, st in
                     let rel = prefix + name
-                    guard st.st_dev == id.device, name.lowercased() != ".git", !CleanupFS.isRecoveryName(name) else { return false }
+                    guard st.st_dev == id.device, owned(dir + "/" + rel, st.st_uid),
+                          name.lowercased() != ".git", !CleanupFS.isRecoveryName(name) else { return false }
                     if st.st_mode & S_IFMT == S_IFREG && st.st_nlink == 1 {
                         let key = Data(rel.utf8)
                         guard losses.insert(key).inserted else { return false }
@@ -2836,7 +2902,7 @@ enum WorktreeCleanupCore {
         func inspect(_ parent: Int32, _ name: String, _ rel: String, _ aggregate: Data?) -> Bool {
             var st = stat()
             guard !CleanupFS.isRecoveryName(name),
-                  fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0, st.st_dev == id.device, st.st_uid == geteuid(),
+                  fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0, st.st_dev == id.device, owned(dir + "/" + rel, st.st_uid),
                   (st.st_mode & S_IFMT != S_IFDIR || !isArchivesDirectory(dir + "/" + rel)),
                   name.lowercased() != ".git" || (linkedWorktree && rel == ".git" && st.st_mode & S_IFMT == S_IFREG)
             else { return false }
@@ -3187,8 +3253,10 @@ enum WorktreeCleanupCore {
     }
 
     /// Classifies folders for verified deletion, only in the main checkout.
-    static func regenerableDirs(wt: String, only target: String? = nil, pinInventory: Bool = true, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
-        dependencyFolders(wt: wt, only: target, pinInventory: pinInventory, previewingLinkedCopy: false, isCancelled: isCancelled)
+    static func regenerableDirs(wt: String, only target: String? = nil, pinInventory: Bool = true, isCancelled: () -> Bool,
+                                entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }) -> [WorktreeRegenerableDir] {
+        dependencyFolders(wt: wt, only: target, pinInventory: pinInventory, previewingLinkedCopy: false,
+                          isCancelled: isCancelled, entryOwner: entryOwner)
     }
 
     /// A linked copy can describe what rebuilds without offering those folders for emptying.
@@ -3223,7 +3291,8 @@ enum WorktreeCleanupCore {
     }
 
     private static func dependencyFolders(wt: String, only target: String?, pinInventory: Bool,
-                                          previewingLinkedCopy: Bool, isCancelled: () -> Bool) -> [WorktreeRegenerableDir] {
+                                          previewingLinkedCopy: Bool, isCancelled: () -> Bool,
+                                          entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }) -> [WorktreeRegenerableDir] {
         guard !isCancelled(), !overlapsArchives(wt), owned(wt),
               owned(wt + "/.git", directory: !previewingLinkedCopy), realPath(wt) == wt else { return [] }
         let top = WorktreeGit.readText(["rev-parse", "--show-toplevel"], cwd: wt)
@@ -3392,7 +3461,7 @@ enum WorktreeCleanupCore {
             guard markers.allSatisfy({ hashes[$0] != nil }),
                   !result.contains(where: { relative(path, to: $0.path) != nil }),
                   let identity = WorktreeDirectoryID.read(path) else { continue }
-            let inventory = pinInventory ? pinnedInventory(path, isCancelled: isCancelled) : nil
+            let inventory = pinInventory ? pinnedInventory(path, isCancelled: isCancelled, entryOwner: entryOwner) : nil
             guard !pinInventory || inventory != nil,
                   realDirectoryChain(wt: wt, rel: rel), WorktreeDirectoryID.read(path) == identity else { continue }
             let state = markers.sorted().map { marker in
@@ -3665,6 +3734,7 @@ enum WorktreeCleanupCore {
                                  linkedWorktree: Bool = false, isCancelled: () -> Bool = { false },
                                  authorize: (() -> Bool)? = nil, beforeEntry: ((String) -> Void)? = nil,
                                  beforeFirstUnlink: (() throws -> Void)? = nil,
+                                 validateEntry: (String, stat) -> Bool = { _, _ in true },
                                  didUnlink: ((String, Bool) -> Void)? = nil, willDelete: (() -> Void)? = nil,
                                  recordDeletedBytes: ((Int64) -> Void)? = nil) -> String? {
         let changed = tx("The folder changed. Scan again.", "La carpeta cambió. Vuelve a analizar.")
@@ -3677,7 +3747,8 @@ enum WorktreeCleanupCore {
         defer { close(parent) }
         return removeTree(at: parent, name, expected: identity, pinned: inventory, path: path,
                           isCancelled: isCancelled, authorize: authorize, beforeEntry: beforeEntry,
-                          beforeFirstUnlink: beforeFirstUnlink, didUnlink: didUnlink, willDelete: willDelete,
+                          beforeFirstUnlink: beforeFirstUnlink, validateEntry: validateEntry,
+                          didUnlink: didUnlink, willDelete: willDelete,
                           recordDeletedBytes: recordDeletedBytes)
     }
 
@@ -3685,6 +3756,7 @@ enum WorktreeCleanupCore {
                            pinned: PinnedInventory, path: String, isCancelled: () -> Bool = { false },
                            authorize: (() -> Bool)? = nil, beforeEntry: ((String) -> Void)? = nil,
                            beforeFirstUnlink: (() throws -> Void)? = nil,
+                           validateEntry: (String, stat) -> Bool = { _, _ in true },
                            didUnlink: ((String, Bool) -> Void)? = nil, willDelete: (() -> Void)? = nil,
                            recordDeletedBytes: ((Int64) -> Void)? = nil) -> String? {
         let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -3703,7 +3775,7 @@ enum WorktreeCleanupCore {
                 guard let pin = pinned.entries[key] else { return nil }
                 beforeEntry?(path + "/" + relative)
                 return (pin.inode, pin.type)
-            }, removed: { relative, st in
+            }, validate: validateEntry, removed: { relative, st in
                 if st.st_nlink == 1 || st.st_mode & S_IFMT == S_IFDIR { recordDeletedBytes?(Int64(st.st_blocks) * 512) }
                 didUnlink?(relative, st.st_mode & S_IFMT == S_IFDIR)
             }) { return issue }
@@ -3779,7 +3851,7 @@ enum WorktreeCleanupCore {
                 }
                 func verifyPrune() throws {
                     guard let users = processUsage(), users.owner(in: admin) == nil,
-                          !users.ownInspectionFailed, !users.mayBeUsedByAnotherLogin(admin) else {
+                          !users.ownInspectionFailed, !users.registrationMayBeInUse(admin) else {
                         throw WorktreeCleanupError(message: tx("Kept the Git record because it may be in use.",
                                                                 "Se conservó el registro de Git porque puede estar en uso."))
                     }
@@ -3944,7 +4016,10 @@ enum WorktreeCleanupCore {
             }
             let st: stat? = (info == FTS_NS || info == FTS_NSOK) ? nil : ent.pointee.fts_statp?.pointee
             let enter = visit(path, info, st)
-            if info == FTS_D && !enter { fts_set(fts, ent, FTS_SKIP) }
+            if info == FTS_D && !enter, fts_set(fts, ent, FTS_SKIP) != 0 {
+                _ = visit(path, FTS_ERR, nil)
+                return
+            }
         }
     }
 }

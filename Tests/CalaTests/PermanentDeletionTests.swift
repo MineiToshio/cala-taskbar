@@ -267,7 +267,7 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertTrue(wtExists(wt + "/node_modules/package/.git"))
     }
 
-    func testSharedLoginAllowsBulkButLateLockNeedsIndividualClick() throws {
+    func testLateLockNeedsIndividualClick() throws {
         let (sb, wt) = try fixture()
         let model = CleanupModel()
         _ = model.beginWindowSession()
@@ -283,22 +283,6 @@ final class PermanentDeletionTests: XCTestCase {
         model.worktrees = [try preview(sb)]
         model.restoreChoices()
         XCTAssertTrue(model.worktreePlan.isEmpty)
-        try sb.git(["worktree", "unlock", wt])
-        row = try preview(sb)
-        row.otherLoginUnknown = true
-        row.otherLoginUsers = [geteuid() + 1]
-        model.worktrees = [row]
-        model.restoreChoices()
-        XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
-        model.toggleAllSelection()
-        XCTAssertEqual(model.worktreePlan.deletions.count, 1)
-        XCTAssertFalse(try XCTUnwrap(model.worktreePlan.deletions.first).individuallyApproved)
-        XCTAssertFalse(CleanupItem.worktree(row).visible(in: .safe))
-        XCTAssertTrue(WorktreeRemoval.run(model.worktreePlan, busy: { [] }, finishedOnly: true).removed.isEmpty)
-        XCTAssertEqual(Set(model.selectedLoginAccess.map(\.id)), row.otherLoginUsers)
-        XCTAssertEqual(model.selectedLoginAccess.first?.itemIDs, [row.id])
-        XCTAssertNil(model.requestRemoval())
-        XCTAssertNotNil(model.requestRemoval(approvedAccounts: row.otherLoginUsers))
         model.closeWindow()
     }
 

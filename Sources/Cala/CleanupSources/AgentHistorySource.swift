@@ -16,12 +16,16 @@ enum AgentConversationFilter: String, CaseIterable {
     }
 
     fileprivate func includes(_ item: HistoryItem, now: Date) -> Bool {
-        let age = now.timeIntervalSince(item.activity)
+        includes(activity: item.activity, archived: item.archived, now: now)
+    }
+
+    fileprivate func includes(activity: Date, archived: Bool, now: Date) -> Bool {
+        let age = now.timeIntervalSince(activity)
         guard age >= 86_400 else { return false }
         switch self {
         case .olderThan30Days: return age > 30 * 86_400
         case .olderThan7Days: return age > 7 * 86_400
-        case .archivedOnly: return item.archived
+        case .archivedOnly: return archived
         case .allExceptOpen: return true
         }
     }
@@ -179,6 +183,9 @@ struct AgentHistorySource: CleanupSource {
                   }
               }) else { return .init(rowID: row.id, done: false) }
         let store = HistoryStore(ctx)
+        let scope = approved.flatMap(\.paths)
+        var checkedSharedScope = false
+        var sharedScopeMatches = true
         var skipped = 0
         var failed = 0
         var codexSkipped = 0
@@ -190,29 +197,51 @@ struct AgentHistorySource: CleanupSource {
                 problems.append(tx("The operation was canceled.", "Se canceló la operación."))
                 break
             }
-            if case .commands = item.operation, codexIsRunning(ctx) {
-                codexSkipped += 1
-                continue
-            }
-            var actionContext = ctx
-            if case .removeItems = item.operation {
-                guard let checked = store.deletionContext(item) else { skipped += 1; continue }
-                actionContext = checked
-            }
-            guard let fresh = store.recheck(item), filter.includes(fresh, now: ctx.now),
-                  fresh.row.paths == item.paths, fresh.row.identities == item.identities,
-                  fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
-                  fresh.row.detail == item.detail else { skipped += 1; continue }
-            switch fresh.row.operation {
+            switch item.operation {
             case let .removeItems(paths):
-                let issues = CleanupFS.removeItems(paths, context: actionContext, recordDeletedBytes: { freed += $0 })
+                guard let fresh = store.recheckClaudeFiles(item) else {
+                    skipped += 1
+                    continue
+                }
+                var actionContext = ctx
+                actionContext.approvedEntries = item.identities
+                if let capture = ctx.liveUsage {
+                    actionContext.liveUsage = {
+                        guard sharedScopeMatches, let usage = capture(), !usage.ownInspectionFailed else { return nil }
+                        // Check the aggregate approval using the first conversation's own capture.
+                        if !checkedSharedScope {
+                            checkedSharedScope = true
+                            sharedScopeMatches = ctx.approvedSharedAccess.matches(scope, usage: usage, home: ctx.home)
+                        }
+                        return sharedScopeMatches ? usage : nil
+                    }
+                }
+                let issues = CleanupFS.removeItems(paths, context: actionContext, approvedProcesses: row.processUsers,
+                    verifySession: { closedProcesses in
+                        // Closing an approved process can flush data. Recheck the complete conversation in that case.
+                        guard let current = closedProcesses ? store.recheckClaudeFiles(item) : fresh else { return false }
+                        return store.claudeSessionStillMatches(current, approved: item, filter: filter)
+                    },
+                    recordDeletedBytes: { freed += $0 })
                 if !issues.isEmpty {
                     failed += 1
                     problems += issues
                 }
-            case let .commands(commands):
+            case .commands:
+                guard !codexIsRunning(ctx) else { codexSkipped += 1; continue }
+                guard let fresh = store.recheckCodex(item), filter.includes(fresh, now: ctx.now),
+                      fresh.row.paths == item.paths, fresh.row.identities == item.identities,
+                      fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
+                      fresh.row.detail == item.detail, case let .commands(commands) = fresh.row.operation else {
+                    skipped += 1
+                    continue
+                }
                 // Repeat after the database and transcript checks, immediately before launching the CLI.
                 guard !codexIsRunning(ctx) else { codexSkipped += 1; continue }
+                if ctx.liveUsage != nil, !item.paths.allSatisfy({ ctx.busyPaths(for: $0) == [] }) {
+                    skipped += 1
+                    continue
+                }
                 if !commands.isEmpty { ctx.deletionProgress?(.phase(.deleting)) }
                 guard let command = commands.first, store.run(command) != nil else {
                     failed += 1
@@ -520,26 +549,25 @@ private final class HistoryStore {
         return (claudePaths, state)
     }
 
-    /// Finish checking use before taking the final session and metadata snapshot.
-    func deletionContext(_ item: CleanupRow) -> CleanupContext? {
-        var busy: [String] = []
-        for path in item.paths {
-            guard let paths = ctx.busyPaths(for: path) else { return nil }
-            busy += paths
-        }
-        var checked = CleanupContext(home: ctx.home, environment: ctx.environment, tools: ctx.tools, runner: ctx.runner,
-                                     runningApps: ctx.runningApps, ownBundleID: ctx.ownBundleID, busyPaths: { busy },
-                                     projects: ctx.projects, now: ctx.now, isCancelled: ctx.isCancelled,
-                                     sameVolumeAsHome: ctx.sameVolumeAsHome, claimed: ctx.claimed)
-        checked.approvedEntries = item.identities
+    func recheckClaudeFiles(_ row: CleanupRow) -> HistoryItem? {
+        guard let claude, let path = row.paths.first, path.hasPrefix(claude + "/projects/"),
+              let checked = claudeItem(path, state: ClaudeState()), checked.row.paths == row.paths,
+              checked.row.identities == row.identities, checked.row.operation == row.operation else { return nil }
+        // Session metadata is read once, after checking use and before the first unlink.
         return checked
     }
 
-    func recheck(_ row: CleanupRow) -> HistoryItem? {
+    func claudeSessionStillMatches(_ item: HistoryItem, approved: CleanupRow, filter: AgentConversationFilter) -> Bool {
+        let id = item.row.id
+        guard let state = claudeState(), !state.open.contains(id), !state.unknownActivity.contains(id) else { return false }
+        let archived = state.archived.contains(id)
+        let activity = max(item.activity, state.activity[id] ?? .distantPast)
+        return archived == (approved.detail == "archived") && activity == approved.lastUsed
+            && filter.includes(activity: activity, archived: archived, now: ctx.now)
+    }
+
+    func recheckCodex(_ row: CleanupRow) -> HistoryItem? {
         guard let path = row.paths.first else { return nil }
-        if let claude, path.hasPrefix(claude + "/projects/") {
-            return claudeItem(path, state: claudeState())
-        }
         guard let id = rolloutID(path), let tool = verifiedCodex(),
               let files = rolloutFiles(), let threads = threadStates([id]) else { return nil }
         return codexItem(id, threads: threads[id], files: files, tool: tool)
@@ -689,7 +717,7 @@ private final class HistoryStore {
 
     private func eligibleFile(_ path: String) -> stat? {
         var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(), ctx.entryOwner(path, info.st_uid) == getuid(),
               quiet(info), info.st_flags & UInt32(SF_DATALESS) == 0,
               !CacheSourceSupport.overlaps(path, any: ctx.claimed) else { return nil }
         if let previewDevice { return info.st_dev == previewDevice ? info : nil }

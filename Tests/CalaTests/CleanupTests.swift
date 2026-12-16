@@ -990,6 +990,31 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(wtExists(path))
     }
 
+    func testWideningConversationAgeRequiresClickOnNewSharedScope() throws {
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let model = CleanupModel(scanContext: f.context())
+        let older = offer("agentHistory:claude:olderThan30Days", source: .agentHistory,
+                          filter: .olderThan30Days, direct: true)
+        var wider = offer("agentHistory:claude:olderThan7Days", source: .agentHistory,
+                          filter: .olderThan7Days, direct: true)
+        wider.sharedAccess.users = [getuid() + 100]
+        model.filter = .all
+        model.rows = [older, wider]
+        model.checkConversation(true)
+        XCTAssertEqual(model.selected, [older.id])
+        model.chooseConversation(.olderThan7Days)
+        XCTAssertTrue(model.selected.isEmpty)
+        XCTAssertNil(model.requestRemoval())
+        model.checkConversation(true)
+        XCTAssertEqual(model.selected, [wider.id])
+        XCTAssertNotNil(model.requestRemoval()?.sharedNotice)
+        model.discardConfirmation()
+        model.chooseConversation(.olderThan30Days)
+        model.chooseConversation(.olderThan7Days)
+        XCTAssertFalse(model.selected.contains(wider.id))
+    }
+
     func testSharedConversationPickerClearsPermanentApprovalAndHidesEmptySections() throws {
         let model = CleanupModel()
         XCTAssertTrue(model.visibleSections.isEmpty)

@@ -126,10 +126,17 @@ extension WorktreeRow {
                      "\(count) archivos superan el límite de la copia (100 MB por archivo, 200 MB por worktree) y se borrarán sin copia: \(names)")
             facts.append(.init(.caution, "exclamationmark.triangle", label, limit, kind: .loss))
         }
-        if let owner = node.otherOwner {
-            facts.append(.init(.caution, "person.crop.circle.badge.exclamationmark",
-                               tx("Another account’s", "De otra cuenta"),
-                               tx("The folder belongs to \(owner).", "La carpeta pertenece a \(owner).")))
+        if let statusBlock {
+            let label = tx("Locked", "Bloqueado")
+            facts.insert(.init(.caution, "lock", label, statusBlock.text, kind: .lock), at: 0)
+        }
+        if let uid = node.foreignFilesOwner {
+            let owner = CleanupSharedAccess.accountName(uid) ?? tx("another account", "otra cuenta")
+            let label = tx("Has files from \(owner)", "Tiene archivos de \(owner)")
+            facts.insert(.init(.caution, "lock", label, label, kind: .lock), at: 0)
+        } else if let owner = node.otherOwner {
+            let text = tx("The Git metadata belongs to \(owner).", "Los datos de Git son de \(owner).")
+            facts.append(.init(.caution, "lock", text, text))
         }
         if let filter = node.filterReview {
             let count = filter.count
@@ -202,7 +209,7 @@ extension WorktreeRow {
                                tx("The copy doesn’t keep extended attributes or hard links (\(count) files).",
                                   "La copia no conserva atributos extendidos ni enlaces duros (\(count) archivos)."), kind: .loss))
         }
-        if !canSelectForCleanup {
+        if !canSelectForCleanup, statusBlock == nil, node.foreignFilesOwner == nil {
             facts.insert(.init(.neutral, "minus.circle", tx("Can’t delete", "No se puede borrar"),
                                tx("It contains another worktree or is outside local storage.",
                                   "Contiene otro worktree o está fuera del disco local.")), at: isLocked ? 1 : 0)
@@ -378,82 +385,32 @@ extension CleanupRow {
     }
 }
 
-struct CleanupLoginAccess: Identifiable, Equatable {
-    let id: uid_t
-    let itemIDs: Set<String>
-    private let paths: Set<String>
-    let folder: String?
-    let name: String
-
-    init(uid: uid_t, items: [(id: String, paths: [String])], name: String? = nil) {
-        id = uid
-        itemIDs = Set(items.map(\.id))
-        let itemPaths = items.flatMap(\.paths)
-        paths = Set(itemPaths)
-        folder = Self.commonFolder(itemPaths)
-        self.name = name ?? Self.accountName(uid)
+extension CleanupSharedAccess {
+    func label(accountName: (uid_t) -> String?) -> String? {
+        guard !users.isEmpty else { return nil }
+        guard !recentUsers.isEmpty else { return tx("Shared", "Compartido") }
+        let names = Self.names(for: recentUsers, lookup: accountName)
+        return recentUsers.count == 1
+            ? tx("Shared · \(names) used it recently", "Compartido · \(names) lo usó hace poco")
+            : tx("Shared · \(names) used it recently", "Compartido · \(names) lo usaron hace poco")
     }
 
-    var bannerText: String {
-        let count = itemIDs.count
-        let location = folder.map {
-            tx(" and can open \($0), where \(count) of these items are.", " y puede abrir \($0), donde están \(count) de estos elementos.")
-        } ?? tx(" and can open \(count) of these items.", " y puede abrir \(count) de estos elementos.")
-        return location + tx(" Cala can’t verify which items that account is using.",
-                             " Cala no puede comprobar qué elementos está usando esa cuenta.")
-    }
-
-    var approvalLabel: Text {
-        let prefix = tx("Delete even though Cala can’t check whether ", "Eliminar aunque Cala no pueda comprobar si ")
-        let count = itemIDs.count
-        let suffix = tx(" is using \(count) of these items", " está usando \(count) de estos elementos")
-        let location = folder.map { path in
-            let unbroken = path.map(String.init).joined(separator: "\u{2060}")
-            return tx(" (in \(unbroken))", count == 1 ? " (está en \(unbroken))" : " (están en \(unbroken))")
-        } ?? ""
-        return Text("\(Text(prefix))\(Text(name).bold())\(Text(suffix + location + "."))")
-    }
-
-    static func accountName(_ uid: uid_t) -> String {
-        var account = passwd(), result: UnsafeMutablePointer<passwd>?
-        var buffer = [CChar](repeating: 0, count: 16_384)
-        return buffer.withUnsafeMutableBufferPointer { bytes in
-            guard getpwuid_r(uid, &account, bytes.baseAddress!, bytes.count, &result) == 0,
-                  result != nil, let name = account.pw_name else { return "UID \(uid)" }
-            return String(cString: name)
-        }
-    }
-
-    private static func commonFolder(_ paths: [String]) -> String? {
-        let components = paths.map { (($0 as NSString).deletingLastPathComponent as NSString).pathComponents }
-        guard var common = components.first, common.first == "/" else { return nil }
-        for path in components.dropFirst() {
-            common = zip(common, path).prefix { $0 == $1 }.map(\.0)
-            if common.count <= 1 { return nil }
-        }
-        return common.count > 1 ? NSString.path(withComponents: common) : nil
+    func help(accountName: (uid_t) -> String?) -> String? {
+        guard !users.isEmpty else { return nil }
+        let names = Self.names(for: users, lookup: accountName)
+        return users.count == 1
+            ? tx("It’s outside your home folder and \(names) can also use it. Cala can’t see what that account uses.",
+                 "Está fuera de tu carpeta personal y \(names) también puede usarlo. Cala no puede ver qué usa esa cuenta.")
+            : tx("It’s outside your home folder and \(names) can also use it. Cala can’t see what those accounts use.",
+                 "Está fuera de tu carpeta personal y \(names) también pueden usarlo. Cala no puede ver qué usan esas cuentas.")
     }
 }
 
 extension CleanupItem {
-    var loginUsers: Set<uid_t> {
+    var sharedAccess: CleanupSharedAccess {
         switch self {
-        case .offer(let row): return row.otherLoginUsers
-        case .worktree(let row): return row.otherLoginUsers
-        }
-    }
-
-    var reachableUsers: Set<uid_t> {
-        switch self {
-        case .offer(let row): return row.reachableLoginUsers
-        case .worktree(let row): return row.reachableLoginUsers
-        }
-    }
-
-    var locationPaths: [String] {
-        switch self {
-        case .offer(let row): return row.paths.isEmpty ? row.measureRoots : row.paths
-        case .worktree(let row): return [row.id]
+        case .offer(let row): return row.sharedAccess
+        case .worktree(let row): return row.sharedAccess
         }
     }
 
@@ -468,7 +425,7 @@ extension CleanupItem {
 extension CleanupRow {
     var cleanupWarningWithoutProcess: String? {
         let parts = warning?.components(separatedBy: " · ").filter { part in
-            part != Self.sharedUseWarning && part != activeUser?.label
+            part != activeUser?.label
         } ?? []
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

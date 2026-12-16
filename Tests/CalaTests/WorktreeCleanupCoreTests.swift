@@ -48,12 +48,12 @@ func wtRun(_ executable: String, _ arguments: [String], cwd: String? = nil) -> (
 
 final class WTSandbox {
     static var idleUsage: WorktreeProcessUsage {
-        .init(owners: [:], watchers: [], inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+        .init(owners: [:], watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
     }
 
     static func usage(at path: String) -> WorktreeProcessUsage {
         .init(owners: [WorktreeCleanupCore.realPath(path): [.init(pid: 42, name: "Test editor")]],
-              watchers: [], inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+              watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
     }
 
     static var live: [WTSandbox] = []
@@ -789,9 +789,9 @@ extension WTCases {
         }
         expect(entry.orphanCommits == 1, "one commit on no branch, got \(entry.orphanCommits)")
         let busy = WorktreeProcessUsage(owners: [entry.adminDir: [.init(pid: 42, name: "Git")]], watchers: [],
-                                        inaccessible: 0, otherLogins: [], ownInspectionFailed: false)
+                                        inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
         let unknown = WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 1,
-                                           otherLogins: [], ownInspectionFailed: true)
+                                           loginAccounts: [], ownInspectionFailed: true)
         for usage in [busy, unknown, nil] as [WorktreeProcessUsage?] {
             let refused = WorktreeCleanupCore.prune([entry], repoRoot: sb.repo, processUsage: { usage })
             expect(refused[entry.path] != .some(nil), "Pruning must stop when the Git record is in use or use is unknown.")
