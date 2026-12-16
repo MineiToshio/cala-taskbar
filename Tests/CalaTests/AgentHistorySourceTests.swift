@@ -687,42 +687,120 @@ final class AgentHistorySourceTests: XCTestCase {
         let result = source.perform(selected, context(resourceUsage: { $0 == unavailable ? nil : [] }))
         XCTAssertEqual(result.skippedItems, 1)
         XCTAssertEqual(result.freedBytes, try allocated(unavailable))
+        XCTAssertEqual(result.partialDeletion?.keptFolders, [tx("1 conversation", "1 conversación")])
         XCTAssertTrue(FileManager.default.fileExists(atPath: unavailable))
         XCTAssertFalse(FileManager.default.fileExists(atPath: movable))
     }
 
-    func testRunningCodexAppSkipsOnlyCodexWithLocalizedResultNote() throws {
-        let id = uuid(), claude = uuid()
-        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
-        let claudePath = try write(transcript(claude), message(60))
-        try index([(id, path, 45, false)])
-        let selection = try codexRow(.allExceptOpen, source.discover(context()))
-        let app = RunningAppInfo(bundleID: "com.openai.codex", name: "Codex", executableName: "Codex")
-        let result = source.perform(selection, context(refreshApps: { [app] }))
-        XCTAssertEqual(result.problems, [AgentHistorySource.codexOpenNote])
-        XCTAssertEqual(result.skippedItems, 1)
-        XCTAssertEqual(result.codexSkippedItems, 1)
-        XCTAssertEqual(result.freedBytes, 0)
-        XCTAssertTrue(tools.deletes.isEmpty)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: claudePath))
-        let claudeOffer = try row(.allExceptOpen, source.discover(context()))
-        XCTAssertTrue(source.perform(claudeOffer, context(refreshApps: { [app] })).done)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: claudePath))
+    private func codexUsage(open paths: [String], failed: Bool = false) -> () -> WorktreeProcessUsage? {
+        let owner = WorktreeProcessUsage.Owner(pid: getpid(), name: "codex")
+        let owners = Dictionary(uniqueKeysWithValues: paths.map { (WorktreeCleanupCore.realPath($0), Set([owner])) })
+        return { WorktreeProcessUsage(owners: owners, watchers: [], inaccessible: 0,
+                                      loginAccounts: [], ownInspectionFailed: failed) }
     }
 
-    func testCodexCLIStartingDuringRecheckPreventsDelete() throws {
+    func testRunningCodexDeletesClosedOldConversationsAndKeepsOpenRecentAndAgentFiles() throws {
+        let closed = uuid(), open = uuid(), recent = uuid()
+        let closedPath = try write(".codex/sessions/rollout-" + closed + ".jsonl", rollout(closed, days: 60))
+        let openPath = try write(".codex/sessions/rollout-" + open + ".jsonl", rollout(open, days: 60))
+        let recentPath = try write(".codex/sessions/rollout-" + recent + ".jsonl", rollout(recent, days: 0.5), mtimeDays: 0.5)
+        let dbPath = try index([(closed, closedPath, 45, false), (open, openPath, 45, false), (recent, recentPath, 0.5, false)])
+        let kept = try [".codex/memories/notes.md", ".codex/config.toml", ".codex/auth.json",
+                        ".codex/session_index.jsonl", ".codex/AGENTS.md"].map { try write($0, "keep " + $0) }
+        let before = try kept.map { try Data(contentsOf: URL(fileURLWithPath: $0)) }
+        let selection = try codexRow(.allExceptOpen, source.discover(context()))
+        XCTAssertEqual(Set(selection.paths), [closedPath, openPath])
+        // Codex app and CLI workers stay open for the whole run.
+        tools.cliIsRunning = { true }
+        let app = RunningAppInfo(bundleID: "com.openai.codex", name: "Codex", executableName: "Codex")
+        tools.deletePaths = [closed: closedPath, open: openPath]
+        let expected = try allocated(closedPath)
+        var ctx = context(refreshApps: { [app] })
+        ctx.liveUsage = codexUsage(open: [openPath])
+        let result = source.perform(selection, ctx)
+        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", closed]])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: closedPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: openPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recentPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dbPath))
+        XCTAssertEqual(try kept.map { try Data(contentsOf: URL(fileURLWithPath: $0)) }, before)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.freedBytes, expected)
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertTrue(result.deletionWasBlocked)
+        XCTAssertEqual(result.problems.count, 1)
+        let partial = try XCTUnwrap(result.partialDeletion)
+        XCTAssertEqual(partial.deletedFolders.count, 1)
+        XCTAssertTrue(partial.deletedFolders[0].hasPrefix(tx("1 conversation", "1 conversación")))
+        XCTAssertEqual(partial.keptFolders, [tx("1 conversation", "1 conversación")])
+    }
+
+    func testRunningCodexDeletesEveryClosedConversation() throws {
+        let first = uuid(), second = uuid()
+        let firstPath = try write(".codex/sessions/rollout-" + first + ".jsonl", rollout(first, days: 60))
+        let secondPath = try write(".codex/archived_sessions/rollout-" + second + ".jsonl", rollout(second, days: 90))
+        try index([(first, firstPath, 45, false), (second, secondPath, 80, true)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(Set(selection.paths), [firstPath, secondPath])
+        tools.cliIsRunning = { true }
+        tools.deletePaths = [first: firstPath, second: secondPath]
+        let expected = try allocated(firstPath) + allocated(secondPath)
+        var ctx = context()
+        ctx.liveUsage = codexUsage(open: [])
+        let result = source.perform(selection, ctx)
+        XCTAssertTrue(result.done)
+        XCTAssertEqual(result.freedBytes, expected)
+        XCTAssertEqual(result.skippedItems, 0)
+        XCTAssertNil(result.partialDeletion)
+        XCTAssertTrue(result.problems.isEmpty)
+        XCTAssertEqual(tools.deletes.count, 2)
+    }
+
+    func testRunningCodexKeepsConversationsWhoseUseCannotBeChecked() throws {
         let id = uuid()
         let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
         try index([(id, path, 45, false)])
         let selection = try codexRow(.allExceptOpen, source.discover(context()))
-        XCTAssertEqual(selection.paths, [path])
-        var checks = 0
-        tools.cliIsRunning = { checks += 1; return checks >= 2 }
-        let result = source.perform(selection, context())
-        XCTAssertEqual(checks, 2)
-        XCTAssertEqual(result.problems, [AgentHistorySource.codexOpenNote])
+        tools.cliIsRunning = { true }
+        tools.deletePaths[id] = path
+        var ctx = context()
+        ctx.liveUsage = codexUsage(open: [], failed: true)
+        var result = source.perform(selection, ctx)
         XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(result.freedBytes, 0)
+        XCTAssertNil(result.partialDeletion)
+        XCTAssertTrue(result.deletionWasBlocked)
+        // Without a live snapshot, the per-file check is still required while Codex runs.
+        result = source.perform(selection, context(busy: { nil }))
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertEqual(result.skippedItems, 1)
+        result = source.perform(selection, context(busy: { [path] }))
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+    }
+
+    func testEngineKeepsOnlyTheOpenCodexConversationInsteadOfTheWholeItem() throws {
+        let closed = uuid(), open = uuid()
+        let closedPath = try write(".codex/sessions/rollout-" + closed + ".jsonl", rollout(closed, days: 60))
+        let openPath = try write(".codex/sessions/rollout-" + open + ".jsonl", rollout(open, days: 60))
+        try index([(closed, closedPath, 45, false), (open, openPath, 45, false)])
+        let engine = CleanupEngine(sources: [source])
+        var ctx = context()
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let selection = try codexRow(.olderThan30Days, rows)
+        XCTAssertEqual(Set(selection.paths), [closedPath, openPath])
+        tools.cliIsRunning = { true }
+        tools.deletePaths = [closed: closedPath, open: openPath]
+        ctx.liveUsage = codexUsage(open: [openPath])
+        let result = try XCTUnwrap(engine.perform([selection], ctx).first)
+        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", closed]])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: closedPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: openPath))
+        XCTAssertEqual(result.freedBytes, try XCTUnwrap(selection.conversationItems?.first { $0.paths == [closedPath] }?.estimate?.bytes))
+        XCTAssertNotNil(result.partialDeletion)
     }
 
     func testEngineKeepsEveryOverlappingFilterSelectable() throws {

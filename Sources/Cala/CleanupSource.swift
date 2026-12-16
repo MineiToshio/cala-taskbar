@@ -412,7 +412,6 @@ struct CleanupRunResult: Equatable {
     var problems: [String] = []
     var freedBytes: Int64? = nil
     var skippedItems: Int? = nil
-    var codexSkippedItems: Int = 0
     /// A fresh safety check kept some targets, even if others in the row were deleted.
     var deletionWasBlocked = false
     var partialDeletion: CleanupPartialDeletion? = nil

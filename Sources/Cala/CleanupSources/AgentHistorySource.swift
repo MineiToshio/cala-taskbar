@@ -60,11 +60,6 @@ struct AgentHistorySource: CleanupSource {
         self.codexCLIIsRunning = codexCLIIsRunning
     }
 
-    static var codexOpenNote: String {
-        tx("Codex was open: its conversations were left for next time",
-           "Codex estaba abierto: sus conversaciones se dejaron para la próxima vez")
-    }
-
     private static func hasCodexProcess() -> Bool {
         // The system snapshot supplies process names without opening other users' processes.
         var query: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
@@ -187,8 +182,9 @@ struct AgentHistorySource: CleanupSource {
         var checkedSharedScope = false
         var sharedScopeMatches = true
         var skipped = 0
+        var inUse = 0
         var failed = 0
-        var codexSkipped = 0
+        var deleted = 0
         var freed: Int64 = 0
         var problems = [String]()
         for (index, item) in approved.enumerated() {
@@ -216,19 +212,20 @@ struct AgentHistorySource: CleanupSource {
                         return sharedScopeMatches ? usage : nil
                     }
                 }
+                var removed: Int64 = 0
                 let issues = CleanupFS.removeItems(paths, context: actionContext, approvedProcesses: row.processUsers,
                     verifySession: { closedProcesses in
                         // Closing an approved process can flush data. Recheck the complete conversation in that case.
                         guard let current = closedProcesses ? store.recheckClaudeFiles(item) : fresh else { return false }
                         return store.claudeSessionStillMatches(current, approved: item, filter: filter)
                     },
-                    recordDeletedBytes: { freed += $0 })
-                if !issues.isEmpty {
+                    recordDeletedBytes: { removed += $0 })
+                freed += removed
+                if issues.isEmpty { deleted += 1 } else {
                     failed += 1
                     problems += issues
                 }
             case .commands:
-                guard !codexIsRunning(ctx) else { codexSkipped += 1; continue }
                 guard let fresh = store.recheckCodex(item), filter.includes(fresh, now: ctx.now),
                       fresh.row.paths == item.paths, fresh.row.identities == item.identities,
                       fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
@@ -236,10 +233,11 @@ struct AgentHistorySource: CleanupSource {
                     skipped += 1
                     continue
                 }
-                // Repeat after the database and transcript checks, immediately before launching the CLI.
-                guard !codexIsRunning(ctx) else { codexSkipped += 1; continue }
-                if ctx.liveUsage != nil, !item.paths.allSatisfy({ ctx.busyPaths(for: $0) == [] }) {
-                    skipped += 1
+                // Codex (the app, its app-server or CLI workers) may stay open. Each conversation is
+                // checked on its own, immediately before Codex deletes it: a transcript that any
+                // process holds open, or whose use cannot be checked, is kept.
+                if (ctx.liveUsage != nil || codexIsRunning(ctx)) && !Self.closed(item.paths, ctx) {
+                    inUse += 1
                     continue
                 }
                 if !commands.isEmpty { ctx.deletionProgress?(.phase(.deleting)) }
@@ -254,20 +252,38 @@ struct AgentHistorySource: CleanupSource {
                     if lstat(path, &info) != 0, errno == ENOENT { freed += bytes }
                     else { complete = false }
                 }
-                if !complete {
+                if complete { deleted += 1 } else {
                     failed += 1
                     problems.append(tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación."))
                 }
             default: skipped += 1
             }
         }
-        if codexSkipped > 0 { problems.append(Self.codexOpenNote) }
+        if inUse > 0 {
+            problems.append(tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + String(inUse))
+        }
         if skipped > 0 {
             problems.append(tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped))
         }
+        let kept = skipped + inUse + failed
+        let partial = deleted > 0 && kept > 0 ? CleanupPartialDeletion(
+            deletedFolders: [Self.conversations(deleted) + " (" + diskBytes(freed) + ")"],
+            keptFolders: [Self.conversations(kept)]) : nil
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed,
-                     skippedItems: skipped + failed + codexSkipped, codexSkippedItems: codexSkipped,
-                     deletionWasBlocked: failed == 0 && skipped + codexSkipped > 0)
+                     skippedItems: kept, deletionWasBlocked: failed == 0 && skipped + inUse > 0,
+                     partialDeletion: partial)
+    }
+
+    private static func conversations(_ count: Int) -> String {
+        count == 1 ? tx("1 conversation", "1 conversación")
+                   : tx("\(count) conversations", "\(count) conversaciones")
+    }
+
+    /// One fresh process snapshot for all files of one conversation. Nil (unverifiable) counts as open.
+    private static func closed(_ paths: [String], _ ctx: CleanupContext) -> Bool {
+        guard !paths.isEmpty else { return false }
+        if let capture = ctx.liveUsage { return ctx.processUsers(for: paths, capture: capture)?.isEmpty == true }
+        return paths.allSatisfy { ctx.busyPaths(for: $0) == [] }
     }
 }
 
