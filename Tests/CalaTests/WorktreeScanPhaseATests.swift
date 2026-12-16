@@ -156,7 +156,7 @@ final class WorktreeScanPhaseATests: XCTestCase {
         XCTAssertFalse(owner.canTerminate)
     }
 
-    func testIgnoredLossSummaryKeepsExactConfirmationPaths() throws {
+    func testIgnoredLossSummaryKeepsExactPathsInDetails() throws {
         let sandbox = try WTSandbox()
         let path = sandbox.base + "/copy"
         try sandbox.write(".gitignore", "node_modules/\n.next/\npackages/app/local.txt\n.env\n")
@@ -186,10 +186,7 @@ final class WorktreeScanPhaseATests: XCTestCase {
         WorktreeCleanupCore.previewDeletion(&dirty, isCancelled: { false })
         XCTAssertEqual(dirty.ignoredLossSummary.rebuildFolders, ["packages/app/.next"])
         XCTAssertTrue(dirty.ignoredLossSummary.explicitPaths.contains(Data("node_modules/one.js".utf8)))
-        let confirmation = CleanupConfirmation(offers: [], worktrees: [row], total: .init(freed: 0))
-        for name in names {
-            XCTAssertTrue(confirmation.items.first?.details.joined(separator: "\n").contains(name) == true)
-        }
+        XCTAssertEqual(row.node.ignoredPaths, Set(names.map { Data($0.utf8) }))
     }
 
     func testWatcherNamesAreExcluded() {

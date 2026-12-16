@@ -30,12 +30,9 @@ final class WorktreeDeletionTests: XCTestCase {
         model.worktrees = [row]
         model.toggleAllSelection()
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
-        let loss = try XCTUnwrap(confirmation.items.first?.facts.first { $0.kind == .loss }?.detail)
+        XCTAssertEqual(confirmation.itemsWithLosses, 1)
+        let loss = try XCTUnwrap(model.worktrees.first?.cleanupFacts(fullLosses: true).first { $0.kind == .loss }?.detail)
         for path in files { XCTAssertTrue(loss.contains(path)) }
-        let checked = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
-        wait(for: [checked], timeout: 5)
-        XCTAssertNotNil(model.confirmation)
         let outcome = WorktreeRemoval.run(model.worktreePlan, busy: { [] }, finishedOnly: true)
         XCTAssertEqual(outcome.removed, [wt], outcome.problems.joined())
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)

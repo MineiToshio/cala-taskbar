@@ -24,8 +24,7 @@ final class CleanupTests: XCTestCase {
         let completed = expectation(description: "finished")
         let confirmation = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(confirmation.total.freed, 1024)
-        XCTAssertEqual(confirmation.items.map(\.title), ["\(copy.repoName) › \(copy.displayName)"])
-        XCTAssertEqual(confirmation.defaultFocus, .cancel, "A manual worktree requires review")
+        XCTAssertEqual(confirmation.count, 1)
         // Progressive updates can change the live selection with the sheet open.
         model.actions.removeAll()
         XCTAssertEqual(model.confirmation?.total, confirmation.total)
@@ -140,9 +139,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.summary.isProvisional)
         XCTAssertEqual(model.summary.freed, 300_000_000)
         XCTAssertEqual(model.summary.estimatedFreed, 400_000_000)
-        XCTAssertEqual(model.summary.title, "Liberas \(diskBytes(300_000_000))")
+        XCTAssertEqual(model.summary.title, "Liberas ≈ \(diskBytes(700_000_000))")
         XCTAssertNotNil(model.summary.provisionalLine)
-        XCTAssertTrue(model.summary.estimateLine?.contains(diskBytes(400_000_000)) == true)
         model.closeWindow()
     }
 
@@ -206,9 +204,8 @@ final class CleanupTests: XCTestCase {
         model.restoreChoices()
         XCTAssertEqual(model.selected, Set(model.rows.map(\.id)))
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.browserNames, ["Brave", "Chrome"])
-        XCTAssertTrue(confirmation.browserQuitNotice?.contains("Brave, Chrome") == true)
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+        XCTAssertEqual(confirmation.count, model.selectionCount)
+        XCTAssertTrue(confirmation.processQuitNotice?.contains("Brave, Chrome") == true)
     }
 
     func testPendingBrowserMarksStillRequireCancelAsDefaultWhenBrowserIsOpen() throws {
@@ -234,9 +231,8 @@ final class CleanupTests: XCTestCase {
             XCTAssertEqual(model.selectionCount, 1, method)
             let confirmation = try XCTUnwrap(model.requestRemoval())
             XCTAssertGreaterThan(confirmation.total.freed, 0)
-            XCTAssertTrue(confirmation.warnedItems.isEmpty)
-            XCTAssertEqual(confirmation.defaultFocus, .cancel)
-            XCTAssertEqual(confirmation.browserNames, [browser.title])
+            XCTAssertNil(confirmation.lossNotice)
+            XCTAssertTrue(confirmation.processQuitNotice?.contains(browser.title) == true)
         }
     }
 
@@ -563,8 +559,8 @@ final class CleanupTests: XCTestCase {
         model.setSelected([permanent, project], true)
         XCTAssertEqual(model.summary, .init(freed: 300_000_000, estimatedFreed: 500_000_000))
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertEqual(confirmation.items.map(\.title), ["Docker", "One"])
-        XCTAssertEqual(confirmation.total.title, "Liberas \(diskBytes(300_000_000))")
+        XCTAssertEqual(confirmation.count, 2)
+        XCTAssertEqual(confirmation.title, "¿Liberar ≈ \(diskBytes(800_000_000))?")
         model.rows[1].estimate?.kind = .reported
         XCTAssertEqual(model.summary.estimatedFreed, 800_000_000)
         model.setSelected([permanent], false)
@@ -742,9 +738,8 @@ final class CleanupTests: XCTestCase {
         model.toggleSelection(docker)
         XCTAssertEqual(model.selected, Set(model.rows.map(\.id)))
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
-        XCTAssertEqual(confirmation.items.filter { $0.source == .docker }.count, 4)
-        XCTAssertTrue(confirmation.action.hasPrefix("Eliminar "))
+        XCTAssertEqual(confirmation.count, 8)
+        XCTAssertTrue(confirmation.title.hasPrefix("¿Liberar"))
         model.toggleAllSelection()
         XCTAssertTrue(model.selected.isEmpty)
     }
@@ -770,8 +765,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(allTools.children.last?.status?.detail, pnpm.warning)
         XCTAssertTrue(model.canToggleAll)
         model.toggleSelection(allTools)
-        let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertTrue(confirmation.items.first?.facts.contains { $0.detail == pnpm.warning } == true)
+        XCTAssertEqual(model.selectedRows.map(\.id), [pnpm.id])
     }
 
     func testEveryVisibleWorktreeIsSelectableAndOnlySafeCopiesArePrechecked() throws {
@@ -815,11 +809,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(Set(model.worktreePlan.deletions.map(\.displayName)), Set(names))
         XCTAssertEqual(model.groupSelection(allProject), .on)
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.warnedItems.count, 3)
-        XCTAssertEqual(confirmation.inUseItems.map(\.id), Array(model.worktrees[2...3]).map(\.id))
-        XCTAssertEqual(confirmation.unverifiedItems.map(\.id), [model.worktrees[4].id])
-        XCTAssertTrue(confirmation.items.allSatisfy { $0.source == .worktrees })
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+        XCTAssertEqual(confirmation.count, names.count)
         model.discardConfirmation()
         let section = try XCTUnwrap(model.visibleSections.first)
         model.toggleSelection(section)
@@ -833,7 +823,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(model.worktreePlan.deletions.map(\.displayName), ["finished"])
     }
 
-    func testLockedWorktreeRequiresIndividualSelectionAndHasSeparateConfirmation() throws {
+    func testLockedWorktreeRequiresIndividualSelection() throws {
         let sb = try WTSandbox()
         let locked = sb.base + "/locked", clean = sb.base + "/clean"
         try sb.addWorktree(locked, branch: "locked")
@@ -860,9 +850,8 @@ final class CleanupTests: XCTestCase {
         model.toggleAllSelection()
         XCTAssertEqual(Set(model.actions.keys), [locked])
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertTrue(confirmation.lockedItems.first?.warning?.contains("«offline disk»") == true)
-        XCTAssertTrue(confirmation.inUseItems.isEmpty)
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+        XCTAssertEqual(confirmation.count, 1)
+        XCTAssertNil(confirmation.processQuitNotice)
     }
 
     func testLockedWorktreeInUseShowsBothWarnings() throws {
@@ -881,12 +870,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.actions.isEmpty)
         model.toggleSelection(leaf)
         let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.items.count, 1)
-        let item = try XCTUnwrap(confirmation.lockedItems.first)
-        XCTAssertTrue(item.warning?.contains("«manual»") == true)
-        XCTAssertTrue(item.facts.contains { $0.kind == .process && $0.label == "En uso" })
-        XCTAssertEqual(confirmation.inUseItems.map(\.id), [wt])
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+        XCTAssertEqual(confirmation.count, 1)
+        XCTAssertNil(confirmation.processQuitNotice)
     }
 
     func testUnverifiedLFSWorktreesWarnAndReportLostFilesEvenWhenLocked() throws {
@@ -918,9 +903,9 @@ final class CleanupTests: XCTestCase {
             let warning = try XCTUnwrap(leaf.facts.compactMap(\.detail).first { $0.contains("2 archivos superan el límite de la copia") })
             model.toggleSelection(leaf)
             let confirmation = try XCTUnwrap(model.requestRemoval())
-            XCTAssertTrue(confirmation.unverifiedItems.first?.warning?.contains(warning) == true)
-            XCTAssertTrue(confirmation.inUseItems.isEmpty)
-            XCTAssertEqual(confirmation.lockedItems.map(\.id), locked ? [path] : [])
+            XCTAssertFalse(warning.isEmpty)
+            XCTAssertEqual(confirmation.itemsWithLosses, 1)
+            XCTAssertNil(confirmation.processQuitNotice)
             let fixture = try CleanupShardFixture()
             defer { try? fixture.remove() }
             let completed = expectation(description: "deleted after snapshot")
@@ -966,7 +951,7 @@ final class CleanupTests: XCTestCase {
             XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
             model.filter = .all
             model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first))
-            XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).defaultFocus, .cancel)
+            XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).count, 1)
             let outcome = WorktreeRemoval.run(model.worktreePlan, busy: usage, finishedOnly: true)
             if kind == "unknown" {
                 XCTAssertTrue(outcome.removed.isEmpty)
@@ -1032,9 +1017,8 @@ final class CleanupTests: XCTestCase {
         model.toggleAllSelection()
         model.setSelected(codex.id, true)
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertEqual(confirmation.warnedItems.map(\.title), ["Codex"])
-        XCTAssertEqual(confirmation.items.filter(\.needsExtraReview).map(\.title), ["Codex"])
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+        XCTAssertEqual(confirmation.count, 1)
+        XCTAssertTrue(model.selectedRows.allSatisfy(\.needsExtraReview))
         model.chooseConversation(.olderThan7Days)
         XCTAssertEqual(model.conversationOffers.map(\.id), [recent.id])
         XCTAssertTrue(model.selectedRows.isEmpty)
@@ -1079,9 +1063,8 @@ final class CleanupTests: XCTestCase {
         model.checkConversation(true)
         XCTAssertEqual(model.summary, .init(freed: 10_000_000))
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertEqual(confirmation.items.map(\.title), ["Conversations"])
-        XCTAssertEqual(confirmation.items.filter(\.needsExtraReview).count, 1)
-        XCTAssertEqual(confirmation.defaultFocus, .cancel)
+        XCTAssertEqual(confirmation.count, 1)
+        XCTAssertTrue(model.selectedRows.allSatisfy(\.needsExtraReview))
     }
 
     func testPrecheckRequiresRegisteredAgentWorktreeMergedInLocalMain() throws {

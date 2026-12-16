@@ -21,7 +21,7 @@ final class ReviewFReproTests: XCTestCase {
     }
 
     private func remove(_ row: WorktreeRow, in sb: WTSandbox) -> WorktreeRemoval.Outcome {
-        WorktreeRemoval.runLive(.init(deletions: [row]), snapshot: WTSandbox.idleUsage, allowTermination: false,
+        WorktreeRemoval.runLive(.init(deletions: [row]), captureUsage: { WTSandbox.idleUsage }, allowTermination: false,
                                 recoveryLog: URL(fileURLWithPath: sb.base + "/log"))
     }
 
@@ -46,7 +46,7 @@ final class ReviewFReproTests: XCTestCase {
         try sb.addWorktree(wt, branch: "topic")
         try sb.write("notes.txt", "UNIQUE-NOTES-CONTENT-123\n", in: wt)
         let row = try scan(sb)
-        XCTAssertTrue(row.lossDetails.joined().contains("notes.txt"))
+        XCTAssertTrue(row.node.untrackedPaths.contains(Data("notes.txt".utf8)))
         try append("notes.txt", to: sb.repo + "/.git/info/exclude")
         assertKept(row, in: sb)
         XCTAssertEqual(WTCases.text(wt + "/notes.txt"), "UNIQUE-NOTES-CONTENT-123\n")
@@ -57,7 +57,7 @@ final class ReviewFReproTests: XCTestCase {
         try sb.addWorktree(wt, branch: "topic")
         try sb.write("draft.md", "UNIQUE-DRAFT-456\n", in: wt)
         let row = try scan(sb)
-        XCTAssertTrue(row.lossDetails.joined().contains("draft.md"))
+        XCTAssertTrue(row.node.untrackedPaths.contains(Data("draft.md".utf8)))
         try append("draft.md", to: wt + "/.gitignore")
         assertKept(row, in: sb)
         XCTAssertEqual(WTCases.text(wt + "/draft.md"), "UNIQUE-DRAFT-456\n")

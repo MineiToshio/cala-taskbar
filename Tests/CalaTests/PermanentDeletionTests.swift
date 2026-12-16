@@ -255,11 +255,8 @@ final class PermanentDeletionTests: XCTestCase {
         model.worktrees = [row]
         model.toggleAllSelection()
         XCTAssertNotNil(model.requestRemoval())
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
-        wait(for: [ready], timeout: 5)
-        let confirmation = try XCTUnwrap(model.confirmation)
-        let warning = try XCTUnwrap(confirmation.items.first?.warning)
-        XCTAssertTrue(confirmation.items.first?.facts.contains { $0.symbol == "checkmark.shield" && $0.kind == .loss } == true)
+        XCTAssertNotNil(model.confirmation)
+        XCTAssertFalse(model.working)
         let finished = expectation(description: "kept with explanation")
         model.performRemoval(runWorktrees: { plan in
             XCTAssertEqual(plan.deletions.first?.inventoryRetryFailed, true)
@@ -298,9 +295,10 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(model.worktreePlan.deletions.first).individuallyApproved)
         XCTAssertFalse(CleanupItem.worktree(row).visible(in: .safe))
         XCTAssertTrue(WorktreeRemoval.run(model.worktreePlan, busy: { [] }, finishedOnly: true).removed.isEmpty)
-        let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(Set(confirmation.accounts.map(\.id)), row.otherLoginUsers)
-        XCTAssertEqual(confirmation.requiredApprovals, [row.id])
+        XCTAssertEqual(Set(model.selectedLoginAccess.map(\.id)), row.otherLoginUsers)
+        XCTAssertEqual(model.selectedLoginAccess.first?.itemIDs, [row.id])
+        XCTAssertNil(model.requestRemoval())
+        XCTAssertNotNil(model.requestRemoval(approvedAccounts: row.otherLoginUsers))
         model.closeWindow()
     }
 
@@ -338,8 +336,8 @@ final class PermanentDeletionTests: XCTestCase {
         try sb.git(["worktree", "lock", wt])
         let row = try preview(sb)
         XCTAssertTrue(row.node.changes.contains { $0.path == "README.md" })
-        XCTAssertTrue(row.lossDetails.contains { $0.contains("draft") })
-        XCTAssertTrue(row.lossDetails.contains { $0.contains("node_modules/private") })
+        XCTAssertTrue(row.node.untrackedPaths.contains(Data("draft".utf8)))
+        XCTAssertTrue(row.node.ignoredPaths.contains(Data("node_modules/private".utf8)))
     }
 
     func testKnownGitFilesAndSampledActivity() throws {

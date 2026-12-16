@@ -193,6 +193,58 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(row.isSelectable)
     }
 
+    func testProgressiveNpmKeepsCacheWhenAnUnknownFormatAppears() throws {
+        let cache = try directory("npm")
+        let offered = try writeFile("npm/_cacache/content-v2/file")
+        runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+        var ctx = context(["npm"])
+        ctx.deferChecks = true
+        ctx.previewCache = CleanupPreviewCache(directory: home.appendingPathComponent("previews"))
+        let engine = CleanupEngine(sources: [source])
+        var measured: CleanupRow?
+        engine.scanProgressively(ctx, include: { _ in true }, onBatch: { _, _ in }, onRow: { measured = $0 })
+        let row = try XCTUnwrap(measured)
+        XCTAssertTrue(row.isSelectable)
+        XCTAssertFalse(row.verificationFailed)
+        let unknown = try writeFile("npm/_cacache/new-format/local.patch")
+        let result = try XCTUnwrap(engine.perform([row], ctx).first)
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(result.deletionWasBlocked)
+        XCTAssertTrue(result.problems.contains(tx("npm: the cache format changed since the scan. It was kept.",
+                                                 "npm: el formato de la caché cambió desde el análisis, no se borró.")))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: offered))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unknown))
+    }
+
+    func testProgressiveCocoaPodsKeepsFilesAddedOrEditedAfterOffer() throws {
+        let root = "Library/Caches/CocoaPods/Pods"
+        let existing = try writeFile(root + "/existing")
+        var ctx = context(["pod"])
+        ctx.deferChecks = true
+        ctx.previewCache = CleanupPreviewCache(directory: home.appendingPathComponent("previews"))
+        let engine = CleanupEngine(sources: [source])
+        for change in ["add", "edit"] {
+            var measured: CleanupRow?
+            engine.scanProgressively(ctx, include: { _ in true }, onBatch: { _, _ in }, onRow: { measured = $0 })
+            let row = try XCTUnwrap(measured)
+            XCTAssertNotNil(row.identities[existing])
+            let changed: String
+            if change == "add" {
+                changed = try writeFile(root + "/local.patch")
+            } else {
+                changed = existing
+                let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: changed))
+                try writer.write(contentsOf: Data("changed".utf8))
+                try writer.close()
+            }
+            let result = try XCTUnwrap(engine.perform([row], ctx).first)
+            XCTAssertFalse(result.done)
+            XCTAssertTrue(result.deletionWasBlocked)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: existing))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: changed))
+        }
+    }
+
     func testUnknownNpmLayoutDeletesOnlyItsPinnedFolder() throws {
         let cache = try directory("npm")
         try writeFile("npm/_cacache/new-format/file")
@@ -209,8 +261,7 @@ final class ToolCacheSourceTests: XCTestCase {
         model.rows = [row]
         model.setSelected(row.id, true)
         let details = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(details.unverifiedItems.map(\.id), [row.id])
-        XCTAssertEqual(details.defaultFocus, .cancel)
+        XCTAssertEqual(details.count, 1)
         XCTAssertEqual(details.total.freed, row.estimate?.bytes)
         let result = source.perform(row, ctx)
         XCTAssertTrue(result.done, result.problems.joined())

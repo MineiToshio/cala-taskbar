@@ -4,11 +4,10 @@ import XCTest
 @testable import Cala
 
 final class CleanupPresentationTests: XCTestCase {
-    private let alex: uid_t = 60_001
-    private let sam: uid_t = 60_002
+    private let accountID: uid_t = 60_001
     private let root = "/Users/Shared"
 
-    private func accountName(_ uid: uid_t) -> String { uid == alex ? "alex" : "sam" }
+    private func accountName(_ uid: uid_t) -> String { "account-\(uid)" }
 
     private func worktree(_ project: String, _ branch: String, days: Double = 5, bytes: Int64,
                           locked: Bool = false, shared: Bool = true) throws -> WorktreeRow {
@@ -24,7 +23,7 @@ final class CleanupPresentationTests: XCTestCase {
         node.previewMetadataCount = 0
         return WorktreeRow(repoRoot: "\(root)/\(project)", mainBranch: "main", node: node,
                            agentManaged: true, deleteBytes: bytes, otherLoginUnknown: shared,
-                           otherLoginUsers: shared ? [alex] : [])
+                           otherLoginUsers: shared ? [accountID] : [])
     }
 
     private func dependency(_ project: String, _ name: String, days: Double = 5, bytes: Int64,
@@ -33,7 +32,7 @@ final class CleanupPresentationTests: XCTestCase {
         let path = "\(projectPath)/\(name)"
         return CleanupRow(id: "projects:" + path, source: .projects, title: project, detail: name,
                           paths: [path], measureRoots: [path], safety: .review, recognized: true, autoMarkable: false,
-                          verificationFailed: !lock, otherLoginUsers: shared ? [alex] : [],
+                          verificationFailed: !lock, otherLoginUsers: shared ? [accountID] : [],
                           projectName: project, lastUsed: Date(timeIntervalSinceNow: -days * 86_400),
                           dependencyState: lock ? .regenerable : .needsVerification,
                           estimate: .init(bytes: bytes, kind: .upTo), operation: .removeItems([path]),
@@ -90,7 +89,7 @@ final class CleanupPresentationTests: XCTestCase {
         model.actions = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, .delete) })
         model.selected = [notes.id, python.id]
         let confirmation = CleanupConfirmation(offers: [notes, python], worktrees: selected,
-                                               total: .init(freed: 9_142_300_000), accountName: accountName)
+                                               total: .init(freed: 8_000_000_000, estimatedFreed: 1_142_300_000))
         return (model, confirmation)
     }
 
@@ -153,7 +152,7 @@ final class CleanupPresentationTests: XCTestCase {
             XCTAssertEqual(leaves.count, 12)
             XCTAssertTrue(leaves.allSatisfy { $0.status != nil && $0.inlineDetail == nil })
             XCTAssertTrue(nodes.filter { $0.kind != .item }.allSatisfy { $0.status == nil && model.expansion.isExpanded($0) })
-            XCTAssertEqual(model.visibleLoginAccess.map(\.name), ["alex"])
+            XCTAssertEqual(model.visibleLoginAccess.map(\.name), [accountName(accountID)])
             XCTAssertEqual(model.visibleLoginAccess.first?.itemIDs.count, 9)
             XCTAssertFalse(try XCTUnwrap(model.visibleLoginAccess.first).bannerText.contains("preguntará"))
             XCTAssertEqual(leaves.first { $0.title == "cleanup-ui" }?.status?.label, "En uso: git")
@@ -168,35 +167,73 @@ final class CleanupPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testDirectionAConfirmationKeepsLossesAndRequiresEveryApplicableAccount() throws {
+    func testCompactConfirmationSummarizesSizeLossAndProcessClosure() throws {
         try inSpanish {
             let (_, confirmation) = try fixture()
-            let payments = try XCTUnwrap(confirmation.items.first { $0.title.hasSuffix("feat/payments") })
-            XCTAssertEqual(payments.consequence, .loss)
-            XCTAssertTrue(payments.facts(in: .loss).contains { $0.detail?.contains(".env, .env.local, build/signing.p12") == true })
-            XCTAssertTrue(payments.coverageDetails.contains { $0.contains("Se regenera: .next, node_modules") })
-            XCTAssertEqual(confirmation.items(in: .rebuild).flatMap { $0.facts(in: .rebuild).compactMap(\.detail) },
-                           ["4 archivos · se regeneran al instalar"])
-            XCTAssertTrue(confirmation.title.contains("9,14 GB"))
-            XCTAssertTrue(payments.details.joined().contains("node_modules/index.js"))
-            let busy = try XCTUnwrap(confirmation.items.first)
-            XCTAssertEqual(busy.consequence, .git)
-            XCTAssertTrue(busy.facts.contains { $0.kind == .git && $0.detail?.contains("2 commits") == true })
-            XCTAssertEqual(confirmation.processQuits.first?.action, "Cala cerrará git (pid 8123)")
-            XCTAssertTrue(confirmation.processQuits.first?.detail.contains("Lo que escriba después de confirmar") == true)
-            XCTAssertEqual(confirmation.defaultFocus, .cancel)
-            XCTAssertEqual(confirmation.accounts.count, 1)
-            XCTAssertEqual(confirmation.approvedItems(by: [alex]), confirmation.requiredApprovals)
-            XCTAssertEqual(confirmation.approvedItems(by: []), [])
-            var shared = dependency("pixel-api", "node_modules", bytes: 100, shared: true)
-            let oneAccount = shared
-            shared = dependency("notes-app", ".venv", bytes: 100, shared: true)
-            shared.otherLoginUsers.insert(sam)
-            let multi = CleanupConfirmation(offers: [oneAccount, shared], worktrees: [], total: .init(freed: 200), accountName: accountName)
-            XCTAssertEqual(multi.approvedItems(by: [alex]), [oneAccount.id])
-            XCTAssertEqual(multi.approvedItems(by: [sam]), [])
-            XCTAssertEqual(multi.approvedItems(by: [alex, sam]), multi.requiredApprovals)
+            XCTAssertEqual(confirmation.title, "¿Liberar ≈ 9,14 GB?")
+            XCTAssertEqual(confirmation.deletionNotice, "Se borrarán 5 elementos para siempre.")
+            XCTAssertEqual(confirmation.lossNotice, "3 tienen archivos sin copia que se perderán.")
+            XCTAssertEqual(confirmation.processQuitNotice, "Cala cerrará: git (se puede perder lo no guardado).")
+
+            var row = dependency("sample", "node_modules", bytes: 100)
+            row.processUsers = Set(["a", "b", "c", "d", "e"].enumerated().map { index, name in
+                WorktreeProcessUsage.Owner(pid: pid_t(8000 + index), name: name,
+                    identity: .init(uid: geteuid(), seconds: 1, microseconds: 0, executable: "/fixture/bin/" + name))
+            })
+            let many = CleanupConfirmation(offers: [row], worktrees: [], total: .init(freed: 100))
+            XCTAssertEqual(many.processQuitNotice, "Cala cerrará: a, b, c y 2 más (se puede perder lo no guardado).")
+            XCTAssertEqual(many.itemsWithLosses, 1)
         }
+    }
+
+    func testCompactConfirmationIncludesDockerAndHistoryAndShowsLossBesideLockOrUse() throws {
+        try inSpanish {
+            var locked = try worktree("sample", "backup", bytes: 100, locked: true, shared: false)
+            locked.node.ignoredPaths = [Data(".env".utf8)]
+            var busy = try worktree("sample", "editing", bytes: 100, shared: false)
+            busy.observedInUse = true
+            busy.node.ignoredPaths = [Data("local.patch".utf8)]
+            let volumes = CleanupRow(id: "docker:volumes", source: .docker, title: "Volumes", detail: "",
+                                     safety: .review, recognized: true, autoMarkable: false,
+                                     estimate: .init(bytes: 100, kind: .reported), operation: .commands([]))
+            let codex = CleanupRow(id: "agentHistory:codex:olderThan30Days", source: .agentHistory, title: "Codex",
+                                   detail: "", safety: .review, recognized: true, autoMarkable: false,
+                                   conversationFilter: .olderThan30Days, estimate: .init(bytes: 100, kind: .exact),
+                                   operation: .removeItems(["/fixture/history"]))
+            let model = CleanupModel()
+            model.filter = .all
+            model.rows = [volumes, codex]
+            model.worktrees = [locked, busy]
+            let leaves = model.visibleSections.flatMap(descendants).filter { $0.item != nil }
+            XCTAssertEqual(leaves.filter(\.showsLossLabel).map(\.id).sorted(), [locked.id, busy.id, volumes.id].sorted())
+            XCTAssertEqual(leaves.first { $0.id == locked.id }?.rowStatus?.label, "Bloqueado")
+            XCTAssertEqual(leaves.first { $0.id == busy.id }?.rowStatus?.label, "En uso")
+            XCTAssertEqual(leaves.first { $0.id == codex.id }?.rowStatus?.label, "Sin copia")
+            let confirmation = CleanupConfirmation(offers: [volumes, codex], worktrees: [locked, busy], total: .init(freed: 400))
+            XCTAssertEqual(confirmation.itemsWithLosses, 4)
+            XCTAssertEqual(confirmation.lossNotice, "4 tienen archivos sin copia que se perderán.")
+        }
+    }
+
+    func testSharedSelectionRequiresBothAccountsForEachAffectedItem() throws {
+        let second = accountID + 1
+        let firstOnly = dependency("sample", "node_modules", bytes: 100, shared: true)
+        var both = dependency("another", "node_modules", bytes: 100, shared: true)
+        both.otherLoginUsers.insert(second)
+        let scratch = try CleanupShardFixture()
+        defer { try? scratch.remove() }
+        let model = CleanupModel(scanContext: scratch.context(), accountName: accountName)
+        model.filter = .all
+        model.rows = [firstOnly, both]
+        model.setSelected(firstOnly.id, true)
+        model.setSelected(both.id, true)
+        XCTAssertEqual(model.selectedLoginAccess.map(\.itemIDs), [[firstOnly.id, both.id], [both.id]])
+        XCTAssertNil(model.requestRemoval(approvedAccounts: [accountID]))
+        XCTAssertNil(model.requestRemoval(approvedAccounts: [second]))
+        XCTAssertEqual(model.requestRemoval(approvedAccounts: [accountID, second])?.count, 2)
+        model.discardConfirmation()
+        model.setSelected(both.id, false)
+        XCTAssertEqual(model.requestRemoval(approvedAccounts: [accountID])?.count, 1)
     }
 
     func testIgnoredFoldersUsePathBoundariesAndKeepEnvironmentFilesVisible() throws {
@@ -209,13 +246,12 @@ final class CleanupPresentationTests: XCTestCase {
         let losses = ["vendor/bundle/gem.rb", "vendor/bundle-notes/draft.txt", "node_modules/pkg/.env.local", "venv/notes.txt"]
         row.node.ignoredPaths = Set(losses.map { Data($0.utf8) })
         XCTAssertEqual(row.ignoredLossSummary.rebuildFolders, ["vendor/bundle"])
-        let item = try XCTUnwrap(CleanupConfirmation(offers: [], worktrees: [row], total: .init(freed: 4000)).items.first)
-        let visible = item.facts.filter { $0.kind == .loss }.compactMap(\.detail).joined(separator: "\n")
+        let visible = row.cleanupFacts(fullLosses: true).filter { $0.kind == .loss }.compactMap(\.detail).joined(separator: "\n")
         XCTAssertTrue(visible.contains(losses[1]))
         XCTAssertTrue(visible.contains(losses[2]))
         XCTAssertTrue(visible.contains(losses[3]))
         XCTAssertFalse(visible.contains(losses[0]))
-        XCTAssertTrue(item.details.joined(separator: "\n").contains(losses[0]))
+        XCTAssertTrue(row.node.ignoredPaths.contains(Data(losses[0].utf8)))
     }
 
     func testGeneratedFolderNamesAloneNeverHideWorktreeLosses() throws {
@@ -226,17 +262,14 @@ final class CleanupPresentationTests: XCTestCase {
         XCTAssertEqual(row.ignoredLossSummary.explicitPaths.count, paths.count)
         XCTAssertTrue(row.ignoredLossSummary.rebuildFolders.isEmpty)
         let check = CleanupConfirmation(offers: [], worktrees: [row], total: .init(freed: 4000))
-        XCTAssertTrue(check.items(in: .git).isEmpty)
-        let item = try XCTUnwrap(check.items(in: .loss).first)
-        let visible = try XCTUnwrap(item.facts(in: .loss).first?.detail)
+        let visible = try XCTUnwrap(row.cleanupFacts(fullLosses: true).first { $0.kind == .loss }?.detail)
         XCTAssertTrue(visible.contains("build/signing.p12"))
         XCTAssertTrue(visible.contains("8"))
-        XCTAssertTrue(visible.contains(tx("and 2 more", "y 2 más")))
-        for path in paths { XCTAssertTrue(item.coverageDetails.joined(separator: "\n").contains(path)) }
+        for path in paths { XCTAssertTrue(visible.contains(path)) }
         row.node.groupVerdict = .locked
         let locked = CleanupConfirmation(offers: [], worktrees: [row], total: .init(freed: 4000))
-        XCTAssertEqual(locked.items(in: .locked).map(\.id), [row.id])
-        XCTAssertEqual(locked.items(in: .loss).map(\.id), [row.id])
+        XCTAssertEqual(check.itemsWithLosses, 1)
+        XCTAssertEqual(locked.lossNotice, check.lossNotice)
     }
 
     @MainActor
@@ -269,7 +302,7 @@ final class CleanupPresentationTests: XCTestCase {
             try render(ZStack(alignment: .top) {
                 content
                 Color.black.opacity(0.48)
-                CleanupConfirmationView(confirmation: confirmation, cancel: {}, confirm: { _ in })
+                CleanupConfirmationView(confirmation: confirmation, cancel: {}, confirm: {})
                     .background {
                         let shape = RoundedRectangle(cornerRadius: 12)
                         shape.fill(Color(nsColor: .windowBackgroundColor))
@@ -278,6 +311,68 @@ final class CleanupPresentationTests: XCTestCase {
                     .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
                     .padding(.top, 2)
             }, to: output.appendingPathComponent("confirm.png"))
+        }
+    }
+
+    @MainActor
+    func testSafeTabRendersAfterStreamedSectionsAndCardSizes() throws {
+        try inSpanish {
+            let model = CleanupModel()
+            let disk = DiskInfo(total: 494_330_000_000, available: 116_480_000_000, purgeable: 0)
+            var frames: [String: CGRect] = [:]
+            let host = makeHost(CleanupView(model: model, disk: disk, recordFrame: { frames[$0] = $1 }))
+            settleLayout(host)
+            XCTAssertTrue(model.visibleSections.isEmpty)
+            XCTAssertTrue(model.review.manualCards.allSatisfy(\.updating))
+
+            let browsers = [("Brave", "com.brave.Browser", 90_900_000), ("Chrome", "com.google.Chrome", 2_620_000_000)]
+            let caches = browsers.flatMap { name, bundleID, bytes in
+                BrowserCacheCategory.allCases.map { category in
+                    let path = "/fixture/cache/\(bundleID)/\(category.rawValue)"
+                    return CleanupRow(id: "browsers:\(bundleID):\(category.rawValue):default", source: .browsers,
+                                      title: name, detail: "", paths: [path], safety: .safe,
+                                      recognized: true, autoMarkable: true, requiresClosedApps: [bundleID],
+                                      estimate: .init(bytes: Int64(bytes / 2), kind: .exact), operation: .removeItems([path]))
+                }
+            }
+            model.applyOfferSection(.browsers, caches)
+            model.applyReviewCards([.init(place: .documents, bytes: 617_300_000)])
+            settleLayout(host)
+            XCTAssertEqual(model.visibleSections.map(\.id), ["temporary"])
+            XCTAssertFalse(model.review.manualCards[1].updating)
+
+            let conversations = CleanupRow(id: "agentHistory:claude:olderThan30Days", source: .agentHistory,
+                                           title: "Claude Code", detail: "", paths: ["/fixture/history"],
+                                           safety: .review, recognized: true, autoMarkable: false,
+                                           conversationFilter: .olderThan30Days,
+                                           estimate: .init(bytes: 5_920_000_000, kind: .exact),
+                                           operation: .removeItems(["/fixture/history"]))
+            model.applyOfferSection(.agentHistory, [conversations])
+            model.applyReviewCards([.init(place: .downloads, bytes: 1_760_000_000),
+                                    .init(place: .desktop, bytes: 8192), .init(place: .trash, denied: true)])
+            settleLayout(host)
+            XCTAssertEqual(model.filter, .safe)
+            XCTAssertEqual(model.visibleSections.map(\.id), ["temporary", "conversations"])
+            XCTAssertEqual(model.review.manualCards.map(\.place), [.downloads, .documents, .desktop, .trash])
+            XCTAssertEqual(model.review.manualCards.map(\.bytes), [1_760_000_000, 617_300_000, 8192, nil])
+            XCTAssertTrue(model.review.manualCards.allSatisfy { !$0.updating })
+
+            let conversationsFrame = try XCTUnwrap(frames["conversations"])
+            let heading = try XCTUnwrap(frames["review-heading"])
+            XCTAssertFalse(conversationsFrame.intersects(heading))
+            XCTAssertLessThanOrEqual(conversationsFrame.maxY, heading.minY)
+            for place in CleanupReview.manualPlaces {
+                let tile = try XCTUnwrap(frames[place.rawValue + "-tile"])
+                let label = try XCTUnwrap(frames[place.rawValue + "-label"])
+                XCTAssertFalse(label.isEmpty)
+                XCTAssertTrue(tile.contains(label))
+                XCTAssertLessThanOrEqual(heading.maxY, tile.minY)
+            }
+
+            let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            let output = root.appendingPathComponent(".build-a/ux-snap")
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try saveSnapshot(host, to: output.appendingPathComponent("seguros-streamed.png"))
         }
     }
 
@@ -294,17 +389,33 @@ final class CleanupPresentationTests: XCTestCase {
 
     @MainActor
     private func render<V: View>(_ view: V, to url: URL) throws {
+        let host = makeHost(view)
+        settleLayout(host)
+        try saveSnapshot(host, to: url)
+    }
+
+    @MainActor
+    private func makeHost<V: View>(_ view: V) -> NSView {
         let size = NSSize(width: 1100, height: 800)
         let host = NSHostingView(rootView: view.environment(\.colorScheme, .dark).frame(width: size.width, height: size.height))
+        host.sizingOptions = []
         host.appearance = NSAppearance(named: .darkAqua)
         host.frame = NSRect(origin: .zero, size: size)
+        return host
+    }
+
+    @MainActor
+    private func settleLayout(_ host: NSView) {
         host.layoutSubtreeIfNeeded()
-        // Allow measured scroll content to update the sheet's fitting height.
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
         host.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
+    private func saveSnapshot(_ host: NSView, to url: URL) throws {
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        XCTAssertEqual(bitmap.size, size)
+        XCTAssertEqual(bitmap.size, host.bounds.size)
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
     }
 }

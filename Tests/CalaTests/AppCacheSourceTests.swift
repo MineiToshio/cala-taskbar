@@ -176,6 +176,28 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file))
     }
 
+    func testProgressiveBrowserKeepsNewVerifiedCacheFiles() throws {
+        let fixture = try CacheSourceFixture()
+        let base = "Library/Caches/" + chromeProfile + "/Cache"
+        _ = try markChromeProfile(fixture)
+        let existing = try fixture.file(base + "/" + chromeEntry, data: chromiumPage())
+        var ctx = fixture.context()
+        ctx.deferChecks = true
+        ctx.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: fixture.home + "/previews"))
+        let engine = CleanupEngine(sources: [AppCacheSource()])
+        var measured: CleanupRow?
+        engine.scanProgressively(ctx, include: { _ in true }, onBatch: { _, _ in }, onRow: { measured = $0 })
+        let row = try XCTUnwrap(measured)
+        XCTAssertNotNil(row.identities[existing])
+
+        let added = try fixture.file(base + "/0123456789abcdef_1", data: chromiumPage())
+        let result = try XCTUnwrap(engine.perform([row], ctx).first)
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(result.deletionWasBlocked)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: existing))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: added))
+    }
+
     func testUncertainUsageSkipsOnlyAffectedBrowserProfile() throws {
         let fixture = try CacheSourceFixture()
         let profile2 = "Google/Chrome/Profile 2"
@@ -256,8 +278,7 @@ final class AppCacheSourceTests: XCTestCase {
         XCTAssertEqual(model.selectionCount, 1)
         XCTAssertEqual(model.selectedRows.count, profiles.count)
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary)
-        XCTAssertEqual(confirmation.items.map(\.title), ["Chrome · " + codeCategory.title])
-        XCTAssertEqual(confirmation.items.first?.bytes, codeBytes)
+        XCTAssertEqual(confirmation.count, 1)
         for row in model.selectedRows { XCTAssertTrue(source.perform(row, ctx).done) }
         XCTAssertTrue(pages.allSatisfy(FileManager.default.fileExists(atPath:)))
         XCTAssertFalse(code.contains(where: FileManager.default.fileExists(atPath:)))
@@ -450,11 +471,7 @@ final class AppCacheSourceTests: XCTestCase {
             XCTAssertTrue(chrome.detail?.contains("Chrome") == true)
         }
         let confirmation = CleanupConfirmation(offers: model.selectedRows, worktrees: [], total: model.summary, apps: browser.apps)
-        XCTAssertEqual(confirmation.browserNames, open ? ["Chrome"] : [])
-        if open {
-            XCTAssertEqual(confirmation.defaultFocus, .cancel)
-            XCTAssertTrue(confirmation.browserQuitNotice?.hasPrefix(tx("Cala will quit and reopen Chrome", "Cala cerrará y volverá a abrir Chrome")) == true)
-        }
+        XCTAssertEqual(confirmation.processQuitNotice, open ? tx("Cala will quit: Chrome (unsaved work may be lost).", "Cala cerrará: Chrome (se puede perder lo no guardado).") : nil)
         if openedLater { browser.apps = running }
         browser.onQuit = {
             _ = try? fixture.file("Library/Application Support/" + self.chromeProfile + "/Preferences", data: Data("updated".utf8))

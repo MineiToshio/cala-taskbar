@@ -205,6 +205,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
         case pending
         case running(CleanupDeletionPhase, Files?)
         case deleted(Int64)
+        case partial(CleanupPartialDeletion)
+        case notExecuted(String)
         case kept(String)
         case failed(String)
     }
@@ -223,13 +225,15 @@ final class CleanupDeletionRun: @unchecked Sendable {
         var deletedBytes: [String: Int64] = [:]
         var current: Item?
         var deleted = 0
+        var partial = 0
+        var notExecuted = 0
         var kept = 0
         var failed = 0
         var freed: Int64 = 0
         var elapsed = 0
         var cancellationRequested = false
         var completion: Completion?
-        var count: Int { deleted + kept + failed }
+        var count: Int { deleted + partial + notExecuted + kept + failed }
         var pending: Int { items.count - count - (current == nil ? 0 : 1) }
 
         func state(for item: Item) -> State { states[item.id] ?? .pending }
@@ -242,7 +246,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             var totals = CleanupDeletionBreakdown(selected: selectedEstimate, deleted: freed)
             for item in items {
                 switch state(for: item) {
-                case .kept, .failed: totals.retained.add(remainingEstimate(for: item))
+                case .kept, .failed, .partial, .notExecuted: totals.retained.add(remainingEstimate(for: item))
                 case .pending, .running: totals.pending.add(remainingEstimate(for: item))
                 case .deleted: break
                 }
@@ -318,7 +322,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
         }
     }
 
-    func finish(deleted: Bool, bytes: Int64, reason: String?, kept: Bool? = nil) {
+    func finish(deleted: Bool, bytes: Int64, reason: String?, kept: Bool? = nil,
+                partial: CleanupPartialDeletion? = nil) {
         let line: String? = lock.withLock {
             guard let active else { return nil }
             let state: State
@@ -328,6 +333,10 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 state = .deleted(bytes)
                 latest.deleted += 1
                 logResult = "deleted bytes=\(bytes)"
+            } else if let partial {
+                state = .partial(partial)
+                latest.partial += 1
+                logResult = "partial bytes=\(bytes)"
             } else if kept ?? (active.phase == .checking) {
                 state = .kept(reason ?? tx("The item changed or could not be checked.", "El elemento cambió o no se pudo comprobar."))
                 latest.kept += 1
@@ -352,6 +361,16 @@ final class CleanupDeletionRun: @unchecked Sendable {
                                 phases: active.phases, result: logResult, elapsed: clock() - active.started)
         }
         if let line { logger(line) }
+    }
+
+    func markPendingNotExecuted(reason: String) {
+        lock.withLock {
+            for item in latest.items where latest.state(for: item) == .pending {
+                latest.states[item.id] = .notExecuted(reason)
+                latest.notExecuted += 1
+            }
+            revision += 1
+        }
     }
 
     func complete(_ completion: Completion) {
@@ -440,6 +459,12 @@ struct CleanupDeletionView: View {
                 Text(tx("Deleted: \(progress.deleted) · Kept: \(progress.kept) · Failed: \(progress.failed) · Pending: \(progress.pending)",
                         "Borrados: \(progress.deleted) · Conservados: \(progress.kept) · Fallidos: \(progress.failed) · Pendientes: \(progress.pending)"))
                     .font(.callout.monospacedDigit())
+                if progress.partial > 0 {
+                    Text(tx("Partly deleted: \(progress.partial)", "Borrados en parte: \(progress.partial)")).font(.caption)
+                }
+                if progress.notExecuted > 0 {
+                    Text(tx("Not run: \(progress.notExecuted)", "No se ejecutaron: \(progress.notExecuted)")).font(.caption)
+                }
             } else {
                 Text(tx("Freeing up space…", "Liberando espacio…")).font(.headline)
                 if let current = progress.current, case let .running(phase, files) = progress.state(for: current) {
@@ -452,6 +477,9 @@ struct CleanupDeletionView: View {
                                 .font(.caption.monospacedDigit())
                         }
                     }
+                } else if progress.count == 0 {
+                    Text(tx("Checking files before deletion…", "Revisando los archivos antes de eliminarlos…"))
+                        .font(.callout)
                 }
                 ProgressView(value: Double(progress.count), total: Double(max(1, progress.items.count))) {
                     Text(tx("\(progress.count) of \(progress.items.count) done",
@@ -544,6 +572,10 @@ struct CleanupDeletionView: View {
         case let .deleted(bytes):
             let size = diskBytes(bytes)
             return tx("Deleted · \(size) freed", "Borrado · \(size) liberados")
+        case let .partial(partial):
+            return tx("Partly deleted: \(partial.detail)", "Borrado en parte: \(partial.detail)")
+        case let .notExecuted(reason):
+            return tx("Not run: \(reason)", "No se ejecutó: \(reason)")
         case let .kept(reason):
             let size = CleanupDeletionBreakdown.Estimate(bytes: remaining ?? 0, incomplete: remaining == nil).text
             return tx("Kept · \(size) (estimated) · \(reason)", "Conservado · \(size) (estimado) · \(reason)")

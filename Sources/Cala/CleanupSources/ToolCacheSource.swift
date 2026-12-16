@@ -62,7 +62,11 @@ struct ToolCacheSource: CleanupSource {
     }
 
     func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
-        if row.needsCacheInventory { return row }
+        if row.needsCacheInventory {
+            var checked = restrictSharedStore(validated(row, ctx))
+            checked.needsCacheInventory = false
+            return checked
+        }
         return ctx.deferToolValidation ? restrictSharedStore(validated(row, ctx)) : row
     }
 
@@ -96,10 +100,6 @@ struct ToolCacheSource: CleanupSource {
 
     func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
         guard let cache = Cache(rowID: row.id) else { return nil }
-        if row.needsCacheInventory, let estimates = ctx.previewCache {
-            guard let path = row.paths.first, let bytes = estimates.allocation(path, isCancelled: ctx.isCancelled) else { return nil }
-            return .init(bytes: bytes, kind: .upTo)
-        }
         if ctx.deferChecks, [.pnpm, .yarn, .pip, .uv].contains(cache), !row.identities.isEmpty {
             return .init(bytes: row.identities.values.reduce(0) { $0 + $1.allocatedBytes }, kind: .upTo)
         }
@@ -113,16 +113,15 @@ struct ToolCacheSource: CleanupSource {
         guard row.source == id, row.isSelectable, let cache = Cache(rowID: row.id), !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false)
         }
-        var queryContext = ctx
-        queryContext.deferToolValidation = row.needsCacheInventory
-        let rediscovered = discover(cache.tool, queryContext).filter { $0.id == row.id }
+        guard !row.needsCacheInventory else { return CacheSourceSupport.changedInventory(row) }
+        let rediscovered = discover(cache.tool, ctx).filter { $0.id == row.id }
         guard cache != .pnpm, cache != .uv else {
             return .init(rowID: row.id, done: false, problems: [Self.sharedStore])
         }
         var verification = ctx
         verification.deferChecks = false
         guard let fresh = rediscovered.first,
-              let current = checkBusyPaths(in: [row.needsCacheInventory ? validated(fresh, verification) : fresh], verification).first,
+              let current = checkBusyPaths(in: [validated(fresh, verification)], verification).first,
               !ctx.isCancelled() else {
             return .init(rowID: row.id, done: false, problems: [tx("The cache is no longer available.", "La caché ya no está disponible.")])
         }
@@ -131,13 +130,21 @@ struct ToolCacheSource: CleanupSource {
         }) else {
             return .init(rowID: row.id, done: false, problems: [tx("The cache changed.", "La caché cambió.")])
         }
-        if cache == .npm, row.verificationFailed || (row.needsCacheInventory && current.verificationFailed) {
-            let checked = row.needsCacheInventory ? current : row
-            guard current.isSelectable, let folder = checked.dependencyFolders.first,
-                  row.paths == [folder.path], checked.operation == .removeItems(row.paths),
+        if cache == .npm, current.verificationFailed, !row.verificationFailed {
+            let changed = tx("npm: the cache format changed since the scan. It was kept.",
+                             "npm: el formato de la caché cambió desde el análisis, no se borró.")
+            return .init(rowID: row.id, done: false, problems: [changed], deletionWasBlocked: true)
+        }
+        if cache == .npm, row.verificationFailed {
+            guard current.isSelectable, let folder = row.dependencyFolders.first,
+                  let approvedInventory = folder.pinnedInventory,
+                  let currentInventory = current.dependencyFolders.first?.pinnedInventory,
+                  approvedInventory.covers(currentInventory),
+                  row.paths == [folder.path], row.operation == .removeItems(row.paths),
                   let approved = row.identities[folder.path] else {
                 return .init(rowID: row.id, done: false, problems: [current.blockedReason ??
-                    tx("Could not verify the npm cache again. Scan again.", "No se pudo volver a verificar la caché de npm. Vuelve a analizar.")])
+                    tx("npm: the cache changed since the scan. It was kept.", "npm: la caché cambió desde el análisis, no se borró.")],
+                    deletionWasBlocked: true)
             }
             var bytes: Int64 = 0
             let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, validate: {
@@ -150,13 +157,12 @@ struct ToolCacheSource: CleanupSource {
             return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? tx("The cache changed. Scan again.", "La caché cambió. Vuelve a buscarla.")])
         }
 
-        // External cleaners resolve their paths again and cannot be restricted to
-        // approved inodes. Use the same descriptor-based removal as other caches.
-        guard !commands.isEmpty else { return .init(rowID: row.id, done: false) }
+        // Keep the scanned entries as the unlink authority.
+        guard !commands.isEmpty, CacheSourceSupport.matchesOfferedInventory(current, row) else {
+            return CacheSourceSupport.changedInventory(row)
+        }
         var approved = row, checked = current
-        if row.needsCacheInventory { approved.identities = current.identities }
         approved.operation = .emptyContents(roots: row.paths, keep: [])
-        checked.identities = approved.identities
         checked.operation = approved.operation
         return CacheSourceSupport.perform(approved, fresh: [checked], ctx: ctx)
     }

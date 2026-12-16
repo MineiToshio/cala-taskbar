@@ -1906,7 +1906,8 @@ enum WorktreeCleanupCore {
     static func remove(_ node: WorktreeNode, repoRoot: String, confirmed: Bool = false,
                        busyDirs: [String]?, finishedOnly: Bool = false, approvedBusy: Bool = false,
                        approvedLocked: Bool = false, approvedUnverified: Bool = false, approvedLoss: Bool = false,
-                       checkAvailability: (() throws -> Void)? = nil, beforeDelete: (() throws -> Void)? = nil,
+                       checkAvailability: (() throws -> Void)? = nil, beforeFirstUnlink: (() throws -> Void)? = nil,
+                       keptBeforeUnlink: (() -> Void)? = nil, beforeDelete: (() throws -> Void)? = nil,
                        afterPublish: ((String) throws -> Void)? = nil, afterUnlink: ((String) -> Void)? = nil,
                        deletionRoots: [String] = [], bundleSupport: URL? = nil, temporaryDirectory: URL = FileManager.default.temporaryDirectory,
                        warnings: ((String) -> Void)? = nil, integrityFailure: ((String) -> Void)? = nil,
@@ -2001,7 +2002,18 @@ enum WorktreeCleanupCore {
             var deletedWithoutBackup = [String]()
             let totalFiles = progress.map { _ in approved.fileCount }
             let error = deletePinnedTree(p, identity: expected, inventory: approved, linkedWorktree: true,
-                didUnlink: { relative, directory in
+                beforeFirstUnlink: {
+                    do {
+                        try beforeFirstUnlink?()
+                        guard snapshotVersionsMatch(saved.raw.versions, at: p) else {
+                            throw WorktreeCleanupError(message: tx("The worktree changed during backup and was kept.",
+                                                                    "El worktree cambió durante el respaldo y se conservó."))
+                        }
+                    } catch {
+                        keptBeforeUnlink?()
+                        throw error
+                    }
+                }, didUnlink: { relative, directory in
                     removed += 1
                     if !directory {
                         if saved.raw.omitted[relative] != nil {
@@ -2439,6 +2451,7 @@ enum WorktreeCleanupCore {
     /// Git records and omissions used to build the working-copy snapshot.
     private struct RawTree: Equatable {
         var records = Data()
+        var versions: [Data: String] = [:]
         var omitted: [String: String] = [:]
         var budgetUsed: Int64 = 0
 
@@ -2520,6 +2533,9 @@ enum WorktreeCleanupCore {
                     guard raw.reserve(file.path, file.info, size: size) else { continue }
                     if store { pending.append((try boundedCopy(file.fd, size: size), id)) }
                 }
+                var current = stat()
+                guard fstat(file.fd, &current) == 0, entryVersion(current) == entryVersion(file.info) else { throw snapshotChanged }
+                raw.versions[Data(file.path.utf8)] = entryVersion(current)
                 records.append((file.path, file.mode, id))
             }
             if !pending.isEmpty, try hashes(pending.map(\.fd), write: true) != pending.map(\.id) {
@@ -2563,6 +2579,10 @@ enum WorktreeCleanupCore {
                     guard raw.reserve(path, st, size: Int64(target.count)) else { return }
                     if store, try readGit(hash + ["-w", "--stdin"], input: target) != id + "\n" { throw snapshotChanged }
                 }
+                var current = stat()
+                guard fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                      entryVersion(current) == entryVersion(st) else { throw snapshotChanged }
+                raw.versions[Data(path.utf8)] = snapshotVersion(current)
                 records.append((path, "120000", id))
             default:
                 throw WorktreeCleanupError(message: tx("Could not save the file: ", "No se pudo guardar el archivo: ") + path)
@@ -2583,6 +2603,26 @@ enum WorktreeCleanupCore {
             raw.records.append(contentsOf: "\(mode) \(id)\t\(path)\0".utf8)
         }
         return raw
+    }
+
+    private static func snapshotVersion(_ info: stat) -> String {
+        // The bulk metadata walk reports sizes only for regular files.
+        var info = info
+        if info.st_mode & S_IFMT == S_IFLNK { info.st_size = 0 }
+        return entryVersion(info)
+    }
+
+    private static func snapshotVersionsMatch(_ versions: [Data: String], at root: String) -> Bool {
+        // Keep the checkout intact if any physical file backed up by saveWork has changed.
+        let prefixLength = root.utf8.count + 1
+        var remaining = versions.count
+        let checked = walkMetadata(root, isCancelled: { false }) { path, _, info in
+            guard path != root, let version = versions[Data(path.utf8.dropFirst(prefixLength))] else { return true }
+            guard let info, snapshotVersion(info) == version else { return false }
+            remaining -= 1
+            return true
+        }
+        return checked && remaining == 0
     }
 
     private static func validate(_ saved: SavedWork, node: WorktreeNode) throws {
@@ -2714,7 +2754,8 @@ enum WorktreeCleanupCore {
             let inode: ino_t
             let type: mode_t
             var linkTarget: Data? = nil
-            var isDirectory = false
+            var directoryID: WorktreeDirectoryID? = nil
+            var isDirectory: Bool { directoryID != nil }
             var hardLinked = false
             var hasMetadata = false
         }
@@ -2725,6 +2766,14 @@ enum WorktreeCleanupCore {
         let allocatedBytes: Int64
         fileprivate var previewLosses = Set<Data>()
         var aggregateCount = 0
+
+        func covers(_ current: Self) -> Bool {
+            identity == current.identity && current.entries.allSatisfy { path, entry in
+                guard let approved = entries[path] else { return false }
+                if let directory = entry.directoryID { return approved.directoryID == directory }
+                return approved == entry
+            }
+        }
 
         var fileCount: Int { entries.values.lazy.filter { !$0.isDirectory }.count }
         var metadataCount: Int { entries.values.lazy.filter { $0.hasMetadata || $0.hardLinked }.count }
@@ -2811,7 +2860,7 @@ enum WorktreeCleanupCore {
                 var opened = stat()
                 guard fstat(child, &opened) == 0, sameMovedEntry(st, opened),
                       visit(child, rel + "/", st, aggregate: group) else { return false }
-                entry.isDirectory = true
+                entry.directoryID = WorktreeDirectoryID(st)
             case S_IFLNK:
                 guard let target = readLink(at: parent, name: name) else { return false }
                 entry.linkTarget = target

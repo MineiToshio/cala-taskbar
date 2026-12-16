@@ -190,14 +190,13 @@ final class CleanupBundleTests: XCTestCase {
         model.filter = .all
         model.worktrees = [row]
         model.toggleAllSelection()
-        let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.requiredApprovals, [wt])
-        XCTAssertEqual(confirmation.accounts.map(\.id), [geteuid()])
-        XCTAssertEqual(confirmation.approvedItems(by: [geteuid()]), [wt])
+        XCTAssertEqual(model.selectedLoginAccess.map(\.id), [geteuid()])
+        XCTAssertEqual(model.selectedLoginAccess.first?.itemIDs, [wt])
+        XCTAssertNil(model.requestRemoval())
         model.performRemoval(runWorktrees: { _ in XCTFail("automatic approval"); return .init() })
-        XCTAssertNotNil(model.confirmation)
+        XCTAssertNotNil(model.requestRemoval(approvedAccounts: [geteuid()]))
         let done = expectation(description: "approved")
-        model.performRemoval(approvedSharedRows: [wt], runWorktrees: { plan in
+        model.performRemoval(runWorktrees: { plan in
             XCTAssertTrue(plan.deletions.first?.sharedUseApproved == true)
             return .init()
         }, finished: { done.fulfill() })

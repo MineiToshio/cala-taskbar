@@ -55,6 +55,7 @@ struct XcodeSource: CleanupSource {
               roots.allSatisfy({ root in
                   available.contains(root) && row.identities[root] != nil && row.identities[root] == CleanupFS.Identity.read(root)
               }) else { return .init(rowID: row.id, done: false) }
-        return CacheSourceSupport.perform(row, fresh: [row], ctx: current)
+        return CacheSourceSupport.perform(row, fresh: [row], ctx: current,
+                                          stopBeforeRemoval: { row.appBlockReason(ctx.refreshRunningApps()) })
     }
 }

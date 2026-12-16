@@ -196,31 +196,42 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: path + "/unique/.git/config"))
     }
 
-    func testProgressiveEstimateCannotRunUntilPinnedAndRejectsLateChanges() throws {
+    func testProgressiveOfferPinsBeforeSelectionAndKeepsLateNestedPatch() throws {
         let checkout = try project("checkout")
+        try fixture.write(Data([2]), at: "checkout/node_modules/pkg/index.js")
         var ctx = fixture.context(projects: [checkout])
         ctx.deferChecks = true
         ctx.deferProjectInventory = true
-        let source = ProjectSpaceSource()
-        let estimate = try progressiveOffer(source, ctx)
-        XCTAssertEqual(estimate.estimate?.kind, .upTo)
-        XCTAssertTrue(estimate.needsDependencyInventory)
-        XCTAssertFalse(estimate.isSelectable)
-        XCTAssertFalse(source.perform(estimate, ctx).done)
-        ctx.deferProjectInventory = false
-        let approved = source.prepareMeasured(estimate, ctx)
+        ctx.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: fixture.home + "/previews"))
+        let model = CleanupModel(scanContext: ctx, cleanupSources: [ProjectSpaceSource()])
+        let approved = try progressiveOffer(ProjectSpaceSource(), ctx, engine: model.engine)
+        XCTAssertNotNil(approved.discovery)
+        XCTAssertEqual(approved.estimate?.kind, .upTo)
         XCTAssertTrue(approved.isSelectable)
-        XCTAssertFalse(approved.needsDependencyInventory)
         XCTAssertNotNil(approved.dependencyFolders.first?.pinnedInventory)
-        try fixture.write(Data([42]), at: "checkout/node_modules/late.patch")
-        XCTAssertFalse(source.perform(approved, ctx).done)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules/late.patch"))
+        model.filter = .all
+        model.rows = [approved]
+        model.setSelected(approved.id, true)
+        XCTAssertNotNil(model.requestRemoval())
+
+        let root = checkout.repoRoot + "/node_modules"
+        let previousRoot = try XCTUnwrap(CleanupPreviewCache.Version.read(root))
+        try fixture.write(Data([42]), at: "checkout/node_modules/pkg/local.patch")
+        XCTAssertEqual(CleanupPreviewCache.Version.read(root), previousRoot)
+        let finished = expectation(description: "project checked after confirmation")
+        model.performRemoval(finished: { finished.fulfill() })
+        wait(for: [finished], timeout: 5)
+        XCTAssertEqual(model.deletionProgress.value?.kept, 1)
+        XCTAssertTrue(model.result?.notes.contains(tx("checkout: changed since the scan and was kept.",
+                                                      "checkout: cambió desde el análisis, no se borró.")) == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/pkg/local.patch"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/pkg/index.js"))
     }
 
-    func testDeepEditBetweenSizingAndConfirmationNeedsNoNewApproval() throws {
+    func testDeepEditInOfferedProjectFolderIsKept() throws {
         let checkout = try project("checkout", folder: false)
         try fixture.write(Data(".next/\n".utf8), at: "checkout/.gitignore")
-        let draft = "checkout/.next/deep/borrador.tsx"
+        let draft = "checkout/.next/deep/draft.tsx"
         try fixture.write(Data("draft".utf8), at: draft)
         var ctx = fixture.context(projects: [checkout])
         ctx.deferChecks = true
@@ -232,11 +243,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertNotNil(row.warning)
         XCTAssertFalse(row.isRecommended)
         try fixture.write(Data("other".utf8), at: draft)
-        ctx.deferProjectInventory = false
-        let checked = source.prepareMeasured(row, ctx)
-        XCTAssertTrue(checked.isSelectable)
-        XCTAssertTrue(source.perform(checked, ctx).done)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.home + "/" + draft))
+        let result = source.perform(row, ctx)
+        XCTAssertTrue(result.deletionWasBlocked)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/" + draft))
     }
 
     func testConfirmationReusesScannedProjectEstimate() throws {
@@ -244,22 +253,21 @@ final class ProjectSpaceSourceTests: XCTestCase {
         var ctx = fixture.context(projects: [checkout])
         ctx.deferChecks = true
         ctx.deferProjectInventory = true
-        let row = try progressiveOffer(ProjectSpaceSource(), ctx)
+        ctx.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: fixture.home + "/previews"))
+        let model = CleanupModel(scanContext: ctx, cleanupSources: [ProjectSpaceSource()])
+        let row = try progressiveOffer(ProjectSpaceSource(), ctx, engine: model.engine)
         let scannedBytes = try XCTUnwrap(row.estimate?.bytes)
-        let model = CleanupModel(scanContext: ctx)
+        XCTAssertEqual(scannedBytes, row.dependencyFolders.first?.pinnedInventory?.allocatedBytes)
+        model.filter = .all
         model.rows = [row]
         model.setSelected(row.id, true)
-        let provisional = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(provisional.items.first?.estimated, true)
-        XCTAssertGreaterThan(provisional.total.estimatedFreed, 0)
-        let pinned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
-        wait(for: [pinned], timeout: 5)
-
-        let confirmation = try XCTUnwrap(model.confirmation)
-        XCTAssertEqual(confirmation.items.first?.estimated, true)
-        XCTAssertEqual(confirmation.items.first?.bytes, scannedBytes)
+        let confirmation = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(confirmation.total.freed, 0)
         XCTAssertEqual(confirmation.total.estimatedFreed, scannedBytes)
+        XCTAssertTrue(confirmation.title.contains("≈"))
+        XCTAssertFalse(model.working)
+        model.discardConfirmation()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: row.paths[0]))
     }
 
     func testPerformDeletesWholeDirectoryWithoutTouchingTrash() throws {
@@ -381,7 +389,7 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
-    func testUnverifiedProjectOnlyConfirmsRemainingFoldersInsideItsRoot() throws {
+    func testUnverifiedProjectChecksRemainingFoldersAfterConfirmation() throws {
         let checkout = try project("mixed")
         try git(["rm", "package-lock.json"], in: checkout.repoRoot)
         try fixture.write(Data("node_modules/\n.venv/\n".utf8), at: "mixed/.gitignore")
@@ -389,11 +397,12 @@ final class ProjectSpaceSourceTests: XCTestCase {
         var ctx = fixture.context(projects: [checkout])
         ctx.deferChecks = true
         ctx.deferProjectInventory = true
+        ctx.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: fixture.home + "/previews"))
         let source = ProjectSpaceSource()
-        let offer = try progressiveOffer(source, ctx)
+        let model = CleanupModel(scanContext: ctx, cleanupSources: [ProjectSpaceSource()])
+        let offer = try progressiveOffer(source, ctx, engine: model.engine)
         XCTAssertTrue(offer.verificationFailed)
         XCTAssertEqual(offer.paths.count, 2)
-        let model = CleanupModel(scanContext: ctx)
         model.rows = [offer]
         model.restoreChoices()
         XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
@@ -404,16 +413,20 @@ final class ProjectSpaceSourceTests: XCTestCase {
         try FileManager.default.moveItem(atPath: missing, toPath: outside)
         try FileManager.default.createSymbolicLink(atPath: missing, withDestinationPath: outside)
         XCTAssertNotNil(model.requestRemoval())
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
-        wait(for: [ready], timeout: 5)
-        let confirmation = try XCTUnwrap(model.confirmation)
-        XCTAssertEqual(confirmation.unverifiedItems.map(\.id), [offer.id])
-        let remaining = try XCTUnwrap(offer.dependencyFolders.first { $0.path.hasSuffix("/node_modules") })
-        XCTAssertEqual(confirmation.total.estimatedFreed, remaining.pinnedInventory?.allocatedBytes)
-        ctx.deferProjectInventory = false
-        let pinned = source.prepareMeasured(offer, ctx)
-        XCTAssertEqual(pinned.paths, [checkout.repoRoot + "/node_modules"])
-        XCTAssertTrue(source.perform(pinned, ctx).done)
+        let reduced = try XCTUnwrap(source.recheckInventory(offer, ctx))
+        XCTAssertEqual(reduced.paths, [checkout.repoRoot + "/node_modules"])
+        XCTAssertEqual(reduced.dependencyFolders.count, 1)
+        XCTAssertEqual(reduced.estimate?.bytes, reduced.dependencyFolders.first?.pinnedInventory?.allocatedBytes)
+        XCTAssertLessThan(reduced.estimate?.bytes ?? .max, try XCTUnwrap(offer.estimate?.bytes))
+        let finished = expectation(description: "project inventory pinned during progress")
+        model.performRemoval(finished: { finished.fulfill() })
+        wait(for: [finished], timeout: 5)
+        XCTAssertEqual(model.result?.skipped, 1)
+        let snapshot = try XCTUnwrap(model.deletionProgress.value)
+        XCTAssertEqual(snapshot.states[offer.id], .partial(.init(deletedFolders: ["node_modules"], keptFolders: [".venv"])))
+        XCTAssertEqual(snapshot.partial, 1)
+        XCTAssertEqual(snapshot.kept, 0)
+        XCTAssertGreaterThan(snapshot.freed, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside + "/pyvenv.cfg"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules"))
     }
@@ -455,8 +468,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
-    private func progressiveOffer(_ source: ProjectSpaceSource, _ ctx: CleanupContext) throws -> CleanupRow {
-        let engine = CleanupEngine(sources: [source])
+    private func progressiveOffer(_ source: ProjectSpaceSource, _ ctx: CleanupContext,
+                                  engine: CleanupEngine? = nil) throws -> CleanupRow {
+        let engine = engine ?? CleanupEngine(sources: [source])
         var available: CleanupRow?
         engine.scanProgressively(ctx, include: { _ in true }, onBatch: { _, previews in
             XCTAssertEqual(previews.count, 1)

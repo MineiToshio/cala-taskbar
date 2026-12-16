@@ -55,7 +55,7 @@ final class WorktreeScanPhaseCTests: XCTestCase {
         XCTAssertNotNil(row.snapshotWarning)
         XCTAssertFalse(row.preselectedForCleanup(now: .distantFuture))
         let approved = try XCTUnwrap(row.confirmedInventory(isCancelled: { false }))
-        XCTAssertTrue(approved.lossDetails.joined().contains(file))
+        XCTAssertTrue(approved.node.ignoredPaths.contains(Data(file.utf8)))
         let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path + "/" + file)[.modificationDate] as? Date)
         try sandbox.write(file, "saved", in: path)
         try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: path + "/" + file)

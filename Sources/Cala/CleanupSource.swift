@@ -239,7 +239,6 @@ struct CleanupContext {
     var scanUsage: CleanupLookup<WorktreeProcessUsage?>?
     var liveUsage: (() -> WorktreeProcessUsage?)?
     var approvedLoginUsers = Set<uid_t>()
-    var stoppedProcesses = Set<WorktreeProcessUsage.Owner>()
     var allowProcessTermination = false
 
     func busyPaths(for resource: String) -> [String]? {
@@ -247,7 +246,7 @@ struct CleanupContext {
         guard let identity = CleanupFS.Identity.read(resource), let usage = liveUsage(),
               !usage.ownInspectionFailed, usage.otherUsers(in: resource).isSubset(of: approvedLoginUsers),
               CleanupFS.Identity.read(resource) == identity else { return nil }
-        return usage.users(in: resource).isSubset(of: stoppedProcesses) ? [] : [resource]
+        return usage.users(in: resource).isEmpty ? [] : [resource]
     }
     var refreshProjects: () -> [DiscoveredProject]
     private let loadProjects: () -> [DiscoveredProject]
@@ -297,6 +296,17 @@ struct CleanupContext {
     }
 }
 
+struct CleanupPartialDeletion: Equatable {
+    let deletedFolders: [String]
+    let keptFolders: [String]
+
+    var detail: String {
+        let deleted = deletedFolders.joined(separator: ", ")
+        let kept = keptFolders.joined(separator: ", ")
+        return tx("\(deleted) (kept: \(kept))", "\(deleted) (conservado: \(kept))")
+    }
+}
+
 /// Reports completion and any problems for a single row.
 struct CleanupRunResult: Equatable {
     var rowID: String
@@ -307,6 +317,7 @@ struct CleanupRunResult: Equatable {
     var codexSkippedItems: Int = 0
     /// A fresh safety check kept some targets, even if others in the row were deleted.
     var deletionWasBlocked = false
+    var partialDeletion: CleanupPartialDeletion? = nil
 }
 
 /// Discovers, measures, and executes cleanup offers for one source.

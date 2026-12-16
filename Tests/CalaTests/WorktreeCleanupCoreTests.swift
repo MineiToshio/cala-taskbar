@@ -2342,7 +2342,7 @@ extension WorktreeCleanupCoreTests {
         }
     }
 
-    func testNoRehashBetweenSnapshotAndDeletion() throws {
+    func testEditDuringSnapshotVerificationKeepsWorktreeAndOriginalBackup() throws {
         let sb = try WTSandbox()
         let wt = sb.base + "/working"
         try sb.addWorktree(wt, branch: "working")
@@ -2352,8 +2352,9 @@ extension WorktreeCleanupCoreTests {
             do { try sb.write("draft", "later", in: wt) } catch { XCTFail(error.localizedDescription) }
         }
         let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
-        XCTAssertNil(problem)
-        XCTAssertFalse(wtExists(wt))
+        XCTAssertTrue(try XCTUnwrap(problem).contains(tx("changed during backup", "cambió durante el respaldo")))
+        XCTAssertEqual(WTCases.text(wt + "/draft"), "later")
+        XCTAssertTrue(wtExists(wt + "/.git"))
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
         XCTAssertEqual(try sb.git(["show", ref + ":draft"]), "first")
     }

@@ -70,8 +70,12 @@ extension WorktreeProcessUsage.Owner {
 }
 
 extension WorktreeRow {
-    /// Ordered by the single status shown in the list. The other facts remain available in details.
-    func cleanupFacts(fullLosses: Bool = false, ignoredNameLimit: Int? = nil) -> [CleanupStatus] {
+    var hasUnbackedLoss: Bool {
+        !ignoredLossSummary.explicitPaths.isEmpty || !node.omittedFiles.isEmpty
+    }
+
+    /// Ordered by priority in the list. Details keep the full explanation.
+    func cleanupFacts(fullLosses: Bool = false) -> [CleanupStatus] {
         var facts: [CleanupStatus] = []
         if isLocked {
             let reason = node.lockReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -98,14 +102,11 @@ extension WorktreeRow {
                 : tx("Not backed up: \(name) and \(more) more", "Sin copia: \(name) y \(more) más")
             let detail: String
             if fullLosses {
-                let visible = ignored.prefix(ignoredNameLimit ?? ignored.count)
-                let names = visible.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ", ")
+                let names = ignored.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ", ")
                 let title = ignored.count == 1
                     ? tx("1 ignored file deleted without a copy", "1 archivo ignorado se borra sin copia")
                     : tx("\(ignored.count) ignored files deleted without a copy", "\(ignored.count) archivos ignorados se borran sin copia")
-                let hidden = ignored.count - visible.count
-                let remainder = hidden > 0 ? tx(" and \(hidden) more", " y \(hidden) más") : ""
-                detail = title + ": " + names + remainder
+                detail = title + ": " + names
             } else {
                 detail = label
             }
@@ -275,6 +276,16 @@ private extension WorktreeVerificationIssue {
 }
 
 extension CleanupRow {
+    var hasUnbackedLoss: Bool {
+        switch source {
+        case .agentHistory: return conversationFilter != nil
+        case .docker: return id != "docker:buildCache"
+        case .projects, .xcode: return true
+        case .toolCaches: return verificationFailed && operation != .none
+        default: return false
+        }
+    }
+
     var cleanupFacts: [CleanupStatus] {
         var facts: [CleanupStatus] = []
         if let owner = activeUser {
@@ -367,16 +378,19 @@ extension CleanupRow {
     }
 }
 
-struct CleanupLoginAccess: Identifiable {
+struct CleanupLoginAccess: Identifiable, Equatable {
     let id: uid_t
     let itemIDs: Set<String>
+    private let paths: Set<String>
     let folder: String?
     let name: String
 
     init(uid: uid_t, items: [(id: String, paths: [String])], name: String? = nil) {
         id = uid
         itemIDs = Set(items.map(\.id))
-        folder = Self.commonFolder(items.flatMap(\.paths))
+        let itemPaths = items.flatMap(\.paths)
+        paths = Set(itemPaths)
+        folder = Self.commonFolder(itemPaths)
         self.name = name ?? Self.accountName(uid)
     }
 
@@ -457,13 +471,5 @@ extension CleanupRow {
             part != Self.sharedUseWarning && part != activeUser?.label
         } ?? []
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    /// Keep source warnings that aren't already explained by the source's presentation.
-    var additionalCleanupWarning: String? {
-        if source == .projects, dependencyState != nil { return nil }
-        if source == .xcode || source == .agentHistory || source == .toolCaches || source == .docker { return nil }
-        if isUnverified || blockedReason != nil { return nil }
-        return cleanupWarningWithoutProcess
     }
 }

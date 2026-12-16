@@ -46,22 +46,139 @@ final class FastDeletionTests: XCTestCase {
         model.toggleAllSelection()
         let confirmation = try XCTUnwrap(model.requestRemoval())
         let notice = try XCTUnwrap(confirmation.processQuitNotice)
-        XCTAssertTrue(notice.hasPrefix(tx("Cala will quit sleep (pid \(pid))", "Cala cerrará sleep (pid \(pid))")))
-        XCTAssertTrue(notice.contains(row.displayName))
+        XCTAssertEqual(notice, tx("Cala will quit: sleep (unsaved work may be lost).", "Cala cerrará: sleep (se puede perder lo no guardado)."))
         let plan = model.worktreePlan, log = URL(fileURLWithPath: sb.base + "/log")
-        XCTAssertTrue(WorktreeRemoval.runLive(plan, snapshot: usage, allowTermination: false, recoveryLog: log).removed.isEmpty)
+        XCTAssertTrue(WorktreeRemoval.runLive(plan, captureUsage: { usage }, allowTermination: false, recoveryLog: log).removed.isEmpty)
         XCTAssertTrue(process.isRunning)
         var mixed = plan
         mixed.deletions[0].processUsers.insert(.init(pid: 1, name: "launchd"))
         XCTAssertNil(CleanupConfirmation(offers: [], worktrees: mixed.deletions, total: .init(freed: 0)).processQuitNotice)
-        XCTAssertTrue(WorktreeRemoval.runLive(mixed, snapshot: usage, allowTermination: true, recoveryLog: log).removed.isEmpty)
+        XCTAssertTrue(WorktreeRemoval.runLive(mixed, captureUsage: { usage }, allowTermination: true, recoveryLog: log).removed.isEmpty)
         XCTAssertTrue(process.isRunning)
-        let result = WorktreeRemoval.runLive(plan, snapshot: WorktreeProcessUsage.capture(pids: [pid]),
+        let result = WorktreeRemoval.runLive(plan, captureUsage: { WorktreeProcessUsage.capture(pids: [pid]) },
                                              allowTermination: true, recoveryLog: log)
         XCTAssertEqual(result.removed, [wt], result.problems.joined())
         XCTAssertFalse(wtExists(wt))
         XCTAssertFalse(process.isRunning)
         if !process.isRunning { XCTAssertEqual(process.terminationStatus, SIGTERM) }
+    }
+
+    func testRedirectedWorktreeCannotSignalUnapprovedProcess() throws {
+        let sb = try WTSandbox(), path = sb.base + "/topic"
+        let other = sb.base + "/unapproved"
+        try sb.addWorktree(path, branch: "topic")
+        try FileManager.default.createDirectory(atPath: other, withIntermediateDirectories: true)
+        let approved = try child(in: path), unapproved = try child(in: other)
+        let snapshot = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [approved.processIdentifier, unapproved.processIdentifier]))
+        let row = try scan(sb, usage: snapshot)
+        XCTAssertEqual(row.processUsers.map(\.pid), [approved.processIdentifier])
+        var redirected = false
+        let result = WorktreeRemoval.runLive(.init(deletions: [row]), captureUsage: { snapshot }, allowTermination: true,
+            recoveryLog: URL(fileURLWithPath: sb.base + "/log"), progress: { update in
+                guard case .phase(.checking) = update, !redirected else { return }
+                do {
+                    try FileManager.default.moveItem(atPath: path, toPath: sb.base + "/original")
+                    try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: other)
+                    redirected = true
+                } catch { XCTFail("Could not redirect fixture: \(error)") }
+            })
+        XCTAssertTrue(redirected)
+        XCTAssertTrue(result.removed.isEmpty)
+        XCTAssertTrue(unapproved.isRunning)
+        XCTAssertTrue(approved.isRunning)
+    }
+
+    func testWorktreeOpenedDuringPreviousBackupIsKept() throws {
+        let sb = try WTSandbox()
+        let first = sb.base + "/first", second = sb.base + "/second"
+        try sb.addWorktree(first, branch: "first")
+        try sb.addWorktree(second, branch: "second")
+        let rows = try [first, second].map { path in
+            WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path))
+        }
+        var process: Process?
+        let outcome = WorktreeRemoval.runLive(.init(deletions: rows), captureUsage: {
+            guard let process else { return WTSandbox.idleUsage }
+            return WorktreeProcessUsage.capture(pids: [process.processIdentifier])
+        }, allowTermination: true, recoveryLog: URL(fileURLWithPath: sb.base + "/log"), progress: { update in
+            if case .phase(.backingUp) = update, process == nil {
+                do { process = try self.child(in: second) }
+                catch { XCTFail("Could not start fixture process: \(error)") }
+            }
+        })
+        XCTAssertEqual(outcome.removed, [first], outcome.problems.joined())
+        XCTAssertTrue(outcome.problems.contains { $0.contains("second") })
+        XCTAssertTrue(wtExists(second))
+        XCTAssertTrue(try XCTUnwrap(process).isRunning)
+    }
+
+    func testWorktreeOpenedDuringItsOwnBackupIsKeptBeforeUnlink() throws {
+        let sb = try WTSandbox(), path = sb.base + "/topic"
+        try sb.addWorktree(path, branch: "topic")
+        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path))
+        let item = CleanupDeletionRun.Item(id: path, name: row.displayName, path: path)
+        let run = CleanupDeletionRun(items: [item], logger: { _ in })
+        var process: Process?
+        let outcome = WorktreeRemoval.runLive(.init(deletions: [row]), captureUsage: {
+            guard let process else { return WTSandbox.idleUsage }
+            return WorktreeProcessUsage.capture(pids: [process.processIdentifier])
+        }, allowTermination: true, recoveryLog: URL(fileURLWithPath: sb.base + "/log"), shouldStart: { _ in run.begin(item) }, progress: { update in
+            run.report(update)
+            if case .phase(.backingUp) = update, process == nil {
+                do { process = try self.child(in: path) }
+                catch { XCTFail("Could not start fixture process: \(error)") }
+            }
+        }, didFinish: { _, deleted, bytes, reason, keptBeforeUnlink in
+            run.finish(deleted: deleted, bytes: bytes, reason: reason, kept: keptBeforeUnlink ? true : nil)
+        })
+        XCTAssertEqual(run.snapshot().kept, 1)
+        XCTAssertEqual(run.snapshot().failed, 0)
+        guard case .kept = run.snapshot().state(for: item) else { return XCTFail("The checkout should be shown as kept") }
+        XCTAssertTrue(outcome.removed.isEmpty)
+        XCTAssertEqual(outcome.deletedBytes[path], 0)
+        XCTAssertFalse(outcome.problems.isEmpty)
+        XCTAssertTrue(wtExists(path))
+        XCTAssertTrue(try XCTUnwrap(process).isRunning)
+    }
+
+    func testEngineRechecksUsageBeforeEachOffer() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let first = try fixture.directory("first"), second = try fixture.directory("second")
+        let rows = [first, second].map { path in
+            CleanupRow(id: path, source: .xcode, title: path, detail: "", measureRoots: [path],
+                       safety: .safe, recognized: true, autoMarkable: true, operation: .emptyContents(roots: [path], keep: []))
+        }
+        var process: Process?
+        var performed: [String] = []
+        let engine = CleanupEngine(sources: [UsageTestSource(execute: {
+            performed.append($0.id)
+            return .init(rowID: $0.id, done: true)
+        })])
+        var ctx = fixture.context()
+        ctx.liveUsage = {
+            guard let process else { return WTSandbox.idleUsage }
+            return WorktreeProcessUsage.capture(pids: [process.processIdentifier])
+        }
+        let results = engine.performMeasured(rows, ctx, didFinish: { result in
+            if result.result.rowID == first {
+                do { process = try self.child(in: second) }
+                catch { XCTFail("Could not start fixture process: \(error)") }
+            }
+        })
+        XCTAssertEqual(performed, [first])
+        XCTAssertEqual(results.map { $0.result.done }, [true, false])
+        XCTAssertFalse(try XCTUnwrap(results.last).result.problems.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(process).isRunning)
+    }
+
+    private struct UsageTestSource: CleanupSource {
+        let id = CleanupSourceID.xcode
+        let execute: (CleanupRow) -> CleanupRunResult
+
+        func discover(_ ctx: CleanupContext) -> [CleanupRow] { [] }
+        func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? { nil }
+        func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult { execute(row) }
     }
 
     func testUnreadableExecutableStillInspectsCWDAndDoesNotBlockUnrelatedWorktree() throws {
@@ -119,7 +236,7 @@ final class FastDeletionTests: XCTestCase {
         XCTAssertTrue(process.isRunning)
     }
 
-    func testCacheClosesOnlyConfirmedUsersAndCapturesOnce() throws {
+    func testCacheClosesOnlyConfirmedUsersAndRechecksUse() throws {
         let f = try CleanupShardFixture()
         defer { try? f.remove() }
         let root = try f.directory("Library/Developer/Xcode/DerivedData/App/Build")
@@ -139,12 +256,44 @@ final class FastDeletionTests: XCTestCase {
         let row = try XCTUnwrap(found.first)
         XCTAssertFalse(CleanupItem.offer(row).visible(in: .safe))
         let notice = try XCTUnwrap(CleanupConfirmation(offers: [row], worktrees: [], total: .init(freed: 0)).processQuitNotice)
-        for pid in ids { XCTAssertTrue(notice.contains("sleep (pid \(pid))")) }
+        XCTAssertEqual(notice, tx("Cala will quit: sleep (unsaved work may be lost).", "Cala cerrará: sleep (se puede perder lo no guardado)."))
         let result = try XCTUnwrap(engine.perform([row], ctx).first)
         XCTAssertTrue(result.done, result.problems.joined())
-        XCTAssertEqual(calls, 1)
+        XCTAssertGreaterThan(calls, 1)
         XCTAssertFalse(a.isRunning || b.isRunning)
         XCTAssertFalse(wtExists(root + "/output"))
+    }
+
+    func testXcodeOpeningDuringCaptureKeepsApprovedHelperAlive() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let folder = try fixture.directory("Library/Developer/Xcode/DerivedData/App/Build")
+        let file = folder + "/output"
+        try Data([1]).write(to: URL(fileURLWithPath: file))
+        let helper = try child(in: folder)
+        let usage = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [helper.processIdentifier]))
+        let apps = [RunningAppInfo(bundleID: "com.apple.dt.Xcode", name: "Xcode", executableName: "Xcode")]
+        var openedDuringCapture = false
+        let base = fixture.context()
+        var ctx = CleanupContext(home: base.home, environment: base.environment, tools: base.tools,
+            runner: base.runner, runningApps: [], ownBundleID: nil, busyPaths: { [] }, projects: [],
+            now: base.now, isCancelled: { false }, sameVolumeAsHome: { _ in true },
+            refreshRunningApps: { openedDuringCapture ? apps : [] })
+        ctx.deferChecks = true
+        ctx.scanUsage = CleanupLookup { usage }
+        let engine = CleanupEngine(sources: [XcodeSource()])
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row.processUsers.map(\.pid), [helper.processIdentifier])
+        ctx.allowProcessTermination = true
+        ctx.liveUsage = { openedDuringCapture = true; return usage }
+        let result = try XCTUnwrap(engine.perform([row], ctx).first)
+        XCTAssertTrue(openedDuringCapture)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.problems.first, row.appBlockReason(apps))
+        XCTAssertTrue(helper.isRunning)
+        XCTAssertTrue(wtExists(file))
     }
 
     func testGitOnlyRestoreRejectsMissingBlob() throws {
@@ -192,7 +341,7 @@ final class FastDeletionTests: XCTestCase {
         let start = now()
         let snapshot = WorktreeProcessUsage.capture(includeSelf: true)
         let capture = now() - start
-        let outcome = WorktreeRemoval.runLive(.init(deletions: [row]), snapshot: snapshot, allowTermination: false,
+        let outcome = WorktreeRemoval.runLive(.init(deletions: [row]), captureUsage: { snapshot }, allowTermination: false,
             recoveryLog: URL(fileURLWithPath: sb.base + "/log"), progress: { update in
                 if case let .phase(phase) = update {
                     if phase == .backingUp { startBackup = now() }

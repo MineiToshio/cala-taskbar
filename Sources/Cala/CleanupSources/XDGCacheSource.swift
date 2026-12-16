@@ -196,6 +196,24 @@ enum CacheSourceSupport {
         return ctx.isCancelled() ? nil : .init(bytes: bytes, kind: .exact)
     }
 
+    /// Compare only deletable entries. A browser's profile markers are checked separately.
+    static func matchesOfferedInventory(_ current: CleanupRow, _ offered: CleanupRow) -> Bool {
+        let roots = current.measureRoots.filter { offered.measureRoots.contains($0) }
+        guard !roots.isEmpty, roots.allSatisfy({ offered.identities[$0] != nil && current.identities[$0] == offered.identities[$0] }) else {
+            return false
+        }
+        let prefixes = roots.map { $0 + "/" }
+        return current.identities.allSatisfy { path, identity in
+            !prefixes.contains(where: { path.hasPrefix($0) }) || offered.identities[path] == identity
+        }
+    }
+
+    static func changedInventory(_ row: CleanupRow) -> CleanupRunResult {
+        .init(rowID: row.id, done: false,
+              problems: [tx("\(row.title): the cache changed since the scan and was kept.",
+                            "\(row.title): la caché cambió desde el análisis, no se borró.")], deletionWasBlocked: true)
+    }
+
     static func perform(_ row: CleanupRow, fresh rows: [CleanupRow], ctx: CleanupContext,
                         stopBeforeRemoval: () -> String? = { nil },
                         verifyRoot: (String) -> Bool = { _ in true }) -> CleanupRunResult {
@@ -214,8 +232,9 @@ enum CacheSourceSupport {
         guard !roots.isEmpty else { return .init(rowID: row.id, done: false, problems: [changed]) }
         var context = ctx
         context.approvedEntries = row.identities
+        let verifyVersions = row.source == .toolCaches || row.source == .browsers
         let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context,
-                                                      stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
+                                                      verifyVersions: verifyVersions, stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
         var problems = removal.problems
         if roots.count < offered.count { problems.append(changed) }
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes)

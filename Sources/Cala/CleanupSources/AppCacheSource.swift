@@ -85,8 +85,7 @@ struct AppCacheSource: CleanupSource {
                              requiresClosedApps: browser.bundleIDs,
                              operation: .emptyContents(roots: roots, keep: excluded), identities: identities)
         if ctx.deferChecks, ctx.previewCache != nil {
-            // The sample verifies the cache root. The action only removes files
-            // whose cache format is individually verified at confirmation.
+            // The sample verifies the root. The measurement worker pins its files.
             row.needsCacheInventory = true
         } else if ctx.deferChecks {
             let bytes = identities.reduce(Int64(0)) { $0 + (markers[$1.key] == nil ? $1.value.allocatedBytes : 0) }
@@ -109,13 +108,23 @@ struct AppCacheSource: CleanupSource {
         }
     }
 
-    func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
-        if row.needsCacheInventory, let cache = ctx.previewCache {
-            let sizes = row.measureRoots.compactMap { cache.allocation($0, isCancelled: ctx.isCancelled) }
-            guard sizes.count == row.measureRoots.count else { return nil }
-            return .init(bytes: sizes.reduce(0, +), kind: .upTo)
+    func prepareForMeasurement(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRow {
+        guard row.needsCacheInventory else { return row }
+        var pinContext = ctx
+        pinContext.previewCache = nil
+        if let pinned = rediscover([row], pinContext).first, pinned.measureRoots.allSatisfy({
+            row.identities[$0] != nil && pinned.identities[$0] == row.identities[$0]
+        }) {
+            return pinned
         }
-        return row.estimate ?? CacheSourceSupport.measure(row, ctx)
+        var unavailable = row
+        unavailable.operation = .none
+        unavailable.blockedReason = CacheSourceSupport.changedInventory(row).problems.first
+        return unavailable
+    }
+
+    func measure(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupEstimate? {
+        row.estimate ?? CacheSourceSupport.measure(row, ctx)
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
@@ -138,48 +147,20 @@ struct AppCacheSource: CleanupSource {
               let fresh = discover(browser, profile: profile, current, categories: [category]).first else {
             return .init(rowID: row.id, done: false)
         }
+        guard !row.needsCacheInventory, CacheSourceSupport.matchesOfferedInventory(fresh, row) else {
+            return CacheSourceSupport.changedInventory(row)
+        }
         var approved = row
-        var verified = fresh
-        if row.needsCacheInventory {
-            guard let markers = browser.markers(profile, current),
-                  markers.allSatisfy({ path, pin in
-                      fresh.identities[path] == pin && (row.identities[path] == pin ||
-                          (ctx.browserClosedByCala && pin.type == S_IFREG))
-                  }), row.measureRoots.allSatisfy({ root in
-                      row.identities[root] != nil && row.identities[root] == fresh.identities[root]
-                  }) else { return .init(rowID: row.id, done: false) }
-            // Authorize only the verified files in the selected roots.
-            let roots = row.measureRoots
-            let pins = fresh.identities.filter { path, _ in
-                markers[path] != nil || roots.contains { CacheSourceSupport.contains(path, in: $0) }
-            }
-            approved.identities = pins
-            verified.operation = .emptyContents(roots: roots, keep: fresh.measureExcluding)
-        } else if ctx.browserClosedByCala || row.estimate?.kind == .upTo {
-            // A graceful quit rewrites Preferences and cache indexes. Re-pin the profile
-            // markers only inside the original directory. Never expand the approved files.
+        if ctx.browserClosedByCala {
+            // A graceful quit can rewrite Preferences. Only refresh profile markers,
+            // outside the approved deletion roots.
             guard let markers = browser.markers(profile, current),
                   markers.allSatisfy({ path, identity in
-                      identity == fresh.identities[path] && (row.identities[path] == identity ||
-                          (ctx.browserClosedByCala && identity.type == S_IFREG))
-                  }) else { return .init(rowID: row.id, done: false) }
-            var keep = Set(fresh.measureExcluding)
-            for root in row.measureRoots where fresh.measureRoots.contains(root) {
-                guard row.identities[root] == fresh.identities[root] else { continue }
-                let prefix = root + "/"
-                if !ctx.browserClosedByCala && fresh.identities.contains(where: {
-                    $0.key.hasPrefix(prefix) && row.identities[$0.key] != $0.value
-                }) { return .init(rowID: row.id, done: false) }
-                for (path, identity) in fresh.identities where path.hasPrefix(prefix) && row.identities[path] != identity {
-                    keep.insert(path)
-                }
-                approved.identities = approved.identities.filter { !$0.key.hasPrefix(prefix) || fresh.identities[$0.key] == $0.value }
-                verified.identities = verified.identities.filter { !$0.key.hasPrefix(prefix) || row.identities[$0.key] == $0.value }
-            }
+                      identity == fresh.identities[path] && (row.identities[path] == identity || identity.type == S_IFREG)
+                  }) else { return CacheSourceSupport.changedInventory(row) }
             approved.identities.merge(markers) { _, new in new }
-            verified.operation = .emptyContents(roots: fresh.measureRoots, keep: Array(keep))
         }
-        return CacheSourceSupport.perform(approved, fresh: [verified], ctx: current, stopBeforeRemoval: browserProblem) { _ in
+        return CacheSourceSupport.perform(approved, fresh: [fresh], ctx: current, stopBeforeRemoval: browserProblem) { _ in
             guard let markers = browser.markers(profile, current) else { return false }
             return markers.allSatisfy { approved.identities[$0.key] == $0.value }
         }

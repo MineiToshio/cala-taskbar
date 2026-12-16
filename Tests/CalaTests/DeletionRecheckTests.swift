@@ -109,12 +109,11 @@ final class DeletionRecheckTests: XCTestCase {
         model.filter = .all
         model.rows = [item]
         model.toggleAllSelection()
-        let confirmation = try XCTUnwrap(model.requestRemoval())
-        XCTAssertEqual(confirmation.accounts.map(\.id), [login.uid])
-        XCTAssertEqual(confirmation.approvedItems(by: [login.uid]), [item.id])
-        XCTAssertEqual(confirmation.requiredApprovals, [item.id])
-        model.performRemoval()
-        XCTAssertNotNil(model.confirmation)
+        XCTAssertEqual(model.selectedLoginAccess.map(\.id), [login.uid])
+        XCTAssertEqual(model.selectedLoginAccess.first?.itemIDs, [item.id])
+        XCTAssertNil(model.requestRemoval())
+        XCTAssertNotNil(model.requestRemoval(approvedAccounts: [login.uid]))
+        model.discardConfirmation()
         ctx.approvedLoginUsers = item.otherLoginUsers
         var unavailable = ctx
         unavailable.liveUsage = {
@@ -193,6 +192,29 @@ final class DeletionRecheckTests: XCTestCase {
             let branch = try CleanupBackups.restoreAsBranch(backup).get()
             for draft in drafts { XCTAssertEqual(try sb.git(["show", branch + ":" + draft]), "unique " + draft) }
         }
+    }
+
+    func testInPlaceEditAfterBackupPublicationKeepsWorktree() throws {
+        let (sb, wt) = try fixture()
+        let file = wt + "/draft.txt"
+        try sb.write("draft.txt", "original", in: wt)
+        let original = try XCTUnwrap(CleanupFS.Identity.read(file))
+        let modified = try XCTUnwrap(fm.attributesOfItem(atPath: file)[.modificationDate] as? Date)
+        var savedRef: String?
+        let issue = Core.remove(try WTCases.node(sb, wt), repoRoot: sb.repo, confirmed: true, busyDirs: [],
+            afterPublish: { ref in
+                savedRef = ref
+                let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: file))
+                try writer.write(contentsOf: Data("modified".utf8))
+                try writer.close()
+                try self.fm.setAttributes([.modificationDate: modified], ofItemAtPath: file)
+                XCTAssertEqual(CleanupFS.Identity.read(file)?.inode, original.inode)
+                XCTAssertEqual(CleanupFS.Identity.read(file)?.size, original.size)
+            })
+        XCTAssertTrue(try XCTUnwrap(issue).contains(tx("changed during backup", "cambió durante el respaldo")))
+        XCTAssertEqual(WTCases.text(file), "modified")
+        XCTAssertEqual(try sb.git(["show", try XCTUnwrap(savedRef) + ":draft.txt"]), "original")
+        XCTAssertTrue(wtExists(wt + "/.git"))
     }
 
     func testOnlyReachableObjectsAreVerified() throws {
@@ -306,7 +328,8 @@ final class DeletionRecheckTests: XCTestCase {
         model.worktrees = [preview]
         model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first))
         let warning = try XCTUnwrap(model.requestRemoval()?.processQuitNotice)
-        XCTAssertTrue(warning.contains("after you confirm") || warning.contains("después de confirmar"))
+        XCTAssertTrue(warning.contains(try XCTUnwrap(preview.processUsers.first).cleanupName))
+        XCTAssertTrue(warning.contains(tx("unsaved work may be lost", "se puede perder lo no guardado")))
         model.closeWindow()
         input.fileHandleForWriting.closeFile()
         child.waitUntilExit()
@@ -329,8 +352,16 @@ final class DeletionRecheckTests: XCTestCase {
         model.worktrees = [preview]
         model.toggleAllSelection()
         XCTAssertNotNil(model.requestRemoval())
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !model.preparingConfirmation }, object: nil)
-        wait(for: [ready], timeout: 5)
+        XCTAssertNil(model.worktrees.first?.node.pinnedInventory)
+        XCTAssertFalse(model.working)
+        model.discardConfirmation()
+        XCTAssertNil(model.worktrees.first?.node.pinnedInventory)
+        XCTAssertEqual(model.worktreePlan.deletions.count, 1)
+        XCTAssertNotNil(model.requestRemoval())
+        let finished = expectation(description: "inventory checked after confirmation")
+        model.performRemoval(runWorktrees: { _ in XCTFail("changed selection reached deletion"); return .init() },
+                             finished: { finished.fulfill() })
+        wait(for: [finished], timeout: 5)
         XCTAssertNil(model.confirmation)
         XCTAssertTrue(model.worktreePlan.isEmpty)
         XCTAssertNotNil(model.worktrees.first?.node.pinnedInventory)
@@ -338,6 +369,41 @@ final class DeletionRecheckTests: XCTestCase {
         model.toggleAllSelection()
         XCTAssertEqual(model.worktreePlan.deletions.count, 1)
         model.closeWindow()
+    }
+
+    func testPreparationAbortMarksEveryOtherSelectionNotExecuted() throws {
+        let (sb, wt) = try fixture()
+        try sb.write("node_modules/package/.git", "nested", in: wt)
+        let blocked = try row(sb)
+        XCTAssertNotNil(blocked.inventoryIssue)
+        let siblings = try (1...4).map { index -> WorktreeRow in
+            let path = sb.repo + "/.claude/worktrees/copy-\(index)"
+            try sb.addWorktree(path, branch: "copy-\(index)")
+            return WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path))
+        }
+        let model = CleanupModel()
+        model.filter = .all
+        model.worktrees = [blocked] + siblings
+        model.toggleAllSelection()
+        XCTAssertEqual(model.requestRemoval()?.count, 5)
+        try fm.removeItem(atPath: wt + "/node_modules/package/.git")
+        let finished = expectation(description: "batch aborted before any deletion")
+        model.performRemoval(runWorktrees: { _ in XCTFail("Aborted batch reached deletion"); return .init() },
+                             finished: { finished.fulfill() })
+        wait(for: [finished], timeout: 5)
+        let snapshot = try XCTUnwrap(model.deletionProgress.value)
+        XCTAssertEqual(snapshot.kept, 1)
+        XCTAssertEqual(snapshot.notExecuted, 4)
+        XCTAssertEqual(snapshot.pending, 0)
+        XCTAssertEqual(model.result?.skipped, 5)
+        for sibling in siblings {
+            guard case let .notExecuted(reason)? = snapshot.states[sibling.id] else {
+                XCTFail("Expected a reason for the unexecuted selection")
+                continue
+            }
+            XCTAssertTrue(reason.contains(blocked.displayName))
+            XCTAssertTrue(wtExists(sibling.id))
+        }
     }
 
     func testRecoveryIndexRejectsSymlinkAndFlatBranchFallback() throws {

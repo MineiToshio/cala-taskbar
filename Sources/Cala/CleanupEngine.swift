@@ -452,8 +452,6 @@ final class CleanupEngine {
             if finished.previous == pass.current { didChangeDiscovery?(approvedPass, finished.current) }
             performLock.unlock()
         }
-        // All rows and source checks share this single pre-deletion capture.
-        let snapshot = ctx.liveUsage?()
         var refreshedProjects: [DiscoveredProject]?
         func performRow(_ row: CleanupRow, refreshedProjects: inout [DiscoveredProject]?) -> Execution {
             func skipped(_ problem: String) -> Execution {
@@ -480,7 +478,6 @@ final class CleanupEngine {
             }
             var context = self.context(for: row, in: ctx)
             context.deletionProgress = progress
-            if ctx.liveUsage != nil { context.liveUsage = { snapshot } }
             if row.source == .projects {
                 if refreshedProjects == nil { refreshedProjects = ctx.refreshProjects() }
                 let projects = refreshedProjects ?? []
@@ -508,17 +505,26 @@ final class CleanupEngine {
                     return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
                 }
             }
-            if let snapshot, !row.processUsers.isEmpty {
-                let roots = CleanupRules.preparedSelectionRoots(row)
-                let current = row.users(in: snapshot, roots: roots)
-                guard !snapshot.ownInspectionFailed, current.isSubset(of: row.processUsers),
-                      roots.allSatisfy({ snapshot.otherUsers(in: $0).isSubset(of: context.approvedLoginUsers) }),
-                      current.isEmpty || (context.allowProcessTermination && row.processUsers.allSatisfy(\.canTerminate)
-                          && row.matchesProcessRoots(roots) && WorktreeProcessUsage.terminate(current)) else {
-                    let user = row.activeUser?.label ?? tx("In use", "En uso")
-                    return skipped(user + " · " + tx("Could not safely close this process.", "No se pudo cerrar el proceso de forma segura."))
+            let roots = CleanupRules.preparedSelectionRoots(row)
+            if let capture = context.liveUsage, !roots.isEmpty {
+                let inUse = tx("In use or could not verify use. This item was kept.",
+                               "Está en uso o no se pudo comprobar su uso. Se conservó este elemento.")
+                guard let snapshot = capture(), !snapshot.ownInspectionFailed,
+                      roots.allSatisfy({ snapshot.otherUsers(in: $0).isSubset(of: context.approvedLoginUsers) }) else {
+                    return skipped(row.title + ": " + inUse)
                 }
-                context.stoppedProcesses = current
+                let current = row.users(in: snapshot, roots: roots)
+                if !current.isEmpty {
+                    guard current.isSubset(of: row.processUsers), context.allowProcessTermination,
+                          row.processUsers.allSatisfy(\.canTerminate), row.matchesProcessRoots(roots) else {
+                        return skipped(row.title + ": " + inUse)
+                    }
+                    if context.browserIsRunning?() == true { return browserSkipped(.opened) }
+                    if context.browserIsRunning == nil, let reason = row.appBlockReason(ctx.refreshRunningApps()) {
+                        return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
+                    }
+                    guard WorktreeProcessUsage.terminate(current) else { return skipped(row.title + ": " + inUse) }
+                }
             }
             guard measureOutcome else { return .init(result: source.perform(row, context)) }
             let result = source.perform(row, context)

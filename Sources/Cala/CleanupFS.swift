@@ -228,17 +228,17 @@ enum CleanupFS {
     }
 
     static func emptyContentsMeasured(roots: [String], keep: [String], context: CleanupContext,
-                                      stopBeforeRemoval: () -> String? = { nil },
+                                      verifyVersions: Bool = false, stopBeforeRemoval: () -> String? = { nil },
                                       verifyRoot: (String) -> Bool = { _ in true })
         -> (problems: [String], bytes: Int64) {
         var bytes: Int64 = 0
-        let problems = empty(roots: roots, keep: keep, context: context,
+        let problems = empty(roots: roots, keep: keep, context: context, verifyVersions: verifyVersions,
                              stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot) { bytes += $0 }
         return (problems, bytes)
     }
 
     private static func empty(roots: [String], keep: [String], context: CleanupContext,
-                              stopBeforeRemoval: () -> String?,
+                              verifyVersions: Bool, stopBeforeRemoval: () -> String?,
                               verifyRoot: (String) -> Bool,
                               record: @escaping (Int64) -> Void) -> [String] {
         guard !roots.isEmpty else { return [] }
@@ -296,6 +296,8 @@ enum CleanupFS {
                     lookup: { relative in
                     guard let pin = approved[prefix + relative], pin.device == device else { return nil }
                     return (pin.inode, pin.type)
+                }, validate: { relative, info in
+                    !verifyVersions || approved[prefix + relative]?.matches(info) == true
                 }, removed: { _, st in
                     if st.st_nlink == 1 || st.st_mode & S_IFMT == S_IFDIR { record(Int64(st.st_blocks) * 512) }
                 }) { problems.append(problem(path, issue)) }
@@ -333,7 +335,8 @@ enum CleanupFS {
 
     static func deletePinnedFolder(_ dir: WorktreeRegenerableDir, approved: Identity, ctx: CleanupContext,
                                    beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil,
-                                   recordDeletedBytes: ((Int64) -> Void)? = nil) -> String? {
+                                   recordDeletedBytes: ((Int64) -> Void)? = nil,
+                                   didUnlink: (() -> Void)? = nil) -> String? {
         guard allowedPath(dir.path, home: ctx.home) == dir.path,
               let identity = dir.identity, let inventory = dir.pinnedInventory,
               Identity.read(dir.path) == approved, approved.device == homeDevice(ctx.home) else {
@@ -345,7 +348,8 @@ enum CleanupFS {
             return tx("The folder changed or is in use.", "La carpeta cambió o está en uso.")
         }
         return WorktreeCleanupCore.deletePinnedTree(dir.path, identity: identity, inventory: inventory,
-            isCancelled: ctx.isCancelled, willDelete: ctx.deletionProgress.map { progress in { progress(.phase(.deleting)) } },
+            isCancelled: ctx.isCancelled, didUnlink: didUnlink.map { notify in { _, _ in notify() } },
+            willDelete: ctx.deletionProgress.map { progress in { progress(.phase(.deleting)) } },
             recordDeletedBytes: recordDeletedBytes)
     }
 
@@ -355,6 +359,7 @@ enum CleanupFS {
                                skip: (String) -> Bool = { _ in false },
                                retain: (String) -> Bool = { _ in false },
                                lookup: (String) -> (inode: ino_t, type: mode_t)?,
+                               validate: (String, stat) -> Bool = { _, _ in true },
                                removed: (String, stat) -> Void) -> String? {
         let changed = tx("An item changed. Remaining files were kept.", "Un elemento cambió. Se conservaron los archivos restantes.")
         let user = geteuid()
@@ -412,7 +417,8 @@ enum CleanupFS {
                     }
                 }
                 guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == device,
-                      info.st_ino == inode, info.st_mode & S_IFMT == type, info.st_uid == user else { return changed }
+                      info.st_ino == inode, info.st_mode & S_IFMT == type, info.st_uid == user,
+                      validate(relative, info) else { return changed }
                 guard unlinkat(fd, name, type == S_IFDIR ? AT_REMOVEDIR : 0) == 0 else {
                     return problem(relative, String(cString: strerror(errno)))
                 }
