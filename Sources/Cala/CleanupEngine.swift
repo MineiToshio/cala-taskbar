@@ -128,33 +128,58 @@ struct BrowserCleanupIssue: Hashable {
 
 /// Something other than the owner can push Cala's cleanup window behind other apps while the result is
 /// being read: a relaunched browser activating itself, another tool starting a window on the same desktop.
-/// An accessory app has no Dock icon to come back from, so the window is simply lost. This decides when to
-/// take the focus back: only if Cala was frontmost when the guard started, only for a *different* app that
-/// activates within `window` seconds, only when the owner did not just click or type (so Cmd-Tab, a Dock
-/// click or a click on another window are respected), and only once, so it never fights.
+/// An accessory app has no Dock icon to come back from, so the window is simply lost. One guard covers a whole
+/// deletion, browser relaunches included, and decides when to take the focus back: only if Cala was frontmost
+/// when the deletion started, only within `window` seconds of a relaunch or of the result, only for an app that
+/// activates with no click, key or gesture just before, and only once. A deliberate switch to another app or a
+/// change of Space ends the guard for good, so it never fights the owner.
 struct CleanupFocusReturn {
     static let window: TimeInterval = 30
     /// A deliberate switch always follows a click, key or gesture within this many seconds.
     static let userInputGrace: TimeInterval = 2
-    let calaWasActive: Bool
-    let launchedAt: TimeInterval
-    private(set) var restored = false
+    enum Decision: Equatable { case restore, ignore, cancel }
 
-    init(calaWasActive: Bool, launchedAt: TimeInterval) {
+    let calaWasActive: Bool
+    private(set) var deadline: TimeInterval?
+    private(set) var restored = false
+    private(set) var cancelled = false
+    /// Until the result is shown only a relaunched browser can be taken back from.
+    private(set) var acceptsAnyApp = false
+    private(set) var relaunched = Set<String>()
+
+    init(calaWasActive: Bool) {
         self.calaWasActive = calaWasActive
-        self.launchedAt = launchedAt
     }
 
     func isExpired(now: TimeInterval) -> Bool {
-        !calaWasActive || restored || now - launchedAt > Self.window
+        !calaWasActive || restored || cancelled || deadline.map { now > $0 } == true
     }
 
-    /// `secondsSinceUserInput` is infinite when the caller does not care (a relaunched browser is never the owner's doing).
-    mutating func shouldRestore(activatedIsRelaunched: Bool, secondsSinceUserInput: TimeInterval = .infinity,
-                                now: TimeInterval) -> Bool {
-        guard activatedIsRelaunched, secondsSinceUserInput >= Self.userInputGrace, !isExpired(now: now) else { return false }
+    mutating func expectRelaunch(_ path: String, now: TimeInterval) {
+        guard !isExpired(now: now) else { return }
+        relaunched.insert(path)
+        deadline = max(deadline ?? 0, now + Self.window)
+    }
+
+    mutating func resultShown(now: TimeInterval) {
+        guard !isExpired(now: now) else { return }
+        acceptsAnyApp = true
+        deadline = max(deadline ?? 0, now + Self.window)
+    }
+
+    /// The owner changed Space or the window is not on the visible one.
+    mutating func cancel() { cancelled = true }
+
+    /// `path` is the activated app's bundle path; `secondsSinceUserInput` is the time since the owner's last input.
+    mutating func activation(of path: String?, secondsSinceUserInput: TimeInterval, now: TimeInterval) -> Decision {
+        guard !isExpired(now: now) else { return .ignore }
+        if secondsSinceUserInput < Self.userInputGrace {
+            cancelled = true
+            return .cancel
+        }
+        guard acceptsAnyApp || path.map(relaunched.contains) == true else { return .ignore }
         restored = true
-        return true
+        return .restore
     }
 }
 
@@ -579,7 +604,9 @@ final class CleanupEngine {
                     return skipped(row.title + ": " + inUse)
                 }
                 let current = row.users(in: snapshot, roots: roots)
-                let canClose = current.isSubset(of: row.processUsers) && context.allowProcessTermination
+                // Conversations never close Codex, Claude Code or any other process: open ones are kept.
+                let canClose = row.conversationItems == nil
+                    && current.isSubset(of: row.processUsers) && context.allowProcessTermination
                     && row.processUsers.allSatisfy(\.canTerminate) && row.matchesProcessRoots(roots)
                 // Codex conversations are checked again one by one right before each delete:
                 // an open conversation is kept there, and the others are still deleted.

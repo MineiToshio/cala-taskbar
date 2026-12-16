@@ -23,6 +23,7 @@ final class AgentHistorySourceTests: XCTestCase {
         var failIndexQuery = false
         var cliIsRunning: () -> Bool = { false }
         var deletePaths: [String: String] = [:]
+        var failDeleteIDs = Set<String>()
         var calls = [ToolCommand]()
         var homes = [String?]()
 
@@ -50,6 +51,9 @@ final class AgentHistorySourceTests: XCTestCase {
                     do { try FileManager.default.removeItem(atPath: path) }
                     catch { XCTFail("Could not remove test fixture: \(error)") }
                 }
+            }
+            if let id = command.arguments.last, !help, failDeleteIDs.contains(id) {
+                return .init(status: 1, stdout: "", stderr: "failed", timedOut: false, launchFailed: false)
             }
             return .init(status: 0, stdout: help && supportsDelete ? "Usage: codex delete [OPTIONS] <SESSION>\n --force" : "",
                          stderr: "", timedOut: false, launchFailed: false)
@@ -219,9 +223,9 @@ final class AgentHistorySourceTests: XCTestCase {
         try archived(claudeOlder, value: true)
 
         let codexMessage = uuid(), codexIndex = uuid(), codexOlder = uuid()
-        let recentMessage = try write(".codex/sessions/rollout-" + codexMessage + ".jsonl", rollout(codexMessage, days: 0.9))
-        let recentIndex = try write(".codex/sessions/rollout-" + codexIndex + ".jsonl", rollout(codexIndex, days: 45))
-        let codexPath = try write(".codex/sessions/rollout-" + codexOlder + ".jsonl", rollout(codexOlder, days: 1))
+        let recentMessage = try write(".codex/sessions/rollout-" + codexMessage + ".jsonl", rollout(codexMessage, days: 0.9), mtimeDays: 0.9)
+        let recentIndex = try write(".codex/sessions/rollout-" + codexIndex + ".jsonl", rollout(codexIndex, days: 45), mtimeDays: 45)
+        let codexPath = try write(".codex/sessions/rollout-" + codexOlder + ".jsonl", rollout(codexOlder, days: 1), mtimeDays: 1)
         try index([(codexMessage, recentMessage, 45, true), (codexIndex, recentIndex, 0.9, true),
                    (codexOlder, codexPath, 45, true)])
 
@@ -279,7 +283,7 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testIndexWarmupReadsTranscriptsWithoutRunningCodex() throws {
         let id = uuid()
-        let recordedPath = try write(".codex/sessions/rollout-test-\(id).jsonl", rollout(id, days: 40))
+        let recordedPath = try write(".codex/sessions/rollout-test-\(id).jsonl", rollout(id, days: 40), mtimeDays: 40)
         let claudePath = try write(transcript(uuid()), message(40))
         let directory = URL(fileURLWithPath: fixture.home + "/warmup-index")
         var ctx = context()
@@ -324,7 +328,7 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testTogglingCodexUsesCachedScanWithoutQueriesOrMeasurement() throws {
         let id = uuid()
-        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 50))
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 50), mtimeDays: 50)
         _ = try index([(id, path, 50, false)])
         let ctx = context(busy: { XCTFail("Unexpected busy check"); return nil })
         let model = CleanupModel(selectionEstimator: .init { _ in XCTFail("Unexpected disk measurement"); return 0 },
@@ -344,9 +348,9 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testCodexVerifiesIndexReadOnlyAndUsesNewestMessageOrIndexUpdate() throws {
         let recentMessage = uuid(), recentIndex = uuid(), old = uuid(), claude = uuid()
-        let recentPath = try write(".codex/sessions/rollout-" + recentMessage + ".jsonl", rollout(recentMessage, days: 2))
-        let recentlyIndexedPath = try write(".codex/sessions/rollout-" + recentIndex + ".jsonl", rollout(recentIndex, days: 55))
-        let oldPath = try write(".codex/sessions/rollout-" + old + ".jsonl", rollout(old, days: 50))
+        let recentPath = try write(".codex/sessions/rollout-" + recentMessage + ".jsonl", rollout(recentMessage, days: 2), mtimeDays: 2)
+        let recentlyIndexedPath = try write(".codex/sessions/rollout-" + recentIndex + ".jsonl", rollout(recentIndex, days: 55), mtimeDays: 55)
+        let oldPath = try write(".codex/sessions/rollout-" + old + ".jsonl", rollout(old, days: 50), mtimeDays: 50)
         let claudePath = try write(transcript(claude), message(40))
         let dbPath = try index([(recentMessage, recentPath, 45, false), (recentIndex, recentlyIndexedPath, 12, false),
                                 (old, oldPath, 45, true)])
@@ -383,11 +387,11 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testMissingFailedOrMismatchedIndexAndRenamedRolloutsAreExcluded() throws {
         let valid = uuid(), unindexed = uuid(), renamed = uuid(), mismatch = uuid(), shared = uuid(), alias = uuid()
-        let validPath = try write(".codex/sessions/rollout-" + valid + ".jsonl", rollout(valid, days: 80))
-        try write(".codex/sessions/rollout-" + unindexed + ".jsonl", rollout(unindexed, days: 80))
-        let renamedPath = try write(".codex/sessions/rollout-" + renamed + ".jsonl", rollout(unindexed, days: 80))
-        let mismatchPath = try write(".codex/sessions/rollout-" + mismatch + ".jsonl", rollout(mismatch, days: 80))
-        let sharedPath = try write(".codex/sessions/rollout-" + shared + ".jsonl", rollout(shared, days: 80))
+        let validPath = try write(".codex/sessions/rollout-" + valid + ".jsonl", rollout(valid, days: 80), mtimeDays: 80)
+        try write(".codex/sessions/rollout-" + unindexed + ".jsonl", rollout(unindexed, days: 80), mtimeDays: 80)
+        let renamedPath = try write(".codex/sessions/rollout-" + renamed + ".jsonl", rollout(unindexed, days: 80), mtimeDays: 80)
+        let mismatchPath = try write(".codex/sessions/rollout-" + mismatch + ".jsonl", rollout(mismatch, days: 80), mtimeDays: 80)
+        let sharedPath = try write(".codex/sessions/rollout-" + shared + ".jsonl", rollout(shared, days: 80), mtimeDays: 80)
         XCTAssertTrue(try codexRow(.allExceptOpen, source.discover(context())).paths.isEmpty)
         let rows = try index([(valid, validPath, 45, false), (renamed, renamedPath, 45, false),
                               (mismatch, mismatchPath + ".wrong", 45, false),
@@ -398,7 +402,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(try codexRow(.allExceptOpen, source.discover(context())).paths.isEmpty)
         XCTAssertFalse(source.perform(selection, context()).done)
         tools.failIndexQuery = false
-        let duplicatePath = try write(".codex/archived_sessions/rollout-" + valid + ".jsonl", rollout(valid, days: 80))
+        let duplicatePath = try write(".codex/archived_sessions/rollout-" + valid + ".jsonl", rollout(valid, days: 80), mtimeDays: 80)
         XCTAssertFalse(source.perform(selection, context()).done)
         try FileManager.default.removeItem(atPath: duplicatePath)
         try sql("UPDATE threads SET rollout_path='\(duplicatePath)' WHERE id='\(valid)'", rows)
@@ -408,8 +412,8 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testHardLinkedRolloutsAreExcludedAndNoOpCodexReportsZero() throws {
         let id = uuid(), linked = uuid()
-        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
-        let linkedPath = try write(".codex/sessions/rollout-" + linked + ".jsonl", rollout(linked, days: 60))
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
+        let linkedPath = try write(".codex/sessions/rollout-" + linked + ".jsonl", rollout(linked, days: 60), mtimeDays: 60)
         try FileManager.default.linkItem(atPath: linkedPath, toPath: fixture.home + "/outside-rollout.jsonl")
         try index([(id, path, 45, false), (linked, linkedPath, 45, false)])
         let selection = try codexRow(.olderThan30Days, source.discover(context()))
@@ -481,9 +485,9 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testCodexUsesSubagentTranscriptWhenSelectingParent() throws {
         let parent = uuid(), child = uuid(), unrelated = uuid()
-        let parentPath = try write(".codex/sessions/rollout-" + parent + ".jsonl", rollout(parent, days: 80))
-        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 2))
-        let unrelatedPath = try write(".codex/sessions/rollout-" + unrelated + ".jsonl", rollout(unrelated, days: 80))
+        let parentPath = try write(".codex/sessions/rollout-" + parent + ".jsonl", rollout(parent, days: 80), mtimeDays: 80)
+        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 2), mtimeDays: 2)
+        let unrelatedPath = try write(".codex/sessions/rollout-" + unrelated + ".jsonl", rollout(unrelated, days: 80), mtimeDays: 80)
         try index([(parent, parentPath, 55, false), (child, childPath, 60, false), (unrelated, unrelatedPath, 50, false)],
                   children: [(parent, child)])
         let rows = source.discover(context())
@@ -519,77 +523,45 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(selection.paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
     }
 
-    func testRestartedProcessAfterTerminationKeepsEntireConversation() throws {
+    func testApprovedCloseNeverTerminatesTheProcessHoldingAClaudeConversation() throws {
         let id = uuid()
         let path = try write(transcript(id), message(50))
         let companion = ".claude/projects/project/" + id
         let child = try write(companion + "/subagents/agent.jsonl", message(50))
         let directory = URL(fileURLWithPath: fixture.home + "/" + companion)
-        let original = Process(), replacement = Process()
-        for process in [original, replacement] {
-            process.executableURL = URL(fileURLWithPath: "/bin/sleep")
-            process.arguments = ["60"]
-            process.currentDirectoryURL = directory
-        }
-        let restarted = DispatchGroup()
-        restarted.enter()
-        original.terminationHandler = { _ in
-            defer { restarted.leave() }
-            do { try replacement.run() }
-            catch { XCTFail("Could not restart fixture process: \(error)") }
-        }
-        try original.run()
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        holder.arguments = ["60"]
+        holder.currentDirectoryURL = directory
+        try holder.run()
         defer {
-            if original.isRunning { original.terminate() }
-            original.waitUntilExit()
-            if restarted.wait(timeout: .now() + 5) == .success, replacement.isRunning {
-                replacement.terminate()
-                replacement.waitUntilExit()
-            }
+            if holder.isRunning { holder.terminate() }
+            holder.waitUntilExit()
         }
-        let originalPID = original.processIdentifier
-        let initial = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [originalPID]))
-        XCTAssertEqual(initial.users(in: directory.path).map(\.pid), [originalPID])
+        let holderPID = holder.processIdentifier
+        let initial = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [holderPID]))
+        XCTAssertEqual(initial.users(in: directory.path).map(\.pid), [holderPID])
 
         let engine = CleanupEngine(sources: [source])
         var ctx = context()
         ctx.scanUsage = CleanupLookup { initial }
+        // «Todos» approved closing processes, but conversations never close one.
         ctx.allowProcessTermination = true
         var rows: [CleanupRow] = []
         engine.discoverAll(ctx) { rows = $0 }
         let selection = try row(.olderThan30Days, rows)
-        XCTAssertEqual(selection.processUsers.map(\.pid), [originalPID])
-        var captures = 0
-        ctx.liveUsage = {
-            captures += 1
-            XCTAssertTrue(FileManager.default.fileExists(atPath: path))
-            XCTAssertTrue(FileManager.default.fileExists(atPath: child))
-            if captures == 1 { return initial }
-            XCTAssertFalse(original.isRunning)
-            guard restarted.wait(timeout: .now() + 5) == .success, replacement.isRunning else {
-                XCTFail("The replacement process did not start")
-                return nil
-            }
-            let replacementPID = replacement.processIdentifier
-            XCTAssertNotEqual(replacementPID, originalPID)
-            let usage = WorktreeProcessUsage.capture(pids: [replacementPID])
-            XCTAssertEqual(usage?.users(in: directory.path).map(\.pid), [replacementPID])
-            return usage
-        }
+        XCTAssertEqual(selection.processUsers.map(\.pid), [holderPID])
+        ctx.liveUsage = { WorktreeProcessUsage.capture(pids: [holderPID]) }
 
         var beganDeleting = false
         let execution = try XCTUnwrap(engine.performMeasured([selection], ctx, progress: { update in
             if case .phase(.deleting) = update { beganDeleting = true }
         }).first)
-        XCTAssertEqual(captures, 2)
-        XCTAssertFalse(original.isRunning)
-        XCTAssertTrue(replacement.isRunning)
+        XCTAssertTrue(holder.isRunning)
         XCTAssertFalse(beganDeleting)
         XCTAssertFalse(execution.result.done)
         XCTAssertEqual(execution.result.skippedItems, 1)
         XCTAssertEqual(execution.freed, 0)
-        let kept = tx("The item is in use again and was kept.", "El elemento volvió a estar en uso y se conservó.")
-        XCTAssertTrue(execution.result.problems.contains { $0.contains(kept) })
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: child))
     }
@@ -701,12 +673,13 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testRunningCodexDeletesClosedOldConversationsAndKeepsOpenRecentAndAgentFiles() throws {
         let closed = uuid(), open = uuid(), recent = uuid()
-        let closedPath = try write(".codex/sessions/rollout-" + closed + ".jsonl", rollout(closed, days: 60))
-        let openPath = try write(".codex/sessions/rollout-" + open + ".jsonl", rollout(open, days: 60))
+        let closedPath = try write(".codex/sessions/rollout-" + closed + ".jsonl", rollout(closed, days: 60), mtimeDays: 60)
+        let openPath = try write(".codex/sessions/rollout-" + open + ".jsonl", rollout(open, days: 60), mtimeDays: 60)
         let recentPath = try write(".codex/sessions/rollout-" + recent + ".jsonl", rollout(recent, days: 0.5), mtimeDays: 0.5)
         let dbPath = try index([(closed, closedPath, 45, false), (open, openPath, 45, false), (recent, recentPath, 0.5, false)])
-        let kept = try [".codex/memories/notes.md", ".codex/config.toml", ".codex/auth.json",
-                        ".codex/session_index.jsonl", ".codex/AGENTS.md"].map { try write($0, "keep " + $0) }
+        var kept = try [".codex/memories/notes.md", ".codex/config.toml", ".codex/auth.json",
+                        ".codex/AGENTS.md"].map { try write($0, "keep " + $0) }
+        kept.append(try write(".codex/session_index.jsonl", "{\"id\":\"\(closed)\",\"thread_name\":\"a\",\"updated_at\":\"\(stamp(60))\"}\n"))
         let before = try kept.map { try Data(contentsOf: URL(fileURLWithPath: $0)) }
         let selection = try codexRow(.allExceptOpen, source.discover(context()))
         XCTAssertEqual(Set(selection.paths), [closedPath, openPath])
@@ -728,7 +701,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(result.freedBytes, expected)
         XCTAssertEqual(result.skippedItems, 1)
         XCTAssertTrue(result.deletionWasBlocked)
-        XCTAssertEqual(result.problems.count, 1)
+        XCTAssertEqual(result.problems, [tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + "1"])
         let partial = try XCTUnwrap(result.partialDeletion)
         XCTAssertEqual(partial.deletedFolders.count, 1)
         XCTAssertTrue(partial.deletedFolders[0].hasPrefix(tx("1 conversation", "1 conversación")))
@@ -737,8 +710,8 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testRunningCodexDeletesEveryClosedConversation() throws {
         let first = uuid(), second = uuid()
-        let firstPath = try write(".codex/sessions/rollout-" + first + ".jsonl", rollout(first, days: 60))
-        let secondPath = try write(".codex/archived_sessions/rollout-" + second + ".jsonl", rollout(second, days: 90))
+        let firstPath = try write(".codex/sessions/rollout-" + first + ".jsonl", rollout(first, days: 60), mtimeDays: 60)
+        let secondPath = try write(".codex/archived_sessions/rollout-" + second + ".jsonl", rollout(second, days: 90), mtimeDays: 90)
         try index([(first, firstPath, 45, false), (second, secondPath, 80, true)])
         let selection = try codexRow(.olderThan30Days, source.discover(context()))
         XCTAssertEqual(Set(selection.paths), [firstPath, secondPath])
@@ -758,7 +731,7 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testRunningCodexKeepsConversationsWhoseUseCannotBeChecked() throws {
         let id = uuid()
-        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
         try index([(id, path, 45, false)])
         let selection = try codexRow(.allExceptOpen, source.discover(context()))
         tools.cliIsRunning = { true }
@@ -766,6 +739,8 @@ final class AgentHistorySourceTests: XCTestCase {
         var ctx = context()
         ctx.liveUsage = codexUsage(open: [], failed: true)
         var result = source.perform(selection, ctx)
+        XCTAssertEqual(result.problems, [tx("Conversations kept because their use could not be checked: ",
+                                            "Conversaciones conservadas porque no se pudo comprobar su uso: ") + "1"])
         XCTAssertTrue(tools.deletes.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         XCTAssertEqual(result.skippedItems, 1)
@@ -783,8 +758,8 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testEngineKeepsOnlyTheOpenCodexConversationInsteadOfTheWholeItem() throws {
         let closed = uuid(), open = uuid()
-        let closedPath = try write(".codex/sessions/rollout-" + closed + ".jsonl", rollout(closed, days: 60))
-        let openPath = try write(".codex/sessions/rollout-" + open + ".jsonl", rollout(open, days: 60))
+        let closedPath = try write(".codex/sessions/rollout-" + closed + ".jsonl", rollout(closed, days: 60), mtimeDays: 60)
+        let openPath = try write(".codex/sessions/rollout-" + open + ".jsonl", rollout(open, days: 60), mtimeDays: 60)
         try index([(closed, closedPath, 45, false), (open, openPath, 45, false)])
         let engine = CleanupEngine(sources: [source])
         var ctx = context()
@@ -801,6 +776,153 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: openPath))
         XCTAssertEqual(result.freedBytes, try XCTUnwrap(selection.conversationItems?.first { $0.paths == [closedPath] }?.estimate?.bytes))
         XCTAssertNotNil(result.partialDeletion)
+    }
+
+    func testCodexActivityIsTheLatestOfMessageTranscriptWriteAndBothIndexes() throws {
+        let byWrite = uuid(), bySessionIndex = uuid(), byRecency = uuid(), old = uuid()
+        // Every message is 60 days old; something else about each thread is recent.
+        let writePath = try write(".codex/sessions/rollout-" + byWrite + ".jsonl", rollout(byWrite, days: 60), mtimeDays: 3)
+        let indexPath = try write(".codex/sessions/rollout-" + bySessionIndex + ".jsonl", rollout(bySessionIndex, days: 60), mtimeDays: 60)
+        let recencyPath = try write(".codex/sessions/rollout-" + byRecency + ".jsonl", rollout(byRecency, days: 60), mtimeDays: 60)
+        let oldPath = try write(".codex/sessions/rollout-" + old + ".jsonl", rollout(old, days: 60), mtimeDays: 60)
+        let db = try index([(byWrite, writePath, 60, false), (bySessionIndex, indexPath, 60, false),
+                            (byRecency, recencyPath, 60, false), (old, oldPath, 60, false)])
+        try sql("ALTER TABLE threads ADD COLUMN recency_at_ms INTEGER;"
+                + "UPDATE threads SET recency_at_ms=\(Int64(fixture.now.addingTimeInterval(-3 * day).timeIntervalSince1970 * 1000)) WHERE id='\(byRecency)'", db)
+        try write(".codex/session_index.jsonl",
+                  "{\"id\":\"\(bySessionIndex)\",\"thread_name\":\"x\",\"updated_at\":\"\(stamp(3))\"}\n"
+                + "{\"id\":\"\(old)\",\"thread_name\":\"y\",\"updated_at\":\"\(stamp(60))\"}\n")
+        let rows = source.discover(context())
+        XCTAssertEqual(try codexRow(.olderThan30Days, rows).paths, [oldPath])
+        XCTAssertEqual(Set(try codexRow(.allExceptOpen, rows).paths), [writePath, indexPath, recencyPath, oldPath])
+        // An unreadable session index offers no Codex conversation at all.
+        try write(".codex/session_index.jsonl", "{not json\n")
+        XCTAssertTrue(try codexRow(.allExceptOpen, source.discover(context())).paths.isEmpty)
+    }
+
+    func testSessionIndexUpdatedAfterApprovalKeepsTheConversation() throws {
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
+        try index([(id, path, 60, false)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(selection.paths, [path])
+        try write(".codex/session_index.jsonl", "{\"id\":\"\(id)\",\"thread_name\":\"x\",\"updated_at\":\"\(stamp(0.5))\"}\n")
+        tools.deletePaths[id] = path
+        let result = source.perform(selection, context())
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(result.skippedItems, 1)
+    }
+
+    func testLibprocDescriptorFailureMakesTheCaptureUnverifiableAndKeepsTheConversation() throws {
+        // Real libproc walk of this test process, with only the descriptor listing failing (EPERM).
+        let failing: (pid_t, inout [proc_fdinfo]) -> Int? = { _, _ in errno = EPERM; return nil }
+        let failed = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [getpid()], listDescriptors: failing))
+        XCTAssertTrue(failed.ownInspectionFailed)
+        XCTAssertEqual(WorktreeProcessUsage.capture(includeSelf: true, pids: [getpid()])?.ownInspectionFailed, false)
+        // A process that exited before the walk holds no files and does not make the capture unverifiable.
+        let exited = Process()
+        exited.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try exited.run()
+        exited.waitUntilExit()
+        XCTAssertEqual(WorktreeProcessUsage.capture(includeSelf: true, pids: [exited.processIdentifier],
+                                                    listDescriptors: failing)?.ownInspectionFailed, false)
+
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
+        try index([(id, path, 45, false)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        tools.cliIsRunning = { true }
+        tools.deletePaths[id] = path
+        var ctx = context()
+        ctx.liveUsage = { WorktreeProcessUsage.capture(includeSelf: true, pids: [getpid()], listDescriptors: failing) }
+        let result = source.perform(selection, ctx)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(result.problems, [tx("Conversations kept because their use could not be checked: ",
+                                            "Conversaciones conservadas porque no se pudo comprobar su uso: ") + "1"])
+    }
+
+    func testApprovedCloseInAllNeverTerminatesTheProcessHoldingAConversation() throws {
+        let closed = uuid(), open = uuid()
+        let closedPath = try write(".codex/sessions/rollout-" + closed + ".jsonl", rollout(closed, days: 60), mtimeDays: 60)
+        let openPath = try write(".codex/sessions/rollout-" + open + ".jsonl", rollout(open, days: 60), mtimeDays: 60)
+        try index([(closed, closedPath, 45, false), (open, openPath, 45, false)])
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        holder.arguments = ["60"]
+        try holder.run()
+        defer { if holder.isRunning { holder.terminate() }; holder.waitUntilExit() }
+        var identity: WorktreeProcessUsage.Identity?
+        for _ in 0..<200 {
+            identity = WorktreeProcessUsage.Identity.read(holder.processIdentifier)
+            if identity?.executable == "/bin/sleep" { break }
+            usleep(10_000)
+        }
+        let owner = WorktreeProcessUsage.Owner(pid: holder.processIdentifier, name: "codex", identity: try XCTUnwrap(identity))
+        XCTAssertTrue(owner.canTerminate)
+        let engine = CleanupEngine(sources: [source])
+        var ctx = context()
+        var rows: [CleanupRow] = []
+        engine.discoverAll(ctx) { rows = $0 }
+        var selection = try codexRow(.olderThan30Days, rows)
+        // «Todos» approved closing the process that holds one conversation.
+        selection.processUsers = [owner]
+        ctx.allowProcessTermination = true
+        ctx.liveUsage = {
+            WorktreeProcessUsage(owners: [WorktreeCleanupCore.realPath(openPath): [owner]], watchers: [], inaccessible: 0,
+                                 loginAccounts: [], ownInspectionFailed: false)
+        }
+        tools.cliIsRunning = { true }
+        tools.deletePaths = [closed: closedPath, open: openPath]
+        let result = try XCTUnwrap(engine.perform([selection], ctx).first)
+        XCTAssertTrue(holder.isRunning)
+        XCTAssertEqual(tools.deletes.map(\.arguments), [["delete", "--force", closed]])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: openPath))
+        XCTAssertNotNil(result.partialDeletion)
+        XCTAssertEqual(result.problems, [tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + "1"])
+    }
+
+    func testWriterLockTakenRightBeforeDeleteKeepsTheConversation() throws {
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
+        try index([(id, path, 45, false)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        tools.cliIsRunning = { true }
+        tools.deletePaths[id] = path
+        var ctx = context()
+        // The lock appears after the recheck, during the open-file check.
+        ctx.liveUsage = {
+            try? self.write(".codex/thread-writer-locks/" + id + ".lock", "")
+            return WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
+        }
+        let result = source.perform(selection, ctx)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(result.skippedItems, 1)
+    }
+
+    func testFilesCountedFromDiskAfterCodexReturnsEvenOnError() throws {
+        let parent = uuid(), child = uuid(), failing = uuid()
+        let parentPath = try write(".codex/sessions/rollout-" + parent + ".jsonl", rollout(parent, days: 60), mtimeDays: 60)
+        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 60), mtimeDays: 60)
+        let failingPath = try write(".codex/sessions/rollout-" + failing + ".jsonl", rollout(failing, days: 60), mtimeDays: 60)
+        try index([(parent, parentPath, 45, false), (child, childPath, 45, false), (failing, failingPath, 45, false)],
+                  children: [(parent, child)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(Set(selection.paths), [parentPath, childPath, failingPath])
+        // Codex removes only the parent transcript of the family, and reports an error for the other one
+        // after removing its file anyway.
+        tools.deletePaths = [parent: parentPath, failing: failingPath]
+        tools.failDeleteIDs = [failing]
+        let expected = try allocated(parentPath) + allocated(failingPath)
+        let result = source.perform(selection, context())
+        XCTAssertEqual(result.freedBytes, expected)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: childPath))
+        XCTAssertFalse(result.done)
+        let partial = try XCTUnwrap(result.partialDeletion)
+        XCTAssertEqual(partial.keptFolders, [tx("files of 1 conversation", "archivos de 1 conversación")])
+        XCTAssertTrue(partial.deletedFolders[0].hasPrefix(tx("2 conversations", "2 conversaciones")))
     }
 
     func testEngineKeepsEveryOverlappingFilterSelectable() throws {
@@ -821,7 +943,7 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testMissingOrUnsupportedCodexIsNeverOffered() throws {
         let id = uuid()
-        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
         try index([(id, path, 45, false)])
         tools.available = false
         XCTAssertTrue(source.discover(context()).allSatisfy { $0.paths.isEmpty && !$0.isSelectable })
@@ -840,7 +962,7 @@ final class AgentHistorySourceTests: XCTestCase {
     func testConfiguredStoresReplaceDefaultsAndAreNeverPreselected() throws {
         let claude = try write("custom-claude/projects/repo/" + uuid() + ".jsonl", message(60))
         let id = uuid()
-        let codex = try write("custom-codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60))
+        let codex = try write("custom-codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
         try index([(id, codex, 45, false)], folder: "custom-codex")
         try write(transcript(uuid()), message(60))
         try write(".codex/sessions/rollout-" + uuid() + ".jsonl", message(60))

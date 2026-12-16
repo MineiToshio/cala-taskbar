@@ -40,6 +40,7 @@ fileprivate struct HistoryItem {
     let activity: Date
     let archived: Bool
     var allocated: [String: Int64] = [:]
+    var threadIDs: [String] = []
 }
 
 struct CodexCleanupThread: Decodable {
@@ -183,6 +184,8 @@ struct AgentHistorySource: CleanupSource {
         var sharedScopeMatches = true
         var skipped = 0
         var inUse = 0
+        var unverified = 0
+        var partly = 0
         var failed = 0
         var deleted = 0
         var freed: Int64 = 0
@@ -201,6 +204,8 @@ struct AgentHistorySource: CleanupSource {
                 }
                 var actionContext = ctx
                 actionContext.approvedEntries = item.identities
+                // Conversations never close Claude Code or any other process: an open one is kept.
+                actionContext.allowProcessTermination = false
                 if let capture = ctx.liveUsage {
                     actionContext.liveUsage = {
                         guard sharedScopeMatches, let usage = capture(), !usage.ownInspectionFailed else { return nil }
@@ -213,7 +218,7 @@ struct AgentHistorySource: CleanupSource {
                     }
                 }
                 var removed: Int64 = 0
-                let issues = CleanupFS.removeItems(paths, context: actionContext, approvedProcesses: row.processUsers,
+                let issues = CleanupFS.removeItems(paths, context: actionContext, approvedProcesses: [],
                     verifySession: { closedProcesses in
                         // Closing an approved process can flush data. Recheck the complete conversation in that case.
                         guard let current = closedProcesses ? store.recheckClaudeFiles(item) : fresh else { return false }
@@ -229,32 +234,46 @@ struct AgentHistorySource: CleanupSource {
                 guard let fresh = store.recheckCodex(item), filter.includes(fresh, now: ctx.now),
                       fresh.row.paths == item.paths, fresh.row.identities == item.identities,
                       fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
-                      fresh.row.detail == item.detail, case let .commands(commands) = fresh.row.operation else {
+                      fresh.row.detail == item.detail, case let .commands(commands) = fresh.row.operation,
+                      let command = commands.first else {
                     skipped += 1
                     continue
                 }
                 // Codex (the app, its app-server or CLI workers) may stay open. Each conversation is
                 // checked on its own, immediately before Codex deletes it: a transcript that any
                 // process holds open, or whose use cannot be checked, is kept.
-                if (ctx.liveUsage != nil || codexIsRunning(ctx)) && !Self.closed(item.paths, ctx) {
-                    inUse += 1
+                if ctx.liveUsage != nil || codexIsRunning(ctx) {
+                    switch Self.use(item.paths, ctx) {
+                    case .closed: break
+                    case .open: inUse += 1; continue
+                    case .unknown: unverified += 1; continue
+                    }
+                }
+                // Last look at writer locks and file identities, right before Codex unlinks the files.
+                guard store.codexStillIdle(fresh) else {
+                    skipped += 1
                     continue
                 }
-                if !commands.isEmpty { ctx.deletionProgress?(.phase(.deleting)) }
-                guard let command = commands.first, store.run(command) != nil else {
-                    failed += 1
-                    problems.append(tx("Codex could not delete the conversation.", "Codex no pudo borrar la conversación."))
-                    continue
-                }
-                var complete = true
+                ctx.deletionProgress?(.phase(.deleting))
+                let ran = store.run(command) != nil
+                // Whatever Codex reports, count only what is really gone from disk.
+                var removed: Int64 = 0
+                var remaining = 0
                 for (path, bytes) in fresh.allocated {
                     var info = stat()
-                    if lstat(path, &info) != 0, errno == ENOENT { freed += bytes }
-                    else { complete = false }
+                    if lstat(path, &info) != 0, errno == ENOENT { removed += bytes }
+                    else { remaining += 1 }
                 }
-                if complete { deleted += 1 } else {
-                    failed += 1
+                freed += removed
+                if remaining == 0 {
+                    deleted += 1
+                } else if remaining < fresh.allocated.count {
+                    partly += 1
                     problems.append(tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación."))
+                } else {
+                    failed += 1
+                    problems.append(ran ? tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación.")
+                                        : tx("Codex could not delete the conversation.", "Codex no pudo borrar la conversación."))
                 }
             default: skipped += 1
             }
@@ -262,15 +281,25 @@ struct AgentHistorySource: CleanupSource {
         if inUse > 0 {
             problems.append(tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + String(inUse))
         }
+        if unverified > 0 {
+            problems.append(tx("Conversations kept because their use could not be checked: ",
+                               "Conversaciones conservadas porque no se pudo comprobar su uso: ") + String(unverified))
+        }
         if skipped > 0 {
             problems.append(tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped))
         }
-        let kept = skipped + inUse + failed
-        let partial = deleted > 0 && kept > 0 ? CleanupPartialDeletion(
-            deletedFolders: [Self.conversations(deleted) + " (" + diskBytes(freed) + ")"],
-            keptFolders: [Self.conversations(kept)]) : nil
+        let keptWhole = skipped + inUse + unverified + failed
+        var keptLabels = keptWhole > 0 ? [Self.conversations(keptWhole)] : []
+        if partly > 0 {
+            keptLabels.append(partly == 1 ? tx("files of 1 conversation", "archivos de 1 conversación")
+                                          : tx("files of \(partly) conversations", "archivos de \(partly) conversaciones"))
+        }
+        let partial = (deleted + partly > 0 || freed > 0) && !keptLabels.isEmpty ? CleanupPartialDeletion(
+            deletedFolders: [Self.conversations(deleted + partly) + " (" + diskBytes(freed) + ")"],
+            keptFolders: keptLabels) : nil
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed,
-                     skippedItems: kept, deletionWasBlocked: failed == 0 && skipped + inUse > 0,
+                     skippedItems: keptWhole + partly,
+                     deletionWasBlocked: failed == 0 && partly == 0 && skipped + inUse + unverified > 0,
                      partialDeletion: partial)
     }
 
@@ -279,11 +308,21 @@ struct AgentHistorySource: CleanupSource {
                    : tx("\(count) conversations", "\(count) conversaciones")
     }
 
-    /// One fresh process snapshot for all files of one conversation. Nil (unverifiable) counts as open.
-    private static func closed(_ paths: [String], _ ctx: CleanupContext) -> Bool {
-        guard !paths.isEmpty else { return false }
-        if let capture = ctx.liveUsage { return ctx.processUsers(for: paths, capture: capture)?.isEmpty == true }
-        return paths.allSatisfy { ctx.busyPaths(for: $0) == [] }
+    private enum Use { case closed, open, unknown }
+
+    /// One fresh process snapshot for all files of one conversation.
+    private static func use(_ paths: [String], _ ctx: CleanupContext) -> Use {
+        guard !paths.isEmpty else { return .unknown }
+        if let capture = ctx.liveUsage {
+            guard let users = ctx.processUsers(for: paths, capture: capture) else { return .unknown }
+            return users.isEmpty ? .closed : .open
+        }
+        var open = false
+        for path in paths {
+            guard let busy = ctx.busyPaths(for: path) else { return .unknown }
+            open = open || !busy.isEmpty
+        }
+        return open ? .open : .closed
     }
 }
 
@@ -484,6 +523,7 @@ private final class HistoryStore {
         let files = CleanupTiming.measure("Codex rollout paths") { rolloutFiles() ?? [:] }
         let tool = files.isEmpty ? nil : verifiedCodex()
         let locks = codex.flatMap { names($0 + "/thread-writer-locks") }.map(Set.init)
+        let sessionIndex = files.isEmpty ? nil : codexSessionIndex()
         let threads: [String: [CodexCleanupThread]]
         if tool == nil || locks == nil { threads = [:] }
         else if let index = ctx.codexThreadIndex { threads = index.wait() ?? [:] }
@@ -501,8 +541,9 @@ private final class HistoryStore {
         } else { threads = [:] }
 
         func codexHistory(_ id: String, refresh: Bool) -> HistoryItem? {
-            guard let tool, let locks else { return nil }
-            return codexItem(id, threads: threads[id], files: files, tool: tool, locks: locks, refresh: refresh)
+            guard let tool, let locks, let sessionIndex else { return nil }
+            return codexItem(id, threads: threads[id], files: files, tool: tool, sessionIndex: sessionIndex,
+                             locks: locks, refresh: refresh)
         }
         let ids = threads.keys.sorted()
         if transcripts == nil {
@@ -585,8 +626,43 @@ private final class HistoryStore {
     func recheckCodex(_ row: CleanupRow) -> HistoryItem? {
         guard let path = row.paths.first else { return nil }
         guard let id = rolloutID(path), let tool = verifiedCodex(),
-              let files = rolloutFiles(), let threads = threadStates([id]) else { return nil }
-        return codexItem(id, threads: threads[id], files: files, tool: tool)
+              let files = rolloutFiles(), let threads = threadStates([id]),
+              let sessionIndex = codexSessionIndex() else { return nil }
+        return codexItem(id, threads: threads[id], files: files, tool: tool, sessionIndex: sessionIndex)
+    }
+
+    /// Writer locks and file identities, read again immediately before Codex deletes a conversation.
+    func codexStillIdle(_ item: HistoryItem) -> Bool {
+        guard let codex, let locks = names(codex + "/thread-writer-locks").map(Set.init) else { return false }
+        return !item.threadIDs.contains { locks.contains($0 + ".lock") }
+            && item.row.identities.allSatisfy { path, identity in
+                var info = stat()
+                return lstat(path, &info) == 0 && info.st_nlink == 1 && identity.matches(info)
+            }
+    }
+
+    /// Last update per thread in Codex's own session index. Absent file: empty. Unreadable or malformed: nil.
+    private func codexSessionIndex() -> [String: Date]? {
+        guard let codex else { return nil }
+        let path = codex + "/session_index.jsonl"
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return errno == ENOENT ? [:] : nil }
+        guard info.st_mode & S_IFMT == S_IFREG, let handle = readHandle(path),
+              let data = try? handle.readToEnd() else { return nil }
+        var updated: [String: Date] = [:]
+        for line in data.split(separator: 10) where !line.isEmpty {
+            guard let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  let id = (record["id"] as? String)?.lowercased() else { return nil }
+            guard let value = record["updated_at"] else { continue }
+            let date: Date?
+            if let text = value as? String { date = TranscriptDates.parse(text) }
+            else if let number = value as? Double, number.isFinite, number > 0 {
+                date = Date(timeIntervalSince1970: number > 1e11 ? number / 1000 : number)
+            } else { date = nil }
+            guard let date else { return nil }
+            updated[id] = max(updated[id] ?? .distantPast, date)
+        }
+        return updated
     }
 
     // An absent optional store is empty. Unreadable metadata cannot prove a session is closed.
@@ -985,9 +1061,12 @@ private final class HistoryStore {
         }
         if edges.isEmpty { edges = ["SELECT NULL, NULL WHERE 0"] }
         let archive = columns.contains("archived") ? "t.archived" : "0"
-        let activity = columns.contains("updated_at_ms")
-            ? "max(t.updated_at, coalesce(t.updated_at_ms / 1000.0, 0))"
-            : "t.updated_at"
+        // The latest of every activity time the index records for the thread.
+        let activity = "max(" + (["t.updated_at"]
+            + (columns.contains("updated_at_ms") ? ["coalesce(t.updated_at_ms / 1000.0, 0)"] : [])
+            + (columns.contains("recency_at") ? ["coalesce(t.recency_at, 0)"] : [])
+            + (columns.contains("recency_at_ms") ? ["coalesce(t.recency_at_ms / 1000.0, 0)"] : [])
+            + ["0"]).joined(separator: ", ") + ")"
         let limit = ids.map { "AND id IN (" + $0.map { "'" + $0 + "'" }.joined(separator: ",") + ")" } ?? ""
         let cwd = columns.contains("cwd") ? "t.cwd" : "NULL"
         let sql = """
@@ -1028,7 +1107,8 @@ private final class HistoryStore {
     }
 
     private func codexItem(_ id: String, threads: [CodexCleanupThread]?, files: [String: [String]], tool: String,
-                           locks cachedLocks: Set<String>? = nil, refresh: Bool = true) -> HistoryItem? {
+                           sessionIndex: [String: Date], locks cachedLocks: Set<String>? = nil,
+                           refresh: Bool = true) -> HistoryItem? {
         guard let codex, let threads, let root = threads.first(where: { $0.id == id }) else { return nil }
         let activeIDs = [ctx.environment.variables["CODEX_THREAD_ID"], ProcessInfo.processInfo.environment["CODEX_THREAD_ID"]]
             .compactMap { $0?.lowercased() }
@@ -1045,7 +1125,10 @@ private final class HistoryStore {
             // The index can lag behind the transcript, including for compressed rollouts.
             guard let summary = transcriptSummary(path, info, codexID: thread.id, cwd: thread.cwd, refresh: refresh),
                   let transcript = summary.activity else { return nil }
-            activity = max(activity, transcript, Date(timeIntervalSince1970: thread.updated_at))
+            // Last activity, never creation: newest message, last write to the transcript and both indexes.
+            let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+            activity = max(activity, transcript, modified, Date(timeIntervalSince1970: thread.updated_at),
+                           sessionIndex[thread.id.lowercased()] ?? .distantPast)
             guard CleanupFS.Identity.read(path) == CleanupFS.Identity(info) else { return nil }
             identities[path] = CleanupFS.Identity(info)
             allocated[path] = transcripts == nil
@@ -1065,6 +1148,7 @@ private final class HistoryStore {
                            archived: path.hasPrefix(codex + "/archived_sessions/") || root.archived == 1,
                            bytes: allocated.values.reduce(0, +), identities: identities, operation: .commands([command]))
         history.allocated = allocated
+        history.threadIDs = threads.map(\.id)
         return history
     }
 }

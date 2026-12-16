@@ -973,7 +973,8 @@ struct CleanupConfirmation: Identifiable {
         }
         let openBrowsers = offers.map { ($0.title, $0.openBrowserIDs(apps)) }.filter { !$0.1.isEmpty }
         approvedBrowserIDs = Set(openBrowsers.flatMap { $0.1 })
-        let users = worktrees.map(\.processUsers) + offers.map(\.processUsers)
+        // Conversation rows never close processes; their open conversations are kept instead.
+        let users = worktrees.map(\.processUsers) + offers.filter { $0.conversationItems == nil }.map(\.processUsers)
         let processNames = users.filter { $0.allSatisfy(\.canTerminate) }.flatMap { $0.map(\.cleanupName) }
         quitNames = Set(openBrowsers.map { $0.0 } + processNames).sorted()
     }
@@ -2561,7 +2562,7 @@ final class CleanupModel: ObservableObject {
         var offers = selectedRows
         var plan = worktreePlan
         let allowTermination = filter == .all
-        guard allowTermination || (!offers.contains { !$0.sharedAccess.users.isEmpty || !$0.processUsers.isEmpty }
+        guard allowTermination || (!offers.contains { !$0.sharedAccess.users.isEmpty || ($0.conversationItems == nil && !$0.processUsers.isEmpty) }
             && !plan.deletions.contains { !$0.sharedAccess.users.isEmpty || $0.isInUse }) else { return nil }
         guard offers.isEmpty || scanContext != nil else { return nil }
         for i in offers.indices {
@@ -2661,6 +2662,8 @@ final class CleanupModel: ObservableObject {
         guard let removal = approvedRemoval, let confirmation, !working else { return }
         let plan = removal.plan, offers = removal.offers
         working = true
+        // One focus guard for the whole deletion, browser relaunches included.
+        if finished == nil { CleanupFocusReturnWatcher.beginOperation() }
         discardConfirmation()
         cancelScan()
         @Sendable func worktreeItem(_ row: WorktreeRow) -> CleanupDeletionRun.Item {
@@ -2683,8 +2686,7 @@ final class CleanupModel: ObservableObject {
             self.working = false
             if finished == nil {
                 DiskService.shared.invalidateMeasurements()
-                // The owner is reading the result: if another app grabs the focus on its own, take it back once.
-                CleanupFocusReturnWatcher(relaunched: nil, calaWasActive: NSApplication.shared.isActive).start()
+                CleanupFocusReturnWatcher.resultShown()
             }
             self.recheckRemoval(snapshot, plan: plan, offers: offers, context: removal.context, finished: rechecked)
             finished?()
@@ -3349,11 +3351,14 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Returns the open window to the front without rescanning or touching its content.
-    func bringToFront() {
-        guard let window, window.isVisible, !window.isMiniaturized else { return }
+    /// Returns the open window to the front without rescanning or touching its content. Never pulls the owner
+    /// to another Space: a window that is not on the visible one is left alone (returns false).
+    @discardableResult
+    func bringToFront() -> Bool {
+        guard let window, window.isVisible, !window.isMiniaturized, window.isOnActiveSpace else { return false }
         NSApp.activate(ignoringOtherApps: true)
         (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
+        return true
     }
 
     func handleApplicationReopen() -> Bool {

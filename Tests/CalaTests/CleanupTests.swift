@@ -1731,32 +1731,55 @@ extension CleanupTests {
 }
 
 final class CleanupFocusReturnTests: XCTestCase {
-    func testTakesFocusBackOnceWhenRelaunchedBrowserActivatesAfterCleanup() {
-        var focus = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
-        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: false, now: 102))
-        XCTAssertTrue(focus.shouldRestore(activatedIsRelaunched: true, now: 103))
-        // A later switch by the owner is never fought.
-        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: true, now: 104))
+    private let browser = "/Applications/Browser.app"
+
+    func testOneGuardCoversRelaunchAndResultAndRestoresOnlyOnce() {
+        var focus = CleanupFocusReturn(calaWasActive: true)
+        focus.expectRelaunch(browser, now: 100)
+        // Before the result is shown only the relaunched browser is taken back from.
+        XCTAssertEqual(focus.activation(of: "/Applications/Other.app", secondsSinceUserInput: 10, now: 101), .ignore)
+        focus.resultShown(now: 102)
+        XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 10, now: 103), .restore)
+        // The browser relaunch and the result share it: a second activation is never fought.
+        XCTAssertEqual(focus.activation(of: "/Applications/Other.app", secondsSinceUserInput: 10, now: 104), .ignore)
+        XCTAssertTrue(focus.isExpired(now: 104))
     }
 
     func testLeavesFocusAloneWhenCalaWasNotInFront() {
-        var focus = CleanupFocusReturn(calaWasActive: false, launchedAt: 100)
+        var focus = CleanupFocusReturn(calaWasActive: false)
+        focus.resultShown(now: 100)
         XCTAssertTrue(focus.isExpired(now: 100))
-        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: true, now: 101))
+        XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 10, now: 101), .ignore)
     }
 
-    func testIgnoresActivationLongAfterTheLaunch() {
-        var focus = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
-        XCTAssertFalse(focus.shouldRestore(activatedIsRelaunched: true, now: 100 + CleanupFocusReturn.window + 1))
+    func testIgnoresActivationLongAfterTheTrigger() {
+        var focus = CleanupFocusReturn(calaWasActive: true)
+        focus.resultShown(now: 100)
+        XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 10, now: 100 + CleanupFocusReturn.window + 1), .ignore)
         XCTAssertTrue(focus.isExpired(now: 100 + CleanupFocusReturn.window + 1))
     }
 
-    func testRespectsAnOwnerSwitchButNotASelfActivationWhileReading() {
-        var switched = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
-        // Cmd-Tab, a Dock click or a click on another window just happened.
-        XCTAssertFalse(switched.shouldRestore(activatedIsRelaunched: true, secondsSinceUserInput: 0.2, now: 105))
-        var reading = CleanupFocusReturn(calaWasActive: true, launchedAt: 100)
-        XCTAssertTrue(reading.shouldRestore(activatedIsRelaunched: true, secondsSinceUserInput: 12, now: 105))
-        XCTAssertFalse(reading.shouldRestore(activatedIsRelaunched: true, secondsSinceUserInput: 30, now: 106))
+    func testOwnerSwitchCancelsTheGuardForGoodOnTheBrowserPathToo() {
+        var focus = CleanupFocusReturn(calaWasActive: true)
+        focus.expectRelaunch(browser, now: 100)
+        // Cmd-Tab, a Dock click or a click on another window just happened, even to the relaunched browser.
+        XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 0.2, now: 101), .cancel)
+        focus.resultShown(now: 102)
+        XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 30, now: 103), .ignore)
+        XCTAssertTrue(focus.isExpired(now: 103))
+    }
+
+    func testSpaceChangeCancelsTheGuard() {
+        var focus = CleanupFocusReturn(calaWasActive: true)
+        focus.resultShown(now: 100)
+        focus.cancel()
+        XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 30, now: 101), .ignore)
+        XCTAssertTrue(focus.isExpired(now: 101))
+    }
+
+    func testSelfActivationWhileReadingIsTakenBack() {
+        var reading = CleanupFocusReturn(calaWasActive: true)
+        reading.resultShown(now: 100)
+        XCTAssertEqual(reading.activation(of: "/Applications/Other.app", secondsSinceUserInput: 12, now: 105), .restore)
     }
 }

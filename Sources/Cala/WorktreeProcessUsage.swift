@@ -2,6 +2,9 @@ import Foundation
 import Darwin
 import Darwin.membership
 
+@_silgen_name("csops")
+private func cala_csops(_ pid: pid_t, _ ops: UInt32, _ useraddr: UnsafeMutableRawPointer?, _ usersize: Int) -> Int32
+
 struct WorktreeProcessUsage {
     struct Owner: Hashable {
         let pid: pid_t
@@ -262,6 +265,13 @@ struct WorktreeProcessUsage {
         return info.kp_eproc.e_ucred.cr_uid
     }
 
+    /// Apple platform binaries only (code-signing status of the running process). Unknown counts as not.
+    private static func isPlatformBinary(_ pid: pid_t) -> Bool {
+        var flags: UInt32 = 0
+        return cala_csops(pid, 0 /* CS_OPS_STATUS */, &flags, MemoryLayout<UInt32>.size) == 0
+            && flags & 0x0400_0000 /* CS_PLATFORM_BINARY */ != 0
+    }
+
     /// A process can exit between listing its files and walking its regions.
     /// Zombies still have a UID and PID, but no longer hold mappings or files.
     private static func stillRunning(_ pid: pid_t) -> Bool {
@@ -307,14 +317,19 @@ struct WorktreeProcessUsage {
     }()
 
     /// A caller inspecting a known group can supply its PIDs. Cleanup safety checks use the full process list.
-    static func capture(includeSelf: Bool = false, ignoreManagedGit: Bool = false, pids: [pid_t]? = nil, executable: (pid_t) -> String = executablePath, isCancelled: () -> Bool = { false }) -> Self? {
+    /// `listDescriptors` is the libproc descriptor listing; tests replace it to inject failures.
+    static func capture(includeSelf: Bool = false, ignoreManagedGit: Bool = false, pids: [pid_t]? = nil, executable: (pid_t) -> String = executablePath,
+                        listDescriptors: (pid_t, inout [proc_fdinfo]) -> Int? = descriptors,
+                        isCancelled: () -> Bool = { false }) -> Self? {
         CleanupTiming.measure("worktree processes") {
             guard let pids = pids ?? processIDs(), !pids.isEmpty else { return nil }
-            return inspect(pids, includeSelf: includeSelf, ignoreManagedGit: ignoreManagedGit, executable: executable, isCancelled: isCancelled)
+            return inspect(pids, includeSelf: includeSelf, ignoreManagedGit: ignoreManagedGit, executable: executable,
+                           listDescriptors: listDescriptors, isCancelled: isCancelled)
         }
     }
 
-    private static func inspect(_ pids: [pid_t], includeSelf: Bool, ignoreManagedGit: Bool, executable: (pid_t) -> String, isCancelled: () -> Bool) -> Self? {
+    private static func inspect(_ pids: [pid_t], includeSelf: Bool, ignoreManagedGit: Bool, executable: (pid_t) -> String,
+                                listDescriptors: (pid_t, inout [proc_fdinfo]) -> Int?, isCancelled: () -> Bool) -> Self? {
         var owners: [String: Set<Owner>] = [:], watchers: [Owner] = []
         var inaccessible = 0
         func record(_ path: String, owner: Owner) {
@@ -336,6 +351,7 @@ struct WorktreeProcessUsage {
 
         let ownPID = getpid(), lock = NSLock()
         var guiLogins = Set<uid_t>(), uninspectableUIDs = Set<uid_t>()
+        var ownFailed = false
         let workers = min(12, pids.count)
         var next = 0
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
@@ -366,16 +382,19 @@ struct WorktreeProcessUsage {
                 if !binary.isEmpty { paths.insert(binary) }
                 var cwd = proc_vnodepathinfo()
                 let cwdSize = Int32(MemoryLayout.size(ofValue: cwd))
-                var failed = false
+                var failed = false, hiddenFiles = false
                 if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &cwd, cwdSize) == cwdSize {
                     paths.insert(vnodePath(&cwd.pvi_cdir))
                 } else { failed = true }
-                if let count = descriptors(pid, into: &fds) {
+                if let count = listDescriptors(pid, &fds) {
                     for fd in fds.prefix(count) where fd.proc_fdtype == PROX_FDTYPE_VNODE {
                         var vnode = vnode_fdinfowithpath()
                         let size = Int32(MemoryLayout.size(ofValue: vnode))
                         if proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &vnode, size) == size {
                             paths.insert(vnodePath(&vnode.pvip))
+                        } else if errno == EPERM {
+                            // The kernel withholds this one file (a protected location), not the whole list.
+                            hiddenFiles = true
                         } else if errno != EBADF && errno != ENOENT && errno != ESRCH {
                             failed = true
                         }
@@ -402,8 +421,16 @@ struct WorktreeProcessUsage {
                     failed = true
                 }
                 let owner = Owner(pid: pid, name: name, identity: identity, isGitFSMonitor: fsmonitor)
+                // A live process of this account (or of an unknown account) whose files could not all be
+                // listed might hold any of them open, so the whole capture is unverifiable. A process that
+                // exited during the walk holds no files any more. Apple's own daemons keep a few files in
+                // protected locations whose paths the kernel withholds; only those are tolerated.
+                let unverified = failed || (hiddenFiles && !isPlatformBinary(pid))
+                failed = failed || hiddenFiles
                 let inaccessibleUID = failed ? identity?.uid ?? uid(pid) : nil
+                let ownFailure = unverified && (inaccessibleUID == nil || inaccessibleUID == geteuid()) && stillRunning(pid)
                 lock.withLock {
+                    if ownFailure { ownFailed = true }
                     // Observer names are diagnostic only. A renamed process cannot opt out.
                     if watcher { watchers.append(owner) }
                     for path in paths { record(path, owner: owner) }
@@ -415,7 +442,7 @@ struct WorktreeProcessUsage {
         guard !isCancelled() else { return nil }
         let logins = guiLogins.union(terminalLoginUIDs()).map { Login(uid: $0) }
         return Self(owners: owners, watchers: watchers, inaccessible: inaccessible,
-                    loginAccounts: logins, ownInspectionFailed: false,
+                    loginAccounts: logins, ownInspectionFailed: ownFailed,
                     uninspectableUsers: uninspectableUIDs.map { Login(uid: $0) })
     }
 
@@ -430,7 +457,7 @@ struct WorktreeProcessUsage {
         return pids.prefix(Int(received)).filter { $0 > 0 }
     }
 
-    private static func descriptors(_ pid: pid_t, into fds: inout [proc_fdinfo]) -> Int? {
+    static func descriptors(_ pid: pid_t, _ fds: inout [proc_fdinfo]) -> Int? {
         let stride = MemoryLayout<proc_fdinfo>.stride
         while true {
             let bytes = Int32(fds.count * stride)
@@ -460,7 +487,7 @@ struct WorktreeProcessUsage {
         var fds = [proc_fdinfo](repeating: .init(), count: 64)
         var listener: String?
         for pid in pids {
-            guard let count = descriptors(pid, into: &fds) else {
+            guard let count = descriptors(pid, &fds) else {
                 if !stillRunning(pid) { continue }
                 guard uninspectableSystemUID(uid(pid)) else { return nil }
                 continue

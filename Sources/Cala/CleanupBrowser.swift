@@ -38,28 +38,47 @@ struct WorkspaceBrowserController: BrowserAppController {
 
     func reopen(_ url: URL) {
         DispatchQueue.main.async {
-            let watcher = CleanupFocusReturnWatcher(relaunched: url, calaWasActive: NSApp.isActive)
+            CleanupFocusReturnWatcher.expectRelaunch(url)
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = false
             NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-            watcher.start()
         }
     }
 }
 
-/// Takes the focus back once, if another app pushes Cala's cleanup window behind it. Two uses:
-/// - after a browser relaunch: `activates = false` only stops Launch Services from activating the browser, which
-///   still activates itself when its session restores, a moment after the result is on screen;
-/// - after a deletion finishes (`relaunched` nil): any other app that activates by itself while the owner reads
-///   the result, with no click, key or gesture just before.
+/// The one focus guard of the current deletion (see `CleanupFocusReturn`). Main thread only.
+/// `activates = false` only stops Launch Services from activating a relaunched browser, which still activates
+/// itself when its session restores, a moment after the result is on screen.
 final class CleanupFocusReturnWatcher {
+    private static var current: CleanupFocusReturnWatcher?
     private var state: CleanupFocusReturn
-    private let path: String?
-    private var observer: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
 
-    init(relaunched url: URL?, calaWasActive: Bool) {
-        path = url?.resolvingSymlinksInPath().path
-        state = CleanupFocusReturn(calaWasActive: calaWasActive, launchedAt: ProcessInfo.processInfo.systemUptime)
+    private init(calaWasActive: Bool) {
+        state = CleanupFocusReturn(calaWasActive: calaWasActive)
+    }
+
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Call when a deletion starts. Replaces any guard left from an earlier deletion.
+    static func beginOperation() {
+        current?.stop()
+        let watcher = CleanupFocusReturnWatcher(calaWasActive: NSApp.isActive)
+        current = watcher
+        watcher.start()
+    }
+
+    static func expectRelaunch(_ url: URL) {
+        guard let watcher = current else { return }
+        watcher.state.expectRelaunch(url.resolvingSymlinksInPath().path, now: now)
+        watcher.scheduleExpiry()
+    }
+
+    /// The owner is reading the result: another app that grabs the focus on its own is taken back from once.
+    static func resultShown() {
+        guard let watcher = current else { return }
+        watcher.state.resultShown(now: now)
+        watcher.scheduleExpiry()
     }
 
     /// Seconds since the owner last clicked, typed, scrolled or used a trackpad gesture.
@@ -69,26 +88,40 @@ final class CleanupFocusReturnWatcher {
         return types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
     }
 
-    func start() {
-        guard !state.isExpired(now: state.launchedAt) else { return }
-        observer = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+    private func start() {
+        guard !state.isExpired(now: Self.now) else { return stop() }
+        let center = NSWorkspace.shared.notificationCenter
+        observers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil,
+                                            queue: .main) { [weak self] note in
+            guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-            let candidate = path.map { app.bundleURL?.resolvingSymlinksInPath().path == $0 } ?? true
-            let input = path == nil ? Self.secondsSinceUserInput() : .infinity
-            if state.shouldRestore(activatedIsRelaunched: candidate, secondsSinceUserInput: input,
-                                   now: ProcessInfo.processInfo.systemUptime) {
-                CleanupWindowController.shared.bringToFront()
-                stop()
+            switch self.state.activation(of: app.bundleURL?.resolvingSymlinksInPath().path,
+                                         secondsSinceUserInput: Self.secondsSinceUserInput(), now: Self.now) {
+            case .ignore: return
+            case .cancel: self.stop()
+            case .restore:
+                if !CleanupWindowController.shared.bringToFront() { self.state.cancel() }
+                self.stop()
             }
+        })
+        observers.append(center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil,
+                                            queue: .main) { [weak self] _ in
+            self?.state.cancel()
+            self?.stop()
+        })
+    }
+
+    private func scheduleExpiry() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + CleanupFocusReturn.window + 1) { [weak self] in
+            guard let self, self.state.isExpired(now: Self.now) else { return }
+            self.stop()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + CleanupFocusReturn.window + 1) { [self] in stop() }
     }
 
     private func stop() {
-        if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        observer = nil
+        observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        observers = []
+        if Self.current === self { Self.current = nil }
     }
 }
 
