@@ -925,6 +925,91 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(partial.deletedFolders[0].hasPrefix(tx("2 conversations", "2 conversaciones")))
     }
 
+    func testDescendantAppearingAfterApprovalKeepsTheWholeFamily() throws {
+        let parent = uuid(), child = uuid(), late = uuid()
+        let parentPath = try write(".codex/sessions/rollout-" + parent + ".jsonl", rollout(parent, days: 60), mtimeDays: 60)
+        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 60), mtimeDays: 60)
+        let db = try index([(parent, parentPath, 45, false), (child, childPath, 45, false)], children: [(parent, child)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(Set(selection.paths), [parentPath, childPath])
+        tools.cliIsRunning = { true }
+        tools.deletePaths = [parent: parentPath]
+        var ctx = context()
+        // An old-looking subagent joins the family after approval, during the open-file check.
+        ctx.liveUsage = {
+            do {
+                let latePath = try self.write(".codex/sessions/rollout-" + late + ".jsonl", self.rollout(late, days: 60), mtimeDays: 60)
+                let epoch = Int(self.fixture.now.addingTimeInterval(-45 * self.day).timeIntervalSince1970)
+                try self.sql("INSERT INTO threads VALUES ('\(late)', \(epoch), 0, '\(latePath)');"
+                             + "INSERT INTO thread_spawn_edges VALUES ('\(child)', '\(late)');", db)
+            } catch { XCTFail("Could not add the descendant: \(error)") }
+            return WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
+        }
+        let result = source.perform(selection, ctx)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: parentPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: childPath))
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(result.freedBytes, 0)
+    }
+
+    func testCodexErrorAfterRemovingEveryFileIsDeletedWithAWarning() throws {
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
+        try index([(id, path, 45, false)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        tools.deletePaths[id] = path
+        tools.failDeleteIDs = [id]
+        let expected = try allocated(path)
+        let result = source.perform(selection, context())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(result.done)
+        XCTAssertEqual(result.freedBytes, expected)
+        XCTAssertNil(result.partialDeletion)
+        XCTAssertEqual(result.warnings, [tx("Codex returned an error; the conversation may still appear in its index: ",
+                                            "Codex devolvió un error; puede quedar en su índice: ") + "1"])
+    }
+
+    func testOpenFileWithoutPathMatchesByInodeOrMakesTheCaptureUnverifiable() throws {
+        let id = uuid()
+        let path = try write(".codex/sessions/rollout-" + id + ".jsonl", rollout(id, days: 60), mtimeDays: 60)
+        let other = try write("other.txt", "x")
+        var info = stat()
+        XCTAssertEqual(lstat(path, &info), 0)
+        let oneFile: (pid_t, inout [proc_fdinfo]) -> Int? = { _, fds in
+            fds[0] = proc_fdinfo(proc_fd: 3, proc_fdtype: UInt32(PROX_FDTYPE_VNODE))
+            return 1
+        }
+        func unnamed(device: UInt32, inode: UInt64) -> (pid_t, Int32, inout vnode_fdinfowithpath) -> Bool {
+            { _, _, vnode in
+                vnode = vnode_fdinfowithpath()
+                vnode.pvip.vip_vi.vi_stat.vst_dev = device
+                vnode.pvip.vip_vi.vi_stat.vst_ino = inode
+                return true
+            }
+        }
+        let identified = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [getpid()], listDescriptors: oneFile,
+            describeDescriptor: unnamed(device: UInt32(bitPattern: info.st_dev), inode: UInt64(info.st_ino))))
+        XCTAssertFalse(identified.ownInspectionFailed)
+        XCTAssertEqual(identified.users(in: path).map(\.pid), [getpid()])
+        XCTAssertTrue(identified.users(in: other).isEmpty)
+        // No path and no device or inode: nothing proves the file is not one of ours.
+        let anonymous = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [getpid()], listDescriptors: oneFile,
+            describeDescriptor: unnamed(device: 0, inode: 0)))
+        XCTAssertTrue(anonymous.ownInspectionFailed)
+
+        try index([(id, path, 45, false)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        tools.cliIsRunning = { true }
+        tools.deletePaths[id] = path
+        var ctx = context()
+        ctx.liveUsage = { identified }
+        let result = source.perform(selection, ctx)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(result.problems, [tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + "1"])
+    }
+
     func testEngineKeepsEveryOverlappingFilterSelectable() throws {
         let id = uuid()
         // Random printable data also occupies the minimum offer size on compressed volumes.

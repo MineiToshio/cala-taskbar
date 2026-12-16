@@ -77,7 +77,8 @@ final class CleanupFocusReturnWatcher {
     /// The owner is reading the result: another app that grabs the focus on its own is taken back from once.
     static func resultShown() {
         guard let watcher = current else { return }
-        watcher.state.resultShown(now: now)
+        watcher.state.resultShown(calaIsActive: NSApp.isActive, now: now)
+        if watcher.state.isExpired(now: now) { return watcher.stop() }
         watcher.scheduleExpiry()
     }
 

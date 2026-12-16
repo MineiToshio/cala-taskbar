@@ -186,6 +186,7 @@ struct AgentHistorySource: CleanupSource {
         var inUse = 0
         var unverified = 0
         var partly = 0
+        var cliErrors = 0
         var failed = 0
         var deleted = 0
         var freed: Int64 = 0
@@ -230,12 +231,8 @@ struct AgentHistorySource: CleanupSource {
                     failed += 1
                     problems += issues
                 }
-            case .commands:
-                guard let fresh = store.recheckCodex(item), filter.includes(fresh, now: ctx.now),
-                      fresh.row.paths == item.paths, fresh.row.identities == item.identities,
-                      fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
-                      fresh.row.detail == item.detail, case let .commands(commands) = fresh.row.operation,
-                      let command = commands.first else {
+            case let .commands(approvedCommands):
+                guard let command = approvedCommands.first else {
                     skipped += 1
                     continue
                 }
@@ -249,8 +246,21 @@ struct AgentHistorySource: CleanupSource {
                     case .unknown: unverified += 1; continue
                     }
                 }
-                // Last look at writer locks and file identities, right before Codex unlinks the files.
-                guard store.codexStillIdle(fresh) else {
+                // `codex delete` recomputes the thread's descendants from its state database and deletes the
+                // whole subtree. Re-read that same family right before the call: it must be exactly the
+                // approved one (one transcript per thread, so the same paths mean the same threads), and every
+                // member must still pass the activity, writer-lock, identity and transcript checks; the open-file
+                // check above covered exactly these files. Otherwise the whole family is kept.
+                // Accepted residual: a descendant spawned in the milliseconds between this read and Codex's own
+                // read is deleted with its family.
+                guard let fresh = store.recheckCodex(item), filter.includes(fresh, now: ctx.now),
+                      fresh.row.paths == item.paths, fresh.threadIDs.count == item.paths.count,
+                      fresh.row.identities == item.identities,
+                      fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
+                      fresh.row.detail == item.detail, case let .commands(commands) = fresh.row.operation,
+                      commands.first == command,
+                      // Last look at writer locks and file identities, right before Codex unlinks the files.
+                      store.codexStillIdle(fresh) else {
                     skipped += 1
                     continue
                 }
@@ -267,6 +277,7 @@ struct AgentHistorySource: CleanupSource {
                 freed += removed
                 if remaining == 0 {
                     deleted += 1
+                    if !ran { cliErrors += 1 }
                 } else if remaining < fresh.allocated.count {
                     partly += 1
                     problems.append(tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación."))
@@ -288,6 +299,12 @@ struct AgentHistorySource: CleanupSource {
         if skipped > 0 {
             problems.append(tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped))
         }
+        var warnings: [String] = []
+        if cliErrors > 0 {
+            // The files are gone, but Codex reported an error: its own index may still list the conversation.
+            warnings.append(tx("Codex returned an error; the conversation may still appear in its index: ",
+                               "Codex devolvió un error; puede quedar en su índice: ") + String(cliErrors))
+        }
         let keptWhole = skipped + inUse + unverified + failed
         var keptLabels = keptWhole > 0 ? [Self.conversations(keptWhole)] : []
         if partly > 0 {
@@ -300,7 +317,7 @@ struct AgentHistorySource: CleanupSource {
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed,
                      skippedItems: keptWhole + partly,
                      deletionWasBlocked: failed == 0 && partly == 0 && skipped + inUse + unverified > 0,
-                     partialDeletion: partial)
+                     partialDeletion: partial, warnings: warnings)
     }
 
     private static func conversations(_ count: Int) -> String {

@@ -122,6 +122,9 @@ struct WorktreeProcessUsage {
 
     private let owners: [String: Set<Owner>]
     private let paths: [String]
+    /// Open files libproc identified only by device and inode (no usable path).
+    struct FileID: Hashable { let device: Int32; let inode: UInt64 }
+    private let unnamed: [FileID: Set<Owner>]
     let watchers: [Owner]
     let inaccessible: Int
     struct Login {
@@ -196,8 +199,10 @@ struct WorktreeProcessUsage {
     let ownInspectionFailed: Bool
 
     init(owners: [String: Set<Owner>], watchers: [Owner], inaccessible: Int,
-         loginAccounts: [Login], ownInspectionFailed: Bool, uninspectableUsers: [Login] = []) {
+         loginAccounts: [Login], ownInspectionFailed: Bool, uninspectableUsers: [Login] = [],
+         unnamed: [FileID: Set<Owner>] = [:]) {
         self.owners = owners
+        self.unnamed = unnamed
         paths = owners.keys.sorted()
         self.watchers = watchers
         self.inaccessible = inaccessible
@@ -302,6 +307,20 @@ struct WorktreeProcessUsage {
             if WorktreeCleanupCore.realPath(candidate).hasPrefix(prefix), let users = owners[candidate] { found.formUnion(users) }
             lower += 1
         }
+        if !unnamed.isEmpty {
+            // A file matches by identity. Its location is unknown, so a folder counts as used
+            // whenever such a file is on the same volume.
+            var info = stat()
+            if lstat(root, &info) == 0 {
+                let isFile = info.st_mode & S_IFMT != S_IFDIR
+                for (file, users) in unnamed where file.device == info.st_dev
+                    && (!isFile || file.inode == UInt64(info.st_ino)) {
+                    found.formUnion(users)
+                }
+            } else {
+                unnamed.values.forEach { found.formUnion($0) }
+            }
+        }
         return found
     }
 
@@ -317,20 +336,29 @@ struct WorktreeProcessUsage {
     }()
 
     /// A caller inspecting a known group can supply its PIDs. Cleanup safety checks use the full process list.
-    /// `listDescriptors` is the libproc descriptor listing; tests replace it to inject failures.
+    /// `listDescriptors` and `describeDescriptor` are the libproc calls; tests replace them to inject failures.
     static func capture(includeSelf: Bool = false, ignoreManagedGit: Bool = false, pids: [pid_t]? = nil, executable: (pid_t) -> String = executablePath,
                         listDescriptors: (pid_t, inout [proc_fdinfo]) -> Int? = descriptors,
+                        describeDescriptor: (pid_t, Int32, inout vnode_fdinfowithpath) -> Bool = vnodeDescriptor,
                         isCancelled: () -> Bool = { false }) -> Self? {
         CleanupTiming.measure("worktree processes") {
             guard let pids = pids ?? processIDs(), !pids.isEmpty else { return nil }
             return inspect(pids, includeSelf: includeSelf, ignoreManagedGit: ignoreManagedGit, executable: executable,
-                           listDescriptors: listDescriptors, isCancelled: isCancelled)
+                           listDescriptors: listDescriptors, describeDescriptor: describeDescriptor, isCancelled: isCancelled)
         }
     }
 
+    static func vnodeDescriptor(_ pid: pid_t, _ fd: Int32, _ vnode: inout vnode_fdinfowithpath) -> Bool {
+        let size = Int32(MemoryLayout.size(ofValue: vnode))
+        return proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &vnode, size) == size
+    }
+
     private static func inspect(_ pids: [pid_t], includeSelf: Bool, ignoreManagedGit: Bool, executable: (pid_t) -> String,
-                                listDescriptors: (pid_t, inout [proc_fdinfo]) -> Int?, isCancelled: () -> Bool) -> Self? {
+                                listDescriptors: (pid_t, inout [proc_fdinfo]) -> Int?,
+                                describeDescriptor: (pid_t, Int32, inout vnode_fdinfowithpath) -> Bool,
+                                isCancelled: () -> Bool) -> Self? {
         var owners: [String: Set<Owner>] = [:], watchers: [Owner] = []
+        var unnamed: [FileID: Set<Owner>] = [:]
         var inaccessible = 0
         func record(_ path: String, owner: Owner) {
             guard path.hasPrefix("/") else { return }
@@ -366,7 +394,7 @@ struct WorktreeProcessUsage {
                 if isCancelled() { return }
                 let pid = pids[index]
                 if !includeSelf && pid == ownPID { continue }
-                var paths = Set<String>()
+                var paths = Set<String>(), files = Set<FileID>()
                 var nameBuffer = [CChar](repeating: 0, count: 256)
                 let nameSize = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
                 let name = nameSize > 0 ? String(cString: nameBuffer) : tx("process", "proceso")
@@ -389,9 +417,17 @@ struct WorktreeProcessUsage {
                 if let count = listDescriptors(pid, &fds) {
                     for fd in fds.prefix(count) where fd.proc_fdtype == PROX_FDTYPE_VNODE {
                         var vnode = vnode_fdinfowithpath()
-                        let size = Int32(MemoryLayout.size(ofValue: vnode))
-                        if proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &vnode, size) == size {
-                            paths.insert(vnodePath(&vnode.pvip))
+                        errno = 0
+                        if describeDescriptor(pid, fd.proc_fd, &vnode) {
+                            let path = vnodePath(&vnode.pvip)
+                            if path.hasPrefix("/") { paths.insert(path); continue }
+                            // No usable path: match the open file by device and inode instead.
+                            let file = vnode.pvip.vip_vi.vi_stat
+                            if file.vst_dev != 0 || file.vst_ino != 0 {
+                                files.insert(FileID(device: Int32(bitPattern: file.vst_dev), inode: file.vst_ino))
+                            } else {
+                                hiddenFiles = true
+                            }
                         } else if errno == EPERM {
                             // The kernel withholds this one file (a protected location), not the whole list.
                             hiddenFiles = true
@@ -434,6 +470,7 @@ struct WorktreeProcessUsage {
                     // Observer names are diagnostic only. A renamed process cannot opt out.
                     if watcher { watchers.append(owner) }
                     for path in paths { record(path, owner: owner) }
+                    for file in files { unnamed[file, default: []].insert(owner) }
                     if failed || binary.isEmpty { inaccessible += 1 }
                     if let user = inaccessibleUID, user >= 501, user != geteuid() { uninspectableUIDs.insert(user) }
                 }
@@ -443,7 +480,7 @@ struct WorktreeProcessUsage {
         let logins = guiLogins.union(terminalLoginUIDs()).map { Login(uid: $0) }
         return Self(owners: owners, watchers: watchers, inaccessible: inaccessible,
                     loginAccounts: logins, ownInspectionFailed: ownFailed,
-                    uninspectableUsers: uninspectableUIDs.map { Login(uid: $0) })
+                    uninspectableUsers: uninspectableUIDs.map { Login(uid: $0) }, unnamed: unnamed)
     }
 
     private static func processIDs() -> [pid_t]? {

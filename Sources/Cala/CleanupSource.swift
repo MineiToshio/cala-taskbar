@@ -415,6 +415,8 @@ struct CleanupRunResult: Equatable {
     /// A fresh safety check kept some targets, even if others in the row were deleted.
     var deletionWasBlocked = false
     var partialDeletion: CleanupPartialDeletion? = nil
+    /// Completed work that still deserves a note in the result (shown even when `done`).
+    var warnings: [String] = []
 }
 
 /// Discovers, measures, and executes cleanup offers for one source.

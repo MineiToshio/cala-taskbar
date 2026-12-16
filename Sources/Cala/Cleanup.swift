@@ -2778,6 +2778,7 @@ final class CleanupModel: ObservableObject {
                     $0 + max(0, $1.result.skippedItems ?? 1)
                 }
             let notes = outcome.problems + executions.filter { !$0.result.done }.flatMap { $0.result.problems }
+                + executions.flatMap(\.result.warnings)
             let result = CleanupResult(freed: freed ?? 0, browserIssues: browsers, skipped: skipped,
                                        cleanupNotes: notes, integrityWarnings: outcome.integrityWarnings,
                                        breakdown: run.snapshot().breakdown, measured: freed != nil)

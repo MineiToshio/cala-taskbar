@@ -1736,9 +1736,7 @@ final class CleanupFocusReturnTests: XCTestCase {
     func testOneGuardCoversRelaunchAndResultAndRestoresOnlyOnce() {
         var focus = CleanupFocusReturn(calaWasActive: true)
         focus.expectRelaunch(browser, now: 100)
-        // Before the result is shown only the relaunched browser is taken back from.
-        XCTAssertEqual(focus.activation(of: "/Applications/Other.app", secondsSinceUserInput: 10, now: 101), .ignore)
-        focus.resultShown(now: 102)
+        focus.resultShown(calaIsActive: true, now: 102)
         XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 10, now: 103), .restore)
         // The browser relaunch and the result share it: a second activation is never fought.
         XCTAssertEqual(focus.activation(of: "/Applications/Other.app", secondsSinceUserInput: 10, now: 104), .ignore)
@@ -1747,14 +1745,14 @@ final class CleanupFocusReturnTests: XCTestCase {
 
     func testLeavesFocusAloneWhenCalaWasNotInFront() {
         var focus = CleanupFocusReturn(calaWasActive: false)
-        focus.resultShown(now: 100)
+        focus.resultShown(calaIsActive: true, now: 100)
         XCTAssertTrue(focus.isExpired(now: 100))
         XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 10, now: 101), .ignore)
     }
 
     func testIgnoresActivationLongAfterTheTrigger() {
         var focus = CleanupFocusReturn(calaWasActive: true)
-        focus.resultShown(now: 100)
+        focus.resultShown(calaIsActive: true, now: 100)
         XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 10, now: 100 + CleanupFocusReturn.window + 1), .ignore)
         XCTAssertTrue(focus.isExpired(now: 100 + CleanupFocusReturn.window + 1))
     }
@@ -1764,22 +1762,35 @@ final class CleanupFocusReturnTests: XCTestCase {
         focus.expectRelaunch(browser, now: 100)
         // Cmd-Tab, a Dock click or a click on another window just happened, even to the relaunched browser.
         XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 0.2, now: 101), .cancel)
-        focus.resultShown(now: 102)
+        focus.resultShown(calaIsActive: true, now: 102)
         XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 30, now: 103), .ignore)
         XCTAssertTrue(focus.isExpired(now: 103))
     }
 
     func testSpaceChangeCancelsTheGuard() {
         var focus = CleanupFocusReturn(calaWasActive: true)
-        focus.resultShown(now: 100)
+        focus.resultShown(calaIsActive: true, now: 100)
         focus.cancel()
         XCTAssertEqual(focus.activation(of: browser, secondsSinceUserInput: 30, now: 101), .ignore)
         XCTAssertTrue(focus.isExpired(now: 101))
     }
 
+    func testResultDoesNotArmWhenCalaIsNotFrontOrAnotherAppTookOverDuringTheRun() {
+        var behind = CleanupFocusReturn(calaWasActive: true)
+        behind.resultShown(calaIsActive: false, now: 100)
+        XCTAssertTrue(behind.isExpired(now: 100))
+        XCTAssertEqual(behind.activation(of: browser, secondsSinceUserInput: 30, now: 101), .ignore)
+        var superseded = CleanupFocusReturn(calaWasActive: true)
+        // Another app came to the front by itself during the deletion and was left there.
+        XCTAssertEqual(superseded.activation(of: "/Applications/Other.app", secondsSinceUserInput: 30, now: 50), .ignore)
+        superseded.resultShown(calaIsActive: true, now: 100)
+        XCTAssertTrue(superseded.isExpired(now: 100))
+        XCTAssertEqual(superseded.activation(of: "/Applications/Other.app", secondsSinceUserInput: 30, now: 101), .ignore)
+    }
+
     func testSelfActivationWhileReadingIsTakenBack() {
         var reading = CleanupFocusReturn(calaWasActive: true)
-        reading.resultShown(now: 100)
+        reading.resultShown(calaIsActive: true, now: 100)
         XCTAssertEqual(reading.activation(of: "/Applications/Other.app", secondsSinceUserInput: 12, now: 105), .restore)
     }
 }

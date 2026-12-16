@@ -143,6 +143,8 @@ struct CleanupFocusReturn {
     private(set) var deadline: TimeInterval?
     private(set) var restored = false
     private(set) var cancelled = false
+    /// Another app came to the front during the deletion and was left there.
+    private(set) var superseded = false
     /// Until the result is shown only a relaunched browser can be taken back from.
     private(set) var acceptsAnyApp = false
     private(set) var relaunched = Set<String>()
@@ -161,8 +163,11 @@ struct CleanupFocusReturn {
         deadline = max(deadline ?? 0, now + Self.window)
     }
 
-    mutating func resultShown(now: TimeInterval) {
+    /// Arms the guard for the result only if Cala is still frontmost now and no other app took over during
+    /// the deletion; otherwise the guard ends without ever acting.
+    mutating func resultShown(calaIsActive: Bool, now: TimeInterval) {
         guard !isExpired(now: now) else { return }
+        guard calaIsActive, !superseded else { return cancel() }
         acceptsAnyApp = true
         deadline = max(deadline ?? 0, now + Self.window)
     }
@@ -177,7 +182,10 @@ struct CleanupFocusReturn {
             cancelled = true
             return .cancel
         }
-        guard acceptsAnyApp || path.map(relaunched.contains) == true else { return .ignore }
+        guard acceptsAnyApp || path.map(relaunched.contains) == true else {
+            superseded = true
+            return .ignore
+        }
         restored = true
         return .restore
     }
