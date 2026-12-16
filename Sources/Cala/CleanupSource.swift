@@ -170,8 +170,8 @@ struct CleanupRow: Identifiable, Equatable {
 
     func users(in usage: WorktreeProcessUsage, roots: [String]) -> Set<WorktreeProcessUsage.Owner> {
         let users = Set(roots.flatMap { usage.users(in: $0) })
-        // History scopes reserve whole stores for overlap checks. Only a selected
-        // conversation can authorize closing a process.
+        // History scopes reserve whole stores for overlap checks. Only the selected
+        // conversations' own files count as use, and conversations never close a process.
         guard !users.isEmpty, conversationItems != nil else { return users }
         return Set(paths.flatMap { usage.users(in: $0) })
     }

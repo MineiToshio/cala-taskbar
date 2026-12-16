@@ -24,6 +24,7 @@ final class AgentHistorySourceTests: XCTestCase {
         var cliIsRunning: () -> Bool = { false }
         var deletePaths: [String: String] = [:]
         var failDeleteIDs = Set<String>()
+        var onIndexQuery: () -> Void = {}
         var calls = [ToolCommand]()
         var homes = [String?]()
 
@@ -36,6 +37,7 @@ final class AgentHistorySourceTests: XCTestCase {
                     XCTFail("All index reads must be read-only")
                     return .init(status: 1, stdout: "", stderr: "", timedOut: false, launchFailed: false)
                 }
+                if command.arguments.contains("-json") { onIndexQuery() }
                 if failIndexQuery, command.arguments.contains("-json") {
                     return .init(status: 1, stdout: "", stderr: "failed query", timedOut: false, launchFailed: false)
                 }
@@ -935,22 +937,44 @@ final class AgentHistorySourceTests: XCTestCase {
         tools.cliIsRunning = { true }
         tools.deletePaths = [parent: parentPath]
         var ctx = context()
-        // An old-looking subagent joins the family after approval, during the open-file check.
-        ctx.liveUsage = {
-            do {
-                let latePath = try self.write(".codex/sessions/rollout-" + late + ".jsonl", self.rollout(late, days: 60), mtimeDays: 60)
-                let epoch = Int(self.fixture.now.addingTimeInterval(-45 * self.day).timeIntervalSince1970)
-                try self.sql("INSERT INTO threads VALUES ('\(late)', \(epoch), 0, '\(latePath)');"
-                             + "INSERT INTO thread_spawn_edges VALUES ('\(child)', '\(late)');", db)
-            } catch { XCTFail("Could not add the descendant: \(error)") }
-            return WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
-        }
+        // An old-looking subagent joins the family after approval.
+        let latePath = try write(".codex/sessions/rollout-" + late + ".jsonl", rollout(late, days: 60), mtimeDays: 60)
+        let epoch = Int(fixture.now.addingTimeInterval(-45 * day).timeIntervalSince1970)
+        try sql("INSERT INTO threads VALUES ('\(late)', \(epoch), 0, '\(latePath)');"
+                + "INSERT INTO thread_spawn_edges VALUES ('\(child)', '\(late)');", db)
+        ctx.liveUsage = { WorktreeProcessUsage(owners: [:], watchers: [], inaccessible: 0, loginAccounts: [], ownInspectionFailed: false) }
         let result = source.perform(selection, ctx)
         XCTAssertTrue(tools.deletes.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: parentPath))
         XCTAssertTrue(FileManager.default.fileExists(atPath: childPath))
         XCTAssertEqual(result.skippedItems, 1)
         XCTAssertEqual(result.freedBytes, 0)
+    }
+
+    func testTranscriptOpenedDuringTheFamilyRereadKeepsTheFamily() throws {
+        let parent = uuid(), child = uuid()
+        let parentPath = try write(".codex/sessions/rollout-" + parent + ".jsonl", rollout(parent, days: 60), mtimeDays: 60)
+        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 60), mtimeDays: 60)
+        try index([(parent, parentPath, 45, false), (child, childPath, 45, false)], children: [(parent, child)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(Set(selection.paths), [parentPath, childPath])
+        tools.cliIsRunning = { true }
+        tools.deletePaths = [parent: parentPath, child: childPath]
+        var opened = false
+        // A Codex worker opens the subagent transcript while Cala re-reads the family from the index.
+        tools.onIndexQuery = { opened = true }
+        let owner = WorktreeProcessUsage.Owner(pid: getpid(), name: "codex")
+        var ctx = context()
+        ctx.liveUsage = {
+            WorktreeProcessUsage(owners: opened ? [WorktreeCleanupCore.realPath(childPath): [owner]] : [:], watchers: [],
+                                 inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
+        }
+        let result = source.perform(selection, ctx)
+        XCTAssertTrue(opened)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: parentPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: childPath))
+        XCTAssertEqual(result.problems, [tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + "1"])
     }
 
     func testCodexErrorAfterRemovingEveryFileIsDeletedWithAWarning() throws {

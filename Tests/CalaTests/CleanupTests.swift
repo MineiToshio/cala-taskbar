@@ -1781,8 +1781,11 @@ final class CleanupFocusReturnTests: XCTestCase {
         XCTAssertTrue(behind.isExpired(now: 100))
         XCTAssertEqual(behind.activation(of: browser, secondsSinceUserInput: 30, now: 101), .ignore)
         var superseded = CleanupFocusReturn(calaWasActive: true)
+        superseded.expectRelaunch(browser, now: 40)
         // Another app came to the front by itself during the deletion and was left there.
         XCTAssertEqual(superseded.activation(of: "/Applications/Other.app", secondsSinceUserInput: 30, now: 50), .ignore)
+        // Not even the relaunched browser is taken back from after that.
+        XCTAssertEqual(superseded.activation(of: browser, secondsSinceUserInput: 30, now: 51), .ignore)
         superseded.resultShown(calaIsActive: true, now: 100)
         XCTAssertTrue(superseded.isExpired(now: 100))
         XCTAssertEqual(superseded.activation(of: "/Applications/Other.app", secondsSinceUserInput: 30, now: 101), .ignore)

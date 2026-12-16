@@ -183,7 +183,9 @@ struct CleanupFocusReturn {
             return .cancel
         }
         guard acceptsAnyApp || path.map(relaunched.contains) == true else {
+            // Another app took over during the deletion: no later restore, not even for a relaunched browser.
             superseded = true
+            cancelled = true
             return .ignore
         }
         restored = true

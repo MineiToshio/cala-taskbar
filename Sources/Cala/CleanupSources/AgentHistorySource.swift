@@ -236,31 +236,34 @@ struct AgentHistorySource: CleanupSource {
                     skipped += 1
                     continue
                 }
-                // Codex (the app, its app-server or CLI workers) may stay open. Each conversation is
-                // checked on its own, immediately before Codex deletes it: a transcript that any
-                // process holds open, or whose use cannot be checked, is kept.
-                if ctx.liveUsage != nil || codexIsRunning(ctx) {
-                    switch Self.use(item.paths, ctx) {
-                    case .closed: break
-                    case .open: inUse += 1; continue
-                    case .unknown: unverified += 1; continue
-                    }
-                }
                 // `codex delete` recomputes the thread's descendants from its state database and deletes the
-                // whole subtree. Re-read that same family right before the call: it must be exactly the
-                // approved one (one transcript per thread, so the same paths mean the same threads), and every
-                // member must still pass the activity, writer-lock, identity and transcript checks; the open-file
-                // check above covered exactly these files. Otherwise the whole family is kept.
-                // Accepted residual: a descendant spawned in the milliseconds between this read and Codex's own
-                // read is deleted with its family.
+                // whole subtree. Re-read that same family first: it must be exactly the approved one (one
+                // transcript per thread, so the same paths mean the same threads), and every member must still
+                // pass the activity, writer-lock, identity and transcript checks. Otherwise the whole family is kept.
                 guard let fresh = store.recheckCodex(item), filter.includes(fresh, now: ctx.now),
                       fresh.row.paths == item.paths, fresh.threadIDs.count == item.paths.count,
                       fresh.row.identities == item.identities,
                       fresh.row.operation == item.operation, fresh.row.lastUsed == item.lastUsed,
                       fresh.row.detail == item.detail, case let .commands(commands) = fresh.row.operation,
-                      commands.first == command,
-                      // Last look at writer locks and file identities, right before Codex unlinks the files.
-                      store.codexStillIdle(fresh) else {
+                      commands.first == command else {
+                    skipped += 1
+                    continue
+                }
+                // Codex (the app, its app-server or CLI workers) may stay open. After the slow family read, and
+                // immediately before the last lock/identity look and the CLI call, one fresh process snapshot
+                // covers every file of the family: a transcript that any process holds open, or whose use
+                // cannot be checked, keeps the family.
+                if ctx.liveUsage != nil || codexIsRunning(ctx) {
+                    switch Self.use(fresh.row.paths, ctx) {
+                    case .closed: break
+                    case .open: inUse += 1; continue
+                    case .unknown: unverified += 1; continue
+                    }
+                }
+                // Last look at writer locks and file identities, right before Codex unlinks the files.
+                // Accepted residual: a descendant spawned, or a transcript opened, in the milliseconds between
+                // these checks and Codex's own read is deleted with its family.
+                guard store.codexStillIdle(fresh) else {
                     skipped += 1
                     continue
                 }

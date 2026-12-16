@@ -373,4 +373,86 @@ final class FastDeletionTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: cache).isEmpty)
         XCTAssertLessThanOrEqual(duration, baseline * 1.5)
     }
+
+    private func pathless(_ fd: Int32 = 900) -> (pid_t, inout [proc_fdinfo]) -> Int? {
+        { _, fds in
+            fds[0] = proc_fdinfo(proc_fd: fd, proc_fdtype: UInt32(PROX_FDTYPE_VNODE))
+            return 1
+        }
+    }
+
+    private func describe(device: Int32, inode: UInt64) -> (pid_t, Int32, inout vnode_fdinfowithpath) -> Bool {
+        { _, _, vnode in
+            vnode = vnode_fdinfowithpath()
+            vnode.pvip.vip_vi.vi_stat.vst_dev = UInt32(bitPattern: device)
+            vnode.pvip.vip_vi.vi_stat.vst_ino = inode
+            return true
+        }
+    }
+
+    func testPathlessOpenFileNeverLetsAllCloseAnUnrelatedProcess() throws {
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let root = try f.directory("Library/Developer/Xcode/DerivedData/App/Build")
+        try Data([1]).write(to: URL(fileURLWithPath: root + "/output"))
+        // An editor elsewhere on the same volume holds a file libproc reports without a path.
+        let elsewhere = try f.directory("elsewhere")
+        let editor = try child(in: elsewhere)
+        var unrelated = stat()
+        XCTAssertEqual(lstat(elsewhere, &unrelated), 0)
+        let capture = {
+            WorktreeProcessUsage.capture(pids: [editor.processIdentifier], listDescriptors: self.pathless(),
+                                         describeDescriptor: self.describe(device: unrelated.st_dev, inode: UInt64(unrelated.st_ino) + 1_000_000))
+        }
+        let usage = try XCTUnwrap(capture())
+        XCTAssertFalse(usage.ownInspectionFailed)
+        // Uncertain use keeps the folder but names no process.
+        XCTAssertEqual(usage.users(in: root), [WorktreeProcessUsage.Owner.uncertain])
+        XCTAssertFalse(WorktreeProcessUsage.terminate(usage.users(in: root)))
+        var ctx = f.context()
+        ctx.deferChecks = true
+        ctx.scanUsage = CleanupLookup { usage }
+        ctx.liveUsage = capture
+        ctx.allowProcessTermination = true
+        let engine = CleanupEngine(sources: [XcodeSource()])
+        var found = [CleanupRow]()
+        engine.discoverAll(ctx) { found = $0 }
+        let row = try XCTUnwrap(found.first)
+        XCTAssertNil(CleanupConfirmation(offers: [row], worktrees: [], total: .init(freed: 0)).processQuitNotice)
+        let result = try XCTUnwrap(engine.perform([row], ctx).first)
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(editor.isRunning)
+        XCTAssertTrue(wtExists(root + "/output"))
+    }
+
+    func testPathlessOpenFileMatchesFolderInventoryByInodeAndNeverAcrossVolumes() throws {
+        let f = try CleanupShardFixture()
+        defer { try? f.remove() }
+        let root = try f.directory("cache")
+        let file = root + "/entry"
+        try Data([1]).write(to: URL(fileURLWithPath: file))
+        var info = stat()
+        XCTAssertEqual(lstat(file, &info), 0)
+        let id = WorktreeProcessUsage.FileID(device: info.st_dev, inode: UInt64(info.st_ino))
+        let pid = getpid()
+        let held = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [pid], listDescriptors: pathless(),
+                                                             describeDescriptor: describe(device: id.device, inode: id.inode)))
+        // Proven: the file itself, or the folder through its inode inventory.
+        XCTAssertEqual(held.users(in: file).map(\.pid), [pid])
+        XCTAssertEqual(held.users(in: root, inventory: [id]).map(\.pid), [pid])
+        // Without an inventory the folder is only uncertain; with one, a non-match is not use.
+        XCTAssertEqual(held.users(in: root), [WorktreeProcessUsage.Owner.uncertain])
+        XCTAssertTrue(held.users(in: root, inventory: [.init(device: id.device, inode: id.inode + 1)]).isEmpty)
+        // Another volume never matches.
+        let foreign = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [pid], listDescriptors: pathless(),
+                                                                describeDescriptor: describe(device: id.device &+ 7919, inode: id.inode)))
+        XCTAssertTrue(foreign.users(in: root).isEmpty)
+        XCTAssertTrue(foreign.users(in: file).isEmpty)
+        // A partial identity (device only) is uncertain on that volume, even for a file.
+        let partial = try XCTUnwrap(WorktreeProcessUsage.capture(includeSelf: true, pids: [pid], listDescriptors: pathless(),
+                                                                describeDescriptor: describe(device: id.device, inode: 0)))
+        XCTAssertEqual(partial.users(in: file), [WorktreeProcessUsage.Owner.uncertain])
+        XCTAssertEqual(partial.users(in: root, inventory: [id]), [WorktreeProcessUsage.Owner.uncertain])
+    }
+
 }

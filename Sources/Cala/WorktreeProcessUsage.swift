@@ -22,7 +22,15 @@ struct WorktreeProcessUsage {
                 && name != "launchd" && name != "Cala"
         }
 
+        /// Stands for an open file libproc could not place: it keeps an item but never names a process,
+        /// so it can never be signalled (and no set that contains it can be).
+        static let uncertain = Owner(pid: 0, name: tx("an open file Cala cannot locate", "un archivo abierto que Cala no puede ubicar"))
+        var isUncertain: Bool { pid == 0 && identity == nil }
+
         var label: String {
+            if isUncertain {
+                return tx("May be in use: an open file Cala cannot locate", "Puede estar en uso: un archivo abierto que Cala no puede ubicar")
+            }
             if isGitFSMonitor {
                 return tx("In use by Git fsmonitor (pid \(pid))", "En uso por Git fsmonitor (pid \(pid))")
             }
@@ -124,7 +132,16 @@ struct WorktreeProcessUsage {
     private let paths: [String]
     /// Open files libproc identified only by device and inode (no usable path).
     struct FileID: Hashable { let device: Int32; let inode: UInt64 }
-    private let unnamed: [FileID: Set<Owner>]
+    /// Open files known by device and inode. `located` also had a path; `unlocated` did not.
+    struct OpenFiles {
+        var located: [FileID: Set<Owner>] = [:]
+        var unlocated: [FileID: Set<Owner>] = [:]
+        /// Path-less files with only a device (or nothing usable beyond an inode) known.
+        var partialDevices = Set<Int32>()
+        var partialAnywhere = false
+        var isEmpty: Bool { located.isEmpty && unlocated.isEmpty && partialDevices.isEmpty && !partialAnywhere }
+    }
+    private let files: OpenFiles
     let watchers: [Owner]
     let inaccessible: Int
     struct Login {
@@ -200,9 +217,9 @@ struct WorktreeProcessUsage {
 
     init(owners: [String: Set<Owner>], watchers: [Owner], inaccessible: Int,
          loginAccounts: [Login], ownInspectionFailed: Bool, uninspectableUsers: [Login] = [],
-         unnamed: [FileID: Set<Owner>] = [:]) {
+         files: OpenFiles = .init()) {
         self.owners = owners
-        self.unnamed = unnamed
+        self.files = files
         paths = owners.keys.sorted()
         self.watchers = watchers
         self.inaccessible = inaccessible
@@ -292,7 +309,11 @@ struct WorktreeProcessUsage {
         users(in: path).min { $0.pid < $1.pid }
     }
 
-    func users(in path: String) -> Set<Owner> {
+    /// Processes using `path`. Proven use (a path or an exact device and inode match) names the process.
+    /// Uncertain use (a path-less open file that could be inside a folder) adds only `Owner.uncertain`,
+    /// which keeps the item and can never authorize closing anything. With a complete inode `inventory`
+    /// of a folder, path-less files are matched against it instead, and a non-match is not use.
+    func users(in path: String, inventory: Set<FileID>? = nil) -> Set<Owner> {
         let root = WorktreeCleanupCore.realPath(path)
         var found = owners[root] ?? []
         let prefix = root == "/" ? root : root + "/"
@@ -307,19 +328,30 @@ struct WorktreeProcessUsage {
             if WorktreeCleanupCore.realPath(candidate).hasPrefix(prefix), let users = owners[candidate] { found.formUnion(users) }
             lower += 1
         }
-        if !unnamed.isEmpty {
-            // A file matches by identity. Its location is unknown, so a folder counts as used
-            // whenever such a file is on the same volume.
+        if !files.isEmpty {
             var info = stat()
+            var uncertain = false
             if lstat(root, &info) == 0 {
-                let isFile = info.st_mode & S_IFMT != S_IFDIR
-                for (file, users) in unnamed where file.device == info.st_dev
-                    && (!isFile || file.inode == UInt64(info.st_ino)) {
-                    found.formUnion(users)
+                let device = info.st_dev
+                let partial = files.partialAnywhere || files.partialDevices.contains(device)
+                if info.st_mode & S_IFMT != S_IFDIR {
+                    let id = FileID(device: device, inode: UInt64(info.st_ino))
+                    found.formUnion(files.located[id] ?? [])
+                    found.formUnion(files.unlocated[id] ?? [])
+                    uncertain = partial
+                } else if let inventory {
+                    for id in inventory {
+                        found.formUnion(files.located[id] ?? [])
+                        found.formUnion(files.unlocated[id] ?? [])
+                    }
+                    uncertain = partial
+                } else {
+                    uncertain = partial || files.unlocated.keys.contains { $0.device == device }
                 }
             } else {
-                unnamed.values.forEach { found.formUnion($0) }
+                uncertain = files.partialAnywhere || !files.partialDevices.isEmpty || !files.unlocated.isEmpty
             }
+            if uncertain { found.insert(.uncertain) }
         }
         return found
     }
@@ -358,7 +390,7 @@ struct WorktreeProcessUsage {
                                 describeDescriptor: (pid_t, Int32, inout vnode_fdinfowithpath) -> Bool,
                                 isCancelled: () -> Bool) -> Self? {
         var owners: [String: Set<Owner>] = [:], watchers: [Owner] = []
-        var unnamed: [FileID: Set<Owner>] = [:]
+        var openFiles = OpenFiles()
         var inaccessible = 0
         func record(_ path: String, owner: Owner) {
             guard path.hasPrefix("/") else { return }
@@ -394,7 +426,8 @@ struct WorktreeProcessUsage {
                 if isCancelled() { return }
                 let pid = pids[index]
                 if !includeSelf && pid == ownPID { continue }
-                var paths = Set<String>(), files = Set<FileID>()
+                var paths = Set<String>(), located = Set<FileID>(), unlocated = Set<FileID>()
+                var partialDevices = Set<Int32>(), partialAnywhere = false
                 var nameBuffer = [CChar](repeating: 0, count: 256)
                 let nameSize = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
                 let name = nameSize > 0 ? String(cString: nameBuffer) : tx("process", "proceso")
@@ -420,11 +453,19 @@ struct WorktreeProcessUsage {
                         errno = 0
                         if describeDescriptor(pid, fd.proc_fd, &vnode) {
                             let path = vnodePath(&vnode.pvip)
-                            if path.hasPrefix("/") { paths.insert(path); continue }
-                            // No usable path: match the open file by device and inode instead.
                             let file = vnode.pvip.vip_vi.vi_stat
-                            if file.vst_dev != 0 || file.vst_ino != 0 {
-                                files.insert(FileID(device: Int32(bitPattern: file.vst_dev), inode: file.vst_ino))
+                            let id = FileID(device: Int32(bitPattern: file.vst_dev), inode: file.vst_ino)
+                            let complete = file.vst_dev != 0 && file.vst_ino != 0
+                            if path.hasPrefix("/") {
+                                paths.insert(path)
+                                if complete { located.insert(id) }
+                            } else if complete {
+                                // No usable path: the file is known only by device and inode.
+                                unlocated.insert(id)
+                            } else if file.vst_dev != 0 {
+                                partialDevices.insert(id.device)
+                            } else if file.vst_ino != 0 {
+                                partialAnywhere = true
                             } else {
                                 hiddenFiles = true
                             }
@@ -470,7 +511,10 @@ struct WorktreeProcessUsage {
                     // Observer names are diagnostic only. A renamed process cannot opt out.
                     if watcher { watchers.append(owner) }
                     for path in paths { record(path, owner: owner) }
-                    for file in files { unnamed[file, default: []].insert(owner) }
+                    for id in located { openFiles.located[id, default: []].insert(owner) }
+                    for id in unlocated { openFiles.unlocated[id, default: []].insert(owner) }
+                    openFiles.partialDevices.formUnion(partialDevices)
+                    if partialAnywhere { openFiles.partialAnywhere = true }
                     if failed || binary.isEmpty { inaccessible += 1 }
                     if let user = inaccessibleUID, user >= 501, user != geteuid() { uninspectableUIDs.insert(user) }
                 }
@@ -480,7 +524,7 @@ struct WorktreeProcessUsage {
         let logins = guiLogins.union(terminalLoginUIDs()).map { Login(uid: $0) }
         return Self(owners: owners, watchers: watchers, inaccessible: inaccessible,
                     loginAccounts: logins, ownInspectionFailed: ownFailed,
-                    uninspectableUsers: uninspectableUIDs.map { Login(uid: $0) }, unnamed: unnamed)
+                    uninspectableUsers: uninspectableUIDs.map { Login(uid: $0) }, files: openFiles)
     }
 
     private static func processIDs() -> [pid_t]? {
