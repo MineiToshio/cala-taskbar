@@ -1015,7 +1015,6 @@ struct CleanupResult: Identifiable {
     var freed: Int64
     var browserIssues: [BrowserCleanupIssue]
     var skipped: Int
-    var codexWasOpen = false
     var cleanupNotes: [String] = []
     var integrityWarnings: [String] = []
     var breakdown: CleanupDeletionBreakdown? = nil
@@ -1030,7 +1029,6 @@ struct CleanupResult: Identifiable {
         var lines: [String] = []
         lines += cleanupNotes
         lines += browserIssues.map(\.message).sorted()
-        if codexWasOpen { lines.append(AgentHistorySource.codexOpenNote) }
         if skipped == 1 {
             lines.append(tx("1 item could not be fully deleted.", "No se pudo eliminar 1 elemento por completo."))
         } else if skipped > 1 {
@@ -2771,11 +2769,10 @@ final class CleanupModel: ObservableObject {
             let browsers = Array(Set(executions.compactMap(\.browserIssue)))
             let skipped = executions.filter { !$0.result.done && $0.browserIssue == nil }
                 .reduce(max(0, worktreesSkipped)) {
-                    $0 + max(0, ($1.result.skippedItems ?? 1) - $1.result.codexSkippedItems)
+                    $0 + max(0, $1.result.skippedItems ?? 1)
                 }
             let notes = outcome.problems + executions.filter { !$0.result.done }.flatMap { $0.result.problems }
             let result = CleanupResult(freed: freed ?? 0, browserIssues: browsers, skipped: skipped,
-                                       codexWasOpen: executions.contains { $0.result.codexSkippedItems > 0 },
                                        cleanupNotes: notes, integrityWarnings: outcome.integrityWarnings,
                                        breakdown: run.snapshot().breakdown, measured: freed != nil)
             run.complete(.init(result: result, removedWorktrees: removed, processedOfferIDs: executions.map(\.result.rowID),

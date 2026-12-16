@@ -547,11 +547,14 @@ final class CleanupEngine {
                     return skipped(row.title + ": " + inUse)
                 }
                 let current = row.users(in: snapshot, roots: roots)
-                if !current.isEmpty {
-                    guard current.isSubset(of: row.processUsers), context.allowProcessTermination,
-                          row.processUsers.allSatisfy(\.canTerminate), row.matchesProcessRoots(roots) else {
-                        return skipped(row.title + ": " + inUse)
-                    }
+                let canClose = current.isSubset(of: row.processUsers) && context.allowProcessTermination
+                    && row.processUsers.allSatisfy(\.canTerminate) && row.matchesProcessRoots(roots)
+                // Codex conversations are checked again one by one right before each delete:
+                // an open conversation is kept there, and the others are still deleted.
+                if !current.isEmpty, !canClose, row.conversationItems == nil {
+                    return skipped(row.title + ": " + inUse)
+                }
+                if !current.isEmpty, canClose {
                     if context.browserIsRunning?() == true { return browserSkipped(.opened) }
                     if context.browserIsRunning == nil, let reason = row.appBlockReason(ctx.refreshRunningApps()) {
                         return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
