@@ -3341,18 +3341,9 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
     static let shared = CleanupWindowController()
     private var window: NSWindow?
 
-    func addMenuItems(to menu: NSMenu) {
-        menu.addItem(BlockItem(CleanupText.title.text() + "…") { self.show() })
-        menu.addItem(BlockItem(CleanupWindowText.searchProjects) {
-            self.show()
-            if let window = self.window, window.attachedSheet == nil {
-                CleanupModel.shared.addFolder(to: window)
-            }
-        })
-        menu.addItem(BlockItem(CleanupWindowText.recoverWorktree) {
-            self.show()
-            if self.window?.attachedSheet == nil { CleanupModel.shared.showRecovery = true }
-        })
+    fileprivate func searchProjects() {
+        guard let window, window.attachedSheet == nil else { return }
+        CleanupModel.shared.addFolder(to: window)
     }
 
     func show() {
@@ -3868,6 +3859,12 @@ struct CleanupView: View {
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(!model.canRescan)
             }
+            CleanupTextLink {
+                CleanupWindowController.shared.searchProjects()
+            } label: { hovering in
+                Text(CleanupWindowText.searchProjects).underline(hovering)
+            }
+            .disabled(model.working)
             if model.showsScanProgress {
                 CleanupProgressView(observation: model.scanProgress)
             }
