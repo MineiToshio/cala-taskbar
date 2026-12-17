@@ -152,8 +152,10 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
     func prepare(_ row: CleanupRow, _ ctx: CleanupContext) -> BrowserPreparation {
         guard let key = row.requiresClosedApps.first else { return .alreadyIdle }
         if let reason = blocked[key] { return .blocked(reason) }
-        if requested[key] != nil {
-            return isRunning(row, ctx) ? .blocked(.opened) : .closed
+        if let urls = requested[key] {
+            if isRunning(row, ctx) { return .blocked(.opened) }
+            noteClosed(urls)
+            return .closed
         }
         let apps = ctx.refreshRunningApps()
         guard row.appBlockReason(apps) != nil else { return .alreadyIdle }
@@ -169,9 +171,9 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
             return .blocked(.quitFailed)
         }
         requested[key] = urls
-        for url in urls { CleanupHistory.activeRun?.noteClosedApp(url.deletingPathExtension().lastPathComponent) }
         repeat {
             if row.appBlockReason(ctx.refreshRunningApps()) == nil && !controller.hasProcesses(in: urls) {
+                noteClosed(urls)   // Only now is the exit confirmed; before this it was just a quit request.
                 return .closed
             }
             if ProcessInfo.processInfo.systemUptime >= deadline {
@@ -180,6 +182,10 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
             }
             Thread.sleep(forTimeInterval: 0.1)
         } while true
+    }
+
+    private func noteClosed(_ urls: [URL]) {
+        for url in urls { CleanupHistory.activeRun?.noteClosedApp(url.deletingPathExtension().lastPathComponent) }
     }
 
     func isRunning(_ row: CleanupRow, _ ctx: CleanupContext) -> Bool {

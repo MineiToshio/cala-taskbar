@@ -34,6 +34,7 @@ final class CleanupHistory: @unchecked Sendable {
     private let queue = DispatchQueue(label: "Cala.cleanup-history", qos: .utility)
     private let stateLock = NSLock()
     private var failures = 0
+    private var lastPruned: Date?
     // Only touched on `queue`.
     private let formatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
@@ -232,7 +233,7 @@ final class CleanupHistory: @unchecked Sendable {
             guard let current = resolved else { return }
             let now = history.clock()
             history.enqueue { [history] in
-                history.write(record: [
+                history.writeItem([
                     "type": "item", "run": self.id, "ts": now,
                     "id": current.info.id, "title": current.info.title, "source": current.info.source,
                     "kind": current.info.kind, "paths": current.info.paths,
@@ -240,11 +241,9 @@ final class CleanupHistory: @unchecked Sendable {
                     "result": result, "reason": reason,
                     "elapsedSeconds": max(0, now.timeIntervalSince(current.started)),
                     "closedProcesses": current.processes.isEmpty ? nil
-                        : current.processes.sorted { $0.key < $1.key }.map { ["pid": Int($0.key), "name": $0.value] as [String: Any] },
+                        : current.processes.sorted { $0.key < $1.key }.prefix(100).map { ["pid": Int($0.key), "name": $0.value] as [String: Any] },
                     "closedApps": current.apps.isEmpty ? nil : current.apps,
-                    "conversations": current.conversations.isEmpty ? nil
-                        : current.conversations.map { history.conversationRecord($0) },
-                ])
+                ], conversations: current.conversations)
             }
         }
 
@@ -260,18 +259,17 @@ final class CleanupHistory: @unchecked Sendable {
             guard shouldWrite else { return }
             let now = history.clock()
             history.enqueue { [history] in
-                history.write(record: [
+                history.writeItem([
                     "type": "item", "run": self.id, "ts": now,
                     "id": info.id, "title": info.title, "source": info.source, "kind": info.kind,
                     "paths": info.paths, "estimatedBytes": info.estimatedBytes, "freedBytes": 0,
                     "result": "skipped", "reason": reason,
-                    "conversations": info.conversations.isEmpty ? nil : info.conversations.map {
-                        var conversation = $0
-                        conversation.result = "skipped"
-                        conversation.reason = reason
-                        return history.conversationRecord(conversation)
-                    },
-                ])
+                ], conversations: info.conversations.map {
+                    var conversation = $0
+                    conversation.result = "skipped"
+                    conversation.reason = reason
+                    return conversation
+                })
             }
         }
 
@@ -316,10 +314,14 @@ final class CleanupHistory: @unchecked Sendable {
         if let id = conversation.codexDeleteID {
             codex = ["id": id, "exitCode": conversation.codexExitCode.map { Int($0) }, "note": conversation.codexNote]
         }
-        return ["id": conversation.id, "source": conversation.source, "paths": conversation.paths,
+        let paths = Array(conversation.paths.prefix(Self.maxListEntries))
+        let threads = conversation.threadIDs.map { Array($0.prefix(Self.maxListEntries)) }
+        return ["id": conversation.id, "source": conversation.source, "paths": paths,
+                "pathsOmitted": conversation.paths.count > paths.count ? conversation.paths.count - paths.count : nil,
                 "lastActivity": conversation.lastActivity, "bytes": conversation.bytes,
-                "freedBytes": conversation.freedBytes, "result": conversation.result, "reason": conversation.reason,
-                "threadIds": conversation.threadIDs, "codexDelete": codex]
+                "freedBytes": conversation.freedBytes, "result": conversation.result,
+                "reason": conversation.reason.map(Self.bounded),
+                "threadIds": threads, "codexDelete": codex]
     }
 
     /// Turns a record into one JSON line. Dates become ISO 8601 text, nils are dropped.
@@ -349,63 +351,203 @@ final class CleanupHistory: @unchecked Sendable {
         return data
     }
 
-    private func write(record: [String: Any?], sync: Bool = false) {
-        guard let data = line(record) else { return noteFailure() }
-        do {
-            try append(data, sync: sync)
-        } catch {
-            noteFailure()
+    static let maxLineBytes = 256 * 1024
+    static let maxListEntries = 50
+    private static let maxTextBytes = 4096
+
+    private static func bounded(_ text: String) -> String {
+        text.utf8.count <= maxTextBytes ? text : String(text.prefix(maxTextBytes)) + "…"
+    }
+
+    /// Writes an item record. A conversation row with many conversations is split into several lines (`chunk`
+    /// of `chunks`, each repeating the item fields) so that no line passes `maxLineBytes` and nothing is dropped.
+    private func writeItem(_ base: [String: Any?], conversations: [Conversation]) {
+        var base = base
+        if let paths = base["paths"] as? [String], paths.count > Self.maxListEntries * 10 {
+            base["paths"] = Array(paths.prefix(Self.maxListEntries * 10))
+            base["pathsOmitted"] = paths.count - Self.maxListEntries * 10
         }
+        base["reason"] = (base["reason"] as? String).map(Self.bounded)
+        guard !conversations.isEmpty else { return write(record: base) }
+        let overhead = (line(base)?.count ?? 1024) + 64
+        var chunks: [[[String: Any?]]] = [[]]
+        var size = overhead
+        for conversation in conversations {
+            let record = conversationRecord(conversation)
+            let cost = (line(["c": record])?.count ?? 2048) + 1
+            if size + cost > Self.maxLineBytes, !chunks[chunks.count - 1].isEmpty {
+                chunks.append([])
+                size = overhead
+            }
+            chunks[chunks.count - 1].append(record)
+            size += cost
+        }
+        for (index, chunk) in chunks.enumerated() {
+            var record = base
+            record["conversations"] = chunk
+            if chunks.count > 1 { record["chunk"] = index + 1; record["chunks"] = chunks.count }
+            write(record: record)
+        }
+    }
+
+    private func write(record: [String: Any?], sync: Bool = false) {
+        guard var data = line(record) else { return noteFailure() }
+        if data.count > Self.maxLineBytes {
+            // Nothing legitimate gets here; keep the line small rather than refuse to log the outcome.
+            let minimal: [String: Any?] = ["type": record["type"] ?? nil, "run": record["run"] ?? nil, "ts": record["ts"] ?? nil,
+                                           "id": record["id"] ?? nil, "result": record["result"] ?? nil, "truncated": true]
+            guard let small = line(minimal) else { return noteFailure() }
+            data = small
+        }
+        if !append(data, sync: sync) { noteFailure() }
     }
 
     private func noteFailure() { stateLock.withLock { failures += 1 } }
 
-    private func append(_ data: Data, sync: Bool) throws {
-        let manager = FileManager.default
-        if !manager.fileExists(atPath: directory.path) {
-            try manager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                        attributes: [.posixPermissions: 0o700])
-        }
-        let size = (try? manager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
-        if size > 0, size + data.count > maxBytes { rotate() }
-        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(descriptor) }
+    // MARK: Safe file access
+    // The history lives where the owner (and nobody else) can write, so every step refuses to follow links,
+    // to touch anything that is not a regular file of this user, and never blocks on a FIFO.
+
+    private func isOwnedRegular(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFREG && info.st_uid == getuid()
+    }
+
+    /// The folder must be a real directory of this user closed to everyone else (it is created that way).
+    private func prepareDirectory() -> Bool {
         var info = stat()
-        if fstat(descriptor, &info) == 0, info.st_mode & 0o077 != 0 { fchmod(descriptor, 0o600) }
-        try data.withUnsafeBytes { buffer in
+        if lstat(directory.path, &info) != 0 {
+            guard errno == ENOENT else { return false }
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+            } catch { return false }
+            guard lstat(directory.path, &info) == 0 else { return false }
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return false }
+        if info.st_mode & 0o077 != 0, chmod(directory.path, 0o700) != 0 { return false }
+        return true
+    }
+
+    private struct Opened {
+        let descriptor: Int32
+        let size: Int
+    }
+
+    /// Opens the history file for appending. Nil when it is a link, a FIFO, someone else's, or unwritable.
+    private func openActive() -> Opened? {
+        let descriptor = open(url.path, O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return nil }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, isOwnedRegular(info),
+              info.st_mode & 0o777 == 0o600 || fchmod(descriptor, 0o600) == 0 else {
+            close(descriptor)
+            return nil
+        }
+        return Opened(descriptor: descriptor, size: Int(info.st_size))
+    }
+
+    /// False when the record could not be written (including "rotation was needed but failed").
+    private func append(_ record: Data, sync: Bool) -> Bool {
+        guard prepareDirectory(), var file = openActive() else { return false }
+        defer { close(file.descriptor) }
+        var data = record
+        if file.size > 0 {
+            if file.size + data.count > maxBytes {
+                close(file.descriptor)
+                guard rotate(), let reopened = openActive() else {
+                    // Reopen failed: keep `defer` from closing a stale descriptor.
+                    file = Opened(descriptor: -1, size: 0)
+                    return false
+                }
+                file = reopened
+            } else {
+                // A crash can leave a half line: start a fresh one so the next record stays parseable.
+                var last: UInt8 = 0x0A
+                if pread(file.descriptor, &last, 1, off_t(file.size - 1)) == 1, last != 0x0A { data.insert(0x0A, at: 0) }
+            }
+        }
+        guard writeAll(file.descriptor, data) else { return false }
+        if sync { fsync(file.descriptor) }
+        return true
+    }
+
+    private func writeAll(_ descriptor: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count {
                 let written = Darwin.write(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
                 if written < 0 {
                     if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    return false
                 }
                 offset += written
             }
+            return true
         }
-        if sync { fsync(descriptor) }
     }
 
-    /// The previous file is replaced: at most one earlier generation is kept.
-    private func rotate() {
-        let manager = FileManager.default
-        try? manager.removeItem(at: previousURL)
-        do { try manager.moveItem(at: url, to: previousURL) } catch { noteFailure() }
+    /// Moves the active file over the previous one. Only a regular file (or nothing) may be at the previous name;
+    /// a directory or link there stops the rotation, and the caller then does not write.
+    private func rotate() -> Bool {
+        var info = stat()
+        if lstat(previousURL.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFREG else { return false }
+        } else if errno != ENOENT { return false }
+        guard lstat(url.path, &info) == 0, isOwnedRegular(info) else { return false }
+        return rename(url.path, previousURL.path) == 0
     }
 
-    /// Drops records older than the retention window and rotates an oversized file. Once per run.
+    private enum Contents { case absent, unsafe, data(Data) }
+
+    private func readRegular(_ file: URL) -> Contents {
+        let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if descriptor < 0 { return errno == ENOENT ? .absent : .unsafe }
+        defer { close(descriptor) }
+        var info = stat()
+        // A file far past the cap is not ours to parse: leave it to the rotation.
+        guard fstat(descriptor, &info) == 0, isOwnedRegular(info), info.st_size <= off_t(maxBytes * 2) else { return .unsafe }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = read(descriptor, &buffer, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                return .unsafe
+            }
+            if count == 0 { break }
+            data.append(buffer, count: count)
+        }
+        return .data(data)
+    }
+
+    /// Prunes when the cleanup window opens, at most once a day (a run always prunes at its start).
+    func pruneIfDue() {
+        let now = clock()
+        let due = stateLock.withLock { () -> Bool in
+            guard lastPruned.map({ now.timeIntervalSince($0) >= 86_400 || now < $0 }) ?? true else { return false }
+            lastPruned = now
+            return true
+        }
+        if due { enqueue { [self] in prune(now: now) } }
+    }
+
+    /// Drops records older than the retention window and rotates an oversized file.
     private func prune(now: Date) {
+        stateLock.withLock { lastPruned = now }
+        guard prepareDirectory() else { return noteFailure() }
         let cutoff = now.addingTimeInterval(-retention)
         for file in [previousURL, url] { dropOldRecords(in: file, before: cutoff) }
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
-        if size > maxBytes { rotate() }
+        var info = stat()
+        if lstat(url.path, &info) == 0, isOwnedRegular(info), info.st_size > off_t(maxBytes), !rotate() { noteFailure() }
     }
 
     private func dropOldRecords(in file: URL, before cutoff: Date) {
-        let manager = FileManager.default
-        guard manager.fileExists(atPath: file.path) else { return }
-        guard let data = try? Data(contentsOf: file) else { return noteFailure() }
+        let data: Data
+        switch readRegular(file) {
+        case .absent: return
+        case .unsafe: return noteFailure()
+        case let .data(contents): data = contents
+        }
         var kept = Data()
         var dropped = false
         for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
@@ -419,19 +561,19 @@ final class CleanupHistory: @unchecked Sendable {
         }
         guard dropped else { return }
         if kept.isEmpty {
-            try? manager.removeItem(at: file)
+            if unlink(file.path) != 0, errno != ENOENT { noteFailure() }
             return
         }
-        let temporary = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).tmp")
-        do {
-            try? manager.removeItem(at: temporary)
-            guard manager.createFile(atPath: temporary.path, contents: kept, attributes: [.posixPermissions: 0o600]) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            _ = try manager.replaceItemAt(file, withItemAt: temporary)
-        } catch {
-            try? manager.removeItem(at: temporary)
-            noteFailure()
+        // Exclusive, private temporary file in the same folder, then an atomic rename over the original.
+        let temporary = directory.appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString).tmp")
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return noteFailure() }
+        let written = writeAll(descriptor, kept)
+        if written { fsync(descriptor) }
+        close(descriptor)
+        guard written, rename(temporary.path, file.path) == 0 else {
+            unlink(temporary.path)
+            return noteFailure()
         }
     }
 }

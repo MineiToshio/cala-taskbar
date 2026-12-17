@@ -29,12 +29,16 @@ enum AppPaths {
         return new
     }()
 
-    /// True while XCTest is running this code.
+    /// True only inside a test process: XCTest is loaded and the process is a test runner (or hosts a `.xctest`
+    /// bundle). An environment variable alone never counts, so the installed app cannot be tricked into it.
     static let isRunningTests: Bool = {
+        guard NSClassFromString("XCTestCase") != nil else { return false }
         let info = ProcessInfo.processInfo
-        return info.environment["XCTestConfigurationFilePath"] != nil
-            || info.environment["XCTestBundlePath"] != nil
-            || NSClassFromString("XCTestCase") != nil
+        let runners: Set<String> = ["xctest", "swiftpm-testing-helper"]
+        return runners.contains(info.processName)
+            || Bundle.main.bundlePath.hasSuffix(".xctest")
+            || info.arguments.contains { $0.hasSuffix(".xctest") }
+            || Bundle.allBundles.contains { $0.bundlePath.hasSuffix(".xctest") }
     }()
 
     private static let logDirectoryLock = NSLock()

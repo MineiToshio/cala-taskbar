@@ -35,20 +35,23 @@ struct DiskInfo: Equatable {
 }
 
 /// Shares one free-space reading between every caller. A reading is reused for 30 s (5 s while a cleanup is
-/// deleting, so the numbers follow the deletion), simultaneous requests wait for the same reading, and
-/// `fresh()` forces one when the owner needs the real figure now (the cleanup window opens or a cleanup ends).
-/// Never call it from a SwiftUI body: read the value a model already holds.
+/// deleting, so the numbers follow the deletion). The system is asked outside the lock, so marking a deletion
+/// or invalidating never waits for a measurement; a caller that arrives while one is running gets the previous
+/// value instead of starting a second query. `fresh()` (background threads) waits for a reading taken after the
+/// call, for when the owner needs the real figure now. Never call it from a SwiftUI body.
 final class DiskSpaceCache: @unchecked Sendable {
     static let idleAge: TimeInterval = 30
     static let activeAge: TimeInterval = 5
     static let shared = DiskSpaceCache()
 
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private let clock: () -> Date
     private let reader: () -> DiskInfo?
     private var cached: (info: DiskInfo?, readAt: Date)?
     private var deleting = false
     private var readCount = 0
+    private var measuring = false
+    private var generation = 0
 
     init(clock: @escaping () -> Date = Date.init, reader: @escaping () -> DiskInfo? = DiskInfo.measure) {
         self.clock = clock
@@ -56,46 +59,76 @@ final class DiskSpaceCache: @unchecked Sendable {
     }
 
     /// How many times the system was asked (diagnostics and tests).
-    var reads: Int { lock.withLock { readCount } }
+    var reads: Int { condition.withLock { readCount } }
 
     /// True while a cleanup deletes: readings are then allowed to be 5 s old instead of 30 s.
     var deletionInProgress: Bool {
-        get { lock.withLock { deleting } }
-        set { lock.withLock { deleting = newValue } }
+        get { condition.withLock { deleting } }
+        set { condition.withLock { deleting = newValue } }
     }
 
-    /// The last reading if it is young enough, otherwise a new one. `maxAge` overrides the default.
+    /// The last reading if it is young enough, otherwise a new one. While another caller is measuring, the
+    /// previous (possibly older, possibly nil) value is returned at once. `maxAge` overrides the default.
     func current(maxAge: TimeInterval? = nil) -> DiskInfo? {
-        lock.withLock {
-            let limit = maxAge ?? (deleting ? Self.activeAge : Self.idleAge)
-            let now = clock()
-            if let cached {
-                // A failed reading is retried sooner than a good one, but never in a tight loop.
-                let allowed = cached.info == nil ? min(limit, Self.activeAge) : limit
-                if now.timeIntervalSince(cached.readAt) < allowed, now >= cached.readAt { return cached.info }
+        condition.lock()
+        let now = clock()
+        let limit = maxAge ?? (deleting ? Self.activeAge : Self.idleAge)
+        if let cached {
+            // A failed reading is retried sooner than a good one, but never in a tight loop.
+            let allowed = cached.info == nil ? min(limit, Self.activeAge) : limit
+            if now.timeIntervalSince(cached.readAt) < allowed, now >= cached.readAt {
+                condition.unlock()
+                return cached.info
             }
-            return readLocked(at: now)
         }
+        if measuring {
+            let stale = cached?.info
+            condition.unlock()
+            return stale
+        }
+        measuring = true
+        let epoch = generation
+        condition.unlock()
+        return measure(startedAt: now, epoch: epoch)
     }
 
-    /// A reading taken after this call began. A reading already in flight or finished since then is shared.
+    /// A reading that started after this call. Waits for one in flight, then measures if that one is too old.
     func fresh() -> DiskInfo? {
         let requested = clock()
-        return lock.withLock {
-            if let cached, cached.readAt >= requested { return cached.info }
-            return readLocked(at: clock())
+        condition.lock()
+        while true {
+            if let cached, cached.readAt >= requested {
+                condition.unlock()
+                return cached.info
+            }
+            if measuring {
+                condition.wait()
+                continue
+            }
+            measuring = true
+            let epoch = generation
+            condition.unlock()
+            return measure(startedAt: clock(), epoch: epoch)
         }
     }
 
     /// The next `current()` reads again (the free space just changed, for example after a cleanup).
     func invalidate() {
-        lock.withLock { cached = nil }
+        condition.withLock {
+            cached = nil
+            generation += 1
+        }
     }
 
-    private func readLocked(at time: Date) -> DiskInfo? {
-        readCount += 1
+    private func measure(startedAt: Date, epoch: Int) -> DiskInfo? {
         let info = reader()
-        cached = (info, time)
+        condition.lock()
+        readCount += 1
+        // A reading that began before an `invalidate()` may predate the change it was invalidated for.
+        if epoch == generation { cached = (info, startedAt) }
+        measuring = false
+        condition.broadcast()
+        condition.unlock()
         return info
     }
 }

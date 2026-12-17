@@ -292,6 +292,148 @@ final class CleanupHistoryTests: XCTestCase {
         XCTAssertNil(try records(history.url).last?["measuredFreedBytes"])
     }
 
+    // MARK: Hostile or damaged locations
+
+    private func makeDirectory(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+
+    /// Runs a whole history run on a worker thread and fails the test if it does not finish (FIFO safety).
+    private func finishesWithin(_ seconds: TimeInterval, _ work: @escaping () -> Void) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { work(); done.signal() }
+        return done.wait(timeout: .now() + seconds) == .success
+    }
+
+    func testASymlinkedFolderWritesNothingOutside() throws {
+        let outside = directory.deletingLastPathComponent().appendingPathComponent("outside-" + UUID().uuidString)
+        try makeDirectory(outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: outside)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = history()
+        _ = finishedRun(history)
+        history.flush()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), [])
+        XCTAssertGreaterThan(history.failureCount, 0)
+    }
+
+    func testASymlinkedFileIsNeverFollowed() throws {
+        try makeDirectory(directory)
+        let target = directory.deletingLastPathComponent().appendingPathComponent("target-" + UUID().uuidString)
+        FileManager.default.createFile(atPath: target.path, contents: Data("keep\n".utf8))
+        defer { try? FileManager.default.removeItem(at: target) }
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent(CleanupHistory.fileName),
+                                                   withDestinationURL: target)
+        let history = history()
+        _ = finishedRun(history)
+        history.flush()
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "keep\n")
+        XCTAssertGreaterThan(history.failureCount, 0)
+    }
+
+    func testAFolderOpenToOthersIsClosedToThemBeforeWriting() throws {
+        try makeDirectory(directory)
+        chmod(directory.path, 0o755)
+        let history = history()
+        _ = finishedRun(history)
+        history.flush()
+        var st = stat()
+        XCTAssertEqual(lstat(directory.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o700)
+        XCTAssertEqual(history.failureCount, 0)
+    }
+
+    func testAFifoAtTheHistoryNamesNeverBlocksOrIsWritten() throws {
+        try makeDirectory(directory)
+        for name in [CleanupHistory.fileName, CleanupHistory.previousFileName] {
+            XCTAssertEqual(mkfifo(directory.appendingPathComponent(name).path, 0o600), 0)
+        }
+        let history = history()
+        XCTAssertTrue(finishesWithin(5) {
+            _ = self.finishedRun(history)
+            history.flush()
+        }, "a FIFO must not block the history")
+        XCTAssertGreaterThan(history.failureCount, 0)
+        var st = stat()
+        XCTAssertEqual(lstat(history.url.path, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFIFO)
+    }
+
+    func testADirectoryAtThePreviousNameIsNotDeletedAndTheCapHolds() throws {
+        try makeDirectory(directory)
+        let blocker = directory.appendingPathComponent(CleanupHistory.previousFileName)
+        try makeDirectory(blocker)
+        FileManager.default.createFile(atPath: blocker.appendingPathComponent("precious").path, contents: Data("x".utf8))
+        let history = history(maxBytes: 1200)
+        for _ in 0..<8 {
+            _ = finishedRun(history)
+            history.flush()
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blocker.appendingPathComponent("precious").path))
+        let size = (try FileManager.default.attributesOfItem(atPath: history.url.path)[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertLessThanOrEqual(size, 1200, "when rotation fails nothing more is written")
+        XCTAssertGreaterThan(size, 0)
+        XCTAssertGreaterThan(history.failureCount, 0)
+    }
+
+    func testAHalfWrittenLastLineDoesNotSwallowTheNextRecord() throws {
+        try makeDirectory(directory)
+        FileManager.default.createFile(atPath: directory.appendingPathComponent(CleanupHistory.fileName).path,
+                                       contents: Data("{\"ts\":\"2026".utf8), attributes: [.posixPermissions: 0o600])
+        let history = history()
+        let run = finishedRun(history)
+        history.flush()
+        let lines = try String(contentsOf: history.url, encoding: .utf8).split(separator: "\n")
+        let parsed = lines.compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        XCTAssertEqual(parsed.filter { $0["run"] as? String == run.id }.count, 3)
+    }
+
+    func testAHugeConversationRowIsSplitIntoBoundedLinesWithoutLosingAny() throws {
+        let history = history()
+        let run = history.beginRun(info())
+        let conversations = (0..<3000).map { index in
+            CleanupHistory.Conversation(id: "conversation-\(index)", source: "claude",
+                                        paths: (0..<3).map { "/Users/x/.claude/projects/some-project-name/\(index)-\($0)-" + String(repeating: "p", count: 80) },
+                                        lastActivity: now, bytes: 10)
+        }
+        run.beginItem(.init(id: "agentHistory:claude:all", title: "Claude Code", source: "agentHistory", conversations: conversations))
+        for conversation in conversations.prefix(2) {
+            var done = conversation
+            done.result = "deleted"
+            run.noteConversation(done)
+        }
+        // One conversation with an enormous list of files is bounded too.
+        var many = CleanupHistory.Conversation(id: "many-files", source: "claude",
+                                               paths: (0..<5000).map { "/p/\($0)" })
+        many.result = "deleted"
+        run.noteConversation(many)
+        run.finishItem(result: "partial", freedBytes: 20, reason: "Kept because it changed.")
+        run.beginItem(.init(id: "long", title: "long reason"))
+        run.finishItem(result: "kept", freedBytes: 0, reason: String(repeating: "r", count: 20_000))
+        run.end(measuredFreedBytes: nil, canceled: false)
+        history.flush()
+
+        let text = try String(contentsOf: history.url, encoding: .utf8)
+        let lines = text.split(separator: "\n")
+        XCTAssertTrue(lines.allSatisfy { $0.utf8.count <= CleanupHistory.maxLineBytes })
+        let allItems = try lines.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+            .filter { $0["type"] as? String == "item" }
+        let long = try XCTUnwrap(allItems.first { $0["id"] as? String == "long" })
+        XCTAssertLessThan((long["reason"] as? String)?.utf8.count ?? 0, 5000)
+        let items = allItems.filter { $0["id"] as? String != "long" }
+        XCTAssertGreaterThan(items.count, 1)
+        let total = items.first?["chunks"] as? Int
+        XCTAssertEqual(total, items.count)
+        XCTAssertEqual(items.compactMap { $0["chunk"] as? Int }, Array(1...items.count))
+        let ids = items.flatMap { ($0["conversations"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String } }
+        XCTAssertEqual(ids.count, 3001)
+        XCTAssertEqual(Set(ids).count, 3001, "every conversation appears exactly once")
+        let big = items.flatMap { $0["conversations"] as? [[String: Any]] ?? [] }.first { $0["id"] as? String == "many-files" }
+        XCTAssertEqual((big?["paths"] as? [String])?.count, CleanupHistory.maxListEntries)
+        XCTAssertEqual(big?["pathsOmitted"] as? Int, 5000 - CleanupHistory.maxListEntries)
+    }
+
     func testTestsNeverUseTheRealLogFolder() {
         XCTAssertTrue(AppPaths.isRunningTests)
         XCTAssertNotEqual(AppPaths.logDirectory.standardizedFileURL, AppPaths.supportDirectory.standardizedFileURL)
@@ -378,6 +520,31 @@ final class DiskSpaceCacheTests: XCTestCase {
         now = now.addingTimeInterval(0.5)
         XCTAssertEqual(cache.fresh()?.available, 5)
         XCTAssertEqual(calls, 5)
+    }
+
+    func testASlowMeasurementNeverHoldsUpMarkingOrInvalidating() {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let cache = DiskSpaceCache(clock: { self.now }, reader: {
+            started.signal()
+            _ = release.wait(timeout: .now() + 10)
+            return DiskInfo(total: 100, available: 50, purgeable: 0)
+        })
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { _ = cache.fresh(); finished.signal() }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+
+        // The measurement is in flight right now: none of these may wait for it.
+        let begin = Date()
+        cache.deletionInProgress = true
+        cache.invalidate()
+        let stale = cache.current()
+        cache.deletionInProgress = false
+        XCTAssertLessThan(Date().timeIntervalSince(begin), 0.5)
+        XCTAssertNil(stale, "a second caller gets the previous value (none yet) instead of querying again")
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(cache.reads, 1)
     }
 
     func testAFailedReadingIsRetriedSoonerThanAGoodOne() {

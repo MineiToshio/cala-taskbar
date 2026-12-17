@@ -2697,6 +2697,11 @@ final class CleanupModel: ObservableObject {
             self.applyRemoval(snapshot, completion: completion)
             DiskSpaceCache.shared.deletionInProgress = false
             DiskSpaceCache.shared.invalidate()
+            // Show the new free space now, without waiting for the rescan below.
+            DispatchQueue.global(qos: .utility).async {
+                let disk = DiskSpaceCache.shared.fresh()
+                DispatchQueue.main.async { if disk != nil { self.disk = disk } }
+            }
             self.result = completion.result
             self.working = false
             if finished == nil {
@@ -3363,6 +3368,7 @@ final class CleanupWindowController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
+        CleanupHistory.shared.pruneIfDue()
         if model.beginWindowSession() {
             model.scan(.reopen)
             model.pruneBackups(support: WorktreeRemoval.trashLogURL.deletingLastPathComponent())
