@@ -911,21 +911,42 @@ struct UsagePane: View {
     let maxHeight: CGFloat
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let providers = model.usage.filter(\.showsUsageRow)
-            let resetCount = providers.filter(\.available).map { $0.resets.inventory?.count(at: context.date) ?? 0 }
+            let providers = model.usage.filter(\.available)
+            let resetCount = providers.map { $0.resets.inventory?.count(at: context.date) ?? 0 }
                 .reduce(0) { total, count in
                     let (sum, overflow) = total.addingReportingOverflow(count)
                     return overflow ? Int.max : sum
                 }
             let content = VStack(alignment: .leading, spacing: 12) {
-                Text(tx("AI plan usage", "Uso de planes de IA")).font(.system(size: 17, weight: .semibold))
+                HStack {
+                    Text(tx("AI plan usage", "Uso de planes de IA")).font(.system(size: 17, weight: .semibold))
+                        .layoutPriority(1)
+                    Spacer(minLength: 8)
+                    let settingsTitle = tx("Settings", "Configuración")
+                    Button {
+                        NotificationCenter.default.post(name: .flyoutHide, object: nil)
+                        SettingsWindowController.shared.show(detail: .usage)
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plainPointer)
+                    .help(settingsTitle)
+                    .accessibilityLabel(settingsTitle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Picker(tx("AI plan usage", "Uso de planes de IA"), selection: $tab) {
                     Text(tx("Usage", "Uso")).tag(Tab.usage)
                     Text(tx("Resets \(resetCount)", "Restablecimientos \(resetCount)")).monospacedDigit().tag(Tab.resets)
                 }
                 .pickerStyle(.segmented).labelsHidden().controlSize(.small)
-                if tab == .resets {
-                    UsageResetsPane(providers: model.usage, now: context.date)
+                if providers.isEmpty {
+                    Text(tx("No usage data available", "No hay datos de uso disponibles"))
+                        .font(.system(size: 12)).flyoutSecondary()
+                } else if tab == .resets {
+                    UsageResetsPane(providers: providers, now: context.date)
                 } else {
                     Text(tx("Remaining allowance", "Cupo restante")).font(.system(size: 12)).flyoutSecondary()
                     ForEach(providers) { state in provider(state, now: context.date) }
@@ -966,20 +987,20 @@ struct UsagePane: View {
         return tx("Resets ", "Se reinicia ") + formatter.string(from: reset) + tx(" · in ", " · en ") + relative
     }
     private func provider(_ state: UsageState, now: Date) -> some View {
-        let retry = state.available ? (UsagePaceProjection.wholeSeconds(ceil(state.cooldownUntil?.timeIntervalSince(now) ?? 0)) ?? 0) : 0
+        let retry = UsagePaceProjection.wholeSeconds(ceil(state.cooldownUntil?.timeIntervalSince(now) ?? 0)) ?? 0
         let brand = Color.primary
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 ProviderMark(provider: state.provider, colored: false).frame(width: 20, height: 20)
                 Text(state.provider.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(brand)
                 Spacer()
-                if state.available, let plan = state.reading?.plan ?? state.plan {
+                if let plan = state.reading?.plan ?? state.plan {
                     Text(usagePlanTitle(plan)).font(.system(size: 10, weight: .semibold)).foregroundStyle(brand).lineLimit(1).help(plan)
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(Capsule().fill(Color.primary.opacity(0.08)))
                 }
             }
-            ForEach(state.available ? state.orderedWindows : []) { window in
+            ForEach(state.orderedWindows) { window in
                 let used = window.effectiveUsed(now)
                 let remaining = Int((100 - used).rounded())
                 let color = FlyoutStyle.quota(remaining, dark: scheme == .dark)
@@ -1020,7 +1041,7 @@ struct UsagePane: View {
                 )
                 .accessibilityHint(forecastLine?.help ?? "")
             }
-            if let error = state.usageDisplayError {
+            if let error = state.error {
                 Label(error, systemImage: "exclamationmark.circle").font(.system(size: 11)).flyoutSecondary()
                     .fixedSize(horizontal: false, vertical: true)
             } else if state.reading?.windows.isEmpty ?? true {
@@ -1028,9 +1049,7 @@ struct UsagePane: View {
             }
             Divider()
             HStack(spacing: 6) {
-                if state.available {
-                    Text(age(state.reading?.date, now: now)).font(.system(size: 10.5)).flyoutSecondary()
-                }
+                Text(age(state.reading?.date, now: now)).font(.system(size: 10.5)).flyoutSecondary()
                 Spacer(minLength: 0)
                 Button {
                     UsageService.shared.refresh(state.provider, force: true)

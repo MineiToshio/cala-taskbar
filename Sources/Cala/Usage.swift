@@ -20,10 +20,6 @@ struct UsageState: Identifiable {
     var cooldownUntil: Date?
     var resets = UsageResetState()
     var available: Bool { enabled && signedIn }
-    var showsUsageRow: Bool {
-        available || (provider == .claude && enabled && didDetectSession)
-    }
-    var usageDisplayError: String? { available ? error : detection }
 
     mutating func setClaudeSession(signedIn: Bool, plan: String?, detection: String) {
         if self.signedIn != signedIn || !signedIn { error = nil }
@@ -31,10 +27,12 @@ struct UsageState: Identifiable {
         self.plan = plan
         self.detection = detection
         didDetectSession = true
-        if !signedIn {
-            reading = nil
-            windowObservations.removeAll()
-        }
+        if !signedIn { clearReading() }
+    }
+
+    mutating func clearReading() {
+        reading = nil
+        windowObservations.removeAll()
     }
 
     func allowsProviderRequests(at now: Date) -> Bool {
@@ -310,11 +308,14 @@ final class UsageService: ObservableObject {
     private var failures: [UsageProvider: Int] = [:]
     private var errorCounts: [UsageProvider: Int] = [:]
     private var retryNotBefore: [UsageProvider: Date] = [:]
-    private var blockedClaudeStamp: CredentialStamp?
+    private var blockedClaudeFingerprint: String?
     private var knownClaudeStamp: CredentialStamp?
+    private var knownCodexCredential: String?
+    private var rejectedCodexCredential: String?
+    private var settingsEnvironment: [String: String]?
     private var lastCredentialCheck = Date.distantPast
     private var claudeLocalSince = Date.distantPast
-    private static let claudeCredentialCheckInterval: TimeInterval = 15
+    static let credentialCheckInterval: TimeInterval = 15
     private var lastAttempt: [UsageProvider: Date] = [:]
     private var consumedResets = Set<String>()
     private var visible = false
@@ -499,6 +500,53 @@ final class UsageService: ObservableObject {
             self.detect(force: true); self.publish()
         }
     }
+
+    // Settings can check local logins even when the tray's usage service is paused.
+    func pausedProviderDetection(config: Config) async -> [UsageProvider: String] {
+        let cancel = ModuleCancellation()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                enqueuePausedProviderDetection(config: config, cancel: cancel, continuation: continuation)
+            }
+        } onCancel: {
+            cancel.cancel()
+        }
+    }
+
+    private func enqueuePausedProviderDetection(config: Config, cancel: ModuleCancellation,
+                                                continuation: CheckedContinuation<[UsageProvider: String], Never>) {
+        queue.async { continuation.resume(returning: self.pausedProviderDetection(config: config, cancel: cancel)) }
+    }
+
+    private func pausedProviderDetection(config: Config, cancel: ModuleCancellation) -> [UsageProvider: String] {
+        let running = run?.isCancelled == false
+        let checkClaude = !running || !config.usageEnabled || !config.usageClaudeEnabled
+        let checkCodex = !running || !config.usageEnabled || !config.usageCodexEnabled
+        guard !cancel.isCancelled, checkClaude || checkCodex else { return [:] }
+        if !shellLoaded && settingsEnvironment == nil {
+            let environment = Self.loginEnvironment(cancel: cancel)
+            guard !cancel.isCancelled else { return [:] }
+            settingsEnvironment = environment
+        }
+        let environment = shellLoaded ? self.environment : settingsEnvironment ?? [:]
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var detection: [UsageProvider: String] = [:]
+        if checkClaude {
+            let directory = folder(config.usageClaudeConfigDir, "CLAUDE_CONFIG_DIR", home + "/.claude", environment: environment)
+            let services = Self.claudeServices(config: config, directory: directory, home: home, environment: environment)
+            let credential = Self.readClaudeCredential(directory: directory, services: services, cancel: cancel)
+            let connected = credential.map { !$0.expired && (directory != claudeDir || $0.stamp.fingerprint != blockedClaudeFingerprint) } ?? false
+            detection[.claude] = Self.connectionMessage(for: .claude, connected: connected)
+        }
+        if checkCodex {
+            let directory = folder(config.usageCodexHome, "CODEX_HOME", home + "/.codex", environment: environment)
+            let credential = Self.codexCredentialFingerprint(home: directory)
+            detection[.codex] = Self.connectionMessage(for: .codex, connected: credential != nil
+                                                       && (directory != codexHome || credential != rejectedCodexCredential))
+        }
+        return detection
+    }
+
     func refresh(_ provider: UsageProvider? = nil, force: Bool = false) {
         guard let run = mainRun else { return }
         queue.async {
@@ -508,7 +556,7 @@ final class UsageService: ObservableObject {
             self.detect(force: false)
             if provider != .codex, self.states[0].enabled,
                (force && self.lastCredentialCheck == previousCheck
-                || Date().timeIntervalSince(self.lastCredentialCheck) >= Self.claudeCredentialCheckInterval) {
+                || Date().timeIntervalSince(self.lastCredentialCheck) >= Self.credentialCheckInterval) {
                 self.detectClaudeSession(run: run)
                 self.publish()
             }
@@ -569,7 +617,8 @@ final class UsageService: ObservableObject {
                 states[i].cooldownUntil = cooldown
                 states[i].fetching = active.contains(p)
                 errorCounts[p] = 0; retryNotBefore[p] = nil
-                if p == .claude { blockedClaudeStamp = nil; knownClaudeStamp = nil; claudeLocalSince = .distantPast }
+                if p == .claude { blockedClaudeFingerprint = nil; knownClaudeStamp = nil; claudeLocalSince = Date() }
+                else { knownCodexCredential = nil; rejectedCodexCredential = nil }
             }
             consumedResets.removeAll()
             refreshAfterDetection = true
@@ -588,19 +637,23 @@ final class UsageService: ObservableObject {
         publish()
     }
     private func loadLoginEnvironment(cancel: ModuleCancellation? = nil) {
-        // One bounded login-shell invocation, even for GUI launches with an incomplete environment.
-        let command = "printf '__CALA_ENV__%s\\0%s\\0%s\\0%s\\0%s\\0' \"$CLAUDE_CONFIG_DIR\" \"$CODEX_HOME\" \"$PATH\" \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" \"${CLAUDE_SECURESTORAGE_CONFIG_DIR+x}\""
-        let r = UsageProcess.run("/bin/zsh", ["-lc", command], timeout: 3, cancel: cancel)
+        let environment = Self.loginEnvironment(cancel: cancel)
         guard cancel?.isCancelled != true else { return }
-        if !r.timedOut, let fields = UsageCredentials.shellFields(r.data) {
-            for (key, value) in zip(["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PATH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "SECURE_STORAGE_SET"], fields) { environment[key] = value }
-        }
+        self.environment = environment
         shellLoaded = true
     }
 
-    private func folder(_ custom: String, _ env: String, _ fallback: String) -> String {
+    private static func loginEnvironment(cancel: ModuleCancellation?) -> [String: String] {
+        // One bounded login-shell invocation, even for GUI launches with an incomplete environment.
+        let command = "printf '__CALA_ENV__%s\\0%s\\0%s\\0%s\\0%s\\0' \"$CLAUDE_CONFIG_DIR\" \"$CODEX_HOME\" \"$PATH\" \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" \"${CLAUDE_SECURESTORAGE_CONFIG_DIR+x}\""
+        let r = UsageProcess.run("/bin/zsh", ["-lc", command], timeout: 3, cancel: cancel)
+        guard !r.timedOut, let fields = UsageCredentials.shellFields(r.data) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: zip(["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PATH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "SECURE_STORAGE_SET"], fields))
+    }
+
+    private func folder(_ custom: String, _ env: String, _ fallback: String, environment: [String: String]? = nil) -> String {
         let raw = custom.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chosen = raw.isEmpty ? (environment[env].flatMap { $0.isEmpty ? nil : $0 } ?? fallback) : raw
+        let chosen = raw.isEmpty ? ((environment ?? self.environment)[env].flatMap { $0.isEmpty ? nil : $0 } ?? fallback) : raw
         let expanded = (chosen as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded, relativeTo: FileManager.default.homeDirectoryForCurrentUser).standardizedFileURL.path.precomposedStringWithCanonicalMapping
     }
@@ -610,28 +663,17 @@ final class UsageService: ObservableObject {
         let fm = FileManager.default, home = fm.homeDirectoryForCurrentUser.path
         claudeDir = folder(config.usageClaudeConfigDir, "CLAUDE_CONFIG_DIR", home + "/.claude")
         codexHome = folder(config.usageCodexHome, "CODEX_HOME", home + "/.codex")
-        services = UsageCredentials.services(custom: config.usageClaudeConfigDir, rawEnvironment: environment["CLAUDE_CONFIG_DIR"],
-                                             secure: environment["SECURE_STORAGE_SET"] == "x" ? environment["CLAUDE_SECURESTORAGE_CONFIG_DIR"] : nil,
-                                             directory: claudeDir, defaultDirectory: home + "/.claude")
+        services = Self.claudeServices(config: config, directory: claudeDir, home: home, environment: environment)
         states[0].enabled = config.usageEnabled && config.usageClaudeEnabled
         if states[0].enabled {
-            detectClaudeSession(run: run)
+            detectClaudeSession(run: run, updateLogin: true)
         } else {
-            states[0].didDetectSession = false
-            states[0].signedIn = false
-            states[0].plan = nil
-            states[0].detection = tx("Usage disabled", "Uso desactivado")
-            updateQuotaLogin(.claude, signedIn: false)
+            markClaudeSignedOut()
         }
         guard !run.isCancelled else { return }
         executable = codexExecutable()
         states[1].enabled = config.usageEnabled && config.usageCodexEnabled
-        let auth = states[1].enabled && fm.fileExists(atPath: codexHome + "/auth.json")
-        states[1].didDetectSession = states[1].enabled
-        states[1].signedIn = auth
-        states[1].detection = auth ? tx("Detected, signed in", "Detectado, con sesión iniciada") : (executable != nil ? tx("Found but not signed in — open Codex and sign in with ChatGPT", "Encontrado, pero sin sesión: abre Codex e inicia sesión con ChatGPT") : tx("Codex not found — install Codex CLI or app and sign in with ChatGPT", "No se encontró Codex: instala la CLI o la app e inicia sesión con ChatGPT"))
-        if !states[1].enabled { states[1].detection = tx("Usage disabled", "Uso desactivado") }
-        updateQuotaLogin(.codex, signedIn: auth)
+        detectCodexSession(updateLogin: true)
         let codexPath = UsageWatcher.resolvedPath(codexHome + "/sessions")
         let claudePath = states[0].enabled && config.usageClaudeStatusLine == true
             ? support.appendingPathComponent("claude-usage.json").path : nil
@@ -639,36 +681,74 @@ final class UsageService: ObservableObject {
         readLocal(); publish()
     }
 
-    private static var claudeSignInMessage: String {
-        tx("Could not read the Claude session. Open Claude Code and run /login.",
-           "No se pudo leer la sesión de Claude. Abre Claude Code y ejecuta /login.")
-    }
-    private static var claudeExpiredMessage: String {
-        tx("Session expired — open Claude Code to refresh", "Sesión caducada: abre Claude Code para renovarla")
+    private static func claudeServices(config: Config, directory: String, home: String, environment: [String: String]) -> [String] {
+        UsageCredentials.services(custom: config.usageClaudeConfigDir, rawEnvironment: environment["CLAUDE_CONFIG_DIR"],
+                                  secure: environment["SECURE_STORAGE_SET"] == "x" ? environment["CLAUDE_SECURESTORAGE_CONFIG_DIR"] : nil,
+                                  directory: directory, defaultDirectory: home + "/.claude")
     }
 
-    private func detectClaudeSession(run: ModuleCancellation) {
+    static func connectionMessage(for provider: UsageProvider, connected: Bool) -> String {
+        if connected { return tx("Connected", "Conectado") }
+        switch provider {
+        case .claude: return tx("Not detected. Open Claude Code and run /login.",
+                                "No detectado. Abre Claude Code y ejecuta /login.")
+        case .codex: return tx("Not detected. Run codex login and sign in with ChatGPT.",
+                               "No detectado. Ejecuta codex login e inicia sesión con ChatGPT.")
+        }
+    }
+
+    private func detectCodexSession(updateLogin: Bool = false) {
+        let credential = states[1].enabled ? Self.codexCredentialFingerprint(home: codexHome) : nil
+        let changed = credential != knownCodexCredential
+        let wasDisconnected = (states[1].didDetectSession && !states[1].signedIn)
+            || (rejectedCodexCredential != nil && rejectedCodexCredential == knownCodexCredential)
+        guard changed || updateLogin else { return }
+        if changed { states[1].error = nil }
+        knownCodexCredential = credential
+        if let credential, credential != rejectedCodexCredential { rejectedCodexCredential = nil }
+        states[1].didDetectSession = states[1].enabled
+        states[1].signedIn = credential != nil
+        states[1].detection = Self.connectionMessage(for: .codex, connected: credential != nil && credential != rejectedCodexCredential)
+        updateQuotaLogin(.codex, signedIn: states[1].signedIn)
+        if changed && wasDisconnected && states[1].available {
+            executable = codexExecutable()
+            lastAttempt[.codex] = nil
+            fetch(.codex, force: true)
+        }
+        if changed && !updateLogin { publish() }
+    }
+
+    private func detectClaudeSession(run: ModuleCancellation, updateLogin: Bool = false) {
         let credential = Self.readClaudeCredential(directory: claudeDir, services: services, cancel: run)
         guard !run.isCancelled else { return }
         guard let credential else { markClaudeSignedOut(); return }
         let stamp = credential.stamp
-        let signedInAgain = !states[0].signedIn && claudeLocalSince != .distantPast
-        let renewedExpiredToken = knownClaudeStamp?.expired == true && !credential.expired
-        let replacedRejectedToken = blockedClaudeStamp.map { $0 != stamp } ?? false
+        guard !credential.expired, blockedClaudeFingerprint != stamp.fingerprint else {
+            markClaudeSignedOut()
+            return
+        }
+        let signedInAgain = !states[0].signedIn && states[0].didDetectSession
+        let replacedToken = knownClaudeStamp.map { $0.fingerprint != stamp.fingerprint } ?? false
+        if replacedToken {
+            generations[.claude, default: 0] += 1
+            clearResetState(.claude)
+            states[0].clearReading()
+            states[0].error = nil
+            saveCache()
+        }
         lastCredentialCheck = Date()
         knownClaudeStamp = stamp
-        let blocked = blockedClaudeStamp == stamp
-        states[0].setClaudeSession(signedIn: true, plan: credential.plan, detection: credential.expired || blocked
-                                   ? Self.claudeExpiredMessage : tx("Detected, signed in", "Detectado, con sesión iniciada"))
-        updateQuotaLogin(.claude, signedIn: true)
-        if signedInAgain { claudeLocalSince = lastCredentialCheck }
-        if signedInAgain || replacedRejectedToken || renewedExpiredToken {
-            blockedClaudeStamp = nil
-            states[0].error = nil
+        blockedClaudeFingerprint = nil
+        states[0].setClaudeSession(signedIn: true, plan: credential.plan, detection: Self.connectionMessage(for: .claude, connected: true))
+        if updateLogin || signedInAgain || replacedToken { updateQuotaLogin(.claude, signedIn: true) }
+        if claudeLocalSince == .distantPast || signedInAgain || replacedToken {
+            claudeLocalSince = lastCredentialCheck
+        }
+        if signedInAgain || replacedToken {
             errorCounts[.claude] = nil
             retryNotBefore[.claude] = nil
             lastAttempt[.claude] = nil
-            if !credential.expired { fetch(.claude, force: true) }
+            fetch(.claude, force: true)
         }
     }
 
@@ -676,23 +756,15 @@ final class UsageService: ObservableObject {
         lastCredentialCheck = Date()
         let hadSession = states[0].signedIn
         let hadReading = states[0].reading != nil
-        let fm = FileManager.default, home = fm.homeDirectoryForCurrentUser.path
-        let foundClaude = hadSession || knownClaudeStamp != nil || fm.fileExists(atPath: claudeDir)
-            || findExecutable("claude") != nil || fm.fileExists(atPath: "/Applications/Claude.app")
-            || fm.fileExists(atPath: home + "/Applications/Claude.app")
-        let detection = foundClaude ? Self.claudeSignInMessage
-            : tx("Claude Code not found — install Claude Code (CLI or app) and sign in to enable",
-                 "No se encontró Claude Code: instálalo (CLI o app) e inicia sesión para activarlo")
         if hadSession || !states[0].didDetectSession { claudeLocalSince = lastCredentialCheck }
         if hadSession {
             generations[.claude, default: 0] += 1
             clearResetState(.claude)
         }
         knownClaudeStamp = nil
-        blockedClaudeStamp = nil
         lastAttempt[.claude] = nil
-        states[0].setClaudeSession(signedIn: false, plan: nil, detection: detection)
-        updateQuotaLogin(.claude, signedIn: false)
+        states[0].setClaudeSession(signedIn: false, plan: nil, detection: Self.connectionMessage(for: .claude, connected: false))
+        if hadSession || quotaLogins[.claude] != nil { updateQuotaLogin(.claude, signedIn: false) }
         if hadReading { saveCache() }
     }
 
@@ -745,14 +817,18 @@ final class UsageService: ObservableObject {
                   !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return Credential(token: token, plan: oauth["rateLimitTier"] as? String ?? oauth["subscriptionType"] as? String, expiresAt: UsageJSON.number(oauth["expiresAt"]))
         }
+        var expiredCredential: Credential?
         for service in services {
             for account in UsageCredentials.accounts(NSUserName()) {
                 guard !cancel.isCancelled else { return nil }
                 let result = UsageProcess.run("/usr/bin/security", ["find-generic-password", "-s", service, "-a", account, "-w"], timeout: 3, cancel: cancel)
-                if result.status == 0, let credential = parse(UsageJSON.object(result.data)) { return credential }
+                if result.status == 0, let credential = parse(UsageJSON.object(result.data)) {
+                    if !credential.expired { return credential }
+                    if expiredCredential == nil { expiredCredential = credential }
+                }
             }
         }
-        return cancel.isCancelled ? nil : parse(readJSON(URL(fileURLWithPath: directory + "/.credentials.json")))
+        return cancel.isCancelled ? nil : parse(readJSON(URL(fileURLWithPath: directory + "/.credentials.json"))) ?? expiredCredential
     }
     private func findExecutable(_ name: String) -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -777,8 +853,8 @@ final class UsageService: ObservableObject {
         }
         detect(force: false)
         let now = Date()
-        if states[0].enabled, (!states[0].signedIn || blockedClaudeStamp != nil),
-           now.timeIntervalSince(lastCredentialCheck) >= Self.claudeCredentialCheckInterval {
+        detectCodexSession()
+        if states[0].enabled, now.timeIntervalSince(lastCredentialCheck) >= Self.credentialCheckInterval {
             detectClaudeSession(run: run)
             publish()
         }
@@ -798,7 +874,6 @@ final class UsageService: ObservableObject {
     private func canFetch(_ p: UsageProvider, force: Bool) -> Bool {
         let s = states[index(p)], now = Date()
         guard !asleep, s.allowsProviderRequests(at: now), !s.fetching, !active.contains(p) else { return false }
-        if p == .claude, let blockedClaudeStamp, blockedClaudeStamp == knownClaudeStamp { return false }
         if force {
             return (errorCounts[p] ?? 0) == 0 || now.timeIntervalSince(lastAttempt[p] ?? .distantPast) >= 15
         }
@@ -812,7 +887,6 @@ final class UsageService: ObservableObject {
         if result.status == 200, let reading = result.reading {
             if result.providerRetryAfter == nil { failures[p] = 0; states[i].cooldownUntil = nil }
             errorCounts[p] = 0; retryNotBefore[p] = nil
-            if p == .claude { blockedClaudeStamp = nil }
             if p == .codex && (!captureQuota || reading.windows.isEmpty) { return }
             accept(reading, provider: p, source: captureQuota ? .api : nil)
         } else {
@@ -865,7 +939,6 @@ final class UsageService: ObservableObject {
         }
         let usageDue = canFetch(p, force: force || trigger == .afterUse)
         let resetAllowed = states[i].allowsProviderRequests(at: started)
-            && !(p == .claude && blockedClaudeStamp != nil && blockedClaudeStamp == knownClaudeStamp)
         let readsResets = wantsResets && resetAllowed && (usageDue || trigger != .cycle)
         let readsUsage = usageDue && (readsResets || trigger == .cycle || trigger == .afterUse)
         if wantsResets && !resetAllowed && trigger != .cycle && resetState.inventory == nil {
@@ -890,6 +963,7 @@ final class UsageService: ObservableObject {
         let processEnvironment = env
         let cachedClaudeVersion = claudeResetVersion, cachedCodexRPC = codexResetRPC
         let claudeStampAtStart = knownClaudeStamp
+        let codexCredentialAtStart = knownCodexCredential
         DispatchQueue.global(qos: .utility).async {
             var claudeVersion: String?
             var codexRPC: (path: String, supported: Bool)?
@@ -940,11 +1014,10 @@ final class UsageService: ObservableObject {
                 if p == .claude {
                     let replacedWhileFetching = self.knownClaudeStamp != claudeStampAtStart
                         && self.knownClaudeStamp != result.credentialStamp
-                    let staleAuthFailure = replacedWhileFetching && (result.missingClaudeCredential || result.expired)
-                    guard self.states[i].enabled, !staleAuthFailure else {
+                    guard self.states[i].available, !replacedWhileFetching else {
                         if readsResets { self.states[i].resets.loading = false }
                         self.publish()
-                        if self.states[i].enabled && staleAuthFailure {
+                        if self.states[i].available && replacedWhileFetching {
                             self.lastAttempt[p] = nil
                             self.fetch(p, force: true)
                         }
@@ -956,13 +1029,15 @@ final class UsageService: ObservableObject {
                         return
                     }
                     if result.expired {
+                        if let stamp = result.credentialStamp, !stamp.expired {
+                            self.blockedClaudeFingerprint = stamp.fingerprint
+                        }
+                        self.markClaudeSignedOut()
+                        self.publish()
+                        return
+                    }
+                    if result.reading != nil {
                         self.knownClaudeStamp = result.credentialStamp
-                        self.blockedClaudeStamp = result.credentialStamp
-                        self.states[i].error = Self.claudeExpiredMessage
-                        self.states[i].detection = Self.claudeExpiredMessage
-                    } else if result.reading != nil && !replacedWhileFetching {
-                        self.knownClaudeStamp = result.credentialStamp
-                        self.states[i].detection = tx("Detected, signed in", "Detectado, con sesión iniciada")
                     }
                 }
                 if let detectedClaudeVersion { self.claudeResetVersion = detectedClaudeVersion }
@@ -974,6 +1049,11 @@ final class UsageService: ObservableObject {
                 let activeCodexAccount = self.quotaAccounts[.codex].map(CodexResetAccount.init)
                 if p == .codex {
                     result.discardForeignCodexUsage(requestedFor: requestedCodexAccount, activeAccount: activeCodexAccount)
+                    if self.states[i].available, codexCredentialAtStart == self.knownCodexCredential,
+                       result.expired || result.reading != nil {
+                        self.rejectedCodexCredential = result.expired ? codexCredentialAtStart : nil
+                        self.states[i].detection = Self.connectionMessage(for: .codex, connected: !result.expired)
+                    }
                 }
                 if readsResets, resetState.scope == self.states[i].resets.scope {
                     self.states[i].resets.loading = false
@@ -998,7 +1078,6 @@ final class UsageService: ObservableObject {
                 self.states[i].error = result.error
                 self.recordOutcome(result, provider: p, captureQuota: login?.profile == self.quotaLogins[p]?.profile
                                    && epoch == self.quotaEpoch && !self.asleep)
-                if p == .codex && result.expired { self.states[i].detection = tx("Session expired — open Codex to refresh", "Sesión caducada: abre Codex para renovarla") }
                 let cooldown = UsagePaceProjection.wholeSeconds(self.states[i].cooldownUntil?.timeIntervalSinceNow ?? 0) ?? 0
                 let milliseconds = UsagePaceProjection.wholeSeconds(Date().timeIntervalSince(started) * 1000) ?? 0
                 log("usage: \(p.rawValue) fetch status=\(result.status) duration=\(milliseconds)ms cooldown=\(cooldown)s outcome=\(result.reading == nil ? "unavailable" : "ok")")
@@ -1121,7 +1200,7 @@ final class UsageService: ObservableObject {
                             renew: (() -> Void)? = nil, scheduled: Bool = false, resetVersion: String? = nil) -> FetchResult {
         let read = credentialReader ?? { readClaudeCredential(directory: directory, services: services, cancel: cancel) }
         let send = transport ?? { http($0, headers: $1, cancel: cancel) }
-        let missing = FetchResult(status: 401, error: claudeSignInMessage, missingClaudeCredential: true)
+        let missing = FetchResult(status: 401, missingClaudeCredential: true)
         var credential = read()
         if scheduled && credential?.expired == true { return FetchResult(skipped: true) }
         if let renew, credential?.expired == true { renew(); credential = read() }
@@ -1129,7 +1208,7 @@ final class UsageService: ObservableObject {
             guard !cancel.isCancelled else { return FetchResult() }
             guard let current = credential else { return missing }
             guard !current.expired else {
-                return FetchResult(status: 401, error: claudeExpiredMessage, expired: true, credentialStamp: current.stamp)
+                return FetchResult(status: 401, expired: true, credentialStamp: current.stamp)
             }
             var address = "https://api.anthropic.com/api/oauth/usage"
             var headers = ["Authorization": "Bearer " + current.token, "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"]
@@ -1144,11 +1223,11 @@ final class UsageService: ObservableObject {
                 let reread = read()
                 guard let reread else { return missing }
                 if reread.token != current.token { credential = reread; continue }
-                return FetchResult(status: 401, error: claudeExpiredMessage, expired: true, credentialStamp: reread.stamp)
+                return FetchResult(status: 401, expired: true, credentialStamp: reread.stamp)
             }
             if status == 429 { return FetchResult(status: status, error: tx("Rate-limited", "Límite de uso alcanzado"), retryAfter: retryAfter(response)) }
             guard status == 200, let obj = UsageJSON.object(data) else {
-                return FetchResult(status: status, error: status == 401 ? claudeExpiredMessage : tx("n/a — usage unavailable", "n/d: uso no disponible"), expired: status == 401, credentialStamp: current.stamp)
+                return FetchResult(status: status, error: status == 401 ? nil : tx("n/a — usage unavailable", "n/d: uso no disponible"), expired: status == 401, credentialStamp: current.stamp)
             }
             var reading = UsageJSON.claude(obj, at: Date())
             reading.plan = current.plan
@@ -1166,11 +1245,11 @@ final class UsageService: ObservableObject {
             }
         }
         guard readsUsage else { return FetchResult() }
-        guard let headers = codexHTTPHeaders(home: home) else { return FetchResult(error: tx("n/a — sign in to Codex with ChatGPT", "n/d: inicia sesión en Codex con ChatGPT")) }
+        guard let headers = codexHTTPHeaders(home: home) else { return FetchResult(error: tx("n/a — usage unavailable", "n/d: uso no disponible")) }
         let (data, response) = http("https://chatgpt.com/backend-api/wham/usage", headers: headers, cancel: cancel)
         let status = response?.statusCode ?? 0
         if status == 429 { return FetchResult(status: status, error: tx("Rate-limited", "Límite de uso alcanzado"), retryAfter: retryAfter(response)) }
-        guard status == 200, let obj = UsageJSON.object(data), var limits = obj["rate_limit"] as? [String: Any] else { return FetchResult(status: status, error: status == 401 ? tx("Session expired — open Codex to refresh", "Sesión caducada: abre Codex para renovarla") : tx("n/a — usage unavailable", "n/d: uso no disponible"), expired: status == 401) }
+        guard status == 200, let obj = UsageJSON.object(data), var limits = obj["rate_limit"] as? [String: Any] else { return FetchResult(status: status, error: tx("n/a — usage unavailable", "n/d: uso no disponible"), expired: status == 401) }
         limits["plan_type"] = obj["plan_type"]
         let reading = UsageJSON.codex(limits, at: Date(), format: "http")
         return FetchResult(reading: reading, status: status,
@@ -1188,7 +1267,7 @@ final class UsageService: ObservableObject {
             let text = (error["message"] as? String ?? "").lowercased()
             let rateLimited = text.contains("429") || text.contains("rate limit")
             let expired = text.contains("unauthorized") || text.contains("not logged") || text.contains("401")
-            return FetchResult(status: rateLimited ? 429 : (expired ? 401 : -1), error: rateLimited ? tx("Rate-limited", "Límite de uso alcanzado") : (expired ? tx("Session expired — open Codex to refresh", "Sesión caducada: abre Codex para renovarla") : tx("n/a — Codex unavailable", "n/d: Codex no disponible")), expired: expired)
+            return FetchResult(status: rateLimited ? 429 : (expired ? 401 : -1), error: rateLimited ? tx("Rate-limited", "Límite de uso alcanzado") : tx("n/a — Codex unavailable", "n/d: Codex no disponible"), expired: expired)
         }
         let now = clock()
         let payload = obj["result"] as? [String: Any]
@@ -1197,6 +1276,16 @@ final class UsageService: ObservableObject {
         return FetchResult(reading: reading, status: 200,
                            error: reading?.windows.isEmpty != false ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil,
                            codexResets: resetRead ?? CodexResetRead(), codexUsageAccountID: resetRead?.rpcAccountID)
+    }
+
+    static func codexCredentialFingerprint(home: String) -> String? {
+        let auth = readJSON(URL(fileURLWithPath: home + "/auth.json"))
+        let tokens = auth?["tokens"] as? [String: Any]
+        for case let value as String in [tokens?["access_token"], auth?["OPENAI_API_KEY"]]
+            where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return UsageCredentials.fingerprint(value)
+        }
+        return nil
     }
 
     private static func codexHTTPHeaders(home: String) -> [String: String]? {
@@ -1664,11 +1753,11 @@ final class UsageService: ObservableObject {
         for p in UsageProvider.allCases {
             let path = p == .claude ? folder(config.usageClaudeConfigDir, "CLAUDE_CONFIG_DIR", FileManager.default.homeDirectoryForCurrentUser.path + "/.claude") : folder(config.usageCodexHome, "CODEX_HOME", FileManager.default.homeDirectoryForCurrentUser.path + "/.codex")
             guard cache.directories[p.rawValue] == path else { continue }
-            cache.restoreReading(into: &states[index(p)], now: now)
+            // A Claude reading on disk has no verified link to the credential found at startup.
+            if p == .codex { cache.restoreReading(into: &states[index(p)], now: now) }
             cache.restoreCooldown(into: &states[index(p)], now: now)
             failures[p] = cache.failures[p.rawValue].map { max(0, min(30, $0)) }
         }
-        publish()
     }
     private func saveCache() {
         var readings: [String: UsageReading] = [:], cooldowns: [String: Date] = [:], counts: [String: Int] = [:]

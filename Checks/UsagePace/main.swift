@@ -382,13 +382,13 @@ var disconnectedClaude = UsageState(provider: .claude, signedIn: true, didDetect
 disconnectedClaude.acceptReading(api, original: nil)
 disconnectedClaude.error = "Previous error"
 disconnectedClaude.setClaudeSession(signedIn: false, plan: nil, detection: "Sign in again")
-expect("Claude stays visible with a sign-in error and hides cached quota when its credential disappears",
-       disconnectedClaude.showsUsageRow && disconnectedClaude.usageDisplayError == "Sign in again"
+expect("Claude disappears and clears cached quota when its credential disappears",
+       !disconnectedClaude.available && disconnectedClaude.error == nil
        && disconnectedClaude.reading == nil && disconnectedClaude.windowObservations.isEmpty
        && disconnectedClaude.remaining(now) == nil && !disconnectedClaude.allowsProviderRequests(at: now))
 disconnectedClaude.setClaudeSession(signedIn: true, plan: nil, detection: "Signed in")
-expect("Claude clears its sign-in error and waits for a new quota after login",
-       disconnectedClaude.showsUsageRow && disconnectedClaude.usageDisplayError == nil
+expect("Claude returns and can request fresh quota after login",
+       disconnectedClaude.available && disconnectedClaude.error == nil
        && disconnectedClaude.remaining(now) == nil && disconnectedClaude.allowsProviderRequests(at: now))
 
 let claudeFixture = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("claude-credentials-fixture")
@@ -408,16 +408,33 @@ expect("Scheduled Claude usage reports a missing credential without making a req
        missingClaudeCredential.status == 401 && missingClaudeCredential.missingClaudeCredential
        && !missingClaudeCredential.skipped && !contactedClaudeUsage)
 try Data(#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#.utf8).write(to: claudeCredentialFile)
-for (language, message) in [("en", "Open Claude Code and run /login."), ("es", "Abre Claude Code y ejecuta /login.")] {
+for (language, claudeMessage, codexMessage, connected) in [
+    ("en", "Not detected. Open Claude Code and run /login.", "Not detected. Run codex login and sign in with ChatGPT.", "Connected"),
+    ("es", "No detectado. Abre Claude Code y ejecuta /login.", "No detectado. Ejecuta codex login e inicia sesión con ChatGPT.", "Conectado")
+] {
     let previousLanguage = appLanguageOverride
     appLanguageOverride = language
     let result = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
                                           transport: { _, _ in contactedClaudeUsage = true; return (Data(), nil) })
+    expect("Settings shows each provider's localized connection status and setup instructions (\(language))",
+           UsageService.connectionMessage(for: .claude, connected: false) == claudeMessage
+           && UsageService.connectionMessage(for: .codex, connected: false) == codexMessage
+           && UsageProvider.allCases.allSatisfy { UsageService.connectionMessage(for: $0, connected: true) == connected })
     appLanguageOverride = previousLanguage
-    expect("Empty Claude tokens produce a localized sign-in error (\(language)) without making a request",
-           result.missingClaudeCredential && result.error?.contains(message) == true && !contactedClaudeUsage)
+    expect("Empty Claude tokens never put login instructions in usage results (\(language))",
+           result.missingClaudeCredential && result.error == nil && !contactedClaudeUsage)
 }
 let fakeClaudeCredential = UsageService.Credential(token: "fixture-access-token", plan: nil, expiresAt: nil)
+try Data(#"{"claudeAiOauth":{"accessToken":"expired-fixture-token","expiresAt":1}}"#.utf8).write(to: claudeCredentialFile)
+let expiredClaude = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
+    transport: { _, _ in contactedClaudeUsage = true; return (Data(), nil) })
+expect("Expired Claude credentials are rejected locally without emitting setup text or sending a request",
+       expiredClaude.expired && expiredClaude.credentialStamp?.expired == true && expiredClaude.error == nil && !contactedClaudeUsage)
+let rejectedClaude = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
+    credentialReader: { fakeClaudeCredential }, transport: { url, _ in (Data(fakeClaudeCredential.token.utf8), fakeClaudeResponse(url, status: 401)) })
+expect("A server-rejected Claude token returns only its fingerprint and no error text",
+       rejectedClaude.expired && rejectedClaude.credentialStamp == fakeClaudeCredential.stamp
+       && rejectedClaude.credentialStamp?.fingerprint != fakeClaudeCredential.token && rejectedClaude.error == nil)
 var claudeReads = 0
 let vanishedDuringRequest = UsageService.fetchClaude(
     directory: claudeFixture.path, services: [], cancel: claudeFixtureRun, credentialReader: {
@@ -431,21 +448,34 @@ let failedClaudeAPI = UsageService.fetchClaude(
     transport: { url, _ in (Data(fakeClaudeCredential.token.utf8), fakeClaudeResponse(url, status: 503)) })
 disconnectedClaude.error = failedClaudeAPI.error
 expect("Claude stays visible after login when the API fails and displays a safe error",
-       disconnectedClaude.showsUsageRow && disconnectedClaude.remaining(now) == nil && !failedClaudeAPI.missingClaudeCredential
-       && disconnectedClaude.usageDisplayError?.contains(fakeClaudeCredential.token) == false)
+       disconnectedClaude.available && disconnectedClaude.remaining(now) == nil && !failedClaudeAPI.missingClaudeCredential
+       && disconnectedClaude.error?.contains(fakeClaudeCredential.token) == false)
+try Data(#"{"claudeAiOauth":{"accessToken":"fixture-access-token"}}"#.utf8).write(to: claudeCredentialFile)
 let recoveredClaudeAPI = UsageService.fetchClaude(
-    directory: claudeFixture.path, services: [], cancel: claudeFixtureRun, credentialReader: { fakeClaudeCredential },
+    directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
     transport: { url, _ in (Data(#"{"five_hour":{"utilization":25}}"#.utf8), fakeClaudeResponse(url, status: 200)) })
 if let reading = recoveredClaudeAPI.reading {
     disconnectedClaude.acceptReading(reading, original: nil)
     disconnectedClaude.error = recoveredClaudeAPI.error
 }
-expect("A fresh reading restores the Claude quota after login", disconnectedClaude.remaining(Date()) == 75
-       && disconnectedClaude.usageDisplayError == nil)
+expect("A fresh reading restores the Claude quota after login", disconnectedClaude.available && disconnectedClaude.remaining(Date()) == 75
+       && disconnectedClaude.error == nil)
 disconnectedClaude.enabled = false
 expect("Disabled or still undetected Claude and signed-out Codex stay hidden",
-       !disconnectedClaude.showsUsageRow && !claude.showsUsageRow
-       && !UsageState(provider: .codex, didDetectSession: true).showsUsageRow)
+       !disconnectedClaude.available && !claude.available
+       && !UsageState(provider: .codex, didDetectSession: true).available)
+let codexAuthFixture = claudeFixture.appendingPathComponent("auth.json")
+try Data(#"{"OPENAI_API_KEY":null,"tokens":{"access_token":" "}}"#.utf8).write(to: codexAuthFixture)
+expect("Empty Codex credentials do not enable the provider", UsageService.codexCredentialFingerprint(home: claudeFixture.path) == nil)
+for auth in [#"{"tokens":{"access_token":"fixture-codex-token"}}"#, #"{"OPENAI_API_KEY":"fixture-codex-token"}"#] {
+    try Data(auth.utf8).write(to: codexAuthFixture)
+    var codexOnly = UsageState(provider: .codex)
+    let fingerprint = UsageService.codexCredentialFingerprint(home: claudeFixture.path)
+    codexOnly.signedIn = fingerprint != nil
+    expect("Codex alone remains available with a detected credential, stored in memory only as a fingerprint",
+           [claude, codexOnly].filter(\.available).map(\.provider) == [.codex]
+           && fingerprint == UsageCredentials.fingerprint("fixture-codex-token"))
+}
 claude.acceptReading(api, original: nil)
 let merged = UsageService.mergingClaudeLocal(local, previous: api)
 claude.acceptReading(merged, original: local)

@@ -4,10 +4,25 @@ struct UsageSettingsPane: View {
     @ObservedObject var store: ConfigStore
     @ObservedObject private var usage = UsageService.shared
     @ObservedObject private var permissions = PermissionCenter.shared
+    @Environment(\.settingsSnapshot) private var snapshot
     private enum FolderField: Hashable { case claude, codex }
+    private struct DetectionRequest: Equatable {
+        let config: Config
+        let refresh: Int
+    }
     @State private var claudeFolder = ""
     @State private var codexFolder = ""
+    @State private var pausedDetection: [UsageProvider: String] = [:]
+    @State private var refresh = 0
     @FocusState private var focusedFolder: FolderField?
+
+    private func caption(for provider: UsageProvider) -> String {
+        if let state = usage.providers.first(where: { $0.provider == provider }), state.enabled, state.didDetectSession {
+            return state.detection
+        }
+        return pausedDetection[provider] ?? tx("Checking…", "Comprobando…")
+    }
+
     private func applyFolder(_ field: FolderField) {
         switch field {
         case .claude where store.config.usageClaudeConfigDir != claudeFolder:
@@ -27,17 +42,18 @@ struct UsageSettingsPane: View {
             }
             SectionTitle(text: tx("Providers", "Proveedores"))
             Card {
-                SettingRow(title: "Claude", caption: usage.providers.first { $0.provider == .claude }?.detection) {
+                SettingRow(title: "Claude", caption: caption(for: .claude)) {
                     Toggle("Claude", isOn: $store.config.usageClaudeEnabled).labelsHidden().toggleStyle(.switch)
                 }
                 RowDivider()
-                SettingRow(title: "Codex", caption: usage.providers.first { $0.provider == .codex }?.detection) {
+                SettingRow(title: "Codex", caption: caption(for: .codex)) {
                     Toggle("Codex", isOn: $store.config.usageCodexEnabled).labelsHidden().toggleStyle(.switch)
                 }
-                if ModulePlan.effective(store.config.modules).tray && store.config.place(trayUsage) != .hidden {
-                    RowDivider()
-                    SettingRow(title: tx("Provider detection", "Detección de proveedores")) {
-                        Button(tx("Refresh", "Actualizar")) { usage.settingsOpened() }
+                RowDivider()
+                SettingRow(title: tx("Provider detection", "Detección de proveedores")) {
+                    Button(tx("Refresh", "Actualizar")) {
+                        usage.settingsOpened()
+                        refresh &+= 1
                     }
                 }
             }
@@ -83,6 +99,19 @@ struct UsageSettingsPane: View {
         }
         .onAppear {
             claudeFolder = store.config.usageClaudeConfigDir; codexFolder = store.config.usageCodexHome
+            if snapshot == nil { usage.settingsOpened() }
+        }
+        .task(id: DetectionRequest(config: store.config, refresh: refresh)) {
+            guard snapshot == nil else { return }
+            while !Task.isCancelled {
+                if SettingsWindowController.shared.window?.isVisible != false {
+                    let detection = await usage.pausedProviderDetection(config: store.config)
+                    guard !Task.isCancelled else { return }
+                    pausedDetection = detection
+                }
+                do { try await Task.sleep(for: .seconds(UsageService.credentialCheckInterval)) }
+                catch { return }
+            }
         }
         .onChange(of: focusedFolder) { old, _ in if let old { applyFolder(old) } }
         .onDisappear { applyFolder(.claude); applyFolder(.codex) }

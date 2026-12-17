@@ -527,7 +527,7 @@ struct UsageFace: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(spacing: slot == nil ? 10 : 0) {
-                ForEach(model.usage.filter(\.showsUsageRow)) { state in
+                ForEach(model.usage.filter(\.available)) { state in
                     let remaining = state.remaining(context.date)
                     VStack(spacing: 3) {
                         ProviderMark(provider: state.provider).frame(width: 14, height: 14)
@@ -549,7 +549,7 @@ struct UsageTrayView: View {
     let hovering: Bool
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let states = model.usage.filter(\.showsUsageRow)
+            let states = model.usage.filter(\.available)
             if !states.isEmpty {
                 HStack(spacing: 10) {
                     ForEach(states) { state in
