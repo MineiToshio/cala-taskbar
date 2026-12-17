@@ -36,7 +36,7 @@ func log(_ s: String) {
     let line = "\(Date()) \(s)\n"
     logQueue.async {
         let fm = FileManager.default
-        let dir = AppPaths.supportDirectory
+        let dir = AppPaths.logDirectory
         let f = dir.appendingPathComponent("debug.log")
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)

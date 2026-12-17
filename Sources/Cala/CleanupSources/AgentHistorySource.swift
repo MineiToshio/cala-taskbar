@@ -191,16 +191,36 @@ struct AgentHistorySource: CleanupSource {
         var deleted = 0
         var freed: Int64 = 0
         var problems = [String]()
+        // One entry per conversation in the cleanup history (real ids and paths; nothing here is hashed).
+        func note(_ item: CleanupRow, _ result: String, freed: Int64 = 0, reason: String? = nil,
+                  threads: [String]? = nil, codexID: String? = nil, output: ToolOutput? = nil) {
+            var conversation = CleanupHistory.Conversation(id: item.id, source: isCodexItem(item) ? "codex" : "claude",
+                                                           paths: item.paths, lastActivity: item.lastUsed,
+                                                           bytes: item.estimate?.bytes, freedBytes: freed, result: result,
+                                                           reason: reason, threadIDs: threads)
+            if let codexID {
+                conversation.codexDeleteID = codexID
+                conversation.codexExitCode = output?.status
+                // No output means the operation was canceled before Codex started.
+                conversation.codexNote = output.map { $0.timedOut ? "timed out" : $0.launchFailed ? "could not start" : nil } ?? "canceled"
+            }
+            CleanupHistory.activeRun?.noteConversation(conversation)
+        }
+        let changedOrInUse = tx("It changed or is in use.", "Cambió o está en uso.")
         for (index, item) in approved.enumerated() {
             guard !ctx.isCancelled() else {
                 failed += approved.count - index
                 problems.append(tx("The operation was canceled.", "Se canceló la operación."))
+                for rest in approved[index...] {
+                    note(rest, "skipped", reason: tx("The operation was canceled.", "Se canceló la operación."))
+                }
                 break
             }
             switch item.operation {
             case let .removeItems(paths):
                 guard let fresh = store.recheckClaudeFiles(item) else {
                     skipped += 1
+                    note(item, "kept", reason: changedOrInUse)
                     continue
                 }
                 var actionContext = ctx
@@ -227,13 +247,18 @@ struct AgentHistorySource: CleanupSource {
                     },
                     recordDeletedBytes: { removed += $0 })
                 freed += removed
-                if issues.isEmpty { deleted += 1 } else {
+                if issues.isEmpty {
+                    deleted += 1
+                    note(item, "deleted", freed: removed)
+                } else {
                     failed += 1
                     problems += issues
+                    note(item, removed > 0 ? "partial" : "failed", freed: removed, reason: issues.joined(separator: "; "))
                 }
             case let .commands(approvedCommands):
                 guard let command = approvedCommands.first else {
                     skipped += 1
+                    note(item, "kept", reason: changedOrInUse)
                     continue
                 }
                 // `codex delete` recomputes the thread's descendants from its state database and deletes the
@@ -247,6 +272,7 @@ struct AgentHistorySource: CleanupSource {
                       fresh.row.detail == item.detail, case let .commands(commands) = fresh.row.operation,
                       commands.first == command else {
                     skipped += 1
+                    note(item, "kept", reason: changedOrInUse)
                     continue
                 }
                 // Codex (the app, its app-server or CLI workers) may stay open. After the slow family read, and
@@ -256,8 +282,16 @@ struct AgentHistorySource: CleanupSource {
                 if ctx.liveUsage != nil || codexIsRunning(ctx) {
                     switch Self.use(fresh.row.paths, ctx) {
                     case .closed: break
-                    case .open: inUse += 1; continue
-                    case .unknown: unverified += 1; continue
+                    case .open:
+                        inUse += 1
+                        note(item, "kept", reason: tx("It is open: a process is using its files.", "Está abierta: un proceso usa sus archivos."),
+                             threads: fresh.threadIDs)
+                        continue
+                    case .unknown:
+                        unverified += 1
+                        note(item, "kept", reason: tx("Its use could not be checked.", "No se pudo comprobar su uso."),
+                             threads: fresh.threadIDs)
+                        continue
                     }
                 }
                 // Last look at writer locks and file identities, right before Codex unlinks the files.
@@ -265,10 +299,12 @@ struct AgentHistorySource: CleanupSource {
                 // these checks and Codex's own read is deleted with its family.
                 guard store.codexStillIdle(fresh) else {
                     skipped += 1
+                    note(item, "kept", reason: changedOrInUse, threads: fresh.threadIDs)
                     continue
                 }
                 ctx.deletionProgress?(.phase(.deleting))
-                let ran = store.run(command) != nil
+                let output = store.runDetailed(command)
+                let ran = output.map { $0.status == 0 && !$0.launchFailed && !$0.timedOut } ?? false
                 // Whatever Codex reports, count only what is really gone from disk.
                 var removed: Int64 = 0
                 var remaining = 0
@@ -278,18 +314,28 @@ struct AgentHistorySource: CleanupSource {
                     else { remaining += 1 }
                 }
                 freed += removed
+                let codexID = command.arguments.last ?? item.id
                 if remaining == 0 {
                     deleted += 1
                     if !ran { cliErrors += 1 }
+                    note(item, "deleted", freed: removed,
+                         reason: ran ? nil : tx("The files are gone, but Codex reported an error.", "Los archivos ya no están, pero Codex devolvió un error."),
+                         threads: fresh.threadIDs, codexID: codexID, output: output)
                 } else if remaining < fresh.allocated.count {
                     partly += 1
                     problems.append(tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación."))
+                    note(item, "partial", freed: removed, reason: tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación."),
+                         threads: fresh.threadIDs, codexID: codexID, output: output)
                 } else {
                     failed += 1
-                    problems.append(ran ? tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación.")
-                                        : tx("Codex could not delete the conversation.", "Codex no pudo borrar la conversación."))
+                    let problem = ran ? tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación.")
+                                      : tx("Codex could not delete the conversation.", "Codex no pudo borrar la conversación.")
+                    problems.append(problem)
+                    note(item, "failed", freed: removed, reason: problem, threads: fresh.threadIDs, codexID: codexID, output: output)
                 }
-            default: skipped += 1
+            default:
+                skipped += 1
+                note(item, "kept", reason: changedOrInUse)
             }
         }
         if inUse > 0 {
@@ -321,6 +367,11 @@ struct AgentHistorySource: CleanupSource {
                      skippedItems: keptWhole + partly,
                      deletionWasBlocked: failed == 0 && partly == 0 && skipped + inUse + unverified > 0,
                      partialDeletion: partial, warnings: warnings)
+    }
+
+    private func isCodexItem(_ item: CleanupRow) -> Bool {
+        if case .commands = item.operation { return true }
+        return false
     }
 
     private static func conversations(_ count: Int) -> String {
@@ -987,12 +1038,17 @@ private final class HistoryStore {
     }
 
     func run(_ command: ToolCommand) -> String? {
+        guard let output = runDetailed(command) else { return nil }
+        return output.status == 0 && !output.launchFailed && !output.timedOut ? output.stdout : nil
+    }
+
+    /// Like `run`, but keeps the exit status. Nil only when the operation was canceled before the tool started.
+    func runDetailed(_ command: ToolCommand) -> ToolOutput? {
         guard !ctx.isCancelled() else { return nil }
         var env = ctx.environment.processEnvironment(base: [:])
         env["HOME"] = home
         env["CODEX_HOME"] = codex
-        let output = ctx.runner.run(command, environment: env, cwd: "/", isCancelled: ctx.isCancelled)
-        return output.status == 0 && !output.launchFailed && !output.timedOut ? output.stdout : nil
+        return ctx.runner.run(command, environment: env, cwd: "/", isCancelled: ctx.isCancelled)
     }
 
     private func verifiedCodex() -> String? {

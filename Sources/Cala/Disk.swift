@@ -22,13 +22,81 @@ struct DiskInfo: Equatable {
         return .normal
     }
 
-    static func read() -> DiskInfo? {
+    /// One reading from the system. Each call asks macOS for the purgeable-space figure, which is expensive and
+    /// noisy in the system log: go through `DiskSpaceCache` instead of calling this.
+    static func measure() -> DiskInfo? {
         let url = FileManager.default.homeDirectoryForCurrentUser
         let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
         guard let v = try? url.resourceValues(forKeys: keys), let total = v.volumeTotalCapacity, total > 0 else { return nil }
         let raw = Int64(v.volumeAvailableCapacity ?? 0)
         let available = v.volumeAvailableCapacityForImportantUsage ?? raw
         return DiskInfo(total: Int64(total), available: max(available, raw), purgeable: max(0, available - raw))
+    }
+}
+
+/// Shares one free-space reading between every caller. A reading is reused for 30 s (5 s while a cleanup is
+/// deleting, so the numbers follow the deletion), simultaneous requests wait for the same reading, and
+/// `fresh()` forces one when the owner needs the real figure now (the cleanup window opens or a cleanup ends).
+/// Never call it from a SwiftUI body: read the value a model already holds.
+final class DiskSpaceCache: @unchecked Sendable {
+    static let idleAge: TimeInterval = 30
+    static let activeAge: TimeInterval = 5
+    static let shared = DiskSpaceCache()
+
+    private let lock = NSLock()
+    private let clock: () -> Date
+    private let reader: () -> DiskInfo?
+    private var cached: (info: DiskInfo?, readAt: Date)?
+    private var deleting = false
+    private var readCount = 0
+
+    init(clock: @escaping () -> Date = Date.init, reader: @escaping () -> DiskInfo? = DiskInfo.measure) {
+        self.clock = clock
+        self.reader = reader
+    }
+
+    /// How many times the system was asked (diagnostics and tests).
+    var reads: Int { lock.withLock { readCount } }
+
+    /// True while a cleanup deletes: readings are then allowed to be 5 s old instead of 30 s.
+    var deletionInProgress: Bool {
+        get { lock.withLock { deleting } }
+        set { lock.withLock { deleting = newValue } }
+    }
+
+    /// The last reading if it is young enough, otherwise a new one. `maxAge` overrides the default.
+    func current(maxAge: TimeInterval? = nil) -> DiskInfo? {
+        lock.withLock {
+            let limit = maxAge ?? (deleting ? Self.activeAge : Self.idleAge)
+            let now = clock()
+            if let cached {
+                // A failed reading is retried sooner than a good one, but never in a tight loop.
+                let allowed = cached.info == nil ? min(limit, Self.activeAge) : limit
+                if now.timeIntervalSince(cached.readAt) < allowed, now >= cached.readAt { return cached.info }
+            }
+            return readLocked(at: now)
+        }
+    }
+
+    /// A reading taken after this call began. A reading already in flight or finished since then is shared.
+    func fresh() -> DiskInfo? {
+        let requested = clock()
+        return lock.withLock {
+            if let cached, cached.readAt >= requested { return cached.info }
+            return readLocked(at: clock())
+        }
+    }
+
+    /// The next `current()` reads again (the free space just changed, for example after a cleanup).
+    func invalidate() {
+        lock.withLock { cached = nil }
+    }
+
+    private func readLocked(at time: Date) -> DiskInfo? {
+        readCount += 1
+        let info = reader()
+        cached = (info, time)
+        return info
     }
 }
 

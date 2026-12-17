@@ -194,6 +194,12 @@ final class CleanupDeletionRun: @unchecked Sendable {
         let name: String
         let path: String?
         var estimatedBytes: Int64? = nil
+        /// What the cleanup history records for this item. Without it the history uses the fields above.
+        var history: CleanupHistory.ItemInfo? = nil
+
+        var historyInfo: CleanupHistory.ItemInfo {
+            history ?? .init(id: id, title: name, paths: path.map { [$0] } ?? [], estimatedBytes: estimatedBytes)
+        }
     }
 
     struct Files: Equatable {
@@ -266,15 +272,17 @@ final class CleanupDeletionRun: @unchecked Sendable {
     private let lock = NSLock()
     private let clock: () -> TimeInterval
     private let logger: (String) -> Void
+    private let history: CleanupHistory.Run?
     private let started: TimeInterval
     private var latest: Snapshot
     private var active: Active?
     private var revision = 0
 
     init(items: [Item], selection: CleanupSummary? = nil, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         logger: @escaping (String) -> Void = log) {
+         logger: @escaping (String) -> Void = log, history: CleanupHistory.Run? = nil) {
         self.clock = clock
         self.logger = logger
+        self.history = history
         started = clock()
         var estimate = CleanupDeletionBreakdown.Estimate()
         if let selection {
@@ -303,6 +311,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             latest.current = item
             latest.states[item.id] = .running(.checking, nil)
             revision += 1
+            history?.beginItem(item.historyInfo)
             return true
         }
     }
@@ -328,22 +337,31 @@ final class CleanupDeletionRun: @unchecked Sendable {
             guard let active else { return nil }
             let state: State
             let logResult: String
+            var historyResult = "failed"
+            var historyReason = reason
             let bytes = max(0, bytes)
             if deleted {
                 state = .deleted(bytes)
                 latest.deleted += 1
                 logResult = "deleted bytes=\(bytes)"
+                historyResult = "deleted"
+                historyReason = nil
             } else if let partial {
                 state = .partial(partial)
                 latest.partial += 1
                 logResult = "partial bytes=\(bytes)"
+                historyResult = "partial"
+                historyReason = partial.detail
             } else if kept ?? (active.phase == .checking) {
                 state = .kept(reason ?? tx("The item changed or could not be checked.", "El elemento cambió o no se pudo comprobar."))
                 latest.kept += 1
                 logResult = "kept reason=safety check"
+                historyResult = "kept"
+                historyReason = reason ?? tx("The item changed or could not be checked.", "El elemento cambió o no se pudo comprobar.")
             } else {
                 state = .failed(reason ?? tx("Cala could not complete the operation.", "Cala no pudo completar la operación."))
                 latest.failed += 1
+                historyReason = reason ?? tx("Cala could not complete the operation.", "Cala no pudo completar la operación.")
                 switch active.phase {
                 case .checking: logResult = "failed reason=preparation"
                 case .backingUp: logResult = "failed reason=backup creation"
@@ -357,6 +375,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             latest.current = nil
             self.active = nil
             revision += 1
+            history?.finishItem(result: historyResult, freedBytes: bytes, reason: historyReason)
             return Self.logLine(item: active.item, start: active.started,
                                 phases: active.phases, result: logResult, elapsed: clock() - active.started)
         }
@@ -374,11 +393,24 @@ final class CleanupDeletionRun: @unchecked Sendable {
     }
 
     func complete(_ completion: Completion) {
-        lock.withLock {
+        let unrun: [(Item, String?)] = lock.withLock {
             latest.elapsed = Int(max(0, clock() - started))
             latest.completion = completion
             revision += 1
+            return latest.items.compactMap { item -> (Item, String?)? in
+                switch latest.state(for: item) {
+                case .pending: return (item, nil)
+                case let .notExecuted(reason): return (item, reason)
+                default: return nil
+                }
+            }
         }
+        // Items that never started still get a record, so the history accounts for the whole selection.
+        guard let history else { return }
+        let fallback = tx("Not run.", "No se ejecutó.")
+        for (item, reason) in unrun { history.skipItem(item.historyInfo, reason: reason ?? fallback) }
+        history.end(measuredFreedBytes: completion.result.measured ? completion.result.freed : nil,
+                    canceled: snapshot().cancellationRequested)
     }
 
     func snapshot() -> Snapshot {

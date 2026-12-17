@@ -28,4 +28,29 @@ enum AppPaths {
         }
         return new
     }()
+
+    /// True while XCTest is running this code.
+    static let isRunningTests: Bool = {
+        let info = ProcessInfo.processInfo
+        return info.environment["XCTestConfigurationFilePath"] != nil
+            || info.environment["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }()
+
+    private static let logDirectoryLock = NSLock()
+    private static var logDirectoryOverride: URL?
+
+    /// Where the debug log and the cleanup history live: `supportDirectory`, except under XCTest, which gets a
+    /// throwaway folder so tests never write into the owner's real logs. `setLogDirectory` replaces it.
+    static var logDirectory: URL {
+        logDirectoryLock.withLock { logDirectoryOverride } ?? defaultLogDirectory
+    }
+
+    static func setLogDirectory(_ url: URL?) {
+        logDirectoryLock.withLock { logDirectoryOverride = url }
+    }
+
+    private static let defaultLogDirectory: URL = isRunningTests
+        ? FileManager.default.temporaryDirectory.appendingPathComponent("cala-test-logs-\(getpid())", isDirectory: true)
+        : supportDirectory
 }

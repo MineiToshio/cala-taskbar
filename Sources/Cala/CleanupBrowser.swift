@@ -169,6 +169,7 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
             return .blocked(.quitFailed)
         }
         requested[key] = urls
+        for url in urls { CleanupHistory.activeRun?.noteClosedApp(url.deletingPathExtension().lastPathComponent) }
         repeat {
             if row.appBlockReason(ctx.refreshRunningApps()) == nil && !controller.hasProcesses(in: urls) {
                 return .closed
@@ -193,6 +194,7 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
     func reopen() {
         for url in Set(requested.values.flatMap({ $0 })) where !controller.hasProcesses(in: [url]) {
             controller.reopen(url)
+            CleanupHistory.activeRun?.noteReopenedApp(url.deletingPathExtension().lastPathComponent)
         }
         requested.removeAll()
         blocked.removeAll()

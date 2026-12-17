@@ -249,7 +249,7 @@ final class TaskbarModel: ObservableObject {
             if batt?.pct != battery?.pct || batt?.charging != battery?.charging || batt?.isCharging != battery?.isCharging { batt = battery }
         }
         if TrayServicePlan.readsDiskInfo(shown) {
-            let diskNow = DiskInfo.read()
+            let diskNow = DiskSpaceCache.shared.current()
             if disk != diskNow { disk = diskNow }
         }
         if shown.contains(trayWifi) {

@@ -276,6 +276,64 @@ final class AgentHistorySourceTests: XCTestCase {
         }
     }
 
+    /// Runs one conversation row inside a cleanup-history run and returns the `item` record written for it.
+    private func historyItem(_ selection: CleanupRow, ctx: CleanupContext) throws -> (result: CleanupRunResult, item: [String: Any]) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-history-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = CleanupHistory(directory: directory)
+        let run = history.beginRun(.init(appVersion: "t", appBuild: "1", account: "tester", tab: "all"))
+        run.beginItem(selection.historyInfo)
+        let result = source.perform(selection, ctx)
+        run.finishItem(result: result.done ? "deleted" : "partial", freedBytes: result.freedBytes ?? 0, reason: result.problems.first)
+        run.end(measuredFreedBytes: nil, canceled: false)
+        history.flush()
+        let text = try String(contentsOf: history.url, encoding: .utf8)
+        let item = try text.split(separator: "\n").compactMap {
+            try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+        }.first { $0["type"] as? String == "item" }
+        return (result, try XCTUnwrap(item))
+    }
+
+    func testHistoryListsEachClaudeConversationWithItsOwnResult() throws {
+        let good = uuid(), changed = uuid()
+        let goodPath = try write(transcript(good), message(60))
+        let changedPath = try write(transcript(changed), message(60))
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        try write(transcript(changed), message(3), mtimeDays: 50)
+        let (_, item) = try historyItem(selection, ctx: context())
+        let list = try XCTUnwrap(item["conversations"] as? [[String: Any]])
+        XCTAssertEqual(Set(list.compactMap { $0["id"] as? String }), [good, changed])
+        let byID = Dictionary(uniqueKeysWithValues: list.map { ($0["id"] as! String, $0) })
+        XCTAssertEqual(byID[good]?["result"] as? String, "deleted")
+        XCTAssertEqual(byID[good]?["paths"] as? [String], [goodPath])
+        XCTAssertEqual(byID[good]?["source"] as? String, "claude")
+        XCTAssertNotNil(byID[good]?["lastActivity"] as? String)
+        XCTAssertGreaterThan(byID[good]?["freedBytes"] as? Int ?? 0, 0)
+        XCTAssertEqual(byID[changed]?["result"] as? String, "kept")
+        XCTAssertEqual(byID[changed]?["paths"] as? [String], [changedPath])
+        XCTAssertNotNil(byID[changed]?["reason"] as? String)
+    }
+
+    func testHistoryRecordsTheCodexDeleteIdAndExitCodePerConversation() throws {
+        let ok = uuid(), failing = uuid()
+        let okPath = try write(".codex/sessions/rollout-" + ok + ".jsonl", rollout(ok, days: 60), mtimeDays: 60)
+        let failingPath = try write(".codex/sessions/rollout-" + failing + ".jsonl", rollout(failing, days: 60), mtimeDays: 60)
+        try index([(ok, okPath, 45, false), (failing, failingPath, 45, false)])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        tools.deletePaths = [ok: okPath]
+        tools.failDeleteIDs = [failing]
+        let (_, item) = try historyItem(selection, ctx: context())
+        let list = try XCTUnwrap(item["conversations"] as? [[String: Any]])
+        let byID = Dictionary(uniqueKeysWithValues: list.map { ($0["id"] as! String, $0) })
+        XCTAssertEqual(byID[ok]?["result"] as? String, "deleted")
+        XCTAssertEqual((byID[ok]?["codexDelete"] as? [String: Any])?["id"] as? String, ok)
+        XCTAssertEqual((byID[ok]?["codexDelete"] as? [String: Any])?["exitCode"] as? Int, 0)
+        XCTAssertEqual(byID[failing]?["result"] as? String, "failed")
+        XCTAssertEqual((byID[failing]?["codexDelete"] as? [String: Any])?["exitCode"] as? Int, 1)
+        XCTAssertEqual(byID[failing]?["source"] as? String, "codex")
+        XCTAssertEqual(byID[failing]?["threadIds"] as? [String], [failing])
+    }
+
     private func rollout(_ id: String, days: Double, internalID: String? = nil) -> String {
         """
         {"type":"session_meta","payload":{"id":"\(internalID ?? id)"}}

@@ -310,10 +310,10 @@ final class TrashModel: ObservableObject {
         alert.addButton(withTitle: tx("Empty Trash", "Vaciar Papelera")).hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         working = true; message = ""
-        let before = DiskInfo.read()?.available ?? 0
+        let before = DiskSpaceCache.shared.fresh()?.available ?? 0
         TrashService.empty { ok in
             self.working = false
-            let freed = max(0, (DiskInfo.read()?.available ?? 0) - before)
+            let freed = max(0, (DiskSpaceCache.shared.fresh()?.available ?? 0) - before)
             self.message = ok ? tx("Trash emptied. Freed about \(diskBytes(freed)).", "Papelera vaciada. Liberados unos \(diskBytes(freed)).") : tx("Couldn't empty the Trash.", "No se pudo vaciar la Papelera.")
             log("trash: emptied=\(ok)")
             self.refresh()

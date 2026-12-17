@@ -806,12 +806,12 @@ struct SystemPane: View {
             let preferred = SystemMetric(rawValue: ConfigStore.shared.config.monitorBarMetric) ?? .cpu
             tab = SystemPanelModel.initialTab(m.snapshot(), preferred: preferred)
             m.sampleProcesses()
-            advisor.refresh(disk: DiskInfo.read())
+            advisor.refresh(disk: DiskSpaceCache.shared.current())
         }
         .onReceive(Timer.publish(every: ProcessReading.samplingInterval, on: .main, in: .common).autoconnect()) { _ in
             m.tick()
             m.sampleProcesses()
-            advisor.refresh(disk: DiskInfo.read())
+            advisor.refresh(disk: DiskSpaceCache.shared.current())
             if !advisor.visible && page == .restart { page = .main }
         }
     }

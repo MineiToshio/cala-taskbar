@@ -110,6 +110,7 @@ struct WorktreeProcessUsage {
             let result = kill(user.pid, number)
             let gone = result != 0 && errno == ESRCH
             NSLog("Cala cleanup signal %d pid %d (%@) result %d", number, user.pid, user.name, result)
+            if result == 0 { CleanupHistory.activeRun?.noteClosedProcess(pid: user.pid, name: user.name) }
             return result == 0 || gone
         }
         func wait(_ pending: Set<Owner>, seconds: Double) -> Set<Owner> {

@@ -1946,7 +1946,8 @@ final class CleanupModel: ObservableObject {
         }
         offerScanQueue.async {
             guard !token.isCancelled else { return }
-            let disk = DiskInfo.read()
+            // The window just opened or a rescan began: the owner needs the real figure.
+            let disk = DiskSpaceCache.shared.fresh()
             let context = contextTask.wait()
             guard !token.isCancelled else { return }
             DispatchQueue.main.async {
@@ -2662,19 +2663,31 @@ final class CleanupModel: ObservableObject {
         guard let removal = approvedRemoval, let confirmation, !working else { return }
         let plan = removal.plan, offers = removal.offers
         working = true
+        DiskSpaceCache.shared.deletionInProgress = true
         // One focus guard for the whole deletion, browser relaunches included.
         if finished == nil { CleanupFocusReturnWatcher.beginOperation() }
         discardConfirmation()
         cancelScan()
         @Sendable func worktreeItem(_ row: WorktreeRow) -> CleanupDeletionRun.Item {
-            .init(id: row.id, name: row.displayName, path: row.id, estimatedBytes: row.deleteBytes)
+            .init(id: row.id, name: row.displayName, path: row.id, estimatedBytes: row.deleteBytes,
+                  history: .init(id: row.id, title: row.displayName, source: "worktrees", kind: "worktree",
+                                 paths: [row.id], estimatedBytes: row.deleteBytes))
         }
         @Sendable func offerItem(_ row: CleanupRow) -> CleanupDeletionRun.Item {
             .init(id: row.id, name: row.title, path: row.paths.first ?? row.revealPath ?? row.measureRoots.first ?? row.identities.keys.min(),
-                  estimatedBytes: row.estimate?.bytes)
+                  estimatedBytes: row.estimate?.bytes, history: row.historyInfo)
         }
+        let history = CleanupHistory.shared.beginRun(.init(
+            appVersion: Telemetry.appVersion(), appBuild: Telemetry.appBuild(), account: NSUserName(),
+            tab: filter == .safe ? "safe" : "all", conversationFilter: conversationFilter.rawValue,
+            rows: offers.map { .init(id: $0.id, title: $0.title, source: $0.source.rawValue, filter: $0.conversationFilter?.rawValue) },
+            worktrees: plan.deletions.map { .init(id: $0.id, title: $0.displayName, source: "worktrees") },
+            selectedItems: confirmation.count,
+            estimatedBytes: confirmation.total.incomplete ? nil
+                : CleanupDeletionBreakdown.Estimate.sum(confirmation.total.freed, confirmation.total.estimatedFreed),
+            estimateIncomplete: confirmation.total.incomplete || confirmation.total.isProvisional))
         let run = CleanupDeletionRun(items: plan.deletions.map(worktreeItem) + offers.map(offerItem),
-                                     selection: confirmation.total)
+                                     selection: confirmation.total, history: history)
         deletionRun = run
         run.observe { [weak self] snapshot in
             guard let self else { return }
@@ -2682,6 +2695,8 @@ final class CleanupModel: ObservableObject {
             guard let completion = snapshot.completion else { return }
             self.deletionRun = nil
             self.applyRemoval(snapshot, completion: completion)
+            DiskSpaceCache.shared.deletionInProgress = false
+            DiskSpaceCache.shared.invalidate()
             self.result = completion.result
             self.working = false
             if finished == nil {
@@ -2729,6 +2744,7 @@ final class CleanupModel: ObservableObject {
             }
             let plan = prepared.plan, offers = prepared.offers
             let before = freeBytes()
+            history.recordFreeSpace(before: before, after: nil)
             var outcome = WorktreeRemoval.Outcome()
             if !plan.isEmpty {
                 if let runWorktrees {
@@ -2771,6 +2787,7 @@ final class CleanupModel: ObservableObject {
             }
             let removed = Set(outcome.removed)
             let after = freeBytes()
+            history.recordFreeSpace(before: nil, after: after)
             let freed = before.flatMap { start in after.map { $0 - start } }
             let browsers = Array(Set(executions.compactMap(\.browserIssue)))
             let skipped = executions.filter { !$0.result.done && $0.browserIssue == nil }
@@ -2863,7 +2880,7 @@ final class CleanupModel: ObservableObject {
                                    readOnly: true, liveProcesses: true, onlyRepos: repos)
                 }
             }
-            let disk = DiskInfo.read()
+            let disk = DiskSpaceCache.shared.fresh()
             DispatchQueue.main.async {
                 guard let self, self.removalRefresh === token else { return }
                 let newRows = Dictionary(refreshed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
