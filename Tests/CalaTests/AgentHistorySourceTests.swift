@@ -1032,6 +1032,20 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(tools.deletes.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         XCTAssertEqual(result.problems, [tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + "1"])
+
+        ctx.liveUsage = {
+            WorktreeProcessUsage(owners: [WorktreeCleanupCore.realPath(path): [.uncertain]], watchers: [],
+                                 inaccessible: 0, loginAccounts: [], ownInspectionFailed: false)
+        }
+        let uncertain = source.perform(selection, ctx)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        XCTAssertTrue(uncertain.deletionWasBlocked)
+        XCTAssertEqual(uncertain.problems, [tx("Conversations kept because their use could not be checked: ",
+                                               "Conversaciones conservadas porque no se pudo comprobar su uso: ") + "1"])
+
+        var row = selection
+        row.processUsers = [.uncertain]
+        XCTAssertEqual(row.cleanupFacts.first?.label, tx("May be in use", "Puede estar en uso"))
     }
 
     func testEngineKeepsEveryOverlappingFilterSelectable() throws {

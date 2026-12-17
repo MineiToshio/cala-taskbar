@@ -335,7 +335,8 @@ struct AgentHistorySource: CleanupSource {
         guard !paths.isEmpty else { return .unknown }
         if let capture = ctx.liveUsage {
             guard let users = ctx.processUsers(for: paths, capture: capture) else { return .unknown }
-            return users.isEmpty ? .closed : .open
+            if users.contains(where: { !$0.isUncertain }) { return .open }
+            return users.isEmpty ? .closed : .unknown
         }
         var open = false
         for path in paths {

@@ -295,13 +295,14 @@ extension CleanupRow {
 
     var cleanupFacts: [CleanupStatus] {
         var facts: [CleanupStatus] = []
-        if let owner = activeUser {
+        let uncertainUse = processUsers.contains(where: \.isUncertain)
+        if !uncertainUse, let owner = activeUser {
             let protected = processUsers.filter { !$0.canTerminate }.min { $0.pid < $1.pid }
             facts.append(.observedUse(protected ?? owner, protected: protected != nil))
         }
-        if usageInspectionFailed {
+        if usageInspectionFailed || uncertainUse {
             facts.append(.unverified(tx("File use could not be checked.", "No se pudo comprobar el uso de los archivos."),
-                                     label: tx("Use not checked", "Uso sin comprobar")))
+                                     label: tx("May be in use", "Puede estar en uso")))
         }
         if let blockedReason {
             let shared = source == .toolCaches && blockedReason == ToolCacheSource.sharedStore
