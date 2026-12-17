@@ -47,11 +47,19 @@ final class DiskSpaceCache: @unchecked Sendable {
     private let condition = NSCondition()
     private let clock: () -> Date
     private let reader: () -> DiskInfo?
-    private var cached: (info: DiskInfo?, readAt: Date)?
+    private var cached: (info: DiskInfo?, readAt: Date, sequence: Int)?
+    private var lastSequence = 0
     private var deleting = false
     private var readCount = 0
     private var measuring = false
     private var generation = 0
+
+    /// A reading and the order it was started in: a later-started measurement has a higher `sequence`, so a
+    /// publisher can drop a result that is older than one it already showed.
+    struct Reading {
+        let info: DiskInfo?
+        let sequence: Int
+    }
 
     init(clock: @escaping () -> Date = Date.init, reader: @escaping () -> DiskInfo? = DiskInfo.measure) {
         self.clock = clock
@@ -88,18 +96,23 @@ final class DiskSpaceCache: @unchecked Sendable {
         }
         measuring = true
         let epoch = generation
+        lastSequence += 1
+        let sequence = lastSequence
         condition.unlock()
-        return measure(startedAt: now, epoch: epoch)
+        return measure(startedAt: now, epoch: epoch, sequence: sequence).info
     }
 
     /// A reading that started after this call. Waits for one in flight, then measures if that one is too old.
-    func fresh() -> DiskInfo? {
+    func fresh() -> DiskInfo? { freshReading().info }
+
+    /// `fresh()` with the order the measurement was started in.
+    func freshReading() -> Reading {
         let requested = clock()
         condition.lock()
         while true {
             if let cached, cached.readAt >= requested {
                 condition.unlock()
-                return cached.info
+                return Reading(info: cached.info, sequence: cached.sequence)
             }
             if measuring {
                 condition.wait()
@@ -107,8 +120,10 @@ final class DiskSpaceCache: @unchecked Sendable {
             }
             measuring = true
             let epoch = generation
+            lastSequence += 1
+            let sequence = lastSequence
             condition.unlock()
-            return measure(startedAt: clock(), epoch: epoch)
+            return measure(startedAt: clock(), epoch: epoch, sequence: sequence)
         }
     }
 
@@ -120,16 +135,16 @@ final class DiskSpaceCache: @unchecked Sendable {
         }
     }
 
-    private func measure(startedAt: Date, epoch: Int) -> DiskInfo? {
+    private func measure(startedAt: Date, epoch: Int, sequence: Int) -> Reading {
         let info = reader()
         condition.lock()
         readCount += 1
         // A reading that began before an `invalidate()` may predate the change it was invalidated for.
-        if epoch == generation { cached = (info, startedAt) }
+        if epoch == generation { cached = (info, startedAt, sequence) }
         measuring = false
         condition.broadcast()
         condition.unlock()
-        return info
+        return Reading(info: info, sequence: sequence)
     }
 }
 

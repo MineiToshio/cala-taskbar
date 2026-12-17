@@ -314,14 +314,23 @@ final class CleanupHistory: @unchecked Sendable {
         if let id = conversation.codexDeleteID {
             codex = ["id": id, "exitCode": conversation.codexExitCode.map { Int($0) }, "note": conversation.codexNote]
         }
-        let paths = Array(conversation.paths.prefix(Self.maxListEntries))
+        let limited = Self.bounded(conversation.paths, entries: Self.maxListEntries, bytes: 32 * 1024)
+        let paths = limited.kept
         let threads = conversation.threadIDs.map { Array($0.prefix(Self.maxListEntries)) }
         return ["id": conversation.id, "source": conversation.source, "paths": paths,
-                "pathsOmitted": conversation.paths.count > paths.count ? conversation.paths.count - paths.count : nil,
+                "pathsOmitted": limited.omitted > 0 ? limited.omitted : nil,
                 "lastActivity": conversation.lastActivity, "bytes": conversation.bytes,
                 "freedBytes": conversation.freedBytes, "result": conversation.result,
                 "reason": conversation.reason.map(Self.bounded),
                 "threadIds": threads, "codexDelete": codex]
+    }
+
+    /// The part of a conversation record that survives when the whole record is too big for one line.
+    private func minimalConversationRecord(_ conversation: Conversation) -> [String: Any?] {
+        ["id": String(conversation.id.prefix(256)), "source": conversation.source,
+         "lastActivity": conversation.lastActivity, "bytes": conversation.bytes, "freedBytes": conversation.freedBytes,
+         "result": conversation.result, "reason": conversation.reason.map(Self.bounded),
+         "pathsOmitted": conversation.paths.isEmpty ? nil : conversation.paths.count, "truncated": true]
     }
 
     /// Turns a record into one JSON line. Dates become ISO 8601 text, nils are dropped.
@@ -355,6 +364,18 @@ final class CleanupHistory: @unchecked Sendable {
     static let maxListEntries = 50
     private static let maxTextBytes = 4096
 
+    /// Keeps entries while the list stays within `entries` items and `bytes` of text; the rest is only counted.
+    private static func bounded(_ paths: [String], entries: Int, bytes: Int) -> (kept: [String], omitted: Int) {
+        var kept: [String] = []
+        var size = 0
+        for path in paths {
+            size += path.utf8.count + 3
+            if kept.count >= entries || size > bytes { break }
+            kept.append(path)
+        }
+        return (kept, paths.count - kept.count)
+    }
+
     private static func bounded(_ text: String) -> String {
         text.utf8.count <= maxTextBytes ? text : String(text.prefix(maxTextBytes)) + "…"
     }
@@ -363,9 +384,12 @@ final class CleanupHistory: @unchecked Sendable {
     /// of `chunks`, each repeating the item fields) so that no line passes `maxLineBytes` and nothing is dropped.
     private func writeItem(_ base: [String: Any?], conversations: [Conversation]) {
         var base = base
-        if let paths = base["paths"] as? [String], paths.count > Self.maxListEntries * 10 {
-            base["paths"] = Array(paths.prefix(Self.maxListEntries * 10))
-            base["pathsOmitted"] = paths.count - Self.maxListEntries * 10
+        if let paths = base["paths"] as? [String] {
+            let limited = Self.bounded(paths, entries: Self.maxListEntries * 10, bytes: 64 * 1024)
+            if limited.omitted > 0 {
+                base["paths"] = limited.kept
+                base["pathsOmitted"] = limited.omitted
+            }
         }
         base["reason"] = (base["reason"] as? String).map(Self.bounded)
         guard !conversations.isEmpty else { return write(record: base) }
@@ -373,8 +397,13 @@ final class CleanupHistory: @unchecked Sendable {
         var chunks: [[[String: Any?]]] = [[]]
         var size = overhead
         for conversation in conversations {
-            let record = conversationRecord(conversation)
-            let cost = (line(["c": record])?.count ?? 2048) + 1
+            var record = conversationRecord(conversation)
+            var cost = (line(["c": record])?.count ?? Self.maxLineBytes) + 1
+            if overhead + cost > Self.maxLineBytes {
+                // Oversized even on its own: keep what identifies the conversation and what happened to it.
+                record = minimalConversationRecord(conversation)
+                cost = (line(["c": record])?.count ?? 2048) + 1
+            }
             if size + cost > Self.maxLineBytes, !chunks[chunks.count - 1].isEmpty {
                 chunks.append([])
                 size = overhead
@@ -497,7 +526,7 @@ final class CleanupHistory: @unchecked Sendable {
         return rename(url.path, previousURL.path) == 0
     }
 
-    private enum Contents { case absent, unsafe, data(Data) }
+    private enum Contents { case absent, unsafe, tooLarge, data(Data) }
 
     private func readRegular(_ file: URL) -> Contents {
         let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -505,7 +534,8 @@ final class CleanupHistory: @unchecked Sendable {
         defer { close(descriptor) }
         var info = stat()
         // A file far past the cap is not ours to parse: leave it to the rotation.
-        guard fstat(descriptor, &info) == 0, isOwnedRegular(info), info.st_size <= off_t(maxBytes * 2) else { return .unsafe }
+        guard fstat(descriptor, &info) == 0, isOwnedRegular(info) else { return .unsafe }
+        guard info.st_size <= off_t(maxBytes * 2) else { return .tooLarge }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
@@ -536,8 +566,11 @@ final class CleanupHistory: @unchecked Sendable {
         stateLock.withLock { lastPruned = now }
         guard prepareDirectory() else { return noteFailure() }
         let cutoff = now.addingTimeInterval(-retention)
-        for file in [previousURL, url] { dropOldRecords(in: file, before: cutoff) }
+        // The previous generation is never larger than the cap; one that is (or is too big to read) is ours and goes.
         var info = stat()
+        if lstat(previousURL.path, &info) == 0, isOwnedRegular(info), info.st_size > off_t(maxBytes),
+           unlink(previousURL.path) != 0 { noteFailure() }
+        for file in [previousURL, url] { dropOldRecords(in: file, before: cutoff) }
         if lstat(url.path, &info) == 0, isOwnedRegular(info), info.st_size > off_t(maxBytes), !rotate() { noteFailure() }
     }
 
@@ -546,6 +579,11 @@ final class CleanupHistory: @unchecked Sendable {
         switch readRegular(file) {
         case .absent: return
         case .unsafe: return noteFailure()
+        case .tooLarge:
+            // Not parsed. The active file is rotated by the caller; a previous one this big is removed (a regular
+            // file of ours, confirmed through the descriptor; `unlink` never touches a directory's contents).
+            if file == previousURL, unlink(file.path) != 0, errno != ENOENT { noteFailure() }
+            return
         case let .data(contents): data = contents
         }
         var kept = Data()

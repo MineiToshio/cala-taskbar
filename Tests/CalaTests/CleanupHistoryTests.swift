@@ -434,6 +434,80 @@ final class CleanupHistoryTests: XCTestCase {
         XCTAssertEqual(big?["pathsOmitted"] as? Int, 5000 - CleanupHistory.maxListEntries)
     }
 
+    private func oldRecordLine(_ run: String) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return "{\"ts\":\"" + formatter.string(from: now) + "\",\"type\":\"run\",\"run\":\"" + run + "\"}\n"
+    }
+
+    func testAPreviousFileOverTheCapIsRemovedEvenWhenTooBigToPrune() throws {
+        for size in [1500, 20_000] {   // over the 1000-byte cap; the second is also past twice the cap
+            try? FileManager.default.removeItem(at: directory)
+            try makeDirectory(directory)
+            let previous = directory.appendingPathComponent(CleanupHistory.previousFileName)
+            FileManager.default.createFile(atPath: previous.path, contents: Data(repeating: 0x41, count: size),
+                                           attributes: [.posixPermissions: 0o600])
+            let history = history(maxBytes: 1000)
+            _ = history.beginRun(info())
+            history.flush()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: previous.path), "size \(size)")
+            XCTAssertEqual(try records(history.url).count, 1)
+        }
+    }
+
+    func testAnActiveFileOverTheCapRotatesBeforeTheFirstAppend() throws {
+        try makeDirectory(directory)
+        let line = oldRecordLine("old")
+        let active = directory.appendingPathComponent(CleanupHistory.fileName)
+        FileManager.default.createFile(atPath: active.path, contents: Data(String(repeating: line, count: 30).utf8),
+                                       attributes: [.posixPermissions: 0o600])
+        let history = history(maxBytes: 1000)
+        XCTAssertGreaterThan(try FileManager.default.attributesOfItem(atPath: active.path)[.size] as? Int ?? 0, 1000)
+        let run = history.beginRun(info())
+        history.flush()
+        XCTAssertEqual(try records(history.url).map { $0["run"] as? String }, [run.id])
+        XCTAssertEqual(try records(history.previousURL).count, 30)
+    }
+
+    func testAConversationTooBigForOneLineKeepsItsIdentityAndOutcome() throws {
+        let history = history()
+        let run = history.beginRun(info())
+        var huge = CleanupHistory.Conversation(id: "huge-one", source: "codex", paths: ["/a", "/b", "/c"],
+                                               lastActivity: now, bytes: 77, freedBytes: 11, result: "kept",
+                                               reason: "Open elsewhere.")
+        huge.threadIDs = (0..<50).map { _ in String(repeating: "t", count: 10_000) }
+        let small = CleanupHistory.Conversation(id: "small-one", source: "codex", result: "deleted")
+        run.beginItem(.init(id: "row", title: "Codex", conversations: [huge, small]))
+        run.noteConversation(huge)
+        run.noteConversation(small)
+        run.finishItem(result: "partial", freedBytes: 11, reason: nil)
+        run.end(measuredFreedBytes: nil, canceled: false)
+        history.flush()
+        let text = try String(contentsOf: history.url, encoding: .utf8)
+        XCTAssertTrue(text.split(separator: "\n").allSatisfy { $0.utf8.count <= CleanupHistory.maxLineBytes })
+        let item = try XCTUnwrap(try records(history.url).first { $0["type"] as? String == "item" })
+        let list = try XCTUnwrap(item["conversations"] as? [[String: Any]])
+        let kept = try XCTUnwrap(list.first { $0["id"] as? String == "huge-one" })
+        XCTAssertEqual(kept["result"] as? String, "kept")
+        XCTAssertEqual(kept["reason"] as? String, "Open elsewhere.")
+        XCTAssertEqual(kept["bytes"] as? Int, 77)
+        XCTAssertNotNil(kept["lastActivity"] as? String)
+        XCTAssertEqual(kept["pathsOmitted"] as? Int, 3)
+        XCTAssertNil(kept["paths"])
+        XCTAssertEqual(list.count, 2)
+    }
+
+    func testAnOlderFreeSpaceReadingNeverReplacesANewerOneInTheCleanupWindow() {
+        let model = CleanupModel()
+        let older = DiskSpaceCache.Reading(info: DiskInfo(total: 100, available: 10, purgeable: 0), sequence: 4)
+        let newer = DiskSpaceCache.Reading(info: DiskInfo(total: 100, available: 90, purgeable: 0), sequence: 5)
+        model.publishDisk(newer)
+        model.publishDisk(older)
+        XCTAssertEqual(model.disk?.available, 90)
+        model.publishDisk(.init(info: DiskInfo(total: 100, available: 95, purgeable: 0), sequence: 6))
+        XCTAssertEqual(model.disk?.available, 95)
+    }
+
     func testTestsNeverUseTheRealLogFolder() {
         XCTAssertTrue(AppPaths.isRunningTests)
         XCTAssertNotEqual(AppPaths.logDirectory.standardizedFileURL, AppPaths.supportDirectory.standardizedFileURL)
@@ -545,6 +619,19 @@ final class DiskSpaceCacheTests: XCTestCase {
         release.signal()
         XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(cache.reads, 1)
+    }
+
+    func testEachMeasurementGetsAHigherSequenceAndASharedReadingKeepsItsOwn() {
+        let cache = cache()
+        let first = cache.freshReading()
+        XCTAssertEqual(cache.freshReading().sequence, first.sequence, "same instant: the same reading is shared")
+        now = now.addingTimeInterval(1)
+        let second = cache.freshReading()
+        XCTAssertGreaterThan(second.sequence, first.sequence)
+        now = now.addingTimeInterval(60)
+        _ = cache.current()
+        now = now.addingTimeInterval(1)
+        XCTAssertGreaterThan(cache.freshReading().sequence, second.sequence + 1)
     }
 
     func testAFailedReadingIsRetriedSoonerThanAGoodOne() {

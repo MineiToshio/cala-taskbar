@@ -310,13 +310,23 @@ final class TrashModel: ObservableObject {
         alert.addButton(withTitle: tx("Empty Trash", "Vaciar Papelera")).hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         working = true; message = ""
-        let before = DiskSpaceCache.shared.fresh()?.available ?? 0
-        TrashService.empty { ok in
-            self.working = false
-            let freed = max(0, (DiskSpaceCache.shared.fresh()?.available ?? 0) - before)
-            self.message = ok ? tx("Trash emptied. Freed about \(diskBytes(freed)).", "Papelera vaciada. Liberados unos \(diskBytes(freed)).") : tx("Couldn't empty the Trash.", "No se pudo vaciar la Papelera.")
-            log("trash: emptied=\(ok)")
-            self.refresh()
+        // Free space is measured off the main thread, before and after the Finder call.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let before = DiskSpaceCache.shared.fresh()?.available ?? 0
+            DispatchQueue.main.async {
+                TrashService.empty { ok in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let after = DiskSpaceCache.shared.fresh()?.available ?? 0
+                        DispatchQueue.main.async {
+                            self.working = false
+                            let freed = max(0, after - before)
+                            self.message = ok ? tx("Trash emptied. Freed about \(diskBytes(freed)).", "Papelera vaciada. Liberados unos \(diskBytes(freed)).") : tx("Couldn't empty the Trash.", "No se pudo vaciar la Papelera.")
+                            log("trash: emptied=\(ok)")
+                            self.refresh()
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -1129,6 +1129,14 @@ final class CleanupModel: ObservableObject {
     @Published private(set) var backups: [CalaBackup] = []
     @Published private(set) var trashedCopies: [WorktreeTrashRecord] = []
     @Published private(set) var disk: DiskInfo?
+    private var diskSequence = 0
+
+    /// Shows a free-space reading unless a newer one (started later) was already shown. Main thread.
+    func publishDisk(_ reading: DiskSpaceCache.Reading) {
+        guard reading.sequence >= diskSequence else { return }
+        diskSequence = reading.sequence
+        if let info = reading.info, disk != info { disk = info }
+    }
     let scanProgress = CleanupProgressObservation()
     var progress: CleanupScanProgress {
         get { scanProgress.value }
@@ -1947,12 +1955,12 @@ final class CleanupModel: ObservableObject {
         offerScanQueue.async {
             guard !token.isCancelled else { return }
             // The window just opened or a rescan began: the owner needs the real figure.
-            let disk = DiskSpaceCache.shared.fresh()
+            let disk = DiskSpaceCache.shared.freshReading()
             let context = contextTask.wait()
             guard !token.isCancelled else { return }
             DispatchQueue.main.async {
                 guard self.scanToken === token else { return }
-                self.disk = disk
+                self.publishDisk(disk)
                 self.scanContext = context
             }
             engine.scanProgressively(context, include: { row in
@@ -2699,8 +2707,8 @@ final class CleanupModel: ObservableObject {
             DiskSpaceCache.shared.invalidate()
             // Show the new free space now, without waiting for the rescan below.
             DispatchQueue.global(qos: .utility).async {
-                let disk = DiskSpaceCache.shared.fresh()
-                DispatchQueue.main.async { if disk != nil { self.disk = disk } }
+                let disk = DiskSpaceCache.shared.freshReading()
+                DispatchQueue.main.async { self.publishDisk(disk) }
             }
             self.result = completion.result
             self.working = false
@@ -2885,7 +2893,7 @@ final class CleanupModel: ObservableObject {
                                    readOnly: true, liveProcesses: true, onlyRepos: repos)
                 }
             }
-            let disk = DiskSpaceCache.shared.fresh()
+            let disk = DiskSpaceCache.shared.freshReading()
             DispatchQueue.main.async {
                 guard let self, self.removalRefresh === token else { return }
                 let newRows = Dictionary(refreshed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -2913,7 +2921,7 @@ final class CleanupModel: ObservableObject {
                     self.backups = (self.backups.filter { !repos.contains($0.repoRoot) } + copies.backups)
                         .sorted { $0.date > $1.date }
                 }
-                self.disk = disk
+                self.publishDisk(disk)
                 self.refreshSelectionSize(force: true)
                 self.cancelRemovalRefresh()
                 finished?()
