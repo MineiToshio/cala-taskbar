@@ -12,7 +12,7 @@ extension ZoneActivation {
 /// Points are CG global coordinates (top-left origin), exactly as the mouse events carry them.
 ///
 ///     idle --leftDown--> pressed(gen)                     [worker: window under the point]
-///     pressed --confirmDrag(gen)--> dragging              [worker saw an eligible window move]
+///     pressed --confirmDrag(gen)--> dragging              [worker saw a window move]
 ///     dragging --rightDown--> SWALLOW, toggle right-click mode (its rightUp is swallowed too)
 ///     dragging --Shift in the event flags--> Shift mode while held
 ///     dragging --reject(gen)--> idle                     [worker: the moving window cannot be placed]
@@ -39,7 +39,7 @@ struct ZoneDragMachine {
     private(set) var swallowRightUp = false
     /// The current press was confirmed as a window drag (survives cancel, cleared by reject and the next press).
     private(set) var confirmed = false
-    /// A detached window can still snap while this release is current.
+    /// A window can still snap while this release is current.
     private(set) var snapReleaseGeneration: UInt64?
     var activation: ZoneActivation = .both
     /// True while drags must be ignored (the zones editor is open).
@@ -129,7 +129,7 @@ struct ZoneDragMachine {
         if snapReleaseGeneration == gen { snapReleaseGeneration = nil }
     }
 
-    /// The worker could not resolve or place the confirmed window: back to idle without a snap. A swallowed
+    /// The confirmed window is ineligible: back to idle without a snap. A swallowed
     /// right down keeps its pending up, so the app still never sees an orphan up.
     mutating func reject(generation gen: UInt64) -> Bool {
         guard generation == gen, confirmed else { return false }
@@ -146,6 +146,97 @@ struct ZoneDragMachine {
         rightToggle = false
         snapReleaseGeneration = nil
         if resetButtons { swallowRightUp = false }
+    }
+}
+
+enum ZoneAXResolution<Window> {
+    case missing, ineligible, resolved(Window)
+}
+
+enum ZoneAXLookup {
+    enum Eligibility: Equatable {
+        case missing, ineligible(String?), eligible
+    }
+
+    static let maximumTimeout: Float = 0.25
+
+    static func messagingTimeout(until deadline: DispatchTime?, now: DispatchTime = .now()) -> Float? {
+        guard let deadline else { return maximumTimeout }
+        guard now < deadline else { return nil }
+        let remaining = Float(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+        return min(maximumTimeout, remaining)
+    }
+
+    static func window<Window>(matching key: ZoneRestore.WindowKey, in windows: [Window],
+                               identity: (Window) -> ZoneRestore.WindowKey?) -> Window? {
+        windows.first { identity($0) == key }
+    }
+
+    static func eligibility(role: String?, roleMayRecover: Bool,
+                            subrole: () -> (name: String?, mayRecover: Bool)) -> Eligibility {
+        guard role == "AXWindow" else {
+            return role == nil && roleMayRecover ? .missing : .ineligible(role)
+        }
+        let (name, mayRecover) = subrole()
+        // Sheets and system dialogs are never moved. App dialogs (AXDialog) are eligible.
+        if name == "AXSystemDialog" || name == "AXSheet" || name == "AXUnknown" { return .ineligible(name) }
+        return mayRecover ? .missing : .eligible
+    }
+}
+
+enum ZoneDragTarget<AXDrag, AppKitDrag> {
+    case accessibility(AXDrag)
+    case appKit(AppKitDrag)
+    case awaitingAX(ZoneDragCandidate.Window)
+
+    init?(resolving resolution: ZoneAXResolution<AXDrag>, window: ZoneDragCandidate.Window,
+          prepare: (AXDrag) -> AXDrag) {
+        switch resolution {
+        case .missing: self = .awaitingAX(window)
+        case .ineligible: return nil
+        case .resolved(let drag): self = .accessibility(prepare(drag))
+        }
+    }
+}
+
+/// Retry AX after a snap release, while the tap still recognizes its generation.
+struct ZoneDeferredSnap {
+    enum Step<Window> {
+        case cancelled, expired, ineligible
+        case retry(at: DispatchTime)
+        case snap(Window)
+    }
+
+    private static let retryIntervalNS: UInt64 = 40_000_000
+    static let settleDelay: DispatchTimeInterval = .nanoseconds(Int(retryIntervalNS))
+    let generation: UInt64
+    let releasedAt: DispatchTime
+    let deadline: DispatchTime
+
+    init(generation: UInt64, releasedAt: DispatchTime) {
+        self.generation = generation
+        self.releasedAt = releasedAt
+        deadline = releasedAt + .milliseconds(500)
+    }
+
+    func step<Window>(isCurrent: (UInt64) -> Bool, now: () -> DispatchTime = { .now() },
+                      resolve: () -> ZoneAXResolution<Window>) -> Step<Window> {
+        guard isCurrent(generation) else { return .cancelled }
+        let started = now()
+        guard started < deadline else { return .expired }
+        let result = resolve()
+        guard isCurrent(generation) else { return .cancelled }
+        guard now() < deadline else { return .expired }
+        switch result {
+        case .missing:
+            // Count from release so AX latency doesn't push the final 480 ms attempt past the deadline.
+            let elapsed = started.uptimeNanoseconds - releasedAt.uptimeNanoseconds
+            let nextSlot = elapsed / Self.retryIntervalNS + 1
+            let next = DispatchTime(uptimeNanoseconds: releasedAt.uptimeNanoseconds + nextSlot * Self.retryIntervalNS)
+            return .retry(at: min(deadline, next))
+        case .ineligible: return .ineligible
+        case .resolved(let window): return .snap(window)
+        }
     }
 }
 
@@ -288,6 +379,18 @@ enum ZoneWindowFit {
     private static let titleBandHeight: CGFloat = 40
     private static let restoredTitleBandHeight: CGFloat = 60
     private static let resizeEdge: CGFloat = 6
+
+    /// An app may clamp a resize to the source display, so repeat it after moving. Each call may block.
+    static func resizeAndPlace(_ target: CGRect, canPlace: () -> Bool, setSize: (CGSize) -> Bool,
+                               setPosition: (CGPoint) -> Void) -> Bool? {
+        guard canPlace() else { return nil }
+        let sized = setSize(target.size)
+        guard canPlace() else { return nil }
+        setPosition(target.origin)
+        guard canPlace() else { return nil }
+        _ = setSize(target.size)
+        return sized
+    }
 
     /// A drag counts as a window MOVE when the origin moved at least 3 pt and the size did not change
     /// (a size change is a resize, including left/top-edge resizes that also move the origin).

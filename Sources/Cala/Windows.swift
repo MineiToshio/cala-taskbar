@@ -223,9 +223,14 @@ enum WindowService {
     }
 
     static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
-        var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success else { return nil }
-        return v
+        let (value, error) = attribute(el, name)
+        return error == .success ? value : nil
+    }
+
+    static func attribute(_ element: AXUIElement, _ name: String) -> (value: CFTypeRef?, error: AXError) {
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        return (value, error)
     }
 
     static func windows(for pid: pid_t, run: ModuleCancellation? = nil, preview: PreviewQuery? = nil) -> [WinRef] {

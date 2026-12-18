@@ -21,18 +21,7 @@ final class ZoneWindowMover: @unchecked Sendable {
         var restoredSize: CGSize?
     }
 
-    private enum Target {
-        case accessibility(Drag)
-        case appKit(AppKitDrag)
-        case detached(ZoneDragCandidate.Window)
-    }
-
-    private enum Resolution {
-        case missing, ineligible, resolved(Drag)
-    }
-
-    private static let settleDelay: TimeInterval = 0.04
-    private static let detachedLookupLimit: TimeInterval = 0.5
+    private typealias Target = ZoneDragTarget<Drag, AppKitDrag>
 
     /// Apps whose windows are never zones targets (system UI, Stage Manager, security prompts).
     private static let deniedBundles: Set<String> = [
@@ -65,6 +54,14 @@ final class ZoneWindowMover: @unchecked Sendable {
 
     private func installationIsActive(_ generation: UInt64) -> Bool {
         !cancellation.isCancelled && SessionActivity.shared.isOnConsole && tap?.isFromCurrentInstallation(generation) == true
+    }
+
+    private func gestureIsCurrent(_ generation: UInt64) -> Bool {
+        installationIsActive(generation) && tap?.isCurrentGeneration(generation) == true
+    }
+
+    private func snapReleaseIsCurrent(_ generation: UInt64) -> Bool {
+        installationIsActive(generation) && tap?.isCurrentSnapRelease(generation: generation) == true
     }
 
     func press(generation: UInt64, at point: CGPoint, receiverID: CGWindowID, pointedID: CGWindowID) {
@@ -147,23 +144,24 @@ final class ZoneWindowMover: @unchecked Sendable {
             drags = drags.filter { $0.key + 8 > generation }
             if let detached {
                 // Chromium can publish the AX window only after the tab has finished detaching.
-                drags[generation] = .detached(detached)
+                drags[generation] = .awaitingAX(detached)
                 return
             }
             guard let now else { return }
-            guard case .resolved(let drag) = resolve(window, frame: now) else {
-                // Not a window zones may place: end the gesture without a snap. A swallowed right down
-                // keeps its pending up swallowed (the machine only drops the drag).
+            let resolution = resolve(window, reportMissing: true) { gestureIsCurrent(generation) }
+            guard gestureIsCurrent(generation) else { return }
+            guard let target = Target(resolving: resolution, window: window, prepare: { drag in
+                restoreIfSnapped(drag, start: window.frame, now: now, cursorX: point.x) { gestureIsCurrent(generation) }
+            }) else {
                 tap.rejectDrag(generation: generation)
                 return
             }
-            guard installationIsActive(generation) else { return }
-            drags[generation] = .accessibility(restoreIfSnapped(drag, start: window.frame, now: now, cursorX: point.x))
+            drags[generation] = target
         }
     }
 
     /// After the mouse-up of a confirmed drag: snap into `target` (zones mode) or finish a restore.
-    func finish(generation: UInt64, cursorX: CGFloat, target: CGRect?, usable: CGRect?) {
+    func finish(generation: UInt64, releasedAt: DispatchTime, cursorX: CGFloat, target: CGRect?, usable: CGRect?) {
         queue.async { [self] in
             guard installationIsActive(generation) else { return }
             guard let moving = drags.removeValue(forKey: generation) else {
@@ -171,30 +169,37 @@ final class ZoneWindowMover: @unchecked Sendable {
                 return
             }
             if let target, let usable {
-                // Let the app and the window server finish their own drag first.
-                let released = DispatchTime.now()
-                queue.asyncAfter(deadline: released + Self.settleDelay) { [self] in
+                let firstWork: DispatchTime
+                if case .awaitingAX = moving {
+                    firstWork = releasedAt
+                } else {
+                    // Let the app and the window server finish their own drag before placing the window.
+                    firstWork = releasedAt + ZoneDeferredSnap.settleDelay
+                }
+                queue.asyncAfter(deadline: firstWork) { [self] in
                     guard installationIsActive(generation) else { return }
                     switch moving {
                     case .accessibility(let drag):
-                        tap?.endSnapRelease(generation: generation)
-                        snap(drag, into: target, usable: usable) { installationIsActive(generation) }
+                        defer { tap?.endSnapRelease(generation: generation) }
+                        snap(drag, into: target, usable: usable) { snapReleaseIsCurrent(generation) }
                     case .appKit(let drag):
                         tap?.endSnapRelease(generation: generation)
                         DispatchQueue.main.async { [self] in
                             guard installationIsActive(generation) else { return }
                             snapAppKit(drag, into: target, usable: usable)
                         }
-                    case .detached(let window):
-                        snapDetached(window, generation: generation, into: target, usable: usable,
-                                     deadline: released + Self.detachedLookupLimit)
+                    case .awaitingAX(let window):
+                        let lookup = ZoneDeferredSnap(generation: generation, releasedAt: releasedAt)
+                        snapWhenAXAvailable(window, lookup: lookup, into: target, usable: usable)
                     }
                 }
             } else {
                 tap?.endSnapRelease(generation: generation)
                 switch moving {
                 case .accessibility(let drag):
-                    if let size = drag.restoredSize { finishRestore(drag, size: size, cursorX: cursorX) }
+                    if let size = drag.restoredSize {
+                        finishRestore(drag, size: size, cursorX: cursorX) { gestureIsCurrent(generation) }
+                    }
                 case .appKit(let drag):
                     if let size = drag.restoredSize {
                         DispatchQueue.main.async { [self] in
@@ -202,7 +207,7 @@ final class ZoneWindowMover: @unchecked Sendable {
                             finishAppKitRestore(drag, size: size, cursorX: cursorX)
                         }
                     }
-                case .detached:
+                case .awaitingAX:
                     break
                 }
             }
@@ -244,7 +249,13 @@ final class ZoneWindowMover: @unchecked Sendable {
     }
 
     /// The AX window behind a moving CG window, if zones may place it.
-    private func resolve(_ candidate: ZoneDragCandidate.Window, frame: CGRect?, reportMissing: Bool = true) -> Resolution {
+    private func resolve(_ candidate: ZoneDragCandidate.Window, deadline: DispatchTime? = nil,
+                         reportMissing: Bool = false, isCurrent: () -> Bool) -> ZoneAXResolution<Drag> {
+        func prepareQuery(_ element: AXUIElement) -> Bool {
+            guard isCurrent(), let timeout = ZoneAXLookup.messagingTimeout(until: deadline) else { return false }
+            return AXUIElementSetMessagingTimeout(element, timeout) == .success
+        }
+
         let key = candidate.key
         let bundle = Self.bundleID(for: key.pid)
         if Self.deniedBundles.contains(bundle) {
@@ -252,42 +263,63 @@ final class ZoneWindowMover: @unchecked Sendable {
             return .ineligible
         }
         let app = AXUIElementCreateApplication(key.pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        guard let windows = WindowService.attr(app, kAXWindowsAttribute) as? [AXUIElement] else {
-            if reportMissing { log("zones: ignoring drag, no AX windows for \(bundle.isEmpty ? "pid \(key.pid)" : bundle)") }
+        guard prepareQuery(app) else { return .missing }
+        let started = DispatchTime.now()
+        let (value, error) = WindowService.attribute(app, kAXWindowsAttribute)
+        guard error == .success, let windows = value as? [AXUIElement] else {
+            let elapsedMS = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+            let duration = String(format: "%.1f", elapsedMS)
+            let owner = bundle.isEmpty ? "pid \(key.pid)" : bundle
+            log("zones: AXWindows unavailable for \(owner), window \(key.windowID), AXError=\(error.rawValue), duration=\(duration)ms")
             return .missing
         }
-        var match = windows.first { element in
+        let match = ZoneAXLookup.window(matching: key, in: windows) { element in
+            var pid: pid_t = 0
             var id: CGWindowID = 0
-            return _AXUIElementGetWindow(element, &id) == .success && id == key.windowID
-        }
-        if match == nil, let frame {
-            // Fallback: the window whose AX frame is closest to the CG frame (it is moving, so allow some slack).
-            let scored = windows.compactMap { w in WindowService.frame(w).map { (w, hypot($0.minX - frame.minX, $0.minY - frame.minY)) } }
-            match = scored.filter { $0.1 < 40 }.min { $0.1 < $1.1 }?.0
+            guard AXUIElementGetPid(element, &pid) == .success, pid == key.pid, prepareQuery(element),
+                  _AXUIElementGetWindow(element, &id) == .success else { return nil }
+            return ZoneRestore.WindowKey(pid: pid, windowID: id)
         }
         guard let window = match else {
-            if reportMissing { log("zones: ignoring drag, window \(key.windowID) of \(bundle) not found via AX") }
+            if reportMissing { log("zones: window \(key.windowID) of \(bundle) not yet available via AX") }
             return .missing
         }
-        let role = WindowService.attr(window, kAXRoleAttribute) as? String
-        let subrole = WindowService.attr(window, kAXSubroleAttribute) as? String
-        // Sheets and system dialogs are never moved; app dialogs (AXDialog) are.
-        guard role == kAXWindowRole as String,
-              ![kAXSystemDialogSubrole as String, "AXSheet", kAXUnknownSubrole as String].contains(subrole ?? "") else {
-            log("zones: ignoring drag of \(bundle) (role \(role ?? "-"), subrole \(subrole ?? "-"))")
-            return .ineligible
+        guard prepareQuery(window) else { return .missing }
+        let (roleValue, roleError) = WindowService.attribute(window, kAXRoleAttribute)
+        let eligibility = ZoneAXLookup.eligibility(role: roleValue as? String, roleMayRecover: Self.isTransient(roleError)) {
+            guard prepareQuery(window) else { return (nil, true) }
+            let (subroleValue, subroleError) = WindowService.attribute(window, kAXSubroleAttribute)
+            return (subroleValue as? String, Self.isTransient(subroleError))
         }
-        if WindowService.isFullScreen(window) {
+        switch eligibility {
+        case .missing:
+            return .missing
+        case .ineligible(let role):
+            log("zones: ignoring drag of \(bundle) (ineligible AX role or subrole: \(role ?? "-"))")
+            return .ineligible
+        case .eligible:
+            break
+        }
+        guard prepareQuery(window) else { return .missing }
+        let (fullScreen, fullScreenError) = WindowService.attribute(window, "AXFullScreen")
+        if fullScreen as? Bool == true {
             log("zones: ignoring drag of \(bundle), full-screen window")
             return .ineligible
         }
-        guard Self.settable(window, kAXPositionAttribute) else {
+        if Self.isTransient(fullScreenError) { return .missing }
+        guard prepareQuery(window) else { return .missing }
+        var movable = DarwinBoolean(false)
+        let positionError = AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &movable)
+        if Self.isTransient(positionError) { return .missing }
+        guard positionError == .success, movable.boolValue else {
             log("zones: ignoring drag of \(bundle), position not settable")
             return .ineligible
         }
-        let resizable = Self.settable(window, kAXSizeAttribute)
-        return .resolved(Drag(key: key, window: window, app: app, resizable: resizable,
+        guard prepareQuery(window) else { return .missing }
+        var resizable = DarwinBoolean(false)
+        let sizeError = AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &resizable)
+        if Self.isTransient(sizeError) { return .missing }
+        return .resolved(Drag(key: key, window: window, app: app, resizable: sizeError == .success && resizable.boolValue,
                               original: candidate.frame, restoredSize: nil))
     }
 
@@ -369,61 +401,72 @@ final class ZoneWindowMover: @unchecked Sendable {
 
     /// A window still in the zone it was snapped to gets its original size back as soon as it is dragged,
     /// keeping the grab point under the cursor. If the app refuses mid-drag, `finishRestore` retries on mouse-up.
-    private func restoreIfSnapped(_ drag: Drag, start: CGRect, now: CGRect, cursorX: CGFloat) -> Drag {
-        guard let restored = records.restoreOnDrag(drag.key, current: now, cursorX: cursorX, initialFrameAX: start)
+    private func restoreIfSnapped(_ drag: Drag, start: CGRect, now: CGRect, cursorX: CGFloat,
+                                  canPlace: () -> Bool) -> Drag {
+        guard canPlace(),
+              let restored = records.restoreOnDrag(drag.key, current: now, cursorX: cursorX, initialFrameAX: start)
         else { return drag }
         var drag = drag
         drag.original = restored
         guard drag.resizable else { return drag }
         drag.restoredSize = restored.size
+        guard canPlace() else { return drag }
         Self.setSize(drag.window, restored.size)
+        guard canPlace() else { return drag }
         Self.setPosition(drag.window, restored.origin)
         log("zones: restored size \(Int(restored.width))×\(Int(restored.height)) on drag out")
         return drag
     }
 
-    private func finishRestore(_ drag: Drag, size: CGSize, cursorX: CGFloat) {
-        guard let frame = WindowService.frame(drag.window),
+    private func finishRestore(_ drag: Drag, size: CGSize, cursorX: CGFloat, canPlace: () -> Bool) {
+        guard canPlace(), let frame = WindowService.frame(drag.window),
               abs(frame.width - size.width) > 2 || abs(frame.height - size.height) > 2 else { return }
         let restored = ZoneRestore.restoredFrame(current: frame, originalSize: size, cursorX: cursorX)
+        guard canPlace() else { return }
         Self.setSize(drag.window, restored.size)
+        guard canPlace() else { return }
         Self.setPosition(drag.window, restored.origin)
         log("zones: restored size on mouse-up (the app refused it during the drag)")
     }
 
     // MARK: Snapping (worker)
 
-    private func snapDetached(_ window: ZoneDragCandidate.Window, generation: UInt64, into target: CGRect,
-                              usable: CGRect, deadline: DispatchTime) {
-        guard !cancellation.isCancelled, let tap, tap.isCurrentSnapRelease(generation: generation) else { return }
-        guard DispatchTime.now() < deadline else {
-            tap.endSnapRelease(generation: generation)
-            log("zones: detached window \(window.key.windowID) not found via AX before lookup expired")
-            return
-        }
-        // Match only the adopted ID. The source browser window can still overlap its frame.
-        switch resolve(window, frame: nil, reportMissing: false) {
-        case .resolved(let drag):
-            defer { tap.endSnapRelease(generation: generation) }
-            guard !cancellation.isCancelled, tap.isCurrentSnapRelease(generation: generation),
-                  DispatchTime.now() < deadline else { return }
-            snap(drag, into: target, usable: usable) {
-                !self.cancellation.isCancelled && tap.isCurrentSnapRelease(generation: generation)
+    private func snapWhenAXAvailable(_ window: ZoneDragCandidate.Window, lookup: ZoneDeferredSnap,
+                                     into target: CGRect, usable: CGRect) {
+        guard let tap else { return }
+        switch lookup.step(isCurrent: snapReleaseIsCurrent, resolve: {
+            resolve(window, deadline: lookup.deadline) { snapReleaseIsCurrent(lookup.generation) }
+        }) {
+        case .snap(let drag):
+            queue.asyncAfter(deadline: lookup.releasedAt + ZoneDeferredSnap.settleDelay) { [self] in
+                defer { tap.endSnapRelease(generation: lookup.generation) }
+                snap(drag, into: target, usable: usable) {
+                    snapReleaseIsCurrent(lookup.generation)
+                }
             }
-        case .missing:
-            queue.asyncAfter(deadline: min(deadline, .now() + Self.settleDelay)) { [self] in
-                snapDetached(window, generation: generation, into: target, usable: usable, deadline: deadline)
+        case .retry(let next):
+            queue.asyncAfter(deadline: next) { [self] in
+                snapWhenAXAvailable(window, lookup: lookup, into: target, usable: usable)
             }
         case .ineligible:
-            tap.endSnapRelease(generation: generation)
+            tap.endSnapRelease(generation: lookup.generation)
+        case .expired:
+            tap.endSnapRelease(generation: lookup.generation)
+            log("zones: AX lookup expired for pid \(window.key.pid), window \(window.key.windowID), drag \(lookup.generation)")
+        case .cancelled:
+            break
         }
     }
 
     private func snap(_ drag: Drag, into target: CGRect, usable: CGRect, canPlace: () -> Bool) {
         guard canPlace() else { return }
         let window = drag.window
+        // A deferred lookup may have shortened these timeouts to fit its remaining budget.
+        AXUIElementSetMessagingTimeout(drag.app, ZoneAXLookup.maximumTimeout)
+        AXUIElementSetMessagingTimeout(window, ZoneAXLookup.maximumTimeout)
         // Chromium/Electron animate and fight AX frame changes while enhanced UI is on; switch it off around the move.
         let enhanced = WindowService.attr(drag.app, "AXEnhancedUserInterface") as? Bool == true
+        guard canPlace() else { return }
         if enhanced { AXUIElementSetAttributeValue(drag.app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
         defer {
             if enhanced { AXUIElementSetAttributeValue(drag.app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
@@ -432,36 +475,36 @@ final class ZoneWindowMover: @unchecked Sendable {
             log("zones: snap skipped, the window is gone")
             return
         }
-        guard canPlace() else { return }
         if drag.resizable {
-            // Size, position, size: an app may clamp the size to the display the window is on before the move.
-            let sized = Self.setSize(window, target.size)
-            Self.setPosition(window, target.origin)
-            Self.setSize(window, target.size)
+            guard let sized = ZoneWindowFit.resizeAndPlace(target, canPlace: canPlace, setSize: {
+                Self.setSize(window, $0)
+            }, setPosition: {
+                Self.setPosition(window, $0)
+            }) else { return }
             if !sized { log("zones: app refused size (pid \(drag.key.pid))") }
             if let got = WindowService.frame(window), !ZoneWindowFit.matches(got, target) {
                 // Bigger than the zone (minimum size): start at the zone's corner, inside the screen. Smaller or
                 // rounded (terminal cells): accept the size and keep the zone's corner.
                 let placed = ZoneWindowFit.place(size: got.size, in: target, usable: usable, centered: false)
-                if abs(placed.minX - got.minX) > 1 || abs(placed.minY - got.minY) > 1 {
+                if (abs(placed.minX - got.minX) > 1 || abs(placed.minY - got.minY) > 1), canPlace() {
                     Self.setPosition(window, placed.origin)
                 }
             }
         } else {
             let placed = ZoneWindowFit.place(size: before.size, in: target, usable: usable, centered: true)
+            guard canPlace() else { return }
             Self.setPosition(window, placed.origin)
         }
-        guard let after = WindowService.frame(window) else { return }
-        records.recordSnap(drag.key, originalFrameAX: drag.original, snappedFrameAX: after)
+        guard let after = records.recordSnap(drag.key, originalFrameAX: drag.original,
+                                             readFrame: { WindowService.frame(window) }) else { return }
         log("zones: snapped pid=\(drag.key.pid) frame=\(Self.describe(after)) target=\(Self.describe(target))"
             + (drag.resizable ? "" : " (not resizable, centred)"))
     }
 
     // MARK: AX helpers
 
-    private static func settable(_ element: AXUIElement, _ attribute: String) -> Bool {
-        var settable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
+    private static func isTransient(_ error: AXError) -> Bool {
+        error == .cannotComplete || error == .invalidUIElement || error == .failure
     }
 
     @discardableResult

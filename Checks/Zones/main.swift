@@ -1202,6 +1202,194 @@ do {
 }
 
 do {
+    let point = CGPoint(x: 140, y: 110)
+    let window = ZoneDragCandidate.Window(key: .init(pid: 42, windowID: 2002),
+                                          frame: CGRect(x: 100, y: 100, width: 880, height: 640))
+    let releasedAt = DispatchTime(uptimeNanoseconds: 10_000_000_000)
+    let firstAttempt = releasedAt + ZoneDeferredSnap.settleDelay
+
+    let nearby = ZoneDragCandidate.Window(key: .init(pid: window.key.pid, windowID: 2004),
+                                         frame: window.frame.offsetBy(dx: 12, dy: 0))
+    let wrongOwner = ZoneDragCandidate.Window(key: .init(pid: 43, windowID: window.key.windowID), frame: window.frame)
+    expect("A partial AX list cannot choose a nearby window or the right ID from a different PID",
+           ZoneAXLookup.window(matching: window.key, in: [nearby, wrongOwner], identity: \.key) == nil)
+    expect("An AX list with the exact PID and ID resolves the dragged window",
+           ZoneAXLookup.window(matching: window.key, in: [nearby, wrongOwner, window], identity: \.key)?.key == window.key)
+
+    var readsSubrole = false
+    let sheet = ZoneAXLookup.eligibility(role: "AXSheet", roleMayRecover: false) {
+        readsSubrole = true
+        return (nil, true)
+    }
+    expect("A known AX sheet is rejected without waiting for an unavailable subrole",
+           sheet == .ineligible("AXSheet") && !readsSubrole)
+    expect("An AX window with a transient subrole failure can retry",
+           ZoneAXLookup.eligibility(role: "AXWindow", roleMayRecover: false, subrole: { (nil, true) }) == .missing)
+
+    func startDrag(_ resolution: ZoneAXResolution<ZoneRestore.WindowKey>)
+        -> (machine: ZoneDragMachine, generation: UInt64, target: ZoneDragTarget<ZoneRestore.WindowKey, Never>?) {
+        var machine = ZoneDragMachine()
+        machine.activation = .rightClick
+        let generation = machine.leftDown(at: point, shift: false, command: false)!
+        _ = machine.confirmDrag(generation: generation)
+        let target = ZoneDragTarget<ZoneRestore.WindowKey, Never>(resolving: resolution, window: window, prepare: { $0 })
+        if target == nil { _ = machine.reject(generation: generation) }
+        return (machine, generation, target)
+    }
+
+    var recovering = startDrag(.missing)
+    if case .awaitingAX(let deferred) = recovering.target {
+        expect("AX missing at drag start defers the original PID and exact window ID", deferred.key == window.key)
+    } else {
+        expect("AX missing at drag start defers the original PID and exact window ID", false)
+    }
+    expect("AX missing at drag start keeps right-click activation and consumes both events",
+           recovering.machine.rightDown(at: point) && recovering.machine.zonesMode && recovering.machine.rightUp())
+    expect("The selected zone remains active when releasing before AX recovers",
+           recovering.machine.leftUp(at: point, shift: false, command: false)?.zonesMode == true)
+    let recoveredLookup = ZoneDeferredSnap(generation: recovering.generation, releasedAt: releasedAt)
+    let wait = recoveredLookup.step(isCurrent: { recovering.machine.snapReleaseGeneration == $0 }, now: { firstAttempt },
+                                    resolve: { () -> ZoneAXResolution<ZoneRestore.WindowKey> in .missing })
+    if case .retry(let next) = wait {
+        expect("A missing AX window retries 40 ms later", next == firstAttempt + ZoneDeferredSnap.settleDelay)
+    } else {
+        expect("A missing AX window retries 40 ms later", false)
+    }
+    let recovered = recoveredLookup.step(isCurrent: { recovering.machine.snapReleaseGeneration == $0 },
+                                         now: { releasedAt + 0.44 }, resolve: { .resolved(window.key) })
+    if case .snap(let key) = recovered {
+        expect("Late AX recovery inside the release budget requests a snap for the original window", key == window.key)
+    } else {
+        expect("Late AX recovery inside the release budget requests a snap for the original window", false)
+    }
+
+    var missing = startDrag(.missing)
+    let down = missing.machine.rightDown(at: point)
+    let missingRelease = missing.machine.leftUp(at: point, shift: false, command: false)
+    expect("AX never recovers: the swallowed down still consumes exactly one up after release",
+           down && missingRelease?.zonesMode == true && missing.machine.rightUp() && !missing.machine.rightUp())
+    let missingLookup = ZoneDeferredSnap(generation: missing.generation, releasedAt: releasedAt)
+    var next = releasedAt
+    var attempts: [DispatchTime] = []
+    var expired = false
+    while attempts.count < 20 {
+        let step = missingLookup.step(isCurrent: { missing.machine.snapReleaseGeneration == $0 }, now: { next }) {
+            () -> ZoneAXResolution<ZoneRestore.WindowKey> in
+            attempts.append(next)
+            return .missing
+        }
+        if case .retry(let scheduled) = step {
+            next = scheduled
+        } else {
+            if case .expired = step { expired = true }
+            break
+        }
+    }
+    expect("AX never recovers: lookup runs from 0 through 480 ms and expires at 500 ms",
+           attempts == stride(from: 0, through: 480, by: 40).map { releasedAt + .milliseconds($0) }
+               && expired && next == releasedAt + .milliseconds(500))
+    missing.machine.endSnapRelease(generation: missing.generation)
+    expect("A normal right-click after the expired lookup passes through",
+           !missing.machine.rightDown(at: point) && !missing.machine.rightUp())
+
+    var lateTime = releasedAt + .milliseconds(440)
+    let lateRetry = recoveredLookup.step(isCurrent: { recovering.machine.snapReleaseGeneration == $0 },
+                                         now: { lateTime }) { () -> ZoneAXResolution<ZoneRestore.WindowKey> in
+        lateTime = releasedAt + .milliseconds(450)
+        return .missing
+    }
+    if case .retry(let scheduled) = lateRetry {
+        lateTime = scheduled
+        let lateSnap = recoveredLookup.step(isCurrent: { recovering.machine.snapReleaseGeneration == $0 },
+                                            now: { lateTime }) {
+            lateTime >= releasedAt + .milliseconds(460) ? .resolved(window.key) : .missing
+        }
+        if case .snap(let key) = lateSnap {
+            expect("A tab that appears in AX at 460 ms snaps on the scheduled 480 ms attempt",
+                   scheduled == releasedAt + .milliseconds(480) && key == window.key)
+        } else {
+            expect("A tab that appears in AX at 460 ms snaps on the scheduled 480 ms attempt", false)
+        }
+    } else {
+        expect("A tab that appears in AX at 460 ms snaps on the scheduled 480 ms attempt", false)
+    }
+    let deadline = recoveredLookup.deadline
+    expect("AX queries cap the timeout and recalculate it as the lookup deadline approaches",
+           ZoneAXLookup.messagingTimeout(until: deadline, now: firstAttempt) == 0.25
+               && ZoneAXLookup.messagingTimeout(until: deadline, now: releasedAt + 0.44) == 0.06
+               && ZoneAXLookup.messagingTimeout(until: deadline, now: releasedAt + .milliseconds(480)) == 0.02
+               && ZoneAXLookup.messagingTimeout(until: deadline, now: releasedAt + 0.49) == 0.01
+               && ZoneAXLookup.messagingTimeout(until: deadline, now: deadline) == nil)
+
+    var overdue = firstAttempt
+    let tooLate = recoveredLookup.step(isCurrent: { recovering.machine.snapReleaseGeneration == $0 }, now: { overdue }) {
+        overdue = releasedAt + 0.51
+        return .resolved(window.key)
+    }
+    if case .expired = tooLate {
+        expect("AX recovery after the deadline does not snap", true)
+    } else {
+        expect("AX recovery after the deadline does not snap", false)
+    }
+
+    let interrupted = recoveredLookup.step(isCurrent: { recovering.machine.snapReleaseGeneration == $0 },
+                                            now: { firstAttempt }) {
+        _ = recovering.machine.leftDown(at: point, shift: false, command: false)
+        return .resolved(window.key)
+    }
+    let stale = recoveredLookup.step(isCurrent: { recovering.machine.snapReleaseGeneration == $0 },
+                                      now: { firstAttempt }) { () -> ZoneAXResolution<ZoneRestore.WindowKey> in
+        expect("A stale release must skip AX before the lookup", false)
+        return .resolved(window.key)
+    }
+    if case .cancelled = interrupted, case .cancelled = stale {
+        expect("A newer press cancels an AX lookup before or during resolution", true)
+    } else {
+        expect("A newer press cancels an AX lookup before or during resolution", false)
+    }
+
+    var ineligible = startDrag(.ineligible)
+    expect("An ineligible window rejects the confirmed drag immediately",
+           ineligible.target == nil && ineligible.machine.phase == .idle
+               && ineligible.machine.leftUp(at: point, shift: false, command: false) == nil)
+    expect("Right-click with no drag passes through after an ineligible window is rejected",
+           !ineligible.machine.rightDown(at: point) && !ineligible.machine.rightUp())
+
+    for interruptAfter in 1...3 {
+        var drag = startDrag(.resolved(window.key))
+        _ = drag.machine.rightDown(at: point)
+        _ = drag.machine.rightUp()
+        _ = drag.machine.leftUp(at: point, shift: false, command: false)
+        var writes: [String] = []
+        func write(_ attribute: String) {
+            writes.append(attribute)
+            if writes.count == interruptAfter && interruptAfter < 3 {
+                _ = drag.machine.leftDown(at: point, shift: false, command: false)
+            }
+        }
+        let snapped = CGRect(x: 0, y: 25, width: 720, height: 875)
+        let result = ZoneWindowFit.resizeAndPlace(snapped, canPlace: { drag.machine.snapReleaseGeneration == drag.generation },
+                                                  setSize: { _ in write("size"); return true },
+                                                  setPosition: { _ in write("position") })
+        let expected = Array(["size", "position", "size"].prefix(interruptAfter))
+        expect("AX placement writes size, position, size only while its release is current (\(interruptAfter) writes)",
+               writes == expected && result == (interruptAfter == 3 ? true : nil))
+        if interruptAfter == 3 {
+            var records = ZoneRestore.Records()
+            let recorded = result.flatMap { _ in
+                records.recordSnap(window.key, originalFrameAX: window.frame, readFrame: {
+                    _ = drag.machine.leftDown(at: point, shift: false, command: false)
+                    return snapped
+                })
+            }
+            let restored = records.restoreOnDrag(window.key, current: snapped, cursorX: point.x)
+            expect("A new press during frame readback preserves the original size for drag-out restore",
+                   drag.machine.snapReleaseGeneration == nil && recorded == snapped && restored?.size == window.frame.size)
+        }
+    }
+}
+
+do {
     let frame = CGRect(x: 100, y: 100, width: 880, height: 640)
     let press = CGPoint(x: 140, y: 110)
     let point = CGPoint(x: 165, y: 130)

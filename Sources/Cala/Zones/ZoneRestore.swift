@@ -24,6 +24,13 @@ enum ZoneRestore {
             if order.count > 200 { records.removeValue(forKey: order.removeFirst()) }
         }
 
+        /// Read back a completed placement and save the frame used for a later drag-out restore.
+        mutating func recordSnap(_ key: WindowKey, originalFrameAX: CGRect, readFrame: () -> CGRect?) -> CGRect? {
+            guard let frame = readFrame() else { return nil }
+            recordSnap(key, originalFrameAX: originalFrameAX, snappedFrameAX: frame)
+            return frame
+        }
+
         // Confirm the window was still snapped at mouse-down, then restore from its live drag position.
         mutating func restoreOnDrag(_ key: WindowKey, current: CGRect, cursorX: CGFloat,
                                     initialFrameAX: CGRect? = nil) -> CGRect? {

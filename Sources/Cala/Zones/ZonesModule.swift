@@ -115,7 +115,10 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             },
             onMoveCheck: { [weak mover] gen in mover?.checkMove(generation: gen) },
             onSync: { [weak self] in ZoneDragTap.performOnMainDuringDrag { self?.sync(run) } },
-            onRelease: { [weak self] release in DispatchQueue.main.async { self?.release(release, run: run) } },
+            onRelease: { [weak self] release in
+                let releasedAt = DispatchTime.now()
+                DispatchQueue.main.async { self?.release(release, releasedAt: releasedAt, run: run) }
+            },
             onPendingEnd: { [weak mover] gen in mover?.discardProbe(generation: gen) })
         mover.attach(tap)
         tap.setActivation(ZoneActivation(config: config.config.zonesActivation))
@@ -339,7 +342,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         updateTarget(point: snapshot.point, command: snapshot.command)
     }
 
-    private func release(_ release: ZoneDragMachine.Release, run: UUID) {
+    private func release(_ release: ZoneDragMachine.Release, releasedAt: DispatchTime, run: UUID) {
         guard isRunning, SessionActivity.shared.isOnConsole, runID == run, let mover,
               tap?.isFromCurrentInstallation(release.generation) == true else { return }
         var target: CGRect?
@@ -361,7 +364,8 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             }
         }
         endSession()
-        mover.finish(generation: release.generation, cursorX: release.point.x, target: target, usable: usable)
+        mover.finish(generation: release.generation, releasedAt: releasedAt, cursorX: release.point.x,
+                     target: target, usable: usable)
     }
 
     private func startSession(_ generation: UInt64) {

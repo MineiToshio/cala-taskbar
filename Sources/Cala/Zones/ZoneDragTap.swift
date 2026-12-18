@@ -258,7 +258,7 @@ final class ZoneDragTap: @unchecked Sendable {
         return true
     }
 
-    /// The worker could not resolve the confirmed window: drop the drag and let main hide any overlay.
+    /// The confirmed window is ineligible: drop the drag and let main hide any overlay.
     func rejectDrag(generation: UInt64) {
         let sync = state.withLockUnchecked { s -> Bool in
             guard s.machine.reject(generation: generation), !s.syncPending else { return false }
@@ -303,6 +303,10 @@ final class ZoneDragTap: @unchecked Sendable {
 
     func isDragging(generation: UInt64) -> Bool {
         state.withLockUnchecked { $0.machine.generation == generation && $0.machine.phase == .dragging }
+    }
+
+    func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        state.withLockUnchecked { $0.port != nil && $0.machine.generation == generation }
     }
 
     func isInZonesMode(generation: UInt64) -> Bool {
