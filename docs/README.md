@@ -12,20 +12,27 @@ The original goal was a Windows-like experience on a Mac. The Dock plus DockDoor
 
 ## Documents
 
+Everything under `docs/` (all files are English except where noted).
+
 | File | Contents |
 |---|---|
 | [../README.md](../README.md) · [../README.es.md](../README.es.md) | Install guide for end users (English · Spanish) |
-| [release.md](release.md) | Signing, notarization, costs and the release checklist |
 | [features.md](features.md) | Everything Cala does and how to use it, including the modules |
+| [setup.md](setup.md) | Build and install, how a change is shipped, installation security, permissions, recommended system settings, start at login, other user profiles, crash reporting |
+| [configuration.md](configuration.md) | `config.json` reference, including the module and Zones keys |
+| [zones.md](zones.md) | Zones: gestures, layouts, storage format, monitors, editor, permissions, limits and the owner's manual test checklist |
 | [mail.md](mail.md) | Mail for maintainers: connection lifecycle and queue, optimistic actions and rollback, the server commands that must not change, body cache and prefetch, attachments, observability (`mail-timing`), measurements and checks |
 | [tasks.md](tasks.md) | Tasks for maintainers: the Google Cloud project and its limits, sign-in with PKCE and the loopback redirect, the token in the Keychain, sync and quota, checks |
-| [zones.md](zones.md) | Zones: gestures, layouts, storage format, monitors, editor, permissions, limits and the owner's manual test checklist |
-| [architecture.md](architecture.md) | Source layout, the module registry and lifecycles, how each part works, key technical decisions |
-| [setup.md](setup.md) | Build, permissions, auto-start, recommended system settings |
-| [configuration.md](configuration.md) | `config.json` reference, including the module and Zones keys |
+| [architecture.md](architecture.md) | Targets and helpers, source layout, module registry and lifecycles, how each part works, the cross-cutting mechanisms (sessions and event taps, panel policy, edge reveal, paths, logs and reports, signed updates, signing), the scripts and the automated checks |
+| [updates.md](updates.md) | In-app updates: design, the signed feed and keys, installer, rollback and blocked builds, deferral rules, release pipeline and the end-to-end fixture ladder |
+| [release.md](release.md) | Releases (Spanish): free ad-hoc release, optional Developer ID signing and notarization, environment variables, local development |
+| [releases/](releases/README.md) | Per-version release notes for the in-app updater and GitHub: `<version>.en.md` and `<version>.es.md` for every version in `VERSION`, committed with the change; the format rules are in `releases/README.md` (Spanish) |
+| [cleanup-deletion-review.md](cleanup-deletion-review.md) | Free up space (Spanish): review rounds of the permanent-deletion safety design and the 1.5.50 fast mode |
 | [revert.md](revert.md) | How to go back to the normal Dock and remove everything |
 | [troubleshooting.md](troubleshooting.md) | Known limits and fixes for common problems |
-| [roadmap.md](roadmap.md) | Pending ideas, including what Zones left out and the file manager project |
+| [roadmap.md](roadmap.md) | What is done, what Zones left out, pending ideas and the file manager project |
+
+`images/` holds the screenshots the root READMEs use (`bar.jpg`, `permissions.jpg`, `system-panel.jpg`, `welcome.jpg`).
 
 ## Quick start
 

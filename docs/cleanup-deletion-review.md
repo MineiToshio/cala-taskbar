@@ -40,6 +40,16 @@ Si Cala solo puede inspeccionar parcialmente un proceso de la misma cuenta y el 
 | `testConfirmationDisplaysExactSizeOfPinnedProject`, `testUnverifiedProjectOnlyConfirmsRemainingFoldersInsideItsRoot`, `testRejectsNestedPatchAddedAfterOffer` | Se reutiliza el tamaño estimado de las raíces aceptadas y se conserva la entrada nueva aunque ya se hayan borrado hermanos. |
 | `testIsolatedUnlinkCost` | `FastDeletionTests.testTenThousandFilesComparedWithRM` mide el flujo completo en un worktree y una caché temporales, separa la copia y usa controles idénticos con `/bin/rm -rf`. |
 
+## Cambios posteriores a 1.5.50 (estado actual)
+
+Esta sección recoge lo que cambió después del modo rápido. Si contradice una tabla histórica de abajo, vale esta.
+
+- **Dónde se abre.** Desde 1.5.53 ningún menú de clic derecho (barra ni icono de la barra de menús) ofrece «Liberar espacio», «Buscar proyectos en otra carpeta…» ni «Recuperar un worktree…» (commit 87c55ba; `CleanupWindowController.addMenuItems` desapareció de `BarModule`, `StatusItem` y `Cleanup.swift`). La ventana se abre desde el panel de Disco, fila «Revisar y liberar espacio…» (`Disk.swift`), Si la ventana ya existe (abierta o minimizada), reabrir la app la trae al frente (`handleApplicationReopen`). «Buscar proyectos en otra carpeta…» es un enlace en la cabecera de la ventana (`CleanupWindowController.searchProjects`) y «Recuperar un worktree…» está en el pie.
+- **Conversaciones de agentes.** Borrar conversaciones de Claude Code o Codex nunca cierra procesos (`allowProcessTermination = false` en `AgentHistorySource`): una conversación abierta se conserva. Las de Codex se borran con el comando propio de Codex.
+- **Uso incierto.** Un archivo abierto que libproc no puede ubicar se representa con `Owner.uncertain`, rotulado «Puede estar en uso: un archivo abierto que Cala no puede ubicar» (`WorktreeProcessUsage.swift`). Conserva el elemento y no tiene PID, por lo que nunca se le envían señales ni se incluye en un conjunto de procesos que Cala pueda cerrar. Una lectura imposible de la propia cuenta (`ownInspectionFailed`) hace que la fila se conserve.
+- **Quién puede cerrarse.** `Owner.canTerminate` exige PID mayor que 1, distinto de Cala, UID de la cuenta actual (501 o más), ejecutable conocido fuera de `/System/`, `/usr/libexec/`, `/sbin/` y `/usr/sbin/`, y que no sea `launchd`. Entre SIGTERM y SIGKILL (hasta 2 s de espera y 0,5 s después) vuelve a comprobar la identidad del proceso.
+- **Historial.** Cada limpieza se anota en `~/Library/Application Support/Cala/cleanup-history.jsonl` (JSON Lines, modo 0600, sin seguir enlaces): un registro `run`, uno `item` por elemento (con una entrada por conversación) y uno `end`. Se descartan los registros de más de 90 días y el archivo rota a `cleanup-history.1.jsonl` a los 5 MB (`CleanupHistory.swift`).
+
 ## Tercera ronda sobre ae8556d
 
 La revisión de Opus pasó en ese commit. Esta tabla recoge las correcciones de la tercera revisión de Codex y las decisiones D1 a D3. Las tablas de rondas anteriores conservan las líneas y el diseño de sus respectivos commits.

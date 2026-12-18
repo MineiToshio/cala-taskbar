@@ -1,6 +1,6 @@
 # In-app updates: design (v1)
 
-Status: implemented in the integration worktree. Release and multi-account acceptance are covered by the fixture ladder below.
+Status: implemented and shipping. Release and multi-account acceptance are covered by the fixture ladder below. Code references name files and symbols, not line numbers, because lines drift.
 - The repository is public.
 - The installed bundle belongs to the user (group `admin`, group-writable). Cala never asks for elevated privileges.
 - The release key is an encrypted file on the maintainer's Mac.
@@ -18,17 +18,17 @@ Now that installs need no privileges, the custom version is small. It verifies o
 
 ## 2. Ownership and who can update (no privilege escalation)
 
-- `install.sh` publishes the bundle as `<installing user>:admin` with mode `u+rwX,g+rwX,o-w`, i.e. 775/664. Before this change it was `root:admin` 755 (`install.sh:44-46`).
-  - `install.sh` keeps using `sudo` for its publish step. Moving an existing root-owned `Cala.app` into a staging folder needs write access to that directory (for `..`), and so does deleting the old root-owned tree. A user can do neither.
-  - From the second install on, everything is group-writable.
+- `install.sh` publishes the bundle as `<installing user>:admin` with mode `u+rwX,g+rwX,o-w` (setuid and setgid bits removed), i.e. 775/664. Before updates existed it was `root:admin` 755.
+  - `install.sh` uses `sudo` only when it cannot publish as the user (`can_publish_as_user`: the account is in `admin`, `/Applications` is writable and no entry of an existing bundle is out of the user's reach). It then re-runs the publish step under `sudo` and prints "Administrator access needed". Moving an existing root-owned `Cala.app` into a staging folder needs write access to that directory (for `..`), and so does deleting the old root-owned tree. A user can do neither.
+  - From the second install on, everything is group-writable and no password is asked.
 - `/Applications` is `root:admin` 775 with no sticky bit (verified with `ls -ld`). So any admin account can rename entries in it, and with group write on the bundle any admin account's Cala can update the shared copy.
   - The updater sets group write only on entries whose effective group is `admin`. In a standard account’s `~/Applications`, a retained `staff` group receives read and directory traversal permissions.
   - A DMG drag or `get-cala.sh` produces `<user>:admin` 755: new entries take the group of their parent folder. Updating such a copy works for its owner, and the update then adds `g+w`.
 - **Install path** (`UpdateRules.installPath`, pure):
-  - `.ready`: the bundle is in `/Applications` or `~/Applications`, not translocated, not running from the disk image (`AppLocation`, `Lifecycle.swift:107-121`). The user can write the bundle folder, its `Contents` and the parent folder (`access(W_OK)`).
+  - `.ready`: the bundle is in `/Applications` or `~/Applications`, not translocated, not running from the disk image (`AppLocation` in `Lifecycle.swift`). The user can write the bundle folder, its `Contents` and the parent folder (`access(W_OK)`).
   - `.needsAdmin`: anything else, for example a standard account or a copy owned by another user without group write. The UI says "Ask an administrator to install this update, or install it by hand" and links to the release page. Cala never escalates.
   - `.unsupported`: not in an Applications folder.
-- **Other accounts.** When one account installs, another account's Cala that is still running compares the on-disk marketing version and then the numeric build with the running copy. The existing `BundleUpdateMonitor` relaunches it when its session becomes active (`BundleUpdateMonitor.swift:60-118`).
+- **Other accounts.** When one account installs, another account's Cala that is still running compares the on-disk marketing version and then the numeric build with the running copy. `BundleUpdateMonitor.check` relaunches it once it has seen the same newer version on disk for at least 5 s and no `UpdatePolicy` blocker is active (an inactive session waits until it becomes active). If the relaunch is cancelled it retries 60 s later.
 
 ## 3. Feed
 
@@ -60,9 +60,9 @@ Manifest (signed):
 ```
 
 **Rules** (`UpdateRules.evaluate`, pure, each with a positive and a negative test):
-- **Schema:** `schema != 1` → `.manualInstall`. The UI offers the release page, so an old updater never guesses at a newer format.
-- **App identity:** `bundleId` must equal the running bundle's.
-- **Which is newer (finding 10).** `CFBundleVersion` is the git commit count, and `install.sh:20-28` bumps it past whatever is installed. A developer's local builds therefore outrank releases by build number. So the comparison is:
+- **Schema and payload:** `schema != 1` → `.manualInstall`. The UI offers the release page, so an old updater never guesses at a newer format. The same result comes from a payload that fails `validPayload` (a size outside 1 byte to 200 MB or an `unpackedSize` of 0, a SHA-256 that is not 64 hex characters, a note over 8 KB, a disallowed URL) and from a manifest whose version or build does not parse.
+- **App identity:** `bundleId` must equal the running bundle's (otherwise also `.manualInstall`).
+- **Which is newer (finding 10).** `CFBundleVersion` is the git commit count, and `install.sh` and `release.sh` bump it past whatever is installed. A developer's local builds therefore outrank releases by build number. So the comparison is:
   - the marketing version first (numeric `x.y.z`, the `VERSION` file and the tag);
   - the build only when the versions are equal.
   - It is offered only if it is newer than the running copy. Anything else is `.upToDate`, never an error.
@@ -70,17 +70,18 @@ Manifest (signed):
 - **Blocked or skipped:** a `version+build` in `blockedBuilds` (§6) is never offered or installed. `skippedVersion` hides the indicator and turns off auto-install for that version, but **Check for updates** still shows it.
 - **macOS version:** `minimumSystemVersion` must be at or below the current macOS, otherwise `.needsNewerMacOS`.
 - **URLs:** `dmg.url` must start with `https://github.com/MineiToshio/cala-taskbar/releases/download/`, and every redirect must stay on `https`. Test builds also allow `http://127.0.0.1:<port>/` (§4). Size and hash are signed, so the URL rule is hygiene, not integrity.
-- **Limits:** `size` at most 200 MB, each note at most 8 KB. Notes render as plain text with inline Markdown only.
+- **Limits:** `size` at most 200 MB, each note at most 8 KB (`release.sh` also refuses notes files over 8 KB). Notes render as plain text with inline Markdown only; links that are not `https` are dropped.
 - **Feed errors (finding 1):**
   - HTTP 404, 401, or 403 without a rate-limit header → `.feedUnavailable` ("Update information isn't available right now"). It is not `.upToDate`: a missing, private or broken feed must be visible, not silent.
-  - 429, or 403 with `Retry-After` or `X-RateLimit-Remaining: 0` → backoff.
+  - 429, or 403 with `Retry-After` or `X-RateLimit-Remaining: 0` → backoff (`.rateLimited`; the Settings row shows the `feedUnavailable` text meanwhile).
   - A transport error → `.offline`.
+  - A feed that is over 64 KB, has a bad envelope or a signature that no embedded key accepts → `.verificationFailed`, before any download.
 
 ## 4. Keys (finding 6)
 
 **Key file.** The private key exists only in `~/.config/cala/update-signing-key.json` (folder 700, file 600) and in the maintainer's password manager. It never enters the repo or any build. The scheme uses Apple frameworks only:
 - **Key:** Ed25519 (CryptoKit `Curve25519.Signing.PrivateKey`), stored as the 32-byte `rawRepresentation`.
-- **Passphrase:** read from `/dev/tty` with `readpassphrase(3)` (no echo, never argv or env), at least 12 characters, typed twice when generating.
+- **Passphrase:** read from `/dev/tty` with `readpassphrase(3)` (no echo, never argv or env), at least 12 characters, typed twice when generating. `sign` and `check-key` can also read it from a pipe with `--passphrase-fd` (a terminal descriptor is refused). `ship.sh --save-passphrase` stores it in the login Keychain (service `local.cala.update-signing`, account `update-signing-key.json`) and `release.sh` pipes it from `/usr/bin/security`; if the item is missing or does not open the key, the signer prompts on the terminal (see [release.md](release.md)).
 - **Key derivation:** PBKDF2-HMAC-SHA256 (CommonCrypto `CCKeyDerivationPBKDF`), 600,000 iterations, a random 16-byte salt (`SecRandomCopyBytes`), giving a 32-byte key.
 - **Encryption:** AES-256-GCM (CryptoKit `AES.GCM.seal`) with a random 12-byte nonce. The AAD is the UTF-8 of `cala-update-key-v1|<iterations>|<salt b64>|<publicKey b64>`, so changing the header or the public key breaks decryption.
 - **File format:**
@@ -101,8 +102,10 @@ The command refuses to overwrite an existing file. It prints the public key and 
 
 | Subcommand | What it does |
 |---|---|
-| `sign --key FILE --manifest M --out latest.json` | Asks for the passphrase interactively. `release.sh` calls it |
-| `verify --keys packaging/update-public-keys --feed latest.json [--dmg D]` | Checks the signature, and the DMG's size and SHA-256 when given |
+| `sign --key FILE --manifest M --out latest.json [--passphrase-fd FD]` | Asks for the passphrase on the terminal unless a descriptor is given. `release.sh` calls it |
+| `check-key --key FILE --passphrase-fd FD` | Checks that a passphrase opens the key file. `ship.sh --save-passphrase` uses it |
+| `verify --keys packaging/update-public-keys --feed latest.json [--dmg D]` | Checks the signature, and the DMG's size and SHA-256 when given. The keys file must hold one or two keys |
+| `verify-release --keys KEYS --feed FEED --dmg D --app APP --tag TAG --commit SHA` | Everything in `verify`, plus: the manifest commit equals the release commit, the tag is `v<version>`, the DMG name and URL are the release's, and the mounted app's Info.plist has the committed keys, the default feed URL, the manifest's version, build, bundle id and minimum macOS, no `CalaUpdateTest*` or `CalaQARegular` key, and the manifest's keychain helper hash. `release.sh` and `publish-github.sh` call it |
 | `testkey DIR` | Writes an *unencrypted* throwaway pair marked `"format":"cala-update-testkey-v1"`, for E2E only. It is deleted after the run, and `release.sh` cannot use it: verification against the committed keys fails |
 | `selftest` | Round-trips with an in-memory key, rejects a flipped byte, a wrong passphrase and a changed AAD |
 
@@ -110,7 +113,7 @@ The command refuses to overwrite an existing file. It prints the public key and 
 - `build.sh` copies the committed keys into Info.plist as `CalaUpdatePublicKeys`, and the feed URL as `CalaUpdateFeedURL`.
 - An empty key file means no updater: the Settings row says "This build can't update itself".
 - A build with `CALA_UPDATE_TEST=1` is compiled with `-Xswiftc -DCALA_UPDATE_TEST`. Only such a binary accepts:
-  - `CALA_UPDATE_PUBLIC_KEYS` and `CALA_UPDATE_FEED_URL` values that differ from the committed ones;
+  - `CALA_UPDATE_PUBLIC_KEYS` and `CALA_UPDATE_FEED_URL` environment values that differ from the committed ones (read only when `CalaUpdateTest=true`);
   - `http://127.0.0.1` URLs;
   - the `CalaUpdateTest*` Info.plist keys for faults and timings (§10).
   
@@ -118,7 +121,7 @@ The command refuses to overwrite an existing file. It prints the public key and 
 
 ## 5. Installing (in-process, background queue)
 
-All the work runs on `DispatchQueue(label: "Cala.update", qos: .utility)`. URLSession uses a background delegate queue, and subprocesses wait through their `terminationHandler` with timeouts (hdiutil 60 s, ditto 120 s). The main thread receives state changes and supplies the run-loop health ping. An explicit quit records its transaction synchronously once AppKit commits to exiting. The Switcher's keyboard tap runs on the main run loop (`Switcher.swift:221-227`) and so does the SIGTERM handler (`main.swift:49-64`), so blocking main would stall Cmd/Option+Tab (finding 3).
+All the work runs on `DispatchQueue(label: "Cala.update", qos: .utility)`. URLSession uses a background delegate queue, and subprocesses wait through their `terminationHandler` with timeouts (hdiutil 60 s, ditto 120 s). The main thread receives state changes and supplies the run-loop health ping. An explicit quit records its transaction synchronously once AppKit commits to exiting. The Switcher's keyboard tap does not run on main: `SessionEventTap` gives it its own thread (`Cala.switcher.tap`), so a blocked main thread does not freeze the tap. The tap handler still hands its commands to main (`DispatchQueue.main.async` in `Switcher.swift`), and so does the SIGTERM handler (`main.swift`), so blocking main would still stall Cmd/Option+Tab (finding 3).
 
 **Tools (finding 2).** `/usr/bin/lipo` is an `xcrun` shim (78 hard links to one binary) and fails on Macs without the Command Line Tools. The install path uses only:
 - **Real OS binaries:** `/usr/bin/hdiutil` and `/usr/bin/ditto`. Both are Mach-O with one link each (verified with `ls -l` and `file`). They run with an environment containing only `PATH=/usr/bin:/bin` and `DEVELOPER_DIR=/var/empty`.
@@ -151,7 +154,7 @@ All the work runs on `DispatchQueue(label: "Cala.update", qos: .utility)`. URLSe
    - Its architectures include this Mac's.
    - `LSMinimumSystemVersion` is at or below the current macOS.
    - Its designated requirement string equals the installed one (`identifier "local.cala"`), which keeps TCC grants ([TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements.md)).
-   - **Keychain helper, depending on how the installed copy is signed (finding 13; `build.sh:90` re-signs the helper in Developer ID mode):**
+   - **Keychain helper, depending on how the installed copy is signed (finding 13; `build.sh` re-signs the helper only in Developer ID mode):**
      - Ad-hoc (no Team ID): `Contents/Helpers/cala-keychain` must have the same SHA-256 as the installed helper and as `keychainHelperSHA256`. Partitions trust it by cdhash ([forum](https://developer.apple.com/forums/thread/845980)).
      - Team ID: same Team ID and identifier `local.cala.keychain`.
 6. **Normalize.**
@@ -170,7 +173,7 @@ All the work runs on `DispatchQueue(label: "Cala.update", qos: .utility)`. URLSe
 The UI shows **Restart now** only when a blocker is open (step 9 below). Otherwise the app relaunches:
 - If the user started the install and the only blocker is Settings, the update window or the updater itself, Cala validates the backup and live helper and calls `NSApp.terminate`, with the clean-exit marker and the Dock and menu bar restored. Never `kill`.
 - If the Zones editor, onboarding or a modal is open, the UI says "Installed. Cala restarts when you close <x>." It relaunches when that blocker clears, through a call from `UpdateService`. The updater owns this restart while its transaction is pending.
-- Between the swap and the relaunch, the Keychain helper refuses the old process with exit 77 (`MailService.swift:142,920`). While `UpdateService.pendingRestart` is set, Mail shows "Restarting to finish the update" instead of an error.
+- Between the swap and the relaunch, the Keychain helper refuses the old process with exit 77 (`MailKeychain.isRestartingForUpdate`, set by `UpdateService.pendingRestart`). While it is set, Mail shows "Restarting to finish the update" instead of an error.
 
 ## 6. Crash at launch: rollback, blocked builds, skip (findings 7, 8)
 
@@ -207,11 +210,11 @@ Before the exchange, the installer writes `~/Library/Application Support/Cala/up
 
 ## 8. UI (all strings `tx("en","es")`)
 
-**Indicators.** At least one is always visible, because the status item shows whenever the bar is off (`ModulePlan.swift:75`). They appear when an update is available and not skipped.
-- **Bar:** `UpdateButton`, drawn like a tray cell so it weighs no more than the clock or the battery: a 14 pt monochrome `arrow.down.app` over the new version in 9.5 pt, at the tray's 85 % ink, with a 6 pt dot in the theme accent (the same signal as the Settings sidebar dot). It uses the tray's hover highlight, has no animation and never escalates while it waits. The tooltip reads "Cala \(v) is available. Click to see what's new and install it." / "Cala \(v) está disponible. Haz clic para ver las novedades e instalarla." It sits right after the `Spacer`, before the Join pill, tray and clock (`BarView.swift:61-67`), so it does not need the Tray module. Its frame id is `updateID = "__update"`, and the click handler in `BarModule.swift:425-445` opens `UpdateWindowController`. Accessibility label: "Cala \(v) update available" / "Actualización de Cala \(v) disponible".
-- **Bar right-click menu** (`BarModule.swift:592`) and **status item menu** (`StatusItem.swift:40`): the first item is "Install Cala \(v)…" / "Instalar Cala \(v)…".
+**Indicators.** At least one is always visible, because the status item shows whenever the bar is off (`ModulePlan.showsStatusItem`). They appear when an update is available and not skipped.
+- **Bar:** `UpdateButton`, drawn like a tray cell so it weighs no more than the clock or the battery: a 14 pt monochrome `arrow.down.app` over the new version in 9.5 pt, at the tray's 85 % ink, with a 6 pt dot in the theme accent (the same signal as the Settings sidebar dot). It uses the tray's hover highlight, has no animation and never escalates while it waits. The tooltip reads "Cala \(v) is available. Click to see what's new and install it." / "Cala \(v) está disponible. Haz clic para ver las novedades e instalarla." It sits right after the `Spacer`, before the Join pill, tray and clock (`BarView.body`), so it does not need the Tray module. Its frame id is `updateID = "__update"`, and the primary-click branch for that id in `BarModule` opens `UpdateWindowController`. Accessibility label: "Cala \(v) update available" / "Actualización de Cala \(v) disponible".
+- **Bar right-click menus** (`BarModule.itemMenu` and `BarModule.settingsMenu`) and **status item menu** (`StatusItem.menuNeedsUpdate`), through `UpdateWindowController.menuItem()`: the first item is "Install Cala \(v)…" / "Instalar Cala \(v)…".
 - **Status item glyph:** gets a small dot, composited and still a template image.
-- **Settings sidebar:** a dot after "Help and diagnostics" (`SettingsWindow.swift:315-338`).
+- **Settings sidebar:** a 5 pt dot after "Help and diagnostics" (`SidebarItem` in `SettingsWindow.swift`), only while the offer is available (not skipped).
 
 **Update window** (about 420×380). It is shared with the Settings card.
 - Title: "Cala \(v) is available" / "Cala \(v) está disponible".
@@ -220,7 +223,7 @@ Before the exchange, the installer writes `~/Library/Application Support/Cala/up
 - Buttons: "Skip this version" / "Omitir esta versión", "Later" / "Más tarde", and the default button "Download and install" / "Descargar e instalar".
 - Caption: "Cala restarts by itself. It takes a few seconds." / "Cala se reinicia sola. Tarda unos segundos."
 
-**Settings → Help and diagnostics, first card** (`SupportSettings.swift:36-45`). The "Cala version" row stays. The "Updates" link row becomes:
+**Settings → Help and diagnostics, first card** (`AdvancedPane` in `Settings/SupportSettings.swift`; text comes from `UpdateState.message` in `UpdateWindow.swift`). The "Cala version" row stays. The "Updates" link row becomes:
 
 | State | Text (en / es) | Action |
 |---|---|---|
@@ -231,7 +234,7 @@ Before the exchange, the installer writes `~/Library/Application Support/Cala/up
 | skipped | You skipped Cala \(v). / Omitiste Cala \(v). | Download and install |
 | downloading | Downloading… \(p)% / Descargando… \(p)% | Cancel / Cancelar |
 | verifying / installing | Verifying… / Verificando… · Installing… / Instalando… | — |
-| pendingRestart | Installed. Cala restarts when you close \(x). / Instalada. Cala se reinicia cuando cierres \(x). | Restart now / Reiniciar ahora |
+| pendingRestart | Installed. Cala restarts when you close \(x). / Instalada. Cala se reinicia cuando cierres \(x). (\(x) is the Zones editor, Settings, the welcome window, the update window or "the dialog"; two blockers have their own text: "Installed. Cala restarts when this session is active." and "Installed. Cala restarts when you finish dragging.") | Restart now / Reiniciar ahora |
 | rolledBack | Cala \(v) didn't start, so \(cur) was restored. / Cala \(v) no arrancó, así que se restauró la \(cur). | — |
 | offline | Couldn't reach GitHub. Cala will try again later. / No se pudo conectar con GitHub. Cala lo intentará más tarde. | Try again / Reintentar |
 | feedUnavailable | Update information isn't available right now. / La información de actualizaciones no está disponible ahora. | Try again |
@@ -244,6 +247,8 @@ Before the exchange, the installer writes `~/Library/Application Support/Cala/up
 | manualInstall | This version must be installed by hand. / Esta versión se instala a mano. | Open release page |
 | unsupported | Updates work when Cala is in Applications. / Las actualizaciones funcionan cuando Cala está en Aplicaciones. | — |
 | unavailable | This build can't update itself. / Esta versión no puede actualizarse sola. | View releases online (existing link) |
+| failed | Cala couldn't install the update. / Cala no pudo instalar la actualización. | Try again |
+| restartFailed | Cala couldn't restart to finish the update. / Cala no pudo reiniciarse para terminar la actualización. | Restart now |
 
 Two switches follow the status row:
 - **Check for updates automatically / Buscar actualizaciones automáticamente:** on by default. The caption is honest (finding 15): "Once a day Cala asks GitHub whether there is a new version. GitHub sees your IP address and Cala's version, as with any download." / "Una vez al día Cala pregunta a GitHub si hay una versión nueva. GitHub ve tu dirección IP y la versión de Cala, como en cualquier descarga."
@@ -252,9 +257,9 @@ Two switches follow the status row:
 ## 9. Persistence
 
 - **`Config`:** `updateChecks = true` and `updateAutoInstall = false`, owned by `Settings/SupportSettings.swift`.
-  - `scripts/check-settings.sh` adds both to that file's list, changes the counts at line 63 to `(44, 3, 12, 59)` and updates the PASS message.
-  - Finding 12: `check-settings.sh:68-73` also compares a gitignored local file, `build/settings-audit/inventory.md`, when it exists. So the check can pass in a fresh worktree and fail in a checkout that has the file. After merging, the main session adds the two keys to that local file (§11 E0), or deletes it if it is obsolete.
-- **UserDefaults key `update.state`:** last attempt and success, failure count, `retryNotBefore`, the highest version seen, `skippedVersion`, `blockedBuilds`, the last envelope (shown offline, re-verified when loaded), the downloaded file, the last result. This is machine-local state, not preferences. It resets with `defaults delete local.cala update.state`.
+  - `scripts/check-settings.sh` lists both keys under `Settings/SupportSettings.swift` in its owner table; its PASS message counts every `Config` key by owner (`settings audit: 78/78 keys (55 Settings, 7 other UI, 16 internal)` at the time of writing).
+  - Finding 12: the same script also compares a gitignored local file, `build/settings-audit/inventory.md`, when it exists (the block that fails with "inventory.md classifications differ from their current owners"). So the check can pass in a fresh worktree and fail in a checkout that has the file. After merging, the main session adds the two keys to that local file (§11 E0), or deletes it if it is obsolete.
+- **UserDefaults key `update.state`:** last attempt, last manual attempt and last success, failure count, `retryNotBefore`, the highest version seen, `skippedVersion`, `blockedBuilds`, the last envelope (shown offline, re-verified when loaded), the downloaded file, whether the install failed, the last result (`Saved` in `UpdateService.swift`). This is machine-local state, not preferences. It resets with `defaults delete local.cala update.state`.
 - **Files in `~/Library/Application Support/Cala/`:** `update-pending.json`, `update-up-*`, `update-blocked.json` and `update-rollback` are written by the helper and by Cala (§6).
 
 ## 10. Release pipeline (existing scripts, documented in `docs/release.md`)
@@ -268,32 +273,37 @@ Two switches follow the status row:
 
 **`make-dmg.sh`:** honors `CALA_BUILD_DIR`.
 
-**`release.sh`**
-- Refuses to run with any `CALA_UPDATE_*` variable set.
-- Refuses a `VERSION` at or below the highest `v*` tag (finding 10).
-- Requires `docs/releases/<version>.en.md` and `.es.md`.
-- After the DMG:
+**`release.sh [commit]`** (the steps of the whole release, including `ship.sh` and `publish-github.sh`, are in [release.md](release.md))
+- Refuses to run with any `CALA_UPDATE_*` variable set, or with `CALA_QA_REGULAR`.
+- Builds the chosen commit in a temporary clean checkout (never the working tree), so the manifest's `commit` is the commit that was built.
+- Refuses a `VERSION` at or below the highest `v*` tag (finding 10), and a missing or over-8 KB `docs/releases/<version>.en.md` or `.es.md`.
+- Needs a non-empty `packaging/update-public-keys`, the key file `~/.config/cala/update-signing-key.json` and the Google OAuth client file (see [tasks.md](tasks.md)).
+- Runs every `scripts/check-*.sh` (in parallel unless `CALA_CHECKS_SERIAL=1`), except when `ship.sh` passes `--checked-parent <sha>`, which instead requires that the commit differs from its parent only in `VERSION` and its two notes. `--checks-only` runs just the checks on a copy of the tree.
+- After the DMG (notarized unless `CALA_SKIP_NOTARIZE`; ad-hoc builds skip it):
   1. Writes the manifest.
-  2. Runs `update-sign.swift sign`, which asks for the passphrase.
-  3. Runs `update-sign.swift verify --keys packaging/update-public-keys --dmg …`.
-  4. Mounts the DMG read-only and checks the app inside: `CalaUpdatePublicKeys` equals the committed keys, `CalaUpdateFeedURL` is the default, no `CalaUpdateTest*` key is present, the version and build equal the manifest's, and the `cala-keychain` SHA-256 equals `keychainHelperSHA256` (finding 9).
+  2. Runs the signer (`scripts/update-signer.sh` compiles and caches it), with the passphrase from the Keychain item or, failing that, typed on the terminal.
+  3. Runs `update-sign.swift verify --keys packaging/update-public-keys --feed … --dmg …`.
+  4. Mounts the DMG read-only and runs `update-sign.swift verify-release` on the app inside (see the subcommand table in §4): committed keys, default feed URL, no test keys, version, build, tag, commit and the `cala-keychain` SHA-256 (finding 9).
+- Also checks the release binary for the updater test notification string (`verify-release-binary.sh`).
+- Copies `Cala.app`, the DMG, its `.sha256` and `latest.json` to `build/` (or `CALA_BUILD_DIR`) and prints `CALA_RELEASE_COMMIT=<sha>`.
 
-**`publish-github.sh`**
-- Checks again that `latest.json` verifies against the committed keys and matches the DMG it uploads.
-- Uploads `latest.json` with the DMG and `.sha256`, and uses the two notes files in the body. The release stays a draft.
+**`publish-github.sh [--dry-run|--update-draft] [vX.Y.Z]`**
+- Copies the DMG, `.sha256` and `latest.json` to a private folder, verifies the feed against the keys of the tagged commit, mounts the private DMG and runs `verify-release` again.
+- Needs the tag pushed to GitHub and pointing at that commit.
+- Uploads `Cala-<version>.dmg`, its `.sha256`, `latest.json` and a copy named `Cala.dmg`, with both notes files in the body (English, then Spanish). The release stays a draft; `--update-draft` re-uploads to an existing draft, `--dry-run` only verifies.
 
-**After publishing the draft (finding 1, G0):** from a machine that is not logged in, run
+**After publishing the draft (finding 1, G0):** `ship.sh` already does this: for up to 3 minutes it downloads `releases/latest/download/latest.json` without credentials, compares it with the verified draft feed and runs `verify`, and turns the release back into a draft if that fails. By hand, from a machine that is not logged in, run
 
 ```bash
 curl -fsSL https://github.com/MineiToshio/cala-taskbar/releases/latest/download/latest.json -o /tmp/l.json
 swift scripts/update-sign.swift verify --keys packaging/update-public-keys --feed /tmp/l.json
 ```
 
-**`install.sh`:** publishes as `$USER:admin` with `g+w` (§2). It still uses `sudo` and still swaps atomically.
+**`install.sh`:** publishes as `$USER:admin` with `g+w` (§2), asking for `sudo` only when it cannot publish as the user, and swaps atomically (`renameatx_np`). With `CALA_INSTALL_PREBUILT=<Cala.app>` it installs that bundle (after `codesign --verify` and the keychain-helper check) instead of building; `ship.sh` uses it with the published DMG, so what is installed is what was published. It refuses a prebuilt bundle whose version is older than the installed one, or whose build number is not higher at the same version.
 
 **`scripts/make-update-fixture.sh` (new, test only):** `--out DIR --version V --build N --keys DIR [--corrupt sig|sha|size] [--crash-at-launch]`. It builds with `CALA_UPDATE_TEST=1 CALA_BUILD_DIR=DIR/app` into a DMG and a test-signed `latest.json` in `DIR`, and refuses an output folder inside the repository.
 
-**Bootstrap:** 1.0.0 installs have no updater. The first release with it is installed by hand once.
+**Bootstrap:** 1.0.0 installs have no updater. The first release with it is installed by hand once. `scripts/get-cala.sh` (the one-line installer in the README) is a separate path: it downloads the latest versioned DMG, checks its `.sha256` and installs it, and also works as a manual update.
 
 ## 11. End-to-end plan: the fixture ladder
 
@@ -305,7 +315,7 @@ The rules: one Cala instance only, `build/Cala.app` is never opened, and only th
 | E1 | agent | `swift scripts/update-sign.swift testkey "$T/keys"` | Test pair written |
 | E2 | agent | Fixtures: `scripts/make-update-fixture.sh --out "$T/f2" --version 0.0.2 --build 2 --keys "$T/keys"`; same for `f3 0.0.3 --crash-at-launch`, `f4 0.0.4 --corrupt sig`, `f5 0.0.5 --corrupt sha`, `f6 0.0.6 --corrupt size`, `f7 0.0.7` (clean), and `f1 0.0.1` (equal to the old build) | `latest.json` and DMG per folder |
 | E3 | agent | `mkdir "$T/serve"`, then `python3 -m http.server 8765 --bind 127.0.0.1 -d "$T/serve"` in the background. To serve fixture N, copy its `latest.json` and DMG into `serve/` (the manifest's URL points at `127.0.0.1:8765`) | — |
-| E4 | owner **[sudo]** | Record `defaults read com.apple.dock autohide-delay` first. Then `CALA_VERSION=0.0.1 CALA_UPDATE_TEST=1 CALA_UPDATE_PUBLIC_KEYS="$(cat $T/keys/public)" CALA_UPDATE_FEED_URL=http://127.0.0.1:8765/latest.json ./install.sh` | Old build 0.0.1 running. `stat -f '%Su:%Sg %Sp' /Applications/Cala.app` shows `<user>:admin drwxrwxr-x` |
+| E4 | owner (**[sudo]** only if `install.sh` asks) | Record `defaults read com.apple.dock autohide-delay` first. Then `CALA_VERSION=0.0.1 CALA_UPDATE_TEST=1 CALA_UPDATE_PUBLIC_KEYS="$(cat $T/keys/public)" CALA_UPDATE_FEED_URL=http://127.0.0.1:8765/latest.json ./install.sh` | Old build 0.0.1 running. `stat -f '%Su:%Sg %Sp' /Applications/Cala.app` shows `<user>:admin drwxrwxr-x` |
 | E5 | owner | Serve f1, then Settings → Check for updates | upToDate |
 | E6 | owner | Stop the server, then Check | offline. Then serve an empty folder (404): feedUnavailable |
 | E7 | owner | Serve f4, Check | verificationFailed before any download (signature) |
@@ -313,13 +323,13 @@ The rules: one Cala instance only, `build/Cala.app` is never opened, and only th
 | E9 | owner | Serve f2, Download and install | **No password dialog.** Relaunch as 0.0.2. One process (`pgrep -x Cala \| wc -l` = 1). Group admin, g+w. `codesign -d -r- /Applications/Cala.app` gives `identifier "local.cala"`. `scripts/verify-keychain-helper.sh /Applications/Cala.app/Contents/Helpers/cala-keychain --cdhash` passes. Dock autohide-delay is unchanged. Stage folder gone after the marker appears. This is the **App Management gate**: if the swap returns blockedByMacOS, stop and report |
 | E10 | owner | Serve f3, install | f3 aborts at launch, before modules start. Within the test timeout 0.0.2 is back. Settings shows rolledBack. `update-blocked.json` contains 0.0.3. Check again: not offered. Dock autohide-delay unchanged |
 | E11 | owner | Serve f7, press Skip this version | Indicator gone, Settings shows skipped, and the install from Settings still works → 0.0.7 |
-| E12 | owner **[sudo]** | Faults: reinstall an old build as in E4, adding `CALA_UPDATE_TEST_FAULT=before-swap` (build.sh bakes it into the plist). Install f2: target inode unchanged. Repeat with `after-swap`: the old process exits at exchange. Its already-armed helper opens the new build and restores the old build on a missing health receipt | As stated |
+| E12 | owner (**[sudo]** only if asked) | Faults: reinstall an old build as in E4, adding `CALA_UPDATE_TEST_FAULT=before-swap` (build.sh bakes it into the plist). Install f2: target inode unchanged. Repeat with `after-swap`: the old process exits at exchange. Its already-armed helper opens the new build and restores the old build on a missing health receipt | As stated |
 | E13 | owner | Auto-install: in the E12 build, also set `CALA_UPDATE_TEST_IDLE_SECONDS=30`. Turn **Install updates automatically** on, serve f7, leave the Mac idle. Repeat with a video playing, and with the Zones editor open | It installs while idle, and waits while the video plays or the editor is open |
 | E14 | owner | Second admin account: log into the other admin account while the first one's Cala is on 0.0.2. Serve f7 there and install | Works without a password. Back in the first session, its Cala relaunches as 0.0.7 once the session is active |
 | E15 | owner | **Permissions and Keychain after each install** (E9, E11, E14): `grep 'launch:' ~/Library/Application\ Support/Cala/debug.log \| tail -1`. This needs a new log line, `launch: version=… accessibility=… screenRecording=…`, from `AXIsProcessTrusted()` and `CGPreflightScreenCaptureAccess()`. Settings → Permissions is all green. A hover preview shows a thumbnail. Option+Tab works. In Mail, Refresh shows **no** "cala-keychain wants to access" dialog, and `debug.log` has no `keychainDenied` or `(77)` after the relaunch | Accessibility and Screen Recording both `true`. No Keychain dialog |
-| E16 | owner **[sudo]** | Restore production: `./install.sh`. Stop the server and `rm -rf "$T"` (deletes the test key) | `PlistBuddy -c 'Print :CalaUpdateTest' /Applications/Cala.app/Contents/Info.plist` fails, `CalaUpdatePublicKeys` equals the committed keys, `defaults delete local.cala update.state` |
+| E16 | owner (**[sudo]** only if asked) | Restore production: `./install.sh`. Stop the server and `rm -rf "$T"` (deletes the test key) | `PlistBuddy -c 'Print :CalaUpdateTest' /Applications/Cala.app/Contents/Info.plist` fails, `CalaUpdatePublicKeys` equals the committed keys, `defaults delete local.cala update.state` |
 
-Password prompts: three or four `sudo` prompts in all (E4, E12 once or twice, E16), plus logging into the second account. The in-app updates never ask.
+Password prompts: `install.sh` asks for `sudo` only when the installed bundle is not already user-owned and group-writable, so at most three or four prompts in all (E4, E12 once or twice, E16, fewer once a user-owned copy exists), plus logging into the second account. The in-app updates never ask.
 
 ### Driving the updater from a test
 
@@ -343,6 +353,8 @@ The hook atomically replaces `~/Library/Application Support/Cala/update-test-sta
 
 ## 12. Implementation shards
 
+Historical: how the work was split when the updater was built. The contracts below are the original ones; the code has grown since (for example `UpdateManifest.commit`, `InstallResult.deferred`, more `UpdateState` cases, the journal and `arm` mode of the helper). Read the sources for the exact current types.
+
 Three code shards plus docs, with disjoint files. Workers build and run checks only. They never run `install.sh`, launch Cala, run `--snapshot`, or open `build/Cala.app`.
 
 **Order:** A and B run in parallel. C starts at the same time, against A's frozen contract, and its acceptance runs after A is merged. Then D, then E2E (§11).
@@ -359,7 +371,7 @@ Three code shards plus docs, with disjoint files. Workers build and run checks o
 - **Contract:**
 
   ```swift
-  struct UpdateManifest: Codable, Equatable { schema, bundleId, version, build: Int, minimumSystemVersion, publishedAt: Date,
+  struct UpdateManifest: Codable, Equatable { schema, commit, bundleId, version, build: Int, minimumSystemVersion, publishedAt: Date,
                                                dmg: Asset /*url,size,sha256*/, app: AppInfo /*unpackedSize,keychainHelperSHA256*/,
                                                notes: [String: String], notesURL: URL? }
   enum UpdateSignature { static let domain: Data
@@ -377,7 +389,7 @@ Three code shards plus docs, with disjoint files. Workers build and run checks o
                               skipped: Bool, blocked: Bool, idleThreshold: Double) -> Bool
       static func installPath(location: AppLocationKind, bundleWritable: Bool, parentWritable: Bool) -> InstallPath }
   enum InstallPath { case ready, needsAdmin, unsupported }
-  enum InstallResult: Equatable { case installed(previous: URL), upToDate, verificationFailed(String), diskFull(Int64),
+  enum InstallResult: Equatable { case installed(previous: URL), upToDate, deferred, verificationFailed(String), diskFull(Int64),
       busy, blockedByMacOS, failed(String) }
   final class UpdateInstaller {   // all work on its own queue; completion on main
       init(target: URL, tools: InstallerTools = .system, faults: InstallerFaults = .none)
@@ -447,17 +459,18 @@ Three code shards plus docs, with disjoint files. Workers build and run checks o
       func install()
       func skip()
       func later()
+      // added since: retry(), cancel(), restartNow(), setWindowOpen(_:), recordVoluntaryQuit()
   }
   ```
 - **Acceptance:**
-  - All strings use `tx`. The audit counts 59/59 keys.
+  - All strings use `tx`. `scripts/check-settings.sh` audits every `Config` key (78/78 at the time of writing: 55 Settings, 7 other UI, 16 internal).
   - No synchronous wait on main: grep for `waitUntilExit` and `.sync` outside `UpdateInstaller`.
   - The blocker test passes.
   - Every §8 state has a Snapshots fixture. The main session renders and reviews them.
 - **Check:** `scripts/check-update.sh && scripts/check-settings.sh && swift build -c release`
 
 ### D. Docs (after merge)
-- **Files:** `docs/architecture.md` (the module and check tables, the update section), `docs/configuration.md` (keys and state), `docs/troubleshooting.md` (feedUnavailable, blockedByMacOS, rollback, `update-blocked.json`), `docs/features.md`, `README.md`, `README.es.md` (an Updating section, and the privacy paragraph at `README.md:174` mentioning the daily check).
+- **Files:** `docs/architecture.md` (the module and check tables, the update section), `docs/configuration.md` (keys and state), `docs/troubleshooting.md` (feedUnavailable, blockedByMacOS, rollback, `update-blocked.json`), `docs/features.md`, `README.md`, `README.es.md` (an Updating section, and the privacy paragraph in `README.md` mentioning the daily check).
 - **Acceptance:** matches the merged behavior.
 - **Check:** review. Docs-only, so no install.
 
@@ -467,15 +480,15 @@ Three code shards plus docs, with disjoint files. Workers build and run checks o
 |---|---|
 | 1 | Agreed: §3 `feedUnavailable` and the G0 command in §10 |
 | 2 | Agreed for install time. Confirmed: `/usr/bin/lipo` has 78 hard links (the xcrun shim), while `codesign`, `ditto`, `hdiutil` and `xattr` are single real binaries. The install path uses Security calls and `removexattr`, and keeps only `hdiutil` and `ditto`. Build-time `lipo` in `build.sh` stays (maintainer toolchain) |
-| 3 | Agreed. The tap is on the main run loop (`Switcher.swift:227`). Everything in §5 runs off main |
+| 3 | Agreed. The tap has its own thread (`SessionEventTap`), but its commands are dispatched to main (`Switcher.swift`). Everything in §5 runs off main |
 | 4 | Agreed. `/Applications` is `drwxrwxr-x root:admin` with no sticky bit (verified). §5 step 3 and step 7 cover it |
 | 5 | Agreed: two-field envelope, `schema` signed |
 | 6 | Resolved by the encrypted key file (§4) |
 | 7, 8 | Agreed: §6 |
 | 9 | Agreed: §10 checks the mounted DMG, and fixtures build outside `build/` |
-| 10 | Agreed. Confirmed `install.sh:20-28`. Version first, and `release.sh` refuses a non-increasing `VERSION` |
-| 11 | Agreed: the ladder, faults baked into the plist, `get-cala.sh` dropped, prompts counted |
-| 12 | Agreed. Confirmed `check-settings.sh:68-73`. Config, settings and service are one shard (C), and the local inventory is a main-session step (E0) |
-| 13 | Agreed. Confirmed `build.sh:90`. The check depends on how the copy is signed (§5 step 5) |
+| 10 | Agreed. Confirmed in `install.sh` (the build-number bump past the installed build). Version first, and `release.sh` refuses a non-increasing `VERSION` |
+| 11 | Agreed: the ladder, faults baked into the plist, `get-cala.sh` left out of the ladder, prompts counted |
+| 12 | Agreed. Confirmed in `check-settings.sh` (the `inventory_path` block). Config, settings and service are one shard (C), and the local inventory is a main-session step (E0) |
+| 13 | Agreed. Confirmed in `build.sh` (the Developer ID branch re-signs the helper). The check depends on how the copy is signed (§5 step 5) |
 | 14 | Agreed: §5 step 8 |
 | 15 | Agreed: the §8 caption |

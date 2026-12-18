@@ -4,7 +4,7 @@
 
 # Cala
 
-**Una barra de tareas para tu Mac.** Tus apps abajo con hasta seis vistas previas por app, y a la derecha Wi‑Fi, sonido, batería, disco, calendario, clima opcional y un panel que te explica por qué tu Mac va lento.
+**Una barra de tareas para tu Mac.** Tus apps abajo con hasta seis vistas previas por app, y a la derecha Wi‑Fi, sonido, batería, disco, calendario, uso de Claude y Codex, clima y música opcionales, y un panel que te explica por qué tu Mac va lento.
 
 **Cala es un conjunto de módulos que activas por separado:** la barra y su bandeja, el selector de ventanas de Opción+Tab y **Zonas**, que encaja en distribuciones las ventanas que arrastras. Zonas y el selector pueden funcionar sin la barra. La bandeja necesita la barra.
 
@@ -33,6 +33,14 @@ Gratis · Código visible · No requiere una cuenta de Cala · macOS 14 o más n
 **La bandeja de la derecha** tiene Wi‑Fi, Bluetooth, sonido, brillo, batería, disco, teclado, descargas, papelera y un reloj con tus próximos eventos y un botón para unirte a la videollamada. Añade **Clima** en **Configuración → Bandeja** para ver el tiempo actual y el pronóstico. Haz clic izquierdo en un icono de la bandeja para abrir su panel. Haz clic derecho o Control-clic en un elemento de la barra para **Mover a Más** u **Ocultar**, o en un elemento de Más (⌃) para **Mover a la barra** u **Ocultar**. Ambos menús incluyen **Configurar bandeja…**. Haz clic derecho en **Más** para abrir el menú de la barra, o en **Unirse** para ver **Ocultar en esta reunión** y **Configurar calendario…**.
 
 **Docker** aparece en la bandeja cuando Cala detecta una instalación local. Haz clic en la ballena para gestionar contenedores, imágenes y volúmenes.
+
+**Para desarrolladores.** **Servidores locales** lista lo que escucha en un puerto de tu Mac (Next.js, Vite, Postgres…) con un botón para detenerlo. **Proyectos** reúne solicitudes de revisión, tus pull requests, checks fallidos, despliegues de Vercel e incidencias de Sentry de las cuentas que conectes en *Configuración → Integraciones*.
+
+**Uso de Claude y Codex.** Mira cuánto te queda de la cuota de 5 horas y de la semanal, cuándo se renueva, una previsión y un aviso antes de que se acabe. Conéctalo en *Configuración → Integraciones → Claude y Codex*.
+
+**Música.** Añade **Música** en **Configuración → Bandeja** para ver y controlar YouTube Music desde la bandeja, con un reproductor completo.
+
+**Liberar espacio.** Abre el panel de Disco y elige **Revisar y liberar espacio…** para ver qué se puede quitar (cachés de navegadores, worktrees terminados, conversaciones antiguas con IA, archivos de desarrollo). No se borra nada hasta que lo confirmes, y el borrado es permanente.
 
 **Tu correo, en la bandeja.** Un sobre con el conteo de no leídos de tus cuentas de Gmail, iCloud o Yahoo; lee, archiva o elimina sin abrir el navegador. Mira [Correo](#correo).
 
@@ -139,8 +147,8 @@ Cala pide cada permiso con una frase que explica para qué sirve y un botón que
 | Calendario | Próximos eventos y botón Unirse | El reloj no muestra eventos |
 | Ubicación | Nombres de redes Wi‑Fi y ubicación aproximada opcional para Clima | No se ven nombres de redes. Puedes elegir una ciudad para Clima |
 | Bluetooth | Ver y conectar tus dispositivos | No se listan |
-| Controlar Finder | Contar y vaciar la Papelera, reiniciar | Esas acciones no están |
-| Notificaciones | Avisos de cuota de Claude o Codex | Sin avisos |
+| Controlar Finder (Automatización) | Contar y vaciar la Papelera, reiniciar y controlar YouTube Music en Chrome o Brave | Esas acciones no están |
+| Notificaciones | Avisos de cuota de Claude o Codex y fallos de proyectos | Sin avisos |
 
 Para **Accesibilidad** y **Grabación de pantalla**, macOS abre una lista: activa **Cala** (te pedirá Touch ID o contraseña). Si tras Grabación de pantalla macOS ofrece **Salir y volver a abrir**, acéptalo.
 
@@ -159,13 +167,13 @@ La entrada antigua (cuenta = tu correo, sin `v2:`) se queda, porque macOS no dej
 ## Uso diario
 
 - **Configuración**: clic derecho en una zona vacía de la barra → *Configuración…*, haz clic en el icono de Cala en la barra de menús o vuelve a abrir Cala desde Aplicaciones. El icono siempre aparece cuando la barra está apagada. Con la barra encendida, aparece si Zonas está activa y su icono está habilitado en *Configuración → Zonas*.
-- **Módulos**: *Configuración → General → Qué hace Cala* muestra los interruptores, estados y accesos a Zonas, Barra de tareas, Selector de ventanas y Bandeja. Las páginas siguen disponibles con los módulos apagados y ofrecen la acción **Activar**. Abre **Integraciones** para configurar Correo, Tareas, Calendario y Claude y Codex.
-- **Bandeja:** pulsa y arrastra un icono de la bandeja en la barra para reordenarlo. En Configuración, arrastra desde el asa dentro de un grupo o entre **En la barra**, **En Más** y **Ocultos**. Puedes soltar al inicio de un grupo o en uno vacío. Las filas de CPU y memoria, Disco, Clima, Proyectos, Correo, Tareas y Claude y Codex abren un detalle con botón para volver al pulsar el chevrón o cualquier parte de la fila fuera del asa.
+- **Módulos**: *Configuración → General → Qué hace Cala* muestra los interruptores, estados y accesos a Zonas, Barra de tareas, Selector de ventanas y Bandeja. Las páginas siguen disponibles con los módulos apagados y ofrecen la acción **Activar**. Abre **Integraciones** para configurar Correo, Tareas, Calendario, Claude y Codex, GitHub, Vercel y Sentry.
+- **Bandeja:** pulsa y arrastra un icono de la bandeja en la barra para reordenarlo. En Configuración, arrastra desde el asa dentro de un grupo o entre **En la barra**, **En Más** y **Ocultos**. Puedes soltar al inicio de un grupo o en uno vacío. Las filas de CPU y memoria, Disco, Clima, Música, Proyectos, Usuario, Correo, Tareas y Claude y Codex abren un detalle con botón para volver al pulsar el chevrón o cualquier parte de la fila fuera del asa.
 - **Abrir al iniciar sesión**: se elige en la bienvenida o en *Configuración → General*. Aparece en *Ajustes del Sistema → General → Ítems de inicio*.
 - **Idioma**: español o inglés; por defecto, el de tu Mac. Se cambia en *Configuración → General → Idioma*.
 - **Barra de tareas**: en *Configuración → Barra de tareas* se ajustan la ocultación del Dock y de la barra de menús, el tamaño de los iconos, la transparencia, las vistas previas y la alineación por pantalla. El tema compartido está en *General → Tema de Cala*.
 - **Selector de ventanas**: *Configuración → Selector de ventanas* indica si Opción + Tab está disponible, incluso cuando faltan las miniaturas. También incluye la opción Comando + Tab y cómo buscar.
-- **Actualizar**: abre *Configuración → Ayuda y diagnóstico → Actualizaciones*. Para instalar desde Cala, conserva el nombre `Cala.app` en `/Applications` o `~/Applications`. Tu cuenta necesita permiso de escritura en la app, en su carpeta `Contents` y en la carpeta Aplicaciones que la contiene. También puedes volver a ejecutar el comando de la opción 1 o reemplazar Cala con el nuevo DMG. Cada cuenta conserva sus propios ajustes. Las cuentas que usan `/Applications/Cala.app` comparten la copia instalada. Cala compara primero la versión y, si coincide, el número de compilación. Las sesiones que ya ejecutan esa copia se reinician cuando están activas y pueden hacerlo, tras detectar la misma versión y el mismo número de compilación de la actualización en dos comprobaciones separadas por al menos cinco segundos. Una ventana de Configuración abierta o un arrastre en curso pueden retrasar el reinicio.
+- **Actualizar**: abre *Configuración → Ayuda y diagnóstico → Actualizaciones*. Cala busca versiones nuevas una vez al día y muestra un botón de actualización en la barra; **Instalar actualizaciones automáticamente** puede instalarlas cuando no estás. Para instalar desde Cala, conserva el nombre `Cala.app` en `/Applications` o `~/Applications`. Tu cuenta necesita permiso de escritura en la app, en su carpeta `Contents` y en la carpeta Aplicaciones que la contiene. También puedes volver a ejecutar el comando de la opción 1 o reemplazar Cala con el nuevo DMG. Cada cuenta conserva sus propios ajustes. Las cuentas que usan `/Applications/Cala.app` comparten la copia instalada. Cala compara primero la versión y, si coincide, el número de compilación. Las sesiones que ya ejecutan esa copia se reinician cuando están activas y pueden hacerlo, tras detectar la misma versión y el mismo número de compilación de la actualización en dos comprobaciones separadas por al menos cinco segundos. Una ventana de Configuración abierta o un arrastre en curso pueden retrasar el reinicio.
 
 ## Desinstalar
 
@@ -175,7 +183,7 @@ Los permisos quedan listados en *Ajustes del Sistema → Privacidad y seguridad*
 
 ## Privacidad
 
-Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores, Tareas se sincroniza con Google y Cala puede buscar actualizaciones en GitHub.
+Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores, Tareas se sincroniza con Google, Clima pide el pronóstico a Open-Meteo, Proyectos habla con GitHub, Vercel y Sentry con tus propias cuentas, YouTube Music se carga desde YouTube y Cala puede buscar actualizaciones en GitHub.
 
 *Reportar un problema* muestra el mensaje, el correo de contacto opcional y la información técnica que elijas incluir. Tu mensaje y correo se envían tal como aparecen en la vista previa. Si Cala se cierra inesperadamente, por defecto te pregunta antes de enviar un resumen con detalles seleccionados del fallo y actividad estructurada reciente. La información técnica no incluye datos de Google Tasks ni de Calendar. Si tu versión no permite el envío, puedes **copiar el informe** y pegarlo en un [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 
@@ -185,7 +193,9 @@ Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las int
 
 - **"Cala no se puede abrir" / "Apple no pudo verificar…"**: es el bloqueo de una sola vez; mira el paso 3 de [Instalar](#instalar), o instala con el comando de Terminal, que no lo muestra.
 - **No veo miniaturas**: activa Grabación de pantalla en *Configuración → Permisos*.
-- **Zonas no hace nada**: necesita Accesibilidad (*Configuración → Permisos*); arranca sola cuando la permites. Comprueba que Zonas esté activa en *Configuración → General → Qué hace Cala*.
+- **Zonas no hace nada**: necesita Accesibilidad (*Configuración → Permisos*); arranca sola cuando la permites. Comprueba que Zonas esté activa en *Configuración → General → Qué hace Cala*. Si *Configuración → Zonas* dice **Zonas en pausa**, Cala está reintentando sola.
+- **Al cambiar de usuario se ve la pantalla de inicio sin tu cuenta marcada** (macOS 27): activa **Marcar cuenta al iniciar sesión** en *Configuración → Bandeja → Usuario* (una contraseña de administrador).
+- **Música no controla Chrome o Brave**: permite Automatización en *Configuración → Permisos* y, en Chrome o Brave, activa *Ver → Desarrollador → Permitir JavaScript desde Apple Events*.
 - **El Dock desapareció**: Cala lo oculta solo si lo pediste. Desactiva **Ocultar el Dock de macOS** en *Configuración → Barra de tareas*.
 - **macOS dice «cala-keychain quiere acceder a la llave "Cala Mail" de tu llavero.»**: es lo esperado una vez, hasta dos ventanas por cuenta; mira [El aviso del Llavero](#el-aviso-del-llavero-correo). Haz clic en **Permitir siempre** en ambas (escribe la contraseña de tu Mac si te la pide; Intro elige *Permitir*, que solo vale una vez); va a macOS, no a Cala. Si pregunta en cada arranque, usa el arreglo manual de esa sección.
 - **Correo dice «Reinicia Cala para actualizar el acceso al llavero.»**: Cala se actualizó o se reemplazó mientras seguía abierta. Sal de Cala y vuelve a abrirla. **«macOS no pudo confirmar que la petición al Llavero venía de Cala»** (solo builds con Developer ID): reinicia tu Mac; si se repite, reinstala Cala.

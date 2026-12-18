@@ -1,11 +1,11 @@
 # Reverting to the normal Dock
 
-**Shortest way:** Settings → Help and diagnostics → Advanced options → **Uninstall Cala → Uninstall…** restores the saved Dock and menu bar, removes the current account’s login item, cleans up Cala’s Claude statusLine entry, deletes Cala’s settings and tries to move the app to the Trash. If Claude statusLine cleanup fails, the uninstaller stops and lets you retry. The shared bundle is used by all accounts. The standalone `scripts/uninstall.sh` handles local files and legacy LaunchAgents, attempts to move the installed copies to the Trash, and prints manual menu bar instructions. For the current login item and statusLine, use the controls below before running that script.
+**Shortest way:** Settings → Help and diagnostics → Advanced options → **Uninstall Cala → Uninstall…** restores the saved Dock and menu bar (and the menu bar icons Cala moved), removes the current account’s login item and stops the crash watchdog, cleans up Cala’s Claude statusLine entry, deletes Cala’s settings, logs and caches and tries to move the app to the Trash. If the optional login-focus helper is installed in `/Library` (Settings → Tray → User), it is removed first, with an administrator prompt; if that fails you can cancel or uninstall anyway. If Claude statusLine cleanup fails, the uninstaller stops and lets you retry. The shared bundle is used by all accounts. The standalone `scripts/uninstall.sh` removes the login-focus helper too (it asks for `sudo` if the helper is there), handles local files and legacy LaunchAgents, attempts to move the installed copies to the Trash, and prints manual menu bar instructions. For the current login item and statusLine, use the controls below before running that script.
 
 For manual removal, turn off **Open at login** in Settings → General and disable the Claude statusLine in Settings → Integrations → Claude & Codex before quitting. Removing the shared bundle affects every account.
 
 ## 1. Stop the taskbar
-Settings → Help and diagnostics → Advanced options → Quit Cala → **Quit…** (there is no Quit in the bar's right-click menu; when the Bar is off or Zones is on, the Cala icon in the menu bar also has **Quit Cala**). To open it again: Spotlight or Launchpad, search "Cala", or `open /Applications/Cala.app`.
+Settings → Help and diagnostics → Advanced options → Quit Cala → **Quit…** (there is no Quit in the bar's right-click menu; the Cala icon in the menu bar has **Quit Cala** when the Bar is off, or when it is on and Settings → Zones → “Show the icon in the menu bar” is enabled with Zones on). To open it again: Spotlight or Launchpad, search "Cala", or `open /Applications/Cala.app`.
 
 ## 2. Remove start at login
 If you skipped the login setting before quitting, disable Cala under System Settings → General → Login Items. Then remove the shared app with the bar quit:
@@ -28,7 +28,7 @@ defaults delete com.apple.dock autohide-delay && killall Dock
 **Always-visible Dock:** System Settings > Desktop & Dock > turn off "Automatically hide and show the Dock".
 
 ## 4. Menu bar
-System Settings > Desktop & Dock > Menu Bar > "Automatically hide and show" = Never.
+System Settings > Desktop & Dock > Menu Bar > "Automatically hide and show" = Never (on some macOS versions the switch is under Control Center, as `scripts/uninstall.sh` prints).
 
 ## 5. Optional cleanup
 ```bash

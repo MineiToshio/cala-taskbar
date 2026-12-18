@@ -50,7 +50,7 @@ Access tokens refresh one minute before they expire. A 401 refreshes once and re
 
 ## Logging
 
-`debug.log` lines start with `tasks:`. They record sign-in, errors (`server(403)`, `missingScope`, …) and the first 300 bytes of an unexpected HTTP error body. Tokens and task titles are never logged.
+`debug.log` lines start with `tasks:`. They record sign-in, errors (`server(403)`, `missingScope`, …) and one line per Google call with the HTTP method, a generic route name (never an id), the status, the byte count and the time (`tasks: GET /tasks/v1/lists/{list}/tasks status=200 bytes=… 120 ms`; `failed code=…` when the request itself failed). Response bodies, tokens, task titles and list names are never logged. The same call facts go to `ReportLog` (`ReportLog.record(.tasks(…))`) for problem reports, without Google data.
 
 ## Checks
 

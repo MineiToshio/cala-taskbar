@@ -43,7 +43,7 @@ Para borrar el registro guardado, por ejemplo al rotar la clave, ejecuta:
 
 ### Publicar e instalar
 
-Escribe las dos [notas de release](releases/README.md) de la próxima versión y haz commit de ambas junto con el cambio en `main`. Por ejemplo, para la versión 1.0.1 escribe `docs/releases/1.0.1.en.md` y `docs/releases/1.0.1.es.md`. Mantén ambas breves, en lenguaje sencillo y centradas en los cambios para el usuario.
+Escribe las dos [notas de release](releases/README.md) de la próxima versión y haz commit de ambas junto con el cambio en `main`. Por ejemplo, para la versión 1.0.1 escribe `docs/releases/1.0.1.en.md` y `docs/releases/1.0.1.es.md`. Mantén ambas breves, en lenguaje sencillo y centradas en los cambios para el usuario. Cada archivo debe existir, no estar vacío y pesar como máximo 8 KB (`ship.sh` y `release.sh` lo exigen).
 
 ```bash
 ./scripts/ship.sh --dry-run
@@ -52,20 +52,20 @@ Escribe las dos [notas de release](releases/README.md) de la próxima versión y
 
 El incremento por defecto es `patch`. Puedes indicar `minor`, `major` o una versión explícita como `1.2.0`. La simulación ejecuta los checks en una copia temporal y muestra el plan sin crear el commit, publicar ni instalar. Admite cambios locales para poder probar el flujo antes de hacer commit.
 
-`ship.sh` exige `main` limpio para publicar. Comprueba los correos de autor y committer del historial, ejecuta los checks, exige las notas en ambos idiomas y crea el commit local `Release <versión>`.
+`ship.sh` exige estar en `main` con el árbol limpio para publicar, y que las notas de la versión ya estén en ese commit. Rechaza el historial si algún autor o committer usa una dirección con `gmail`, y lo mismo con el correo configurado en Git (nada de correo personal en los commits). Un bloqueo por checkout evita dos `ship.sh` a la vez ("Ya hay otro ship en curso"). Ejecuta los checks, exige las notas en ambos idiomas y crea el commit local `Release <versión>`, que solo cambia `VERSION`.
 
-`release.sh [commit]` compila en un checkout temporal del commit elegido (HEAD por defecto) y genera el DMG, su `.sha256` y `build/latest.json` firmado con el SHA completo del commit. Una vez terminado el build, `ship.sh` prepara el tag local y sube `main` y el tag juntos con un push atómico por HTTPS usando la sesión de `gh`.
+`release.sh [commit]` compila en un checkout temporal del commit elegido (HEAD por defecto) y genera el DMG, su `.sha256` y `build/latest.json` firmado con el SHA completo del commit (también copia `Cala.app` a `build/`). Una vez terminado el build, `ship.sh` prepara el tag local y sube `main` y el tag juntos con un push atómico por HTTPS usando la sesión de `gh`.
 
 `publish-github.sh` monta y verifica una copia privada del DMG, comprueba el manifiesto y el tag, y sube los archivos y las notas a un borrador. Sube el mismo DMG como `Cala-<versión>.dmg` y como [`Cala.dmg`](https://github.com/MineiToshio/cala-taskbar/releases/latest/download/Cala.dmg), el enlace directo que apunta al último release. La suma `.sha256` y el manifiesto firmado corresponden al archivo con versión. Si se reintenta la subida al borrador, GitHub CLI reemplaza los archivos que ya existen.
 
-Antes de publicarlo, `ship.sh` comprueba que el borrador tiene `Cala.dmg`, descarga su manifiesto, verifica la firma y lo compara con `build/latest.json`. Tras publicar, repite la comprobación del manifiesto desde la URL pública sin autenticación durante un máximo aproximado de tres minutos. Si falla, intenta devolver la publicación a borrador. Si pasa, ejecuta `./install.sh` con el DMG con versión. Cuando termina la instalación y las notas en inglés contienen texto visible, imprime un recordatorio bilingüe para revisar si hay que actualizar `website/`.
+Antes de publicarlo, `ship.sh` comprueba que el borrador tiene `Cala.dmg`, descarga su manifiesto, verifica la firma y lo compara con `build/latest.json`. Tras publicar, repite la comprobación del manifiesto desde la URL pública sin autenticación durante un máximo aproximado de tres minutos. Si falla, intenta devolver la publicación a borrador. Si pasa, ejecuta `./install.sh` con el DMG con versión. La instalación usa `CALA_INSTALL_PREBUILT` con la app del DMG publicado (no recompila), así que lo instalado es lo publicado. Cuando termina y alguna de las dos notas (en o es) contiene texto visible, imprime un recordatorio bilingüe para revisar si hay que actualizar `website/`.
 
-Si falla el build, la subida o la verificación, vuelve a ejecutar `./scripts/ship.sh` con el commit `Release <versión>` en HEAD. El script conserva la versión y reutiliza el tag y el borrador si ya existen. Si se interrumpió durante la comprobación pública, retoma esa comprobación. Cuando el release ya se publicó y solo falla la instalación, vuelve a ejecutar `./install.sh`.
+Si falla el build, la subida o la verificación, vuelve a ejecutar `./scripts/ship.sh` con el commit `Release <versión>` en HEAD. El script conserva la versión y reutiliza el tag y el borrador si ya existen. Si se interrumpió durante la comprobación pública, retoma esa comprobación. Cuando el release ya se publicó y solo falla la instalación, `ship.sh` lo indica: vuelve a ejecutar `./scripts/ship.sh <versión>` (retoma la instalación del DMG publicado mientras exista su estado local, la carpeta `cala-ship` dentro del directorio git). Si ese estado ya no existe y el release está publicado, `./install.sh` compila e instala desde el checkout.
 
 Cala 1.0.0 se actualiza a mano una vez para instalar la primera versión que incluye el actualizador.
 
 **Antes de la primera versión pública:**
-- El repositorio tiene que ser **público**; si no, nadie fuera de él puede descargar el DMG. Se cambia en *Settings → General → Danger Zone → Change visibility* en GitHub.
+- El repositorio tiene que ser **público** (ya lo es); si no, nadie fuera de él puede descargar el DMG ni leer `latest.json`. Se cambia en *Settings → General → Danger Zone → Change visibility* en GitHub.
 - La licencia es PolyForm Noncommercial 1.0.0 (`LICENSE`): uso y modificación gratis sin fines comerciales; vender o usar el código comercialmente requiere tu permiso. Como autor puedes vender Cala o cambiar la licencia de versiones futuras.
 - Opcional: `CALA_SENTRY_DSN` para que *Reportar un problema* envíe informes. Sin él, los usuarios usan *Copiar informe* y lo pegan en un issue.
 
@@ -148,12 +148,13 @@ CALA_SKIP_NOTARIZE=1 ./scripts/release.sh
 
 #### Qué comprueba `release.sh`
 
-- Ejecuta todos los `scripts/check-*.sh` antes del build y se detiene si falla alguno. Con `ship.sh`, los mismos checks se ejecutan antes del commit de versión y el build comprueba que el commit solo modificó `VERSION`. El checkout temporal contiene solo los archivos del commit, incluidos el código, la versión, las claves y las notas. [Inventario de checks](architecture.md#automated-checks)
+- Ejecuta todos los `scripts/check-*.sh` antes del build, en paralelo (en serie con `CALA_CHECKS_SERIAL=1`), y se detiene si falla alguno. `./scripts/release.sh --checks-only` los ejecuta sobre una copia temporal del árbol (con cambios locales) sin compilar. Con `ship.sh`, los mismos checks se ejecutan antes del commit de versión y el build comprueba que el commit solo modificó `VERSION`. El checkout temporal contiene solo los archivos del commit, incluidos el código, la versión, las claves y las notas. [Inventario de checks](architecture.md#automated-checks)
 - Vía `build.sh`: que el ayudante del Llavero sea el del repo (SHA-256 y, en ad-hoc, cdhash) y que bundle id, identificadores de firma y Team ID cuadren.
 - Que la firma sea válida y que las entitlements estén puestas (`packaging/Cala.entitlements`: Apple Events para Finder, Calendario y Ubicación; nada más).
 - Si se ejecuta la notarización, que notarytool devuelva *Accepted*. Si se rechaza el envío, el script imprime el identificador. Consulta el registro con `xcrun notarytool log <id>` y las mismas credenciales que usaste para enviarlo.
 - `spctl` sobre la app y el DMG cuando se ejecuta la notarización.
-- Que la versión supere el último tag numérico, que existan ambas notas y que el entorno no tenga ninguna variable `CALA_UPDATE_*`.
+- Que la versión supere el último tag numérico, que existan ambas notas (no vacías, hasta 8 KB cada una) y que el entorno no tenga ninguna variable `CALA_UPDATE_*` ni `CALA_QA_REGULAR`. Que existan `packaging/update-public-keys` con al menos una clave, la clave privada de firma y el archivo del cliente OAuth de Google (`~/.config/cala/google-oauth-client.json`, ver [tasks.md](tasks.md)); sin ellos se detiene.
+- Que el binario de release no contenga la notificación de prueba del actualizador (`local.cala.test.update`).
 - Que la firma de `latest.json` corresponda a una clave pública comprometida y que el tamaño y el SHA-256 correspondan al DMG. En el volumen montado verifica claves, URL, identidad, versión, build, hash del ayudante del Llavero y ausencia de ajustes de prueba.
 
 #### Después de publicar
@@ -176,10 +177,15 @@ CALA_SKIP_NOTARIZE=1 ./scripts/release.sh
 | `CALA_NOTARY_KEY`, `CALA_NOTARY_KEY_ID`, `CALA_NOTARY_ISSUER` | API key de App Store Connect, para CI | — |
 | `CALA_APPLE_ID`, `CALA_TEAM_ID`, `CALA_APP_PASSWORD` | Apple ID + contraseña de app | — |
 | `CALA_SKIP_NOTARIZE` | `1` = firma sin notarizar | — |
+| `CALA_CHECKS_SERIAL` | `1` = `release.sh` ejecuta los checks uno a uno | en paralelo |
+| `CALA_MODULE_CACHE` | Caché de módulos de Swift para los checks | `~/Library/Caches/cala/modules` |
+| `CALA_GOOGLE_CLIENT_ID`, `CALA_GOOGLE_CLIENT_SECRET`, `CALA_GOOGLE_OAUTH_FILE` | Cliente OAuth de Google para Tasks (`build.sh` lo escribe en Info.plist; `release.sh` lo exige) | `~/.config/cala/google-oauth-client.json` |
+| `CALA_INSTALL_PREBUILT` | `install.sh` instala ese `Cala.app` en vez de compilar (lo usa `ship.sh`) | — |
+| `CALA_UPDATE_TEST` | `1` = build de prueba del actualizador; `release.sh` se niega a correr con cualquier `CALA_UPDATE_*` | — |
 
 ## Desarrollo local
 
-`./install.sh` compila y usa un directorio privado del mismo volumen que `/Applications` para intercambiar el bundle de forma atómica. Instala sin sudo cuando el usuario tiene acceso suficiente a `/Applications` y al bundle anterior. Si encuentra una copia antigua sin permisos de escritura, pide sudo. La copia nueva queda a nombre del usuario, con grupo `admin` y escritura para el grupo, y Cala se abre en la sesión que ejecutó el instalador. Las otras sesiones detectan el build nuevo y se reinician cuando pueden hacerlo. [Configuración de otras cuentas](setup.md#other-user-profiles)
+`./install.sh` compila y usa un directorio privado del mismo volumen que `/Applications` para intercambiar el bundle de forma atómica. Instala sin sudo cuando el usuario tiene acceso suficiente a `/Applications` y al bundle anterior. Pide sudo solo si la cuenta no puede reemplazar el bundle instalado (no es administradora, `/Applications` no es escribible o una copia antigua tiene archivos que no puede modificar). La copia nueva queda a nombre del usuario, con grupo `admin` y escritura para el grupo, y Cala se abre en la sesión que ejecutó el instalador. Las otras sesiones detectan el build nuevo y se reinician cuando pueden hacerlo. [Configuración de otras cuentas](setup.md#other-user-profiles)
 
 El build ad-hoc fija el *designated requirement* al bundle id, así macOS conserva los permisos entre recompilaciones. Un build firmado con Developer ID tiene otro requisito, así que la primera vez que pases de uno a otro macOS vuelve a pedir los permisos (y el aviso del Llavero de Correo, una vez por cuenta).
 

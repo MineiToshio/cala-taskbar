@@ -2,34 +2,39 @@
 
 In Settings, use **General** for the four module switches, language, login and the shared theme. **Zones**, **Taskbar**, **Window switcher** and **Tray** hold their own settings. **Integrations** contains **Mail**, **Tasks**, **Calendar**, **Claude & Codex**, **GitHub**, **Vercel** and **Sentry**. **Permissions** and **Help and diagnostics** have their own sidebar rows. These destinations stay available when modules are off. In **Tray**, drag item handles within or between **In the bar**, **In More** and **Hidden**. Drops work in the first slot and in empty groups. Rows with chevrons open a detail page with a back button. In **Tray → Projects**, choose your editor, manage failure alerts, or follow **Connections** to Integrations. Cala reuses your GitHub CLI session and stores validated Vercel and Sentry tokens in the macOS Keychain through its Keychain helper, so opening these settings, testing the connection and updating Cala never ask for your Mac password.
 
-File: `~/Library/Application Support/Cala/config.json`. Created on first run and saved automatically whenever something changes in the Settings window or the quick menu. Saves use atomic replacement. Missing or mistyped keys fall back individually to defaults, so valid settings survive a bad field. The bar's numeric settings are clamped to the ranges below; the Dock backup values are never clamped. A file that cannot be decoded is preserved as `config.json.bad` when possible and defaults are used; if preservation fails, saving is disabled for that run to protect the original. Normally you never edit it by hand (Settings → Help and diagnostics → Advanced options → Configuration file); if you do, quit Cala normally before editing and reopen it afterward.
+File: `~/Library/Application Support/Cala/config.json`. Created on first run and saved automatically whenever something changes in the Settings window or the quick menu. Saves use atomic replacement and write every key below in alphabetical order; optional values that are unset are left out. Missing or mistyped keys fall back individually to defaults, so valid settings survive a bad field, and keys Cala does not know are ignored and not written back. Numeric settings are clamped to the ranges below (`iconSize`, `previewDelay`, `previewWidth`, `barOpacity`, `zonesGap`; a non-finite number becomes the default); the Dock backup values are never clamped. A value outside its allowed set (`language`, `zonesActivation`, `crashReports`, `monitorBarMetric`, `usageAlertThreshold`, `moreColumns`, `calendarDays`, `musicPreferredSource`) goes back to its default, and Cala logs `config: invalid fields replaced with defaults` to `debug.log`. Dates (`projectsSnoozed`) are numbers: seconds since 2001-01-01 00:00 UTC. A file that cannot be decoded at all (not a JSON object) is moved to `config.json.bad`, replacing an earlier one, and defaults are used; if moving it fails, saving is disabled for that run to protect the original. Normally you never edit it by hand (Settings → Help and diagnostics → Advanced options → Configuration file); if you do, quit Cala normally before editing and reopen it afterward.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `pinned` | array of bundle IDs | Finder, Safari, System Settings (`com.apple.finder`, `com.apple.Safari`, `com.apple.systempreferences`) | Pinned apps (any not installed are skipped) |
 | `order` | array of ids | `[]` | Custom icon order set by dragging (ids not listed keep their natural place) |
 | `autoHide` | bool | `true` | Hide the bar until the pointer rests at the bottom edge or pushes against it where the pointer stops |
+| `language` | string | `"system"` | Interface language: `system`, `en` or `es` (details in [language](#language)) |
+| `attentionEdgeCue` | bool | `false` | While the bar is hidden and `autoHide` is on, show a glow at the screen's bottom edge under where the icon of an app asking for attention sits. Has no effect with `autoHide` off |
 | `iconSize` | number | `28` | Icon size in points, 20–44 (bar height = size + 20) |
 | `previewDelay` | seconds | `0.05` | Hover time before a preview appears (0–0.6) |
 | `previewWidth` | number | `420` | Thumbnail width, 300–560 |
 | `alignments` | object | `{}` | Display UUID → `"left"` or `"center"`. Screens not listed use left |
-| `theme` | string | `"system"` | `system`, `graphite`, `midnight`, `ocean`, `sunset`, `forest`, `lavender`, `candy`, `snow` |
+| `theme` | string | `"system"` | `system`, `graphite`, `midnight`, `ocean`, `sunset`, `forest`, `lavender`, `candy`, `snow`. An unknown id behaves as `system` |
 | `menuBarHiddenIcons` | array of ids | `[]` | macOS menu bar icons to hide: `wifi`, `battery`, `user`, `input` |
 | `menuBarIconBackupV2` | object | `{}` | Original per-host value of each hidden icon (a string representation of the preference value, or `"nil"` when the key did not exist), restored verbatim |
 | `restartAdvice` | bool | `true` | Show restart recommendations in the system panel’s Maintenance row |
 | `relaunchOnCrash` | bool | `true` | Open Cala again by itself if it crashes or is force-quit (gives up after 3 relaunches in 2 minutes) |
 | `crashReports` | string | `"ask"` | What to do when Cala crashed last time: `ask`, `auto` (send without asking) or `never` |
+| `updateChecks` | bool | `true` | Once a day, ask GitHub whether there is a newer version (Settings → Help and diagnostics). Off: no checks and no automatic install. See [updates.md](updates.md) |
+| `updateAutoInstall` | bool | `false` | When `updateChecks` is on and the install location allows it, install a found update by itself while you are away from the Mac, then restart Cala. Off: you install with one click |
 | `hideMenuBar` | bool | `false` | Auto-hide the macOS menu bar everywhere while Cala runs |
 | `restoreMenuBarOnQuit` | bool | `true` | Give the menu bar back when Cala quits |
 | `menuBarBackupSaved`, `menuBarBackupOption`, `menuBarBackupHide`, `menuBarBackupFullscreen` | internal | `false`, unset, unset, unset | Saved menu bar auto-hide preferences and whether the backup was taken |
-| `trayLayout` | object | `{}` | Tray item id → `"bar"`, `"more"` (behind ^) or `"hidden"`. Also set from an item’s right-click menu in the bar or More. Missing ids use their default. Weather (`__t_weather`) starts hidden |
+| `trayLayout` | object | `{}` | Tray item id → `"bar"`, `"more"` (behind ^) or `"hidden"`. Also set from an item’s right-click menu in the bar or More. Missing ids use their default (see [Tray item ids](#tray-item-ids)): Music (`__t_music`) and Weather (`__t_weather`) start hidden |
 | `trayOrder` | array of ids | `[]` | Saved left-to-right order of known tray items. Also set by dragging tray icons in the bar. An omitted item is inserted after its default predecessor when present, and appended otherwise |
+| `moreColumns` | integer | `6` | Icons per row in the More panel, 3–10 (the panel is as wide as one row). Another value goes back to 6 |
 | `monitorEnabled` | bool | `true` | Legacy visibility fallback for CPU and memory when no explicit placement is saved |
 | `monitorBarMetric` | string | `"cpu"` | What the CPU and memory tray item shows while all is well: `"cpu"` or `"memory"` (a problem always wins) |
 | `mailLoadsRemoteImages` | bool | `true` | Load remote images in emails (the sender can tell the message was opened) |
 | `diskEnabled` | bool | `true` | Legacy visibility fallback for Disk when no explicit placement is saved |
 | `diskFolders` | array of paths | `[]` | Extra folders measured in the storage panel (`~` allowed) |
-| `cleanupProjectFolders` | array of paths | `[]` | Extra project folders to search in Free Up Space. Add them with **Search for projects in another folder…** in the Cala menu |
+| `cleanupProjectFolders` | array of paths | `[]` | Extra project folders to search in the Free up space window. Add them with **Search for projects in another folder…** in that window's header (the Disk tray panel opens it with **Review and free up space…**) |
 | `weatherUnit` | string | `"celsius"` | Set `"fahrenheit"` to display °F |
 | `weatherLocationMode` | string | `"automatic"` | Uses the Mac’s approximate location while Weather is enabled. `"manual"` uses a chosen city. An older config with only a saved city starts in manual mode |
 | `weatherCity` | object | unset | Manually selected city with its name and coordinates rounded to two decimals |
@@ -40,6 +45,7 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 | `switcherReplaceCmdTab` | bool | `false` | Also take over Cmd+Tab |
 | `restoreDockOnQuit` | bool | `true` | Give the Dock back when the bar quits |
 | `dockBackupSaved`, `dockOverridePending`, `dockBackupAutohide`, `dockBackupDelay` | internal | `false`, unset, unset, unset | Dock backup state and ownership of the override. A missing `dockOverridePending` represents older data. |
+| `dockBackupNoBouncingSaved`, `dockBackupNoBouncing` | internal | `false`, unset | The Dock's original `no-bouncing` value (Cala turns it on while the Dock is hidden, because an app asking for attention would otherwise open the hidden Dock). `dockBackupNoBouncingSaved` `false` means nothing was recorded; with it `true`, an unset `dockBackupNoBouncing` means the key did not exist |
 
 Example:
 ```json
@@ -57,7 +63,7 @@ Example:
 
 Find an app's bundle ID: `osascript -e 'id of app "Notes"'`.
 
-Not in `config.json`: the login item is registered with SMAppService and managed in System Settings → General → Login Items. Its saved intent (`loginItemDesired`), registration path (`loginItemRegistrationPath`) and the welcome state live in the app's UserDefaults (domain `local.cala`): `onboardingCompleted` (written when the "What do you want to use?" answer is saved, or for an upgrade) and `onboardingPending` (a first-run welcome was shown and not answered yet; cleared when it is).
+Not in `config.json`: the login item is registered with SMAppService and managed in System Settings → General → Login Items. Cala's other small preferences live in the app's UserDefaults (domain `local.cala`, or the bundle id set with `CALA_BUNDLE_ID` at build time); see [UserDefaults keys](#userdefaults-keys).
 
 The module keys and the Zones keys are in [Modules and Zones](#modules-and-zones) below.
 
@@ -75,7 +81,8 @@ The module keys and the Zones keys are in [Modules and Zones](#modules-and-zones
 | `zonesEditorGrid` | bool | `false` | The zones editor snaps to a 12-division grid as well |
 | `zonesLayoutStrip` | bool | `true` | During a zones drag, show the monitor's layouts in a strip at the top; hovering one for about 0.35 s switches that monitor's layout |
 | `zonesStatusItem` | bool | `true` | Show Cala's menu-bar icon while Zones is on. Only applies with the taskbar on; with it off the icon always shows, since it is the way into Settings |
-| `zonesEditorLinked` | bool | — | Retired. Earlier versions stored the editor's Linked/Free choice here; it is now stored per layout in `zones.json` (`mode`). An old value is ignored and dropped on the next save |
+
+Earlier versions stored the zones editor's Linked/Free choice in `config.json`; it now lives per layout in `zones.json` (`mode`). An old value in `config.json` is ignored and dropped on the next save.
 
 The effective set is computed from these: the tray runs only if the bar does. The welcome's answer writes `modulesChosen` and the four module keys; the migration of an existing user writes them too. No existing key was renamed.
 
@@ -85,8 +92,8 @@ The zones themselves (layouts, per-monitor assignment) are not in `config.json`:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `usageEnabled` | bool | `true` | Master tray usage indicator switch |
-| `usageClaudeEnabled` | bool | `true` | Show Claude when detected and signed in |
+| `usageEnabled` | bool | `true` | Master switch of the tray usage indicator (where it appears is set in Tray) |
+| `usageClaudeEnabled` | bool | `true` | Show Claude. Its row also stays hidden, with no notice in the widget, while Claude Code has no valid credential; it returns by itself after you sign in again |
 | `usageCodexEnabled` | bool | `true` | Show Codex when detected and signed in |
 | `usageClaudeConfigDir` | string | `""` | Optional Claude config folder; `~` expands to the current user's home |
 | `usageCodexHome` | string | `""` | Optional Codex home folder |
@@ -94,7 +101,7 @@ The zones themselves (layouts, per-monitor assignment) are not in `config.json`:
 | `usageAlertThreshold` | number | `20` | Remaining percentage that triggers the low-quota notification (10, 15, 20 or 30) |
 | `usageClaudeStatusLine` | optional bool | unset (UI shows off) | `true` opts in, `false` authorizes cleanup, and a missing or invalid choice leaves the existing Claude setting alone |
 
-Missing/mistyped fields independently use their defaults. Folder drafts apply on submit, focus loss or leaving the pane, rather than on each keystroke. Empty folder fields use the login shell's `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, then standard home folders. Credentials remain owned by the CLI/app; sign in there. Settings reports detection and expired-session status without displaying secrets.
+Missing/mistyped fields independently use their defaults. Folder drafts apply on submit, focus loss or leaving the pane, rather than on each keystroke. Empty folder fields use the login shell's `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, then standard home folders. Credentials remain owned by the CLI/app; sign in there. Settings → Integrations → Claude & Codex (also opened by the gear button next to the widget's title) reports each provider's detection and session status, and how to add a missing one, without displaying secrets.
 
 Cala creates `~/Library/Application Support/Cala/claude-statusline.sh` for the statusLine integration and tracks the installed directory in `claude-statusline-directory`. When Claude runs the command, the script writes readings to `claude-usage.json`. The Claude config folder must already exist. Before the first edit of an existing `settings.json`, Cala creates `settings.json.mactaskbar.bak` only if absent; an existing backup is never overwritten, including one created by an older app version. Unrelated keys are preserved; key order can change on an actual edit, while slashes remain unescaped. An already-owned statusLine causes no settings or backup write on launch. An existing statusLine is never overwritten. Settings instead shows a command to integrate into the existing script, with its original stdin JSON stored in `input`. Disable removes only the Cala-owned entry, including an exact legacy Cala command. Cala follows symlinks to the settings file, preserves its POSIX permissions and stages edits beside it. Invalid JSON is left in place. If the bytes change before replacement, Cala rereads the file and checks ownership again, with up to three attempts. `usage-cache.json` contains readings and rate-limit cooldowns, never tokens.
 
@@ -110,7 +117,103 @@ Cala creates `~/Library/Application Support/Cala/claude-statusline.sh` for the s
 Fields decode independently: malformed calendar settings do not reset other valid settings. The configuration stores only calendar exclusions and display preferences, not events or account credentials. Use Settings → Integrations → Calendar to select accounts’ calendars. Add or sign in to accounts manually in System Settings → Internet Accounts, and enable Calendars for each account.
 
 
-### `language`
-Interface language: `"system"` (default, follows the first preferred language of macOS; Spanish if it is Spanish, English otherwise), `"en"` or `"es"`. Set in Settings → General → Language. Most texts switch at once; menus and tray names built at launch switch after reopening Cala.
+## Tray widgets and Projects
 
-Cala also writes `~/Library/Application Support/Cala/trashed-worktrees.json`: the agent working copies it moved to the Trash from the "Free up space" window (path, repository, place in the Trash, date), so their git entry shows «En la Papelera» instead of offering to clean it. A record is dropped once git no longer lists that entry.
+### Tray item ids
+
+`trayLayout` and `trayOrder` use these ids. Default order is the table's order; the clock, the Join button and the More button (`__t_clock`, `__t_join`, `__t_more`) are fixed and not configurable.
+
+| Id | Item | Default place |
+|---|---|---|
+| `__t_kb` | Keyboard | More |
+| `__t_wifi` | Wi-Fi | Bar |
+| `__t_bt` | Bluetooth | More |
+| `__t_bright` | Brightness | More |
+| `__t_vol` | Volume | Bar |
+| `__t_music` | Music | Hidden |
+| `__t_usage_combined` | Claude & Codex | Bar |
+| `__t_system` | CPU and memory | Bar |
+| `__t_disk` | Disk | Bar |
+| `__t_weather` | Weather | Hidden |
+| `__t_docker` | Docker | Bar |
+| `__t_servers` | Local servers | Bar |
+| `__t_projects` | Projects | Bar |
+| `__t_mail` | Mail | Bar |
+| `__t_tasks` | Tasks | Bar |
+| `__t_batt` | Battery | Bar |
+| `__t_user` | User | More |
+| `__t_downloads` | Downloads | More |
+| `__t_trash` | Trash | More |
+
+For Disk and CPU and memory only, when `trayLayout` has no entry, `diskEnabled: false` / `monitorEnabled: false` still hides the item (settings from before the layout existed).
+
+### Music settings
+
+Settings → Tray → Music. Spotify was retired from the widget: its old keys are no longer read or written, and a saved preference for it means automatic.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `musicYouTubeEnabled` | bool | `true` | Use YouTube Music tabs in Chrome or Brave as a source (the "Browser tab fallback") |
+| `musicEmbeddedEnabled` | optional bool | unset | The YouTube Music player inside Cala. Unset: not chosen yet, so the Settings switch shows off and the widget can activate it (that writes `true`); `false` disables it |
+| `musicEmbeddedKeepReady` | bool | `true` | With the embedded player on and signed in, load YouTube Music when Cala starts |
+| `musicEmbeddedSignedIn` | bool | `false` | Written by Cala: whether the embedded player was last seen signed in. Not a setting to edit |
+| `musicFocusPlaylist` | string | `""` | Playlist to play when the YouTube Music queue is empty. Accepted only as an `https` link on `music.youtube.com`, `youtube.com` or `www.youtube.com`, path `/playlist` or `/watch`, with a `list` made of letters, digits, `-` and `_`; it is used as `https://music.youtube.com/playlist?list=…`. Anything else is ignored (Settings asks for a YouTube playlist link) |
+| `musicPreferredSource` | string | `""` | `""` (automatic), `youtubeMusicCala` (YouTube Music in Cala) or `youtubeMusic` (Chrome / Brave tab). Any other value becomes `""` |
+
+### Projects settings
+
+Settings → Tray → Projects (connections are under Integrations).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `preferredCodeEditor` | string | `""` | Editor that opens local clones and server folders: `""` (automatic: first installed of the list), or the bundle id of Cursor (`com.todesktop.230313mzl4w4u92`), Visual Studio Code (`com.microsoft.VSCode`), Zed (`dev.zed.Zed`) or Windsurf (`com.exafunction.windsurf`). A value that is not in this list behaves as automatic; if the chosen editor is not installed, nothing opens |
+| `projectsNotify` | bool | `true` | Notify when pull request checks, default-branch checks or production deploys fail. Needs the Notifications permission |
+| `projectsPinned` | object | `{}` | Lowercased GitHub login → sorted list of pinned item ids. Written by the pin button |
+| `projectsSnoozed` | object | `{}` | Lowercased GitHub login → (item id → date it was snoozed until). Written by Snooze and Undo |
+
+## `language`
+
+Interface language: `"system"` (default, follows the first preferred language of macOS; Spanish if it is Spanish, English otherwise), `"en"` or `"es"`. Any other value becomes `"system"`. Set in Settings → General → Language. Most texts switch at once; menus and tray names built at launch switch after reopening Cala.
+
+## UserDefaults keys
+
+Small state that is not a setting. `defaults delete local.cala` removes all of it (Uninstall does so too).
+
+| Key | Type | Meaning |
+|---|---|---|
+| `onboardingCompleted` | bool | The welcome's "What do you want to use?" answer was saved, or the install predates the welcome |
+| `onboardingPending` | bool | A first-run welcome was shown and not answered yet; cleared with the answer |
+| `loginItemChosen` | bool | Set when the welcome is finished with **Start using Cala**. Until then the welcome's Open-at-login switch starts on |
+| `loginItemDesired` | bool | Saved Open-at-login preference. Absent: Cala derives it from the current registration |
+| `loginItemRegistrationPath` | string | Path of the copy registered with SMAppService, used to register again after a move |
+| `update.state` | data (JSON) | The updater's memory: last attempt, manual attempt and success, failures, retry time, highest build seen, skipped version, blocked builds, downloaded update, install-failed flag, last result. Reset with `defaults delete local.cala update.state` (see [updates.md](updates.md#9-persistence)) |
+| `crashLastSeen` | number | Time (seconds since 1970) of the newest crash report already seen. The first run writes the current time so older reports are never offered |
+| `restartSnoozeUntil` | number | Time (seconds since 1970) until which the restart recommendation is postponed |
+| `calendarJoinDismissed` | array of strings | Occurrence ids (calendar, event and start) whose Join button was used or dismissed; the latest 50 are kept |
+| `usageAlertResetDates` | object | Quota alerts already sent: alert id → reset time (seconds since 1970). Entries older than 10 days are dropped when a new one is written. Filled once from the older `usageAlertsFired` |
+| `ServersProjectRoots` | array of strings | Parent folders of projects seen behind running local servers, newest first, at most 12. Cala also looks in the usual names under your home folder (`Projects`, `Proyectos`, `Developer`, `Code`, `code`, `dev`, `src`, `repos`, `work`, `GitHub`, `Documents/GitHub`, `Documents/Projects`) |
+| `dockerDashboardTipDismissed` | bool | The Docker dashboard tip was dismissed |
+| `deniedAppMenuDataPaths` | array of strings | App-data paths macOS refused to let Cala read for app menus. Only read and written on macOS 27 or later |
+| `cleanup.lastCompletedScanSeconds` | number | How long the last completed Free up space scan took, used to estimate progress |
+| `projectsTokenIgnored.vercel`, `projectsTokenIgnored.sentry` | array of strings | Keychain entries of older tokens the helper cannot read, set aside per provider |
+| `projectsLegacyTokenRetired.vercel`, `projectsLegacyTokenRetired.sentry` | bool | The token saved by an older version was removed after the new one was stored |
+| `mailKeychainMigrated.<account id>` | string | Identity (code hash) of the Keychain helper that stored that Mail account's password; a different value means macOS may ask again |
+| `loginFocusDirectSwitchFailed` | bool | Switching users directly failed once; the User tray settings then offer the login-focus helper |
+
+## Other files in the support folder
+
+`~/Library/Application Support/Cala/` (the old `MacTaskbar` path is a symlink to it). Besides `config.json`, `zones.json` and the Claude files described above:
+
+| File | Contents |
+|---|---|
+| `debug.log`, `debug.log.1` | Log of recent activity; rolls over at about 1 MB |
+| `cleanup-history.jsonl`, `cleanup-history.1.jsonl` | What Free up space deleted, kept and why (one previous file is kept) |
+| `trashed-worktrees.json` | Agent working copies moved to the Trash from the Free up space window (path, repository, place in the Trash, date), so their git entry shows «En la Papelera» instead of offering to clean it. A record is dropped once git no longer lists that entry |
+| `saved-worktrees.json`, `worktree-scan-roots.json` | Recovery index of saved work, and a cache of the folders where agent working copies were found |
+| `mail-accounts.json` | Mail accounts (passwords are in the Keychain, not here) |
+| `tasks-google.json` | Google Tasks: signed-in email, shown lists and selected list (the token is in the Keychain). See [tasks.md](tasks.md) |
+| `usage-cache.json`, `claude-usage.json`, `usage-history.json`, `usage-forecast-v1/`, `usage-codex-reset-attempts.json` | Claude and Codex usage readings, history and forecast data; never tokens |
+| `update-pending.json`, `update-blocked.json` | The update being installed (shared with the updater helper) and the builds the updater refuses to install again. See [updates.md](updates.md) |
+| `report-log.jsonl` | Versioned log of recent activity (launches and Google Tasks requests) that "Report a problem" shows you before sending |
+| `running.lock`, `clean-exit-<pid>`, `no-relaunch`, `relaunch-times`, `watchdog.sh` | Crash relaunch watcher; see `relaunchOnCrash` |
+| `relaunch-pending` | Written by `install.sh` so the old copy keeps the Dock hidden while the new one starts |

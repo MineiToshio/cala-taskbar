@@ -9,7 +9,7 @@ Contents: [Source map](#source-map) · [Connection and sync](#connection-and-syn
 | File | Owns |
 |---|---|
 | `MailIMAP.swift` | The IMAP client for one connection: command stream, `MailIMAPTuning`, IDLE and DONE, moves, flags, partial bodies, prefetch, attachment chunks, older pages. Also the `NWConnection` transport (`MailIMAPSocket`) |
-| `MailService.swift` | `MailService` (main actor): accounts, one `AccountRun` per account (queue, worker, reconnects), overlays, notices, cache wiring, attachments, older pages. `MailTiming`, `MailFailure`, `MailKeychain` (helper client), `MailCredentialStore` |
+| `MailService.swift` | `MailService` (main actor): accounts, one `AccountRun` per account (queue, worker, reconnects), overlays, notices, cache wiring, attachments, older pages. `MailTiming`, `MailFailure`, `MailKeychain` (helper client, also used by the Projects tokens through its `context` argument), `MailCredentialStore` |
 | `MailSyncPlan.swift` | Pure: `MailLink` constants, `MailKnownMessages`, `MailSyncPlanner` (window, plan, `uidSet`), `MailPrefetchPlanner`, `MailOlderPager`, `MailQueueSignal`, `MailCancelFlag` |
 | `MailOverlay.swift` | Pure: the optimistic overlay (effects, states, reconciliation) |
 | `MailBodyCache.swift` | Parsed-body cache, memory plus disk |
@@ -20,7 +20,7 @@ Contents: [Source map](#source-map) · [Connection and sync](#connection-and-syn
 | `MailViews.swift` | Tray envelope, inbox panel, reader, selection bar, attachments row, Quick Look |
 | `MailKeychainAccess.swift` | Reads Keychain access lists (never passwords) to predict macOS windows |
 
-`TrayModule.swift` starts Mail: it calls `MailWebBody.prewarm()` only when accounts exist, then `MailService.shared.start(explainingKeychain:dismissing:)`. Turning the Tray off calls `stop(purgingCache:)`; quitting or an update relaunch does not purge (see [Body cache](#body-cache-partial-fetch-prefetch)).
+`TrayModule.swift` starts Mail: it calls `MailWebBody.prewarm()` only when accounts exist, then `MailService.shared.start(explainingKeychain:dismissing:)`. Hiding the Mail item calls `stop()` and keeps the cached bodies. Turning the Tray off calls `stop()` and then `purgeCache()`, so the cache goes; quitting or an update relaunch (`isShuttingDown`) does not purge (see [Body cache](#body-cache-partial-fetch-prefetch)). Turning the Tray back on (`TrayModule.start`) cancels a purge still pending.
 
 ## Connection and sync
 
@@ -30,7 +30,7 @@ Each enabled account has one `AccountRun` and one long-lived worker task (`MailS
 
 1. `signIn` (Keychain read, `LOGIN`, `CAPABILITY`, `SELECT INBOX`; if the provider's username form is refused, `LOGIN` is retried once with the full address).
 2. Send everything queued (`performOperations`), then sync if a reason is pending, then prefetch if nothing is queued, then park in IDLE (`waitForInboxChange`).
-3. IDLE returns an outcome that decides the next sync reason: `idle-renew` syncs only if `MailLink.periodicSync` (15 min) passed since the last sync; `interrupt` syncs as `refresh` when something asked for a refresh (panel opened, wake from sleep), not after an action alone; `link-check` only proves the link lives; any other outcome (`idle-change`, `idle-server-end`, `change`, `poll`) syncs with that outcome as its reason. A server change seen while operations or prefetch ran syncs as `server-change`.
+3. IDLE returns an outcome that decides the next sync reason: `idle-renew` syncs (reason `periodic`) only if `MailLink.periodicSync` (15 min) passed since the last sync; `interrupt` syncs as `refresh` when something asked for a refresh (panel opened, wake from sleep), as `interrupt` when nothing recorded a cause, and not after an action alone; `link-check` only proves the link lives; any other outcome (`idle-change`, `idle-server-end`, `change`, `poll`) syncs with that outcome as its reason. A server change seen while operations or prefetch ran syncs as `server-change`.
 4. Without IDLE the client polls every `MailLink.pollInterval` (120 s).
 
 Wake sources: opening the Mail panel (`refresh()`), `NSWorkspace.didWakeNotification`, any queued operation (`wake`, which also cancels a pending retry delay).
@@ -197,7 +197,7 @@ Stores parsed `MailContent` (`html`, `text`, plus the attachment list), never ra
 | Account removed, turned off, or provider changed | Memory immediately, files on the queue, and the account refuses writes until it syncs again (`forget`, `deleteFiles`, `allow`), so a write already in flight cannot bring files back |
 | UIDVALIDITY changed, or the first sync of a run | Bodies of other epochs in that mailbox (`purge(account:keepingValidity:)`), also catching a change that happened while Cala was off |
 | Mail starts (`start()`) | `cleanUp`: folders of accounts that are not enabled, half-written `.tmp` files, and each kept account's files past 30 days or over the limit |
-| Tray turned off (`stop(purgingCache: true)`) | Everything, 3 s later (`purgeAll`); a quick `start()` cancels it |
+| Tray turned off (`TrayModule` calls `stop()` then `purgeCache()`; `stop(purgingCache: true)` does the same) | Everything, 3 s later (`purgeAll`); a quick `start()` or turning the Tray on again cancels it (`cancelPendingPurge`). Hiding only the Mail item keeps the cache |
 | Quit, update relaunch (`isShuttingDown`) | Nothing: the cache survives |
 
 **When to bump `MailBodyKey.formatVersion`:** whenever `MailMIME.content`'s output changes (sanitizer rules, inline-image handling, anything that alters what a cached body would show) or the stored JSON format changes incompatibly. Old `.v<n>.json` files are not read; they age out through the 30-day and size trimming. Adding an optional field does not need a bump: `attachments` is optional in the file, and an entry without it triggers a `structure` fetch (`UID FETCH (UID BODYSTRUCTURE)`) to fill the list.

@@ -4,7 +4,7 @@
 
 # Cala
 
-**A taskbar for your Mac.** Your apps at the bottom with up to six window previews per app, and on the right Wi‑Fi, sound, battery, disk, calendar, optional weather and a panel that tells you why your Mac is slow.
+**A taskbar for your Mac.** Your apps at the bottom with up to six window previews per app, and on the right Wi‑Fi, sound, battery, disk, calendar, Claude and Codex usage, optional weather and music, and a panel that tells you why your Mac is slow.
 
 **Cala is a set of modules you switch on separately:** the bar and its tray, the Option+Tab window switcher, and **Zones**, which snaps the windows you drag into layouts. Zones and the switcher can run without the bar. The tray requires the bar.
 
@@ -33,6 +33,14 @@ Free · Source available · No Cala account required · macOS 14 or later · App
 **The tray on the right** has Wi‑Fi, Bluetooth, sound, brightness, battery, disk, keyboard, Downloads, Trash, and a clock with your upcoming events and a button to join the video call. Add **Weather** in **Settings → Tray** for current conditions and a forecast. Left-click a tray icon to open its panel. Right-click or Control-click an item in the bar for **Move to More** or **Hide**, or an item in More (⌃) for **Move to bar** or **Hide**. Both menus include **Tray settings…**. Right-click **More** for the bar menu, or **Join** for **Hide for this meeting** and **Calendar settings…**.
 
 **Docker** appears in the tray when Cala detects a local setup. Click the whale to manage containers, images and volumes.
+
+**For developers.** **Local servers** lists what is listening on a port on your Mac (Next.js, Vite, Postgres…) with a stop button. **Projects** gathers review requests, your pull requests, failed checks, Vercel deployments and Sentry issues from the accounts you connect in *Settings → Integrations*.
+
+**Claude and Codex usage.** See how much of your 5-hour and weekly quota is left, when it resets, a forecast and an alert before it runs out. Connect in *Settings → Integrations → Claude & Codex*.
+
+**Music.** Add **Music** in **Settings → Tray** to see and control YouTube Music from the tray, with a full player.
+
+**Free up space.** Open the Disk panel and choose **Review and free up space…** to see what can go (browser caches, finished worktrees, old AI conversations, development files). Nothing is deleted until you confirm, and deletion is permanent.
 
 **Your mail, in the tray.** An envelope with the unread count of your Gmail, iCloud or Yahoo accounts; read, archive or delete without opening a browser. See [Mail](#mail).
 
@@ -139,8 +147,8 @@ Cala asks for each permission with a sentence on what it is for and a button tha
 | Calendar | Upcoming events and the Join button | The clock shows no events |
 | Location | Wi‑Fi network names and optional approximate location for Weather | No network names. You can still choose a city for Weather |
 | Bluetooth | See and connect your devices | They are not listed |
-| Control Finder | Count and empty the Trash, restart | Those actions are unavailable |
-| Notifications | Claude or Codex quota alerts | No alerts |
+| Control Finder (Automation) | Count and empty the Trash, restart, and control YouTube Music in Chrome or Brave | Those actions are unavailable |
+| Notifications | Claude or Codex quota alerts and project failures | No alerts |
 
 For **Accessibility** and **Screen Recording**, macOS opens a list: turn on **Cala** (it asks for Touch ID or your password). If macOS offers **Quit & Reopen** after Screen Recording, accept it.
 
@@ -159,13 +167,13 @@ The old entry (account = your email, without `v2:`) is left in place, because ma
 ## Everyday use
 
 - **Settings**: right-click an empty part of the bar → *Settings…*, click the Cala icon in the menu bar, or open Cala again from Applications. The icon always shows when the bar is off. With the bar on, it shows if Zones is active and its icon is enabled in *Settings → Zones*.
-- **Modules**: *Settings → General → What Cala does* shows switches, status and direct links for Zones, Taskbar, Window switcher and Tray. The same pages stay available when modules are off and offer an **Enable** action. Open **Integrations** for Mail, Tasks, Calendar and Claude & Codex.
-- **Tray:** press and drag a tray icon in the bar to reorder it. In Settings, drag a handle within or between **In the bar**, **In More** and **Hidden** to set order and placement. Drop at the top of a group or into an empty one. The rows for CPU and memory, Disk, Weather, Projects, Mail, Tasks and Claude & Codex open a detail with a back button when you click their chevron or anywhere outside the handle.
+- **Modules**: *Settings → General → What Cala does* shows switches, status and direct links for Zones, Taskbar, Window switcher and Tray. The same pages stay available when modules are off and offer an **Enable** action. Open **Integrations** for Mail, Tasks, Calendar, Claude & Codex, GitHub, Vercel and Sentry.
+- **Tray:** press and drag a tray icon in the bar to reorder it. In Settings, drag a handle within or between **In the bar**, **In More** and **Hidden** to set order and placement. Drop at the top of a group or into an empty one. The rows for CPU and memory, Disk, Weather, Music, Projects, User, Mail, Tasks and Claude & Codex open a detail with a back button when you click their chevron or anywhere outside the handle.
 - **Open at login**: chosen in the welcome or in *Settings → General*. It shows up in *System Settings → General → Login Items*.
 - **Language**: English or Spanish, following your Mac by default. Change it in *Settings → General → Language*.
 - **Taskbar**: *Settings → Taskbar* holds Dock and menu bar hiding, icon size, transparency, previews and alignment per display. To change the shared theme, open *General → Cala theme*.
 - **Window switcher**: *Settings → Window switcher* shows whether Option + Tab is ready, including when thumbnails are unavailable, plus the Command + Tab option and search instructions.
-- **Update**: open *Settings → Help and diagnostics → Updates*. To install from Cala, keep the app named `Cala.app` in `/Applications` or `~/Applications`. Your account needs write access to the app, its `Contents` folder and the Applications folder it’s in. You can also run the Option 1 command again or replace Cala with the new DMG. Each account keeps its own settings. Accounts using `/Applications/Cala.app` share the installed copy. Cala compares the version first and the build number if the versions match. Sessions already running that copy restart when they’re active and free to restart, after seeing the same newer version and build on disk at least five seconds apart. An open Settings window or an ongoing drag can delay the restart.
+- **Update**: open *Settings → Help and diagnostics → Updates*. Cala checks for new versions once a day and shows an update button in the bar; **Install updates automatically** can install them when you are away. To install from Cala, keep the app named `Cala.app` in `/Applications` or `~/Applications`. Your account needs write access to the app, its `Contents` folder and the Applications folder it’s in. You can also run the Option 1 command again or replace Cala with the new DMG. Each account keeps its own settings. Accounts using `/Applications/Cala.app` share the installed copy. Cala compares the version first and the build number if the versions match. Sessions already running that copy restart when they’re active and free to restart, after seeing the same newer version and build on disk at least five seconds apart. An open Settings window or an ongoing drag can delay the restart.
 
 ## Uninstall
 
@@ -175,7 +183,7 @@ Permissions stay listed in *System Settings → Privacy & Security*; you can rem
 
 ## Privacy
 
-Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers, Tasks syncs with Google, and Cala can check GitHub for updates.
+Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers, Tasks syncs with Google, Weather asks Open-Meteo for the forecast, Projects talks to GitHub, Vercel and Sentry with your own accounts, YouTube Music loads from YouTube, and Cala can check GitHub for updates.
 
 *Report a problem* shows your message, optional contact email and any technical details you choose to include. Your message and email are sent as previewed. After a crash, Cala asks by default before sending a summary with selected crash details and recent structured activity. The technical details contain no Google Tasks or Calendar data. If sending is unavailable in your build, you can **copy the report** and paste it in an [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 
@@ -185,7 +193,9 @@ Cala’s window and layout features run locally. Connected integrations use your
 
 - **"Cala can't be opened" / "Apple could not verify…"**: that is the one-time block; see step 3 of [Install](#install), or install with the Option 1 command, which avoids it.
 - **No thumbnails**: turn on Screen Recording in *Settings → Permissions*.
-- **Zones does nothing**: it needs Accessibility (*Settings → Permissions*); it starts by itself once you allow it. Check that Zones is on in *Settings → General → What Cala does*.
+- **Zones does nothing**: it needs Accessibility (*Settings → Permissions*); it starts by itself once you allow it. Check that Zones is on in *Settings → General → What Cala does*. If Settings → Zones says **Zones paused**, Cala is retrying by itself.
+- **Switching user shows the login window without your account selected** (macOS 27): turn on **Select account at login** in *Settings → Tray → User* (one administrator password).
+- **Music does not control Chrome or Brave**: allow Automation in *Settings → Permissions*, and in Chrome or Brave turn on *View > Developer > Allow JavaScript from Apple Events*.
 - **The Dock disappeared**: Cala only hides it if you asked. Turn off **Hide the macOS Dock** in *Settings → Taskbar*.
 - **macOS says "cala-keychain wants to access key "Cala Mail" in your keychain."**: it is expected once, up to two windows per account; see [The Keychain prompt](#the-keychain-prompt-mail). Click **Always Allow** in both (type your Mac password if asked; Enter picks the one-time *Allow*); it goes to macOS, not to Cala. If it asks on every launch, use the manual fix in that section.
 - **Mail says "Restart Cala to refresh its Keychain access."**: Cala was updated or replaced while it kept running. Quit Cala and open it again. **"macOS couldn't confirm that the Keychain request came from Cala"** (Developer ID builds only): restart your Mac; if it keeps happening, reinstall Cala.
