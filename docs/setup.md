@@ -70,7 +70,7 @@ Cala works without any of them: each feature degrades on its own. The first laun
 | Calendar (full access) | Upcoming events in the clock panel and the Join button. Events stay on this Mac | Privacy_Calendars |
 | Location | Wi-Fi network names, and the approximate location for Weather while its location mode is automatic | Privacy_LocationServices |
 | Bluetooth | Listing and connecting paired devices from the tray | Privacy_Bluetooth |
-| Automation (Finder) | Counting and emptying the Trash and restarting the Mac, only when you ask. Music also controls YouTube Music tabs in Chrome or Brave through Apple Events | Privacy_Automation |
+| Automation (Finder) | Counting and emptying the Trash and restarting the Mac, only when you ask. Music asks for a separate grant the first time it controls YouTube Music in Chrome or Brave | Privacy_Automation |
 | Notifications | Project failures and low or about-to-run-out Claude and Codex quotas | Cala's page in Notifications settings |
 
 Cala never asks for Input Monitoring: `Permissions.swift` has no such grant, and the menu-tracking tap is deliberately mouse-only so it works without one.

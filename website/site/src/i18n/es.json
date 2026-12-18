@@ -78,7 +78,7 @@
   "lower.technicalTitle": "Detalle técnico",
   "lower.unlockOnce": "Si macOS pide autorización",
   "lower.usageOff": "Desactiva las consultas en Configuración → Integraciones → Claude y Codex, u oculta el indicador en Configuración → Bandeja para pausar las consultas y avisos de Cala.",
-  "lower.usageTech": "Cala lee los datos de cuota de Codex disponibles en el Mac. Para obtener otra lectura puede consultar la herramienta Codex instalada o, si falta, contactar con chatgpt.com con tu sesión e identificador de cuenta. Para Claude consulta api.anthropic.com. Fuera de las consultas periódicas, renovar una sesión caducada puede enviar un mensaje breve mediante Claude Code y consumir algo de cuota. Desactiva por separado las actualizaciones en vivo de Claude Code para retirar el comando opcional que pasa las lecturas de cuota de Claude Code a Cala en tu Mac.",
+  "lower.usageTech": "Cala lee los datos de cuota de Codex disponibles en el Mac. Para obtener otra lectura puede consultar la herramienta Codex instalada o, si falta, contactar con chatgpt.com con tu sesión e identificador de cuenta. Para Claude consulta api.anthropic.com. Cala solo consulta el uso de Claude. Si caduca tu sesión, la fila de Claude se oculta hasta que Claude Code la renueve. Desactiva por separado las actualizaciones en vivo de Claude Code para retirar el comando opcional que pasa las lecturas de cuota de Claude Code a Cala en tu Mac.",
   "lower.welcomeSteps": "Sigue la bienvenida de Cala",
   "mailNetwork": "Cala se conecta a imap.gmail.com, imap.mail.me.com o imap.mail.yahoo.com, según la cuenta.",
   "native.activitiesNote": "«Sistema y otros» incluye tareas de fondo y consumo que Cala no puede medir.",

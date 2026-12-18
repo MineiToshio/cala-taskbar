@@ -426,10 +426,33 @@ for (language, claudeMessage, codexMessage, connected) in [
 }
 let fakeClaudeCredential = UsageService.Credential(token: "fixture-access-token", plan: nil, expiresAt: nil)
 try Data(#"{"claudeAiOauth":{"accessToken":"expired-fixture-token","expiresAt":1}}"#.utf8).write(to: claudeCredentialFile)
+var probedClaudeCLI = false
 let expiredClaude = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
-    transport: { _, _ in contactedClaudeUsage = true; return (Data(), nil) })
-expect("Expired Claude credentials are rejected locally without emitting setup text or sending a request",
-       expiredClaude.expired && expiredClaude.credentialStamp?.expired == true && expiredClaude.error == nil && !contactedClaudeUsage)
+    transport: { _, _ in contactedClaudeUsage = true; return (Data(), nil) },
+    resolveResetVersion: { probedClaudeCLI = true; return "2.1.286" })
+expect("Expired Claude credentials are rejected locally without probing the CLI or sending a request",
+       expiredClaude.status == 401 && expiredClaude.expired && expiredClaude.credentialStamp?.expired == true
+       && expiredClaude.error == nil && !probedClaudeCLI && !contactedClaudeUsage)
+let scheduledExpiredClaude = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
+    transport: { _, _ in contactedClaudeUsage = true; return (Data(), nil) },
+    scheduled: true, resolveResetVersion: { probedClaudeCLI = true; return "2.1.286" })
+expect("A scheduled check skips an already expired Claude credential without probing the CLI or sending a request",
+       scheduledExpiredClaude.skipped && !scheduledExpiredClaude.expired && !probedClaudeCLI && !contactedClaudeUsage)
+var claudeProbeClock = Date()
+let claudeProbeExpiry = claudeProbeClock.addingTimeInterval(60)
+let expiringClaudeCredential = UsageService.Credential(
+    token: "expiring-fixture-token", plan: nil, expiresAt: claudeProbeExpiry.timeIntervalSince1970 * 1_000)
+let expiredDuringProbe = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
+    credentialReader: { expiringClaudeCredential },
+    transport: { _, _ in contactedClaudeUsage = true; return (Data(), nil) },
+    resolveResetVersion: {
+        claudeProbeClock = claudeProbeExpiry.addingTimeInterval(1)
+        return "2.1.286"
+    }, now: { claudeProbeClock })
+expect("If the Claude credential expires during the CLI version probe, the usage request is not sent",
+       expiredDuringProbe.status == 401 && expiredDuringProbe.expired
+       && expiredDuringProbe.credentialStamp == expiringClaudeCredential.stamp
+       && claudeProbeClock > claudeProbeExpiry && !contactedClaudeUsage)
 let rejectedClaude = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
     credentialReader: { fakeClaudeCredential }, transport: { url, _ in (Data(fakeClaudeCredential.token.utf8), fakeClaudeResponse(url, status: 401)) })
 expect("A server-rejected Claude token returns only its fingerprint and no error text",

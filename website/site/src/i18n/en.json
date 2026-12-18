@@ -78,7 +78,7 @@
   "lower.technicalTitle": "Technical details",
   "lower.unlockOnce": "If macOS asks for approval",
   "lower.usageOff": "Turn off quota checks in Settings → Integrations → Claude & Codex, or hide the item in Settings → Tray to pause Cala’s checks and alerts.",
-  "lower.usageTech": "Cala reads available Codex quota data on your Mac. For a new reading it can ask your installed Codex tool, or contact chatgpt.com with your sign-in and account ID if the tool is missing. Claude checks use api.anthropic.com. Outside scheduled checks, renewing an expired sign-in can send a short prompt through Claude Code and use a little quota. Turn off Claude Code live updates separately to remove the optional command that sends quota readings from Claude Code to Cala on your Mac.",
+  "lower.usageTech": "Cala reads available Codex quota data on your Mac. For a new reading it can ask your installed Codex tool, or contact chatgpt.com with your sign-in and account ID if the tool is missing. Claude checks use api.anthropic.com. Cala only reads Claude usage. If your session expires, the Claude row hides until Claude Code renews it. Turn off Claude Code live updates separately to remove the optional command that sends quota readings from Claude Code to Cala on your Mac.",
   "lower.welcomeSteps": "Follow Cala’s welcome",
   "mailNetwork": "Cala connects to imap.gmail.com, imap.mail.me.com or imap.mail.yahoo.com, depending on the account.",
   "native.activitiesNote": "“System and others” includes background tasks and usage Cala can’t measure.",

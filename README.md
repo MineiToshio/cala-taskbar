@@ -147,7 +147,7 @@ Cala asks for each permission with a sentence on what it is for and a button tha
 | Calendar | Upcoming events and the Join button | The clock shows no events |
 | Location | Wi‑Fi network names and optional approximate location for Weather | No network names. You can still choose a city for Weather |
 | Bluetooth | See and connect your devices | They are not listed |
-| Control Finder (Automation) | Count and empty the Trash, restart, and control YouTube Music in Chrome or Brave | Those actions are unavailable |
+| Control Finder (Automation) | Count and empty the Trash and restart. Music asks for a separate grant the first time it controls Chrome or Brave | Actions that need the denied permission are unavailable |
 | Notifications | Claude or Codex quota alerts and project failures | No alerts |
 
 For **Accessibility** and **Screen Recording**, macOS opens a list: turn on **Cala** (it asks for Touch ID or your password). If macOS offers **Quit & Reopen** after Screen Recording, accept it.
@@ -195,7 +195,7 @@ Cala’s window and layout features run locally. Connected integrations use your
 - **No thumbnails**: turn on Screen Recording in *Settings → Permissions*.
 - **Zones does nothing**: it needs Accessibility (*Settings → Permissions*); it starts by itself once you allow it. Check that Zones is on in *Settings → General → What Cala does*. If Settings → Zones says **Zones paused**, Cala is retrying by itself.
 - **Switching user shows the login window without your account selected** (macOS 27): turn on **Select account at login** in *Settings → Tray → User* (one administrator password).
-- **Music does not control Chrome or Brave**: allow Automation in *Settings → Permissions*, and in Chrome or Brave turn on *View > Developer > Allow JavaScript from Apple Events*.
+- **Music does not control Chrome or Brave**: In Music, click **Open Automation settings…**. In *System Settings → Privacy & Security → Automation*, enable **Google Chrome** or **Brave** under **Cala**. In the browser, turn on *View → Developer → Allow JavaScript from Apple Events*.
 - **The Dock disappeared**: Cala only hides it if you asked. Turn off **Hide the macOS Dock** in *Settings → Taskbar*.
 - **macOS says "cala-keychain wants to access key "Cala Mail" in your keychain."**: it is expected once, up to two windows per account; see [The Keychain prompt](#the-keychain-prompt-mail). Click **Always Allow** in both (type your Mac password if asked; Enter picks the one-time *Allow*); it goes to macOS, not to Cala. If it asks on every launch, use the manual fix in that section.
 - **Mail says "Restart Cala to refresh its Keychain access."**: Cala was updated or replaced while it kept running. Quit Cala and open it again. **"macOS couldn't confirm that the Keychain request came from Cala"** (Developer ID builds only): restart your Mac; if it keeps happening, reinstall Cala.

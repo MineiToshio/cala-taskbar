@@ -48,7 +48,6 @@ struct Config: Codable, Equatable {
     }
     /// Give the Dock back when the bar quits (so nobody is left without one).
     var restoreDockOnQuit = true
-    /// Hide the macOS menu bar (auto-hide everywhere) while the app runs.
     /// What to do when Cala crashed last time: "ask" (default), "auto" (send without asking) or "never".
     var crashReports = "ask"
     /// Open Cala again by itself if it crashes (see Watchdog).
@@ -57,6 +56,7 @@ struct Config: Codable, Equatable {
     var updateAutoInstall = false
     /// Suggest restarting the Mac, with the reasons, in the system panel.
     var restartAdvice = true
+    /// Hide the macOS menu bar (auto-hide everywhere) while the app runs.
     var hideMenuBar = false
     var restoreMenuBarOnQuit = true
     /// Ids of macOS menu bar icons (see MenuBarIcons) to hide, and the original value of each so it can be restored.

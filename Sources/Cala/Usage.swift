@@ -808,8 +808,8 @@ final class UsageService: ObservableObject {
         var expired: Bool { UsageService.claudeTokenExpired(expiresAt) }
         var stamp: CredentialStamp { CredentialStamp(fingerprint: UsageCredentials.fingerprint(token), expiresAt: expiresAt) }
     }
-    private static func claudeTokenExpired(_ expiresAt: Double?) -> Bool {
-        expiresAt.map { $0 / 1_000 <= Date().timeIntervalSince1970 } ?? false
+    private static func claudeTokenExpired(_ expiresAt: Double?, at now: Date = Date()) -> Bool {
+        expiresAt.map { $0 / 1_000 <= now.timeIntervalSince1970 } ?? false
     }
     private static func readClaudeCredential(directory: String, services: [String], cancel: ModuleCancellation) -> Credential? {
         func parse(_ object: [String: Any]?) -> Credential? {
@@ -969,14 +969,12 @@ final class UsageService: ObservableObject {
             var codexRPC: (path: String, supported: Bool)?
             let result: FetchResult
             if p == .claude {
-                let renew: (() -> Void)? = scheduled || !readsUsage || trigger != .cycle ? nil : claudeExe.map { exe in
-                    { Self.renewClaudeCredential(executable: exe, environment: processEnvironment, cancel: run) }
-                }
-                if readsResets {
+                result = Self.fetchClaude(directory: dir, services: keychainServices, cancel: run, scheduled: scheduled,
+                                          resolveResetVersion: {
+                    guard readsResets else { return nil }
                     claudeVersion = cachedClaudeVersion ?? Self.claudeVersion(executable: claudeExe, environment: processEnvironment, cancel: run)
-                }
-                result = Self.fetchClaude(directory: dir, services: keychainServices, cancel: run, renew: renew,
-                                          scheduled: scheduled, resetVersion: claudeVersion)
+                    return claudeVersion
+                })
             } else {
                 var fetched = Self.fetchCodex(home: home, executable: exe, environment: processEnvironment, cancel: run,
                                               readsUsage: readsUsage, readsResets: readsResets)
@@ -1187,27 +1185,23 @@ final class UsageService: ObservableObject {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(secondsFromGMT: 0); f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
         return f.date(from: s)?.timeIntervalSinceNow ?? 0
     }
-    /// Claude Code's access token lasts about 8 hours and only Claude Code renews it. When nobody has used it
-    /// for a while the token sits expired, so ask Claude Code itself for one tiny non-interactive turn (it
-    /// renews and stores its own credentials; Cala never touches the refresh token) and read the credential again.
-    private static func renewClaudeCredential(executable: String, environment: [String: String], cancel: ModuleCancellation) {
-        let r = UsageProcess.run(executable, ["-p", "ok", "--model", "haiku", "--max-turns", "1", "--tools", ""], timeout: 60, environment: environment, cancel: cancel)
-        guard !cancel.isCancelled else { return }
-        log("usage: claude token renewed via Claude Code status=\(r.status) timedOut=\(r.timedOut)")
-    }
     static func fetchClaude(directory: String, services: [String], cancel: ModuleCancellation, credentialReader: (() -> Credential?)? = nil,
                             transport: ((String, [String: String]) -> (Data, HTTPURLResponse?))? = nil,
-                            renew: (() -> Void)? = nil, scheduled: Bool = false, resetVersion: String? = nil) -> FetchResult {
+                            scheduled: Bool = false, resolveResetVersion: () -> String? = { nil }, now: () -> Date = Date.init) -> FetchResult {
         let read = credentialReader ?? { readClaudeCredential(directory: directory, services: services, cancel: cancel) }
         let send = transport ?? { http($0, headers: $1, cancel: cancel) }
         let missing = FetchResult(status: 401, missingClaudeCredential: true)
         var credential = read()
         if scheduled && credential?.expired == true { return FetchResult(skipped: true) }
-        if let renew, credential?.expired == true { renew(); credential = read() }
+        var resetVersion: String?
         for attempt in 0...1 {
             guard !cancel.isCancelled else { return FetchResult() }
             guard let current = credential else { return missing }
-            guard !current.expired else {
+            if attempt == 0, !claudeTokenExpired(current.expiresAt, at: now()) {
+                resetVersion = resolveResetVersion()
+            }
+            guard !cancel.isCancelled else { return FetchResult() }
+            guard !claudeTokenExpired(current.expiresAt, at: now()) else {
                 return FetchResult(status: 401, expired: true, credentialStamp: current.stamp)
             }
             var address = "https://api.anthropic.com/api/oauth/usage"

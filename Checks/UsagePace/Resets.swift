@@ -351,7 +351,7 @@ func checkResetRequests(in directory: URL) {
             expect("The simulated Claude reset request uses the reset query and CLI user agent",
                    url.query == "cedar_ember=1&skip_spend=1" && headers["User-Agent"] == "claude-cli/2.1.286 (external, cli)")
             return (Data(), HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "3600"]))
-        }, resetVersion: "2.1.286")
+        }, resolveResetVersion: { "2.1.286" })
     var failures = 0
     let finished = clock.addingTimeInterval(1)
     let applied = resetResponse.recordRateLimit(in: &claude, failures: &failures, at: finished)
