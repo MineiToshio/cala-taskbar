@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.watchmachservices</string>
+	<key>LaunchEvents</key>
+	<dict>
+		<key>com.apple.fsevents.matching</key>
+		<dict>
+			<key>com.example.event</key>
+			<dict/>
+		</dict>
+	</dict>
+	<key>MachServices</key>
+	<dict>
+		<key>com.example.service</key>
+		<true/>
+	</dict>
+	<key>Program</key>
+	<string>/usr/bin/true</string>
+	<key>QueueDirectories</key>
+	<array>
+		<string>/opt/queue</string>
+	</array>
+	<key>StartOnMount</key>
+	<true/>
+	<key>WatchPaths</key>
+	<array>
+		<string>/opt/example</string>
+	</array>
+</dict>
+</plist>
