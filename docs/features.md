@@ -192,7 +192,7 @@ In **Details → Memory**, Pressure, Compressed and Memory on disk each have a t
 
 Choose **Review…** in the System panel to see startup files in your account's LaunchAgents folder and the Mac's shared LaunchAgents and LaunchDaemons folders. The panel shows **Not checked yet** until the first review, then shows the saved count and includes the review date when space allows. The window shows the full review date and time. The window reviews the files when it opens and when you choose **Check again**.
 
-The window shows configurations with a program present, missing destinations, destinations Cala couldn't check, placeholders and incomplete files, and unreadable files. It explains when each configuration asks to start. Cala verifies signatures for executables on permitted local volumes. A valid signature identifies the executable's signer. Associated apps are estimates. The details identify the launcher, interpreter and script when these can be determined.
+The window shows configurations with a program present, missing destinations, destinations Cala couldn't check, placeholders and incomplete files, and unreadable files. It explains when each configuration asks to start. Cala verifies signatures for executables on permitted local volumes. Associated apps are estimates. The details identify the launcher, interpreter and script when these can be determined. A valid executable signature identifies its signer. Authorship of scripts and inline commands remains unverified.
 
 Cala reports any folder it couldn't read. The review covers files in those three folders. System Settings shows additional login items and background activity.
 

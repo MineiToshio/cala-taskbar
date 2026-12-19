@@ -38,6 +38,14 @@ enum StartupSigning {
         return validateLocalExecutable(resolved)
     }
 
+    static func validationFailure(_ code: OSStatus) -> SignatureStatus {
+        switch code {
+        case errSecCSUnsigned: return .unsigned
+        case errSecCSSignatureFailed: return .invalid(code)
+        default: return .failed(code)
+        }
+    }
+
     private static func validateLocalExecutable(_ path: String) -> SignatureStatus {
         let url = URL(fileURLWithPath: path, isDirectory: false)
         var staticCode: SecStaticCode?
@@ -48,11 +56,7 @@ enum StartupSigning {
 
         let flags = SecCSFlags(rawValue: kSecCSDoNotValidateResources).union(.noNetworkAccess)
         let validation = SecStaticCodeCheckValidity(staticCode, flags, nil)
-        if validation == errSecCSUnsigned { return .unsigned }
-        if validation == errSecCSStaticCodeNotFound || validation == errSecCSSignatureNotVerifiable {
-            return .failed(validation)
-        }
-        guard validation == errSecSuccess else { return .invalid(validation) }
+        guard validation == errSecSuccess else { return validationFailure(validation) }
 
         var rawInfo: CFDictionary?
         let copy = SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &rawInfo)

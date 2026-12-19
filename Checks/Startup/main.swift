@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Security
 
 var passes = 0
 var failures = 0
@@ -87,14 +88,19 @@ func check(fixtures: URL, temporary: URL) throws {
            && keepAlive(["NetworkState": true]) == "No pide arrancar solo: solo si algo lo lanza"
            && keepAlive(["PathState": ["/opt/x": true]]) == "Se mantiene activo según una condición"
            && keepAlive(["Foo": 1]) == unknown && keepAlive(["Crashed": 1]) == unknown, "KeepAlive variants")
-    func reference(_ path: String) -> ProgramReference? {
-        job(StartupRules.definition(from: ["Label": "com.example.test", "Program": path]))?.program
+    func declaredProgram(_ path: String) -> StartupDefinition {
+        StartupRules.definition(from: ["Label": "com.example.test", "Program": path])
+    }
+    func argvReference(_ path: String) -> ProgramReference? {
+        job(StartupRules.definition(from: ["Label": "com.example.test", "ProgramArguments": [path]]))?.program
     }
     expect("P9", parsedJob("program-vs-args")?.program == .absolute("/usr/bin/true")
            && parsedJob("program-vs-args")?.arguments == ["--x"]
            && parsedJob("args-bare-name")?.program == .searchPath("true")
-           && reference("bin/true") == .unusable("bin/true") && reference("~/x") == .unusable("~/x")
-           && reference("true") == .unusable("true") && reference("") == nil
+           && argvReference("bin/true") == .unusable("bin/true") && argvReference("~/x") == .unusable("~/x")
+           && declaredProgram("true") == .incomplete(.invalidProgramPath)
+           && declaredProgram("bin/true") == .incomplete(.invalidProgramPath)
+           && declaredProgram("") == .incomplete(.missingProgram)
            && StartupRules.definition(from: ["Label": "a", "Program": "/usr/bin/true", "ProgramArguments": [false]]) ==
                 .incomplete(.invalidProgramType)
            && StartupRules.definition(from: ["Label": "a", "ProgramArguments": [""]]) == .incomplete(.missingProgram)
@@ -115,7 +121,7 @@ func check(fixtures: URL, temporary: URL) throws {
     expect("P15", parsedJob("disabled")?.disabledHint == true
            && when("disabled").hasSuffix("El archivo pide no cargarlo; el estado real lo decide macOS"), "disabled hint")
     expect("P16", parsedJob("associated")?.associatedBundleIDs == ["com.example.app"]
-           && job(StartupRules.definition(from: ["Label": "a", "Program": "true", "AssociatedBundleIdentifiers": 1]))?.associatedBundleIDs == [],
+           && job(StartupRules.definition(from: ["Label": "a", "Program": "/usr/bin/true", "AssociatedBundleIdentifiers": 1]))?.associatedBundleIDs == [],
            "associated bundle identifiers")
 
     let use = StartupRules.interpreter(program:arguments:)
@@ -148,6 +154,21 @@ func check(fixtures: URL, temporary: URL) throws {
         guard let parsed = use("/bin/bash", args), parsed.script == nil else { return false }
         return ["en", "es"].allSatisfy { !StartupText.interpreter(parsed, lang: $0).contains(canary) }
     } && use("/bin/bash", ["-lc", canary])?.inline == true, "inline, stdin and ambiguous shell operands stay private")
+
+    let fishCanary = "/bin/echo CANARY"
+    let fishInlineOptions = [["-C", fishCanary], ["-c", fishCanary], ["-lC" + fishCanary],
+                             ["--init-command=" + fishCanary], ["--command", fishCanary]]
+    expect("I10", fishInlineOptions.allSatisfy {
+        let invocation = use("/opt/bin/fish", $0)
+        return invocation?.inline == true && invocation?.script == nil
+    } && use("/opt/bin/fish", ["-p", "/tmp/profile", "/opt/real.fish"])?.script == "/opt/real.fish"
+      && use("/opt/bin/fish", ["-C", fishCanary, "/opt/real.fish"])?.script == "/opt/real.fish",
+           "fish command switches and profile operands are distinct")
+    expect("I11", use("/usr/bin/ruby", ["-w", "/opt/report.rb"])?.script == "/opt/report.rb"
+           && use("/opt/bin/node", ["--no-warnings", "/opt/check.js"])?.script == "/opt/check.js"
+           && use("/bin/bash", ["./backup.sh"])?.script == "./backup.sh"
+           && use("/usr/bin/python3", ["-B", "worker.py"])?.script == "worker.py",
+           "known flags preserve absolute and relative scripts")
 
     let local: [String: ProbeResult] = ["/usr": .directory, "/usr/bin": .directory, "/usr/bin/true": .file]
     func resolve(_ path: String, _ fs: FakeProbe, mounts: Set<String> = []) -> (state: TargetState, resolved: String?) {
@@ -201,9 +222,13 @@ func check(fixtures: URL, temporary: URL) throws {
            "default search path")
     let boot = FakeProbe(local, links: ["/Volumes/Macintosh HD": "/"])
     expect("T10", resolve("/Volumes/Macintosh HD/usr/bin/true", boot).resolved == "/usr/bin/true"
+           && resolve("/./Volumes/Macintosh HD/usr/bin/true", boot).resolved == "/usr/bin/true"
+           && resolve("/Volumes/./Macintosh HD/usr/bin/true", boot).resolved == "/usr/bin/true"
            && resolve("/Volumes/Macintosh HD/Users/x/Documents/a", boot).state == .notChecked(.protectedFolder)
-           && !boot.calls.contains { $0.hasPrefix("/Volumes/") }
-           && boot.aliasLookups == ["/Volumes/Macintosh HD", "/Volumes/Macintosh HD"], "one local boot alias lookup per path")
+           && resolve("/./Volumes/./Macintosh HD/Users/x/Documents/a", boot).state == .notChecked(.protectedFolder)
+           && !boot.calls.contains { $0.hasPrefix("/Volumes/") || $0.hasPrefix("/Users/x/Documents") }
+           && boot.aliasLookups == Array(repeating: "/Volumes/Macintosh HD", count: 5),
+           "redundant dots preserve boot alias resolution and protection")
     expect("T11", resolve("/net/h/x", untouched).state == .notChecked(.externalVolume)
            && resolve("/Network/x", untouched).state == .notChecked(.externalVolume) && untouched.calls.isEmpty,
            "network paths are untouched")
@@ -219,6 +244,23 @@ func check(fixtures: URL, temporary: URL) throws {
            && unavailableMountTable.calls.isEmpty, "custom mount boundaries, links and missing mount table")
     expect("T13", resolve("/mnt/shared-copy/tool", FakeProbe(), mounts: [customMount]).state == .notFound,
            "mount prefixes match whole components")
+
+    let bounded = FakeProbe(["/tool": .file])
+    let tooLong = "/" + String(repeating: "./", count: 4_000) + "tool"
+    let nearLimit = "/" + String(repeating: "./", count: 480) + "tool"
+    let timer = ProcessInfo.processInfo.systemUptime
+    let overLimit = resolve(tooLong, bounded).state
+    let nearLimitWorks = (0..<64).allSatisfy { _ in resolve(nearLimit, bounded).resolved == "/tool" }
+    let resolverTime = ProcessInfo.processInfo.systemUptime - timer
+    expect("T14", overLimit == .undetermined && nearLimitWorks
+           && bounded.calls == Array(repeating: "/tool", count: 64) && resolverTime < 0.4
+           && resolve("/usr/bin/true/.", FakeProbe(local)).state == .notFound
+           && resolve("/usr/bin/true/", FakeProbe(local)).state == .notFound,
+           String(format: "bounded traversal of redundant components, with directory semantics (%.3f s)", resolverTime))
+    let beforeBacktrack = FakeProbe(["/Users": .directory, "/Users/x": .directory])
+    expect("T15", resolve("/Users/x/Documents/../tool", beforeBacktrack).state == .notChecked(.protectedFolder)
+           && beforeBacktrack.calls == ["/Users", "/Users/x"],
+           "a protected component is rejected before a lexical backtrack")
 
     let home = temporary.appendingPathComponent("home")
     let standard = StartupRules.standardFolders(home: home.path)
@@ -371,12 +413,72 @@ func check(fixtures: URL, temporary: URL) throws {
     } && !observed.calls.contains(canary)
        && !String(decoding: StartupRules.encodeSummary(StartupRules.summary(third)), as: UTF8.self).contains(canary),
            "inline and stdin arguments do not reach the UI, accessibility, probes or summary")
-    expect("S8c", item(third, "relative-program.plist")?.target == .undetermined
+    let finalCounts = StartupRules.summary(third)
+    expect("S8c", item(third, "relative-program.plist")?.definition == .incomplete(.invalidProgramPath)
+           && item(third, "relative-program.plist")?.target == .undetermined
            && item(third, "relative-program.plist")?.signature == .notChecked
            && item(third, "empty-program.plist")?.definition == .incomplete(.missingProgram)
            && item(third, "invalid-program.plist")?.definition == .incomplete(.invalidProgramType)
-           && StartupRules.summary(third).placeholders == 6,
+           && finalCounts.configurations == counts.configurations + 3
+           && finalCounts.placeholders == counts.placeholders + 3,
            "Program origin, empty values and malformed arguments do not cause signature checks")
+
+    let scriptJobs = temporary.appendingPathComponent("script-jobs", isDirectory: true)
+    try fm.createDirectory(at: scriptJobs, withIntermediateDirectories: false)
+    let fakeFish = temporary.appendingPathComponent("fish", isDirectory: false)
+    let presentScript = temporary.appendingPathComponent("clear script.sh", isDirectory: false)
+    let missingScript = temporary.appendingPathComponent("missing-script.sh", isDirectory: false)
+    try Data().write(to: fakeFish)
+    try Data().write(to: presentScript)
+    let scriptCommands: [(String, [String])] = [
+        ("fish-init", [fakeFish.path, "-C", fishCanary]),
+        ("fish-command", [fakeFish.path, "-c", fishCanary]),
+        ("fish-script", [fakeFish.path, "-C", fishCanary, presentScript.path]),
+        ("absolute", ["/bin/bash", presentScript.path]),
+        ("missing", ["/bin/bash", missingScript.path]),
+        ("relative", ["/bin/bash", "./backup.sh"])
+    ]
+    for (name, args) in scriptCommands {
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["Label": name, "ProgramArguments": args],
+                                                       format: .xml, options: 0)
+        try plist.write(to: scriptJobs.appendingPathComponent(name + ".plist"))
+    }
+    let scriptProbe = RecordingProbe()
+    var scriptScanner = StartupScanner(folders: [StartupFolder(domain: .userAgents, path: scriptJobs.path)],
+                                       mountedVolumes: { [] }, signature: { _ in apple }, fs: scriptProbe)
+    var scriptOpens: [String] = []
+    scriptScanner.openPlist = { parent, name in
+        scriptOpens.append(name)
+        return StartupDisk.openPlist(parent, name)
+    }
+    let scripts = scriptScanner.scan()
+    let fishItems = ["fish-init.plist", "fish-command.plist"].compactMap { item(scripts, $0) }
+    expect("S8d", fishItems.count == 2 && fishItems.allSatisfy { fish in
+        fish.interpreter?.inline == true && fish.interpreter?.script == nil && fish.scriptTarget == nil
+            && ["en", "es"].allSatisfy { lang in
+                let sharedUI = StartupText.interpreterDetails(fish, lang: lang)
+                let visible = sharedUI + [StartupText.cardTitle(fish, lang: lang), StartupText.program(fish, lang: lang)]
+                return sharedUI.count == 1 && visible.allSatisfy { !$0.contains("CANARY") }
+            }
+    } && !scriptProbe.calls.contains { $0.contains("CANARY") || $0 == "/bin/echo" }
+      && !scriptOpens.contains { $0.contains("CANARY") || $0 == "echo" },
+           "fish inline code is absent from card and sheet text, metadata probes and opens")
+    let identifiableScript = item(scripts, "absolute.plist")
+    let relativeScript = item(scripts, "relative.plist")
+    let fishScript = item(scripts, "fish-script.plist")
+    expect("S8e", identifiableScript?.scriptTarget == .present
+           && fishScript?.interpreter?.inline == true && fishScript?.scriptTarget == .present
+           && fishScript.map { StartupText.interpreterDetails($0, lang: "en").allSatisfy { !$0.contains("CANARY") } } == true
+           && identifiableScript.map {
+               StartupText.interpreterDetails($0, lang: "es").last == "Script: \(presentScript.path) · Programa presente"
+           } == true
+           && item(scripts, "missing.plist")?.scriptTarget == .notFound
+           && relativeScript?.scriptTarget == .undetermined
+           && relativeScript.map {
+               StartupText.interpreterDetails($0, lang: "en").last == "Script: ./backup.sh · Working directory unknown"
+           } == true
+           && !scriptProbe.calls.contains { $0.contains("backup.sh") },
+           "absolute scripts retain their state and relative scripts are displayed without probing")
 
     func signedItem(_ name: String, _ status: SignatureStatus, domain: StartupDomain = .userAgents) -> StartupItem {
         StartupItem(plistPath: "/\(name).plist", domain: domain,
@@ -457,16 +559,35 @@ func check(fixtures: URL, temporary: URL) throws {
     let copiedSignature = StartupSigning.status(forExecutableAt: copiedExecutable.path)
     expect("G7", writableLocal && copiedSignature == .adHoc,
            "ad hoc executable copied to a writable local volume (\(copiedSignature))")
-    if let appExecutable = CommandLine.arguments.dropFirst(3).first {
+    if CommandLine.arguments.count >= 5 {
+        let appExecutable = CommandLine.arguments[3]
+        let expectedTeam = CommandLine.arguments[4]
         let appSignature = StartupSigning.status(forExecutableAt: appExecutable)
-        expect("G8", { if case .valid = appSignature { return true }; return false }(),
-               "installed executable \(appExecutable) (\(appSignature))")
+        let matchesReference: Bool
+        if case .valid(let signer) = appSignature {
+            matchesReference = signer.kind == .developerID && signer.teamID == expectedTeam
+        } else {
+            matchesReference = false
+        }
+        expect("G8", matchesReference, "installed Developer ID executable \(appExecutable), Team ID \(expectedTeam) (\(appSignature))")
     } else {
-        print("SKIP G8 no certificate-signed app in /Applications verified by codesign in this environment")
+        print("SKIP G8 no known Developer ID fixture verified by codesign in this environment")
     }
-    expect("G9", StartupText.signature(.invalid(-1), lang: "es") == "No se pudo validar la firma"
-           && StartupText.signature(.invalid(-1), lang: "en") == "The signature could not be validated",
-           "failed validation has neutral copy")
+    let trustError: Int32 = -2147409622 // CSSMERR_TP_NOT_TRUSTED, also returned for G1 in the sandbox.
+    let trustFailure = StartupSigning.validationFailure(trustError)
+    let integrityFailure = StartupSigning.validationFailure(errSecCSSignatureFailed)
+    let trustGroup = StartupRules.group(for: signedItem("Trust", trustFailure))
+    let integrityGroup = StartupRules.group(for: signedItem("Integrity", integrityFailure))
+    expect("G9", trustFailure == .failed(trustError)
+           && StartupSigning.validationFailure(errSecCSSignatureUntrusted) == .failed(errSecCSSignatureUntrusted)
+           && trustGroup == .notVerified && StartupText.group(trustGroup, count: 1, lang: "es") == "Firma sin comprobar · 1"
+           && StartupText.signature(trustFailure, lang: "es") == "No se pudo comprobar la firma"
+           && StartupText.signature(trustFailure, lang: "en") == "Couldn't check the signature"
+           && integrityFailure == .invalid(errSecCSSignatureFailed) && alteredSignature == integrityFailure
+           && integrityGroup == .invalidSignature && StartupText.group(integrityGroup, count: 1, lang: "es") == "Firma no válida · 1"
+           && StartupText.signature(integrityFailure, lang: "es") == "Firma no válida: el archivo no coincide con su firma"
+           && StartupText.signature(integrityFailure, lang: "en") == "Invalid signature: the file doesn't match its signature",
+           "trust and integrity failures get different signer groups and details")
     expect("G6", StartupRules.signerName(leafSummary: "Developer ID Application: Google LLC (EQHXZ8M8AV)", teamID: "EQHXZ8M8AV", kind: .developerID) == "Google LLC"
            && StartupRules.signerName(leafSummary: "Apple Development: Jane Roe (ABCDE12345)", teamID: nil, kind: .otherCertificate) == "Jane Roe"
            && StartupRules.signerName(leafSummary: nil, teamID: nil, kind: .apple) == "Apple"
@@ -574,7 +695,8 @@ func check(fixtures: URL, temporary: URL) throws {
         texts += [StartupText.rowHint(lang: lang), StartupText.rowAccessibility(summary: nil, lang: lang),
                   StartupText.rowAccessibility(summary: summary(16, 21), now: now, calendar: calendar, locale: locale(lang), lang: lang),
                   scanned(21, lang), scanned(20, lang), scanned(19, lang), StartupText.placeholdersNote(lang: lang),
-                  StartupText.whatItIs(lang: lang), StartupText.signatureLabel(lang: lang), StartupText.associatedAppLabel(lang: lang),
+                  StartupText.whatItIs(lang: lang), StartupText.signatureLabel(lang: lang), StartupText.signatureLabel(forLauncher: true, lang: lang),
+                  StartupText.associatedAppLabel(lang: lang), StartupText.finderUnavailable(lang: lang),
                   StartupText.whenLabel(lang: lang), StartupText.fileLabel(lang: lang), StartupText.programLabel(lang: lang),
                   StartupText.howToTurnItOffLabel(lang: lang), StartupText.howToTurnItOff(lang: lang), StartupText.sheetNote(lang: lang),
                   StartupText.whereThingsAre(lang: lang), StartupText.notNeeded(lang: lang),
@@ -586,13 +708,17 @@ func check(fixtures: URL, temporary: URL) throws {
         texts += states.map { StartupText.target($0, lang: lang) }
         texts += reasons.map { StartupText.unreadable($0, lang: lang) }
         texts += signatures.map { StartupText.signature($0, lang: lang) }
-        texts += ([.missingLabel, .missingProgram, .invalidProgramType] as [IncompleteReason]).map { StartupText.incomplete($0, lang: lang) }
+        texts += ([.missingLabel, .missingProgram, .invalidProgramType, .invalidProgramPath] as [IncompleteReason]).map { StartupText.incomplete($0, lang: lang) }
         texts += allTriggers.map { StartupText.trigger($0, domain: .userAgents, lang: lang) }
         texts += [StartupText.when([], domain: .daemons, disabledHint: true, lang: lang),
                   StartupText.trigger(.atLoad, domain: .daemons, lang: lang), StartupText.interval(seconds: 86400, lang: lang),
                   StartupText.calendarEntry(CalendarEntry(day: 1, weekday: 1, month: 1), lang: lang),
                   StartupText.script("/example.sh", state: .present, lang: lang)]
-        texts += [bash, inline].compactMap { $0 }.map { StartupText.interpreter($0, lang: lang) }
+        let unknownLauncher = use("/usr/bin/env", ["-S", fishCanary])
+        texts += [bash, inline, env, unknownLauncher].compactMap { $0 }.map { StartupText.interpreter($0, lang: lang) }
+        texts += [identifiableScript, relativeScript, fishScript].compactMap { $0 }.flatMap { StartupText.interpreterDetails($0, lang: lang) }
+        texts += [StartupText.cardAction(StartupText.showInFinder(lang: lang), item: extra[0], lang: lang),
+                  StartupText.cardAction(StartupText.whatIsThis(lang: lang), item: extra[0], lang: lang)]
         var appItem = extra[0]
         appItem.associatedApp = .enclosingBundle(path: "/Example.app", name: "Example.app")
         texts += [StartupText.cardTitle(appItem, lang: lang), StartupText.associatedApp(appItem, lang: lang),
@@ -603,12 +729,42 @@ func check(fixtures: URL, temporary: URL) throws {
     }
     expect("X4", languages.flatMap(allText).allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
            "nonempty bilingual copy throughout the feature")
+    let expectedGuideExceptions = [
+        "Cleaning the registry: There's no registry: each app keeps its settings separately.",
+        "Limpiar el registro: No hay registro: cada app guarda sus ajustes aparte.",
+        "\"Optimize everything\": No such button really works. If something is slow, the System panel tells you what.",
+        "«Optimizar todo»: No existe un botón así que funcione. Si algo va lento, el panel Sistema te dice qué es."
+    ]
+    let literalGuideRows = languages.flatMap { StartupText.notNeededRows(lang: $0) }
     let disallowed = ["optimiz", "limpi", "clean", "speed up", "acelera"]
     let matching = languages.flatMap(allText).filter { line in disallowed.contains { line.lowercased().contains($0) } }
-    expect("X5", matching.isEmpty
+    expect("X5", matching.sorted() == expectedGuideExceptions.sorted()
+           && expectedGuideExceptions.allSatisfy(literalGuideRows.contains)
+           && languages.allSatisfy { StartupText.guideRows(lang: $0).count == 9 && StartupText.notNeededRows(lang: $0).count == 6 }
            && buttons("en") == ["Review…", "Open System Settings", "Check again", "What is this?", "Show in Finder", "Done", "Open Activity Monitor", "Open Console"]
            && buttons("es") == ["Revisar…", "Abrir Ajustes", "Volver a revisar", "¿Qué es esto?", "Mostrar en Finder", "Listo", "Abrir Monitor de Actividad", "Abrir Consola"],
            "button labels and wording, including the Windows guide")
+    expect("X8", bash.map {
+        StartupText.interpreter($0, lang: "en") ==
+            "Runs a script with /bin/bash. The interpreter’s signature doesn’t identify the script’s author."
+        && StartupText.interpreter($0, lang: "es") ==
+            "Ejecuta un script con /bin/bash. La firma del intérprete no identifica al autor del script."
+    } == true && inline.map {
+        StartupText.interpreter($0, lang: "en") ==
+            "Runs commands with /bin/sh. The interpreter’s signature doesn’t identify who wrote the commands."
+        && StartupText.interpreter($0, lang: "es") ==
+            "Ejecuta órdenes con /bin/sh. La firma del intérprete no identifica a quien escribió las órdenes."
+    } == true && env.map {
+        StartupText.interpreter($0, lang: "en") ==
+            "Launcher: /usr/bin/env. Runs a script with python3. The launcher’s signature doesn’t identify the script’s author."
+        && StartupText.interpreter($0, lang: "es") ==
+            "Lanzador: /usr/bin/env. Ejecuta un script con python3. La firma del lanzador no identifica al autor del script."
+    } == true
+       && StartupText.cardAction("Show in Finder", item: extra[0], lang: "en") ==
+            "Show in Finder · Zeta · ~/Library/LaunchAgents (your account) · Zeta.plist"
+       && StartupText.cardAction("¿Qué es esto?", item: extra[0], lang: "es") ==
+            "¿Qué es esto? · Zeta · ~/Library/LaunchAgents (tu cuenta) · Zeta.plist",
+           "exact authorship copy and contextual accessible actions in both languages")
     let support = temporary.appendingPathComponent("summary")
     try fm.createDirectory(at: support, withIntermediateDirectories: false)
     let store = StartupSummaryFile(directory: support.path, mountedVolumes: { [] })
@@ -622,8 +778,14 @@ func check(fixtures: URL, temporary: URL) throws {
     let replacedSummary = store.save(counts) && store.load() == counts
     let untouchedBytes = try Data(contentsOf: unrelated)
     try fm.removeItem(at: savedFile)
-    try Data(count: 4097).write(to: savedFile)
-    let deniedLarge = store.load() == nil
+    func paddedSummary(_ size: Int) -> Data {
+        untouchedData + Data(repeating: 32, count: size - untouchedData.count)
+    }
+    try paddedSummary(4096).write(to: savedFile)
+    let allowedAtLimit = store.load() == otherSummary
+    let oversizedSummary = paddedSummary(4097)
+    try oversizedSummary.write(to: savedFile)
+    let deniedLarge = StartupRules.decodeSummary(oversizedSummary) == otherSummary && store.load() == nil
     try fm.removeItem(at: savedFile)
     guard mkfifo(savedFile.path, 0o600) == 0 else { throw POSIXError(.EIO) }
     let summaryDone = DispatchSemaphore(value: 0)
@@ -633,11 +795,15 @@ func check(fixtures: URL, temporary: URL) throws {
         summaryDone.signal()
     }
     let fifoFinished = summaryDone.wait(timeout: .now() + 5) == .success
+    try fm.removeItem(at: savedFile)
+    try untouchedData.write(to: savedFile)
+    let directSummary = store.load() == otherSummary
     let supportLink = temporary.appendingPathComponent("summary-link")
     try fm.createSymbolicLink(at: supportLink, withDestinationURL: support)
     let redirected = StartupSummaryFile(directory: supportLink.path, mountedVolumes: { [] })
     expect("X7", deniedSummaryLink && replacedSummary && untouchedBytes == untouchedData && deniedLarge
-           && fifoFinished && fifoSummary.get() && redirected.load() == nil && !redirected.save(counts),
+           && allowedAtLimit && fifoFinished && fifoSummary.get() && directSummary
+           && redirected.load() == nil && !redirected.save(counts),
            "summary rejects links, oversized files, FIFO and a redirected support directory")
     let encoded = StartupRules.encodeSummary(counts)
     let json = String(decoding: encoded, as: UTF8.self)

@@ -80,7 +80,7 @@ def forbidden(name, contents):
                r'write|writev|pwrite\w*|fwrite|fprintf|ftruncate|truncate|fopen|freopen|'
                r'creat|mkdir\w*|unlink\w*|rmdir|rename\w*|chmod\w*|chown\w*|'
                r'setxattr|removexattr|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND|'
-               r'FileWrapper|CFWriteStream\w*|openApplication|openFile|activateFileViewerSelecting)\b|'
+               r'FileWrapper|UserDefaults|CFWriteStream\w*|openApplication|openFile|activateFileViewerSelecting)\b|'
                r'(?<!\. )\bsystem (?=\()|Darwin \. system\b|\. save\b|'
                r'\bStartupSummaryFile (?=\()|\bsymlink(?:at)? (?=\()|(?:\. |\b)open(?:at|_nocancel)? (?=\()|\. open\b')
     return re.search(pattern, source)
@@ -94,6 +94,7 @@ negatives = [
     ("StartupItemsService.swift", 'NSWorkspace.shared.activateFileViewerSelecting([url])'),
     ("StartupItemsService.swift", 'Self.summaryFile.save(summary); Self.summaryFile.save(other)'),
     ("StartupItemsService.swift", 'StartupSummaryFile(directory: otherDirectory)'),
+    ("StartupItemsService.swift", 'UserDefaults.standard.set(value, forKey: "startup-second-summary")'),
 ]
 if not all(forbidden(name, sample) for name, sample in negatives):
     sys.exit("FAIL startup read-only guard accepted a negative fixture")
@@ -118,18 +119,23 @@ if [[ $(uname -m) == x86_64 ]]; then
 fi
 args=(Checks/Startup/fixtures "$signed_original")
 
-# Use an independent baseline to select a certificate-signed fixture. Trust
-# evaluation can be unavailable in the sandbox even for installed apps.
-for app in /Applications/*.app(N); do
+# Use codesign to select an independently verified Developer ID fixture.
+# Trust evaluation can be unavailable in the sandbox even for installed apps.
+for app in "/Applications/Google Chrome.app" "/Applications/Brave Browser.app" "/Applications/Slack.app" \
+           "/Applications/Zoom Workplace.app" "/Applications/zoom.us.app"; do
+    [[ -d $app ]] || continue
     [[ ! -L "$app" && ! -L "$app/Contents" && ! -L "$app/Contents/Info.plist" &&
         ! -L "$app/Contents/MacOS" ]] || continue
     executable=$(/usr/bin/plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist" 2>/dev/null) || continue
     [[ -n $executable && $executable != */* && -f "$app/Contents/MacOS/$executable" ]] || continue
     app_executable="$app/Contents/MacOS/$executable"
     [[ ! -L "$app_executable" ]] || continue
-    if /usr/bin/codesign --display --verbose=4 "$app_executable" 2>&1 | /usr/bin/grep -q '^Authority=' &&
-        /usr/bin/codesign --verify --ignore-resources "$app_executable" >/dev/null 2>&1; then
-        args+=("$app_executable")
+    signing_info=$(/usr/bin/codesign --display --verbose=4 "$app_executable" 2>&1) || continue
+    /usr/bin/grep -q '^Authority=Developer ID Application:' <<< "$signing_info" || continue
+    team_id=$(/usr/bin/sed -n -E 's/^TeamIdentifier=([A-Z0-9]{10})$/\1/p' <<< "$signing_info")
+    [[ -n $team_id ]] || continue
+    if /usr/bin/codesign --verify --ignore-resources "$app_executable" >/dev/null 2>&1; then
+        args+=("$app_executable" "$team_id")
         break
     fi
 done

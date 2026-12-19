@@ -23,7 +23,7 @@ struct StartupJob: Equatable {
 }
 
 enum UnreadableReason: Equatable, Error { case noPermission, corrupt, notADictionary, tooLarge, notRegularFile, protectedLocation, readError(Int32) }
-enum IncompleteReason: Equatable { case missingLabel, missingProgram, invalidProgramType }
+enum IncompleteReason: Equatable { case missingLabel, missingProgram, invalidProgramType, invalidProgramPath }
 enum StartupDefinition: Equatable { case job(StartupJob), placeholder, incomplete(IncompleteReason), unreadable(UnreadableReason) }
 
 struct InterpreterUse: Equatable {
@@ -151,7 +151,8 @@ enum StartupRules {
         if let value = plist["Program"] {
             guard let value = value as? String else { return .incomplete(.invalidProgramType) }
             guard usableProgramText(value) else { return .incomplete(.missingProgram) }
-            program = isAbsolute(value) ? .absolute(value) : .unusable(value)
+            guard isAbsolute(value) else { return .incomplete(.invalidProgramPath) }
+            program = .absolute(value)
         } else if let first = arguments?.first {
             guard usableProgramText(first) else { return .incomplete(.missingProgram) }
             program = programReference(first)
@@ -318,10 +319,9 @@ enum StartupRules {
             return launcher.map { InterpreterUse(name: nil, path: nil, script: nil, inline: false, launcher: $0) }
         }
         let invocation = scriptInvocation(runtime, args: args)
-        // The working directory is unknown. Only disclose absolute script operands.
         let script = invocation.script.flatMap { candidate in
-            isAbsolute(candidate) && !candidate.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
-                ? candidate : nil
+            candidate == "-" || candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                candidate.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) ? nil : candidate
         }
         return InterpreterUse(name: name, path: path, script: script, inline: invocation.inline, launcher: launcher)
     }
@@ -346,27 +346,86 @@ enum StartupRules {
         return nil
     }
 
+    private struct ShellOptions {
+        var flags: String
+        var valueOptions = ""
+        var longFlags: Set<String> = []
+        var longValues: Set<String> = []
+        var inlineFlags = "c"
+        var longInline: Set<String> = []
+        var inlinePreludeFlag: Character?
+        var longInlinePrelude: Set<String> = []
+        var stdinFlag: Character? = "s"
+        var acceptsPlus = false
+
+        enum Effect { case proceed, inline, inlinePrelude, ambiguous }
+
+        func consume(_ argument: String, from args: inout ArraySlice<String>) -> Effect {
+            if argument.hasPrefix("--") {
+                let option = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                let name = String(option[0])
+                if longInline.contains(name) { return .inline }
+                if longInlinePrelude.contains(name) {
+                    return option.count == 2 || args.popFirst() != nil ? .inlinePrelude : .inline
+                }
+                if longFlags.contains(name), option.count == 1 { return .proceed }
+                if longValues.contains(name) {
+                    return option.count == 2 || args.popFirst() != nil ? .proceed : .ambiguous
+                }
+                return .ambiguous
+            }
+
+            let minus = argument.hasPrefix("-")
+            guard minus || acceptsPlus, argument.count > 1 else { return .ambiguous }
+            let group = argument.dropFirst()
+            for index in group.indices {
+                let flag = group[index]
+                if minus, inlineFlags.contains(flag) { return .inline }
+                if minus, flag == inlinePreludeFlag {
+                    return group.index(after: index) != group.endIndex || args.popFirst() != nil ? .inlinePrelude : .inline
+                }
+                if minus, flag == stdinFlag { return .ambiguous }
+                if valueOptions.contains(flag) {
+                    return group.index(after: index) != group.endIndex || args.popFirst() != nil ? .proceed : .ambiguous
+                }
+                if !flags.contains(flag) { return .ambiguous }
+            }
+            return .proceed
+        }
+    }
+
+    private static let shellOptions: [String: ShellOptions] = [
+        "bash": ShellOptions(flags: "aefhiklmnptuvxBCEHPT", valueOptions: "oO",
+                             longFlags: ["--login", "--noprofile", "--norc", "--posix"],
+                             longValues: ["--rcfile", "--init-file"], acceptsPlus: true),
+        "sh": ShellOptions(flags: "aefhilmnptuvx", valueOptions: "o", acceptsPlus: true),
+        "dash": ShellOptions(flags: "aefilmnuvx", valueOptions: "o", acceptsPlus: true),
+        "ksh": ShellOptions(flags: "aefhiklmnprtuvxBC", valueOptions: "o", acceptsPlus: true),
+        "zsh": ShellOptions(flags: "defiklnrtuvx", valueOptions: "o", longFlags: ["--login"], acceptsPlus: true),
+        "csh": ShellOptions(flags: "efinVvXx"),
+        "tcsh": ShellOptions(flags: "efinVvXx"),
+        "fish": ShellOptions(flags: "ilNnP", valueOptions: "dopf",
+                             longFlags: ["--interactive", "--login", "--no-config", "--no-execute", "--private"],
+                             longValues: ["--debug", "--debug-output", "--profile", "--profile-startup", "--features"],
+                             longInline: ["--command"], inlinePreludeFlag: "C",
+                             longInlinePrelude: ["--init-command", "--init-cmd"], stdinFlag: nil)
+    ]
+
     private static func scriptInvocation(_ runtime: String, args: ArraySlice<String>) -> (script: String?, inline: Bool) {
         var args = args
-        let shells = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"]
+        var inlinePrelude = false
         while let arg = args.popFirst() {
-            if arg == "-" { return (nil, false) }
-            if arg == "--", runtime != "java" { return (args.first, false) }
-            if !arg.hasPrefix("-"), !arg.hasPrefix("+"), runtime != "java" { return (arg, false) }
+            if arg == "-" { return (nil, inlinePrelude) }
+            if arg == "--", runtime != "java" { return (args.first, inlinePrelude) }
+            if !arg.hasPrefix("-"), !arg.hasPrefix("+"), runtime != "java" { return (arg, inlinePrelude) }
 
-            if shells.contains(runtime) {
-                if ["--command", "--init-command"].contains(arg) { return (nil, true) }
-                if ["--login", "--noprofile", "--norc", "--posix", "--no-config"].contains(arg) { continue }
-                if ["--rcfile", "--init-file", "-o", "+o", "-O", "+O"].contains(arg) {
-                    guard args.popFirst() != nil else { return (nil, false) }
-                    continue
+            if let shell = shellOptions[runtime] {
+                switch shell.consume(arg, from: &args) {
+                case .proceed: continue
+                case .inline: return (nil, true)
+                case .inlinePrelude: inlinePrelude = true; continue
+                case .ambiguous: return (nil, inlinePrelude)
                 }
-                if !arg.hasPrefix("--") {
-                    let flags = arg.dropFirst()
-                    if arg.hasPrefix("-"), flags.contains("c") { return (nil, true) }
-                    if flags.allSatisfy({ "aefhlnptuvxBCDHEPT".contains($0) }) { continue }
-                }
-                return (nil, false)
             }
 
             switch runtime {
@@ -385,12 +444,14 @@ enum StartupRules {
                     continue
                 }
             case "perl", "ruby", "lua":
+                if runtime == "ruby", ["-w", "--verbose", "--debug"].contains(arg) { continue }
                 if arg.hasPrefix("-e") || (runtime == "perl" && arg.hasPrefix("-E")) { return (nil, true) }
                 if arg == "-I" || (runtime == "lua" && arg == "-l") {
                     guard args.popFirst() != nil else { return (nil, false) }
                     continue
                 }
             case "node", "nodejs":
+                if ["--no-warnings", "--trace-warnings"].contains(arg) { continue }
                 if ["-e", "--eval", "-p", "--print"].contains(arg) || arg.hasPrefix("--eval=") || arg.hasPrefix("--print=") {
                     return (nil, true)
                 }
@@ -421,7 +482,7 @@ enum StartupRules {
             // An unknown option may take an operand or change how input is interpreted.
             return (nil, false)
         }
-        return (nil, false)
+        return (nil, inlinePrelude)
     }
 
     static func normalize(_ path: String) -> String {
@@ -452,40 +513,49 @@ enum StartupRules {
     ]
 
     static func protection(of path: String, mountedVolumes: Set<String>) -> TargetState? {
-        protection(of: path, canonicalMounts: canonicalMounts(mountedVolumes), protectedHomes: [])
+        PathProtection(mounts: mountedVolumes, homes: []).state(of: path)
     }
 
-    private static func canonicalMounts(_ mounts: Set<String>) -> Set<String> {
-        Set(mounts.map { normalize($0).lowercased() })
-    }
+    private struct PathProtection {
+        let mounts: [[String]]
+        let homes: [[String]]
 
-    private static func protection(of path: String, canonicalMounts: Set<String>, protectedHomes: [String]) -> TargetState? {
-        let path = normalize(path).lowercased()
-        let parts = pathComponents(path)
-        guard let root = parts.first else { return nil }
-        if root == "net" || root == "network" { return .notChecked(.externalVolume) }
-        if canonicalMounts.contains(where: { $0 == "/" || path == $0 || path.utf8.starts(with: ($0 + "/").utf8) }) {
-            return .notChecked(.externalVolume)
-        }
-        if root == "volumes", parts.count >= 2 { return .volumeUnavailable }
-
-        func protectedSuffix(_ suffix: ArraySlice<String>) -> Bool {
-            guard let top = suffix.first else { return false }
-            if protectedHomeFolders.contains(String(top)) { return true }
-            guard top == "library" else { return false }
-            let library = suffix.dropFirst()
-            return protectedLibraryFolders.contains(library.prefix(1).joined(separator: "/"))
-                || protectedLibraryFolders.contains(library.prefix(2).joined(separator: "/"))
+        init(mounts: Set<String>, homes: [String]) {
+            self.mounts = mounts.map { StartupRules.pathComponents(StartupRules.normalize($0).lowercased()) }
+            self.homes = homes.map { StartupRules.pathComponents(StartupRules.normalize($0).lowercased()) }
         }
 
-        if root == "users", protectedSuffix(parts.dropFirst(2)) { return .notChecked(.protectedFolder) }
-        for home in protectedHomes {
-            let prefix = pathComponents(normalize(home).lowercased())
-            if parts.starts(with: prefix), protectedSuffix(parts.dropFirst(prefix.count)) {
+        func state(of path: String) -> TargetState? {
+            state(ofCanonical: StartupRules.pathComponents(StartupRules.normalize(path).lowercased())[...])
+        }
+
+        // The traversal supplies lowercase components of the resolved prefix.
+        func state(of components: [String]) -> TargetState? {
+            let parts = components.starts(with: ["system", "volumes", "data"])
+                ? components.dropFirst(3) : components[...]
+            return state(ofCanonical: parts)
+        }
+
+        private func state(ofCanonical parts: ArraySlice<String>) -> TargetState? {
+            if mounts.contains(where: { parts.starts(with: $0) }) { return .notChecked(.externalVolume) }
+            guard let root = parts.first else { return nil }
+            if root == "net" || root == "network" { return .notChecked(.externalVolume) }
+            if root == "volumes", parts.count >= 2 { return .volumeUnavailable }
+            if root == "users", protectedSuffix(parts.dropFirst(2)) { return .notChecked(.protectedFolder) }
+            if homes.contains(where: { parts.starts(with: $0) && protectedSuffix(parts.dropFirst($0.count)) }) {
                 return .notChecked(.protectedFolder)
             }
+            return nil
         }
-        return nil
+
+        private func protectedSuffix(_ suffix: ArraySlice<String>) -> Bool {
+            guard let top = suffix.first else { return false }
+            if StartupRules.protectedHomeFolders.contains(top) { return true }
+            guard top == "library" else { return false }
+            let library = suffix.dropFirst()
+            return StartupRules.protectedLibraryFolders.contains(library.prefix(1).joined(separator: "/"))
+                || StartupRules.protectedLibraryFolders.contains(library.prefix(2).joined(separator: "/"))
+        }
     }
 
     static func resolve(_ path: String, mountedVolumes: Set<String>, fs: StartupFileProbe,
@@ -493,74 +563,101 @@ enum StartupRules {
         resolve(path, mountedVolumes: mountedVolumes, fs: fs, maxHops: maxHops, protectedHomes: [])
     }
 
+    private static let pathByteLimit = 1023 // Darwin MAXPATHLEN excluding its terminating NUL.
+
     static func resolve(_ path: String, mountedVolumes: Set<String>, fs: StartupFileProbe, maxHops: Int = 16,
                         protectedHomes: [String]) -> (state: TargetState, resolved: String?) {
-        guard isAbsolute(path), !path.utf8.contains(0) else { return (.undetermined, nil) }
-        let mounts = canonicalMounts(mountedVolumes)
-        func blocked(_ path: String) -> TargetState? {
-            protection(of: path, canonicalMounts: mounts, protectedHomes: protectedHomes)
+        guard isAbsolute(path), path.utf8.count <= pathByteLimit, !path.utf8.contains(0) else {
+            return (.undetermined, nil)
         }
+        let protection = PathProtection(mounts: mountedVolumes, homes: protectedHomes)
         func components(_ path: String) -> [String] {
-            pathComponents(path) + (path.utf8.last == 47 ? ["."] : [])
+            let parts = pathComponents(path)
+            let requiresDirectory = path.utf8.last == 47 || parts.last == "."
+            return parts.filter { $0 != "." } + (requiresDirectory ? ["."] : [])
         }
 
         var pending = components(path)[...]
+        var prefix: [UInt8] = []
         var parents: [String] = []
+        var componentLengths: [Int] = []
         var hops = 0
+        var needsPreflight = true
+
+        func popParent() {
+            if let length = componentLengths.popLast() {
+                prefix.removeLast(length)
+                parents.removeLast()
+            }
+        }
+
+        func followBootAlias(named name: String) -> Bool {
+            guard hops < maxHops, protection.state(of: ["volumes"]) == nil,
+                  protection.state(of: ["volumes", name.lowercased()]) == .volumeUnavailable,
+                  let volumes = fs as? StartupBootVolumeAliases,
+                  volumes.isBootVolumeAlias("/Volumes/" + name) else { return false }
+            hops += 1
+            return true
+        }
+
         while true {
-            let remaining = "/" + (parents + pending).joined(separator: "/")
-            if let state = blocked(remaining) {
-                // Boot aliases come only from an enumeration of the local /Volumes directory.
-                let parts = Array(pending)
-                guard state == .volumeUnavailable, parents.isEmpty, parts.count >= 2,
-                      parts[0].lowercased() == "volumes", blocked("/Volumes") == nil,
-                      blocked("/Volumes/" + parts[1]) == .volumeUnavailable,
-                      let volumes = fs as? StartupBootVolumeAliases,
-                      hops < maxHops, volumes.isBootVolumeAlias("/Volumes/" + parts[1]) else {
-                    return (state, nil)
+            // Lexical preflight rejects protected paths even before probing their ancestors.
+            // Only a new link destination requires checking the unconsumed suffix again.
+            if needsPreflight {
+                let remaining = String(decoding: prefix, as: UTF8.self) + "/" + pending.joined(separator: "/")
+                guard remaining.utf8.count <= pathByteLimit else { return (.undetermined, nil) }
+                if let state = protection.state(of: remaining) {
+                    // An alias is eligible only under the actual local /Volumes directory.
+                    guard state == .volumeUnavailable, parents.isEmpty, pending.count >= 2,
+                          pending[pending.startIndex].lowercased() == "volumes",
+                          followBootAlias(named: pending[pending.startIndex + 1]) else { return (state, nil) }
+                    pending = pending.dropFirst(2)
+                    continue
                 }
-                pending = pending.dropFirst(2)
-                hops += 1
-                continue
+                needsPreflight = false
             }
 
             guard let component = pending.popFirst() else {
-                return (.present, "/" + parents.joined(separator: "/"))
+                return (.present, prefix.isEmpty ? "/" : String(decoding: prefix, as: UTF8.self))
             }
             if component == "." { continue }
-            if component == ".." {
-                _ = parents.popLast()
+            if component == ".." { popParent(); continue }
+
+            prefix.append(47)
+            prefix.append(contentsOf: component.utf8)
+            parents.append(component.lowercased())
+            componentLengths.append(component.utf8.count + 1)
+            if let state = protection.state(of: parents) {
+                // Lexical ".." may have hidden this mount during the preflight.
+                guard state == .volumeUnavailable, parents.count == 2, parents.first == "volumes",
+                      followBootAlias(named: component) else { return (state, nil) }
+                popParent()
+                popParent()
+                needsPreflight = true
                 continue
             }
-            let prefix = "/" + (parents + [component]).joined(separator: "/")
-            if let state = blocked(prefix) {
-                guard state == .volumeUnavailable else { return (state, nil) }
-                // A lexical ".." may have hidden this volume during the preflight above.
-                guard parents.count == 1, parents[0].lowercased() == "volumes",
-                      blocked("/Volumes") == nil, let volumes = fs as? StartupBootVolumeAliases,
-                      hops < maxHops, volumes.isBootVolumeAlias("/Volumes/" + component) else {
-                    return (.volumeUnavailable, nil)
-                }
-                parents.removeAll()
-                hops += 1
-                continue
-            }
-            switch fs.lstat(prefix) {
-            case .file:
-                return pending.isEmpty ? (.present, prefix) : (.notFound, nil)
-            case .directory: parents.append(component)
+            let current = String(decoding: prefix, as: UTF8.self)
+            switch fs.lstat(current) {
+            case .file: return pending.isEmpty ? (.present, current) : (.notFound, nil)
+            case .directory: break
             case .missing: return (.notFound, nil)
             case .denied: return (.noAccess, nil)
             case .error(let code): return (code == EACCES || code == EPERM ? .noAccess : .failed(code), nil)
             case .symlink:
-                guard hops < maxHops, let link = fs.readlink(prefix), !link.isEmpty, !link.utf8.contains(0) else {
-                    return (.undetermined, nil)
+                guard hops < maxHops, let link = fs.readlink(current), !link.isEmpty,
+                      link.utf8.count <= pathByteLimit, !link.utf8.contains(0) else { return (.undetermined, nil) }
+                popParent()
+                let absolute = isAbsolute(link)
+                if absolute {
+                    parents.removeAll()
+                    componentLengths.removeAll()
+                    prefix.removeAll()
                 }
-                if isAbsolute(link) { parents.removeAll() }
-                let target = "/" + (parents + components(link)).joined(separator: "/")
-                if let state = blocked(target), state != .volumeUnavailable { return (state, nil) }
+                let target = absolute ? link : String(decoding: prefix, as: UTF8.self) + "/" + link
+                if let state = protection.state(of: target), state != .volumeUnavailable { return (state, nil) }
                 pending = (components(link) + pending)[...]
                 hops += 1
+                needsPreflight = true
             }
         }
     }
@@ -1042,7 +1139,8 @@ enum StartupText {
         case .adHoc: return localized("Ad hoc signature (no developer identity)", "Firma ad hoc (sin identidad de desarrollador)", lang)
         case .unsigned: return localized("Not signed", "Sin firma", lang)
         case .invalid:
-            return localized("The signature could not be validated", "No se pudo validar la firma", lang)
+            return localized("Invalid signature: the file doesn't match its signature",
+                             "Firma no válida: el archivo no coincide con su firma", lang)
         case .notChecked, .failed: return localized("Couldn't check the signature", "No se pudo comprobar la firma", lang)
         }
     }
@@ -1053,17 +1151,55 @@ enum StartupText {
                              "Lanzador: \(use.launcher ?? "env"). No se identificó el comando.", lang)
         }
         let description: String
-        if use.inline {
+        if use.inline, use.script != nil {
+            description = localized("Runs commands and a script with \(path).", "Ejecuta órdenes y un script con \(path).", lang)
+        } else if use.inline {
             description = localized("Runs commands with \(path).", "Ejecuta órdenes con \(path).", lang)
         } else if use.script != nil {
             description = localized("Runs a script with \(path).", "Ejecuta un script con \(path).", lang)
         } else {
             description = localized("Interpreter: \(path).", "Intérprete: \(path).", lang)
         }
-        if let launcher = use.launcher {
-            return localized("Launcher: \(launcher).", "Lanzador: \(launcher).", lang) + " " + description
+        let introduction = use.launcher.map { launcher in
+            localized("Launcher: \(launcher).", "Lanzador: \(launcher).", lang) + " " + description
+        } ?? description
+        if use.inline, use.script != nil {
+            let authorship = use.launcher == nil
+                ? localized("The interpreter’s signature doesn’t identify who wrote the commands or the script.",
+                            "La firma del intérprete no identifica a quien escribió las órdenes o el script.", lang)
+                : localized("The launcher’s signature doesn’t identify who wrote the commands or the script.",
+                            "La firma del lanzador no identifica a quien escribió las órdenes o el script.", lang)
+            return introduction + " " + authorship
         }
-        return description
+        if use.inline {
+            let authorship = use.launcher == nil
+                ? localized("The interpreter’s signature doesn’t identify who wrote the commands.",
+                            "La firma del intérprete no identifica a quien escribió las órdenes.", lang)
+                : localized("The launcher’s signature doesn’t identify who wrote the commands.",
+                            "La firma del lanzador no identifica a quien escribió las órdenes.", lang)
+            return introduction + " " + authorship
+        }
+        if use.script != nil {
+            let authorship = use.launcher == nil
+                ? localized("The interpreter’s signature doesn’t identify the script’s author.",
+                            "La firma del intérprete no identifica al autor del script.", lang)
+                : localized("The launcher’s signature doesn’t identify the script’s author.",
+                            "La firma del lanzador no identifica al autor del script.", lang)
+            return introduction + " " + authorship
+        }
+        return introduction
+    }
+
+    static func interpreterDetails(_ item: StartupItem, lang: String? = appLanguage) -> [String] {
+        guard let use = item.interpreter else { return [] }
+        let explanation = interpreter(use, lang: lang)
+        guard let path = use.script else { return [explanation] }
+        let status = item.scriptTarget ?? .undetermined
+        if !StartupRules.isAbsolute(path) {
+            return [explanation, localized("Script: \(path) · Working directory unknown",
+                                           "Script: \(path) · Directorio de trabajo desconocido", lang)]
+        }
+        return [explanation, script(path, state: status, lang: lang)]
     }
 
     static func finderUnavailable(lang: String? = appLanguage) -> String {
@@ -1097,7 +1233,10 @@ enum StartupText {
     }
 
     static func incomplete(_ reason: IncompleteReason, lang: String? = appLanguage) -> String {
-        localized("It's missing its name or program: macOS can't start it.", "Le falta el nombre o el programa: macOS no puede arrancarlo.", lang)
+        if reason == .invalidProgramPath {
+            return localized("macOS requires a full path for this program.", "macOS requiere una ruta absoluta para este programa.", lang)
+        }
+        return localized("It's missing its name or program: macOS can't start it.", "Le falta el nombre o el programa: macOS no puede arrancarlo.", lang)
     }
 
     static func whatItIs(lang: String? = appLanguage) -> String { localized("What it is", "Qué es", lang) }
@@ -1170,16 +1309,16 @@ enum StartupText {
         [
             localized("Defragmenting: The internal disk is an SSD and macOS runs TRIM on its own.",
                       "Desfragmentar: El disco interno es SSD y macOS hace TRIM solo.", lang),
-            localized("Windows registry: Each Mac app keeps its settings separately.",
-                      "Registro de Windows: Cada app del Mac guarda sus ajustes aparte.", lang),
+            localized("Cleaning the registry: There's no registry: each app keeps its settings separately.",
+                      "Limpiar el registro: No hay registro: cada app guarda sus ajustes aparte.", lang),
             localized("Freeing RAM: Look at memory pressure: when it's green, there's enough memory.",
                       "Liberar RAM: Mira la presión: en verde, la memoria alcanza.", lang),
             localized("Removing Apple apps: The essential ones are protected. Review the optional ones one by one.",
                       "Quitar apps de Apple: Las esenciales están protegidas. Las opcionales que se pueden quitar, revísalas una a una.", lang),
             localized("Resetting SMC/NVRAM: On Apple silicon the SMC resets itself; a restart is enough.",
                       "Resetear SMC/NVRAM: En Apple silicon el SMC se restablece solo; basta con reiniciar.", lang),
-            localized("When the Mac feels slow, check the System panel to see what is using resources.",
-                      "Si el Mac va lento, el panel Sistema muestra qué usa los recursos.", lang)
+            localized("\"Optimize everything\": No such button really works. If something is slow, the System panel tells you what.",
+                      "«Optimizar todo»: No existe un botón así que funcione. Si algo va lento, el panel Sistema te dice qué es.", lang)
         ]
     }
 

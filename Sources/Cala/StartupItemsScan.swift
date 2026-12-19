@@ -222,8 +222,9 @@ struct StartupScanner {
                         item.interpreter = StartupRules.interpreter(program: program, arguments: job.arguments)
                     }
                     if let script = item.interpreter?.script {
-                        item.scriptTarget = StartupRules.resolve(script, mountedVolumes: volumes, fs: fs,
-                                                                 protectedHomes: protectedHomes).state
+                        item.scriptTarget = StartupRules.isAbsolute(script)
+                            ? StartupRules.resolve(script, mountedVolumes: volumes, fs: fs, protectedHomes: protectedHomes).state
+                            : .undetermined
                     }
                     if StartupRules.shouldCheckSignature(item), let program = result.resolved, !isCancelled() {
                         let status = signatures[program] ?? signature(program)

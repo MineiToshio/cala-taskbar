@@ -201,11 +201,8 @@ struct StartupItemCard: View {
                 Text(StartupText.scope(item.domain) + " · " + StartupText.when(job, domain: item.domain))
                     .foregroundStyle(.secondary)
                 Text(StartupText.target(item.target))
-                if let interpreter = item.interpreter {
-                    Text(StartupText.interpreter(interpreter))
-                    if let script = interpreter.script {
-                        Text(StartupText.script(script, state: item.scriptTarget ?? .undetermined))
-                    }
+                ForEach(StartupText.interpreterDetails(item), id: \.self) { detail in
+                    Text(detail)
                 }
             } else if item.definition != .placeholder {
                 Text(item.definitionExplanation)
@@ -246,11 +243,8 @@ struct StartupWhatIsSheet: View {
                         field(StartupText.whenLabel(), StartupText.when(job, domain: item.domain))
                         fileField
                         field(StartupText.programLabel(), StartupText.program(item))
-                        if let interpreter = item.interpreter {
-                            Text(StartupText.interpreter(interpreter))
-                            if let script = interpreter.script {
-                                Text(StartupText.script(script, state: item.scriptTarget ?? .undetermined))
-                            }
+                        ForEach(StartupText.interpreterDetails(item), id: \.self) { detail in
+                            Text(detail)
                         }
                         field(StartupText.howToTurnItOffLabel(), StartupText.howToTurnItOff())
                         Button(StartupText.openSettings(), action: store.openLoginItemsSettings)
@@ -295,9 +289,10 @@ private struct StartupFinderButton: View {
     @State private var unavailable = false
 
     var body: some View {
-        let disabled = !item.canReveal || unavailable
+        let disabled = !item.canReveal
         VStack(alignment: .leading, spacing: 4) {
             Button(StartupText.showInFinder()) {
+                unavailable = false
                 store.reveal(item) { unavailable = true }
             }
             .disabled(disabled)
