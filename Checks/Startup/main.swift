@@ -1,0 +1,535 @@
+import Foundation
+import Darwin
+
+var passes = 0
+var failures = 0
+func expect(_ id: String, _ ok: @autoclosure () -> Bool, _ note: String) {
+    if ok() {
+        passes += 1
+        print("PASS \(id) \(note)")
+    } else {
+        failures += 1
+        print("FAIL \(id) \(note)")
+    }
+}
+
+func check(fixtures: URL, temporary: URL) throws {
+    let fm = FileManager.default
+    func fixture(_ name: String) throws -> Data {
+        try Data(contentsOf: fixtures.appendingPathComponent(name + ".plist"))
+    }
+    func text(_ triggers: [LaunchTrigger], _ lang: String = "es", domain: StartupDomain = .userAgents) -> String {
+        StartupText.when(triggers, domain: domain, lang: lang)
+    }
+    func job(_ definition: StartupDefinition) -> StartupJob? {
+        if case .job(let job) = definition { return job }
+        return nil
+    }
+    func interpreted(_ job: StartupJob?) -> InterpreterUse? {
+        guard let job, case .absolute(let program) = job.program else { return nil }
+        return StartupRules.interpreter(program: program, arguments: job.arguments)
+    }
+
+    let names = ["run-at-load", "calendar-dict", "calendar-array", "calendar-array-many", "interval", "keepalive-dict",
+                 "keepalive-true", "program-vs-args", "args-bare-name", "bundle-program", "placeholder-google", "binary",
+                 "corrupt", "not-a-dict", "label-only", "program-only", "program-wrong-type", "interpreter-script",
+                 "interpreter-inline", "interpreter-env", "interpreter-protected", "missing-target", "volume",
+                 "watch-machservices", "disabled", "odd-types", "associated"]
+    let definitions = try Dictionary(uniqueKeysWithValues: names.map { ($0, StartupRules.parse(try fixture($0))) })
+    func parsed(_ name: String) -> StartupDefinition { definitions[name]! }
+    func parsedJob(_ name: String) -> StartupJob? { job(parsed(name)) }
+    func when(_ name: String, _ lang: String = "es", domain: StartupDomain = .userAgents) -> String {
+        guard let job = parsedJob(name) else { return "" }
+        return StartupText.when(job, domain: domain, lang: lang)
+    }
+    func calendarTextFor(_ value: Any) -> String {
+        text(StartupRules.triggers(["StartCalendarInterval": value]))
+    }
+    let unknown = "No se puede saber cuándo arranca"
+    let runAtLoad = "Al cargarse (normalmente al iniciar sesión)"
+    expect("P1", parsedJob("run-at-load")?.label == "com.example.runatload"
+           && parsedJob("run-at-load")?.program == .absolute("/usr/bin/true")
+           && parsedJob("run-at-load")?.triggers == [.atLoad]
+           && when("run-at-load") == runAtLoad
+           && when("run-at-load", domain: .daemons) == "Al cargarse (normalmente al encender el Mac)"
+           && when("run-at-load", "en") == "When loaded (usually at login)", "XML job, agent and daemon copy")
+    expect("P2", when("calendar-dict") == "A las 3:00 (si dormía, una vez al despertar)"
+           && when("calendar-dict", "en") == "At 3:00 (if asleep, once on waking)", "single calendar entry")
+    expect("P3", when("calendar-array") == "Los lunes a las 9:30; el día 1 de cada mes a las 0:00 (si dormía, una vez al despertar)"
+           && when("calendar-array", "en") == "On Mondays at 9:30; on day 1 of each month at 0:00 (if asleep, once on waking)",
+           "multiple calendar entries")
+    expect("P4", when("calendar-array-many") == "En 5 horarios (si dormía, una vez al despertar)", "long calendar summary")
+    let sleepSuffix = " (si dormía, una vez al despertar)"
+    expect("P5", calendarTextFor(["Minute": 0]) == "Cada hora, en el minuto 0" + sleepSuffix
+           && calendarTextFor([String: Int]()) == "Cada minuto" + sleepSuffix
+           && calendarTextFor(["Hour": 3]) == "Cada minuto entre las 3:00 y las 3:59" + sleepSuffix
+           && calendarTextFor(["Weekday": 0]) == "Los domingos cada minuto" + sleepSuffix
+           && calendarTextFor(["Weekday": 7]) == calendarTextFor(["Weekday": 0])
+           && calendarTextFor(["Month": 1, "Day": 2, "Weekday": 1, "Hour": 3, "Minute": 4]) ==
+                "En enero el día 2 de cada mes los lunes a las 3:04" + sleepSuffix
+           && [["Hour": 25], ["Minute": "x"], ["Minute": true], ["Hour": 1.0], []].allSatisfy { calendarTextFor($0) == unknown },
+           "wildcards, order, Sunday aliases and invalid values")
+    let intervals = [(86400, "1 día"), (5400, "1 h 30 min"), (300, "5 min"), (45, "45 s"), (90, "90 s")]
+    expect("P6", when("interval") == "Intervalo solicitado: 1 h (se salta si el Mac duerme)"
+           && when("interval", "en") == "Requested interval: 1 h (skipped while the Mac sleeps)"
+           && intervals.allSatisfy { StartupText.interval(seconds: $0.0, lang: "es") == $0.1 }
+           && ([0, -5, "3600", true, 1.0] as [Any]).allSatisfy { text(StartupRules.triggers(["StartInterval": $0])) == unknown }
+           && when("odd-types") == unknown, "interval formats and invalid types")
+    expect("P7", when("keepalive-dict") == runAtLoad + " · Se reinicia si se cierra con error", "run at load and restart on error")
+    func keepAlive(_ value: Any) -> String { text(StartupRules.triggers(["KeepAlive": value])) }
+    expect("P8", when("keepalive-true") == "Siempre activo: si se cierra, macOS lo vuelve a abrir"
+           && keepAlive(false) == "No pide arrancar solo: solo si algo lo lanza"
+           && keepAlive(["Crashed": true]) == "Se reinicia si se bloquea"
+           && keepAlive(["Crashed": false]) == "Se reinicia salvo si se bloqueó"
+           && keepAlive(["SuccessfulExit": true]) == "Se reinicia si termina sin error"
+           && keepAlive(["PathState": ["/opt/x": true]]) == "Se mantiene activo según una condición"
+           && keepAlive(["Foo": 1]) == unknown && keepAlive(["Crashed": 1]) == unknown, "KeepAlive variants")
+    func reference(_ path: String) -> ProgramReference? {
+        job(StartupRules.definition(from: ["Label": "com.example.test", "Program": path]))?.program
+    }
+    expect("P9", parsedJob("program-vs-args")?.program == .absolute("/usr/bin/true")
+           && parsedJob("program-vs-args")?.arguments == ["--x"]
+           && parsedJob("args-bare-name")?.program == .searchPath("true")
+           && reference("bin/true") == .unusable("bin/true") && reference("~/x") == .unusable("~/x")
+           && reference("") == .unusable("")
+           && parsedJob("bundle-program")?.program == .bundleRelative("Contents/MacOS/helper"), "program precedence and forms")
+    expect("P10", parsed("placeholder-google") == .placeholder
+           && StartupRules.definition(from: ["Foo": 1]) == .incomplete(.missingProgram), "empty marker and incomplete configuration")
+    let binary = try fixture("binary")
+    expect("P11", binary.starts(with: "bplist00".utf8) && parsed("binary") == parsed("run-at-load"), "binary and XML agree")
+    expect("P12", parsed("corrupt") == .unreadable(.corrupt) && parsed("not-a-dict") == .unreadable(.notADictionary), "unreadable plists")
+    expect("P13", parsed("label-only") == .incomplete(.missingProgram)
+           && parsed("program-only") == .incomplete(.missingLabel)
+           && parsed("program-wrong-type") == .incomplete(.invalidProgramType), "incomplete plists")
+    expect("P14", when("watch-machservices") ==
+           "Cuando cambia un archivo o carpeta concreta · Cuando aparece algo en una carpeta · Al conectar un disco · Cuando otra app lo pide · Ante ciertos eventos del sistema"
+           && StartupRules.triggers(["MachServices": ["job": true], "Sockets": ["socket": [:]]]) == [.onDemand],
+           "trigger ordering and deduplication")
+    expect("P15", parsedJob("disabled")?.disabledHint == true
+           && when("disabled").hasSuffix("El archivo pide no cargarlo; el estado real lo decide macOS"), "disabled hint")
+    expect("P16", parsedJob("associated")?.associatedBundleIDs == ["com.example.app"]
+           && job(StartupRules.definition(from: ["Label": "a", "Program": "true", "AssociatedBundleIdentifiers": 1]))?.associatedBundleIDs == [],
+           "associated bundle identifiers")
+
+    let use = StartupRules.interpreter(program:arguments:)
+    let bash = interpreted(parsedJob("interpreter-script"))
+    expect("I1", bash?.script == "/Users/Shared/cala-check/backup.sh" && bash?.inline == false, "bash script")
+    let inline = interpreted(parsedJob("interpreter-inline"))
+    expect("I2", inline?.inline == true && inline?.script == nil
+           && inline.map { StartupText.interpreter($0, lang: "es").contains("Ejecuta órdenes con /bin/sh") } == true, "inline shell")
+    let env = interpreted(parsedJob("interpreter-env"))
+    expect("I3", env?.name == "python3" && env?.script == "/opt/x.py", "env interpreter")
+    expect("I4", use("/opt/homebrew/bin/python3.12", ["/opt/x.py"])?.script == "/opt/x.py", "versioned interpreter")
+    expect("I5", use("/usr/bin/osascript", ["-e", "<commands>"])?.inline == true
+           && use("/usr/bin/osascript", ["/p/x.scpt"])?.script == "/p/x.scpt", "osascript forms")
+    expect("I6", use("/usr/bin/java", ["-jar", "/x.jar"])?.script == "/x.jar", "Java JAR")
+    expect("I7", use("/usr/bin/true", []) == nil && use("/usr/local/bin/bashful", []) == nil, "exact interpreter names")
+    let restrictedScript = interpreted(parsedJob("interpreter-protected"))?.script ?? ""
+    let restrictedProbe = FakeProbe()
+    expect("I8", StartupRules.resolve(restrictedScript, mountedVolumes: [], fs: restrictedProbe).state == .notChecked(.protectedFolder)
+           && restrictedProbe.calls.isEmpty, "protected interpreter script")
+
+    let local: [String: ProbeResult] = ["/usr": .directory, "/usr/bin": .directory, "/usr/bin/true": .file]
+    func resolve(_ path: String, _ fs: FakeProbe, mounts: Set<String> = []) -> (state: TargetState, resolved: String?) {
+        StartupRules.resolve(path, mountedVolumes: mounts, fs: fs)
+    }
+    expect("T1", resolve("/usr/bin/true", FakeProbe(local)).resolved == "/usr/bin/true", "present program")
+    expect("T2", resolve("/usr/bin/absent/tool", FakeProbe(local)).state == .notFound, "missing below accessible ancestor")
+    expect("T3", resolve("/usr/denied/tool", FakeProbe(local.merging(["/usr/denied": .denied(EACCES)]) { _, last in last })).state == .noAccess,
+           "unreadable ancestor")
+    let untouched = FakeProbe()
+    expect("T4", resolve("/Volumes/Missing/x", untouched).state == .volumeUnavailable && untouched.calls.isEmpty, "unavailable disk is untouched")
+    expect("T5", resolve("/Volumes/Mounted/x", untouched, mounts: ["/Volumes/Mounted"]).state == .notChecked(.externalVolume)
+           && untouched.calls.isEmpty, "external disk is untouched")
+    let protected = ["/Users/x/Documents/a", "/Users/x/Desktop", "/Users/x/Downloads",
+                     "/Users/x/Library/Mobile Documents/a", "/Users/x/Library/CloudStorage/a",
+                     "/Users/x/Library/Containers/a", "/Users/x/Library/Group Containers/a",
+                     "/users/X/documents/a", "/System/Volumes/Data/Users/x/Documents/a", "/Users/x/tmp/../Documents/a"]
+    let allProtected = protected.allSatisfy {
+        let fs = FakeProbe()
+        return resolve($0, fs).state == .notChecked(.protectedFolder) && fs.calls.isEmpty
+    }
+    expect("T6", allProtected, "protected path spellings, zero probes each")
+    let symlink = FakeProbe(["/usr": .directory, "/usr/local": .directory, "/usr/local/bin": .directory,
+                             "/usr/local/bin/tool": .symlink], links: ["/usr/local/bin/tool": "/Users/x/Documents/tool"])
+    expect("T7", resolve("/usr/local/bin/tool", symlink).state == .notChecked(.protectedFolder)
+           && !symlink.calls.contains { $0.hasPrefix("/Users/x/Documents") }, "protected link target is untouched")
+    let loop = FakeProbe(["/a": .symlink, "/b": .symlink], links: ["/a": "b", "/b": "/a"])
+    expect("T8", resolve("/a", loop).state == .undetermined, "relative and absolute link loop")
+    expect("T9", StartupRules.resolveProgram(.searchPath("true"), mountedVolumes: [], fs: FakeProbe(local)).resolved == "/usr/bin/true"
+           && StartupRules.resolveProgram(.searchPath("missing"), mountedVolumes: [], fs: FakeProbe(local)).state == .undetermined,
+           "default search path")
+    let boot = FakeProbe(local, links: ["/Volumes/Macintosh HD": "/"])
+    expect("T10", resolve("/Volumes/Macintosh HD/usr/bin/true", boot).resolved == "/usr/bin/true"
+           && resolve("/Volumes/Macintosh HD/Users/x/Documents/a", boot).state == .notChecked(.protectedFolder)
+           && !boot.calls.contains { $0.hasPrefix("/Volumes/") }, "local boot link and protection after rewriting")
+    expect("T11", resolve("/net/h/x", untouched).state == .notChecked(.externalVolume)
+           && resolve("/Network/x", untouched).state == .notChecked(.externalVolume) && untouched.calls.isEmpty,
+           "network paths are untouched")
+
+    let home = temporary.appendingPathComponent("home")
+    let standard = StartupRules.standardFolders(home: home.path)
+    let folder = URL(fileURLWithPath: standard[0].path, isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    for name in names {
+        let source = fixtures.appendingPathComponent(name + ".plist")
+        let destination = folder.appendingPathComponent(name == "binary" ? "binary.PLIST" : name + ".plist")
+        try fm.copyItem(at: source, to: destination)
+    }
+    for filename in [".DS_Store", ".hidden.plist", "readme.txt"] {
+        try Data().write(to: folder.appendingPathComponent(filename))
+    }
+    try fm.createDirectory(at: folder.appendingPathComponent("directory.plist"), withIntermediateDirectories: false)
+    let apple = SignatureStatus.valid(SignerIdentity(kind: .apple, name: "Apple", teamID: nil))
+    let signed = Signatures()
+    var scanner = StartupScanner(folders: [standard[0]], mountedVolumes: { [] }, signature: {
+        signed.paths.append($0)
+        return apple
+    })
+    let first = scanner.scan()
+    let counts = StartupRules.summary(first)
+    func item(_ result: StartupScanResult, _ filename: String) -> StartupItem? {
+        result.items.first { ($0.plistPath as NSString).lastPathComponent == filename }
+    }
+    expect("S1", counts.configurations == 21 && counts.placeholders == 4 && counts.unreadable == 2
+           && first.isComplete && first.items.map(\.plistPath) == first.items.map(\.plistPath).sorted()
+           && standard == [StartupFolder(domain: .userAgents, path: folder.path),
+                           StartupFolder(domain: .allUsersAgents, path: "/Library/LaunchAgents"),
+                           StartupFolder(domain: .daemons, path: "/Library/LaunchDaemons")], "inventory, counts and filters")
+
+    let fifo = folder.appendingPathComponent("x.plist")
+    guard mkfifo(fifo.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+    let fifoDone = DispatchSemaphore(value: 0)
+    let fifoResult = LockedResult()
+    let fifoScanner = StartupScanner(folders: [standard[0]], mountedVolumes: { [] }, signature: { _ in .unsigned })
+    DispatchQueue.global().async {
+        fifoResult.set(fifoScanner.scan())
+        fifoDone.signal()
+    }
+    guard fifoDone.wait(timeout: .now() + 5) == .success else {
+        expect("S2", false, "scanning FIFO exceeded five seconds")
+        print("\(passes) PASS, \(failures) FAIL")
+        exit(1)
+    }
+    expect("S2", item(fifoResult.get(), "x.plist")?.definition == .unreadable(.notRegularFile), "FIFO without blocking")
+    let documents = home.appendingPathComponent("Documents")
+    try fm.createDirectory(at: documents, withIntermediateDirectories: false)
+    let protectedPlist = documents.appendingPathComponent("t.plist")
+    let blocked = folder.appendingPathComponent("denied.plist")
+    let source = try fixture("run-at-load")
+    try source.write(to: protectedPlist)
+    try source.write(to: blocked)
+    guard chmod(protectedPlist.path, 0) == 0, chmod(blocked.path, 0) == 0 else { throw POSIXError(.EIO) }
+    defer {
+        chmod(protectedPlist.path, 0o600)
+        chmod(blocked.path, 0o600)
+    }
+    try fm.createSymbolicLink(at: folder.appendingPathComponent("protected.plist"), withDestinationURL: protectedPlist)
+    try Data(count: 2 << 20).write(to: folder.appendingPathComponent("oversized.plist"))
+    let second = scanner.scan()
+    expect("S3", item(second, "protected.plist")?.definition == .unreadable(.protectedLocation),
+           "private folder below an injected home is untouched")
+    if geteuid() == 0 {
+        print("SKIP S4 running as root")
+    } else {
+        expect("S4", item(second, "denied.plist")?.definition == .unreadable(.noPermission), "unreadable only when permissions are denied")
+    }
+    expect("S5", item(second, "oversized.plist")?.definition == .unreadable(.tooLarge), "2 MiB plist")
+    let deniedDirectory = temporary.appendingPathComponent("unavailable")
+    try fm.createDirectory(at: deniedDirectory, withIntermediateDirectories: false)
+    guard chmod(deniedDirectory.path, 0) == 0 else { throw POSIXError(.EIO) }
+    defer { chmod(deniedDirectory.path, 0o700) }
+    let absent = StartupFolder(domain: .allUsersAgents, path: temporary.appendingPathComponent("absent").path)
+    let denied = StartupFolder(domain: .daemons, path: deniedDirectory.path)
+    var coverageProbe: StartupFileProbe = DarwinFileProbe()
+    if geteuid() == 0 { coverageProbe = DenyPathProbe(path: deniedDirectory.path) }
+    let coverage = StartupScanner(folders: [absent, denied], mountedVolumes: { [] }, signature: { _ in .unsigned }, fs: coverageProbe).scan()
+    expect("S6", coverage.unavailableFolders == [StartupFolderIssue(folder: denied, errno: EACCES)]
+           && !StartupRules.summary(coverage).complete, "missing folder is empty and denied folder is reported")
+
+    let protectedProgram = folder.appendingPathComponent("protected-program.plist")
+    let protectedJob = try PropertyListSerialization.data(fromPropertyList: ["Label": "protected", "Program": protectedPlist.path],
+                                                          format: .xml, options: 0)
+    try protectedJob.write(to: protectedProgram)
+    signed.paths.removeAll()
+    let third = scanner.scan()
+    let presentPrograms = Set(third.items.filter { $0.target == .present }.compactMap(\.resolvedProgram))
+    let expectedPrograms: Set<String> = ["/usr/bin/true", "/bin/bash", "/bin/sh", "/usr/bin/env", "/bin/zsh"]
+    expect("S7", presentPrograms == expectedPrograms && Set(signed.paths) == expectedPrograms
+           && signed.paths.count == expectedPrograms.count
+           && item(third, "protected-program.plist")?.signature == .notChecked
+           && third.items.filter { $0.target != .present }.allSatisfy { $0.signature == .notChecked },
+           "one signature per present program")
+    expect("S8", item(third, "run-at-load.plist")?.target == .present
+           && item(third, "missing-target.plist")?.target == .notFound
+           && item(third, "volume.plist")?.target == .volumeUnavailable
+           && item(third, "interpreter-protected.plist")?.scriptTarget == .notChecked(.protectedFolder), "real program and script states")
+
+    func signedItem(_ name: String, _ status: SignatureStatus, domain: StartupDomain = .userAgents) -> StartupItem {
+        StartupItem(plistPath: "/\(name).plist", domain: domain,
+                    definition: StartupRules.definition(from: ["Label": name, "Program": "/usr/bin/true"]),
+                    resolvedProgram: "/usr/bin/true", target: .present, signature: status, associatedApp: .none)
+    }
+    let extra = [
+        signedItem("Zeta", .valid(SignerIdentity(kind: .appStore, name: "Zeta", teamID: "TWO"))),
+        signedItem("Gamma", .valid(SignerIdentity(kind: .developerID, name: "alpha", teamID: "ONE"))),
+        signedItem("Beta", .valid(SignerIdentity(kind: .developerID, name: "alpha", teamID: "ONE"))),
+        signedItem("Unsigned", .unsigned, domain: .daemons),
+        signedItem("Invalid", .invalid(-1)), signedItem("Failed", .failed(-1))
+    ]
+    let sections = StartupRules.sections(third.items + extra)
+    let expectedGroups: [SignerGroup] = [.developer(name: "alpha", teamID: "ONE"), .developer(name: "Zeta", teamID: "TWO"),
+                                         .apple, .unknownInAccount, .unknownAuthor, .invalidSignature, .notVerified]
+    let interpreter = item(third, "interpreter-script.plist")
+    expect("S9", sections.map(\.section) == StartupSection.allCases
+           && sections.first?.groups.compactMap(\.group) == expectedGroups
+           && sections.first?.groups.first?.items.map { StartupText.label(of: $0) } == ["Beta", "Gamma"]
+           && sections.dropFirst().allSatisfy { $0.groups.count == 1 && $0.groups[0].group == nil }
+           && interpreter.map(StartupRules.group(for:)) == .unknownInAccount && interpreter?.signature == apple
+           && StartupRules.associatedApp(programPath: "/Applications/Outer.app/Contents/Inner.app/Contents/MacOS/helper", bundleIDs: ["com.example"]) ==
+                .enclosingBundle(path: "/Applications/Outer.app", name: "Outer.app")
+           && StartupRules.associatedApp(programPath: "/bin/true", bundleIDs: ["com.example"]) == .bundleID("com.example"),
+           "section, signer, label ordering and app attribution")
+    let batch = temporary.appendingPathComponent("batch")
+    try fm.createDirectory(at: batch, withIntermediateDirectories: false)
+    for index in 0..<200 { try source.write(to: batch.appendingPathComponent("\(index).plist")) }
+    let start = ProcessInfo.processInfo.systemUptime
+    scanner = StartupScanner(folders: [StartupFolder(domain: .userAgents, path: batch.path)],
+                             mountedVolumes: { [] }, signature: { _ in apple })
+    let batchResult = scanner.scan()
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    expect("S10", batchResult.items.count == 200 && elapsed < 1, String(format: "200 plists in %.3f s", elapsed))
+
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0])
+    let shell = temporary.appendingPathComponent("unsigned.sh")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: shell)
+    let alteredBinary = temporary.appendingPathComponent("altered")
+    let signedOriginal = CommandLine.arguments.dropFirst(2).first.map { URL(fileURLWithPath: $0) } ?? executable
+    var altered = try Data(contentsOf: signedOriginal)
+    altered[altered.count / 2] ^= 1
+    try altered.write(to: alteredBinary)
+    let firstSignature = StartupSigning.status(forExecutableAt: "/bin/bash")
+    expect("G1", { if case .valid(let signer) = firstSignature { return signer.kind == .apple && signer.name == "Apple" }; return false }(),
+           "Apple signature on /bin/bash (\(firstSignature))")
+    #if arch(arm64)
+    let expectedCheckSignature = SignatureStatus.adHoc
+    #else
+    let expectedCheckSignature = SignatureStatus.unsigned
+    #endif
+    expect("G2", StartupSigning.status(forExecutableAt: executable.path) == expectedCheckSignature, "check executable signature")
+    expect("G3", StartupSigning.status(forExecutableAt: shell.path) == .unsigned, "unsigned text script")
+    let alteredSignature = StartupSigning.status(forExecutableAt: alteredBinary.path)
+    expect("G4", { if case .invalid = alteredSignature { return true }; return false }(), "modified executable rejected (\(alteredSignature))")
+    let absentSignature = StartupSigning.status(forExecutableAt: absent.path)
+    expect("G5", { if case .failed = absentSignature { return true }; return false }(), "missing executable")
+    expect("G6", StartupRules.signerName(leafSummary: "Developer ID Application: Google LLC (EQHXZ8M8AV)", teamID: "EQHXZ8M8AV", kind: .developerID) == "Google LLC"
+           && StartupRules.signerName(leafSummary: "Apple Development: Jane Roe (ABCDE12345)", teamID: nil, kind: .otherCertificate) == "Jane Roe"
+           && StartupRules.signerName(leafSummary: nil, teamID: nil, kind: .apple) == "Apple"
+           && StartupRules.signerName(leafSummary: nil, teamID: "TEAM", kind: .otherCertificate) == "TEAM", "signer names")
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    func date(_ day: Int) -> Date {
+        calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: 10, minute: 42))!
+    }
+    let now = date(21)
+    func summary(_ count: Int, _ day: Int, complete: Bool = true) -> StartupScanSummary {
+        StartupScanSummary(date: date(day), configurations: count, placeholders: 5, unreadable: 0, complete: complete)
+    }
+    func locale(_ lang: String) -> Locale { Locale(identifier: lang == "es" ? "es_ES" : "en_US") }
+    func row(_ data: StartupScanSummary?, _ lang: String) -> [String] {
+        StartupText.row(summary: data, now: now, calendar: calendar, locale: locale(lang), lang: lang)
+    }
+    let es = row(summary(16, 21), "es")
+    let en = row(summary(16, 21), "en")
+    let oldES = row(summary(16, 19), "es")[0].components(separatedBy: " · ").last ?? ""
+    let oldEN = row(summary(16, 19), "en")[0].components(separatedBy: " · ").last ?? ""
+    expect("X1", row(nil, "en") == ["At startup and in the background · Not checked yet"]
+           && row(nil, "es") == ["Al iniciar y en segundo plano · Sin revisar"]
+           && en == ["At startup and in the background · 16 configurations · reviewed today",
+                     "At startup and in the background · 16 · today", "At startup · 16"]
+           && es == ["Al iniciar y en segundo plano · 16 configuraciones · revisado hoy",
+                     "Al iniciar y en segundo plano · 16 · hoy", "Al iniciar · 16"]
+           && row(summary(1, 21), "en")[0].contains(" · 1 configuration · ")
+           && row(summary(1, 21), "es")[0].contains(" · 1 configuración · ")
+           && row(summary(0, 21), "en")[0].contains(" · none found · ")
+           && row(summary(0, 21), "es")[0].contains(" · ninguna configuración · ")
+           && row(summary(1, 20), "en")[0].hasSuffix(" · reviewed yesterday")
+           && row(summary(1, 20), "es")[0].hasSuffix(" · revisado ayer")
+           && oldES.hasPrefix("revisado el ") && oldES.contains("19")
+           && oldEN.hasPrefix("reviewed ") && oldEN.contains("19")
+           && row(summary(1, 21, complete: false), "en").allSatisfy { $0.hasSuffix(" · incomplete") }
+           && row(summary(1, 21, complete: false), "es").allSatisfy { $0.hasSuffix(" · incompleta") }
+           && StartupText.rowAccessibility(summary: summary(16, 21), now: now, calendar: calendar, locale: locale("en"), lang: "en") ==
+                "At startup and in the background: 16 configurations, reviewed today. Opens What starts on your Mac."
+           && StartupText.rowAccessibility(summary: summary(16, 21), now: now, calendar: calendar, locale: locale("es"), lang: "es") ==
+                "Al iniciar y en segundo plano: 16 configuraciones, revisado hoy. Abre Qué arranca en tu Mac.", "row variants and accessibility")
+    let languages = ["en", "es"]
+    expect("X2", languages.allSatisfy { lang in
+        [nil, summary(0, 19), summary(1, 20), summary(16, 21, complete: false)].allSatisfy {
+            let variants = row($0, lang)
+            return zip(variants, variants.dropFirst()).allSatisfy { $0.count > $1.count }
+        }
+    }, "row variants use descending length")
+
+    func header(_ lang: String) -> [String] {
+        [StartupText.windowTitle(lang: lang)] + StartupText.tabs(lang: lang) + [
+            StartupText.intro(lang: lang), StartupText.coverage(lang: lang), StartupText.openSettings(lang: lang),
+            StartupText.readOnly(lang: lang), StartupText.checkAgain(lang: lang), StartupText.checking(lang: lang),
+            StartupText.incomplete(.userAgents, lang: lang), StartupText.allFailed(lang: lang),
+            StartupText.empty(lang: lang), StartupText.firstScan(lang: lang), StartupText.footerNote(lang: lang)
+        ]
+    }
+    func scanned(_ day: Int, _ lang: String) -> String {
+        StartupText.scanned(date(day), now: now, calendar: calendar, locale: locale(lang), lang: lang)
+    }
+    expect("X3", header("en") == [
+        "What starts on your Mac", "What starts", "Mac for Windows users",
+        "Settings other apps left so macOS opens programs on its own: at startup, at login or every so often. On Windows you'd see this under Startup in Task Manager and in Services.",
+        "This list shows what is in three folders. Items may be turned off or may never have started. To see everything that opens when you log in, check System Settings.",
+        "Open System Settings", "Cala only shows this: nothing changes.", "Check again", "Checking…",
+        "Couldn't read ~/Library/LaunchAgents (your account). The list is incomplete.", "Couldn't read any of the three folders.",
+        "There are no startup configurations in these three folders. Some apps may still open at login from System Settings.",
+        "Checking the three folders…", "Cala only explains: no status in this list asks you to do anything."
+    ] && header("es") == [
+        "Qué arranca en tu Mac", "Qué arranca", "Mac para quien viene de Windows",
+        "Configuraciones que otras apps dejaron para que macOS abra programas solos: al encender, al iniciar sesión o cada cierto tiempo. En Windows lo verías en Inicio del Administrador de tareas y en Servicios.",
+        "Esta lista muestra lo que hay en tres carpetas. Puede estar desactivado o no haber arrancado nunca. Para ver todo lo que se abre al iniciar sesión, consulta Ajustes.",
+        "Abrir Ajustes", "Cala solo lo muestra: nada cambia.", "Volver a revisar", "Revisando…",
+        "No se pudo leer ~/Library/LaunchAgents (tu cuenta). La lista está incompleta.", "No se pudo leer ninguna de las tres carpetas.",
+        "No hay configuraciones de arranque en estas tres carpetas. Aun así, algunas apps se abren al iniciar sesión desde Ajustes.",
+        "Revisando las tres carpetas…", "Cala solo lo explica: ningún estado de esta lista pide que hagas nada."
+    ] && scanned(21, "es") == "Revisado hoy 10:42" && scanned(20, "es") == "Revisado ayer 10:42"
+      && scanned(19, "es") == "Revisado el 19 dic., 10:42"
+      && scanned(21, "en").hasPrefix("Checked today 10:42") && scanned(20, "en").hasPrefix("Checked yesterday 10:42")
+      && scanned(19, "en").hasPrefix("Checked Dec 19, 10:42"), "exact header copy and localized timestamps")
+
+    let states: [TargetState] = [.present, .notFound, .noAccess, .volumeUnavailable, .notChecked(.protectedFolder),
+                                 .notChecked(.externalVolume), .undetermined, .failed(EIO)]
+    let reasons: [UnreadableReason] = [.noPermission, .corrupt, .notADictionary, .tooLarge, .notRegularFile, .protectedLocation, .readError(EIO)]
+    let signatures: [SignatureStatus] = [apple, .valid(SignerIdentity(kind: .developerID, name: "Example", teamID: nil)),
+                                         .adHoc, .unsigned, .invalid(-1), .notChecked, .failed(-1)]
+    let allTriggers: [LaunchTrigger] = [.atLoad, .keepAlive(.always), .keepAlive(.restartOnFailure), .keepAlive(.restartOnSuccess),
+        .keepAlive(.restartOnCrash), .keepAlive(.restartUnlessCrash), .keepAlive(.conditional), .interval(seconds: 3600),
+        .calendar([CalendarEntry(minute: 0, hour: 3)]), .watchPaths(count: 1), .queueDirectories(count: 1), .startOnMount,
+        .onDemand, .launchEvents, .unknown(key: "test")]
+    func buttons(_ lang: String) -> [String] {
+        [StartupText.review(lang: lang), StartupText.openSettings(lang: lang), StartupText.checkAgain(lang: lang),
+         StartupText.whatIsThis(lang: lang), StartupText.showInFinder(lang: lang), StartupText.done(lang: lang),
+         StartupText.openActivityMonitor(lang: lang), StartupText.openConsole(lang: lang)]
+    }
+    func allText(_ lang: String) -> [String] {
+        var texts = header(lang) + buttons(lang) + row(nil, lang) + row(summary(16, 21), lang)
+        texts += [StartupText.rowHint(lang: lang), StartupText.rowAccessibility(summary: nil, lang: lang),
+                  StartupText.rowAccessibility(summary: summary(16, 21), now: now, calendar: calendar, locale: locale(lang), lang: lang),
+                  scanned(21, lang), scanned(20, lang), scanned(19, lang), StartupText.placeholdersNote(lang: lang),
+                  StartupText.whatItIs(lang: lang), StartupText.signatureLabel(lang: lang), StartupText.associatedAppLabel(lang: lang),
+                  StartupText.whenLabel(lang: lang), StartupText.fileLabel(lang: lang), StartupText.programLabel(lang: lang),
+                  StartupText.howToTurnItOffLabel(lang: lang), StartupText.howToTurnItOff(lang: lang), StartupText.sheetNote(lang: lang),
+                  StartupText.whereThingsAre(lang: lang), StartupText.notNeeded(lang: lang),
+                  StartupText.memoryPressureHelp(lang: lang), StartupText.compressedMemoryHelp(lang: lang), StartupText.memoryOnDiskHelp(lang: lang)]
+        texts += StartupDomain.allCases.flatMap { [StartupText.folder($0, lang: lang), StartupText.scope($0, lang: lang),
+                                                   StartupText.whatItIs($0, lang: lang), StartupText.incomplete($0, lang: lang)] }
+        texts += StartupSection.allCases.map { StartupText.section($0, count: 1, lang: lang) }
+        texts += expectedGroups.map { StartupText.group($0, count: 1, lang: lang) }
+        texts += states.map { StartupText.target($0, lang: lang) }
+        texts += reasons.map { StartupText.unreadable($0, lang: lang) }
+        texts += signatures.map { StartupText.signature($0, lang: lang) }
+        texts += ([.missingLabel, .missingProgram, .invalidProgramType] as [IncompleteReason]).map { StartupText.incomplete($0, lang: lang) }
+        texts += allTriggers.map { StartupText.trigger($0, domain: .userAgents, lang: lang) }
+        texts += [StartupText.when([], domain: .daemons, disabledHint: true, lang: lang),
+                  StartupText.trigger(.atLoad, domain: .daemons, lang: lang), StartupText.interval(seconds: 86400, lang: lang),
+                  StartupText.calendarEntry(CalendarEntry(day: 1, weekday: 1, month: 1), lang: lang),
+                  StartupText.script("/example.sh", state: .present, lang: lang)]
+        texts += [bash, inline].compactMap { $0 }.map { StartupText.interpreter($0, lang: lang) }
+        var appItem = extra[0]
+        appItem.associatedApp = .enclosingBundle(path: "/Example.app", name: "Example.app")
+        texts += [StartupText.cardTitle(appItem, lang: lang), StartupText.associatedApp(appItem, lang: lang),
+                  StartupText.associatedApp(extra[0], lang: lang), StartupText.program(appItem, lang: lang)]
+        texts += StartupText.guideRows(lang: lang).flatMap { [$0.windows, $0.mac] }
+        texts += StartupText.notNeededRows(lang: lang)
+        return texts
+    }
+    expect("X4", languages.flatMap(allText).allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+           "nonempty bilingual copy throughout the feature")
+    // The literal guide in §5.6 names two Windows practices the rest of the copy must avoid.
+    let literalGuideEntries: Set<String> = [
+        "Cleaning the registry: There's no registry: each app keeps its settings separately.",
+        "Limpiar el registro: No hay registro: cada app guarda sus ajustes aparte.",
+        "\"Optimize everything\": No such button really works. If something is slow, the System panel tells you what.",
+        "«Optimizar todo»: No existe un botón así que funcione. Si algo va lento, el panel Sistema te dice qué es."
+    ]
+    let disallowed = ["optimiz", "limpi", "clean", "speed up", "acelera"]
+    let matching = languages.flatMap(allText).filter { line in disallowed.contains { line.lowercased().contains($0) } }
+    expect("X5", Set(matching) == literalGuideEntries && matching.count == literalGuideEntries.count
+           && buttons("en") == ["Review…", "Open System Settings", "Check again", "What is this?", "Show in Finder", "Done", "Open Activity Monitor", "Open Console"]
+           && buttons("es") == ["Revisar…", "Abrir Ajustes", "Volver a revisar", "¿Qué es esto?", "Mostrar en Finder", "Listo", "Abrir Monitor de Actividad", "Abrir Consola"],
+           "button labels and wording, with literal Windows guide entries")
+    let encoded = StartupRules.encodeSummary(counts)
+    let json = String(decoding: encoded, as: UTF8.self)
+    let keys = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    expect("X6", StartupRules.decodeSummary(encoded) == counts
+           && Set(keys?.keys.map { $0 } ?? []) == ["date", "configurations", "placeholders", "unreadable", "complete"]
+           && !json.contains("com.") && !json.contains("/"), "summary stores only date, counts and coverage")
+}
+
+final class FakeProbe: StartupFileProbe, StartupBootVolumeAliases {
+    let results: [String: ProbeResult]
+    let links: [String: String]
+    var calls: [String] = []
+
+    init(_ results: [String: ProbeResult] = [:], links: [String: String] = [:]) {
+        self.results = results
+        self.links = links
+    }
+
+    func lstat(_ path: String) -> ProbeResult {
+        calls.append(path)
+        return results[path] ?? .missing
+    }
+    func readlink(_ path: String) -> String? {
+        calls.append(path)
+        return links[path]
+    }
+    func isBootVolumeAlias(_ path: String) -> Bool { links[path] == "/" }
+}
+
+struct DenyPathProbe: StartupFileProbe {
+    let path: String
+    func lstat(_ candidate: String) -> ProbeResult { candidate == path ? .denied(EACCES) : DarwinFileProbe().lstat(candidate) }
+    func readlink(_ candidate: String) -> String? { DarwinFileProbe().readlink(candidate) }
+}
+
+final class Signatures {
+    var paths: [String] = []
+}
+
+final class LockedResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: StartupScanResult?
+
+    func set(_ result: StartupScanResult) {
+        lock.lock()
+        value = result
+        lock.unlock()
+    }
+    func get() -> StartupScanResult {
+        lock.lock()
+        defer { lock.unlock() }
+        return value!
+    }
+}
+
+func run() throws {
+    let fm = FileManager.default
+    let temporary = fm.temporaryDirectory.resolvingSymlinksInPath()
+        .appendingPathComponent("cala-startup-" + UUID().uuidString)
+    try fm.createDirectory(at: temporary, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: temporary) }
+    try check(fixtures: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true), temporary: temporary)
+}
+
+do { try run() }
+catch { expect("setup", false, String(describing: error)) }
+print("\(passes) PASS, \(failures) FAIL")
+exit(failures == 0 ? 0 : 1)
