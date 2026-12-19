@@ -57,7 +57,7 @@ def audit(file, source):
                 fail(path, source, 0, f"missing or repeated call to {call.split('(')[0]}")
             source = source.replace(call, " " * len(call))
     if file == coordinator:
-        section = check_section(r"^    func renew\(.*?^    \}", "bf680dae491932e312c80fbe70b0dcef6b71cd4c04c09181cdcaafc4be8a1970", "locking and launch sequence")
+        section = check_section(r"^    func renew\(.*?^    \}", "5b80e08cfc5755954ad06653d4786ccc6314f7916038b212c1b6052850800294", "locking and launch sequence")
         source = erase(section)
 
     match = re.search(r"\brenewClaudeCredential\b|\bUsageProcess\s*\.\s*(?:run|codexRPC|codexSchema|readClaudeKeychain)\b", source)

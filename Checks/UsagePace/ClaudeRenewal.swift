@@ -3,19 +3,33 @@ import Foundation
 
 func checkClaudeRenewal(in root: URL) throws {
     let home = root.appendingPathComponent("renewal-home")
-    let bin = home.appendingPathComponent(".local/bin")
+    let local = home.appendingPathComponent(".local")
+    let bin = local.appendingPathComponent("bin")
     let credentials = home.appendingPathComponent(".credentials.json")
     let lockFile = home.appendingPathComponent("claude-renew.lock")
+    let claudeDirectory = local.appendingPathComponent("share/claude")
+    let versions = claudeDirectory.appendingPathComponent("versions")
+    let bundles = versions.appendingPathComponent("bundles")
     let fm = FileManager.default
     try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: local.path)
     let link = bin.appendingPathComponent("claude")
-    func install(_ version: String) throws -> URL {
-        let binary = home.appendingPathComponent(".local/share/claude/versions/" + version)
+    func install(_ version: String, bundled: Bool = false) throws -> URL {
+        try fm.createDirectory(at: versions, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let entry = versions.appendingPathComponent(version)
+        let bundlePath = "bundles/\(version)@ab4ef419b2ae.d7bf3e28/claude.app/Contents/MacOS/claude"
+        let binary = bundled ? versions.appendingPathComponent(bundlePath) : entry
         try fm.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: binary)
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        if bundled {
+            try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: claudeDirectory.path)
+            try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: versions.path)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bundles.path)
+            try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: bundlePath)
+        }
         try? fm.removeItem(at: link)
-        try fm.createSymbolicLink(at: link, withDestinationURL: binary)
+        try fm.createSymbolicLink(at: link, withDestinationURL: entry)
         return binary.resolvingSymlinksInPath()
     }
     var clock = Date()
@@ -27,12 +41,13 @@ func checkClaudeRenewal(in root: URL) throws {
         ]]).write(to: credentials)
     }
     let cancel = ModuleCancellation(fixture: true)
-    var launches: [String] = [], requestTokens: [String] = [], messages: [String] = []
+    var launches: [String] = [], requestTokens: [String] = [], messages: [String] = [], fetchMessages: [String] = []
     var launchBody: () -> Int32 = { 1 }
     let gate = ClaudeUsageRenewal.WakeGate()
+    let diagnostics = ClaudeUsageRenewal.Diagnostics()
     gate.powerChanged(asleep: false, uptime: 0)
     func fetch() -> UsageService.FetchResult {
-        let renewal = ClaudeUsageRenewal(lockFile: lockFile)
+        let renewal = ClaudeUsageRenewal(lockFile: lockFile, diagnostics: diagnostics)
         return UsageService.fetchClaude(directory: home.path, services: [], cancel: cancel,
             transport: { url, headers in
                 requestTokens.append(headers["Authorization"] ?? "")
@@ -45,7 +60,7 @@ func checkClaudeRenewal(in root: URL) throws {
                               mayLaunch: { gate.allowsLaunch(uptime: clock.timeIntervalSince1970) },
                               launch: { path, _, _ in launches.append(path); return launchBody() },
                               now: { clock }, report: { messages.append($0) })
-            }, now: { clock })
+            }, now: { clock }, report: { fetchMessages.append($0) })
     }
 
     // Exercise the real spawn and wait path using only this check's own executable.
@@ -79,14 +94,54 @@ func checkClaudeRenewal(in root: URL) throws {
         launch: { _, _, _ in fatalError("unexpected launch") })
     expect("A logout between detection and exclusive lock aborts the launch", absent.map { $0 == nil } == true)
     expect("An unknown Claude version never renews", fetch().expired && launches.isEmpty)
+    expect("A skipped renewal and expired fetch each log their reason once",
+           messages == ["claude renew skipped=installation-unrecognized"]
+           && fetchMessages == ["usage: claude fetch skipped=credential-expired"])
     _ = try install("2.1.4")
     expect("Claude 2.1.4 is numerically older than 2.1.352", fetch().expired && launches.isEmpty)
     let later = try install("2.10.0")
     expect("Claude 2.10.0 is numerically newer than 2.1.352",
            UsageService.claudeInstallation(home: home, binDirectories: [bin.path])?.renewalExecutable == later.path)
+    try fm.removeItem(at: later)
     _ = try install("2.1.351")
     expect("Claude Code below 2.1.352 never renews", fetch().expired && launches.isEmpty)
-    let supported = try install("2.1.352")
+    let supported = try install("2.1.352", bundled: true)
+    expect("The native macOS bundle is resolved through both Claude symlinks",
+           UsageService.claudeInstallation(home: home, binDirectories: [bin.path])?.renewalExecutable == supported.path)
+    expect("The verified native bundle is also found without a PATH entry",
+           UsageService.claudeInstallation(home: home, binDirectories: [])?.renewalExecutable == supported.path)
+    let installation = UsageService.claudeInstallation(home: home, binDirectories: [bin.path])
+    expect("The open Claude executable is rejected for a different owner",
+           installation?.renewalExecutable(for: getuid() ^ 1) == nil && installation?.renewalExecutable == supported.path)
+    for permissions in [0o720, 0o702] {
+        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: supported.path)
+        expect("The open Claude executable rejects group or world write permission (\(String(permissions, radix: 8)))",
+               installation?.renewalExecutable == nil)
+    }
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: supported.path)
+
+    func rejectsNativeInstallation() -> Bool {
+        UsageService.claudeInstallation(home: home, binDirectories: [bin.path])?.renewalExecutable == nil
+            && UsageService.claudeInstallation(home: home, binDirectories: [])?.renewalExecutable == nil
+    }
+    let relocatedVersions = home.appendingPathComponent("redirected-versions")
+    try fm.moveItem(at: versions, to: relocatedVersions)
+    try fm.createSymbolicLink(at: versions, withDestinationURL: relocatedVersions)
+    expect("A symlink cannot redirect the versions root", fm.isExecutableFile(atPath: link.path) && rejectsNativeInstallation())
+    try fm.removeItem(at: versions)
+    try fm.moveItem(at: relocatedVersions, to: versions)
+    try fm.setAttributes([.posixPermissions: 0o777], ofItemAtPath: versions.path)
+    expect("A world-writable 0777 versions root blocks renewal",
+           rejectsNativeInstallation() && fetch().expired && launches.isEmpty)
+    try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: versions.path)
+    let outside = versions.deletingLastPathComponent().appendingPathComponent("outside-bundles")
+    try fm.moveItem(at: bundles, to: outside)
+    try fm.createSymbolicLink(atPath: bundles.path, withDestinationPath: "../outside-bundles")
+    expect("A bundle symlink cannot escape the versions root through ..",
+           fm.isExecutableFile(atPath: link.path) && rejectsNativeInstallation())
+    try fm.removeItem(at: bundles)
+    try fm.moveItem(at: outside, to: bundles)
+
     try Data(#"{"claudeAiOauth":{"accessToken":" ","refreshToken":"fixture-present","expiresAt":1}}"#.utf8).write(to: credentials)
     var state = UsageState(provider: .claude, signedIn: true)
     let empty = fetch()
@@ -135,6 +190,8 @@ func checkClaudeRenewal(in root: URL) throws {
         clock = clock.addingTimeInterval(200)
         return 1
     }
+    let messagesBeforeFailure = messages.count
+    let fetchMessagesBeforeFailure = fetchMessages.count
     let failure = fetch()
     state.fetching = false
     expect("Failed renewal keeps the old reading visible without adding an error",
@@ -142,9 +199,18 @@ func checkClaudeRenewal(in root: URL) throws {
            && state.reading?.date == readingDate && state.error == nil)
     expect("An expired credential starts one resolved Claude binary and logs only the result",
            failure.expired && launches == [supported.path]
-           && messages == ["claude renew status=1 version=2.1.352 renewed=false"])
-    clock = clock.addingTimeInterval(7_199)
-    expect("Failure backoff persists across coordinator instances for two hours", fetch().expired && launches.count == 1)
+           && Array(messages.dropFirst(messagesBeforeFailure)) == ["claude renew status=1 version=2.1.352 renewed=false"])
+    clock = clock.addingTimeInterval(120)
+    let firstBackoff = fetch()
+    clock = clock.addingTimeInterval(120)
+    let repeatedBackoff = fetch()
+    clock = clock.addingTimeInterval(7_199 - 240)
+    expect("Failure backoff persists across coordinator instances for two hours",
+           fetch().expired && launches.count == 1 && messages.last == "claude renew skipped=backoff")
+    let backoffMessages = messages.dropFirst(messagesBeforeFailure).filter { $0 == "claude renew skipped=backoff" }
+    let expiredMessages = fetchMessages.dropFirst(fetchMessagesBeforeFailure).filter { $0 == "usage: claude fetch skipped=credential-expired" }
+    expect("Repeated backoff polls report the renewal skip and unchanged expiry only once",
+           firstBackoff.expired && repeatedBackoff.expired && backoffMessages.count == 1 && expiredMessages.count == 1)
 
     clock = clock.addingTimeInterval(1)
     try writeCredential(expiresIn: 300)
@@ -159,7 +225,20 @@ func checkClaudeRenewal(in root: URL) throws {
     clock = clock.addingTimeInterval(1_799)
     expect("Success still enforces the 30-minute minimum", fetch().expired && launches.count == 2)
     clock = clock.addingTimeInterval(1)
-    expect("A new attempt is allowed after the minimum interval", fetch().reading != nil && launches.count == 3)
+    let messagesBeforeSuccess = messages.count
+    let fetchMessagesBeforeSuccess = fetchMessages.count
+    let installerModes = [(local, 0o700), (claudeDirectory, 0o775), (versions, 0o775), (bundles, 0o700), (supported, 0o755)]
+    let matchesInstallerModes = try installerModes.allSatisfy { url, mode in
+        try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == mode
+    }
+    expect("The native installer modes allow one renewal after backoff and a fetch with the new credential",
+           matchesInstallerModes && fetch().reading?.windows.first?.used == 25
+           && requestTokens.last == "Bearer fixture-renewed" && launches.count == 3)
+    let successMessages = fetchMessages.dropFirst(fetchMessagesBeforeSuccess)
+    expect("Successful bundled renewal and usage each log one result",
+           Array(messages.dropFirst(messagesBeforeSuccess)) == ["claude renew status=0 version=2.1.352 renewed=true"]
+           && successMessages.count == 1 && successMessages.first?.hasPrefix("usage: claude fetch status=200 ") == true
+           && successMessages.first?.hasSuffix(" outcome=ok") == true)
 
     let clean = UsageService.claudeRenewalEnvironment(home: home, directory: home.path + "/.claude", custom: "",
         inherited: ["CLAUDE_CODE_OAUTH_TOKEN": "fixture", "ANTHROPIC_API_KEY": "fixture",

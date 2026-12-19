@@ -633,10 +633,14 @@ final class UsageService: ObservableObject {
     }
 
     func refresh(_ provider: UsageProvider? = nil, force: Bool = false) {
-        guard let run = mainRun else { return }
+        guard let run = mainRun else { Self.logFetchSkip(provider, reason: "service-inactive"); return }
         queue.async {
-            guard !run.isCancelled, !self.asleep else { return }
-            if provider == nil && !force && Date().timeIntervalSince(self.lastQuotaWake) < 1 { return }
+            guard !run.isCancelled else { Self.logFetchSkip(provider, reason: "cancelled"); return }
+            guard !self.asleep else { Self.logFetchSkip(provider, reason: "asleep"); return }
+            if provider == nil && !force && Date().timeIntervalSince(self.lastQuotaWake) < 1 {
+                Self.logFetchSkip(provider, reason: "just-woke")
+                return
+            }
             let previousCheck = self.lastCredentialCheck
             self.detect(force: false)
             if provider != .codex, self.states[0].enabled,
@@ -827,7 +831,7 @@ final class UsageService: ObservableObject {
             lastAttempt[.claude] = nil
             fetch(.claude, force: true)
         } else if credential.needsRenewal(at: lastCredentialCheck), visible || !config.autoHide,
-                  claudeWake.allowsLaunch() {
+                  claudeWake.allowsLaunch(), canFetch(.claude, force: false) {
             fetch(.claude, force: false)
         }
     }
@@ -1060,14 +1064,20 @@ final class UsageService: ObservableObject {
             error = tx("Codex account did not match", "La cuenta de Codex no coincidía")
         }
     }
+    private static func logFetchSkip(_ provider: UsageProvider?, reason: String) {
+        if provider != .codex { log("usage: claude fetch skipped=\(reason)") }
+    }
+
     private func fetch(_ p: UsageProvider, force: Bool, scheduled: Bool = false, resets trigger: UsageResetRefresh = .cycle) {
-        guard let run, !run.isCancelled, !asleep else { return }
-        if scheduled, p == .claude, !visible && config.autoHide { return }
+        guard let run, !run.isCancelled else { Self.logFetchSkip(p, reason: "service-inactive"); return }
+        guard !asleep else { Self.logFetchSkip(p, reason: "asleep"); return }
+        if scheduled, p == .claude, !visible && config.autoHide { Self.logFetchSkip(p, reason: "hidden"); return }
         let i = index(p), started = Date(), currentGeneration = generations[p] ?? 0
         let resetState = states[i].resets
         let wantsResets = states[i].available && trigger.isDue(at: started, lastAttempt: resetState.lastAttempt)
         if active.contains(p) || (p == .codex && consumingCodexReset) {
             if wantsResets && !resetState.loading && trigger != .cycle { pendingResetRefreshes[p] = trigger }
+            Self.logFetchSkip(p, reason: "already-active")
             return
         }
         let usageDue = canFetch(p, force: force || trigger == .afterUse)
@@ -1078,7 +1088,11 @@ final class UsageService: ObservableObject {
             states[i].resets.failed = true
             publish()
         }
-        guard readsUsage || readsResets else { return }
+        guard readsUsage || readsResets else {
+            let reason = !states[i].available ? "session-unavailable" : (!resetAllowed ? "provider-cooldown" : "not-due")
+            Self.logFetchSkip(p, reason: reason)
+            return
+        }
         let login = quotaLogins[p], epoch = quotaEpoch
         let requestedCodexAccount = quotaAccounts[.codex].map(CodexResetAccount.init)
         active.insert(p)
@@ -1233,9 +1247,11 @@ final class UsageService: ObservableObject {
                 }
                 self.recordOutcome(result, provider: p, captureQuota: login?.profile == self.quotaLogins[p]?.profile
                                    && epoch == self.quotaEpoch && !self.asleep)
-                let cooldown = UsagePaceProjection.wholeSeconds(self.states[i].cooldownUntil?.timeIntervalSinceNow ?? 0) ?? 0
-                let milliseconds = UsagePaceProjection.wholeSeconds(Date().timeIntervalSince(started) * 1000) ?? 0
-                log("usage: \(p.rawValue) fetch status=\(result.status) duration=\(milliseconds)ms cooldown=\(cooldown)s outcome=\(result.reading == nil ? "unavailable" : "ok")")
+                if p == .codex {
+                    let cooldown = UsagePaceProjection.wholeSeconds(self.states[i].cooldownUntil?.timeIntervalSinceNow ?? 0) ?? 0
+                    let milliseconds = UsagePaceProjection.wholeSeconds(Date().timeIntervalSince(started) * 1000) ?? 0
+                    log("usage: codex fetch status=\(result.status) duration=\(milliseconds)ms cooldown=\(cooldown)s outcome=\(result.reading == nil ? "unavailable" : "ok")")
+                }
                 self.publish()
             }
         }
@@ -1345,7 +1361,22 @@ final class UsageService: ObservableObject {
                             transport: ((String, [String: String]) -> (Data, HTTPURLResponse?))? = nil,
                             credentialLock: ClaudeUsageRenewal? = nil, blockedStamp: CredentialStamp? = nil,
                             renew: () -> Credential?? = { nil }, resolveResetVersion: () -> String? = { nil },
-                            now: () -> Date = Date.init) -> FetchResult {
+                            now: () -> Date = Date.init, report: (String) -> Void = log) -> FetchResult {
+        let started = Date()
+        func finish(_ result: FetchResult, outcome: String) -> FetchResult {
+            credentialLock?.diagnostics.clearSkip(for: .fetch)
+            let milliseconds = UsagePaceProjection.wholeSeconds(Date().timeIntervalSince(started) * 1000) ?? 0
+            report("usage: claude fetch status=\(result.status) duration=\(milliseconds)ms outcome=\(outcome)")
+            return result
+        }
+        func skip(_ reason: String, result: FetchResult = FetchResult(skipped: true)) -> FetchResult {
+            if let credentialLock {
+                credentialLock.diagnostics.reportSkip(reason, for: .fetch, report: report)
+            } else {
+                report("usage: claude fetch skipped=\(reason)")
+            }
+            return result
+        }
         let read = credentialReader ?? { try readClaudeCredential(directory: directory, services: services, cancel: cancel) }
         func readCoordinated() -> Credential?? {
             if let credentialLock { return credentialLock.read(read) }
@@ -1353,23 +1384,25 @@ final class UsageService: ObservableObject {
         }
         let send = transport ?? { http($0, headers: $1, cancel: cancel) }
         let missing = FetchResult(status: 401, missingClaudeCredential: true)
-        guard !cancel.isCancelled else { return FetchResult() }
-        guard var credential = readCoordinated() else { return FetchResult(skipped: true) }
+        guard !cancel.isCancelled else { return skip("cancelled") }
+        guard var credential = readCoordinated() else { return skip("credential-read-deferred") }
         if credential?.needsRenewal(at: now()) == true, let updated = renew() { credential = updated }
         var resetVersion: String?
         for attempt in 0...1 {
-            guard !cancel.isCancelled else { return FetchResult() }
-            guard let current = credential else { return missing }
+            guard !cancel.isCancelled else { return skip("cancelled") }
+            guard let current = credential else { return skip("credential-missing", result: missing) }
             let stamp = current.stamp
             if stamp == blockedStamp {
-                return FetchResult(status: 401, expired: true, credentialStamp: stamp, rejectedClaudeCredential: true)
+                return skip("credential-already-rejected", result: FetchResult(status: 401, expired: true, credentialStamp: stamp,
+                                                                                rejectedClaudeCredential: true))
             }
             if attempt == 0, !claudeTokenExpired(current.expiresAt, at: now()) {
                 resetVersion = resolveResetVersion()
             }
-            guard !cancel.isCancelled else { return FetchResult() }
+            guard !cancel.isCancelled else { return skip("cancelled") }
             guard !claudeTokenExpired(current.expiresAt, at: now()) else {
-                return FetchResult(status: 401, expired: true, credentialStamp: stamp)
+                return skip(current.hasRefreshToken ? "credential-expired" : "expired-without-refresh-token",
+                            result: FetchResult(status: 401, expired: true, credentialStamp: stamp))
             }
             var address = "https://api.anthropic.com/api/oauth/usage"
             var headers = ["Authorization": "Bearer " + current.token, "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"]
@@ -1381,26 +1414,30 @@ final class UsageService: ObservableObject {
             let (data, response) = send(address, headers)
             let status = response?.statusCode ?? 0
             if status == 401 && attempt == 0 {
-                guard let reread = readCoordinated() else { return FetchResult(skipped: true) }
-                guard let reread else { return missing }
+                guard let reread = readCoordinated() else { return skip("credential-reread-deferred-after-401") }
+                guard let reread else { return skip("credential-missing-after-401", result: missing) }
                 if reread.stamp != stamp { credential = reread; continue }
-                return FetchResult(status: 401, expired: true, credentialStamp: stamp, rejectedClaudeCredential: true)
+                return finish(FetchResult(status: status, expired: true, credentialStamp: stamp, rejectedClaudeCredential: true),
+                              outcome: "unauthorized")
             }
             if status == 429 {
-                return FetchResult(status: status, error: tx("Rate-limited", "Límite de uso alcanzado"),
-                                   retryAfter: retryAfter(response), credentialStamp: stamp)
+                return finish(FetchResult(status: status, error: tx("Rate-limited", "Límite de uso alcanzado"),
+                                          retryAfter: retryAfter(response), credentialStamp: stamp), outcome: "rate-limited")
             }
             guard status == 200, let obj = UsageJSON.object(data) else {
-                return FetchResult(status: status, error: status == 401 ? nil : tx("n/a — usage unavailable", "n/d: uso no disponible"),
-                                   expired: status == 401, credentialStamp: stamp, rejectedClaudeCredential: status == 401)
+                return finish(FetchResult(status: status, error: status == 401 ? nil : tx("n/a — usage unavailable", "n/d: uso no disponible"),
+                                          expired: status == 401, credentialStamp: stamp, rejectedClaudeCredential: status == 401),
+                              outcome: "unavailable")
             }
             var reading = UsageJSON.claude(obj, at: Date())
             reading.plan = current.plan
-            return FetchResult(reading: reading.windows.isEmpty ? nil : reading, status: status,
-                               error: reading.windows.isEmpty ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil,
-                               credentialStamp: stamp, resets: resetVersion == nil ? nil : UsageResetInventory.claude(obj))
+            let recognized = !reading.windows.isEmpty
+            return finish(FetchResult(reading: recognized ? reading : nil, status: status,
+                                      error: recognized ? nil : tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos"),
+                                      credentialStamp: stamp, resets: resetVersion == nil ? nil : UsageResetInventory.claude(obj)),
+                          outcome: recognized ? "ok" : "unrecognized-usage")
         }
-        return FetchResult(error: "n/a")
+        return finish(FetchResult(error: "n/a"), outcome: "unavailable")
     }
     private static func fetchCodex(home: String, executable: String?, environment: [String: String], cancel: ModuleCancellation,
                                    readsUsage: Bool, readsResets: Bool) -> FetchResult {
@@ -1485,13 +1522,18 @@ final class UsageService: ObservableObject {
     struct ClaudeInstallation {
         let version: String
         fileprivate let executable: String?
-        var renewalExecutable: String? {
+        var renewalExecutable: String? { renewalExecutable(for: getuid()) }
+
+        func renewalExecutable(for uid: uid_t) -> String? {
             guard version.compare("2.1.352", options: .numeric) != .orderedAscending,
-                  let executable, executable.hasPrefix("/"), UsageService.isExecutableFile(executable) else { return nil }
+                  let executable, executable.hasPrefix("/") else { return nil }
             // A shell wrapper can redirect to an entirely different installation.
             let fd = open(executable, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
             guard fd >= 0 else { return nil }
             defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == uid,
+                  info.st_mode & S_IXUSR != 0, info.st_mode & (S_IWGRP | S_IWOTH) == 0 else { return nil }
             var header = [UInt8](repeating: 0, count: 128)
             let count = Darwin.read(fd, &header, header.count)
             guard count >= 0 else { return nil }
@@ -1512,11 +1554,35 @@ final class UsageService: ObservableObject {
         func isVersion(_ value: String) -> Bool {
             value.range(of: #"\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}\z"#, options: .regularExpression) != nil
         }
+        // Resolve the parent only. The versions directory itself must never be a symlink.
+        let directory = home.appendingPathComponent(".local/share/claude").resolvingSymlinksInPath()
+            .appendingPathComponent("versions", isDirectory: false)
+        var info = stat()
+        let realVersions = lstat(directory.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+        // The native installer can create versions with mode 0775.
+        let trustedVersions = realVersions && info.st_uid == getuid() && info.st_mode & S_IWOTH == 0
+        func bundledVersion(at target: URL) -> String? {
+            guard trustedVersions else { return nil }
+            let path = target.pathComponents
+            let bundles = directory.pathComponents + ["bundles"]
+            guard path.count == bundles.count + 5, path.starts(with: bundles),
+                  path.suffix(4) == ["claude.app", "Contents", "MacOS", "claude"] else { return nil }
+            let name = path[bundles.count].components(separatedBy: "@")
+            // The native installer links versions/<version> to the executable inside its macOS bundle.
+            guard name.count == 2, isVersion(name[0]),
+                  name[1].range(of: #"\A[0-9a-f]+\.[0-9a-f]+\z"#, options: .regularExpression) != nil,
+                  directory.appendingPathComponent(name[0]).resolvingSymlinksInPath().path == target.path else { return nil }
+            return name[0]
+        }
         if let binary = binDirectories.lazy.filter({ $0.hasPrefix("/") }).map({ $0 + "/claude" }).first(where: isExecutableFile) {
             let target = URL(fileURLWithPath: binary).resolvingSymlinksInPath()
             if target.deletingLastPathComponent().pathComponents.suffix(2) == ["claude", "versions"],
                isVersion(target.lastPathComponent) {
-                return ClaudeInstallation(version: target.lastPathComponent, executable: target.path)
+                let verified = trustedVersions && target.deletingLastPathComponent().path == directory.path
+                return ClaudeInstallation(version: target.lastPathComponent, executable: verified ? target.path : nil)
+            }
+            if let version = bundledVersion(at: target) {
+                return ClaudeInstallation(version: version, executable: target.path)
             }
 
             let path = target.pathComponents
@@ -1546,14 +1612,16 @@ final class UsageService: ObservableObject {
             }
             return nil
         }
-        let directory = home.appendingPathComponent(".local/share/claude/versions")
+        guard realVersions else { return nil }
         let versions = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         let version = versions.filter { isVersion($0) && isExecutableFile(directory.appendingPathComponent($0).path) }
             .max { $0.compare($1, options: .numeric) == .orderedAscending }
         guard let version else { return nil }
         let binary = directory.appendingPathComponent(version).resolvingSymlinksInPath()
-        let expected = directory.resolvingSymlinksInPath().appendingPathComponent(version)
-        return ClaudeInstallation(version: version, executable: binary.path == expected.path ? binary.path : nil)
+        let expected = directory.appendingPathComponent(version)
+        // A version can still supply the request header when its directory is ineligible for renewal.
+        let verified = trustedVersions && (binary.path == expected.path || bundledVersion(at: binary) == version)
+        return ClaudeInstallation(version: version, executable: verified ? binary.path : nil)
     }
 
     static func claudeRenewalEnvironment(home: URL, directory: String, custom: String,
