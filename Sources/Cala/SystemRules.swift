@@ -144,12 +144,16 @@ struct SystemPanelLayout: Equatable {
     static let listHeaderHeight = 30   // Title and tabs, plus the gap to the first row.
     /// Flyout padding, “More” row, header, list header, footer and their gaps. Maintenance and startup are budgeted separately.
     static let fixedChrome = 165
+    static let flyoutPaddingAndMore = 58
 
     let maxHeight: Int
     let meterRowHeight: Int
     let rowLimit: Int
     let listHeight: Int
     let expandedListHeight: Int
+    let scrolls: Bool
+
+    var scrollViewportHeight: Int { max(0, maxHeight - Self.flyoutPaddingAndMore) }
 
     var meterHeight: Int { 3 * meterRowHeight }
 
@@ -173,17 +177,16 @@ struct SystemPanelLayout: Equatable {
                 }
             }
         }
-        if choice == nil {
-            let fitted = fit(meterRow: Self.minMeterRowHeight, rows: 1...Self.minRows)
-            choice = (Self.minMeterRowHeight, fitted?.rows ?? 1,
-                      fitted?.available ?? maxHeight - Self.fixedChrome - 3 * Self.minMeterRowHeight - extra)
+        if choice == nil, let fitted = fit(meterRow: Self.minMeterRowHeight, rows: 1...Self.minRows) {
+            choice = (Self.minMeterRowHeight, fitted.rows, fitted.available)
         }
-        let chosen = choice!
         self.maxHeight = maxHeight
-        meterRowHeight = chosen.meter
-        rowLimit = chosen.rows
-        listHeight = Self.height(forRows: chosen.rows)
-        expandedListHeight = Self.expandedHeight(rows: chosen.rows, available: chosen.available)
+        scrolls = choice == nil
+        meterRowHeight = choice?.meter ?? Self.minMeterRowHeight
+        rowLimit = choice?.rows ?? 1
+        listHeight = Self.height(forRows: rowLimit)
+        expandedListHeight = choice.map { Self.expandedHeight(rows: $0.rows, available: $0.available) }
+            ?? LoadDetailLayout.minimumExpandedHeight
     }
 
     static func height(forRows count: Int) -> Int {
@@ -191,7 +194,7 @@ struct SystemPanelLayout: Equatable {
     }
 
     private static func expandedHeight(rows: Int, available: Int) -> Int {
-        min(available, height(forRows: rows) + 34)
+        min(available, max(LoadDetailLayout.minimumExpandedHeight, height(forRows: rows) + 34))
     }
 
     /// The folded list fits and, expanded, every parent count still leaves room for two detail lines.
@@ -210,6 +213,8 @@ struct LoadDetailLayout {
     static let expandedRowHeight = 22
     static let detailRowHeight = 18
     static let maxDetailRows = 5
+    // One parent, compact spacing, the estimate label and two complete detail rows.
+    static let minimumExpandedHeight = expandedRowHeight + 2 + 14 + 2 * detailRowHeight
 
     let siblingHeight: Int
     let spacing: Int

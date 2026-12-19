@@ -82,7 +82,7 @@ enum SystemFixtures {
         energyHistory.append(total)
         let reviewDate = Date(timeIntervalSinceReferenceDate: 0)
         let startup = StartupScanSummary(date: reviewDate, configurations: 16, placeholders: 0, unreadable: 0, complete: true)
-        let startupRow = Array(StartupText.row(summary: startup, now: reviewDate).prefix(1))
+        let startupRow = StartupText.row(summary: startup, now: reviewDate)
         return SystemPanelModel(snapshot: snapshot, cpuHistory: history, memoryHistory: memoryHistory,
                                 energyHistory: energyHistory, maintenance: maintenance, startupRow: startupRow,
                                 startupAccessibility: StartupText.rowAccessibility(summary: startup, now: reviewDate),

@@ -900,9 +900,13 @@ expect("L2 cada estado expandido admite subfilas completas en Procesador y Memor
         }
     }
 })
-let tinyPanel = SystemPanelLayout(messageHeight: card, hasMaintenance: true, hasStartup: false, maxHeight: 440)
-expect("L2b en pantallas muy bajas los medidores no bajan de 34 pt",
-       tinyPanel.meterRowHeight == SystemPanelLayout.minMeterRowHeight && tinyPanel.rowLimit >= 1)
+for allowance in [400, 440, 480] {
+    let tiny = SystemPanelLayout(messageHeight: card, hasMaintenance: true, hasStartup: true, maxHeight: allowance)
+    let detail = LoadDetailLayout(parentCount: tiny.rowLimit, showsEstimate: true, listHeight: tiny.expandedListHeight)
+    expect("L2b con inicio y Más a \(allowance) pt se puede desplazar sin perder detalles",
+           tiny.scrollViewportHeight + 36 + 22 == allowance && tiny.meterRowHeight == 34 && tiny.rowLimit == 1
+               && tiny.expandedListHeight >= tiny.listHeight && detail.capacity >= 2 && tiny.scrolls)
+}
 
 let enoughLoads = (1...8).map { app("App \($0)", Double(10 - $0), memory: Double(10 - $0) / 2) }
 expect("L3 las filas de Procesador suman el total y reservan el último hueco para Sistema y otros", (4...7).allSatisfy { limit in

@@ -793,7 +793,14 @@ struct SystemPane: View {
                                 openDetails: { m.setRestExpanded(false); page = .details })
             case .restart: RestartPane { page = .main }
             case .details:
-                SystemDetailsPane(monitor: m, uptime: advisor.uptime) { page = .main }
+                if model.layout.scrolls {
+                    ScrollView {
+                        SystemDetailsPane(monitor: m, uptime: advisor.uptime) { page = .main }
+                    }
+                    .frame(height: CGFloat(model.layout.scrollViewportHeight))
+                } else {
+                    SystemDetailsPane(monitor: m, uptime: advisor.uptime) { page = .main }
+                }
             }
         }
         .onChange(of: signature) { _, _ in
@@ -882,6 +889,15 @@ struct SystemPanelView: View {
     let openDetails: () -> Void
 
     var body: some View {
+        if model.layout.scrolls {
+            ScrollView { panelContent }
+                .frame(height: CGFloat(model.layout.scrollViewportHeight))
+        } else {
+            panelContent
+        }
+    }
+
+    private var panelContent: some View {
         let s = model.snapshot
         let message = model.message
         let slots = model.slots
@@ -900,7 +916,7 @@ struct SystemPanelView: View {
         // so a shorter card or a recovery note leaves its spare room below the list and the footer does not jump.
         let reserved = slots.messageHeight
         let blockHeight = (reserved > 0 ? reserved + 10 : 0) + layout.meterHeight + 10 + SystemPanelLayout.listHeaderHeight
-        VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 10) {
             header
             VStack(alignment: .leading, spacing: 10) {
                 if reserved > 0 {

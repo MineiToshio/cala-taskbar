@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Security
 
 enum StartupSigning {
@@ -15,17 +16,37 @@ enum StartupSigning {
         case .present: break
         }
         guard let resolved = target.resolved else { return .failed(EINVAL) }
-        // Security can interpret directories as bundles and look for other files inside them.
-        guard DarwinFileProbe().lstat(resolved) == .file else { return .failed(EFTYPE) }
+        let file = open(resolved, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return .notChecked }
+        defer { close(file) }
+        var info = stat()
+        var volume = statfs()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              fstatfs(file, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
+              volume.f_flags & UInt32(MNT_REMOVABLE | MNT_AUTOMOUNTED) == 0 else { return .notChecked }
+        let mount = withUnsafeBytes(of: volume.f_mntonname) {
+            String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
+        }
+        // Refresh the mount policy in case the path crossed a new mount after resolution.
+        let excludedMounts = StartupScanner.mountedVolumes()
+        guard let mount, !excludedMounts.contains("/"),
+              StartupRules.protection(of: mount, mountedVolumes: excludedMounts) == nil,
+              StartupRules.protection(of: resolved, mountedVolumes: excludedMounts) == nil else { return .notChecked }
 
-        let url = URL(fileURLWithPath: resolved, isDirectory: false)
+        // Security can reopen the path after this check. Redirecting that lookup requires
+        // local write access. It grants no new access and could cause a macOS TCC prompt.
+        return validateLocalExecutable(resolved)
+    }
+
+    private static func validateLocalExecutable(_ path: String) -> SignatureStatus {
+        let url = URL(fileURLWithPath: path, isDirectory: false)
         var staticCode: SecStaticCode?
         let creation = SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode)
         if creation == errSecCSUnsigned { return .unsigned }
         guard creation == errSecSuccess else { return .failed(creation) }
         guard let staticCode else { return .failed(errSecInternalComponent) }
 
-        let flags = SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+        let flags = SecCSFlags(rawValue: kSecCSDoNotValidateResources).union(.noNetworkAccess)
         let validation = SecStaticCodeCheckValidity(staticCode, flags, nil)
         if validation == errSecCSUnsigned { return .unsigned }
         if validation == errSecCSStaticCodeNotFound || validation == errSecCSSignatureNotVerifiable {

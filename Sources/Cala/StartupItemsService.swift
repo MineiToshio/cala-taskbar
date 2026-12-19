@@ -5,8 +5,20 @@ import Combine
 final class StartupItemsStore: ObservableObject {
     static let shared = StartupItemsStore()
 
+    struct PublishedInventory {
+        let inventory: StartupInventory
+        let appNames: [String: String]
+    }
+
+    private final class AppNameLookup {
+        var remaining: ArraySlice<String>
+        var names: [String: String] = [:]
+
+        init(_ bundleIDs: [String]) { remaining = bundleIDs[...] }
+    }
+
     @Published private(set) var summary: StartupScanSummary?
-    @Published private(set) var result: StartupScanResult?
+    @Published private(set) var publishedInventory: PublishedInventory?
     @Published private(set) var scanning = false
 
     private let summaryQueue = DispatchQueue(label: "local.cala.startup-summary", qos: .utility)
@@ -15,16 +27,15 @@ final class StartupItemsStore: ObservableObject {
 
     private init() {}
 
-    private nonisolated static var summaryURL: URL {
-        AppPaths.supportDirectory.appendingPathComponent("startup-last-scan.json")
+    private nonisolated static var summaryFile: StartupSummaryFile {
+        StartupSummaryFile(directory: NSHomeDirectory() + "/Library/Application Support/Cala")
     }
 
     func loadSummaryIfNeeded() {
         guard !requestedSummary, summary == nil else { return }
         requestedSummary = true
         summaryQueue.async { [weak self] in
-            guard let data = try? Data(contentsOf: Self.summaryURL),
-                  let saved = StartupRules.decodeSummary(data) else { return }
+            guard let saved = Self.summaryFile.load() else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.summary == nil else { return }
                 self.summary = saved
@@ -43,50 +54,48 @@ final class StartupItemsStore: ObservableObject {
                                          signature: StartupSigning.status(forExecutableAt:))
             let scanned = scanner.scan()
             let summary = StartupRules.summary(scanned)
+            let inventory = StartupInventory(scanned)
             DispatchQueue.main.async { [weak self] in
-                self?.publish(scanned, summary: summary, token: token)
+                guard let self, token == self.generation else { return }
+                self.summary = summary
+                self.summaryQueue.async { Self.summaryFile.save(summary) }
+                self.resolveAppNames(inventory, lookup: AppNameLookup(inventory.bundleIDs), token: token)
             }
         }
     }
 
-    private func publish(_ scanned: StartupScanResult, summary: StartupScanSummary, token: Int) {
+    private func resolveAppNames(_ inventory: StartupInventory, lookup: AppNameLookup, token: Int) {
         guard token == generation else { return }
-        var appNames: [String: String] = [:]
-        var missingAppIDs: Set<String> = []
-        let items = scanned.items.map { scannedItem in
-            var item = scannedItem
-            if case .bundleID(let id) = item.associatedApp, !missingAppIDs.contains(id) {
-                if let name = appNames[id] {
-                    item.associatedAppName = name
-                } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-                    let name = url.lastPathComponent
-                    appNames[id] = name
-                    item.associatedAppName = name
-                } else {
-                    missingAppIDs.insert(id)
-                }
+        let batch = lookup.remaining.prefix(4)
+        for id in batch {
+            lookup.names[id] = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?.lastPathComponent
+        }
+        lookup.remaining = lookup.remaining.dropFirst(batch.count)
+        if lookup.remaining.isEmpty {
+            publishedInventory = PublishedInventory(inventory: inventory, appNames: lookup.names)
+            scanning = false
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in
+                self?.resolveAppNames(inventory, lookup: lookup, token: token)
             }
-            return item
         }
-
-        // Serialize writes so that an older summary cannot overwrite a newer one.
-        summaryQueue.async {
-            try? StartupRules.encodeSummary(summary).write(to: Self.summaryURL, options: .atomic)
-        }
-        self.summary = summary
-        result = StartupScanResult(date: scanned.date, items: items, unavailableFolders: scanned.unavailableFolders)
-        scanning = false
     }
 
-    func reveal(_ item: StartupItem) {
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.plistPath)])
+    func reveal(_ item: StartupItem, unavailable: @escaping @MainActor () -> Void) {
+        guard item.canReveal else { unavailable(); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let selection = StartupDisk.finderURL(for: item.plistPath)
+            DispatchQueue.main.async {
+                guard let selection else { unavailable(); return }
+                NSWorkspace.shared.activateFileViewerSelecting([selection])
+            }
+        }
     }
 
     func openLoginItemsSettings() { LoginItem.openSystemSettings() }
     func openActivityMonitor() { SystemAdvice.openActivityMonitor() }
 
     func openConsole() {
-        let consoleApp = URL(fileURLWithPath: "/System/Applications/Utilities/Console.app")
-        NSWorkspace.shared.open(consoleApp)
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Console.app", isDirectory: true))
     }
 }

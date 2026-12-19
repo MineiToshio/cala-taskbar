@@ -66,7 +66,9 @@ func check(fixtures: URL, temporary: URL) throws {
            && calendarTextFor(["Weekday": 0]) == "Los domingos cada minuto" + sleepSuffix
            && calendarTextFor(["Weekday": 7]) == calendarTextFor(["Weekday": 0])
            && calendarTextFor(["Month": 1, "Day": 2, "Weekday": 1, "Hour": 3, "Minute": 4]) ==
-                "En enero el día 2 de cada mes los lunes a las 3:04" + sleepSuffix
+                "En enero el día 2 o los lunes a las 3:04" + sleepSuffix
+           && text(StartupRules.triggers(["StartCalendarInterval": ["Month": 1, "Day": 2, "Weekday": 1, "Hour": 3, "Minute": 4]]), "en") ==
+                "In January on day 2 or on Mondays at 3:04 (if asleep, once on waking)"
            && [["Hour": 25], ["Minute": "x"], ["Minute": true], ["Hour": 1.0], []].allSatisfy { calendarTextFor($0) == unknown },
            "wildcards, order, Sunday aliases and invalid values")
     let intervals = [(86400, "1 día"), (5400, "1 h 30 min"), (300, "5 min"), (45, "45 s"), (90, "90 s")]
@@ -81,7 +83,8 @@ func check(fixtures: URL, temporary: URL) throws {
            && keepAlive(false) == "No pide arrancar solo: solo si algo lo lanza"
            && keepAlive(["Crashed": true]) == "Se reinicia si se bloquea"
            && keepAlive(["Crashed": false]) == "Se reinicia salvo si se bloqueó"
-           && keepAlive(["SuccessfulExit": true]) == "Se reinicia si termina sin error"
+           && keepAlive(["SuccessfulExit": true]) == runAtLoad + " · Se reinicia si termina sin error"
+           && keepAlive(["NetworkState": true]) == "No pide arrancar solo: solo si algo lo lanza"
            && keepAlive(["PathState": ["/opt/x": true]]) == "Se mantiene activo según una condición"
            && keepAlive(["Foo": 1]) == unknown && keepAlive(["Crashed": 1]) == unknown, "KeepAlive variants")
     func reference(_ path: String) -> ProgramReference? {
@@ -91,7 +94,11 @@ func check(fixtures: URL, temporary: URL) throws {
            && parsedJob("program-vs-args")?.arguments == ["--x"]
            && parsedJob("args-bare-name")?.program == .searchPath("true")
            && reference("bin/true") == .unusable("bin/true") && reference("~/x") == .unusable("~/x")
-           && reference("") == .unusable("")
+           && reference("true") == .unusable("true") && reference("") == nil
+           && StartupRules.definition(from: ["Label": "a", "Program": "/usr/bin/true", "ProgramArguments": [false]]) ==
+                .incomplete(.invalidProgramType)
+           && StartupRules.definition(from: ["Label": "a", "ProgramArguments": [""]]) == .incomplete(.missingProgram)
+           && StartupRules.definition(from: ["Label": "a", "BundleProgram": ""]) == .incomplete(.missingProgram)
            && parsedJob("bundle-program")?.program == .bundleRelative("Contents/MacOS/helper"), "program precedence and forms")
     expect("P10", parsed("placeholder-google") == .placeholder
            && StartupRules.definition(from: ["Foo": 1]) == .incomplete(.missingProgram), "empty marker and incomplete configuration")
@@ -118,7 +125,12 @@ func check(fixtures: URL, temporary: URL) throws {
     expect("I2", inline?.inline == true && inline?.script == nil
            && inline.map { StartupText.interpreter($0, lang: "es").contains("Ejecuta órdenes con /bin/sh") } == true, "inline shell")
     let env = interpreted(parsedJob("interpreter-env"))
-    expect("I3", env?.name == "python3" && env?.script == "/opt/x.py", "env interpreter")
+    expect("I3", env?.name == "python3" && env?.script == "/opt/x.py" && env?.launcher == "/usr/bin/env"
+           && use("/usr/bin/env", ["-u", "FOO", "bash", "/opt/a.sh"])?.script == "/opt/a.sh"
+           && use("/usr/bin/env", ["-S", "/CANARY"])?.path == nil
+           && use("python3", ["-E", "/opt/a.py"])?.script == "/opt/a.py"
+           && use("osascript", ["-l", "JavaScript", "-e", "/CANARY"])?.inline == true
+           && env.map { !StartupText.interpreter($0, lang: "en").contains("Apple") } == true, "env interpreter")
     expect("I4", use("/opt/homebrew/bin/python3.12", ["/opt/x.py"])?.script == "/opt/x.py", "versioned interpreter")
     expect("I5", use("/usr/bin/osascript", ["-e", "<commands>"])?.inline == true
            && use("/usr/bin/osascript", ["/p/x.scpt"])?.script == "/p/x.scpt", "osascript forms")
@@ -129,16 +141,26 @@ func check(fixtures: URL, temporary: URL) throws {
     expect("I8", StartupRules.resolve(restrictedScript, mountedVolumes: [], fs: restrictedProbe).state == .notChecked(.protectedFolder)
            && restrictedProbe.calls.isEmpty, "protected interpreter script")
 
+    let canary = "/CANARY-PRIVATE-ARGUMENT"
+    let hiddenArgs: [[String]] = [["-lc", canary], ["-s", canary], ["-o", "posix", "-c", canary],
+                                  ["--unknown", canary], ["-c", canary, "/trailing-argument"]]
+    expect("I9", hiddenArgs.allSatisfy { args in
+        guard let parsed = use("/bin/bash", args), parsed.script == nil else { return false }
+        return ["en", "es"].allSatisfy { !StartupText.interpreter(parsed, lang: $0).contains(canary) }
+    } && use("/bin/bash", ["-lc", canary])?.inline == true, "inline, stdin and ambiguous shell operands stay private")
+
     let local: [String: ProbeResult] = ["/usr": .directory, "/usr/bin": .directory, "/usr/bin/true": .file]
     func resolve(_ path: String, _ fs: FakeProbe, mounts: Set<String> = []) -> (state: TargetState, resolved: String?) {
         StartupRules.resolve(path, mountedVolumes: mounts, fs: fs)
     }
-    expect("T1", resolve("/usr/bin/true", FakeProbe(local)).resolved == "/usr/bin/true", "present program")
+    let present = resolve("/usr/bin/true", FakeProbe(local))
+    expect("T1", present.state == .present && present.resolved == "/usr/bin/true", "present program")
     expect("T2", resolve("/usr/bin/absent/tool", FakeProbe(local)).state == .notFound, "missing below accessible ancestor")
     expect("T3", resolve("/usr/denied/tool", FakeProbe(local.merging(["/usr/denied": .denied(EACCES)]) { _, last in last })).state == .noAccess,
            "unreadable ancestor")
     let untouched = FakeProbe()
-    expect("T4", resolve("/Volumes/Missing/x", untouched).state == .volumeUnavailable && untouched.calls.isEmpty, "unavailable disk is untouched")
+    expect("T4", resolve("/Volumes/Missing/x", untouched).state == .volumeUnavailable && untouched.calls.isEmpty
+           && untouched.aliasLookups == ["/Volumes/Missing"], "only the local boot-alias lookup can run for an absent mount")
     expect("T5", resolve("/Volumes/Mounted/x", untouched, mounts: ["/Volumes/Mounted"]).state == .notChecked(.externalVolume)
            && untouched.calls.isEmpty, "external disk is untouched")
     let protected = ["/Users/x/Documents/a", "/Users/x/Desktop", "/Users/x/Downloads",
@@ -154,6 +176,24 @@ func check(fixtures: URL, temporary: URL) throws {
                              "/usr/local/bin/tool": .symlink], links: ["/usr/local/bin/tool": "/Users/x/Documents/tool"])
     expect("T7", resolve("/usr/local/bin/tool", symlink).state == .notChecked(.protectedFolder)
            && !symlink.calls.contains { $0.hasPrefix("/Users/x/Documents") }, "protected link target is untouched")
+    let combining = "\u{0301}"
+    let protectedCombining = FakeProbe()
+    let disguisedLink = "/usr/" + combining + "link"
+    let combiningProbe = FakeProbe(["/usr": .directory, disguisedLink: .symlink],
+                                   links: [disguisedLink: "/Users/x/Documents/" + combining + "file"])
+    expect("T6b", resolve("/Users/x/Documents/" + combining + "file", protectedCombining).state == .notChecked(.protectedFolder)
+           && protectedCombining.calls.isEmpty
+           && resolve(disguisedLink + "/child", combiningProbe).state == .notChecked(.protectedFolder)
+           && combiningProbe.calls == ["/usr", disguisedLink, disguisedLink], "Darwin slash boundary with a combining mark")
+
+    let backtrack = FakeProbe(["/a": .directory, "/a/link": .symlink, "/b": .directory,
+                               "/b/c": .directory, "/b/x": .file, "/a/x": .file],
+                              links: ["/a/link": "/b/c"])
+    let dataPath = "/System/Volumes/Data/bin/x"
+    let dataVolume = FakeProbe(["/System": .directory, "/System/Volumes": .directory, "/System/Volumes/Data": .directory,
+                                "/System/Volumes/Data/bin": .directory, dataPath: .file])
+    expect("T7b", resolve("/a/link/../x", backtrack).resolved == "/b/x" && !backtrack.calls.contains("/a/x")
+           && resolve(dataPath, dataVolume).resolved == dataPath, "link backtracking and Data path preserve file identity")
     let loop = FakeProbe(["/a": .symlink, "/b": .symlink], links: ["/a": "b", "/b": "/a"])
     expect("T8", resolve("/a", loop).state == .undetermined, "relative and absolute link loop")
     expect("T9", StartupRules.resolveProgram(.searchPath("true"), mountedVolumes: [], fs: FakeProbe(local)).resolved == "/usr/bin/true"
@@ -162,10 +202,23 @@ func check(fixtures: URL, temporary: URL) throws {
     let boot = FakeProbe(local, links: ["/Volumes/Macintosh HD": "/"])
     expect("T10", resolve("/Volumes/Macintosh HD/usr/bin/true", boot).resolved == "/usr/bin/true"
            && resolve("/Volumes/Macintosh HD/Users/x/Documents/a", boot).state == .notChecked(.protectedFolder)
-           && !boot.calls.contains { $0.hasPrefix("/Volumes/") }, "local boot link and protection after rewriting")
+           && !boot.calls.contains { $0.hasPrefix("/Volumes/") }
+           && boot.aliasLookups == ["/Volumes/Macintosh HD", "/Volumes/Macintosh HD"], "one local boot alias lookup per path")
     expect("T11", resolve("/net/h/x", untouched).state == .notChecked(.externalVolume)
            && resolve("/Network/x", untouched).state == .notChecked(.externalVolume) && untouched.calls.isEmpty,
            "network paths are untouched")
+
+    let customMount = "/mnt/shared"
+    let remote = FakeProbe(["/link": .symlink], links: ["/link": customMount + "/bin"])
+    let unavailableMountTable = FakeProbe()
+    expect("T12", resolve(customMount + "/" + combining + "file", remote, mounts: [customMount]).state == .notChecked(.externalVolume)
+           && remote.calls.isEmpty
+           && resolve("/link/file", remote, mounts: [customMount]).state == .notChecked(.externalVolume)
+           && remote.calls == ["/link", "/link"] && remote.aliasLookups.isEmpty
+           && resolve("/usr/bin/true", unavailableMountTable, mounts: ["/"]).state == .notChecked(.externalVolume)
+           && unavailableMountTable.calls.isEmpty, "custom mount boundaries, links and missing mount table")
+    expect("T13", resolve("/mnt/shared-copy/tool", FakeProbe(), mounts: [customMount]).state == .notFound,
+           "mount prefixes match whole components")
 
     let home = temporary.appendingPathComponent("home")
     let standard = StartupRules.standardFolders(home: home.path)
@@ -200,7 +253,7 @@ func check(fixtures: URL, temporary: URL) throws {
     let fifo = folder.appendingPathComponent("x.plist")
     guard mkfifo(fifo.path, 0o600) == 0 else { throw POSIXError(.EIO) }
     let fifoDone = DispatchSemaphore(value: 0)
-    let fifoResult = LockedResult()
+    let fifoResult = LockedResult<StartupScanResult>()
     let fifoScanner = StartupScanner(folders: [standard[0]], mountedVolumes: { [] }, signature: { _ in .unsigned })
     DispatchQueue.global().async {
         fifoResult.set(fifoScanner.scan())
@@ -226,9 +279,44 @@ func check(fixtures: URL, temporary: URL) throws {
     }
     try fm.createSymbolicLink(at: folder.appendingPathComponent("protected.plist"), withDestinationURL: protectedPlist)
     try Data(count: 2 << 20).write(to: folder.appendingPathComponent("oversized.plist"))
+    let observed = RecordingProbe()
+    var opened: [String] = []
+    scanner.fs = observed
+    scanner.openPlist = { parent, name in
+        opened.append(name)
+        return StartupDisk.openPlist(parent, name)
+    }
     let second = scanner.scan()
-    expect("S3", item(second, "protected.plist")?.definition == .unreadable(.protectedLocation),
-           "private folder below an injected home is untouched")
+    expect("S3", item(second, "protected.plist")?.definition == .unreadable(.protectedLocation)
+           && !observed.calls.contains { $0.hasPrefix(documents.path) }
+           && !opened.contains("protected.plist") && !opened.contains("t.plist"),
+           "no metadata probe or open on protected plist")
+    let originalFile = folder.appendingPathComponent("run-at-load.plist")
+    let rejectedLink = folder.appendingPathComponent("protected.plist")
+    let linkedDirectory = temporary.appendingPathComponent("finder-alias")
+    try fm.createSymbolicLink(at: linkedDirectory, withDestinationURL: folder)
+    expect("S3b", item(second, "protected.plist")?.canReveal == false
+           && StartupDisk.finderURL(for: rejectedLink.path, mountedVolumes: []) == nil
+           && StartupDisk.finderURL(for: linkedDirectory.path + "/run-at-load.plist", mountedVolumes: []) == nil
+           && StartupDisk.finderURL(for: originalFile.path, mountedVolumes: [])?.path == originalFile.path,
+           "Finder preparation rejects linked files and parents")
+
+    let replaceable = temporary.appendingPathComponent("replaceable")
+    let renamed = temporary.appendingPathComponent("renamed")
+    try fm.createDirectory(at: replaceable, withIntermediateDirectories: false)
+    try source.write(to: replaceable.appendingPathComponent("t.plist"))
+    let parent = StartupDisk.openDirectory(replaceable.path)
+    guard parent >= 0 else { throw POSIXError(.EIO) }
+    defer { close(parent) }
+    try fm.moveItem(at: replaceable, to: renamed)
+    try fm.createSymbolicLink(at: replaceable, withDestinationURL: documents)
+    expect("S3c", StartupDisk.openDirectory(replaceable.path) == -1
+           && DarwinFileProbe().lstat(replaceable.path + "/t.plist") != .file
+           && StartupDisk.readRegular(StartupDisk.openPlist(parent, "t.plist"), limit: 4096) == .success(source),
+           "a swapped ancestor cannot redirect metadata, enumeration or a pinned read")
+    let linkedEntry = renamed.appendingPathComponent("replaced.plist")
+    try fm.createSymbolicLink(at: linkedEntry, withDestinationURL: protectedPlist)
+    expect("S3d", StartupDisk.openPlist(parent, "replaced.plist") == -1, "a swapped entry cannot redirect the read")
     if geteuid() == 0 {
         print("SKIP S4 running as root")
     } else {
@@ -252,6 +340,16 @@ func check(fixtures: URL, temporary: URL) throws {
                                                           format: .xml, options: 0)
     try protectedJob.write(to: protectedProgram)
     signed.paths.removeAll()
+    for (name, program, args) in [("canary", "/bin/bash", ["bash", "-lc", canary]),
+                                  ("stdin", "/bin/sh", ["sh", "-s", canary]),
+                                  ("relative-program", "true", []),
+                                  ("empty-program", "", []),
+                                  ("invalid-program", "/usr/bin/true", [false])] as [(String, String, [Any])] {
+        let data = try PropertyListSerialization.data(fromPropertyList: ["Label": name, "Program": program, "ProgramArguments": args],
+                                                       format: .xml, options: 0)
+        try data.write(to: folder.appendingPathComponent(name + ".plist"))
+    }
+    observed.calls.removeAll()
     let third = scanner.scan()
     let presentPrograms = Set(third.items.filter { $0.target == .present }.compactMap(\.resolvedProgram))
     let expectedPrograms: Set<String> = ["/usr/bin/true", "/bin/bash", "/bin/sh", "/usr/bin/env", "/bin/zsh"]
@@ -264,6 +362,21 @@ func check(fixtures: URL, temporary: URL) throws {
            && item(third, "missing-target.plist")?.target == .notFound
            && item(third, "volume.plist")?.target == .volumeUnavailable
            && item(third, "interpreter-protected.plist")?.scriptTarget == .notChecked(.protectedFolder), "real program and script states")
+
+    let canaryItems = ["canary.plist", "stdin.plist"].compactMap { item(third, $0) }
+    expect("S8b", canaryItems.count == 2 && canaryItems.allSatisfy {
+        $0.interpreter?.script == nil && $0.scriptTarget == nil
+            && !StartupText.program($0).contains(canary)
+            && !StartupText.cardAction(StartupText.showInFinder(), item: $0).contains(canary)
+    } && !observed.calls.contains(canary)
+       && !String(decoding: StartupRules.encodeSummary(StartupRules.summary(third)), as: UTF8.self).contains(canary),
+           "inline and stdin arguments do not reach the UI, accessibility, probes or summary")
+    expect("S8c", item(third, "relative-program.plist")?.target == .undetermined
+           && item(third, "relative-program.plist")?.signature == .notChecked
+           && item(third, "empty-program.plist")?.definition == .incomplete(.missingProgram)
+           && item(third, "invalid-program.plist")?.definition == .incomplete(.invalidProgramType)
+           && StartupRules.summary(third).placeholders == 6,
+           "Program origin, empty values and malformed arguments do not cause signature checks")
 
     func signedItem(_ name: String, _ status: SignatureStatus, domain: StartupDomain = .userAgents) -> StartupItem {
         StartupItem(plistPath: "/\(name).plist", domain: domain,
@@ -281,7 +394,7 @@ func check(fixtures: URL, temporary: URL) throws {
     let expectedGroups: [SignerGroup] = [.developer(name: "alpha", teamID: "ONE"), .developer(name: "Zeta", teamID: "TWO"),
                                          .apple, .unknownInAccount, .unknownAuthor, .invalidSignature, .notVerified]
     let interpreter = item(third, "interpreter-script.plist")
-    expect("S9", sections.map(\.section) == StartupSection.allCases
+    expect("S9", sections.map(\.section) == [.configurations, .targetMissing, .notChecked, .placeholders, .unreadable]
            && sections.first?.groups.compactMap(\.group) == expectedGroups
            && sections.first?.groups.first?.items.map { StartupText.label(of: $0) } == ["Beta", "Gamma"]
            && sections.dropFirst().allSatisfy { $0.groups.count == 1 && $0.groups[0].group == nil }
@@ -292,19 +405,27 @@ func check(fixtures: URL, temporary: URL) throws {
            "section, signer, label ordering and app attribution")
     let batch = temporary.appendingPathComponent("batch")
     try fm.createDirectory(at: batch, withIntermediateDirectories: false)
-    for index in 0..<200 { try source.write(to: batch.appendingPathComponent("\(index).plist")) }
+    for index in 0..<200 {
+        let plist = try PropertyListSerialization.data(fromPropertyList: [
+            "Label": "job-\(index)", "Program": "/usr/bin/true", "AssociatedBundleIdentifiers": "com.cala.test.\(index)"
+        ], format: .xml, options: 0)
+        try plist.write(to: batch.appendingPathComponent("\(index).plist"))
+    }
     let start = ProcessInfo.processInfo.systemUptime
     scanner = StartupScanner(folders: [StartupFolder(domain: .userAgents, path: batch.path)],
                              mountedVolumes: { [] }, signature: { _ in apple })
     let batchResult = scanner.scan()
+    let prepared = StartupInventory(batchResult)
     let elapsed = ProcessInfo.processInfo.systemUptime - start
-    expect("S10", batchResult.items.count == 200 && elapsed < 1, String(format: "200 plists in %.3f s", elapsed))
+    expect("S10", batchResult.items.count == 200 && prepared.bundleIDs.count == 200
+           && prepared.rows.count == 202 && Set(prepared.rows.map(\.id)).count == 202 && elapsed < 1,
+           String(format: "200 plists and inventory rows in %.3f s", elapsed))
 
-    let executable = URL(fileURLWithPath: CommandLine.arguments[0])
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0], isDirectory: false)
     let shell = temporary.appendingPathComponent("unsigned.sh")
     try Data("#!/bin/sh\nexit 0\n".utf8).write(to: shell)
     let alteredBinary = temporary.appendingPathComponent("altered")
-    let signedOriginal = CommandLine.arguments.dropFirst(2).first.map { URL(fileURLWithPath: $0) } ?? executable
+    let signedOriginal = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: false)
     var altered = try Data(contentsOf: signedOriginal)
     altered[altered.count / 2] ^= 1
     try altered.write(to: alteredBinary)
@@ -320,8 +441,32 @@ func check(fixtures: URL, temporary: URL) throws {
     expect("G3", StartupSigning.status(forExecutableAt: shell.path) == .unsigned, "unsigned text script")
     let alteredSignature = StartupSigning.status(forExecutableAt: alteredBinary.path)
     expect("G4", { if case .invalid = alteredSignature { return true }; return false }(), "modified executable rejected (\(alteredSignature))")
-    let absentSignature = StartupSigning.status(forExecutableAt: absent.path)
-    expect("G5", { if case .failed = absentSignature { return true }; return false }(), "missing executable")
+    let signingDone = DispatchSemaphore(value: 0)
+    let missingSignature = LockedResult<SignatureStatus>()
+    DispatchQueue.global().async {
+        missingSignature.set(StartupSigning.status(forExecutableAt: absent.path))
+        signingDone.signal()
+    }
+    let signingFinished = signingDone.wait(timeout: .now() + 5) == .success
+    expect("G5", signingFinished && missingSignature.get() == .failed(ENOENT), "missing executable within five seconds")
+    let copiedExecutable = temporary.appendingPathComponent("adhoc-copy", isDirectory: false)
+    try fm.copyItem(at: signedOriginal, to: copiedExecutable)
+    var localVolume = statfs()
+    let writableLocal = statfs(copiedExecutable.path, &localVolume) == 0
+        && localVolume.f_flags & UInt32(MNT_LOCAL) != 0 && localVolume.f_flags & UInt32(MNT_RDONLY) == 0
+    let copiedSignature = StartupSigning.status(forExecutableAt: copiedExecutable.path)
+    expect("G7", writableLocal && copiedSignature == .adHoc,
+           "ad hoc executable copied to a writable local volume (\(copiedSignature))")
+    if let appExecutable = CommandLine.arguments.dropFirst(3).first {
+        let appSignature = StartupSigning.status(forExecutableAt: appExecutable)
+        expect("G8", { if case .valid = appSignature { return true }; return false }(),
+               "installed executable \(appExecutable) (\(appSignature))")
+    } else {
+        print("SKIP G8 no certificate-signed app in /Applications verified by codesign in this environment")
+    }
+    expect("G9", StartupText.signature(.invalid(-1), lang: "es") == "No se pudo validar la firma"
+           && StartupText.signature(.invalid(-1), lang: "en") == "The signature could not be validated",
+           "failed validation has neutral copy")
     expect("G6", StartupRules.signerName(leafSummary: "Developer ID Application: Google LLC (EQHXZ8M8AV)", teamID: "EQHXZ8M8AV", kind: .developerID) == "Google LLC"
            && StartupRules.signerName(leafSummary: "Apple Development: Jane Roe (ABCDE12345)", teamID: nil, kind: .otherCertificate) == "Jane Roe"
            && StartupRules.signerName(leafSummary: nil, teamID: nil, kind: .apple) == "Apple"
@@ -368,7 +513,7 @@ func check(fixtures: URL, temporary: URL) throws {
     expect("X2", languages.allSatisfy { lang in
         [nil, summary(0, 19), summary(1, 20), summary(16, 21, complete: false)].allSatisfy {
             let variants = row($0, lang)
-            return zip(variants, variants.dropFirst()).allSatisfy { $0.count > $1.count }
+            return variants.count == ($0 == nil ? 1 : 3) && zip(variants, variants.dropFirst()).allSatisfy { $0.count > $1.count }
         }
     }, "row variants use descending length")
 
@@ -376,7 +521,8 @@ func check(fixtures: URL, temporary: URL) throws {
         [StartupText.windowTitle(lang: lang)] + StartupText.tabs(lang: lang) + [
             StartupText.intro(lang: lang), StartupText.coverage(lang: lang), StartupText.openSettings(lang: lang),
             StartupText.readOnly(lang: lang), StartupText.checkAgain(lang: lang), StartupText.checking(lang: lang),
-            StartupText.incomplete(.userAgents, lang: lang), StartupText.allFailed(lang: lang),
+            StartupText.incomplete(.userAgents, lang: lang), StartupText.incomplete(.allUsersAgents, lang: lang),
+            StartupText.incomplete(.daemons, lang: lang), StartupText.allFailed(lang: lang),
             StartupText.empty(lang: lang), StartupText.firstScan(lang: lang), StartupText.footerNote(lang: lang)
         ]
     }
@@ -388,7 +534,9 @@ func check(fixtures: URL, temporary: URL) throws {
         "Settings other apps left so macOS opens programs on its own: at startup, at login or every so often. On Windows you'd see this under Startup in Task Manager and in Services.",
         "This list shows what is in three folders. Items may be turned off or may never have started. To see everything that opens when you log in, check System Settings.",
         "Open System Settings", "Cala only shows this: nothing changes.", "Check again", "Checking…",
-        "Couldn't read ~/Library/LaunchAgents (your account). The list is incomplete.", "Couldn't read any of the three folders.",
+        "Couldn't read ~/Library/LaunchAgents (your account). The list is incomplete.",
+        "Couldn't read /Library/LaunchAgents (all accounts). The list is incomplete.",
+        "Couldn't read /Library/LaunchDaemons (whole Mac). The list is incomplete.", "Couldn't read any of the three folders.",
         "There are no startup configurations in these three folders. Some apps may still open at login from System Settings.",
         "Checking the three folders…", "Cala only explains: no status in this list asks you to do anything."
     ] && header("es") == [
@@ -396,13 +544,16 @@ func check(fixtures: URL, temporary: URL) throws {
         "Configuraciones que otras apps dejaron para que macOS abra programas solos: al encender, al iniciar sesión o cada cierto tiempo. En Windows lo verías en Inicio del Administrador de tareas y en Servicios.",
         "Esta lista muestra lo que hay en tres carpetas. Puede estar desactivado o no haber arrancado nunca. Para ver todo lo que se abre al iniciar sesión, consulta Ajustes.",
         "Abrir Ajustes", "Cala solo lo muestra: nada cambia.", "Volver a revisar", "Revisando…",
-        "No se pudo leer ~/Library/LaunchAgents (tu cuenta). La lista está incompleta.", "No se pudo leer ninguna de las tres carpetas.",
+        "No se pudo leer ~/Library/LaunchAgents (tu cuenta). La lista está incompleta.",
+        "No se pudo leer /Library/LaunchAgents (todas las cuentas). La lista está incompleta.",
+        "No se pudo leer /Library/LaunchDaemons (todo el Mac). La lista está incompleta.", "No se pudo leer ninguna de las tres carpetas.",
         "No hay configuraciones de arranque en estas tres carpetas. Aun así, algunas apps se abren al iniciar sesión desde Ajustes.",
         "Revisando las tres carpetas…", "Cala solo lo explica: ningún estado de esta lista pide que hagas nada."
     ] && scanned(21, "es") == "Revisado hoy 10:42" && scanned(20, "es") == "Revisado ayer 10:42"
       && scanned(19, "es") == "Revisado el 19 dic., 10:42"
-      && scanned(21, "en").hasPrefix("Checked today 10:42") && scanned(20, "en").hasPrefix("Checked yesterday 10:42")
-      && scanned(19, "en").hasPrefix("Checked Dec 19, 10:42"), "exact header copy and localized timestamps")
+      && scanned(21, "en").replacingOccurrences(of: "\u{202F}", with: " ") == "Checked today 10:42 AM"
+      && scanned(20, "en").replacingOccurrences(of: "\u{202F}", with: " ") == "Checked yesterday 10:42 AM"
+      && scanned(19, "en").replacingOccurrences(of: "\u{202F}", with: " ") == "Checked Dec 19, 10:42 AM", "exact header copy and localized timestamps")
 
     let states: [TargetState] = [.present, .notFound, .noAccess, .volumeUnavailable, .notChecked(.protectedFolder),
                                  .notChecked(.externalVolume), .undetermined, .failed(EIO)]
@@ -452,19 +603,42 @@ func check(fixtures: URL, temporary: URL) throws {
     }
     expect("X4", languages.flatMap(allText).allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
            "nonempty bilingual copy throughout the feature")
-    // The literal guide in §5.6 names two Windows practices the rest of the copy must avoid.
-    let literalGuideEntries: Set<String> = [
-        "Cleaning the registry: There's no registry: each app keeps its settings separately.",
-        "Limpiar el registro: No hay registro: cada app guarda sus ajustes aparte.",
-        "\"Optimize everything\": No such button really works. If something is slow, the System panel tells you what.",
-        "«Optimizar todo»: No existe un botón así que funcione. Si algo va lento, el panel Sistema te dice qué es."
-    ]
     let disallowed = ["optimiz", "limpi", "clean", "speed up", "acelera"]
     let matching = languages.flatMap(allText).filter { line in disallowed.contains { line.lowercased().contains($0) } }
-    expect("X5", Set(matching) == literalGuideEntries && matching.count == literalGuideEntries.count
+    expect("X5", matching.isEmpty
            && buttons("en") == ["Review…", "Open System Settings", "Check again", "What is this?", "Show in Finder", "Done", "Open Activity Monitor", "Open Console"]
            && buttons("es") == ["Revisar…", "Abrir Ajustes", "Volver a revisar", "¿Qué es esto?", "Mostrar en Finder", "Listo", "Abrir Monitor de Actividad", "Abrir Consola"],
-           "button labels and wording, with literal Windows guide entries")
+           "button labels and wording, including the Windows guide")
+    let support = temporary.appendingPathComponent("summary")
+    try fm.createDirectory(at: support, withIntermediateDirectories: false)
+    let store = StartupSummaryFile(directory: support.path, mountedVolumes: { [] })
+    let savedFile = support.appendingPathComponent("startup-last-scan.json")
+    let unrelated = temporary.appendingPathComponent("untouched.json")
+    let otherSummary = summary(4, 21)
+    let untouchedData = StartupRules.encodeSummary(otherSummary)
+    try untouchedData.write(to: unrelated)
+    try fm.createSymbolicLink(at: savedFile, withDestinationURL: unrelated)
+    let deniedSummaryLink = store.load() == nil
+    let replacedSummary = store.save(counts) && store.load() == counts
+    let untouchedBytes = try Data(contentsOf: unrelated)
+    try fm.removeItem(at: savedFile)
+    try Data(count: 4097).write(to: savedFile)
+    let deniedLarge = store.load() == nil
+    try fm.removeItem(at: savedFile)
+    guard mkfifo(savedFile.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+    let summaryDone = DispatchSemaphore(value: 0)
+    let fifoSummary = LockedResult<Bool>()
+    DispatchQueue.global().async {
+        fifoSummary.set(store.load() == nil)
+        summaryDone.signal()
+    }
+    let fifoFinished = summaryDone.wait(timeout: .now() + 5) == .success
+    let supportLink = temporary.appendingPathComponent("summary-link")
+    try fm.createSymbolicLink(at: supportLink, withDestinationURL: support)
+    let redirected = StartupSummaryFile(directory: supportLink.path, mountedVolumes: { [] })
+    expect("X7", deniedSummaryLink && replacedSummary && untouchedBytes == untouchedData && deniedLarge
+           && fifoFinished && fifoSummary.get() && redirected.load() == nil && !redirected.save(counts),
+           "summary rejects links, oversized files, FIFO and a redirected support directory")
     let encoded = StartupRules.encodeSummary(counts)
     let json = String(decoding: encoded, as: UTF8.self)
     let keys = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
@@ -477,6 +651,7 @@ final class FakeProbe: StartupFileProbe, StartupBootVolumeAliases {
     let results: [String: ProbeResult]
     let links: [String: String]
     var calls: [String] = []
+    var aliasLookups: [String] = []
 
     init(_ results: [String: ProbeResult] = [:], links: [String: String] = [:]) {
         self.results = results
@@ -491,7 +666,10 @@ final class FakeProbe: StartupFileProbe, StartupBootVolumeAliases {
         calls.append(path)
         return links[path]
     }
-    func isBootVolumeAlias(_ path: String) -> Bool { links[path] == "/" }
+    func isBootVolumeAlias(_ path: String) -> Bool {
+        aliasLookups.append(path)
+        return links[path] == "/"
+    }
 }
 
 struct DenyPathProbe: StartupFileProbe {
@@ -504,16 +682,31 @@ final class Signatures {
     var paths: [String] = []
 }
 
-final class LockedResult: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: StartupScanResult?
+final class RecordingProbe: StartupFileProbe, StartupBootVolumeAliases {
+    private let disk = DarwinFileProbe()
+    var calls: [String] = []
 
-    func set(_ result: StartupScanResult) {
+    func lstat(_ path: String) -> ProbeResult {
+        calls.append(path)
+        return disk.lstat(path)
+    }
+    func readlink(_ path: String) -> String? {
+        calls.append(path)
+        return disk.readlink(path)
+    }
+    func isBootVolumeAlias(_ path: String) -> Bool { disk.isBootVolumeAlias(path) }
+}
+
+final class LockedResult<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value?
+
+    func set(_ result: Value) {
         lock.lock()
         value = result
         lock.unlock()
     }
-    func get() -> StartupScanResult {
+    func get() -> Value {
         lock.lock()
         defer { lock.unlock() }
         return value!
@@ -522,8 +715,10 @@ final class LockedResult: @unchecked Sendable {
 
 func run() throws {
     let fm = FileManager.default
-    let temporary = fm.temporaryDirectory.resolvingSymlinksInPath()
-        .appendingPathComponent("cala-startup-" + UUID().uuidString)
+    guard let canonical = realpath(fm.temporaryDirectory.path, nil) else { throw POSIXError(.EIO) }
+    defer { free(canonical) }
+    let temporary = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
+        .appendingPathComponent("cala-startup-" + UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: temporary, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: temporary) }
     try check(fixtures: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true), temporary: temporary)

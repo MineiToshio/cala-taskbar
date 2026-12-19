@@ -22,11 +22,17 @@ struct StartupJob: Equatable {
     let associatedBundleIDs: [String]
 }
 
-enum UnreadableReason: Equatable { case noPermission, corrupt, notADictionary, tooLarge, notRegularFile, protectedLocation, readError(Int32) }
+enum UnreadableReason: Equatable, Error { case noPermission, corrupt, notADictionary, tooLarge, notRegularFile, protectedLocation, readError(Int32) }
 enum IncompleteReason: Equatable { case missingLabel, missingProgram, invalidProgramType }
 enum StartupDefinition: Equatable { case job(StartupJob), placeholder, incomplete(IncompleteReason), unreadable(UnreadableReason) }
 
-struct InterpreterUse: Equatable { let name: String; let path: String; let script: String?; let inline: Bool }
+struct InterpreterUse: Equatable {
+    let name: String?
+    let path: String?
+    let script: String?
+    let inline: Bool
+    let launcher: String?
+}
 
 enum NotCheckedReason: Equatable { case protectedFolder, externalVolume }
 enum TargetState: Equatable { case present, notFound, noAccess, volumeUnavailable, notChecked(NotCheckedReason), undetermined, failed(Int32) }
@@ -50,7 +56,7 @@ struct StartupItem: Identifiable, Equatable {
     var scriptTarget: TargetState?
     var signature: SignatureStatus
     var associatedApp: AssociatedApp
-    var associatedAppName: String?
+    var canReveal = false
 }
 struct StartupFolderIssue: Equatable { let folder: StartupFolder; let errno: Int32 }
 struct StartupScanResult: Equatable {
@@ -60,6 +66,48 @@ struct StartupScanResult: Equatable {
 struct StartupScanSummary: Codable, Equatable { let date: Date; let configurations: Int; let placeholders: Int; let unreadable: Int; let complete: Bool }
 struct StartupGroupModel: Equatable { let group: SignerGroup?; let items: [StartupItem] }
 struct StartupSectionModel: Equatable { let section: StartupSection; let groups: [StartupGroupModel] }
+
+enum StartupInventoryRow: Identifiable {
+    enum ID: Hashable {
+        case section(StartupSection), placeholdersNote, group(SignerGroup), item(String)
+    }
+    case section(StartupSection, count: Int)
+    case placeholdersNote
+    case group(SignerGroup, count: Int)
+    case item(StartupItem)
+
+    var id: ID {
+        switch self {
+        case .section(let section, _): return .section(section)
+        case .placeholdersNote: return .placeholdersNote
+        case .group(let group, _): return .group(group)
+        case .item(let item): return .item(item.id)
+        }
+    }
+}
+
+struct StartupInventory {
+    let result: StartupScanResult
+    let rows: [StartupInventoryRow]
+    let bundleIDs: [String]
+
+    init(_ result: StartupScanResult) {
+        self.result = result
+        rows = StartupRules.sections(result.items).flatMap { section in
+            var rows: [StartupInventoryRow] = [.section(section.section, count: section.groups.reduce(0) { $0 + $1.items.count })]
+            if section.section == .placeholders { rows.append(.placeholdersNote) }
+            for group in section.groups {
+                if let signer = group.group { rows.append(.group(signer, count: group.items.count)) }
+                rows.append(contentsOf: group.items.map(StartupInventoryRow.item))
+            }
+            return rows
+        }
+        bundleIDs = Set(result.items.compactMap { item -> String? in
+            if case .bundleID(let id) = item.associatedApp { return id }
+            return nil
+        }).sorted()
+    }
+}
 
 enum ProbeResult: Equatable { case file, directory, symlink, missing, denied(Int32), error(Int32) }
 protocol StartupFileProbe { func lstat(_ path: String) -> ProbeResult; func readlink(_ path: String) -> String? }
@@ -97,16 +145,17 @@ enum StartupRules {
         guard !plist.isEmpty else { return .placeholder }
 
         let arguments = plist["ProgramArguments"] as? [String]
+        if plist["ProgramArguments"] != nil && arguments == nil { return .incomplete(.invalidProgramType) }
+        if let bundle = plist["BundleProgram"], !(bundle is String) { return .incomplete(.invalidProgramType) }
         let program: ProgramReference
         if let value = plist["Program"] {
             guard let value = value as? String else { return .incomplete(.invalidProgramType) }
-            program = programReference(value)
-        } else if plist["ProgramArguments"] != nil && arguments == nil {
-            return .incomplete(.invalidProgramType)
+            guard usableProgramText(value) else { return .incomplete(.missingProgram) }
+            program = isAbsolute(value) ? .absolute(value) : .unusable(value)
         } else if let first = arguments?.first {
+            guard usableProgramText(first) else { return .incomplete(.missingProgram) }
             program = programReference(first)
-        } else if let value = plist["BundleProgram"] {
-            guard let value = value as? String else { return .incomplete(.invalidProgramType) }
+        } else if let value = plist["BundleProgram"] as? String, usableProgramText(value) {
             program = .bundleRelative(value)
         } else {
             return .incomplete(.missingProgram)
@@ -121,10 +170,20 @@ enum StartupRules {
     }
 
     private static func programReference(_ value: String) -> ProgramReference {
-        if value.hasPrefix("/") { return .absolute(value) }
-        if value.isEmpty || value.contains("/") { return .unusable(value) }
+        if isAbsolute(value) { return .absolute(value) }
+        if value.utf8.contains(47) { return .unusable(value) }
         return .searchPath(value)
     }
+
+    private static func usableProgramText(_ value: String) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !value.utf8.contains(0)
+    }
+
+    static func pathComponents(_ path: String) -> [String] {
+        path.utf8.split(separator: 47).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func isAbsolute(_ path: String) -> Bool { path.utf8.first == 47 }
 
     // NSNumber bridges 0/1 to Bool and integral reals to Int. The plist types still differ.
     private static func boolean(_ value: Any?) -> Bool? {
@@ -150,7 +209,14 @@ enum StartupRules {
             boolean(value).map { $0 ? [trigger] : [] }
         }
         append("RunAtLoad") { flag($0, .atLoad) }
-        append("KeepAlive", keepAliveTriggers)
+        append("KeepAlive") {
+            guard let rules = keepAliveTriggers($0) else { return nil }
+            if !result.contains(.atLoad),
+               rules.contains(.keepAlive(.restartOnFailure)) || rules.contains(.keepAlive(.restartOnSuccess)) {
+                return [.atLoad] + rules
+            }
+            return rules
+        }
         append("StartInterval") {
             guard let seconds = integer($0), seconds > 0 else { return nil }
             return [.interval(seconds: seconds)]
@@ -199,7 +265,10 @@ enum StartupRules {
             case "PathState", "OtherJobEnabled":
                 guard let conditions = value as? [String: Any],
                       conditions.values.allSatisfy({ boolean($0) != nil }) else { return nil }
-            case "NetworkState", "AfterInitialDemand":
+            case "NetworkState":
+                guard boolean(value) != nil else { return nil }
+                continue
+            case "AfterInitialDemand":
                 guard boolean(value) != nil else { return nil }
             default: return nil
             }
@@ -236,33 +305,129 @@ enum StartupRules {
     static func interpreter(program: String, arguments: [String]) -> InterpreterUse? {
         var path = program
         var args = arguments[...]
-        if (path as NSString).lastPathComponent == "env" {
-            args = args.drop(while: {
-                $0.hasPrefix("-") || $0.range(of: #"^[^=/]+="#, options: .regularExpression) != nil
-            })
-            guard let command = args.popFirst() else { return nil }
+        let launcher = pathComponents(program).last == "env" ? program : nil
+        if let launcher {
+            let unknown = InterpreterUse(name: nil, path: nil, script: nil, inline: false, launcher: launcher)
+            guard let command = envCommand(&args) else { return unknown }
             path = command
         }
-        let name = (path as NSString).lastPathComponent
-        let versionless = name.replacingOccurrences(of: #"^(python|perl|ruby|php|node|lua|tclsh)[0-9.]*$"#,
-                                                    with: "$1", options: .regularExpression)
-        guard interpreterNames.contains(versionless) else { return nil }
-        while let arg = args.popFirst() {
-            if !arg.hasPrefix("-") { return InterpreterUse(name: name, path: path, script: arg, inline: false) }
-            if ["-c", "-e", "-m", "--eval", "-E"].contains(arg) {
-                return InterpreterUse(name: name, path: path, script: nil, inline: true)
-            }
-            if name == "java", arg == "-jar" {
-                return InterpreterUse(name: name, path: path, script: args.first, inline: false)
-            }
+        guard let name = pathComponents(path).last else { return nil }
+        let runtime = name.replacingOccurrences(of: #"^(python|perl|ruby|php|node|lua|tclsh)[0-9.]*$"#,
+                                                with: "$1", options: .regularExpression)
+        guard interpreterNames.contains(runtime) else {
+            return launcher.map { InterpreterUse(name: nil, path: nil, script: nil, inline: false, launcher: $0) }
         }
-        return InterpreterUse(name: name, path: path, script: nil, inline: false)
+        let invocation = scriptInvocation(runtime, args: args)
+        // The working directory is unknown. Only disclose absolute script operands.
+        let script = invocation.script.flatMap { candidate in
+            isAbsolute(candidate) && !candidate.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+                ? candidate : nil
+        }
+        return InterpreterUse(name: name, path: path, script: script, inline: invocation.inline, launcher: launcher)
+    }
+
+    private static func envCommand(_ args: inout ArraySlice<String>) -> String? {
+        var options = true
+        while let arg = args.popFirst() {
+            if options {
+                switch arg {
+                case "--": options = false; continue
+                case "-", "-i": continue
+                case "-u", "-P":
+                    guard args.popFirst() != nil else { return nil }
+                    continue
+                default:
+                    if arg.hasPrefix("-") { return nil }
+                }
+            }
+            if arg.range(of: #"^[^=/]+="#, options: .regularExpression) != nil { options = false; continue }
+            return arg
+        }
+        return nil
+    }
+
+    private static func scriptInvocation(_ runtime: String, args: ArraySlice<String>) -> (script: String?, inline: Bool) {
+        var args = args
+        let shells = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"]
+        while let arg = args.popFirst() {
+            if arg == "-" { return (nil, false) }
+            if arg == "--", runtime != "java" { return (args.first, false) }
+            if !arg.hasPrefix("-"), !arg.hasPrefix("+"), runtime != "java" { return (arg, false) }
+
+            if shells.contains(runtime) {
+                if ["--command", "--init-command"].contains(arg) { return (nil, true) }
+                if ["--login", "--noprofile", "--norc", "--posix", "--no-config"].contains(arg) { continue }
+                if ["--rcfile", "--init-file", "-o", "+o", "-O", "+O"].contains(arg) {
+                    guard args.popFirst() != nil else { return (nil, false) }
+                    continue
+                }
+                if !arg.hasPrefix("--") {
+                    let flags = arg.dropFirst()
+                    if arg.hasPrefix("-"), flags.contains("c") { return (nil, true) }
+                    if flags.allSatisfy({ "aefhlnptuvxBCDHEPT".contains($0) }) { continue }
+                }
+                return (nil, false)
+            }
+
+            switch runtime {
+            case "python":
+                if arg.hasPrefix("-c") || arg.hasPrefix("-m") { return (nil, true) }
+                if arg == "-W" || arg == "-X" {
+                    guard args.popFirst() != nil else { return (nil, false) }
+                    continue
+                }
+                if arg.hasPrefix("-W") || arg.hasPrefix("-X") { continue }
+                if arg.dropFirst().allSatisfy({ "bBdEiIOPqRsSuvx".contains($0) }) { continue }
+            case "osascript":
+                if arg == "-e" { return (nil, true) }
+                if arg == "-l" || arg == "-s" {
+                    guard args.popFirst() != nil else { return (nil, false) }
+                    continue
+                }
+            case "perl", "ruby", "lua":
+                if arg.hasPrefix("-e") || (runtime == "perl" && arg.hasPrefix("-E")) { return (nil, true) }
+                if arg == "-I" || (runtime == "lua" && arg == "-l") {
+                    guard args.popFirst() != nil else { return (nil, false) }
+                    continue
+                }
+            case "node", "nodejs":
+                if ["-e", "--eval", "-p", "--print"].contains(arg) || arg.hasPrefix("--eval=") || arg.hasPrefix("--print=") {
+                    return (nil, true)
+                }
+                if ["-r", "--require", "--import", "--loader"].contains(arg) {
+                    guard args.popFirst() != nil else { return (nil, false) }
+                    continue
+                }
+            case "java":
+                if arg == "-jar" { return (args.first, false) }
+                if ["-cp", "-classpath", "--class-path", "-p", "--module-path"].contains(arg) {
+                    guard args.popFirst() != nil else { return (nil, false) }
+                    continue
+                }
+                if arg.hasPrefix("-D") || arg.hasPrefix("-X") { continue }
+            case "php":
+                if arg == "-r" { return (nil, true) }
+                if arg == "-f" { return (args.first, false) }
+            case "swift":
+                if arg == "-e" { return (nil, true) }
+            case "pwsh":
+                switch arg.lowercased() {
+                case "-command", "-encodedcommand", "-c": return (nil, true)
+                case "-file", "-f": return (args.first, false)
+                default: break
+                }
+            default: break
+            }
+            // An unknown option may take an operand or change how input is interpreted.
+            return (nil, false)
+        }
+        return (nil, false)
     }
 
     static func normalize(_ path: String) -> String {
-        let absolute = path.hasPrefix("/")
-        var components: [Substring] = []
-        for component in path.split(separator: "/") {
+        let absolute = isAbsolute(path)
+        var components: [String] = []
+        for component in pathComponents(path) {
             switch component {
             case ".": continue
             case "..":
@@ -296,14 +461,15 @@ enum StartupRules {
 
     private static func protection(of path: String, canonicalMounts: Set<String>, protectedHomes: [String]) -> TargetState? {
         let path = normalize(path).lowercased()
-        let parts = path.split(separator: "/")
+        let parts = pathComponents(path)
         guard let root = parts.first else { return nil }
         if root == "net" || root == "network" { return .notChecked(.externalVolume) }
-        if root == "volumes", parts.count >= 2 {
-            return canonicalMounts.contains("/volumes/\(parts[1])") ? .notChecked(.externalVolume) : .volumeUnavailable
+        if canonicalMounts.contains(where: { $0 == "/" || path == $0 || path.utf8.starts(with: ($0 + "/").utf8) }) {
+            return .notChecked(.externalVolume)
         }
+        if root == "volumes", parts.count >= 2 { return .volumeUnavailable }
 
-        func protectedSuffix(_ suffix: ArraySlice<Substring>) -> Bool {
+        func protectedSuffix(_ suffix: ArraySlice<String>) -> Bool {
             guard let top = suffix.first else { return false }
             if protectedHomeFolders.contains(String(top)) { return true }
             guard top == "library" else { return false }
@@ -314,7 +480,7 @@ enum StartupRules {
 
         if root == "users", protectedSuffix(parts.dropFirst(2)) { return .notChecked(.protectedFolder) }
         for home in protectedHomes {
-            let prefix = normalize(home).lowercased().split(separator: "/")
+            let prefix = pathComponents(normalize(home).lowercased())
             if parts.starts(with: prefix), protectedSuffix(parts.dropFirst(prefix.count)) {
                 return .notChecked(.protectedFolder)
             }
@@ -329,62 +495,74 @@ enum StartupRules {
 
     static func resolve(_ path: String, mountedVolumes: Set<String>, fs: StartupFileProbe, maxHops: Int = 16,
                         protectedHomes: [String]) -> (state: TargetState, resolved: String?) {
-        guard path.hasPrefix("/"), !path.contains("\0") else { return (.undetermined, nil) }
+        guard isAbsolute(path), !path.utf8.contains(0) else { return (.undetermined, nil) }
         let mounts = canonicalMounts(mountedVolumes)
-        var candidate = normalize(path)
-        var hops = 0
-        var visited: Set<String> = []
-
-        while visited.insert(candidate).inserted {
-            if let state = protection(of: candidate, canonicalMounts: mounts, protectedHomes: protectedHomes) {
-                if state == .volumeUnavailable,
-                   let volumes = fs as? StartupBootVolumeAliases,
-                   candidate.lowercased().hasPrefix("/volumes/") {
-                    let parts = candidate.split(separator: "/")
-                    if volumes.isBootVolumeAlias("/Volumes/\(parts[1])"), hops < maxHops {
-                        candidate = "/" + parts.dropFirst(2).joined(separator: "/")
-                        hops += 1
-                        continue
-                    }
-                }
-                return (state, nil)
-            }
-
-            let components = candidate.split(separator: "/")
-            if components.isEmpty { return (.present, "/") }
-            var prefix = ""
-            var followedLink = false
-            for (index, component) in components.enumerated() {
-                let parent = prefix
-                prefix += "/\(component)"
-                switch fs.lstat(prefix) {
-                case .file:
-                    if index < components.count - 1 { return (.notFound, nil) }
-                case .directory: break
-                case .missing: return (.notFound, nil)
-                case .denied: return (.noAccess, nil)
-                case .error(let code):
-                    return (code == EACCES || code == EPERM ? .noAccess : .failed(code), nil)
-                case .symlink:
-                    guard hops < maxHops, let link = fs.readlink(prefix), !link.isEmpty, !link.contains("\0") else {
-                        return (.undetermined, nil)
-                    }
-                    let destination = link.hasPrefix("/") ? link : parent + "/" + link
-                    // Check the link target itself even if the remaining components walk out of it.
-                    if let state = protection(of: destination, canonicalMounts: mounts, protectedHomes: protectedHomes),
-                       state != .volumeUnavailable {
-                        return (state, nil)
-                    }
-                    let suffix = components.dropFirst(index + 1).joined(separator: "/")
-                    candidate = normalize(destination + "/" + suffix)
-                    followedLink = true
-                    hops += 1
-                }
-                if followedLink { break }
-            }
-            if !followedLink { return (.present, candidate) }
+        func blocked(_ path: String) -> TargetState? {
+            protection(of: path, canonicalMounts: mounts, protectedHomes: protectedHomes)
         }
-        return (.undetermined, nil)
+        func components(_ path: String) -> [String] {
+            pathComponents(path) + (path.utf8.last == 47 ? ["."] : [])
+        }
+
+        var pending = components(path)[...]
+        var parents: [String] = []
+        var hops = 0
+        while true {
+            let remaining = "/" + (parents + pending).joined(separator: "/")
+            if let state = blocked(remaining) {
+                // Boot aliases come only from an enumeration of the local /Volumes directory.
+                let parts = Array(pending)
+                guard state == .volumeUnavailable, parents.isEmpty, parts.count >= 2,
+                      parts[0].lowercased() == "volumes", blocked("/Volumes") == nil,
+                      blocked("/Volumes/" + parts[1]) == .volumeUnavailable,
+                      let volumes = fs as? StartupBootVolumeAliases,
+                      hops < maxHops, volumes.isBootVolumeAlias("/Volumes/" + parts[1]) else {
+                    return (state, nil)
+                }
+                pending = pending.dropFirst(2)
+                hops += 1
+                continue
+            }
+
+            guard let component = pending.popFirst() else {
+                return (.present, "/" + parents.joined(separator: "/"))
+            }
+            if component == "." { continue }
+            if component == ".." {
+                _ = parents.popLast()
+                continue
+            }
+            let prefix = "/" + (parents + [component]).joined(separator: "/")
+            if let state = blocked(prefix) {
+                guard state == .volumeUnavailable else { return (state, nil) }
+                // A lexical ".." may have hidden this volume during the preflight above.
+                guard parents.count == 1, parents[0].lowercased() == "volumes",
+                      blocked("/Volumes") == nil, let volumes = fs as? StartupBootVolumeAliases,
+                      hops < maxHops, volumes.isBootVolumeAlias("/Volumes/" + component) else {
+                    return (.volumeUnavailable, nil)
+                }
+                parents.removeAll()
+                hops += 1
+                continue
+            }
+            switch fs.lstat(prefix) {
+            case .file:
+                return pending.isEmpty ? (.present, prefix) : (.notFound, nil)
+            case .directory: parents.append(component)
+            case .missing: return (.notFound, nil)
+            case .denied: return (.noAccess, nil)
+            case .error(let code): return (code == EACCES || code == EPERM ? .noAccess : .failed(code), nil)
+            case .symlink:
+                guard hops < maxHops, let link = fs.readlink(prefix), !link.isEmpty, !link.utf8.contains(0) else {
+                    return (.undetermined, nil)
+                }
+                if isAbsolute(link) { parents.removeAll() }
+                let target = "/" + (parents + components(link)).joined(separator: "/")
+                if let state = blocked(target), state != .volumeUnavailable { return (state, nil) }
+                pending = (components(link) + pending)[...]
+                hops += 1
+            }
+        }
     }
 
     static func resolveProgram(_ ref: ProgramReference, mountedVolumes: Set<String>,
@@ -398,7 +576,7 @@ enum StartupRules {
         case .absolute(let path):
             return resolve(path, mountedVolumes: mountedVolumes, fs: fs, protectedHomes: protectedHomes)
         case .searchPath(let name):
-            guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return (.undetermined, nil) }
+            guard !name.isEmpty, !name.utf8.contains(47), name != ".", name != ".." else { return (.undetermined, nil) }
             for folder in defaultSearchPath {
                 let result = resolve(folder + "/" + name, mountedVolumes: mountedVolumes, fs: fs, protectedHomes: protectedHomes)
                 if result.state != .notFound { return result }
@@ -409,8 +587,8 @@ enum StartupRules {
     }
 
     static func associatedApp(programPath: String?, bundleIDs: [String]) -> AssociatedApp {
-        if let path = programPath, path.hasPrefix("/") {
-            let parts = normalize(path).split(separator: "/")
+        if let path = programPath, isAbsolute(path) {
+            let parts = pathComponents(path)
             if let index = parts.firstIndex(where: { $0.lowercased().hasSuffix(".app") }) {
                 return .enclosingBundle(path: "/" + parts[...index].joined(separator: "/"), name: String(parts[index]))
             }
@@ -706,15 +884,18 @@ enum StartupText {
         return ((item.plistPath as NSString).lastPathComponent as NSString).deletingPathExtension
     }
 
-    static func cardTitle(_ item: StartupItem, lang: String? = appLanguage) -> String {
+    static func cardTitle(_ item: StartupItem, appNames: [String: String] = [:], lang: String? = appLanguage) -> String {
         let label = label(of: item)
-        guard let name = appName(item) else { return label }
+        guard let name = appName(item, appNames: appNames) else { return label }
         return label + localized(" · likely app: \(name)", " · app asociada (probable): \(name)", lang)
     }
 
-    private static func appName(_ item: StartupItem) -> String? {
-        if case .enclosingBundle(_, let name) = item.associatedApp { return name }
-        return item.associatedAppName
+    private static func appName(_ item: StartupItem, appNames: [String: String]) -> String? {
+        switch item.associatedApp {
+        case .enclosingBundle(_, let name): return name
+        case .bundleID(let id): return appNames[id]
+        case .none: return nil
+        }
     }
 
     static func scope(_ domain: StartupDomain, lang: String? = appLanguage) -> String {
@@ -805,11 +986,14 @@ enum StartupText {
             parts.append(localized("in \(english[month - 1])", "en \(spanish[month - 1])", lang))
         }
         if let day = entry.day {
-            parts.append(localized("on day \(day) of each month", "el día \(day) de cada mes", lang))
+            parts.append(entry.month == nil
+                ? localized("on day \(day) of each month", "el día \(day) de cada mes", lang)
+                : localized("on day \(day)", "el día \(day)", lang))
         }
         if let weekday = entry.weekday, (0...7).contains(weekday) {
             let english = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"]
             let spanish = ["domingos", "lunes", "martes", "miércoles", "jueves", "viernes", "sábados"]
+            if entry.day != nil { parts.append(localized("or", "o", lang)) }
             parts.append(localized("on \(english[weekday % 7])", "los \(spanish[weekday % 7])", lang))
         }
         switch (entry.hour, entry.minute) {
@@ -858,18 +1042,38 @@ enum StartupText {
         case .adHoc: return localized("Ad hoc signature (no developer identity)", "Firma ad hoc (sin identidad de desarrollador)", lang)
         case .unsigned: return localized("Not signed", "Sin firma", lang)
         case .invalid:
-            return localized("Invalid signature: the file doesn't match its signature", "Firma no válida: el archivo no coincide con su firma", lang)
+            return localized("The signature could not be validated", "No se pudo validar la firma", lang)
         case .notChecked, .failed: return localized("Couldn't check the signature", "No se pudo comprobar la firma", lang)
         }
     }
 
     static func interpreter(_ use: InterpreterUse, lang: String? = appLanguage) -> String {
-        if use.inline {
-            return localized("Runs commands with \(use.path). Apple's signature on the interpreter doesn't say who wrote them.",
-                             "Ejecuta órdenes con \(use.path). La firma de Apple del intérprete no dice quién las escribió.", lang)
+        guard let path = use.path else {
+            return localized("Launcher: \(use.launcher ?? "env"). The command was not identified.",
+                             "Lanzador: \(use.launcher ?? "env"). No se identificó el comando.", lang)
         }
-        return localized("Runs a script with \(use.path). Apple's signature on the interpreter doesn't say who wrote the script.",
-                         "Ejecuta un script con \(use.path). La firma de Apple del intérprete no dice quién escribió el script.", lang)
+        let description: String
+        if use.inline {
+            description = localized("Runs commands with \(path).", "Ejecuta órdenes con \(path).", lang)
+        } else if use.script != nil {
+            description = localized("Runs a script with \(path).", "Ejecuta un script con \(path).", lang)
+        } else {
+            description = localized("Interpreter: \(path).", "Intérprete: \(path).", lang)
+        }
+        if let launcher = use.launcher {
+            return localized("Launcher: \(launcher).", "Lanzador: \(launcher).", lang) + " " + description
+        }
+        return description
+    }
+
+    static func finderUnavailable(lang: String? = appLanguage) -> String {
+        localized("Finder can only select a verified local file.",
+                  "Finder solo puede seleccionar un archivo local comprobado.", lang)
+    }
+
+    static func cardAction(_ action: String, item: StartupItem, lang: String? = appLanguage) -> String {
+        let file = StartupRules.pathComponents(item.plistPath).last ?? item.plistPath
+        return "\(action) · \(label(of: item)) · \(folder(item.domain, lang: lang)) · \(file)"
     }
 
     static func script(_ path: String, state: TargetState, lang: String? = appLanguage) -> String {
@@ -912,10 +1116,13 @@ enum StartupText {
     }
 
     static func done(lang: String? = appLanguage) -> String { localized("Done", "Listo", lang) }
-    static func signatureLabel(lang: String? = appLanguage) -> String { localized("Signature", "Firma", lang) }
+    static func signatureLabel(forLauncher: Bool = false, lang: String? = appLanguage) -> String {
+        if forLauncher { return localized("Launcher signature", "Firma del lanzador", lang) }
+        return localized("Signature", "Firma", lang)
+    }
     static func associatedAppLabel(lang: String? = appLanguage) -> String { localized("Associated app", "App asociada", lang) }
-    static func associatedApp(_ item: StartupItem, lang: String? = appLanguage) -> String {
-        guard let name = appName(item) else { return localized("Not identified", "Sin identificar", lang) }
+    static func associatedApp(_ item: StartupItem, appNames: [String: String] = [:], lang: String? = appLanguage) -> String {
+        guard let name = appName(item, appNames: appNames) else { return localized("Not identified", "Sin identificar", lang) }
         return localized("\(name) (likely)", "\(name) (probable)", lang)
     }
     static func whenLabel(lang: String? = appLanguage) -> String { localized("When", "Cuándo", lang) }
@@ -963,16 +1170,16 @@ enum StartupText {
         [
             localized("Defragmenting: The internal disk is an SSD and macOS runs TRIM on its own.",
                       "Desfragmentar: El disco interno es SSD y macOS hace TRIM solo.", lang),
-            localized("Cleaning the registry: There's no registry: each app keeps its settings separately.",
-                      "Limpiar el registro: No hay registro: cada app guarda sus ajustes aparte.", lang),
+            localized("Windows registry: Each Mac app keeps its settings separately.",
+                      "Registro de Windows: Cada app del Mac guarda sus ajustes aparte.", lang),
             localized("Freeing RAM: Look at memory pressure: when it's green, there's enough memory.",
                       "Liberar RAM: Mira la presión: en verde, la memoria alcanza.", lang),
             localized("Removing Apple apps: The essential ones are protected. Review the optional ones one by one.",
                       "Quitar apps de Apple: Las esenciales están protegidas. Las opcionales que se pueden quitar, revísalas una a una.", lang),
             localized("Resetting SMC/NVRAM: On Apple silicon the SMC resets itself; a restart is enough.",
                       "Resetear SMC/NVRAM: En Apple silicon el SMC se restablece solo; basta con reiniciar.", lang),
-            localized("\"Optimize everything\": No such button really works. If something is slow, the System panel tells you what.",
-                      "«Optimizar todo»: No existe un botón así que funcione. Si algo va lento, el panel Sistema te dice qué es.", lang)
+            localized("When the Mac feels slow, check the System panel to see what is using resources.",
+                      "Si el Mac va lento, el panel Sistema muestra qué usa los recursos.", lang)
         ]
     }
 
