@@ -57,6 +57,7 @@ compile() {
     done
     # Config in the current build includes weather settings. The pinned baseline predates them.
     if [[ -f "$source_dir/WeatherCore.swift" ]]; then sources+=("$source_dir/WeatherCore.swift"); fi
+    if [[ -f "$source_dir/UsageClaudeRenewal.swift" ]]; then sources+=("$source_dir/UsageClaudeRenewal.swift"); fi
 
     cat "$source_dir/UsageQuotaHistory.swift" Checks/UsageBacktest/HistoryHook.swift.inc > "$prepared/UsageQuotaHistory.swift"
     # The legacy renderer consults the process clock preferences directly. Its temporary copy
