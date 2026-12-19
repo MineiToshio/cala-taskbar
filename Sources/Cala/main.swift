@@ -306,6 +306,22 @@ if CommandLine.arguments.contains("--snapshot-docker") {
     exit(1)
     #endif
 }
+if CommandLine.arguments.contains("--snapshot-startup") {
+    #if DEBUG
+    let options = CommandLine.arguments.drop(while: { $0 != "--snapshot-startup" }).dropFirst()
+    let language = options.dropFirst().first ?? "en"
+    guard let directory = options.first, language == "en" || language == "es" else {
+        fputs("Usage: Cala --snapshot-startup <directory> [en|es]\n", stderr)
+        exit(1)
+    }
+    // The fixture is independent of the live instance and exits before the application lifecycle.
+    MainActor.assumeIsolated { StartupFixtures.run(dir: directory, language: language) }
+    #else
+    fputs(tx("--snapshot-startup is only available in Debug builds.\n",
+             "--snapshot-startup solo está disponible en compilaciones Debug.\n"), stderr)
+    exit(1)
+    #endif
+}
 // Keep the raw descriptor open until kernel process teardown.
 guard CalaSessionLock.acquireForCurrentLogin() != nil else { exit(0) }
 let app = NSApplication.shared

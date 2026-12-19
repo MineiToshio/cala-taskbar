@@ -383,7 +383,7 @@ The check executables live outside the SwiftPM app target: each `scripts/check-*
 
 `Tests/CalaTests/` is the SwiftPM test target (`swift test`): cleanup engine, sources, presentation, history, bundles, deletion and recovery paths, and the Music parsers. `scripts/prototypes/drag-tap/` is a standalone prototype (with its own `README.md` and `build.sh`) of the drag tap that settled which event mask needs no extra permission.
 
-Three launch flags render fixtures to PNG through an offscreen `NSHostingView` and exit without starting modules or the app lifecycle: `--snapshot <dir>` (all builds; every Settings page and detail, off-module variants, the full Settings window at both sizes, the welcome steps, the Zones editor, the layout strip and the update window and indicator), `--snapshot-docker <dir> [en|es]` (Debug builds only; the Docker pane states) and `--render-system <dir>` (Debug builds only; the system panel fixtures). `--settings` is different: it only opens Settings at launch.
+Four launch flags render fixtures to PNG through an offscreen `NSHostingView` and exit without starting modules or the app lifecycle: `--snapshot <dir>` (all builds; every Settings page and detail, off-module variants, the full Settings window at both sizes, the welcome steps, the Zones editor, the layout strip and the update window and indicator), `--snapshot-docker <dir> [en|es]` (Debug builds only; the Docker pane states), `--snapshot-startup <dir> [en|es]` (Debug builds only; What starts on your Mac and its System panel row, captured before the session lock) and `--render-system <dir>` (Debug builds only; the system panel fixtures). `--settings` is different: it only opens Settings at launch.
 
 ## Scripts
 

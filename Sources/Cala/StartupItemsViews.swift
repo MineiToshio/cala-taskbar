@@ -63,15 +63,27 @@ struct StartupRow: View {
 }
 
 struct StartupWindowView: View {
-    @ObservedObject var store: StartupItemsStore
+    enum Tab { case inventory, guide }
+
+    @ObservedObject private var store: StartupItemsStore
+    @State private var tab: Tab
     @State private var selectedItem: StartupItem?
+    private let scrollAnchor: UnitPoint?
+
+    init(store: StartupItemsStore, tab: Tab = .inventory, scrollAnchor: UnitPoint? = nil) {
+        self.store = store
+        _tab = State(initialValue: tab)
+        self.scrollAnchor = scrollAnchor
+    }
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             inventory
                 .tabItem { Text(StartupText.inventoryTab()) }
+                .tag(Tab.inventory)
             WindowsGuideView(store: store)
                 .tabItem { Text(StartupText.guideTab()) }
+                .tag(Tab.guide)
         }
         .padding(16)
         .sheet(item: $selectedItem) { item in
@@ -104,6 +116,7 @@ struct StartupWindowView: View {
                 .padding(.horizontal, 2)
                 .padding(.vertical, 4)
             }
+            .defaultScrollAnchor(scrollAnchor)
             Text(StartupText.footerNote())
                 .font(.footnote)
                 .foregroundStyle(.secondary)

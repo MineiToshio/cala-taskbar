@@ -27,6 +27,13 @@ final class StartupItemsStore: ObservableObject {
 
     private init() {}
 
+    #if DEBUG
+    init(fixture result: StartupScanResult?, scanning: Bool = false, appNames: [String: String] = [:]) {
+        publishedInventory = result.map { PublishedInventory(inventory: StartupInventory($0), appNames: appNames) }
+        self.scanning = scanning
+    }
+    #endif
+
     private nonisolated static var summaryFile: StartupSummaryFile {
         StartupSummaryFile(directory: NSHomeDirectory() + "/Library/Application Support/Cala")
     }

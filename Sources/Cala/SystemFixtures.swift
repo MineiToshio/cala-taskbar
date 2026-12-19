@@ -49,7 +49,8 @@ enum SystemFixtures {
     private static let notes = app("Notes", 1, pid: 105, memory: 0.35)
 
     private static func model(_ snapshot: LoadSnapshot, tab: Int? = nil,
-                              maintenance: (text: String, strong: Bool, more: Int)? = nil) -> SystemPanelModel {
+                              maintenance: (text: String, strong: Bool, more: Int)? = nil,
+                              loadIcons: Bool = true) -> SystemPanelModel {
         let cpu = snapshot.cpuNow
         let memory = Double(snapshot.memoryUsed) / Double(snapshot.memoryTotal) * 100
         let history = (0..<60).map { i -> Double in
@@ -67,9 +68,11 @@ enum SystemFixtures {
             "Slack": "/Applications/Slack.app/Contents/Resources/electron.icns"
         ]
         var icons: [String: NSImage] = [:]
-        for load in snapshot.displayedInventory?.loads ?? [] {
-            if let path = resources[load.key] {
-                icons[load.key] = NSImage(contentsOfFile: path)
+        if loadIcons {
+            for load in snapshot.displayedInventory?.loads ?? [] {
+                if let path = resources[load.key] {
+                    icons[load.key] = NSImage(contentsOfFile: path)
+                }
             }
         }
         // A background history that ends on the total the Energía tab shows.
@@ -87,6 +90,16 @@ enum SystemFixtures {
                                 energyHistory: energyHistory, maintenance: maintenance, startupRow: startupRow,
                                 startupAccessibility: StartupText.rowAccessibility(summary: startup, now: reviewDate),
                                 tab: tab ?? SystemPanelModel.initialTab(snapshot), icons: icons)
+    }
+
+    static func startupPanel(summary: StartupScanSummary) -> some View {
+        let sample = snapshot(cpu: 21, smoothed: 22, loads: [safari, mail, chrome, preview, terminalApp, calendar, notes])
+        var panel = model(sample, loadIcons: false)
+        panel.startupRow = StartupText.row(summary: summary, now: summary.date)
+        panel.startupAccessibility = StartupText.rowAccessibility(summary: summary, now: summary.date)
+        return SystemPanelView(model: panel, onTab: { _ in }, onAction: { _ in }, openRestart: {}, openDetails: {})
+            .padding(18).frame(width: CGFloat(SystemPanelLayout.width))
+            .flyoutControls().themedPanel(theme: .named("system"))
     }
 
     static let all: [(name: String, model: SystemPanelModel)] = {
