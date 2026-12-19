@@ -478,7 +478,144 @@ let vanishedDuringRequest = UsageService.fetchClaude(
         return claudeReads == 1 ? fakeClaudeCredential : nil
     }, transport: { url, _ in (Data(), fakeClaudeResponse(url, status: 401)) })
 expect("An API 401 followed by a missing Claude credential reports a sign-out",
-       vanishedDuringRequest.missingClaudeCredential && !vanishedDuringRequest.expired && claudeReads == 2)
+       vanishedDuringRequest.missingClaudeCredential && !vanishedDuringRequest.expired && claudeReads == 2
+       && vanishedDuringRequest.claudeAccessLostAt != nil)
+do {
+    let clock = Date()
+    let payload = try JSONSerialization.data(withJSONObject: [
+        "five_hour": ["utilization": 25, "resets_at": clock.addingTimeInterval(3600).timeIntervalSince1970]])
+    for scenario in ["anonymous", "same", "missing", "other-account", "other-org", "expired"] {
+        let home = claudeFixture.appendingPathComponent(scenario)
+        let folder = home.appendingPathComponent(".claude")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let directory = UsageWatcher.resolvedPath(folder.path)
+        let file = home.appendingPathComponent(".claude.json")
+        let user = UUID(), org = UUID()
+        func writeAccount(_ account: UUID, _ organization: UUID) throws {
+            try JSONSerialization.data(withJSONObject: ["oauthAccount": [
+                "accountUuid": account.uuidString, "organizationUuid": organization.uuidString]]
+            ).write(to: file)
+            // Same size and timestamp, so a cached read would miss the switch.
+            try FileManager.default.setAttributes([.modificationDate: clock], ofItemAtPath: file.path)
+        }
+        let anonymous = scenario == "anonymous", expired = scenario == "expired"
+        if !anonymous { try writeAccount(user, org) }
+        let path = home.appendingPathComponent("history")
+        let history = UsageQuotaHistory(directory: path)
+        let initial = UsageService.claudeAccount(directory: directory, home: home)
+        let original = history.login(provider: .claude, directory: directory, account: initial, signedIn: true, now: clock)!
+        var replacement = UsageService.Credential(token: UUID().uuidString, plan: "max", expiresAt: expired ? 1 : nil)
+        var requests = [String](), reads = 0
+        let fetch = UsageService.fetchClaude(directory: directory, services: [], cancel: claudeFixtureRun,
+            credentialReader: {
+                reads += 1
+                if !anonymous && reads == 1 { return fakeClaudeCredential }
+                if scenario == "missing" { try FileManager.default.removeItem(at: file) }
+                if scenario == "other-account" { try writeAccount(UUID(), org) }
+                if scenario == "other-org" { try writeAccount(user, UUID()) }
+                return replacement
+            }, transport: { url, _ in
+                requests.append(URL(string: url)!.path)
+                let reject = !anonymous && requests.count == 1
+                return (payload, fakeClaudeResponse(url, status: reject ? 401 : 200))
+            }, now: { clock })
+        expect("Claude only requests usage (\(scenario))",
+               requests == Array(repeating: "/api/oauth/usage", count: anonymous || expired ? 1 : 2))
+        if !anonymous {
+            expect("Claude retains the 401 boundary through retry or skip (\(scenario))",
+                   fetch.claudeAccessLostAt == clock && fetch.claudeCredentialReplacedAfter401)
+            _ = history.login(provider: .claude, directory: directory, account: nil, signedIn: false, now: clock)
+        }
+        var result = fetch
+        if expired {
+            expect("An expired replacement pauses capture until usage succeeds", fetch.expired && fetch.reading == nil
+                   && history.login(provider: .claude, directory: directory, account: initial, signedIn: true,
+                                    now: clock, allowResume: false) == nil)
+            replacement.expiresAt = nil
+            result = UsageService.fetchClaude(directory: directory, services: [], cancel: claudeFixtureRun,
+                credentialReader: { replacement }, transport: { url, _ in (payload, fakeClaudeResponse(url, status: 200)) })
+        }
+        let current = UsageService.claudeAccount(directory: directory, home: home, forceRead: true)
+        let login = history.login(provider: .claude, directory: directory, account: current, signedIn: true,
+                                  now: Date(), allowResume: result.reading != nil)
+        let different = scenario == "other-account" || scenario == "other-org"
+        expect("Only a known different identity changes the Claude profile (\(scenario))",
+               login != nil && (login?.profile != original.profile) == different
+               && (current == nil) == (anonymous || scenario == "missing"))
+        if let login, let reading = result.reading {
+            let observations = UsageQuotaCapture.observations(reading, provider: .claude, profile: login.profile,
+                timeZoneID: "UTC", source: .api, attribution: .live, now: Date())
+            history.ingest(observations, now: Date())
+        }
+        let captured = history.snapshot().series
+        expect("Successful Claude usage is captured immediately (\(scenario))",
+               result.status == 200 && captured.count == 1 && captured.first?.profile == login?.profile)
+    }
+}
+do {
+    let full = CodexResetAccount(QuotaAccount(account: "workspace", subject: "person"))
+    let partial = CodexResetAccount(QuotaAccount(account: "workspace", subject: nil))
+    var response = UsageService.FetchResult(reading: api, status: 200, codexUsageAccountID: full.id)
+    response.discardForeignCodexUsage(requestedFor: full, activeAccount: partial)
+    response.discardForeignCodexUsage(requestedFor: partial, activeAccount: nil)
+    expect("Incomplete local Codex metadata does not contradict a successful RPC", response.reading != nil)
+    response.discardForeignCodexUsage(requestedFor: full, activeAccount: CodexResetAccount(
+        QuotaAccount(account: "workspace", subject: "other")))
+    expect("Positive evidence of a different Codex subject still rejects stale usage", response.reading == nil)
+}
+// A local rollout after a 401 must wait for usable usage belonging to the active profile.
+do {
+    let clock = Date()
+    let account = QuotaAccount(account: "workspace", subject: "person")
+    let limits = ["primary": ["usedPercent": 25, "windowDurationMins": 300]]
+    func rpc(_ reply: [String: Any]) throws -> UsageService.FetchResult {
+        let data = try JSONSerialization.data(withJSONObject: reply)
+        return UsageService.fetchCodexRPC(readsResets: true, clock: { clock }) { _ in
+            UsageProcess.Result(data: data, status: 0, timedOut: false)
+        }
+    }
+    let rejected = try rpc(["error": ["message": "401 Unauthorized"]])
+    let cases: [(String, [String: Any], String?, Bool)] = [
+        ("empty", [:], account.account, false),
+        ("unrecognized", ["primary": ["usedPercent": 25]], account.account, false),
+        ("foreign", limits, "other-workspace", false),
+        ("foreign-no-local-metadata", limits, "other-workspace", false),
+        ("foreign-during-rewrite", limits, "other-workspace", false),
+        ("same", limits, account.account, true),
+        ("empty-id", limits, "", true),
+        ("unknown", limits, nil, true)
+    ]
+    for (name, windows, id, shouldResume) in cases {
+        let path = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("codex-401-" + name)
+        let history = UsageQuotaHistory(directory: path)
+        let first = history.login(provider: .codex, directory: path.path, account: account, signedIn: true, now: clock)!
+        _ = history.login(provider: .codex, directory: path.path, account: nil, signedIn: !rejected.expired, now: clock)
+        var payload: [String: Any] = ["rateLimits": windows]
+        payload["accountId"] = id
+        var response = try rpc(["result": payload])
+        if name == "empty" || name == "unrecognized" {
+            expect("Codex creates no reading for \(name) data", response.reading == nil && response.error != nil)
+        }
+        let local = name == "foreign-no-local-metadata" || name == "foreign-during-rewrite" ? nil : account
+        let requested = name == "foreign-during-rewrite" ? CodexResetAccount(QuotaAccount(account: "other-workspace", subject: nil)) : nil
+        let success = response.validateCodexUsage(requestedFor: requested, activeAccount: local.map(CodexResetAccount.init),
+                                                 history: history, directory: path.path)
+        let resumed = history.login(provider: .codex, directory: path.path, account: local, signedIn: true,
+                                    now: clock, allowResume: success)
+        expect("Only compatible Codex usage resumes the rejected profile (\(name))",
+               rejected.expired && success == shouldResume && (response.reading != nil) == shouldResume
+               && resumed?.profile == (shouldResume ? first.profile : nil))
+        if let login = history.login(provider: .codex, directory: path.path, account: account,
+                                     signedIn: true, now: clock, allowResume: false) {
+            let series = QuotaSeries(provider: .codex, profile: login.profile, plan: "plus",
+                meter: QuotaMeter(scope: .shared, durationSeconds: 18_000), timeZoneID: "UTC")
+            history.ingest([QuotaObservation(series: series, date: clock, used: 25,
+                reset: clock.addingTimeInterval(3600), source: .rollout)], now: clock)
+        }
+        expect("Codex persists local series only after valid recovery (\(name))",
+               history.flush() && UsageQuotaHistory(directory: path).snapshot().series.count == (shouldResume ? 1 : 0))
+    }
+}
 let failedClaudeAPI = UsageService.fetchClaude(
     directory: claudeFixture.path, services: [], cancel: claudeFixtureRun, credentialReader: { fakeClaudeCredential },
     transport: { url, _ in (Data(fakeClaudeCredential.token.utf8), fakeClaudeResponse(url, status: 503)) })

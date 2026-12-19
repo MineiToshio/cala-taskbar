@@ -776,8 +776,57 @@ do {
     check(two.login(provider: .codex, directory: "/private/home/one", account: account, signedIn: true, now: date(2))?.profile == login.profile,
           "same salt and profile across restart")
     _ = two.login(provider: .codex, directory: "/private/home/one", account: nil, signedIn: false, now: date(3))
-    let relogin = two.login(provider: .codex, directory: "/private/home/one", account: account, signedIn: true, now: date(4))
-    check(relogin?.profile != login.profile && relogin?.switchedAt == date(3), "observed sign-out rotates the login generation")
+    check(two.flush(), "persist the suspended login")
+    let suspended = store("account")
+    check(suspended.login(provider: .codex, directory: "/private/home/one", account: nil, signedIn: true, now: date(4))?.profile == login.profile,
+          "successful usage resumes the known profile even without metadata")
+    let partial = QuotaAccount(account: account.account, subject: nil)
+    let partialLogin = suspended.login(provider: .codex, directory: "/private/home/one", account: partial, signedIn: true, now: date(4))
+    check(partialLogin?.profile == login.profile && partialLogin?.switchedAt == nil,
+          "the same Codex account without a subject does not rotate")
+    let relogin = suspended.login(provider: .codex, directory: "/private/home/one", account: account, signedIn: true, now: date(5))
+    check(relogin?.profile == login.profile && relogin?.switchedAt == nil, "resuming Codex preserves its profile")
+}
+
+// 1.5.57 stored only the combined account/subject digest. A partial login cannot contradict it.
+do {
+    let name = "codex-legacy-account"
+    let directory = "/fixture/codex-legacy"
+    let full = QuotaAccount(account: "workspace", subject: "person")
+    let partial = UsageJSON.codexAccount(["tokens": ["account_id": full.account]])!
+    let history = store(name)
+    let first = history.login(provider: .codex, directory: directory, account: full, signedIn: true, now: t)!
+    check(history.flush(), "persist a Codex profile before simulating upgrade")
+    let file = root.appendingPathComponent(name + "/manifest.json")
+    var header = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+    var logins = header["logins"] as! [String: [String: Any]]
+    logins[first.directory]?["accountKey"] = nil
+    logins[first.directory]?["subjectKnown"] = nil
+    header["logins"] = logins
+    header["profileOwners"] = nil
+    try JSONSerialization.data(withJSONObject: header).write(to: file)
+    let meter = QuotaSeries(provider: .codex, profile: first.profile, plan: "plus", meter: weekly, timeZoneID: utc)
+    for i in 1...3 {
+        let upgraded = store(name)
+        let time = date(Double(i) * 60)
+        let active = upgraded.login(provider: .codex, directory: directory, account: partial, signedIn: true, now: time)
+        check(active?.profile == first.profile && active?.switchedAt == nil, "1.5.57 Codex profile accepts a missing subject after restart")
+        if active != nil { upgraded.ingest([observation(time, Double(i), meter)], now: now) }
+        check(upgraded.flush() && buckets(upgraded, meter).count == i, "partial Codex metadata still captures usage")
+    }
+    let secondWorkspace = store(name)
+    let changed = secondWorkspace.login(provider: .codex, directory: directory,
+                                        account: QuotaAccount(account: "other-workspace", subject: nil),
+                                        signedIn: true, now: date(185))
+    check(changed != nil && changed?.profile != first.profile,
+          "after upgrade a different known account isolates even if both subjects are missing")
+    secondWorkspace.cancelScheduledFlush()
+    let reopened = store(name)
+    check(reopened.login(provider: .codex, directory: directory, account: full, signedIn: true, now: date(190))?.profile == first.profile,
+          "restoring the subject retains the original combined identity")
+    let other = QuotaAccount(account: full.account, subject: "other-person")
+    let switched = reopened.login(provider: .codex, directory: directory, account: other, signedIn: true, now: date(200))
+    check(switched != nil && switched?.profile != first.profile, "a different known Codex subject isolates the profile")
 }
 
 do {
@@ -849,8 +898,7 @@ do {
         guard let reading else { fatalError("Missing reading") }
         let rotate = UsageQuotaCapture.contradicts(previous: history.liveAnchors(for: key), with: [reading])
         if rotate { rotations += 1 }
-        profiles.insert(history.login(provider: .claude, directory: directory, account: nil, signedIn: true,
-                                      now: date(Double(step) * 15), rotate: rotate)!.profile)
+        profiles.insert(login.profile)
         history.ingest([reading], now: now)
         _ = history.liveAnchors(for: key)  // waits for the ingest
     }
@@ -860,7 +908,7 @@ do {
           "the wobbling readings stay one cycle and keep their debit")
     let earlier = observation(date(200), 12, series, reset: reset.addingTimeInterval(-12 * 3_600))
     check(UsageQuotaCapture.contradicts(previous: history.liveAnchors(for: key), with: [earlier]),
-          "a reset hours earlier still rotates an unidentified login")
+          "a reset hours earlier is a discontinuity for an unidentified login")
 }
 
 // A login stored without its account (stale metadata) keeps its profile and history when the account becomes known.
@@ -888,17 +936,334 @@ do {
                                signedIn: true, now: date(40))
     check(other?.profile != unidentified.profile && other?.adopted == false && other?.switchedAt == date(40),
           "another account after adoption is a new login")
-    let fresh = store("adopt-rotate")
-    let first = fresh.login(provider: .claude, directory: directory, account: nil, signedIn: true, now: t)!
-    let kept = fresh.login(provider: .claude, directory: directory, account: account, signedIn: true, now: date(1))!
-    let rotated = fresh.login(provider: .claude, directory: directory, account: account, signedIn: true, now: date(2), rotate: true)!
-    check(kept.profile == first.profile && rotated.profile != first.profile && !rotated.adopted,
-          "a contradiction after adoption still rotates to a new profile")
     let signedOut = store("adopt-signout")
     let before = signedOut.login(provider: .claude, directory: directory, account: nil, signedIn: true, now: t)!
     _ = signedOut.login(provider: .claude, directory: directory, account: nil, signedIn: false, now: date(1))
     let after = signedOut.login(provider: .claude, directory: directory, account: account, signedIn: true, now: date(2))!
-    check(after.profile != before.profile && !after.adopted, "an account after a sign-out is not adopted")
+    check(after.profile == before.profile && after.adopted, "first identification preserves the profile after a suspension")
+}
+
+do {
+    let history = store("claude-outage")
+    let directory = "/fixture/claude-outage"
+    let account = QuotaAccount(account: "fixture-account", subject: "fixture-org")
+    let login = history.login(provider: .claude, directory: directory, account: account, signedIn: true, now: t)!
+    let series = QuotaSeries(provider: .claude, profile: login.profile, plan: "max", meter: weekly, timeZoneID: utc)
+    let first = (-11...0).map { offset in
+        let day = now.addingTimeInterval(Double(offset) * 86_400)
+        return observation(day.addingTimeInterval(-7200), 10, series, reset: day.addingTimeInterval(3600))
+    }
+    let anchor = now.addingTimeInterval(3600)
+    let start = first.last!.date
+    let before = (1...5).map {
+        observation(start.addingTimeInterval(Double($0) * 600), Double(10 + $0), series, reset: anchor)
+    }
+    let current = observation(now.addingTimeInterval(-1), 22, series, reset: anchor)
+    let after = (0...5).map {
+        observation(now.addingTimeInterval(Double($0) * 600 - 3600), Double(16 + $0), series, reset: anchor)
+    } + [current]
+    let forecast = UsageForecast()
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: utc)!
+    history.ingest(first + before, now: now)
+    let preOutage = forecast.forecast(snapshot: history.snapshot(), current: before.last!, calendar: calendar,
+                                       now: before.last!.date.addingTimeInterval(1))
+    let outage = now.addingTimeInterval(-3900)
+    for attempt in 0..<3 {
+        check(history.login(provider: .claude, directory: directory, account: nil, signedIn: false,
+                            now: outage.addingTimeInterval(Double(attempt))) == nil, "outage suspends capture")
+    }
+    let partial = QuotaAccount(account: account.account, subject: nil)
+    check(history.login(provider: .claude, directory: directory, account: partial, signedIn: true, now: outage) == login,
+          "missing organization metadata preserves a known profile")
+    _ = history.login(provider: .claude, directory: directory, account: nil, signedIn: false, now: outage)
+    let returned = history.login(provider: .claude, directory: directory, account: nil, signedIn: true, now: after[0].date)
+    history.ingest(after, now: now)
+    let postOutage = forecast.forecast(snapshot: history.snapshot(), current: current, calendar: calendar, now: now)
+    check(returned == login && preOutage.learningDays == 12 && postOutage.learningDays == 12,
+          "renewal preserves the profile and twelve learning days")
+    let rows = buckets(history, series)
+    check(rows.first(where: { $0.latest?.date == current.date })?.cycle.segmentStart == after[0].date,
+          "first renewed sample opens a new segment even inside the same quota reset")
+    check(history.snapshot().series == [series], "repeated outages consume no series")
+    _ = history.login(provider: .claude, directory: directory, account: nil, signedIn: false, now: now)
+    let other = history.login(provider: .claude, directory: directory,
+                              account: QuotaAccount(account: account.account, subject: "different-org"),
+                              signedIn: true, now: now.addingTimeInterval(1))!
+    check(other.profile != returned?.profile && other.switchedAt == now.addingTimeInterval(1),
+          "a verified organization change after an outage gets an isolated profile")
+}
+
+do {
+    let directory = "/fixture/legacy-claude"
+    let account = QuotaAccount(account: "fixture-account", subject: "fixture-org")
+    let sharedWeek = weekly
+    let scopedWeek = QuotaMeter(scope: .modelName("fable"), durationSeconds: 604_800)
+    let first = UsageJSON.date("2026-12-16T08:00:00Z")!
+    let fixedRun = first.addingTimeInterval(5 * 86_400)
+    let anchor = first.addingTimeInterval(6 * 86_400)
+    let fm = FileManager.default
+    let markerName = "first-run-1.5.58.json"
+    let backupName = "backup-pre-1.5.58"
+    let fixture = root.appendingPathComponent("legacy-claude-split")
+    let file = fixture.appendingPathComponent("manifest.json")
+    let marker = fixture.appendingPathComponent(markerName)
+    func open(_ path: URL, at time: Date = fixedRun, report: @escaping (String) -> Void = { _ in }) -> UsageQuotaHistory {
+        UsageQuotaHistory(directory: path, clock: { time }, report: report)
+    }
+    func readHeader(_ path: URL) throws -> [String: Any] {
+        try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [String: Any]
+    }
+    func writeHeader(_ header: [String: Any], _ path: URL) throws {
+        try JSONSerialization.data(withJSONObject: header).write(to: path, options: .atomic)
+    }
+    try fm.createDirectory(at: fixture, withIntermediateDirectories: true)
+    try JSONEncoder().encode(t).write(to: marker)
+    var oldSeries: [QuotaSeries] = []
+    var login: QuotaLogin?
+    for index in 0..<5 {
+        let history = open(fixture)
+        let start = first.addingTimeInterval(Double(index) * 86_400)
+        let activeLogin = history.login(provider: .claude, directory: directory, account: account, signedIn: true, now: start)!
+        login = activeLogin
+        let meters = index == 0 ? [session] : [session, sharedWeek, scopedWeek]
+        for meter in meters {
+            let series = QuotaSeries(provider: .claude, profile: activeLogin.profile, plan: "max", meter: meter, timeZoneID: utc)
+            oldSeries.append(series)
+            let reset = meter == session ? start.addingTimeInterval(10_800) : anchor
+            history.ingest([observation(start, Double(index * 10), series, reset: reset),
+                            observation(start.addingTimeInterval(900), Double(index * 10 + 3), series, reset: reset)],
+                           now: fixedRun)
+        }
+        if index == 0 {
+            for plan in ["lite", "plus", "pro"] {
+                let series = QuotaSeries(provider: .codex, profile: profile, plan: plan, meter: weekly, timeZoneID: utc)
+                history.ingest([observation(start, 12, series, reset: anchor)], now: fixedRun)
+            }
+        }
+        if index < 4 {
+            let cut = start.addingTimeInterval(960)
+            _ = history.login(provider: .claude, directory: directory, account: nil, signedIn: false, now: cut)
+            check(history.flush(), "persist the retired legacy samples")
+            var header = try readHeader(file)
+            var logins = header["logins"] as! [String: [String: Any]]
+            logins[activeLogin.directory]?["generation"] = UUID().uuidString
+            logins[activeLogin.directory]?["switchedAt"] = cut.timeIntervalSinceReferenceDate
+            header["logins"] = logins
+            try writeHeader(header, file)
+        } else {
+            check(history.flush(), "persist the five-profile V1 fixture at capacity")
+        }
+        history.cancelScheduledFlush()
+    }
+    var header = try readHeader(file)
+    header["profileOwners"] = nil
+    try writeHeader(header, file)
+    try fm.removeItem(at: marker)
+    let originalBytes = try Data(contentsOf: file)
+    let original = open(fixture)
+    let baseline = original.snapshot()
+    check(baseline.series.count == 16, "legacy fixture starts at capacity without injecting an identifier")
+    check(original.login(provider: .claude, directory: directory, account: nil, signedIn: true, now: fixedRun) != nil
+          && original.snapshot().series == baseline.series, "legacy chains wait for current verified metadata")
+    original.cancelScheduledFlush()
+    func duplicate(_ name: String) throws -> URL {
+        let path = root.appendingPathComponent(name)
+        try fm.copyItem(at: fixture, to: path)
+        return path
+    }
+    func verifyWithoutMerging(_ path: URL, at time: Date = fixedRun) {
+        let history = open(path, at: time)
+        _ = history.login(provider: .claude, directory: directory, account: account, signedIn: true, now: time)
+        check(history.snapshot().series == baseline.series
+              && !fm.fileExists(atPath: path.appendingPathComponent(backupName).path), "ineligible chains remain isolated")
+    }
+    let different = try duplicate("legacy-claude-different-identity")
+    var conflict = header
+    let profiles = oldSeries.reduce(into: [QuotaProfileID]()) { profiles, series in
+        if profiles.last != series.profile { profiles.append(series.profile) }
+    }
+    let activeRecord = (header["logins"] as! [String: [String: Any]])[login!.directory]!
+    let activeIdentity = activeRecord["identity"] as! String
+    conflict["profileOwners"] = Dictionary(uniqueKeysWithValues: profiles.enumerated().map { index, profile in
+        let identity = index.isMultiple(of: 2) ? activeIdentity : "fixture-different-identity"
+        return (profile.rawValue, ["provider": "claude", "directory": login!.directory, "identity": identity])
+    })
+    try writeHeader(conflict, different.appendingPathComponent("manifest.json"))
+    verifyWithoutMerging(different)
+
+    let sticky = try duplicate("legacy-claude-current-conflict")
+    let stickyFile = sticky.appendingPathComponent("manifest.json")
+    var contradictory = header
+    contradictory["profileOwners"] = [login!.profile.rawValue: [
+        "provider": "claude", "directory": login!.directory, "identity": "conflicting-owner"]]
+    try writeHeader(contradictory, stickyFile)
+    for _ in 0..<2 {
+        let history = open(sticky)
+        _ = history.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+        check(history.flush() && history.snapshot().series == baseline.series, "owner conflict survives save and restart")
+        let persisted = try readHeader(stickyFile)["profileOwners"] as? [String: [String: Any]]
+        check(persisted?[login!.profile.rawValue]?["identity"] as? String == "conflicting-owner",
+              "a login never overwrites contradictory owner evidence")
+    }
+
+    // A valid weekly interval from the second profile reaches into the third, without another sample.
+    for gap in [true, false] {
+        let path = try duplicate(gap ? "legacy-gap-overlap" : "legacy-coverage-overlap")
+        let weekSeries = oldSeries.first { $0.profile == profiles[1] && $0.meter == weekly }!
+        let seriesID = try JSONDecoder().decode([Int: QuotaSeries].self, from:
+            JSONSerialization.data(withJSONObject: header["series"]!)).first { $0.value == weekSeries }!.key
+        var files = header["files"] as! [String: [String: Any]]
+        let start = first.addingTimeInterval(86_400)
+        let next = start.addingTimeInterval(86_400)
+        let week = String(Int((start.timeIntervalSince1970 + 3 * 86_400) / 604_800))
+        let shardURL = path.appendingPathComponent(files[week]!["name"] as! String)
+        var disk = try readHeader(shardURL)
+        var rows = disk["rows"] as! [[Any]]
+        let cycle = rows.first { $0[0] as? Int == seriesID }![1] as! Int
+        if gap {
+            var gaps = disk["gaps"] as! [[String: Any]]
+            gaps.append(["series": seriesID, "cycle": cycle, "start": start.timeIntervalSinceReferenceDate,
+                         "end": next.timeIntervalSinceReferenceDate + 30, "debit": 1, "source": QuotaSource.api.rawValue,
+                         "attribution": QuotaAttribution.live.rawValue, "localized": false,
+                         "canLocalizeToHour": false, "imported": false])
+            disk["gaps"] = gaps
+        } else {
+            rows.append([seriesID, cycle, next.timeIntervalSince1970, 0, 0, 60, 0, false])
+            disk["rows"] = rows
+        }
+        try writeHeader(disk, shardURL)
+        files[week]?["bytes"] = try Data(contentsOf: shardURL).count
+        var modified = header
+        modified["files"] = files
+        try writeHeader(modified, path.appendingPathComponent("manifest.json"))
+        var messages: [String] = []
+        let history = open(path, report: { messages.append($0) })
+        _ = history.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+        check(messages.isEmpty && history.snapshot().series == baseline.series,
+              gap ? "a gap crossing the cut blocks recovery" : "coverage without a sample crossing the cut blocks recovery")
+    }
+
+    let overlap = try duplicate("legacy-claude-overlap")
+    let overlapping = open(overlap)
+    let earlySession = oldSeries[0]
+    let lateSample = first.addingTimeInterval(86_400 + 60)
+    overlapping.ingest([observation(lateSample, 10, earlySession, reset: lateSample.addingTimeInterval(3600))], now: fixedRun)
+    check(overlapping.flush(), "persist an overlapping profile")
+    verifyWithoutMerging(overlap)
+
+    let later = try duplicate("legacy-claude-after-first-fixed-run")
+    let earlierFirstRun = first.addingTimeInterval(3600)
+    try JSONEncoder().encode(earlierFirstRun).write(to: later.appendingPathComponent(markerName))
+    verifyWithoutMerging(later, at: fixedRun.addingTimeInterval(3600))
+    let persistedFirstRun = try JSONDecoder().decode(Date.self, from: Data(contentsOf: later.appendingPathComponent(markerName)))
+    check(persistedFirstRun == earlierFirstRun, "restarts do not extend the bug window")
+
+    let corrupted = try duplicate("legacy-claude-unreadable-manifest")
+    let shardName = (header["files"] as! [String: [String: Any]]).values.first!["name"] as! String
+    let shard = corrupted.appendingPathComponent(shardName)
+    let originalShard = try Data(contentsOf: shard)
+    let corruptHeader = corrupted.appendingPathComponent("manifest.json")
+    let truncated = Data("{truncated".utf8)
+    try truncated.write(to: corruptHeader)
+    var reports: [String] = []
+    let unreadable = open(corrupted, report: { reports.append($0) })
+    check(unreadable.snapshot().series.isEmpty, "a truncated manifest loads no history")
+    unreadable.ingest([observation(first, 12, codex, reset: anchor)], now: fixedRun)
+    check(unreadable.snapshot().series.isEmpty && !unreadable.flush() && !unreadable.flush() && reports.count == 1,
+          "blocked storage logs once, stays empty and refuses every save")
+    let keptHeader = try Data(contentsOf: corruptHeader)
+    let keptShard = try Data(contentsOf: shard)
+    check(keptHeader == truncated && keptShard == originalShard, "unreadable manifest and referenced shard are preserved")
+
+    let repaired = try duplicate("legacy-claude-repaired")
+    let repairedFile = repaired.appendingPathComponent("manifest.json")
+    let repairedMarker = repaired.appendingPathComponent(markerName)
+    try fm.removeItem(at: repairedMarker)
+    try truncated.write(to: repairedFile)
+    _ = open(repaired, at: earlierFirstRun).snapshot()
+    let recorded = try? JSONDecoder().decode(Date.self, from: Data(contentsOf: repairedMarker))
+    try originalBytes.write(to: repairedFile)
+    let restored = open(repaired)
+    _ = restored.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+    check(recorded == earlierFirstRun && restored.snapshot().series == baseline.series,
+          "an unreadable first launch closes the migration window even after repair")
+
+    let invalid = try duplicate("legacy-invalid-backup")
+    let invalidBackup = invalid.appendingPathComponent(backupName)
+    try fm.copyItem(at: fixture, to: invalidBackup)
+    let damagedFile = invalidBackup.appendingPathComponent(shardName)
+    let damaged = Data(repeating: 0x21, count: originalShard.count)
+    try damaged.write(to: damagedFile)
+    var warnings: [String] = []
+    let blocked = open(invalid, report: { warnings.append($0) })
+    for _ in 0..<2 {
+        _ = blocked.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+    }
+    let preserved = try Data(contentsOf: damagedFile)
+    check(blocked.snapshot().series == baseline.series && warnings.count == 1 && preserved == damaged,
+          "a same-size corrupt backup shard blocks migration and logs only once")
+
+    let incomplete = try duplicate("legacy-empty-backup-index")
+    let folder = incomplete.appendingPathComponent(backupName)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    let incompleteFile = folder.appendingPathComponent("manifest.json")
+    var missingShards = header
+    missingShards["files"] = [String: Any]()
+    try writeHeader(missingShards, incompleteFile)
+    let incompleteBytes = try Data(contentsOf: incompleteFile)
+    var notices: [String] = []
+    let unsafe = open(incomplete, report: { notices.append($0) })
+    for _ in 0..<2 {
+        _ = unsafe.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+    }
+    let untouched = try Data(contentsOf: incompleteFile)
+    check(unsafe.snapshot().series == baseline.series && notices.count == 1 && incompleteBytes == untouched
+          && !fm.fileExists(atPath: folder.appendingPathComponent(shardName).path),
+          "a valid same-salt backup manifest omitting current shards blocks migration without replacement")
+
+    let complete = try duplicate("legacy-complete-backup")
+    try fm.copyItem(at: fixture, to: complete.appendingPathComponent(backupName))
+    let reusable = open(complete)
+    _ = reusable.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+    check(reusable.snapshot().series.count == 6, "a complete pre-existing backup permits recovery")
+
+    let collision = try duplicate("legacy-claude-occupied-backup")
+    let occupied = collision.appendingPathComponent(backupName)
+    try fm.createDirectory(at: occupied, withIntermediateDirectories: false)
+    try Data("keep".utf8).write(to: occupied.appendingPathComponent("sentinel"))
+    let occupiedStore = open(collision)
+    _ = occupiedStore.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+    check(occupiedStore.snapshot().series == baseline.series && fm.fileExists(atPath: occupied.appendingPathComponent("sentinel").path),
+          "an existing incomplete backup is neither overwritten nor used")
+
+    let recovered = open(fixture)
+    check(recovered.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun) == login,
+          "the verified current profile remains active")
+    let snapshot = recovered.snapshot()
+    let range = first..<fixedRun.addingTimeInterval(1)
+    let activeSession = oldSeries.first { $0.profile == login!.profile && $0.meter == session }!
+    let rows = snapshot.buckets(for: activeSession, in: range)
+    check(snapshot.series.count == 6 && snapshot.series.filter { $0.provider == .codex } == baseline.series.filter { $0.provider == .codex },
+          "migration frees ten series and preserves the Codex meters")
+    check(Set(rows.map(\.cycle)).count == 5 && rows.reduce(0) { $0 + $1.deltaHundredths } == 1500
+          && rows.reduce(0) { $0 + $1.quietSeconds } == 0, "migration preserves the old tails and every coverage cut")
+    let backup = fixture.appendingPathComponent(backupName)
+    let backedUpHeader = try Data(contentsOf: backup.appendingPathComponent("manifest.json"))
+    check(backedUpHeader == originalBytes, "back up the original manifest before migration")
+    for entry in (header["files"] as! [String: [String: Any]]).values {
+        let name = entry["name"] as! String
+        let original = try Data(contentsOf: fixture.appendingPathComponent(name))
+        let saved = try Data(contentsOf: backup.appendingPathComponent(name))
+        check(saved == original, "copy every referenced shard before transforming it")
+    }
+    check(recovered.flush(), "persist the migration")
+    let reloaded = open(fixture)
+    _ = reloaded.login(provider: .claude, directory: directory, account: account, signedIn: true, now: fixedRun)
+    let replay = reloaded.snapshot()
+    let untouchedBackup = try Data(contentsOf: backup.appendingPathComponent("manifest.json"))
+    check(replay.series == snapshot.series && replay.buckets(for: activeSession, in: range) == rows
+          && !reloaded.hasScheduledFlush && untouchedBackup == originalBytes, "repeat login and load are idempotent")
 }
 
 do {

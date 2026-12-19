@@ -777,7 +777,6 @@ final class UsageService: ObservableObject {
         guard changed || updateLogin else { return }
         if changed { states[1].error = nil }
         knownCodexCredential = credential
-        if let credential, credential != rejectedCodexCredential { rejectedCodexCredential = nil }
         states[1].didDetectSession = states[1].enabled
         states[1].signedIn = credential != nil
         states[1].detection = Self.connectionMessage(for: .codex, connected: credential != nil && credential != rejectedCodexCredential)
@@ -797,29 +796,19 @@ final class UsageService: ObservableObject {
         guard let credential else { markClaudeSignedOut(); return }
         let stamp = credential.stamp
         let signedInAgain = !states[0].signedIn && (states[0].didDetectSession || !updateLogin)
-        let previousAccount = quotaAccounts[.claude]?.components
-        let replacedToken = knownClaudeStamp.map { $0.fingerprint != stamp.fingerprint } ?? false
+        let replacedToken = knownClaudeStamp.map { $0 != stamp } ?? false
         knownClaudeStamp = stamp
         if blockedClaudeStamp != stamp { blockedClaudeStamp = nil }
         states[0].setClaudeCredentialPresent(true, plan: credential.plan)
-        if updateLogin || signedInAgain || replacedToken || quotaLogins[.claude] == nil {
-            updateQuotaLogin(.claude, signedIn: true)
-        }
-        if let cache = pendingClaudeCache {
-            pendingClaudeCache = nil
-            if cache.directories[states[0].id] == claudeDir {
-                cache.restoreClaudeReading(into: &states[0], login: quotaLogins[.claude], now: lastCredentialCheck)
-            }
+        if updateLogin || signedInAgain || replacedToken || quotaLogins[.claude] == nil
+            || Self.claudeTokenExpired(stamp.expiresAt, at: lastCredentialCheck) {
+            updateQuotaLogin(.claude, signedIn: true, refreshAccount: replacedToken || signedInAgain)
         }
         if replacedToken {
-            // A rotation during our HTTP request must not discard the response for the new stamp.
-            // The completion also checks its stamp against the latest detection.
-            if previousAccount == nil || previousAccount != quotaAccounts[.claude]?.components {
-                generations[.claude, default: 0] += 1
-                clearResetState(.claude)
-                states[0].clearReading()
-                saveCache()
-            }
+            // The completion checks the stamp, so a request already using the new one can still finish.
+            clearResetState(.claude)
+            states[0].clearReading()
+            saveCache()
             states[0].error = nil
         }
         if claudeLocalSince == .distantPast || signedInAgain || replacedToken {
@@ -836,7 +825,7 @@ final class UsageService: ObservableObject {
         }
     }
 
-    private func markClaudeSignedOut() {
+    private func markClaudeSignedOut(at cut: Date? = nil) {
         lastCredentialCheck = Date()
         let hadSession = states[0].signedIn
         let hadReading = states[0].reading != nil
@@ -850,7 +839,9 @@ final class UsageService: ObservableObject {
         blockedClaudeStamp = nil
         lastAttempt[.claude] = nil
         states[0].setClaudeCredentialPresent(false)
-        if hadSession || quotaLogins[.claude] != nil { updateQuotaLogin(.claude, signedIn: false) }
+        if states[0].enabled || quotaLogins[.claude] != nil {
+            updateQuotaLogin(.claude, signedIn: false, at: cut ?? lastCredentialCheck)
+        }
         if hadReading { saveCache() }
     }
 
@@ -1035,6 +1026,8 @@ final class UsageService: ObservableObject {
         var credentialStamp: CredentialStamp?
         var missingClaudeCredential = false
         var rejectedClaudeCredential = false
+        var claudeAccessLostAt: Date?
+        var claudeCredentialReplacedAfter401 = false
         var skipped = false
         var resets: UsageResetInventory?
         var codexResets = CodexResetRead()
@@ -1057,11 +1050,29 @@ final class UsageService: ObservableObject {
             return true
         }
 
-        mutating func discardForeignCodexUsage(requestedFor: CodexResetAccount?, activeAccount: CodexResetAccount?) {
+        mutating func discardForeignCodexUsage(requestedFor: CodexResetAccount?, activeAccount: CodexResetAccount?,
+                                               profileConflict: Bool = false) {
+            // Missing local claims during an auth.json rewrite do not contradict a usage response.
+            func differ(_ a: String?, _ b: String?) -> Bool {
+                guard let a, let b else { return false }
+                return a != b
+            }
             guard reading != nil,
-                  requestedFor != activeAccount || codexUsageAccountID.map({ $0 != activeAccount?.id }) == true else { return }
+                  profileConflict || differ(requestedFor?.id, activeAccount?.id) || differ(requestedFor?.subject, activeAccount?.subject)
+                  || differ(requestedFor?.user, activeAccount?.user)
+                  || differ(codexUsageAccountID, activeAccount?.id ?? requestedFor?.id) else { return }
             reading = nil
             error = tx("Codex account did not match", "La cuenta de Codex no coincidía")
+        }
+
+        // A 401 clears the in-memory account. If auth.json lacks an account at completion,
+        // login will retain the stored profile, so check its account before resuming capture.
+        mutating func validateCodexUsage(requestedFor: CodexResetAccount?, activeAccount: CodexResetAccount?,
+                                        history: UsageQuotaHistory, directory: String) -> Bool {
+            guard status == 200, !expired, reading?.windows.isEmpty == false else { return false }
+            let conflict = activeAccount == nil && history.codexAccountDiffers(codexUsageAccountID, directory: directory)
+            discardForeignCodexUsage(requestedFor: requestedFor, activeAccount: activeAccount, profileConflict: conflict)
+            return reading != nil
         }
     }
     private static func logFetchSkip(_ provider: UsageProvider?, reason: String) {
@@ -1178,6 +1189,14 @@ final class UsageService: ObservableObject {
                     }
                 }
                 guard currentGeneration == (self.generations[p] ?? 0) else { self.publish(); self.fetch(p, force: false); return }
+                if p == .codex, codexCredentialAtStart != self.knownCodexCredential {
+                    if readsResets { self.states[i].resets.loading = false }
+                    self.publish()
+                    return
+                }
+                let codexLogin = p == .codex && result.reading != nil ? self.currentCodexLogin() : nil
+                let usageSucceeded: Bool
+                let stampChanged = p == .claude && result.credentialStamp != nil && result.credentialStamp != claudeStampAtStart
                 if p == .claude {
                     let replacedWhileFetching = self.knownClaudeStamp != claudeStampAtStart
                         && self.knownClaudeStamp != result.credentialStamp
@@ -1190,30 +1209,42 @@ final class UsageService: ObservableObject {
                         }
                         return
                     }
+                    // Process the cut before every exit, including missing/expired replacement credentials.
+                    let cut = result.claudeAccessLostAt ?? (result.expired ? Date() : nil)
                     if result.missingClaudeCredential {
-                        self.markClaudeSignedOut()
+                        self.markClaudeSignedOut(at: cut)
                         self.publish()
                         return
                     }
-                    if result.reading != nil { self.knownClaudeStamp = result.credentialStamp }
+                    if let cut { self.updateQuotaLogin(p, signedIn: false, at: cut) }
+                    if let stamp = result.credentialStamp { self.knownClaudeStamp = stamp }
+                    if result.reading != nil { self.blockedClaudeStamp = nil }
                     if result.rejectedClaudeCredential { self.blockedClaudeStamp = result.credentialStamp }
                     if result.retainClaudeReading(in: &self.states[i]) {
                         if readsResets { self.states[i].resets.loading = false }
                         self.publish()
                         return
                     }
+                    usageSucceeded = result.reading != nil
+                } else {
+                    usageSucceeded = result.validateCodexUsage(requestedFor: requestedCodexAccount,
+                        activeAccount: codexLogin?.account.map(CodexResetAccount.init), history: self.quotaHistory,
+                        directory: UsageWatcher.resolvedPath(home))
+                    if result.expired { self.rejectedCodexCredential = codexCredentialAtStart }
+                    else if usageSucceeded { self.rejectedCodexCredential = nil }
                 }
                 if let detectedCodexRPC { self.codexResetRPC = detectedCodexRPC }
-                if result.reading != nil || readsResets { self.updateQuotaLogin(p, signedIn: self.states[i].signedIn) }
+                if result.reading != nil || result.expired || readsResets || stampChanged {
+                    self.updateQuotaLogin(p, signedIn: self.states[i].signedIn && !result.expired,
+                                          usageSucceeded: usageSucceeded, refreshAccount: stampChanged, codexLogin: codexLogin)
+                }
                 if result.recordRateLimit(in: &self.states[i], failures: &self.failures[p, default: 0], at: Date()) {
                     self.saveCache()
                 }
                 let activeCodexAccount = self.quotaAccounts[.codex].map(CodexResetAccount.init)
                 if p == .codex {
-                    result.discardForeignCodexUsage(requestedFor: requestedCodexAccount, activeAccount: activeCodexAccount)
                     if self.states[i].available, codexCredentialAtStart == self.knownCodexCredential,
                        result.expired || result.reading != nil {
-                        self.rejectedCodexCredential = result.expired ? codexCredentialAtStart : nil
                         self.states[i].detection = Self.connectionMessage(for: .codex, connected: !result.expired)
                     }
                 }
@@ -1233,7 +1264,7 @@ final class UsageService: ObservableObject {
                     }
                 }
                 // A reset-only request can renew too. Keep its fresh usage instead of discarding it.
-                let refreshedClaude = p == .claude && result.reading != nil && result.credentialStamp != claudeStampAtStart
+                let refreshedClaude = stampChanged && result.reading != nil
                 if (!readsUsage && !refreshedClaude) || result.skipped {
                     if readsUsage { self.lastAttempt[p] = nil }
                     self.publish()
@@ -1245,7 +1276,9 @@ final class UsageService: ObservableObject {
                 } else {
                     self.states[i].error = result.error
                 }
-                self.recordOutcome(result, provider: p, captureQuota: login?.profile == self.quotaLogins[p]?.profile
+                let currentLogin = self.quotaLogins[p]
+                self.recordOutcome(result, provider: p, captureQuota: currentLogin != nil
+                                   && (refreshedClaude || login == nil || login?.profile == currentLogin?.profile)
                                    && epoch == self.quotaEpoch && !self.asleep)
                 if p == .codex {
                     let cooldown = UsagePaceProjection.wholeSeconds(self.states[i].cooldownUntil?.timeIntervalSinceNow ?? 0) ?? 0
@@ -1363,11 +1396,19 @@ final class UsageService: ObservableObject {
                             renew: () -> Credential?? = { nil }, resolveResetVersion: () -> String? = { nil },
                             now: () -> Date = Date.init, report: (String) -> Void = log) -> FetchResult {
         let started = Date()
+        var accessLostAt: Date?
+        var credentialReplacedAfter401 = false
+        func marked(_ result: FetchResult) -> FetchResult {
+            var result = result
+            result.claudeAccessLostAt = accessLostAt
+            result.claudeCredentialReplacedAfter401 = credentialReplacedAfter401
+            return result
+        }
         func finish(_ result: FetchResult, outcome: String) -> FetchResult {
             credentialLock?.diagnostics.clearSkip(for: .fetch)
             let milliseconds = UsagePaceProjection.wholeSeconds(Date().timeIntervalSince(started) * 1000) ?? 0
             report("usage: claude fetch status=\(result.status) duration=\(milliseconds)ms outcome=\(outcome)")
-            return result
+            return marked(result)
         }
         func skip(_ reason: String, result: FetchResult = FetchResult(skipped: true)) -> FetchResult {
             if let credentialLock {
@@ -1375,7 +1416,7 @@ final class UsageService: ObservableObject {
             } else {
                 report("usage: claude fetch skipped=\(reason)")
             }
-            return result
+            return marked(result)
         }
         let read = credentialReader ?? { try readClaudeCredential(directory: directory, services: services, cancel: cancel) }
         func readCoordinated() -> Credential?? {
@@ -1386,6 +1427,7 @@ final class UsageService: ObservableObject {
         let missing = FetchResult(status: 401, missingClaudeCredential: true)
         guard !cancel.isCancelled else { return skip("cancelled") }
         guard var credential = readCoordinated() else { return skip("credential-read-deferred") }
+        if claudeTokenExpired(credential?.expiresAt, at: now()) { accessLostAt = now() }
         if credential?.needsRenewal(at: now()) == true, let updated = renew() { credential = updated }
         var resetVersion: String?
         for attempt in 0...1 {
@@ -1414,9 +1456,18 @@ final class UsageService: ObservableObject {
             let (data, response) = send(address, headers)
             let status = response?.statusCode ?? 0
             if status == 401 && attempt == 0 {
-                guard let reread = readCoordinated() else { return skip("credential-reread-deferred-after-401") }
+                accessLostAt = accessLostAt ?? now()
+                guard let reread = readCoordinated() else {
+                    return skip("credential-reread-deferred-after-401",
+                                result: FetchResult(status: 401, expired: true, credentialStamp: stamp,
+                                                    rejectedClaudeCredential: true))
+                }
                 guard let reread else { return skip("credential-missing-after-401", result: missing) }
-                if reread.stamp != stamp { credential = reread; continue }
+                if reread.stamp != stamp {
+                    credentialReplacedAfter401 = true
+                    credential = reread
+                    continue
+                }
                 return finish(FetchResult(status: status, expired: true, credentialStamp: stamp, rejectedClaudeCredential: true),
                               outcome: "unauthorized")
             }
@@ -1455,7 +1506,7 @@ final class UsageService: ObservableObject {
         guard status == 200, let obj = UsageJSON.object(data), var limits = obj["rate_limit"] as? [String: Any] else { return FetchResult(status: status, error: tx("n/a — usage unavailable", "n/d: uso no disponible"), expired: status == 401) }
         limits["plan_type"] = obj["plan_type"]
         let reading = UsageJSON.codex(limits, at: Date(), format: "http")
-        return FetchResult(reading: reading, status: status,
+        return FetchResult(reading: reading.windows.isEmpty ? nil : reading, status: status,
                            error: reading.windows.isEmpty ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil,
                            codexUsageAccountID: headers["ChatGPT-Account-Id"])
     }
@@ -1476,9 +1527,11 @@ final class UsageService: ObservableObject {
         let payload = obj["result"] as? [String: Any]
         let reading = (payload?["rateLimits"] as? [String: Any]).map { UsageJSON.codex($0, at: now, format: "rpc") }
         let resetRead = payload.map { CodexResetRead.rpc($0, includeCredits: readsResets, at: now) }
-        return FetchResult(reading: reading, status: 200,
-                           error: reading?.windows.isEmpty != false ? tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos") : nil,
-                           codexResets: resetRead ?? CodexResetRead(), codexUsageAccountID: resetRead?.rpcAccountID)
+        let recognized = reading?.windows.isEmpty == false
+        let accountID = resetRead?.rpcAccountID.flatMap { $0.isEmpty ? nil : $0 }
+        return FetchResult(reading: recognized ? reading : nil, status: 200,
+                           error: recognized ? nil : tx("n/a — unrecognized usage data", "n/d: datos de uso no reconocidos"),
+                           codexResets: resetRead ?? CodexResetRead(), codexUsageAccountID: accountID)
     }
 
     static func codexCredentialFingerprint(home: String) -> String? {
@@ -1677,8 +1730,8 @@ final class UsageService: ObservableObject {
     /// the standard `~/.claude` also has `~/.claude.json`. Older Claude Code versions leave a stale nested file without
     /// the account, so of the files that name a valid account the most recently modified wins. `~/.claude.json` keeps
     /// every project's history and grows well past a megabyte, and this runs on every status-line event, so each file
-    /// is parsed again only when its size or modification date changes.
-    static func claudeAccount(directory: String, home: URL) -> QuotaAccount? {
+    /// is cached between events. Credential changes and successful usage fetches bypass this cache.
+    static func claudeAccount(directory: String, home: URL, forceRead: Bool = false) -> QuotaAccount? {
         let standard = UsageWatcher.resolvedPath(home.appendingPathComponent(".claude").path)
         var files = [URL(fileURLWithPath: directory).appendingPathComponent(".claude.json")]
         if directory == standard { files.append(home.appendingPathComponent(".claude.json")) }
@@ -1686,17 +1739,17 @@ final class UsageService: ObservableObject {
         for file in files {
             guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
                   let size = values.fileSize, let modified = values.contentModificationDate,
-                  let account = claudeAccount(in: file, size: size, modified: modified),
+                  let account = claudeAccount(in: file, size: size, modified: modified, forceRead: forceRead),
                   modified > (newest?.modified ?? .distantPast) else { continue }
             newest = (modified, account)
         }
         return newest?.account
     }
 
-    private static func claudeAccount(in file: URL, size: Int, modified: Date) -> QuotaAccount? {
+    private static func claudeAccount(in file: URL, size: Int, modified: Date, forceRead: Bool) -> QuotaAccount? {
         claudeAccountLock.lock()
         defer { claudeAccountLock.unlock() }
-        if let cached = claudeAccountFiles[file.path], cached.size == size, cached.modified == modified { return cached.account }
+        if !forceRead, let cached = claudeAccountFiles[file.path], cached.size == size, cached.modified == modified { return cached.account }
         var account: QuotaAccount?
         if size > claudeAccountLimit {
             if claudeAccountOversized.insert(file.path).inserted { log("usage: a .claude.json is over 16 MiB; its account is not read") }
@@ -1717,9 +1770,17 @@ final class UsageService: ObservableObject {
 
     private static func codexAccount(_ auth: [String: Any]?) -> QuotaAccount? { UsageJSON.codexAccount(auth) }
 
-    private func updateQuotaLogin(_ provider: UsageProvider, signedIn: Bool, rotate: Bool = false) {
+    private func currentCodexLogin() -> (account: QuotaAccount?, signedOut: Bool) {
+        let auth = readJSON(URL(fileURLWithPath: UsageWatcher.resolvedPath(codexHome)).appendingPathComponent("auth.json"))
+        let signedOut = auth != nil && (auth?["tokens"] == nil || auth?["tokens"] is NSNull)
+            && (auth?["OPENAI_API_KEY"] == nil || auth?["OPENAI_API_KEY"] is NSNull)
+        return (Self.codexAccount(auth), signedOut)
+    }
+
+    private func updateQuotaLogin(_ provider: UsageProvider, signedIn: Bool, at now: Date = Date(),
+                                  usageSucceeded: Bool = false, refreshAccount: Bool = false,
+                                  codexLogin: (account: QuotaAccount?, signedOut: Bool)? = nil) {
         let state = states[index(provider)]
-        let now = Date()
         let previous = quotaLogins[provider]
         let previousCreator = quotaAccounts[provider]?.creatorUser
         guard state.enabled else {
@@ -1732,39 +1793,54 @@ final class UsageService: ObservableObject {
             quotaAccounts[provider] = nil
             quotaContext[provider] = nil
             quotaLocalSince[provider] = now
-            quotaContext[provider] = nil
             if provider == .codex { cancelBackfill() }
             return
         }
         let directory = UsageWatcher.resolvedPath(provider == .codex ? codexHome : claudeDir)
         var signedIn = signedIn
+        if provider == .claude {
+            signedIn = signedIn && knownClaudeStamp != nil && blockedClaudeStamp != knownClaudeStamp
+                && !Self.claudeTokenExpired(knownClaudeStamp?.expiresAt, at: now)
+        } else if let rejectedCodexCredential, rejectedCodexCredential == knownCodexCredential {
+            signedIn = false
+        }
         var account: QuotaAccount?
         if signedIn && provider == .codex {
-            let auth = readJSON(URL(fileURLWithPath: directory).appendingPathComponent("auth.json"))
-            account = Self.codexAccount(auth)
-            if let auth, (auth["tokens"] == nil || auth["tokens"] is NSNull), auth["OPENAI_API_KEY"] == nil || auth["OPENAI_API_KEY"] is NSNull {
-                signedIn = false
-            }
+            // Use the same auth snapshot that validated the RPC, even during a credential rewrite.
+            let local = codexLogin ?? currentCodexLogin()
+            account = local.account
+            signedIn = !local.signedOut
         } else if signedIn {
-            account = Self.claudeAccount(directory: directory, home: FileManager.default.homeDirectoryForCurrentUser)
+            account = Self.claudeAccount(directory: directory, home: FileManager.default.homeDirectoryForCurrentUser,
+                                         forceRead: refreshAccount || usageSucceeded)
         }
-        let login = quotaHistory.login(provider: provider, directory: directory, account: account, signedIn: signedIn, now: now, rotate: rotate)
+        let login = quotaHistory.login(provider: provider, directory: directory, account: account, signedIn: signedIn, now: now,
+                                       allowResume: usageSucceeded)
         quotaLogins[provider] = login
         quotaAccounts[provider] = account
-        if provider == .codex, let reading = state.reading,
-           reading.date < (login?.switchedAt ?? .distantPast) || (reading.codexProfile != nil && reading.codexProfile != login?.profile.rawValue) {
+        if provider == .claude, let login, let cache = pendingClaudeCache {
+            pendingClaudeCache = nil
+            if cache.directories[states[0].id] == claudeDir {
+                cache.restoreClaudeReading(into: &states[0], login: login, now: now)
+            }
+        }
+        if provider == .codex, let reading = state.reading, let login,
+           reading.date < (login.switchedAt ?? .distantPast) || (reading.codexProfile != nil && reading.codexProfile != login.profile.rawValue) {
             states[index(provider)].reading = nil
             states[index(provider)].windowObservations.removeAll()
         }
         if provider == .codex && account == nil && states[index(provider)].reading?.codexRolloutIdentified == true {
             states[index(provider)].reading?.codexRolloutIdentified = false
         }
-        if (previous != nil && previous?.profile != login?.profile) || login?.switchedAt != previous?.switchedAt {
-            if provider == .claude, let previous, previous.profile != login?.profile {
+        let changedProfile = login != nil && (login?.switchedAt == now || (previous != nil && previous?.profile != login?.profile))
+        let suspended = previous != nil && login == nil
+        if changedProfile || suspended {
+            if provider == .claude && changedProfile {
                 states[index(provider)].clearReading()
             }
             clearResetState(provider)
             quotaLocalSince[provider] = now
+            quotaContext[provider] = nil
             if provider == .codex { cancelBackfill() }
             quotaFeed.send(.discontinuity(provider))
         } else if let previousCreator, let creator = account?.creatorUser, creator != previousCreator {
@@ -1795,12 +1871,9 @@ final class UsageService: ObservableObject {
             observations.removeAll { $0.date < (quotaLocalSince[provider] ?? login.switchedAt ?? .distantPast) }
         }
         let previousAPI = (!login.identified || login.adopted) && source == .api ? quotaHistory.liveAnchors(for: key) : []
-        if UsageQuotaCapture.contradicts(previous: previousAPI, with: observations) {
-            updateQuotaLogin(provider, signedIn: true, rotate: true)
-            guard let rotated = quotaLogins[provider] else { return }
-            observations = UsageQuotaCapture.observations(reading, provider: provider, profile: rotated.profile,
-                                                          timeZoneID: zone, source: source, attribution: .live,
-                                                          now: now, fallbackPlan: fallback)
+        if UsageQuotaCapture.contradicts(previous: previousAPI, with: observations), let first = observations.map(\.date).min() {
+            quotaHistory.breakCoverage(for: login.profile, at: first)
+            quotaFeed.send(.discontinuity(provider))
         }
         if source == .api && !observations.isEmpty {
             let current = Set(observations.map(\.series))

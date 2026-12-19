@@ -45,8 +45,7 @@ struct QuotaLogin: Equatable {
     let profile: QuotaProfileID
     let identified: Bool
     let switchedAt: Date?
-    /// The login kept the profile it had before its account became known, so its readings are still checked for
-    /// signs of another account, as for an unidentified login.
+    /// The login kept the profile it had before its account became known.
     var adopted = false
 }
 
@@ -303,6 +302,7 @@ final class UsageQuotaHistory {
     /// 2: compressed rollouts, jitter-tolerant cycles, and no unlabeled history across several accounts.
     /// 3: rollouts are identified by their session_meta creator; fresh restarts and stale-snapshot blips are one account.
     private static let importRevision = 3
+    private static let claudeSignOutBugStart = Date(timeIntervalSince1970: 1_797_379_200) // 2026-12-16 00:00 UTC
 
     private struct LoginRecord: Codable {
         var identity: String?
@@ -310,12 +310,22 @@ final class UsageQuotaHistory {
         var signedIn: Bool
         var switchedAt: Date?
         var lastSeen: Date
+        var accountKey: String?
+        var subjectKnown: Bool?
         /// The unidentified profile this login kept when its account became known (older versions could miss the
         /// account metadata). Cleared by any later switch.
         var adoptedProfile: String?
     }
 
-    private struct ShardFile: Codable {
+    private struct ProfileOwner: Codable, Equatable {
+        let provider: UsageProvider
+        let directory: String
+        var identity: String?
+        var accountKey: String?
+        var conflicted: Bool?
+    }
+
+    private struct ShardFile: Codable, Equatable {
         let name: String
         let bytes: Int
     }
@@ -330,6 +340,7 @@ final class UsageQuotaHistory {
         var imports: Set<QuotaImportKey> = []
         var fileScopedImports: Bool? = true
         var importRevision: Int? = UsageQuotaHistory.importRevision
+        var profileOwners: [String: ProfileOwner]?
     }
 
     private let queue = DispatchQueue(label: "local.cala.usage.history", qos: .utility)
@@ -338,6 +349,10 @@ final class UsageQuotaHistory {
     private let clock: () -> Date
     private let report: (String) -> Void
     private var loaded = false
+    private var preserveUnreadableManifest = false
+    private var damagedShards = false
+    private var recoveryBackupFailed = false
+    private var firstFixedRun: Date?
     private var manifest = Manifest()
     private var tracks: [QuotaSeries: QuotaLiveTrack] = [:]
     private var shards: [Int: QuotaShard] = [:]
@@ -360,33 +375,64 @@ final class UsageQuotaHistory {
         self.limits = limits
         self.clock = clock
         self.report = report
+        // Close the window independently of the lazy history load, even if the manifest needs repair.
+        firstFixedRun = recordFirstFixedRun(clock())
+    }
+
+    func codexAccountDiffers(_ account: String?, directory: String) -> Bool {
+        guard let account, !account.isEmpty else { return false }
+        return queue.sync {
+            load()
+            let key = digest([UsageProvider.codex.rawValue, directory])
+            guard let known = manifest.logins[key]?.accountKey else { return false }
+            return known != digest([account])
+        }
     }
 
     func login(provider: UsageProvider, directory: String, account: QuotaAccount?, signedIn: Bool,
-               now: Date, rotate: Bool = false) -> QuotaLogin? {
+               now: Date, allowResume: Bool = true) -> QuotaLogin? {
         queue.sync {
             load()
             let key = digest([provider.rawValue, directory])
-            let identity = account.map { digest($0.components) }
-            var record = manifest.logins[key] ?? LoginRecord(identity: identity, signedIn: signedIn, lastSeen: now)
+            let previous = manifest.logins[key]
+            // Detection alone cannot close a recorded outage. A successful usage read can,
+            // even if the provider has not supplied any identity metadata.
+            if signedIn && previous?.signedIn == false && !allowResume { return nil }
+            var record = previous ?? LoginRecord(signedIn: signedIn, lastSeen: now)
             let previousProfile = profileID(key, record)
-            let knownSwitch = identity != nil && record.identity != nil && identity != record.identity
-            if rotate || knownSwitch || (record.signedIn && !signedIn) {
+            let candidate = signedIn ? account : nil
+            let accountKey = candidate.map { digest([$0.account]) }
+            let identity = candidate.map { digest($0.components) }
+            let hasSubject = candidate?.subject != nil
+            // 1.5.57 recorded a single digest of (account, subject or ""). A partial read
+            // cannot disprove that digest. Keep it until we can compare like with like.
+            let otherAccount = record.accountKey != nil && accountKey != nil && record.accountKey != accountKey
+            let accountOnly = candidate.map { digest([$0.account, ""]) }
+            let changedIdentity = otherAccount || (hasSubject && record.identity != nil
+                && record.identity != identity && record.identity != accountOnly)
+            let canUpdate = hasSubject || otherAccount || record.identity == nil || record.identity == identity
+            if changedIdentity {
+                rememberOwner(provider: provider, directory: key, profile: previousProfile, record: record)
                 record.switchedAt = now
                 record.generation = UUID().uuidString
                 record.adoptedProfile = nil
                 addBoundary(at: now, profile: previousProfile, breaksQuiet: true)
-            } else if identity != nil, record.identity == nil, record.signedIn, signedIn {
-                // An account read for the first time on a signed-in login is the same login: keep its history.
+            } else if previous != nil, canUpdate, let identity, identity != record.identity {
                 record.adoptedProfile = previousProfile.rawValue
             }
-            // A transient metadata read failure must not assign a second profile to token renewal.
-            if let identity { record.identity = identity }
-            else if !signedIn { record.identity = nil }
+            if record.signedIn && !signedIn {
+                addBoundary(at: now, profile: previousProfile, breaksQuiet: true)
+            }
+            // Learn the account key separately on upgrade, without replacing a stronger combined digest.
+            if let accountKey { record.accountKey = accountKey }
+            if canUpdate, let identity {
+                record.identity = identity
+                record.subjectKnown = hasSubject
+            }
             record.signedIn = signedIn
-            let previous = manifest.logins[key]
             if previous?.generation != record.generation || previous?.identity != record.identity
                 || previous?.adoptedProfile != record.adoptedProfile
+                || previous?.accountKey != record.accountKey || previous?.subjectKnown != record.subjectKnown
                 || previous?.signedIn != signedIn || now.timeIntervalSince(record.lastSeen) >= 86_400 {
                 record.lastSeen = now
                 manifest.logins[key] = record
@@ -399,6 +445,11 @@ final class UsageQuotaHistory {
             }
             let id = profileID(key, record)
             activeProfiles[key] = id
+            rememberOwner(provider: provider, directory: key, profile: id, record: record)
+            if provider == .claude, hasSubject, let identity, !changedIdentity,
+               let switchedAt = record.switchedAt {
+                recoverClaudeSignOuts(directory: key, current: id, identity: identity, lastCut: switchedAt)
+            }
             return QuotaLogin(directory: key, profile: id, identified: record.identity != nil, switchedAt: record.switchedAt,
                               adopted: record.adoptedProfile != nil)
         }
@@ -415,6 +466,7 @@ final class UsageQuotaHistory {
         guard !observations.isEmpty else { return }
         queue.async {
             self.load()
+            guard !self.preserveUnreadableManifest else { return }
             let sorted = observations.sorted {
                 ($0.date, -$0.source.rawValue, -$0.attribution.rawValue) < ($1.date, -$1.source.rawValue, -$1.attribution.rawValue)
             }
@@ -457,6 +509,7 @@ final class UsageQuotaHistory {
         queue.async {
             guard !cancelled() else { return }
             self.load()
+            guard !self.preserveUnreadableManifest else { return }
             self.mergeImport(observations, for: key, now: now, cancelled: cancelled)
             guard !cancelled() else { return }
             if complete { self.pendingImports[key] = PendingImport(cancelled: cancelled, updated: updated) }
@@ -470,6 +523,7 @@ final class UsageQuotaHistory {
     func snapshot() -> QuotaHistorySnapshot {
         queue.sync {
             load()
+            guard !preserveUnreadableManifest else { return QuotaHistorySnapshot() }
             prune(now: clock())
             let cutoff = clock().addingTimeInterval(-Self.retention)
             var overlay = [Int: QuotaShard]()
@@ -542,6 +596,28 @@ final class UsageQuotaHistory {
         return QuotaProfileID(rawValue: digest([key, record.identity ?? "", record.generation]))
     }
 
+    private func rememberOwner(provider: UsageProvider, directory: String, profile: QuotaProfileID, record: LoginRecord) {
+        let key = profile.rawValue
+        let previous = manifest.profileOwners?[key]
+        guard previous?.conflicted != true else { return }
+        var owner = previous ?? ProfileOwner(provider: provider, directory: directory)
+        // A partial identity proves the account only. Never overwrite evidence of either
+        // component, and keep any contradiction across subsequent logins and restarts.
+        let identity = record.subjectKnown == false ? nil : record.identity
+        if owner.provider != provider || owner.directory != directory
+            || (owner.accountKey != nil && record.accountKey != nil && owner.accountKey != record.accountKey)
+            || (owner.identity != nil && identity != nil && owner.identity != identity) {
+            owner.conflicted = true
+        } else {
+            if owner.accountKey == nil { owner.accountKey = record.accountKey }
+            if owner.identity == nil { owner.identity = identity }
+        }
+        guard owner != previous else { return }
+        if manifest.profileOwners == nil { manifest.profileOwners = [:] }
+        manifest.profileOwners?[key] = owner
+        scheduleFlush()
+    }
+
     private func ingestOne(_ raw: QuotaObservation, now: Date) -> QuotaObservation? {
         // Unlabeled rollouts train through the provisional import partition. They cannot interrupt live pairs.
         guard raw.attribution != .provisional,
@@ -561,9 +637,9 @@ final class UsageQuotaHistory {
         return observation
     }
 
-    private func drainTail(_ series: QuotaSeries, through date: Date) {
+    private func drainTail(_ series: QuotaSeries, through date: Date, finish: Bool = false) {
         guard var track = tracks[series] else { return }
-        while let first = track.tail.first, track.tail.count > 16 || (track.tail.count > 1 && first.date < date) {
+        while let first = track.tail.first, finish || track.tail.count > 16 || (track.tail.count > 1 && first.date < date) {
             let day = clock().addingTimeInterval(-Self.retention)
             let change = track.commitFirst()
             let weeks = Set(change.cells.map { Self.weekID($0.key.start) } + (change.gap.map { [Self.weekID($0.start)] } ?? []))
@@ -753,6 +829,7 @@ final class UsageQuotaHistory {
     }
 
     private func scheduleFlush() {
+        guard !preserveUnreadableManifest else { return }
         changed = true
         guard !scheduled else { return }
         scheduled = true
@@ -1009,29 +1086,232 @@ private extension UsageQuotaHistory {
         return (shard, shard.count < disk.rows.count + disk.gaps.count)
     }
 
+    func recoverClaudeSignOuts(directory loginDirectory: String, current: QuotaProfileID, identity: String, lastCut: Date) {
+        guard !damagedShards, !recoveryBackupFailed, let firstFixedRun, lastCut >= Self.claudeSignOutBugStart, lastCut <= firstFixedRun else { return }
+        let claude = Set(manifest.series.values.filter { $0.provider == .claude })
+        let logins = Dictionary(grouping: manifest.logins.keys) { profileID($0, manifest.logins[$0]!) }
+        let codex = Set(manifest.series.values.filter { $0.provider == .codex }.map(\.profile))
+        // Older manifests only associated the current profiles with directories. Infer the directory
+        // of a retired, unowned Claude profile only if every other login is attributable to Codex.
+        let unambiguousDirectory = manifest.logins.allSatisfy { key, record in
+            if key == loginDirectory { return true }
+            let profile = profileID(key, record)
+            return manifest.profileOwners?[profile.rawValue]?.provider == .codex || codex.contains(profile)
+        }
+        var profiles = Set<QuotaProfileID>()
+        for profile in Set(claude.map(\.profile)) {
+            let owner = manifest.profileOwners?[profile.rawValue]
+            let directories = logins[profile] ?? []
+            guard owner?.conflicted != true, directories.count <= 1, owner == nil || owner?.provider == .claude else { return }
+            if let owner, let claimed = directories.first, owner.directory != claimed { return }
+            if let claimed = owner?.directory ?? directories.first {
+                if claimed != loginDirectory { continue }
+            } else if !unambiguousDirectory { return }
+            if let recordedAccount = owner?.accountKey, recordedAccount != manifest.logins[loginDirectory]?.accountKey { return }
+            if let recordedIdentity = owner?.identity, recordedIdentity != identity { return }
+            profiles.insert(profile)
+        }
+        // Only re-link a consecutive chain ending at the currently verified login. Every cut
+        // must be in the bug window, all known identities must agree, and each meter must match
+        // the active plan, scope, duration and zone. Ambiguous seams stay isolated.
+        guard profiles.count > 1,
+              consecutiveClaudeProfiles(profiles, endingAt: current, lastCut: lastCut, firstFixedRun: firstFixedRun) else { return }
+        var aliases: [QuotaSeries: QuotaSeries] = [:]
+        for series in claude where profiles.contains(series.profile) && series.profile != current {
+            guard let plan = UsageQuotaCapture.plan(series.plan) else { return }
+            let matches = claude.filter {
+                $0.profile == current && $0.meter == series.meter && $0.timeZoneID == series.timeZoneID
+                    && UsageQuotaCapture.plan($0.plan) == plan
+            }
+            guard matches.count == 1, let canonical = matches.first else { return }
+            aliases[series] = canonical
+        }
+        guard backupBeforeClaudeRecovery() else {
+            recoveryBackupFailed = true
+            report("usage forecast: recovery skipped because the history backup could not be verified")
+            return
+        }
+        rekeyClaudeHistory(aliases)
+        scheduleFlush()
+    }
+
+    func consecutiveClaudeProfiles(_ profiles: Set<QuotaProfileID>, endingAt current: QuotaProfileID,
+                                   lastCut: Date, firstFixedRun: Date) -> Bool {
+        var first: [QuotaProfileID: Date] = [:]
+        var last: [QuotaProfileID: Date] = [:]
+        var cuts: [QuotaProfileID: Set<Date>] = [:]
+        func observe(_ date: Date, for profile: QuotaProfileID) {
+            first[profile] = min(first[profile] ?? date, date)
+            last[profile] = max(last[profile] ?? date, date)
+        }
+        for shard in shards.values {
+            for row in shard.rows.values where row.bucket.series.provider == .claude && profiles.contains(row.bucket.series.profile) {
+                let bucket = row.bucket
+                let profile = bucket.series.profile
+                observe(bucket.cycle.segmentStart, for: profile)
+                if let sample = bucket.latest { observe(sample.date, for: profile) }
+                if let hit = bucket.firstHit { observe(hit, for: profile) }
+                for sample in bucket.earlierCompanionSamples { observe(sample.date, for: profile) }
+                let duration = bucket.coveredSeconds + bucket.quietSeconds
+                if duration > 0 {
+                    let start = max(bucket.start, bucket.cycle.segmentStart)
+                    observe(start, for: profile)
+                    // Coverage without a final sample can run all the way to the bucket edge.
+                    let latest = bucket.latest?.date ?? start
+                    if latest.timeIntervalSince(start) + Self.sampleDateTolerance < duration || bucket.latest == nil {
+                        observe(min(bucket.end, bucket.cycle.reset), for: profile)
+                    }
+                }
+            }
+            for record in shard.gaps {
+                let gap = record.gap
+                guard gap.series.provider == .claude, profiles.contains(gap.series.profile) else { continue }
+                observe(gap.cycle.segmentStart, for: gap.series.profile)
+                observe(gap.start, for: gap.series.profile)
+                observe(gap.end, for: gap.series.profile)
+            }
+        }
+        for track in tracks.values where track.series.provider == .claude && profiles.contains(track.series.profile) {
+            let profile = track.series.profile
+            if let cycle = track.cursor.cycle { observe(cycle.segmentStart, for: profile) }
+            if let anchor = track.apiAnchor { observe(anchor.date, for: profile) }
+            if let previous = track.cursor.previous { observe(previous.date, for: profile) }
+            for reading in track.tail { observe(reading.date, for: profile) }
+            cuts[profile, default: []].formUnion(track.boundaries.filter(\.breaksQuiet).map(\.date))
+        }
+        guard Set(first.keys) == profiles else { return false }
+        let ordered = profiles.sorted { first[$0]! < first[$1]! }
+        guard ordered.last == current else { return false }
+        return zip(ordered, ordered.dropFirst()).allSatisfy { previous, next in
+            guard last[previous]! < first[next]! else { return false }
+            let seams = cuts[previous]?.filter { last[previous]! <= $0 && $0 <= first[next]! } ?? []
+            guard seams.count == 1, let cut = seams.first else { return false }
+            return cut >= Self.claudeSignOutBugStart && cut <= firstFixedRun && (next != current || cut == lastCut)
+        }
+    }
+
+    func backupBeforeClaudeRecovery() -> Bool {
+        let destination = directory.appendingPathComponent("backup-pre-1.5.58", isDirectory: true)
+        // Validate against the source index as well as the backup's own claims. An empty or
+        // stale backup index can be internally consistent while omitting weeks we are about to rewrite.
+        guard let (header, saved) = readManifest(manifestURL), saved.salt == manifest.salt,
+              saved.files == manifest.files, saved.series == manifest.series else { return false }
+        if pathExists(destination) { return validBackup(at: destination) }
+        let staging = directory.appendingPathComponent(".backup-\(UUID().uuidString)", isDirectory: true)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: staging) }
+        do {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+            for file in saved.files.values {
+                guard (1...limits.bytes).contains(file.bytes), safeName(file.name),
+                      let data = boundedRead(directory.appendingPathComponent(file.name), maximum: file.bytes),
+                      data.count == file.bytes else { return false }
+                try writeAtomically(data, to: staging.appendingPathComponent(file.name))
+            }
+            try writeAtomically(header, to: staging.appendingPathComponent("manifest.json"))
+            guard validBackup(at: staging) else { return false }
+            try fm.moveItem(at: staging, to: destination)
+            return true
+        } catch { return false }
+    }
+
+    func validBackup(at folder: URL) -> Bool {
+        guard let info = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              info.isDirectory == true, info.isSymbolicLink != true,
+              let (header, saved) = readManifest(folder.appendingPathComponent("manifest.json")),
+              saved.salt == manifest.salt, saved.files == manifest.files, saved.series == manifest.series,
+              Set(saved.tracks.map(\.series)).count == saved.tracks.count,
+              Set(saved.files.values.map(\.name)).count == saved.files.count else { return false }
+        let now = clock()
+        guard saved.tracks.allSatisfy({ track in
+            validTrack(track, in: saved, now: now)
+                && (track.apiAnchor.map { valid($0, for: track.series, now: now) && $0.source == .api } ?? true)
+        }) else { return false }
+        var bytes = limits.bytes - header.count
+        var rows = limits.rows
+        for (week, file) in saved.files {
+            guard file.bytes > 0, file.bytes <= bytes, safeName(file.name),
+                  let data = boundedRead(folder.appendingPathComponent(file.name), maximum: file.bytes),
+                  data.count == file.bytes, let decoded = decode(data, week: week, series: saved.series),
+                  !decoded.skippedRows, decoded.shard.count <= rows else { return false }
+            bytes -= file.bytes
+            rows -= decoded.shard.count
+        }
+        return true
+    }
+
+    func rekeyClaudeHistory(_ aliases: [QuotaSeries: QuotaSeries]) {
+        // Finish each retired tail with its own cursor; the current cursor never sees an old sample.
+        for series in aliases.keys {
+            drainTail(series, through: .distantFuture, finish: true)
+            tracks[series] = nil
+        }
+        for week in Array(shards.keys) {
+            guard var shard = shards[week] else { continue }
+            let retiredRows = shard.rows.filter { aliases[$0.key.series] != nil }
+            let retiredGaps = shard.gaps.filter { aliases[$0.gap.series] != nil }
+            guard !retiredRows.isEmpty || !retiredGaps.isEmpty else { continue }
+            let before = shard.count
+            for key in retiredRows.keys { shard.rows[key] = nil }
+            for (key, row) in retiredRows.sorted(by: { $0.key.series.profile.rawValue < $1.key.series.profile.rawValue }) {
+                guard let canonical = aliases[key.series] else { continue }
+                let newKey = QuotaRowKey(series: canonical, cycle: key.cycle, start: key.start)
+                let old = row.bucket
+                if let kept = shard.rows[newKey],
+                   (kept.bucket.latest?.date ?? .distantPast) >= (old.latest?.date ?? .distantPast) { continue }
+                var replacement = QuotaStoredRow(newKey, imported: row.imported)
+                replacement.bucket = QuotaBucket(series: canonical, cycle: old.cycle, start: old.start,
+                                                 deltaHundredths: old.deltaHundredths, coveredSeconds: old.coveredSeconds,
+                                                 quietSeconds: old.quietSeconds, flags: old.flags, latest: old.latest,
+                                                 firstHit: old.firstHit, earlierCompanionSamples: old.earlierCompanionSamples)
+                shard.rows[newKey] = replacement
+            }
+            shard.gaps.removeAll { aliases[$0.gap.series] != nil }
+            var gaps = Set(shard.gaps.map(\.gap))
+            for record in retiredGaps {
+                let gap = record.gap
+                guard let canonical = aliases[gap.series] else { continue }
+                let replacement = QuotaGap(series: canonical, cycle: gap.cycle, start: gap.start, end: gap.end,
+                                           deltaHundredths: gap.deltaHundredths, source: gap.source,
+                                           attribution: gap.attribution, localized: gap.localized,
+                                           canLocalizeToHour: gap.canLocalizeToHour)
+                if gaps.insert(replacement).inserted {
+                    shard.gaps.append(QuotaStoredGap(gap: replacement, imported: record.imported))
+                }
+            }
+            shards[week] = shard
+            totalCount += shard.count - before
+            dirty.insert(week)
+        }
+        manifest.series = manifest.series.filter { aliases[$0.value] == nil }
+    }
+
+    private func validTrack(_ track: QuotaLiveTrack, in saved: Manifest, now: Date) -> Bool {
+        guard saved.series.values.contains(track.series), track.tail.count <= 16,
+              track.boundaries.count <= 32, UsageJSON.boundedDate(track.cutoff) != nil,
+              track.tail.allSatisfy({ valid($0, for: track.series, now: now) }),
+              zip(track.tail, track.tail.dropFirst()).allSatisfy({ $0.date < $1.date }),
+              track.boundaries.allSatisfy({ UsageJSON.boundedDate($0.date) != nil }),
+              (-1...1).contains(track.cursor.carry), (0...100).contains(track.cursor.highWater) else { return false }
+        if let previous = track.cursor.previous {
+            guard valid(previous, for: track.series, now: now), let cycle = track.cursor.cycle,
+                  validCycle(cycle, for: track.series), cycle.segmentStart <= previous.date, previous.date < cycle.reset,
+                  track.tail.first.map({ previous.date < $0.date }) ?? true else { return false }
+        }
+        return true
+    }
+
     func load() {
         guard !loaded else { return }
         loaded = true
         let now = clock()
-        guard let data = boundedRead(manifestURL, maximum: manifestByteLimit),
-              let saved = try? JSONDecoder().decode(Manifest.self, from: data),
-              saved.version == Self.version, UUID(uuidString: saved.salt) != nil,
-              saved.series.count <= limits.series, saved.files.count <= 17, saved.tracks.count <= limits.series,
-              saved.logins.count <= 32, saved.imports.count <= limits.series,
-              saved.series.values.allSatisfy(validSeries), Set(saved.series.values).count == saved.series.count else { return }
+        guard let (data, saved) = readManifest(manifestURL) else {
+            if pathExists(manifestURL) { preserveUnreadableHistory() }
+            return
+        }
         manifest = saved
         for var track in saved.tracks {
-            guard saved.series.values.contains(track.series), track.tail.count <= 16,
-                  track.boundaries.count <= 32, UsageJSON.boundedDate(track.cutoff) != nil,
-                  track.tail.allSatisfy({ valid($0, for: track.series, now: now) }),
-                  zip(track.tail, track.tail.dropFirst()).allSatisfy({ $0.date < $1.date }),
-                  track.boundaries.allSatisfy({ UsageJSON.boundedDate($0.date) != nil }),
-                  (-1...1).contains(track.cursor.carry), (0...100).contains(track.cursor.highWater) else { continue }
-            if let previous = track.cursor.previous {
-                guard valid(previous, for: track.series, now: now), let cycle = track.cursor.cycle,
-                      validCycle(cycle, for: track.series), cycle.segmentStart <= previous.date, previous.date < cycle.reset,
-                      track.tail.first.map({ previous.date < $0.date }) ?? true else { continue }
-            }
+            guard validTrack(track, in: saved, now: now) else { continue }
             if let anchor = track.apiAnchor, !valid(anchor, for: track.series, now: now) || anchor.source != .api {
                 track.apiAnchor = nil
             }
@@ -1049,11 +1329,13 @@ private extension UsageQuotaHistory {
                 totalCount += decoded.shard.count
                 bytesLeft -= bytes.count
                 if decoded.skippedRows {
+                    damagedShards = true
                     dirty.insert(week)
                     scheduleFlush()
                     report("usage forecast: skipped damaged history rows")
                 }
             } else {
+                damagedShards = true
                 dirty.insert(week)
                 manifest.imports.removeAll()
                 // Replaying the trusted tail after a damaged shard must never recreate intervals
@@ -1090,19 +1372,63 @@ private extension UsageQuotaHistory {
 
     var manifestByteLimit: Int { min(limits.bytes, 512 * 1_024) }
 
-    func writeAtomically(_ data: Data, to destination: URL) throws {
+    func preserveUnreadableHistory() {
+        guard !preserveUnreadableManifest else { return }
+        preserveUnreadableManifest = true
+        report("usage forecast: unreadable history manifest preserved")
+    }
+
+    private func readManifest(_ url: URL) -> (Data, Manifest)? {
+        guard let data = boundedRead(url, maximum: manifestByteLimit),
+              let saved = try? JSONDecoder().decode(Manifest.self, from: data),
+              saved.version == Self.version, UUID(uuidString: saved.salt) != nil,
+              saved.series.count <= limits.series, saved.files.count <= 17, saved.tracks.count <= limits.series,
+              saved.logins.count <= 32, saved.imports.count <= limits.series,
+              (saved.profileOwners?.count ?? 0) <= limits.series + 32,
+              saved.series.values.allSatisfy(validSeries), Set(saved.series.values).count == saved.series.count else { return nil }
+        return (data, saved)
+    }
+
+    func pathExists(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 || (errno != ENOENT && errno != ENOTDIR)
+    }
+
+    func recordFirstFixedRun(_ now: Date) -> Date? {
+        guard now >= Self.claudeSignOutBugStart else { return nil }
+        let marker = directory.appendingPathComponent("first-run-1.5.58.json")
+        if pathExists(marker) {
+            guard let data = boundedRead(marker, maximum: 128),
+                  let date = try? JSONDecoder().decode(Date.self, from: data),
+                  date >= Self.claudeSignOutBugStart else { return nil }
+            return date
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try writeAtomically(JSONEncoder().encode(now), to: marker, replacing: false)
+            return now
+        } catch { return nil }
+    }
+
+    func writeAtomically(_ data: Data, to destination: URL, replacing: Bool = true) throws {
         let staging = directory.appendingPathComponent(".pending-\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: staging) }
         try data.write(to: staging, options: .withoutOverwriting)
         let handle = try FileHandle(forWritingTo: staging)
         defer { try? handle.close() }
         try handle.synchronize()
-        guard rename(staging.path, destination.path) == 0 else {
+        let result = replacing ? rename(staging.path, destination.path) : link(staging.path, destination.path)
+        guard result == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
     func write() -> Bool {
+        guard !preserveUnreadableManifest else { return false }
+        if pathExists(manifestURL), readManifest(manifestURL) == nil {
+            preserveUnreadableHistory()
+            return false
+        }
         let now = clock()
         for series in Array(tracks.keys) { drainTail(series, through: now.addingTimeInterval(-120)) }
         prune(now: now)
@@ -1125,6 +1451,8 @@ private extension UsageQuotaHistory {
                 }
                 next.tracks = Array(tracks.values)
                 let retained = Set(keys.map { QuotaImportKey(profile: $0.profile, timeZoneID: $0.timeZoneID) })
+                let owned = Set(keys.map { $0.profile.rawValue }).union(manifest.logins.map { profileID($0.key, $0.value).rawValue })
+                next.profileOwners = manifest.profileOwners?.filter { owned.contains($0.key) }
                 // Profiles without quota observations do not need a lasting import completion marker.
                 let ready = pendingImports.compactMap { $0.value.cancelled() ? nil : $0.key }
                 next.imports = manifest.imports.union(ready).intersection(retained)

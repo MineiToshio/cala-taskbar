@@ -183,7 +183,7 @@ struct QuotaBucket: Equatable, Sendable {
 }
 
 /// A positive debit across a sparse interval. Localized gaps are already included in their bucket.
-struct QuotaGap: Equatable, Sendable {
+struct QuotaGap: Hashable, Sendable {
     let series: QuotaSeries
     let cycle: QuotaCycle
     let start: Date
