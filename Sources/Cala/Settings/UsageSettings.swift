@@ -80,7 +80,7 @@ struct UsageSettingsPane: View {
             Card {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(tx("Custom folders (optional)", "Carpetas personalizadas (opcional)")).font(.system(size: 13, weight: .medium))
-                    Text(tx("Leave blank to use your login shell configuration, then ~/.claude or ~/.codex.", "Déjalo vacío para usar la configuración de tu shell de inicio de sesión y luego ~/.claude o ~/.codex.")).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(tx("Leave blank to use the environment Cala inherited, then ~/.claude or ~/.codex.", "Déjalo vacío para usar el entorno que heredó Cala y luego ~/.claude o ~/.codex.")).font(.system(size: 11)).foregroundStyle(.secondary)
                     TextField(tx("Claude config dir", "Carpeta de configuración de Claude"), text: $claudeFolder).textFieldStyle(.roundedBorder)
                         .focused($focusedFolder, equals: .claude).onSubmit { applyFolder(.claude) }
                     TextField(tx("Codex home", "Carpeta de Codex"), text: $codexFolder).textFieldStyle(.roundedBorder)

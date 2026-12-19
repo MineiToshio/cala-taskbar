@@ -41,8 +41,36 @@ private func run() throws {
 
     let original = Data(#"{"theme":"dark"}"#.utf8)
     try original.write(to: file(first))
+    try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: file(first).path)
     let install = try coordinator().reconcile(enabled: true, directory: first.path)
     expect("Installs the command and records its custom directory", install == .installed)
+    let permissions = try fm.attributesOfItem(atPath: file(first).path)[.posixPermissions] as? Int
+    expect("Install preserves permissions of regular settings", permissions == 0o640)
+    let script = support.appendingPathComponent("claude-statusline.sh")
+    func runStatusLine(profile: String?) throws -> (String, [String: Any]) {
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.executableURL = script
+        process.environment = profile.map { ["CLAUDE_CONFIG_DIR": $0] } ?? [:]
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: Data(#"{"model":{"display_name":"Fixture"},"rate_limits":{"five_hour":{"used_percentage":23}}}"#.utf8))
+        try input.fileHandleForWriting.close()
+        let label = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw CocoaError(.executableLoad) }
+        let sample = try Data(contentsOf: support.appendingPathComponent("claude-usage.json"))
+        return (String(decoding: label, as: UTF8.self), try JSONSerialization.jsonObject(with: sample) as! [String: Any])
+    }
+    let (label, sample) = try runStatusLine(profile: first.path)
+    expect("The generated script reports readings for its Claude profile",
+           label == "Fixture\n" && sample["rate_limits"] != nil
+           && ClaudeStatusLine.matchesProfile(sample["profile"], directory: first.path)
+           && !ClaudeStatusLine.matchesProfile(sample["profile"], directory: second.path))
+    let (_, defaultSample) = try runStatusLine(profile: nil)
+    let defaultProfile = fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude").path
+    expect("The generated script recognizes the default Claude profile",
+           ClaudeStatusLine.matchesProfile(defaultSample["profile"], directory: defaultProfile))
     let record = support.appendingPathComponent("claude-statusline-directory")
     let installedDirectory = try String(contentsOf: record, encoding: .utf8)
     expect("The installation directory is persisted", installedDirectory == first.path && coordinator().hasRecordedInstallation)
@@ -146,6 +174,63 @@ private func run() throws {
                legacyUnreadable == malformed)
     }
 
+    let linked = root.appendingPathComponent("linked")
+    try fm.createDirectory(at: linked, withIntermediateDirectories: true)
+    let settings = file(linked)
+    let linkedBackup = settings.appendingPathExtension("mactaskbar.bak")
+    let credential = linked.appendingPathComponent(".credentials.json")
+    try original.write(to: credential)
+
+    try fm.createSymbolicLink(at: settings, withDestinationURL: credential)
+    do {
+        _ = try coordinator().reconcile(enabled: true, directory: linked.path)
+        expect("Install rejects linked settings", false)
+    } catch ClaudeStatusLine.ReconciliationError.symbolicLink {
+        let bytes = try Data(contentsOf: credential)
+        expect("Install rejects linked settings and leaves the target intact",
+               bytes == original && !fm.fileExists(atPath: linkedBackup.path))
+    }
+    try fm.removeItem(at: settings)
+    try original.write(to: settings)
+    try fm.createSymbolicLink(at: linkedBackup, withDestinationURL: credential)
+    do {
+        _ = try coordinator().reconcile(enabled: true, directory: linked.path)
+        expect("Install rejects a linked backup", false)
+    } catch ClaudeStatusLine.ReconciliationError.symbolicLink {
+        let bytes = try Data(contentsOf: credential)
+        let savedSettings = try Data(contentsOf: settings)
+        expect("Install rejects a linked backup and leaves both files intact",
+               bytes == original && savedSettings == original)
+    }
+    try fm.removeItem(at: linkedBackup)
+    concurrent.beforeReplace = { url in
+        try fm.removeItem(at: url)
+        try fm.createSymbolicLink(at: url, withDestinationURL: credential)
+    }
+    do {
+        _ = try concurrent.reconcile(enabled: true, directory: linked.path)
+        expect("Install rejects a symlink introduced after reading settings", false)
+    } catch ClaudeStatusLine.ReconciliationError.symbolicLink {
+        let bytes = try Data(contentsOf: credential)
+        expect("Install rejects a symlink introduced after reading settings",
+               bytes == original && !fm.fileExists(atPath: linkedBackup.path) && !coordinator().hasRecordedInstallation)
+    }
+    try fm.removeItem(at: settings)
+    try original.write(to: settings)
+    _ = try coordinator().reconcile(enabled: true, directory: linked.path)
+    let owned = try Data(contentsOf: settings)
+    try fm.removeItem(at: linkedBackup)
+    try fm.createSymbolicLink(at: linkedBackup, withDestinationURL: linked.appendingPathComponent("missing"))
+    for enabled in [true, false] {
+        do {
+            _ = try coordinator().reconcile(enabled: enabled, directory: linked.path)
+            expect("Reconciliation rejects a dangling backup link", false)
+        } catch ClaudeStatusLine.ReconciliationError.symbolicLink {
+            let saved = try Data(contentsOf: settings)
+            expect("Reconciliation rejects a dangling backup link and retains installed settings",
+                   saved == owned && coordinator().hasRecordedInstallation)
+        }
+    }
 }
 
 do {

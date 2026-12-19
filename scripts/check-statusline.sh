@@ -1,6 +1,7 @@
 #!/bin/zsh
 set -eu
 cd "$(dirname "$0")/.."
+python3 Checks/UsagePace/passive-claude.py
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

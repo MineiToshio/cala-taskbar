@@ -1,5 +1,76 @@
 import Foundation
 
+func checkClaudeVersion(in directory: URL) throws {
+    let home = directory.appendingPathComponent("version-home")
+    let fm = FileManager.default
+    let versions = home.appendingPathComponent(".local/share/claude/versions")
+    let bin = home.appendingPathComponent(".local/bin")
+    func version(_ directories: [URL]) -> String {
+        UsageService.claudeVersion(home: home, binDirectories: directories.map(\.path))
+    }
+    func executable(_ url: URL) throws {
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: url)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+    expect("Claude version falls back when no local metadata exists", version([bin]) == "2.1.286")
+    for name in ["2.1.9", "2.1.10", "latest"] { try executable(versions.appendingPathComponent(name)) }
+    try fm.createDirectory(at: versions.appendingPathComponent("2.1.999"), withIntermediateDirectories: false)
+    try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+    expect("Claude version fallback sorts numeric version components and ignores directories", version([bin]) == "2.1.10")
+    try fm.createSymbolicLink(atPath: bin.appendingPathComponent("claude").path,
+                              withDestinationPath: "../share/claude/versions/2.1.9")
+    expect("Claude version prefers the selected symlink target", version([bin]) == "2.1.9")
+
+    let npm = home.appendingPathComponent("node/bin")
+    let package = home.appendingPathComponent("node/lib/node_modules/@anthropic-ai/claude-code")
+    let npmTarget = package.appendingPathComponent("bin/claude.exe")
+    try fm.createDirectory(at: npm, withIntermediateDirectories: true)
+    try executable(npmTarget)
+    try Data(#"{"name":"@anthropic-ai/claude-code","version":"2.1.250"}"#.utf8).write(to: package.appendingPathComponent("package.json"))
+    try fm.createSymbolicLink(atPath: npm.appendingPathComponent("claude").path,
+                              withDestinationPath: "../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe")
+    expect("Claude version reads npm metadata from the selected PATH entry", version([npm, bin]) == "2.1.250")
+    expect("An older npm install is never eligible to launch for renewal",
+           UsageService.claudeInstallation(home: home, binDirectories: [npm.path, bin.path])?.renewalExecutable == nil)
+    try Data(#"{"name":"@anthropic-ai/claude-code","version":"2.1.352"}"#.utf8).write(to: package.appendingPathComponent("package.json"))
+    expect("An eligible npm install resolves directly to the executable inside its package",
+           UsageService.claudeInstallation(home: home, binDirectories: [npm.path])?.renewalExecutable
+               == npmTarget.resolvingSymlinksInPath().path)
+    try Data(#"{"name":"@anthropic-ai/claude-code","version":"2.1.250"}"#.utf8).write(to: package.appendingPathComponent("package.json"))
+
+    let fakeVersion = package.appendingPathComponent("2.1.999")
+    try executable(fakeVersion)
+    try fm.removeItem(at: npm.appendingPathComponent("claude"))
+    try fm.createSymbolicLink(at: npm.appendingPathComponent("claude"), withDestinationURL: fakeVersion)
+    expect("A numeric filename inside npm cannot override old package metadata",
+           UsageService.claudeInstallation(home: home, binDirectories: [npm.path])?.renewalExecutable == nil)
+    let brew = home.appendingPathComponent("brew/bin")
+    let brewTarget = home.appendingPathComponent("brew/Caskroom/claude-code@latest/2.1.52/claude")
+    try fm.createDirectory(at: brew, withIntermediateDirectories: true)
+    try executable(brewTarget)
+    try fm.createSymbolicLink(at: brew.appendingPathComponent("claude"), withDestinationURL: brewTarget)
+    expect("Claude version reads the active Homebrew cask version", version([brew, npm, bin]) == "2.1.52")
+    try fm.removeItem(at: brewTarget)
+    expect("Claude version ignores a dangling cask symlink", version([brew, npm, bin]) == "2.1.250")
+    let search = UsageService.executableDirectories(home: home, environment: ["PATH": npm.path + ":.:/usr/bin"])
+    expect("Executable search uses inherited absolute PATH and retains GUI package manager defaults",
+           search.first == npm.path && search.contains(bin.path) && search.contains("/opt/homebrew/bin") && !search.contains("."))
+
+    let profile = UsageCredentials.profilePath("profiles/work", home: home)
+    let standard = home.appendingPathComponent(".claude").path
+    let fromEnvironment = UsageCredentials.services(custom: "", rawEnvironment: "profiles/work", secure: "work-keychain",
+                                                    directory: profile, defaultDirectory: standard)
+    let sameProfile = UsageCredentials.services(custom: profile, rawEnvironment: "profiles/work", secure: "work-keychain",
+                                                directory: profile, defaultDirectory: standard)
+    let otherProfile = UsageCredentials.services(custom: standard, rawEnvironment: "profiles/work", secure: "work-keychain",
+                                                 directory: standard, defaultDirectory: standard)
+    expect("An explicit folder for the inherited profile preserves its Keychain override",
+           profile == home.appendingPathComponent("profiles/work").path && !fromEnvironment.isEmpty && fromEnvironment == sameProfile)
+    expect("A different profile does not reuse the inherited Keychain override",
+           otherProfile == ["Claude Code-credentials"] && fromEnvironment != otherProfile)
+}
+
 func checkUsageResets() {
     func json(_ source: String) -> [String: Any] {
         guard let object = UsageJSON.object(Data(source.utf8)) else { fatalError("Invalid reset fixture") }
@@ -279,8 +350,9 @@ func checkResetRequests(in directory: URL) {
         func serverDouble(_ attempt: CodexResetAttempts.Attempt, account: String) -> (UsageResetOutcome, String?) {
             let trace = directory.appendingPathComponent("reset-rpc-\(account).log")
             let outcome = attempt.consume(isCurrentAccount: { true }, clock: { clock }) { request in
-                UsageProcess.run(CommandLine.arguments[0], ["--fake-codex-reset-rpc", account, trace.path],
-                                 timeout: 5, rpc: request, cancel: ModuleCancellation(fixture: true))
+                UsageProcess.codexRPC(CommandLine.arguments[0], request: request, timeout: 5,
+                                      environment: ["CALA_FIXTURE_CODEX_ACCOUNT": account, "CALA_FIXTURE_CODEX_TRACE": trace.path],
+                                      cancel: ModuleCancellation(fixture: true))
             }
             return (outcome, try? String(contentsOf: trace, encoding: .utf8))
         }

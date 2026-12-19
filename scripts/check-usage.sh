@@ -8,11 +8,12 @@ if (( $# > 0 )); then
     exit 2
 fi
 cd "$(dirname "$0")/.."
+python3 Checks/UsagePace/passive-claude.py
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-usage" \
-    Sources/Cala/{Usage,UsageResets,UsagePace,UsageWindow,UsageJSON,UsagePaceHistory,UsageForecastTypes,UsageQuotaHistory,UsageCodexBackfill,Zstd,UsageForecast}.swift \
+    Sources/Cala/{Usage,UsageClaudeRenewal,UsageResets,UsagePace,UsageWindow,UsageJSON,UsagePaceHistory,UsageForecastTypes,UsageQuotaHistory,UsageCodexBackfill,Zstd,UsageForecast}.swift \
     Sources/Cala/{CalendarText,AppPaths,Config,WeatherCore,ClaudeStatusLine,ModulePlan}.swift \
-    Checks/UsagePace/{main,Resets}.swift
+    Checks/UsagePace/{main,Resets,ClaudeRenewal}.swift
 "$out/cala-usage" "$out"

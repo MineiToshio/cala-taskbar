@@ -2,8 +2,26 @@ import AppKit
 import Foundation
 import SwiftUI
 
-if CommandLine.arguments.dropFirst().first == "--fake-codex-reset-rpc" {
-    runResetServerDouble(arguments: Array(CommandLine.arguments.dropFirst(2)))
+if let path = ProcessInfo.processInfo.environment["CALA_FIXTURE_LOCK"] {
+    let fm = FileManager.default
+    let cwd = fm.currentDirectoryPath
+    let probe = open(path, O_RDONLY)
+    var info = stat(), inherited = stat(), device = stat()
+    guard Array(CommandLine.arguments.dropFirst()) == ["-p", "ok", "--model", "haiku", "--max-turns", "1", "--tools", ""],
+          URL(fileURLWithPath: cwd).lastPathComponent.hasPrefix("cala-renew-"),
+          try fm.contentsOfDirectory(atPath: cwd).isEmpty,
+          stat("/dev/null", &device) == 0,
+          (0...2).allSatisfy({ fstat(Int32($0), &info) == 0 && info.st_rdev == device.st_rdev }),
+          probe >= 0, fstat(probe, &info) == 0,
+          [3, 4].contains(where: { fstat(Int32($0), &inherited) == 0 && inherited.st_ino == info.st_ino }),
+          flock(probe, LOCK_EX | LOCK_NB) == -1, errno == EWOULDBLOCK else { exit(2) }
+    exit(0)
+}
+
+if CommandLine.arguments.dropFirst().first == "app-server",
+   let account = ProcessInfo.processInfo.environment["CALA_FIXTURE_CODEX_ACCOUNT"],
+   let trace = ProcessInfo.processInfo.environment["CALA_FIXTURE_CODEX_TRACE"] {
+    runResetServerDouble(arguments: [account, trace])
     exit(0)
 }
 
@@ -403,8 +421,8 @@ let missingClaudeCredential = UsageService.fetchClaude(
     directory: claudeFixture.path, services: [], cancel: claudeFixtureRun, transport: { _, _ in
         contactedClaudeUsage = true
         return (Data(), nil)
-    }, scheduled: true)
-expect("Scheduled Claude usage reports a missing credential without making a request",
+    })
+expect("Claude usage reports a missing credential without making a request",
        missingClaudeCredential.status == 401 && missingClaudeCredential.missingClaudeCredential
        && !missingClaudeCredential.skipped && !contactedClaudeUsage)
 try Data(#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#.utf8).write(to: claudeCredentialFile)
@@ -433,11 +451,6 @@ let expiredClaude = UsageService.fetchClaude(directory: claudeFixture.path, serv
 expect("Expired Claude credentials are rejected locally without probing the CLI or sending a request",
        expiredClaude.status == 401 && expiredClaude.expired && expiredClaude.credentialStamp?.expired == true
        && expiredClaude.error == nil && !probedClaudeCLI && !contactedClaudeUsage)
-let scheduledExpiredClaude = UsageService.fetchClaude(directory: claudeFixture.path, services: [], cancel: claudeFixtureRun,
-    transport: { _, _ in contactedClaudeUsage = true; return (Data(), nil) },
-    scheduled: true, resolveResetVersion: { probedClaudeCLI = true; return "2.1.286" })
-expect("A scheduled check skips an already expired Claude credential without probing the CLI or sending a request",
-       scheduledExpiredClaude.skipped && !scheduledExpiredClaude.expired && !probedClaudeCLI && !contactedClaudeUsage)
 var claudeProbeClock = Date()
 let claudeProbeExpiry = claudeProbeClock.addingTimeInterval(60)
 let expiringClaudeCredential = UsageService.Credential(
@@ -1270,6 +1283,8 @@ do {
 }
 
 checkUsageResets()
+try checkClaudeVersion(in: URL(fileURLWithPath: CommandLine.arguments[1]))
+try checkClaudeRenewal(in: URL(fileURLWithPath: CommandLine.arguments[1]))
 checkResetRequests(in: URL(fileURLWithPath: CommandLine.arguments[1]))
 print("\(passed) PASS, \(failed) FAIL")
 exit(failed == 0 ? 0 : 1)
