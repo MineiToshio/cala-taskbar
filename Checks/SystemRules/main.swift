@@ -855,19 +855,41 @@ let panelCases: [(max: Int, message: Int, maintenance: Bool, meter: Int, rows: I
     (520, 0, false, 42, 6), (520, 0, true, 42, 5), (520, note, false, 42, 5), (520, note, true, 42, 4),
     (520, card, false, 38, 4), (520, card, true, 34, 3)
 ]
-func chrome(_ layout: SystemPanelLayout, message: Int, maintenance: Bool) -> Int {
-    // Padding, “More” row, header, list header, footer and gaps, plus the meters, message and maintenance line.
-    165 + 3 * layout.meterRowHeight + (message == 0 ? 0 : message + 10) + (maintenance ? 24 : 0)
+let startupPanelCases: [(max: Int, message: Int, maintenance: Bool, meter: Int, rows: Int)] = [
+    (640, 0, false, 42, 6), (640, 0, true, 42, 6), (640, note, false, 42, 6), (640, note, true, 42, 6),
+    (640, card, false, 42, 6), (640, card, true, 42, 5),
+    (520, 0, false, 42, 5), (520, 0, true, 42, 5), (520, note, false, 42, 4), (520, note, true, 42, 4),
+    (520, card, false, 34, 3), (520, card, true, 34, 2)
+]
+func chrome(_ layout: SystemPanelLayout, message: Int, maintenance: Bool, startup: Bool) -> Int {
+    // Padding, “More” row, header, list header, footer and gaps, plus the meters, message, maintenance and startup lines.
+    165 + 3 * layout.meterRowHeight + (message == 0 ? 0 : message + 10) + (maintenance ? 24 : 0) + (startup ? 24 : 0)
 }
 expect("L1 con 640 pt caben seis filas y medidores de 42 pt; con 520 pt bajan las filas y luego los medidores", panelCases.allSatisfy { sample in
-    let layout = SystemPanelLayout(messageHeight: sample.message, hasMaintenance: sample.maintenance, maxHeight: sample.max)
+    let layout = SystemPanelLayout(messageHeight: sample.message, hasMaintenance: sample.maintenance, hasStartup: false, maxHeight: sample.max)
     return layout.meterRowHeight == sample.meter && layout.rowLimit == sample.rows
         && layout.listHeight == SystemPanelLayout.height(forRows: sample.rows)
         && layout.expandedListHeight >= layout.listHeight
-        && chrome(layout, message: sample.message, maintenance: sample.maintenance) + layout.expandedListHeight <= sample.max
-}, "\(panelCases.map { SystemPanelLayout(messageHeight: $0.message, hasMaintenance: $0.maintenance, maxHeight: $0.max) }.map { ($0.meterRowHeight, $0.rowLimit) })")
+        && chrome(layout, message: sample.message, maintenance: sample.maintenance, startup: false) + layout.expandedListHeight <= sample.max
+}, "\(panelCases.map { SystemPanelLayout(messageHeight: $0.message, hasMaintenance: $0.maintenance, hasStartup: false, maxHeight: $0.max) }.map { ($0.meterRowHeight, $0.rowLimit) })")
+for sample in startupPanelCases {
+    let layout = SystemPanelLayout(messageHeight: sample.message, hasMaintenance: sample.maintenance,
+                                   hasStartup: true, maxHeight: sample.max)
+    let fits = chrome(layout, message: sample.message, maintenance: sample.maintenance, startup: true)
+        + layout.expandedListHeight <= sample.max
+    let hasDetail = (1...max(1, layout.rowLimit)).allSatisfy { count in
+        [true, false].allSatisfy { showsEstimate in
+            LoadDetailLayout(parentCount: count, showsEstimate: showsEstimate,
+                             listHeight: layout.expandedListHeight).capacity >= 2
+        }
+    }
+    expect("L1b con inicio: \(sample.max) pt, mensaje \(sample.message), mantenimiento \(sample.maintenance)",
+           fits && hasDetail && layout.meterRowHeight >= 34 && layout.rowLimit >= 1
+               && layout.meterRowHeight == sample.meter && layout.rowLimit == sample.rows,
+           "\(layout)")
+}
 expect("L2 cada estado expandido admite subfilas completas en Procesador y Memoria", panelCases.allSatisfy { sample in
-    let panel = SystemPanelLayout(messageHeight: sample.message, hasMaintenance: sample.maintenance, maxHeight: sample.max)
+    let panel = SystemPanelLayout(messageHeight: sample.message, hasMaintenance: sample.maintenance, hasStartup: false, maxHeight: sample.max)
     return (1...panel.rowLimit).allSatisfy { count in
         [true, false].allSatisfy { showsEstimate in
             let detail = LoadDetailLayout(parentCount: count, showsEstimate: showsEstimate,
@@ -878,7 +900,7 @@ expect("L2 cada estado expandido admite subfilas completas en Procesador y Memor
         }
     }
 })
-let tinyPanel = SystemPanelLayout(messageHeight: card, hasMaintenance: true, maxHeight: 440)
+let tinyPanel = SystemPanelLayout(messageHeight: card, hasMaintenance: true, hasStartup: false, maxHeight: 440)
 expect("L2b en pantallas muy bajas los medidores no bajan de 34 pt",
        tinyPanel.meterRowHeight == SystemPanelLayout.minMeterRowHeight && tinyPanel.rowLimit >= 1)
 
@@ -932,11 +954,11 @@ expect("L10 las etiquetas de las subfilas de Memoria suman su fila padre",
        LoadMetric.memory.values(for: memoryChildren, parent: nodeMemory, locale: locale) == ["1,5 GB", "1,0 GB"]
            && nodeMemory.value == "2,5 GB")
 
-let worstPanel = SystemPanelLayout(messageHeight: card, hasMaintenance: true)
-let smallWorst = SystemPanelLayout(messageHeight: card, hasMaintenance: true, maxHeight: 520)
+let worstPanel = SystemPanelLayout(messageHeight: card, hasMaintenance: true, hasStartup: false)
+let smallWorst = SystemPanelLayout(messageHeight: card, hasMaintenance: true, hasStartup: false, maxHeight: 520)
 expect("L11 el peor caso cabe en 640 pt con seis filas y en 520 pt con tres y medidores de 34 pt",
-       chrome(worstPanel, message: card, maintenance: true) + worstPanel.expandedListHeight <= 640 && worstPanel.rowLimit == 6
-           && chrome(smallWorst, message: card, maintenance: true) + smallWorst.expandedListHeight <= 520
+       chrome(worstPanel, message: card, maintenance: true, startup: false) + worstPanel.expandedListHeight <= 640 && worstPanel.rowLimit == 6
+           && chrome(smallWorst, message: card, maintenance: true, startup: false) + smallWorst.expandedListHeight <= 520
            && smallWorst.rowLimit == 3 && smallWorst.meterRowHeight == 34 && smallWorst.chrome == 165 + 3 * 34,
        "\(worstPanel) | \(smallWorst)")
 

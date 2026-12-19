@@ -139,9 +139,10 @@ struct SystemPanelLayout: Equatable {
     static let rowSpacing = 6
     static let cardHeight = 91       // A card with a two-line detail and buttons; shorter cards leave the rest below the list.
     static let noteHeight = 30
-    static let maintenanceHeight = 24  // One discreet line above the footer, with its spacing.
+    static let maintenanceHeight = 24  // Each line includes its spacing.
+    static let startupHeight = 24
     static let listHeaderHeight = 30   // Title and tabs, plus the gap to the first row.
-    /// Flyout padding, “More” row, header, list header, footer and the gaps between them.
+    /// Flyout padding, “More” row, header, list header, footer and their gaps. Maintenance and startup are budgeted separately.
     static let fixedChrome = 165
 
     let maxHeight: Int
@@ -154,8 +155,9 @@ struct SystemPanelLayout: Equatable {
 
     /// Picks the most list rows (up to `maxRows`) whose expanded state still fits two detail lines. On short screens
     /// rows drop to `minRows` first, then the meter rows shrink to `minMeterRowHeight`, then rows drop further.
-    init(messageHeight: Int, hasMaintenance: Bool, maxHeight: Int = Self.maxHeight) {
-        let extra = (messageHeight > 0 ? messageHeight + 10 : 0) + (hasMaintenance ? Self.maintenanceHeight : 0)
+    init(messageHeight: Int, hasMaintenance: Bool, hasStartup: Bool = true, maxHeight: Int = Self.maxHeight) {
+        var extra = (messageHeight > 0 ? messageHeight + 10 : 0) + (hasMaintenance ? Self.maintenanceHeight : 0)
+        extra += hasStartup ? Self.startupHeight : 0
         func fit(meterRow: Int, rows range: ClosedRange<Int>) -> (rows: Int, available: Int)? {
             let available = maxHeight - Self.fixedChrome - 3 * meterRow - extra
             return range.reversed().first { Self.fits(rows: $0, available: available) }.map { ($0, available) }

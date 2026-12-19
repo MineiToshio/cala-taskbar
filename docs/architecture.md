@@ -129,6 +129,16 @@ Other top-level folders: `Checks/` (standalone check executables) and `scripts/`
 
 Permanent-deletion decisions and their review history are in [cleanup-deletion-review.md](cleanup-deletion-review.md).
 
+### Startup items (What starts on your Mac)
+
+| File | Role |
+|---|---|
+| `StartupItemsCore.swift` | Foundation models, plist parsing, guarded path resolution, grouping, summaries and localized text |
+| `StartupItemsScan.swift` | Read-only folder enumeration, file probes and bounded plist reads with a signature callback |
+| `StartupItemsSigning.swift` | Executable signature validation and signer identification through Security |
+| `StartupItemsService.swift` | Background review and summary I/O, main-thread app lookup, and Finder and settings actions |
+| `StartupItemsViews.swift` | Review window, Windows guide, item cards and detail sheets, and the System panel row |
+
 ### Zones
 
 `Zones/*.swift` is the Zones module, see [Zones](#zones).
@@ -328,7 +338,7 @@ The pane measures running container memory while open and requests disk usage on
 
 The monitor tracks continuous critical memory pressure and thermal state separately. `SystemRules` uses those durations for red severity and the smoothed CPU duration for sustained-load guidance. App processes are grouped by bundle path, and multiple running instances leave the group without a quit PID.
 
-`SystemPanelLayout` budgets the list within the 520 pt panel height. It starts with seven rows and subtracts one for a guidance card and one for maintenance. CPU and memory breakdowns reserve one slot for the remainder.
+`SystemPanelLayout` fits up to six list rows within a 640 pt cap or the smaller allowance available on the screen. Fixed chrome is 165 pt. A guidance card is 91 pt, a note is 30 pt, and maintenance and startup each reserve 24 pt. The layout accounts for meters and message spacing and keeps space for expanded details. CPU and memory breakdowns reserve one slot for the remainder. The startup row reads the saved summary. Opening the review window or choosing **Check again** starts a scan.
 
 `SystemPane` passes live monitor and restart state to `SystemPanelView` as a model and callbacks. `SystemRules` and `RestartRules` work on values with Foundation. The SwiftUI views render their results, and AppKit actions run through `SystemAdvice` and `RestartAdvisor`.
 
@@ -338,11 +348,12 @@ The monitor tracks continuous critical memory pressure and thermal state separat
 
 ## Automated checks
 
-The check executables live outside the SwiftPM app target: each `scripts/check-*.sh` compiles a handful of `Sources/Cala` files (the pure, Foundation-only ones, which the scripts verify import nothing else) together with its `Checks/<name>/` sources into a throwaway executable and runs it. `scripts/release.sh` runs every `scripts/check-*.sh` (in parallel; `CALA_CHECKS_SERIAL=1` runs them one by one) before building the release, and `scripts/release.sh --checks-only` runs just the checks on a copy of the working tree. `AGENTS.md` requires them to pass before a change is shipped.
+The check executables live outside the SwiftPM app target: each `scripts/check-*.sh` compiles a handful of `Sources/Cala` files together with its `Checks/<name>/` sources into a throwaway executable and runs it. The scripts guard imports where a source file has a framework restriction. `scripts/release.sh` runs every `scripts/check-*.sh` (in parallel; `CALA_CHECKS_SERIAL=1` runs them one by one) before building the release, and `scripts/release.sh --checks-only` runs just the checks on a copy of the working tree. `AGENTS.md` requires them to pass before a change is shipped.
 
 | Script | Coverage (sources under `Checks/`) |
 |---|---|
 | `scripts/check-rules.sh` | System and restart rules, formatting, calendar text and panel policy (`SystemRules`, `PanelDismiss`) |
+| `scripts/check-startup.sh` | Startup plist parsing, path protections, folder scans, executable signatures, grouping, summaries and bilingual text (`Startup`) |
 | `scripts/check-edge-intent.sh` | Edge reveal, push and hide-delay rules and the bar-hide policy (`EdgeIntent`) |
 | `scripts/check-dock.sh` | The `no-bouncing` backup and restore rules, Dock visibility, relaunch handling and the attention cue; `DockRules.swift` must import only Foundation (`DockRules`) |
 | `scripts/check-menu-bar.sh` | Notch-aware menu-bar regions across displays (`MenuBar`; `MenuBarGeometry.swift` imports only CoreGraphics) |
@@ -406,6 +417,7 @@ What lives in `~/Library/Application Support/Cala/` (the writer in parentheses):
 | File | Purpose |
 |---|---|
 | `config.json`, `config.json.bad` | Settings (`ConfigStore`); a file that cannot be decoded is preserved as `.bad` |
+| `startup-last-scan.json` | Last review date, counts and coverage status, without labels or paths (`StartupItemsStore`) |
 | `zones.json`, `zones.json.bad[.N]` | Zones layouts and per-display assignment (`ZonesStore`) |
 | `debug.log`, `debug.log.1` | The debug log (see [Debug log](#debug-log)) |
 | `report-log.jsonl` | Versioned launch and Tasks request records for problem reports (`ReportLog`) |
@@ -437,6 +449,8 @@ Design, red-team findings and the fixture ladder are in [updates.md](updates.md)
 6. **Surface.** Settings → Help and diagnostics (Advanced options) holds the switches `updateChecks` (default on) and `updateAutoInstall` (default off); a dot on the menu-bar icon and a bar indicator lead to `UpdateWindowController`. `scripts/release.sh` and `scripts/ship.sh` produce and sign the feed (see [Scripts](#scripts)).
 
 ## Code signing and permissions
+**Startup review.** Cala reads `~/Library/LaunchAgents`, `/Library/LaunchAgents` and `/Library/LaunchDaemons`. It uses `SecStaticCode` to validate executable signatures locally, skipping bundle resources and network revocation checks. The review needs no new entitlements, runs none of the listed programs, and skips protected paths, including symlink destinations.
+
 Ad-hoc signed with a fixed designated requirement (`designated => identifier "<bundle id>"`, `local.cala` by default) so macOS keeps Accessibility / Screen Recording grants across rebuilds. Without it, every rebuild invalidates the grants. Private CoreGraphics cursor symbols are resolved with checked `dlopen` / `dlsym`, rather than mandatory link-time symbols. Ad-hoc builds also use the hardened runtime with `packaging/Cala.entitlements` (Apple Events, calendars, location); every `dlopen` targets Apple system frameworks, which library validation allows.
 
 **Nested helpers and signing.** `build.sh` signs each helper with its own identifier before the app: `cala-keychain` as `local.cala.keychain` (ad hoc it keeps its committed signature and `scripts/verify-keychain-helper.sh` checks its cdhash against `packaging/Helpers/cala-keychain.cdhash`; with a Developer ID it is re-signed with the team identity, which the Keychain then trusts), `cala-update` as `local.cala.update`, and `cala-login-focus` as `<bundle id>.login-focus`. There is no `--deep`. The build then verifies all four signatures and that the app, keychain-helper and login-focus identifiers are what the code expects. With `CALA_SIGN_IDENTITY` set, the code is signed with the hardened runtime and a timestamp, ready for `scripts/notarize.sh`; ad hoc, grants survive rebuilds through the fixed requirement above.

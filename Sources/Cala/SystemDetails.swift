@@ -28,6 +28,7 @@ struct SystemDetailsModel {
         let icon: String
         let value: String?
         var showsPressure = false
+        var help: String? = nil
     }
 
     struct Section {
@@ -70,12 +71,15 @@ struct SystemDetailsModel {
                 Row(label: calendarText("Reserved by the system", "Reservada por el sistema"), icon: "gearshape",
                     value: memoryText(memoryWired)),
                 Row(label: calendarText("Compressed", "Comprimida"), icon: "arrow.down.right.and.arrow.up.left",
-                    value: memoryText(memoryCompressed)),
+                    value: memoryText(memoryCompressed),
+                    help: StartupText.compressedMemoryHelp()),
                 Row(label: calendarText("Pressure", "Presión"), icon: "gauge.with.dots.needle.67percent",
-                    value: SystemRules.memoryStatus(pressure, state: pressureState), showsPressure: true),
+                    value: SystemRules.memoryStatus(pressure, state: pressureState), showsPressure: true,
+                    help: StartupText.memoryPressureHelp()),
                 Row(label: calendarText("Memory on disk", "Memoria en disco"), icon: "internaldrive",
                     value: calendarText("\(memoryText(swapUsed)) of \(memoryText(swapTotal))",
-                                        "\(memoryText(swapUsed)) de \(memoryText(swapTotal))"))
+                                        "\(memoryText(swapUsed)) de \(memoryText(swapTotal))"),
+                    help: StartupText.memoryOnDiskHelp())
             ], note: calendarText("The Mac uses the disk when it runs short of memory.",
                                   "El Mac usa el disco cuando se queda corto de memoria.")),
             Section(title: calendarText("Mac activity", "Actividad del Mac"), icon: "waveform.path", rows: [
@@ -159,6 +163,8 @@ struct SystemDetailsView: View {
                     .flyoutSecondary()
                     .frame(height: 18)
                     .accessibilityElement(children: .combine)
+                    .help(row.help ?? "")
+                    .accessibilityHint(row.help ?? "")
                 }
             }
 

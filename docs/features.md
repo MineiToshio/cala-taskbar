@@ -186,6 +186,18 @@ For Processor and Memory, Cala runs `/bin/ps` while **System and others** is exp
 - **Processor.** On reopening, Cala immediately shows the last validated list when it is at most 30 seconds old, marked **Previous sample** while it refreshes. The large CPU number uses that same window so the rows, including **System and others**, add up to it. The graph continues to show the global sample history. **Quit…** and **Go to…** require a validated reading from the current opening that is less than four seconds old.
 - **Memory.** Each process scan provides memory footprints in one pass. Cala can show the last list for up to 30 seconds while it refreshes. If none is available, the list shows a short status until the first reading. Cala scales overlapping footprints proportionally if their sum exceeds used memory. **System and others** shows any positive remainder.
 
+In **Details → Memory**, Pressure, Compressed and Memory on disk each have a tooltip and a VoiceOver hint. The **At startup and in the background** row under Maintenance opens the startup review.
+
+## What starts on your Mac
+
+Choose **Review…** in the System panel to see startup files in your account's LaunchAgents folder and the Mac's shared LaunchAgents and LaunchDaemons folders. The panel shows **Not checked yet** until the first review, then shows the saved count and date. The window reviews the files when it opens and when you choose **Check again**.
+
+The window shows configurations with a program present, missing destinations, destinations Cala couldn't check, placeholders and incomplete files, and unreadable files. It explains when each configuration asks to start. A valid signature identifies the executable's signer. A likely associated app is an estimate, and an interpreter's signature does not identify who wrote its script.
+
+Cala reports any folder it couldn't read. The review covers files in those three folders. System Settings shows additional login items and background activity.
+
+Use **What is this?** for details, **Show in Finder** to locate the configuration file, or **Open System Settings** to review macOS's controls. Cala's review is read-only. The **Mac for Windows users** tab maps familiar Windows tools to their Mac equivalents.
+
 ## Music
 Hidden by default: move **Music** to the bar or More in Settings → Tray. It controls YouTube Music from the tray with two sources, picked automatically (a picker appears when more than one is available):
 - **YouTube Music (Cala):** a player embedded in Cala. Sign in once in Cala's own login panel (closing it does not stop the audio). **Keep player ready** loads it at startup after you have signed in.
@@ -297,7 +309,7 @@ For sustained CPU load, the message distinguishes how long the Mac has been busy
 The panel’s **Quit…** button is available for a single eligible app instance and asks for confirmation. For a standalone tool with a known launcher, **Go to <app>** brings that app forward. Memory guidance prefers the largest eligible app and shows its footprint.
 
 ## Developer checks and system panel fixtures
-From the repository root, run every `scripts/check-*.sh`. See [architecture.md](architecture.md#automated-checks) for the check inventory, including `scripts/check-settings.sh` and `scripts/check-statusline.sh`. To render the sample panels in light and dark mode, build and run the debug executable:
+From the repository root, run every `scripts/check-*.sh`. See [architecture.md](architecture.md#automated-checks) for the check inventory, including `scripts/check-settings.sh`, `scripts/check-statusline.sh` and `scripts/check-startup.sh`. To render the sample panels in light and dark mode, build and run the debug executable:
 
 ```sh
 swift build && .build/debug/Cala --render-system "$TMPDIR/cala-system" -AppleLanguages '(es)'

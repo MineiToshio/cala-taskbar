@@ -627,6 +627,8 @@ struct SystemPanelModel {
     var memoryHistory: [Double]
     var energyHistory: [Double] = []
     var maintenance: (text: String, strong: Bool, more: Int)?
+    var startupRow: [String]
+    var startupAccessibility: String
     var tab: Int
     var icons: [String: NSImage] = [:]
     var expandedKey: String?
@@ -759,6 +761,7 @@ struct SystemPane: View {
     var maxHeight = SystemPanelLayout.maxHeight
     @ObservedObject private var m = SystemMonitor.shared
     @ObservedObject private var advisor = RestartAdvisor.shared
+    @ObservedObject private var startup = StartupItemsStore.shared
     @State private var page = Page.main
     @State private var tab = 0
     @State private var expandedKey: String?
@@ -783,6 +786,10 @@ struct SystemPane: View {
                                 onAction: { perform($0, from: snapshot) },
                                 onDetailAction: { performDetail($0, from: snapshot) },
                                 openRestart: { m.setRestExpanded(false); page = .restart },
+                                openStartup: {
+                                    (NSApp.delegate as? AppDelegate)?.tray.flyout?.hide()
+                                    StartupWindowController.shared.show()
+                                },
                                 openDetails: { m.setRestExpanded(false); page = .details })
             case .restart: RestartPane { page = .main }
             case .details:
@@ -801,6 +808,7 @@ struct SystemPane: View {
             m.setProcessPanelOpen(false)
         }
         .onAppear {
+            startup.loadSummaryIfNeeded()
             m.setProcessPanelOpen(true)
             m.tick()
             let preferred = SystemMetric(rawValue: ConfigStore.shared.config.monitorBarMetric) ?? .cpu
@@ -842,8 +850,13 @@ struct SystemPane: View {
 
     private func panelModel(_ snapshot: LoadSnapshot) -> SystemPanelModel {
         let maintenance = advisor.visible ? RestartRules.summary(advisor.advice, lang: appLanguage) : nil
+        let now = Date()
+        let startupRow = StartupText.row(summary: startup.summary, now: now)
+        let startupAccessibility = StartupText.rowAccessibility(summary: startup.summary, now: now)
         var model = SystemPanelModel(snapshot: snapshot, cpuHistory: m.cpuHistory, memoryHistory: m.memoryHistory,
-                                     energyHistory: m.energyHistory, maintenance: maintenance, tab: tab, expandedKey: expandedKey,
+                                     energyHistory: m.energyHistory, maintenance: maintenance, startupRow: startupRow,
+                                     startupAccessibility: startupAccessibility,
+                                     tab: tab, expandedKey: expandedKey,
                                      reservesExpandedHeight: reservesExpandedHeight, restProbe: m.restProbe,
                                      currentUID: getuid(), cores: ProcessInfo.processInfo.activeProcessorCount,
                                      reservation: reservation, maxHeight: maxHeight)
@@ -865,6 +878,7 @@ struct SystemPanelView: View {
     let onAction: (SystemAction) -> Void
     var onDetailAction: (SystemAction) -> Void = { _ in }
     let openRestart: () -> Void
+    var openStartup: () -> Void = {}
     let openDetails: () -> Void
 
     var body: some View {
@@ -902,6 +916,8 @@ struct SystemPanelView: View {
                 if slots.hasMaintenance {
                     maintenanceSlot
                 }
+                StartupRow(variants: model.startupRow, accessibility: model.startupAccessibility, open: openStartup)
+                    .frame(height: CGFloat(SystemPanelLayout.startupHeight - 8))
                 footer
             }
         }

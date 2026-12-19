@@ -80,8 +80,13 @@ enum SystemFixtures {
             energyHistory.append(total * (0.7 + wobble))
         }
         energyHistory.append(total)
+        let reviewDate = Date(timeIntervalSinceReferenceDate: 0)
+        let startup = StartupScanSummary(date: reviewDate, configurations: 16, placeholders: 0, unreadable: 0, complete: true)
+        let startupRow = Array(StartupText.row(summary: startup, now: reviewDate).prefix(1))
         return SystemPanelModel(snapshot: snapshot, cpuHistory: history, memoryHistory: memoryHistory,
-                                energyHistory: energyHistory, maintenance: maintenance, tab: tab ?? SystemPanelModel.initialTab(snapshot), icons: icons)
+                                energyHistory: energyHistory, maintenance: maintenance, startupRow: startupRow,
+                                startupAccessibility: StartupText.rowAccessibility(summary: startup, now: reviewDate),
+                                tab: tab ?? SystemPanelModel.initialTab(snapshot), icons: icons)
     }
 
     static let all: [(name: String, model: SystemPanelModel)] = {
