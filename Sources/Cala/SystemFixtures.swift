@@ -92,11 +92,11 @@ enum SystemFixtures {
                                 tab: tab ?? SystemPanelModel.initialTab(snapshot), icons: icons)
     }
 
-    static func startupPanel(summary: StartupScanSummary) -> some View {
+    static func startupPanel(summary: StartupScanSummary?, now: Date) -> some View {
         let sample = snapshot(cpu: 21, smoothed: 22, loads: [safari, mail, chrome, preview, terminalApp, calendar, notes])
         var panel = model(sample, loadIcons: false)
-        panel.startupRow = StartupText.row(summary: summary, now: summary.date)
-        panel.startupAccessibility = StartupText.rowAccessibility(summary: summary, now: summary.date)
+        panel.startupRow = StartupText.row(summary: summary, now: now)
+        panel.startupAccessibility = StartupText.rowAccessibility(summary: summary, now: now)
         return SystemPanelView(model: panel, onTab: { _ in }, onAction: { _ in }, openRestart: {}, openDetails: {})
             .padding(18).frame(width: CGFloat(SystemPanelLayout.width))
             .flyoutControls().themedPanel(theme: .named("system"))

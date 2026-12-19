@@ -627,7 +627,7 @@ struct SystemPanelModel {
     var memoryHistory: [Double]
     var energyHistory: [Double] = []
     var maintenance: (text: String, strong: Bool, more: Int)?
-    var startupRow: [String]
+    var startupRow: StartupRowText
     var startupAccessibility: String
     var tab: Int
     var icons: [String: NSImage] = [:]
@@ -932,7 +932,7 @@ struct SystemPanelView: View {
                 if slots.hasMaintenance {
                     maintenanceSlot
                 }
-                StartupRow(variants: model.startupRow, accessibility: model.startupAccessibility, open: openStartup)
+                StartupRow(text: model.startupRow, accessibility: model.startupAccessibility, openWindow: openStartup)
                     .frame(height: CGFloat(SystemPanelLayout.startupHeight - 8))
                 footer
             }

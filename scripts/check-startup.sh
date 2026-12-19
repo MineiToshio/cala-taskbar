@@ -37,7 +37,6 @@ approved = {
         'open(resolved, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)',
     ],
     "StartupItemsService.swift": [
-        'NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Console.app", isDirectory: true))',
         'NSWorkspace.shared.activateFileViewerSelecting([selection])',
         'Self.summaryFile.save(summary)',
         'StartupSummaryFile(directory: NSHomeDirectory() + "/Library/Application Support/Cala")',

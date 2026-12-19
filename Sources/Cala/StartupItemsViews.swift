@@ -2,22 +2,21 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class StartupWindowController: NSObject, NSWindowDelegate {
+final class StartupWindowController {
     static let shared = StartupWindowController()
     private var window: NSWindow?
 
     func show() {
         let store = StartupItemsStore.shared
         if window == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 640),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 660),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.delegate = self
             let host = NSHostingView(rootView: StartupWindowView(store: store))
             host.sizingOptions = []
             window.contentView = host
-            window.contentMinSize = NSSize(width: 620, height: 460)
+            window.contentMinSize = NSSize(width: 720, height: 480)
             window.center()
             self.window = window
         }
@@ -25,29 +24,31 @@ final class StartupWindowController: NSObject, NSWindowDelegate {
         window.title = StartupText.windowTitle()
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
-        (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
         store.scan()
     }
 }
 
 struct StartupRow: View {
-    let variants: [String]
+    let text: StartupRowText
     let accessibility: String
-    let open: () -> Void
+    let openWindow: () -> Void
 
     var body: some View {
-        Button(action: open) {
-            HStack(spacing: 4) {
-                Image(systemName: "power").font(.system(size: 10))
+        Button(action: openWindow) {
+            HStack(spacing: 5) {
+                Image(systemName: "power").font(.system(size: 10)).frame(width: 14)
+                Text(text.title).lineLimit(1).fixedSize()
+                Spacer(minLength: 8)
                 ViewThatFits(in: .horizontal) {
-                    ForEach(variants.dropLast(), id: \.self) { variant in
-                        Text(variant).fixedSize(horizontal: true, vertical: false)
+                    if let stale = text.stale {
+                        HStack(spacing: 0) {
+                            Text(stale + " · ")
+                            count
+                        }.fixedSize()
                     }
-                    Text(variants.last ?? "").lineLimit(1)
+                    count.fixedSize()
                 }
-                Spacer(minLength: 4)
-                Text(StartupText.review())
-                    .fixedSize()
                 Image(systemName: "chevron.right").font(.system(size: 9))
             }
             .font(.system(size: 11))
@@ -60,302 +61,954 @@ struct StartupRow: View {
         .accessibilityLabel(accessibility)
         .accessibilityHint(StartupText.rowHint())
     }
+
+    private var count: some View {
+        Text(text.count).monospacedDigit().foregroundStyle(Color(nsColor: .labelColor))
+    }
+}
+
+private enum StartupColors {
+    // Blend the system label colors to retain hierarchy and reach 4.5:1 even over selection.
+    static let secondary = Color(nsColor: NSColor(name: nil) { appearance in
+        var color = NSColor.labelColor
+        appearance.performAsCurrentDrawingAppearance {
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            color = NSColor.secondaryLabelColor.blended(withFraction: dark ? 0.18 : 0.27, of: .labelColor) ?? .labelColor
+        }
+        return color
+    })
+}
+
+private enum StartupJump: Hashable {
+    case group(StartupGroupKey), row(String), leftovers, otherFiles
+}
+
+private struct StartupRowFrames: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
 }
 
 struct StartupWindowView: View {
-    enum Tab { case inventory, guide }
-
     @ObservedObject private var store: StartupItemsStore
-    @State private var tab: Tab
-    @State private var selectedItem: StartupItem?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var listFocused: Bool
+    @State private var selection: String?
+    @State private var inspectorShown: Bool
+    @State private var otherExpanded: Bool
+    @State private var finderError = false
+    @State private var rowFrames: [String: CGRect] = [:]
+    @State private var viewportHeight: CGFloat = 0
+    private let technicalExpanded: Bool
     private let scrollAnchor: UnitPoint?
+    private let focusList: Bool
 
-    init(store: StartupItemsStore, tab: Tab = .inventory, scrollAnchor: UnitPoint? = nil) {
+    init(store: StartupItemsStore, selected: String? = nil, otherExpanded: Bool = false,
+         technicalExpanded: Bool = false, scrollAnchor: UnitPoint? = nil, focusList: Bool = true) {
         self.store = store
-        _tab = State(initialValue: tab)
+        _selection = State(initialValue: selected)
+        _inspectorShown = State(initialValue: selected != nil)
+        _otherExpanded = State(initialValue: otherExpanded)
+        self.technicalExpanded = technicalExpanded
         self.scrollAnchor = scrollAnchor
+        self.focusList = focusList
     }
 
     var body: some View {
-        TabView(selection: $tab) {
-            inventory
-                .tabItem { Text(StartupText.inventoryTab()) }
-                .tag(Tab.inventory)
-            WindowsGuideView(store: store)
-                .tabItem { Text(StartupText.guideTab()) }
-                .tag(Tab.guide)
+        HStack(spacing: 0) {
+            mainContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if inspectorShown {
+                Divider()
+                inspector.frame(width: 340)
+                    .frame(maxHeight: .infinity)
+                    .background { VisualEffect(material: .sidebar) }
+            }
         }
-        .padding(16)
-        .sheet(item: $selectedItem) { item in
-            StartupWhatIsSheet(item: item, store: store, appNames: store.publishedInventory?.appNames ?? [:])
+        .background(Color(nsColor: .windowBackgroundColor))
+        .background {
+            Button(StartupText.showInspector()) { toggleInspector() }
+                .keyboardShortcut("i")
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .focusable(false)
+                .accessibilityHidden(true)
+        }
+        .onKeyPress(.escape) {
+            if inspectorShown { closeInspector() }
+            return .handled
+        }
+        .defaultFocus($listFocused, focusList)
+        .alert(StartupText.finderUnavailable(), isPresented: $finderError) {
+            Button(tx("OK", "Aceptar"), role: .cancel) {}
         }
     }
 
-    private var inventory: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-            Divider()
+    @ViewBuilder private var mainContent: some View {
+        if let published = store.publishedInventory {
+            let result = published.result
+            if result.unavailableFolders.count == StartupDomain.allCases.count {
+                ContentUnavailableView {
+                    Label(StartupText.allFailedTitle(), systemImage: "folder.badge.questionmark").foregroundStyle(StartupColors.secondary)
+                } description: {
+                    Text(StartupText.allFailedBody()).foregroundStyle(StartupColors.secondary)
+                } actions: {
+                    StartupScanButton(store: store)
+                }
+            } else {
+                inventory(published)
+            }
+        } else {
+            StartupScanningView()
+        }
+    }
+
+    private func inventory(_ published: StartupItemsStore.PublishedInventory) -> some View {
+        let presentation = published.presentation
+        let showEmpty = presentation.groups.isEmpty && (presentation.leftovers.isEmpty || !published.result.isComplete)
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    if let published = store.publishedInventory {
-                        let result = published.inventory.result
-                        coverageWarnings(result)
-                        if result.items.isEmpty && result.isComplete {
-                            Text(StartupText.empty())
+                VStack(alignment: .leading, spacing: 20) {
+                    StartupHeader(store: store, result: published.result, presentation: presentation,
+                                  showSettings: !showEmpty) { target in
+                        if target == .otherFiles { otherExpanded = true }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(target, anchor: .top)
                         }
-                        ForEach(published.inventory.rows) { row in
-                            StartupInventoryRowView(row: row, store: store, appNames: published.appNames) {
-                                selectedItem = $0
+                    }
+                    VStack(alignment: .leading, spacing: 28) {
+                        if showEmpty {
+                            ContentUnavailableView {
+                                Label(StartupText.emptyTitle(), systemImage: "power").foregroundStyle(StartupColors.secondary)
+                            } description: {
+                                Text(StartupText.emptyBody()).foregroundStyle(StartupColors.secondary)
+                            } actions: {
+                                StartupSettingsButton(store: store)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 272)
+                        }
+                        if !presentation.groups.isEmpty {
+                            LazyVStack(spacing: 12) {
+                                ForEach(presentation.groups) { group in
+                                    StartupGroupCard(group: group, icon: published.icons[group.key]) { item in
+                                        itemRow(item, group: group.key)
+                                    }
+                                    .id(StartupJump.group(group.key))
+                                }
                             }
                         }
-                    } else if store.scanning {
-                        Text(StartupText.firstScan())
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 2)
-                .padding(.vertical, 4)
-            }
-            .defaultScrollAnchor(scrollAnchor)
-            Text(StartupText.footerNote())
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(16)
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(StartupText.intro())
-            Text(StartupText.coverage())
-                .foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                Button(StartupText.openSettings(), action: store.openLoginItemsSettings)
-                Text(StartupText.readOnly())
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            HStack(spacing: 8) {
-                if let result = store.publishedInventory?.inventory.result {
-                    Text(StartupText.scanned(result.date))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if store.scanning {
-                    ProgressView().controlSize(.small).accessibilityHidden(true)
-                }
-                Button(store.scanning ? StartupText.checking() : StartupText.checkAgain(), action: store.scan)
-                    .disabled(store.scanning)
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    @ViewBuilder
-    private func coverageWarnings(_ result: StartupScanResult) -> some View {
-        if result.unavailableFolders.count == StartupDomain.allCases.count {
-            Label(StartupText.allFailed(), systemImage: "info.circle")
-        } else {
-            ForEach(result.unavailableFolders, id: \.folder.domain) { issue in
-                Label(StartupText.incomplete(issue.folder.domain), systemImage: "info.circle")
-            }
-        }
-    }
-
-}
-
-private struct StartupInventoryRowView: View {
-    let row: StartupInventoryRow
-    let store: StartupItemsStore
-    let appNames: [String: String]
-    let showDetails: (StartupItem) -> Void
-
-    var body: some View {
-        switch row {
-        case .section(let section, let count):
-            Text(StartupText.section(section, count: count))
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-        case .placeholdersNote:
-            Text(StartupText.placeholdersNote())
-                .foregroundStyle(.secondary)
-        case .group(let signer, let count):
-            Text(StartupText.group(signer, count: count))
-                .font(.subheadline.weight(.medium))
-                .accessibilityAddTraits(.isHeader)
-        case .item(let item):
-            StartupItemCard(item: item, appNames: appNames, store: store, showDetails: { showDetails(item) })
-        }
-    }
-}
-
-private extension StartupItem {
-    var definitionExplanation: String {
-        switch definition {
-        case .job: return StartupText.whatItIs(domain)
-        case .placeholder: return StartupText.placeholdersNote()
-        case .incomplete(let reason): return StartupText.incomplete(reason)
-        case .unreadable(let reason): return StartupText.unreadable(reason)
-        }
-    }
-}
-
-struct StartupItemCard: View {
-    let item: StartupItem
-    let appNames: [String: String]
-    let store: StartupItemsStore
-    let showDetails: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(StartupText.cardTitle(item, appNames: appNames)).fontWeight(.medium)
-            if case .job(let job) = item.definition {
-                Text(StartupText.scope(item.domain) + " · " + StartupText.when(job, domain: item.domain))
-                    .foregroundStyle(.secondary)
-                Text(StartupText.target(item.target))
-                ForEach(StartupText.interpreterDetails(item), id: \.self) { detail in
-                    Text(detail)
-                }
-            } else if item.definition != .placeholder {
-                Text(item.definitionExplanation)
-                    .foregroundStyle(.secondary)
-            }
-            HStack(spacing: 8) {
-                Button(StartupText.whatIsThis(), action: showDetails)
-                    .accessibilityLabel(StartupText.cardAction(StartupText.whatIsThis(), item: item))
-                StartupFinderButton(item: item, store: store)
-            }
-            .controlSize(.small)
-            .padding(.top, 3)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
-
-struct StartupWhatIsSheet: View {
-    let item: StartupItem
-    let store: StartupItemsStore
-    let appNames: [String: String]
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(StartupText.label(of: item))
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    field(StartupText.whatItIs(), item.definitionExplanation)
-                    if case .job(let job) = item.definition {
-                        field(StartupText.signatureLabel(forLauncher: item.interpreter?.launcher != nil),
-                              StartupText.signature(item.signature))
-                        field(StartupText.associatedAppLabel(), StartupText.associatedApp(item, appNames: appNames))
-                        field(StartupText.whenLabel(), StartupText.when(job, domain: item.domain))
-                        fileField
-                        field(StartupText.programLabel(), StartupText.program(item))
-                        ForEach(StartupText.interpreterDetails(item), id: \.self) { detail in
-                            Text(detail)
+                        if !presentation.leftovers.isEmpty {
+                            VStack(alignment: .leading, spacing: 14) {
+                                SectionTitle(text: StartupText.leftoversTitle())
+                                StartupSectionNote(StartupText.leftoversNote())
+                                fileCard(presentation.leftovers, symbol: "app.dashed", compact: false)
+                            }
+                            .id(StartupJump.leftovers)
                         }
-                        field(StartupText.howToTurnItOffLabel(), StartupText.howToTurnItOff())
-                        Button(StartupText.openSettings(), action: store.openLoginItemsSettings)
-                        Text(StartupText.sheetNote())
-                            .foregroundStyle(.secondary)
-                    } else {
-                        fileField
+                        if !presentation.emptyFiles.isEmpty || !presentation.unreadable.isEmpty {
+                            otherFiles(presentation)
+                                .id(StartupJump.otherFiles)
+                        }
+                    }
+                    .focusable()
+                    .focusEffectDisabled()
+                    .focused($listFocused)
+                    .onAppear { if focusList { listFocused = true } }
+                    .onMoveCommand { direction in
+                        switch direction {
+                        case .up: move(-1, in: presentation, proxy: proxy)
+                        case .down: move(1, in: presentation, proxy: proxy)
+                        default: break
+                        }
+                    }
+                    .onKeyPress(keys: [.return, .space]) { _ in
+                        if selection == nil { move(1, in: presentation, proxy: proxy) }
+                        guard selection != nil else { return .ignored }
+                        inspectorShown = true
+                        return .handled
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+                .frame(maxWidth: 760, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
+                .padding(.bottom, 28)
+                .frame(maxWidth: .infinity)
             }
-            Divider()
-            HStack {
-                StartupFinderButton(item: item, store: store, showExplanation: true)
-                Spacer()
-                Button(StartupText.done()) { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+            .coordinateSpace(name: "startup-scroll")
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.onChange(of: geometry.size.height, initial: true) { _, height in
+                        viewportHeight = height
+                    }
+                }
             }
+            .onPreferenceChange(StartupRowFrames.self) { rowFrames = $0 }
+            .defaultScrollAnchor(scrollAnchor)
         }
-        .padding(20)
-        .frame(width: 540, height: 390)
     }
 
-    private var fileField: some View {
-        field(StartupText.fileLabel(), item.plistPath)
+    private func itemRow(_ item: StartupItem, group: StartupGroupKey? = nil, symbol: String? = nil,
+                         compact: Bool = false) -> some View {
+        StartupItemRow(item: item, group: group, symbol: symbol, compact: compact,
+                       selected: selection == item.id, focused: listFocused, select: {
+            guard selection != item.id || !inspectorShown else { return }
+            listFocused = true
+            selection = item.id
+            inspectorShown = true
+        }, reveal: { reveal(item) })
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: StartupRowFrames.self,
+                                       value: [item.id: geometry.frame(in: .named("startup-scroll"))])
+            }
+        }
+        .id(StartupJump.row(item.id))
     }
 
-    private func field(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.subheadline.weight(.semibold))
-            Text(value)
+    private func fileCard(_ items: [StartupItem], symbol: String, compact: Bool) -> some View {
+        Card {
+            ForEach(items) { item in
+                if item.id != items.first?.id { RowDivider() }
+                itemRow(item, symbol: symbol, compact: compact)
+            }
         }
-        .accessibilityElement(children: .combine)
+    }
+
+    private func otherFiles(_ presentation: StartupPresentation) -> some View {
+        DisclosureGroup(isExpanded: $otherExpanded) {
+            VStack(alignment: .leading, spacing: 16) {
+                if !presentation.emptyFiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        fileTitle(StartupText.emptyFilesTitle(presentation.emptyFiles.count))
+                        StartupSectionNote(StartupText.emptyFilesNote())
+                        fileCard(presentation.emptyFiles, symbol: "doc", compact: true)
+                    }
+                }
+                if !presentation.unreadable.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        fileTitle(StartupText.unreadableTitle(presentation.unreadable.count))
+                        StartupSectionNote(StartupText.unreadableNote())
+                        fileCard(presentation.unreadable, symbol: "doc.questionmark", compact: true)
+                    }
+                }
+            }
+            .padding(.top, 12)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(StartupText.otherFilesTitle(presentation.emptyFiles.count + presentation.unreadable.count))
+                    .font(.system(size: 13, weight: .semibold))
+                StartupSectionNote(StartupText.otherFilesNote())
+            }
+        }
+    }
+
+    private func fileTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+    }
+
+    private var inspector: some View {
+        let published = store.publishedInventory
+        let group = published?.presentation.groups.first { $0.items.contains { $0.id == selection } }
+        let item = published?.result.items.first { $0.id == selection }
+        return StartupInspector(item: item, group: group, icon: group.flatMap { published?.icons[$0.key] },
+                                appNames: published?.appNames ?? [:], gone: selection != nil,
+                                store: store, close: closeInspector, reveal: reveal,
+                                initialTechnicalExpanded: technicalExpanded)
+            .id(selection)
+    }
+
+    private func move(_ step: Int, in presentation: StartupPresentation, proxy: ScrollViewProxy) {
+        var rows = presentation.groups.flatMap(\.items) + presentation.leftovers
+        if otherExpanded { rows += presentation.emptyFiles + presentation.unreadable }
+        guard !rows.isEmpty else { return }
+        let index = rows.firstIndex { $0.id == selection }.map { max(0, min(rows.count - 1, $0 + step)) }
+        let row = rows[index ?? (step > 0 ? 0 : rows.count - 1)]
+        selection = row.id
+        if let frame = rowFrames[row.id], frame.minY >= 0, frame.maxY <= viewportHeight { return }
+        proxy.scrollTo(StartupJump.row(row.id), anchor: .center)
+    }
+
+    private func toggleInspector() {
+        if inspectorShown { closeInspector() }
+        else { inspectorShown = true }
+    }
+
+    private func closeInspector() {
+        inspectorShown = false
+        listFocused = true
+    }
+
+    private func reveal(_ item: StartupItem) {
+        store.reveal(item) { finderError = true }
     }
 }
 
-private struct StartupFinderButton: View {
-    let item: StartupItem
-    let store: StartupItemsStore
-    var showExplanation = false
-    @State private var unavailable = false
+private struct StartupScanButton: View {
+    @ObservedObject var store: StartupItemsStore
 
     var body: some View {
-        let disabled = !item.canReveal
-        VStack(alignment: .leading, spacing: 4) {
-            Button(StartupText.showInFinder()) {
-                unavailable = false
-                store.reveal(item) { unavailable = true }
+        Button { store.scan() } label: {
+            if store.scanning {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(StartupText.checking())
+                }
+            } else {
+                Label(StartupText.checkAgain(), systemImage: "arrow.clockwise")
             }
-            .disabled(disabled)
-            .accessibilityLabel(StartupText.cardAction(StartupText.showInFinder(), item: item))
-            .accessibilityHint(disabled ? StartupText.finderUnavailable() : "")
-            .help(disabled ? StartupText.finderUnavailable() : "")
-            if unavailable || (showExplanation && disabled) {
-                Text(StartupText.finderUnavailable())
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .keyboardShortcut("r")
+        .disabled(store.scanning)
+        .fixedSize()
+    }
+}
+
+private struct StartupSettingsButton: View {
+    let store: StartupItemsStore
+    var fullWidth = false
+
+    var body: some View {
+        Button { store.openLoginItemsSettings() } label: {
+            Label(StartupText.openLoginItems(), systemImage: "gearshape").fixedSize()
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+    }
+}
+
+private struct StartupSectionNote: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(StartupColors.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct StartupHeader: View {
+    @ObservedObject var store: StartupItemsStore
+    let result: StartupScanResult
+    let presentation: StartupPresentation
+    let showSettings: Bool
+    let jump: (StartupJump) -> Void
+    @State private var showingCoverage = false
+
+    private var title: String {
+        let count = presentation.counts.starting
+        return result.isComplete ? StartupText.headerTitle(count) : StartupText.headerTitleAtLeast(count)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    heading.fixedSize()
+                    Spacer(minLength: 0)
+                    StartupScanButton(store: store)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    heading
+                    StartupScanButton(store: store)
+                }
             }
+            Text(StartupText.headerSubtitle()).font(.system(size: 13)).foregroundStyle(StartupColors.secondary)
+                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 560, alignment: .leading)
+            Text(StartupText.checkedAt(result.date) + " · " + StartupText.readOnly())
+                .font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button { showingCoverage.toggle() } label: {
+                Label(StartupText.whatCalaChecks(), systemImage: "info.circle")
+                    .labelStyle(.titleAndIcon)
+            }
+            .font(.system(size: 11.5))
+            .buttonStyle(.link)
+            .popover(isPresented: $showingCoverage, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(StartupText.whatCalaChecksBody()).fixedSize(horizontal: false, vertical: true)
+                    folderPaths(StartupDomain.allCases).textSelection(.enabled)
+                }.padding(14).frame(width: 340)
+            }
+            if !result.isComplete {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle").foregroundStyle(StartupColors.secondary).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(StartupText.noticeIncomplete(result.unavailableFolders.count))
+                            .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                        folderPaths(result.unavailableFolders.map(\.folder.domain))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+            }
+            if showSettings || !chips.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        chipRow.fixedSize()
+                        Spacer(minLength: 0)
+                        if showSettings { StartupSettingsButton(store: store) }
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        StartupChipLayout { chipButtons }
+                        if showSettings {
+                            StartupSettingsButton(store: store).frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
+                }.padding(.top, 4)
+            }
+        }
+    }
+
+    private var heading: some View {
+        Text(title).font(.system(size: 22, weight: .bold)).monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func folderPaths(_ domains: [StartupDomain]) -> some View {
+        Text(domains.map { StartupText.folder($0) }.joined(separator: "\n"))
+            .font(.system(size: 11, design: .monospaced)).foregroundStyle(StartupColors.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private struct Chip: Identifiable {
+        let id: StartupJump
+        let text: String
+        let symbol: String
+        var attention = false
+    }
+
+    private var chips: [Chip] {
+        let counts = presentation.counts
+        var chips: [Chip] = []
+        if counts.leftovers > 0 {
+            chips.append(Chip(id: .leftovers, text: StartupText.chipLeftovers(counts.leftovers), symbol: "app.dashed"))
+        }
+        if counts.unknownAuthor > 0 {
+            let key: StartupGroupKey = presentation.groups.contains { $0.key == .unknownInAccount } ? .unknownInAccount : .unknownAuthor
+            chips.append(Chip(id: .group(key), text: StartupText.chipUnknown(counts.unknownAuthor),
+                              symbol: "questionmark.circle", attention: true))
+        }
+        if counts.invalidSignature > 0 {
+            chips.append(Chip(id: .group(.invalidSignature), text: StartupText.chipInvalid(counts.invalidSignature),
+                              symbol: "exclamationmark.shield", attention: true))
+        }
+        if counts.notChecked > 0 {
+            chips.append(Chip(id: .group(.notVerified), text: StartupText.chipNotChecked(counts.notChecked), symbol: "eye.slash"))
+        }
+        return chips
+    }
+
+    private var chipRow: some View { HStack(spacing: 8) { chipButtons } }
+
+    private var chipButtons: some View {
+        ForEach(chips) { chip in
+            StartupChip(text: chip.text, symbol: chip.symbol, attention: chip.attention) { jump(chip.id) }
         }
     }
 }
 
-struct WindowsGuideView: View {
-    let store: StartupItemsStore
+private struct StartupChipLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let (frames, height) = flow(width: proposal.width ?? .infinity, subviews: subviews)
+        return CGSize(width: frames.map(\.maxX).max() ?? 0, height: height)
+    }
 
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let (frames, _) = flow(width: bounds.width, subviews: subviews)
+        for (subview, frame) in zip(subviews, frames) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                          anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func flow(width: CGFloat, subviews: Subviews) -> ([CGRect], CGFloat) {
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        let frames = subviews.map { subview in
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + 6
+                rowHeight = 0
+            }
+            let frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
+            x += size.width + 8
+            rowHeight = max(rowHeight, size.height)
+            return frame
+        }
+        return (frames, y + rowHeight)
+    }
+}
+
+private struct StartupChip: View {
+    let text: String
+    let symbol: String
+    let attention: Bool
+    let jump: () -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: jump) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 11))
+                    .foregroundStyle(attention ? StatusColor.color(.attention) : .secondary)
+                    .accessibilityHidden(true)
+                Text(text).font(.system(size: 12, weight: .medium))
+            }
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(.primary.opacity(hovered ? 0.10 : 0.06), in: Capsule())
+            .overlay { if contrast == .increased { Capsule().strokeBorder(.primary.opacity(0.25), lineWidth: 0.5) } }
+        }
+        .buttonStyle(.plainPointer)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(text)
+        .accessibilityHint(StartupText.chipHint())
+    }
+}
+
+private struct StartupGroupCard<Row: View>: View {
+    let group: StartupGroup
+    let icon: NSImage?
+    @ViewBuilder var row: (StartupItem) -> Row
+
+    var body: some View {
+        Card {
+            HStack(spacing: 12) {
+                StartupAppIcon(image: icon, symbol: group.key.symbol, size: 28, attention: group.attention)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(group.title).font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1).help(group.title)
+                    Text(group.subtitle).font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(minHeight: 52)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            ForEach(group.items) { item in
+                Divider().padding(.leading, 54)
+                row(item)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityValue(group.attention ? group.title : "")
+    }
+
+    private var accessibilityTitle: String {
+        var parts = [group.title]
+        if case .app = group.key, let item = group.items.first,
+           let developer = StartupText.signerName(item), developer != group.title {
+            parts.append(developer)
+        }
+        parts.append(StartupText.groupCount(group.items.count))
+        return parts.joined(separator: ", ")
+    }
+}
+
+private extension StartupGroupKey {
+    var symbol: String {
+        switch self {
+        case .app, .developer: return "app.badge.checkmark"
+        case .apple: return "gearshape.2.fill"
+        case .notVerified: return "eye.slash.fill"
+        case .unknownInAccount: return "person.crop.circle.badge.questionmark"
+        case .unknownAuthor: return "questionmark.app.dashed"
+        case .invalidSignature: return "exclamationmark.shield.fill"
+        }
+    }
+}
+
+private struct StartupAppIcon: View {
+    let image: NSImage?
+    let symbol: String
+    let size: CGFloat
+    var attention = false
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().scaledToFit()
+            } else {
+                let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                    ?? NSImage(systemSymbolName: symbol.hasPrefix("doc") ? "doc.text" : "questionmark.app",
+                               accessibilityDescription: nil)
+                RoundedRectangle(cornerRadius: size / 4).fill(Color.gray.gradient)
+                    .overlay {
+                        if let icon {
+                            Image(nsImage: icon).resizable().scaledToFit()
+                                .frame(width: size / 2, height: size / 2)
+                                .font(.system(size: size / 2, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .topTrailing) {
+            if attention { Circle().fill(StatusColor.color(.attention)).frame(width: 7, height: 7) }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct StartupBadge: View {
+    let text: String
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        Text(text).font(.system(size: 10.5, weight: .medium)).foregroundStyle(StartupColors.secondary)
+            .padding(.horizontal, 6).frame(height: 18)
+            .background(.primary.opacity(0.06), in: Capsule())
+            .overlay { if contrast == .increased { Capsule().strokeBorder(.primary.opacity(0.25), lineWidth: 0.5) } }
+            .fixedSize()
+    }
+}
+
+private struct StartupItemRow: View {
+    let item: StartupItem
+    let group: StartupGroupKey?
+    let symbol: String?
+    let compact: Bool
+    let selected: Bool
+    let focused: Bool
+    let select: () -> Void
+    let reveal: () -> Void
+    @State private var hovered = false
+
+    private var name: String { StartupText.displayName(of: item) }
+    private var subtitle: String { StartupText.shortReason(item) }
+    private var badges: [String] { StartupText.badges(for: item, inGroup: group) }
+    private var showingInfo: Bool { hovered || selected }
+
+    var body: some View {
+        accessibleButton
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(hovered ? 0.045 : 0))
+                .padding(.vertical, 2)
+        }
+        .overlay {
+            if selected && focused {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 2).padding(.vertical, 2)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if showingInfo {
+                Button(action: select) {
+                    Image(systemName: "info.circle").font(.system(size: 14)).frame(width: 16, height: 16)
+                }
+                .buttonStyle(.plainPointer)
+                .foregroundStyle(StartupColors.secondary)
+                .focusable(false)
+                .help(StartupText.whatIsThis())
+                .accessibilityHidden(true)
+                .padding(.trailing, 10)
+            }
+        }
+        .padding(.horizontal, 4)
+        .onHover { hovered = $0 }
+        .contextMenu {
+            Button(StartupText.whatIsThis(), action: select)
+            Button(StartupText.showInFinder(), action: reveal).disabled(!item.canReveal)
+        }
+    }
+
+    private var accessibleButton: some View {
+        Button(action: select) { rowContent }
+            .buttonStyle(.plainPointer)
+            .focusable(false)
+            .help(name == StartupText.label(of: item) ? name : name + "\n" + StartupText.label(of: item))
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(name + ", " + subtitle)
+            .accessibilityValue(badges.joined(separator: ", "))
+            .accessibilityHint(StartupText.itemHint())
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAction(.default, select)
+            .accessibilityActions {
+                if item.canReveal { Button(StartupText.showInFinder(), action: reveal) }
+            }
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 8) {
+            if let symbol {
+                StartupAppIcon(image: nil, symbol: symbol, size: compact ? 16 : 20)
+            }
+            if compact {
+                nameLabel
+                Spacer(minLength: 0)
+                subtitleLabel.layoutPriority(1)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    nameLabel
+                    subtitleLabel
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) { badgeLabels }.fixedSize()
+                    VStack(alignment: .trailing, spacing: 3) { badgeLabels }
+                }
+                .layoutPriority(1)
+            }
+        }
+        .padding(.leading, symbol == nil ? 50 : 10)
+        .padding(.trailing, 32)
+        .padding(.vertical, compact ? 4 : 7)
+        .frame(minHeight: compact ? 32 : 44)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var nameLabel: some View {
+        Text(name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+    }
+
+    private var subtitleLabel: some View {
+        Text(subtitle).font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary).lineLimit(1)
+    }
+
+    private var badgeLabels: some View {
+        ForEach(badges, id: \.self) { StartupBadge(text: $0) }
+    }
+}
+
+private struct StartupInspector: View {
+    let item: StartupItem?
+    let group: StartupGroup?
+    let icon: NSImage?
+    let appNames: [String: String]
+    let gone: Bool
+    let store: StartupItemsStore
+    let close: () -> Void
+    let reveal: (StartupItem) -> Void
+    let initialTechnicalExpanded: Bool
+
+    var body: some View {
+        Group {
+            if let item {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        heading(item)
+                        Divider()
+                        details(item)
+                        Divider()
+                        StartupTechnicalDetails(item: item, expanded: initialTechnicalExpanded)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+                }
+                .defaultScrollAnchor(initialTechnicalExpanded ? .bottom : nil)
+            } else {
+                ContentUnavailableView {
+                    Label(gone ? StartupText.inspectorGone() : StartupText.inspectorEmptyTitle(),
+                          systemImage: "sidebar.right")
+                } description: {
+                    if !gone { Text(StartupText.inspectorEmptyBody()) }
+                }
+                .overlay(alignment: .topTrailing) { closeButton.padding(20) }
+            }
+        }
+    }
+
+    private var closeButton: some View {
+        Button(action: close) {
+            Image(systemName: "sidebar.right").font(.system(size: 15))
+        }
+        .buttonStyle(.plainPointer)
+        .foregroundStyle(StartupColors.secondary)
+        .help(StartupText.hideInspector())
+        .accessibilityLabel(StartupText.hideInspector())
+    }
+
+    private func heading(_ item: StartupItem) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top) {
+                StartupAppIcon(image: icon, symbol: group?.key.symbol ?? standaloneSymbol(item),
+                               size: 48, attention: group?.attention == true)
+                Spacer()
+                closeButton
+            }
+            Text(StartupText.displayName(of: item)).font(.system(size: 17, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            let byline = [StartupText.appName(item, appNames: appNames), StartupText.signerName(item)]
+                .compactMap { $0 }.joined(separator: " · ")
+            if !byline.isEmpty { StartupSectionNote(byline) }
+            let badges = StartupText.badges(for: item, inGroup: group?.key)
+            if !badges.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) { ForEach(badges, id: \.self) { StartupBadge(text: $0) } }.fixedSize()
+                    VStack(alignment: .leading, spacing: 4) { ForEach(badges, id: \.self) { StartupBadge(text: $0) } }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func details(_ item: StartupItem) -> some View {
+        let isProgram = StartupRules.section(for: item) == .configurations || StartupRules.section(for: item) == .notChecked
+        if case .job(let job) = item.definition {
+            field(StartupText.whenLabel()) {
+                Text(StartupText.when(job, domain: item.domain))
+            }
+        }
+        if isProgram {
+            field(StartupText.whoLabel()) {
+                let verified = StartupText.signerName(item) != nil
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: verified ? "checkmark.seal" : "questionmark.circle")
+                        .foregroundStyle(verified ? StatusColor.color(.ok) : StatusColor.color(.attention))
+                        .accessibilityHidden(true)
+                    Text(StartupText.whoMade(item))
+                }
+            }
+            field(StartupText.appLabel()) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(StartupText.appValue(item, appNames: appNames))
+                    if StartupText.appName(item, appNames: appNames) != nil {
+                        Image(systemName: "info.circle").foregroundStyle(StartupColors.secondary)
+                            .help(StartupText.appValueHelp())
+                            .accessibilityLabel(StartupText.appValueHelp())
+                    }
+                }
+            }
+        }
+        field(StartupText.whatLabel()) {
+            Text(StartupText.whatItIs(item))
+            if case .job = item.definition {
+                Text(StartupText.windowsEquivalent(item.domain))
+                    .font(.system(size: 11.5)).foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+            }
+        }
+        VStack(spacing: 6) {
+            Button { reveal(item) } label: {
+                Label(StartupText.showInFinder(), systemImage: "folder").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(!item.canReveal)
+            if !item.canReveal {
+                Text(StartupText.finderUnavailable()).font(.system(size: 11)).foregroundStyle(StartupColors.secondary)
+            }
+            if isProgram { StartupSettingsButton(store: store, fullWidth: true) }
+        }
+        if isProgram {
+            field(StartupText.howToTurnItOffLabel()) {
+                StartupSectionNote(StartupText.howToTurnItOff())
+                StartupSectionNote(StartupText.unknownPurpose())
+            }
+        }
+    }
+
+    private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title.uppercased()).font(.system(size: 11, weight: .semibold))
+                .tracking(0.4).foregroundStyle(StartupColors.secondary).accessibilityAddTraits(.isHeader)
+            content().font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func standaloneSymbol(_ item: StartupItem) -> String {
+        switch item.definition {
+        case .job: return "app.dashed"
+        case .placeholder, .incomplete: return "doc"
+        case .unreadable: return "doc.questionmark"
+        }
+    }
+}
+
+private struct StartupTechnicalDetails: View {
+    let item: StartupItem
+    @State var expanded: Bool
+
+    var body: some View {
+        DisclosureGroup(StartupText.technicalLabel(), isExpanded: $expanded) {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 6) {
+                if case .job = item.definition {
+                    line(StartupText.techLabel(), StartupText.label(of: item))
+                    line(StartupText.techKind(), StartupText.techKind(item.domain), mono: false)
+                }
+                line(StartupText.techFolder(), StartupText.folder(item.domain))
+                line(StartupText.techFile(), item.plistPath)
+                if case .job = item.definition {
+                    if let path = StartupText.programPath(item) { line(StartupText.techProgram(), path) }
+                    line(StartupText.techStatus(), StartupText.target(item.target), mono: false)
+                    if case .valid(let signer) = item.signature, let team = signer.teamID {
+                        line(StartupText.techTeam(), team)
+                    }
+                    if let description = StartupText.interpreterDetails(item).first {
+                        Text(description).font(.system(size: 11)).foregroundStyle(StartupColors.secondary)
+                            .fixedSize(horizontal: false, vertical: true).gridCellColumns(2)
+                    }
+                    if let script = item.interpreter?.script, let details = StartupText.interpreterDetails(item).last {
+                        line(StartupText.techScript(), details.contains(script) ? details : script)
+                    }
+                }
+            }
+            .textSelection(.enabled)
+            .padding(.top, 8)
+        }
+        .font(.system(size: 13, weight: .semibold))
+    }
+
+    private func line(_ label: String, _ value: String, mono: Bool = true) -> some View {
+        GridRow {
+            Text(label).font(.system(size: 11)).foregroundStyle(StartupColors.secondary)
+                .frame(width: 64, alignment: .leading)
+            Text(value).font(.system(size: 11, design: mono ? .monospaced : .default))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct StartupScanningView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                heading(StartupText.whereThingsAre())
-                Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 8) {
-                    ForEach(Array(StartupText.guideRows().enumerated()), id: \.offset) { _, location in
-                        GridRow {
-                            Text(location.windows).fontWeight(.medium)
-                            Text(location.mac)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 10) {
+                    Text(StartupText.firstScan()).font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(StartupColors.secondary).fixedSize(horizontal: false, vertical: true)
+                    ProgressView().controlSize(.small)
+                }
+                Text(StartupText.checking()).font(.system(size: 13)).foregroundStyle(StartupColors.secondary)
+                SystemLoadingPulse {
+                    VStack(spacing: 12) {
+                        ForEach(0..<3) { _ in
+                            Card {
+                                HStack(spacing: 12) {
+                                    SystemSkeletonMark().frame(width: 28, height: 28)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        SystemSkeletonMark().frame(width: 140, height: 10)
+                                        SystemSkeletonMark().frame(width: 90, height: 8)
+                                    }
+                                    Spacer()
+                                }.padding(.horizontal, 14).frame(height: 52)
+                                Divider().padding(.leading, 54)
+                                SystemSkeletonMark().frame(width: 180, height: 8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.leading, 54).frame(height: 44)
+                            }
                         }
-                        .accessibilityElement(children: .combine)
                     }
                 }
-                HStack {
-                    Button(StartupText.openActivityMonitor(), action: store.openActivityMonitor)
-                    Button(StartupText.openConsole(), action: store.openConsole)
-                    Button(StartupText.openSettings(), action: store.openLoginItemsSettings)
-                }
-                Divider()
-                heading(StartupText.notNeeded())
-                ForEach(StartupText.notNeededRows(), id: \.self) { note in
-                    Text(note)
-                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
+            .frame(maxWidth: 760, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity)
         }
-    }
-
-    private func heading(_ title: String) -> some View {
-        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(StartupText.firstScan())
     }
 }

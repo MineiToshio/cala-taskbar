@@ -11,14 +11,15 @@ enum StartupFixtures {
         folders.first { $0.domain == domain }!.path + "/" + label + ".plist"
     }
 
-    private static func job(_ label: String, domain: StartupDomain, program: String, triggers: [LaunchTrigger],
+    private static func job(_ label: String, domain: StartupDomain, program: String = "/usr/bin/true", triggers: [LaunchTrigger],
                             developer: String? = nil, bundleID: String? = nil,
-                            target: TargetState = .present, script: String? = nil) -> StartupItem {
+                            target: TargetState = .present, script: String? = nil, disabled: Bool = false,
+                            signer: SignatureStatus = .notChecked) -> StartupItem {
         let definition = StartupJob(label: label, program: .absolute(program), arguments: script.map { [$0] } ?? [],
-                                    triggers: triggers, disabledHint: false, associatedBundleIDs: bundleID.map { [$0] } ?? [])
+                                    triggers: triggers, disabledHint: disabled, associatedBundleIDs: bundleID.map { [$0] } ?? [])
         let signature = developer.map {
-            SignatureStatus.valid(SignerIdentity(kind: .developerID, name: $0, teamID: nil))
-        } ?? .notChecked
+            SignatureStatus.valid(SignerIdentity(kind: .developerID, name: $0, teamID: "DEMO123456"))
+        } ?? signer
         return StartupItem(plistPath: plist(label, domain: domain), domain: domain, definition: .job(definition),
                            resolvedProgram: program, target: target,
                            interpreter: script.map { InterpreterUse(name: "bash", path: program, script: $0, inline: false, launcher: nil) },
@@ -35,28 +36,46 @@ enum StartupFixtures {
                                     program: "/Library/Google/GoogleUpdater/Current/GoogleUpdater.app/Contents/MacOS/GoogleUpdater",
                                     triggers: [.interval(seconds: 3600)], developer: "Google LLC", bundleID: "com.google.Chrome")
 
+    private static let leftover = job("com.example.OldSync.helper", domain: .userAgents,
+                                      program: home + "/Applications/Old Sync.app/Contents/MacOS/Old Sync",
+                                      triggers: [.atLoad], target: .notFound)
+
     private static let items: [StartupItem] = [
         google,
         job("com.google.GoogleUpdater.user", domain: .userAgents,
             program: home + "/Library/Google/GoogleUpdater/Current/GoogleUpdater.app/Contents/MacOS/GoogleUpdater",
             triggers: [.interval(seconds: 3600)], developer: "Google LLC", bundleID: "com.google.Chrome"),
-        job("com.logi.optionsplus.agent", domain: .allUsersAgents,
-            program: "/Library/Application Support/Logitech.localized/LogiOptionsPlus/logioptionsplus_agent",
-            triggers: [.atLoad, .keepAlive(.restartOnFailure)], developer: "Logitech Inc.", bundleID: "com.logi.optionsplus"),
-        job("com.logi.optionsplus.updater", domain: .daemons,
+        job("com.logi.optionsplus.helper", domain: .daemons,
+            triggers: [.atLoad, .keepAlive(.always)], developer: "Logitech Inc."),
+        job("com.logi.optionsplus.updater", domain: .allUsersAgents,
             program: "/Library/Application Support/Logitech.localized/LogiOptionsPlus/logioptionsplus_updater",
-            triggers: [.atLoad, .keepAlive(.restartOnFailure)], developer: "Logitech Inc.", bundleID: "com.logi.optionsplus"),
+            triggers: [.atLoad, .keepAlive(.restartOnFailure)], developer: "Logitech Inc.", disabled: true),
         job("com.docker.vmnetd", domain: .daemons, program: "/Library/PrivilegedHelperTools/com.docker.vmnetd",
             triggers: [.onDemand], developer: "Docker Inc", bundleID: "com.docker.docker"),
-        job("com.microsoft.update.agent", domain: .allUsersAgents,
+        job("com.microsoft.update.check", domain: .allUsersAgents,
             program: "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app/Contents/MacOS/Microsoft AutoUpdate",
             triggers: [.interval(seconds: 7200)], developer: "Microsoft Corporation", bundleID: "com.microsoft.Word"),
-        job("local.demo.backup", domain: .daemons, program: "/bin/bash",
-            triggers: [.atLoad], script: "/usr/local/bin/backup-notes.sh"),
-        job("com.example.sync.agent", domain: .userAgents, program: home + "/Applications/Example Sync.app/Contents/MacOS/Example Sync",
-            triggers: [.atLoad], target: .notFound),
-        file("local.demo.sync", definition: .unreadable(.noPermission))
-    ] + (1...5).map { file("com.example.retired-helper-\($0)", definition: .placeholder) }
+        job("com.microsoft.update.helper", domain: .daemons, triggers: [.onDemand],
+            developer: "Microsoft Corporation", bundleID: "com.microsoft.Word"),
+        job("com.apple.SoftwareUpdate.check", domain: .daemons, triggers: [.launchEvents],
+            signer: .valid(SignerIdentity(kind: .apple, name: "Apple", teamID: nil))),
+        job("com.apple.FileProvider.sync", domain: .userAgents, triggers: [.queueDirectories(count: 1)],
+            signer: .valid(SignerIdentity(kind: .apple, name: "Apple", teamID: nil))),
+        job("com.example.LongRunningPhotoLibrarySynchronization.backup", domain: .userAgents,
+            program: "/Volumes/Archive/Photo Sync.app/Contents/MacOS/Photo Sync", triggers: [.startOnMount],
+            target: .volumeUnavailable, disabled: true),
+        job("local.external-index", domain: .daemons, triggers: [.watchPaths(count: 1)], target: .noAccess),
+        job("local.backup-photos", domain: .userAgents, program: "/bin/bash",
+            triggers: [.calendar([CalendarEntry(minute: 0, hour: 3)])], script: "/usr/local/bin/backup-photos.sh"),
+        job("local.sync-notes", domain: .userAgents, triggers: [.interval(seconds: 600)], signer: .unsigned),
+        job("local.refresh-catalog", domain: .daemons, triggers: [.atLoad], signer: .adHoc),
+        job("local.report-health", domain: .daemons, triggers: [.interval(seconds: 86400)], signer: .unsigned),
+        job("com.example.LegacyUpdater.helper", domain: .daemons, triggers: [.onDemand], signer: .invalid(-1)),
+        leftover,
+        job("com.example.RetiredPrinter.helper", domain: .allUsersAgents, triggers: [.atLoad], target: .notFound),
+        file("local.demo.sync", definition: .unreadable(.noPermission)),
+        file("com.example.retired-helper-5", definition: .incomplete(.missingProgram))
+    ] + (1...4).map { file("com.example.retired-helper-\($0)", definition: .placeholder) }
 
     static func run(dir: String, language: String) -> Never {
         _ = NSApplication.shared
@@ -64,29 +83,55 @@ enum StartupFixtures {
         let directory = URL(fileURLWithPath: dir, isDirectory: true)
         let date = Date()
         let result = StartupScanResult(date: date, items: items, unavailableFolders: [])
-        let names = ["com.google.Chrome": "Google Chrome.app", "com.logi.optionsplus": "Logi Options+.app",
+        let names = ["com.google.Chrome": "Google Chrome.app",
                      "com.docker.docker": "Docker.app", "com.microsoft.Word": "Microsoft Word.app"]
         let full = StartupItemsStore(fixture: result, appNames: names)
         let scanning = StartupItemsStore(fixture: nil, scanning: true)
         let empty = StartupItemsStore(fixture: StartupScanResult(date: date, items: [], unavailableFolders: []))
-        let issue = StartupFolderIssue(folder: folders[2], errno: EACCES)
-        let incomplete = StartupItemsStore(fixture: StartupScanResult(date: date, items: [], unavailableFolders: [issue]))
+        let issues = folders.map { StartupFolderIssue(folder: $0, errno: EACCES) }
+        let incomplete = StartupItemsStore(fixture: StartupScanResult(date: date, items: [google], unavailableFolders: [issues[2]]),
+                                           appNames: names)
+        let failed = StartupItemsStore(fixture: StartupScanResult(date: date, items: [], unavailableFolders: issues))
+        let diskItems = items.filter { $0.target == .volumeUnavailable }
+        let diskOnly = StartupItemsStore(fixture: StartupScanResult(date: date, items: diskItems, unavailableFolders: []))
+        let narrow = CGSize(width: 720, height: 480)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try windowPNG(StartupWindowView(store: scanning), name: "startup-scanning", in: directory)
-            try windowPNG(StartupWindowView(store: full), name: "startup-list", in: directory)
-            try windowPNG(StartupWindowView(store: full, scrollAnchor: .bottom), name: "startup-list-scrolled", in: directory)
-            let details = StartupWindowView(store: full).overlay {
-                StartupWhatIsSheet(item: google, store: full, appNames: names)
-                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-                    .shadow(radius: 18)
+            let states = [("list", full), ("scanning", scanning), ("empty", empty), ("incomplete", incomplete), ("allfailed", failed)]
+            for (name, store) in states {
+                try windowPNG(StartupWindowView(store: store, focusList: false), name: "startup-" + name, in: directory)
             }
-            try windowPNG(details, name: "startup-whatis", in: directory)
-            try windowPNG(StartupWindowView(store: full, tab: .guide), name: "startup-guide", in: directory)
-            try windowPNG(StartupWindowView(store: empty), name: "startup-empty", in: directory)
-            try windowPNG(StartupWindowView(store: incomplete), name: "startup-incomplete", in: directory)
-            try png(SystemFixtures.startupPanel(summary: StartupRules.summary(result)).fixedSize(),
-                    size: nil, name: "system-row", in: directory)
+            try windowPNG(StartupWindowView(store: full, scrollAnchor: .bottom, focusList: false),
+                          name: "startup-list-bottom", in: directory)
+            try windowPNG(StartupWindowView(store: full, selected: google.id, focusList: false),
+                          name: "startup-inspector", in: directory)
+            try windowPNG(StartupWindowView(store: full, selected: leftover.id, scrollAnchor: .bottom, focusList: false),
+                          name: "startup-inspector-leftover", in: directory)
+            try windowPNG(StartupWindowView(store: full, selected: google.id, technicalExpanded: true, focusList: false),
+                          name: "startup-inspector-tech", in: directory)
+            try windowPNG(StartupWindowView(store: full, otherExpanded: true, scrollAnchor: .bottom, focusList: false),
+                          name: "startup-other-files", in: directory)
+            try windowPNG(StartupWindowView(store: full, selected: google.id, focusList: false),
+                          size: narrow, name: "startup-narrow", in: directory)
+            try windowPNG(StartupWindowView(store: diskOnly, selected: diskItems.first?.id, focusList: false),
+                          size: narrow, name: "startup-narrow-rows", in: directory)
+            try windowPNG(StartupWindowView(store: full, selected: google.id, focusList: false),
+                          name: "startup-inspector-dark", in: directory, scheme: .dark)
+            try windowPNG(StartupWindowView(store: full, focusList: false),
+                          name: "startup-list-dark", in: directory, scheme: .dark)
+            let stale = Calendar.current.date(from: DateComponents(year: 2026, month: 9, day: 19))!
+            let later = Calendar.current.date(byAdding: .day, value: 8, to: stale)!
+            let rows: [(String, StartupScanSummary?, Date)] = [
+                ("never", nil, date),
+                ("count", StartupRules.summary(result), date),
+                ("none", .init(date: date, configurations: 0, placeholders: 0, unreadable: 0, complete: true), date),
+                ("atleast", .init(date: date, configurations: 16, placeholders: 0, unreadable: 0, complete: false), date),
+                ("stale", .init(date: stale, configurations: 128, placeholders: 0, unreadable: 0, complete: false), later)
+            ]
+            for (name, summary, now) in rows {
+                try png(SystemFixtures.startupPanel(summary: summary, now: now).fixedSize(),
+                        size: nil, name: "system-row-" + name, in: directory)
+            }
             exit(0)
         } catch {
             fputs("Startup render failed: \(error)\n", stderr)
@@ -94,11 +139,9 @@ enum StartupFixtures {
         }
     }
 
-    private static func windowPNG<V: View>(_ view: V, name: String, in directory: URL) throws {
-        let size = CGSize(width: 760, height: 640)
-        let content = view.frame(width: size.width, height: size.height)
-            .background(Color(nsColor: .windowBackgroundColor))
-        try png(content, size: size, name: name, in: directory)
+    private static func windowPNG<V: View>(_ view: V, size: CGSize = CGSize(width: 900, height: 660),
+                                           name: String, in directory: URL, scheme: ColorScheme = .light) throws {
+        try png(view.frame(width: size.width, height: size.height), size: size, name: name, in: directory, scheme: scheme)
     }
 
     private final class SnapshotWindow: NSWindow {
@@ -107,14 +150,14 @@ enum StartupFixtures {
 
     private enum RenderError: Error { case bitmapUnavailable(String) }
 
-    private static func png<V: View>(_ view: V, size: CGSize?, name: String, in directory: URL) throws {
+    private static func png<V: View>(_ view: V, size: CGSize?, name: String, in directory: URL, scheme: ColorScheme = .light) throws {
         let filename = "\(name).png"
-        let host = NSHostingView(rootView: view.environment(\.colorScheme, .light).environment(\.displayScale, 2))
+        let host = NSHostingView(rootView: view.environment(\.colorScheme, scheme).environment(\.displayScale, 2))
         if size != nil { host.sizingOptions = [] }
         let window = SnapshotWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 760, height: 640),
                                     styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         window.contentView = host
         defer { window.close() }
 

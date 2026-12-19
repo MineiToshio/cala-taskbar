@@ -6,15 +6,32 @@ final class StartupItemsStore: ObservableObject {
     static let shared = StartupItemsStore()
 
     struct PublishedInventory {
-        let inventory: StartupInventory
+        let result: StartupScanResult
+        let presentation: StartupPresentation
         let appNames: [String: String]
+        let icons: [StartupGroupKey: NSImage]
     }
 
-    private final class AppNameLookup {
-        var remaining: ArraySlice<String>
+    private final class AppLookup {
+        var remaining: ArraySlice<AssociatedApp>
+        let mountedVolumes: Set<String>
         var names: [String: String] = [:]
+        var keys: [String: String] = [:]
+        var icons: [StartupGroupKey: NSImage] = [:]
 
-        init(_ bundleIDs: [String]) { remaining = bundleIDs[...] }
+        init(_ items: [StartupItem], mountedVolumes: Set<String>) {
+            self.mountedVolumes = mountedVolumes
+            var seen: Set<String> = []
+            remaining = items.compactMap { item in
+                switch item.associatedApp {
+                case .enclosingBundle(let path, _) where item.target == .present:
+                    return seen.insert(path).inserted ? item.associatedApp : nil
+                case .bundleID(let id):
+                    return seen.insert(id).inserted ? item.associatedApp : nil
+                default: return nil
+                }
+            }[...]
+        }
     }
 
     @Published private(set) var summary: StartupScanSummary?
@@ -28,8 +45,12 @@ final class StartupItemsStore: ObservableObject {
     private init() {}
 
     #if DEBUG
-    init(fixture result: StartupScanResult?, scanning: Bool = false, appNames: [String: String] = [:]) {
-        publishedInventory = result.map { PublishedInventory(inventory: StartupInventory($0), appNames: appNames) }
+    init(fixture result: StartupScanResult?, scanning: Bool = false, appNames: [String: String] = [:],
+         icons: [StartupGroupKey: NSImage] = [:]) {
+        publishedInventory = result.map {
+            PublishedInventory(result: $0, presentation: StartupPresentation($0, appNames: appNames),
+                               appNames: appNames, icons: icons)
+        }
         self.scanning = scanning
     }
     #endif
@@ -61,29 +82,53 @@ final class StartupItemsStore: ObservableObject {
                                          signature: StartupSigning.status(forExecutableAt:))
             let scanned = scanner.scan()
             let summary = StartupRules.summary(scanned)
-            let inventory = StartupInventory(scanned)
+            let mounts = StartupScanner.mountedVolumes()
             DispatchQueue.main.async { [weak self] in
                 guard let self, token == self.generation else { return }
                 self.summary = summary
                 self.summaryQueue.async { Self.summaryFile.save(summary) }
-                self.resolveAppNames(inventory, lookup: AppNameLookup(inventory.bundleIDs), token: token)
+                self.resolveAppNames(scanned, lookup: AppLookup(scanned.items, mountedVolumes: mounts), token: token)
             }
         }
     }
 
-    private func resolveAppNames(_ inventory: StartupInventory, lookup: AppNameLookup, token: Int) {
+    private func resolveAppNames(_ result: StartupScanResult, lookup: AppLookup, token: Int) {
         guard token == generation else { return }
         let batch = lookup.remaining.prefix(4)
-        for id in batch {
-            lookup.names[id] = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?.lastPathComponent
+        for app in batch {
+            let key: String
+            let path: String
+            switch app {
+            case .bundleID(let id):
+                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { continue }
+                key = id
+                path = url.path
+                lookup.names[id] = url.lastPathComponent
+            case .enclosingBundle(let bundle, let name):
+                key = bundle
+                path = bundle
+                lookup.names[bundle] = name
+            case .none: continue
+            }
+            guard let safePath = StartupRules.iconBundlePath(path, mountedVolumes: lookup.mountedVolumes,
+                                                             fs: DarwinFileProbe(), home: NSHomeDirectory()) else { continue }
+            lookup.keys[key] = safePath
+            let group = StartupGroupKey.app(safePath)
+            if lookup.icons[group] == nil {
+                let icon = NSWorkspace.shared.icon(forFile: safePath)
+                icon.size = NSSize(width: 64, height: 64)
+                lookup.icons[group] = icon
+            }
         }
         lookup.remaining = lookup.remaining.dropFirst(batch.count)
         if lookup.remaining.isEmpty {
-            publishedInventory = PublishedInventory(inventory: inventory, appNames: lookup.names)
+            let presentation = StartupPresentation(result, appNames: lookup.names, appKeys: lookup.keys)
+            publishedInventory = PublishedInventory(result: result, presentation: presentation,
+                                                    appNames: lookup.names, icons: lookup.icons)
             scanning = false
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in
-                self?.resolveAppNames(inventory, lookup: lookup, token: token)
+                self?.resolveAppNames(result, lookup: lookup, token: token)
             }
         }
     }
@@ -100,9 +145,4 @@ final class StartupItemsStore: ObservableObject {
     }
 
     func openLoginItemsSettings() { LoginItem.openSystemSettings() }
-    func openActivityMonitor() { SystemAdvice.openActivityMonitor() }
-
-    func openConsole() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Console.app", isDirectory: true))
-    }
 }

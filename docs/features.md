@@ -186,17 +186,17 @@ For Processor and Memory, Cala runs `/bin/ps` while **System and others** is exp
 - **Processor.** On reopening, Cala immediately shows the last validated list when it is at most 30 seconds old, marked **Previous sample** while it refreshes. The large CPU number uses that same window so the rows, including **System and others**, add up to it. The graph continues to show the global sample history. **Quit…** and **Go to…** require a validated reading from the current opening that is less than four seconds old.
 - **Memory.** Each process scan provides memory footprints in one pass. Cala can show the last list for up to 30 seconds while it refreshes. If none is available, the list shows a short status until the first reading. Cala scales overlapping footprints proportionally if their sum exceeds used memory. **System and others** shows any positive remainder.
 
-In **Details → Memory**, Pressure, Compressed and Memory on disk each have a tooltip and a VoiceOver hint. The **At startup and in the background** row under Maintenance opens the startup review.
+In **Details → Memory**, Pressure, Compressed and Memory on disk each have a tooltip and a VoiceOver hint. The Memory on disk tooltip explains the Windows page file equivalent.
 
-## What starts on your Mac
+## Programs that start on their own
 
-Choose **Review…** in the System panel to see startup files in your account's LaunchAgents folder and the Mac's shared LaunchAgents and LaunchDaemons folders. The panel shows **Not checked yet** until the first review, then shows the saved count and includes the review date when space allows. The window shows the full review date and time. The window reviews the files when it opens and when you choose **Check again**.
+The **Programs that start on their own** row in the System panel opens a read-only review. After the first review, the row shows how many programs Cala found, with a date if the review is more than seven days old. Opening the window or choosing **Check again** refreshes the list.
 
-The window shows configurations with a program present, missing destinations, destinations Cala couldn't check, placeholders and incomplete files, and unreadable files. It explains when each configuration asks to start. Cala verifies signatures for executables on permitted local volumes. Associated apps are estimates. The details identify the launcher, interpreter and script when these can be determined. A valid executable signature identifies its signer. Authorship of scripts and inline commands remains unverified.
+The window groups programs by app or signer and shows when each one starts. The summary links to exceptions such as unknown authors, unchecked programs and files left by deleted apps. Cala counts those leftovers separately and keeps empty, incomplete and unreadable files under **Other files**.
 
-Cala reports any folder it couldn't read. The review covers files in those three folders. System Settings shows additional login items and background activity.
+Select a program to open its inspector. It explains when the program starts, who signed it and which app it likely belongs to, with a short Windows equivalent in context. **Technical details** shows paths and any identified interpreter or script. **Show in Finder** selects a verified local file. **Open Login Items** takes you to macOS settings, which cover additional login items and background activity.
 
-Use **What is this?** for details, **Show in Finder** to locate a verified local configuration file, or **Open System Settings** to review macOS's controls. Cala's review is read-only. The **Mac for Windows users** tab maps familiar Windows tools to their Mac equivalents.
+The review covers the LaunchAgents folders for your account and all accounts, and the shared LaunchDaemons folder. Cala identifies folders it couldn't read. Use the arrow keys to move through the list, Return to open the inspector, Command-I to toggle it and Command-R to review again.
 
 ## Music
 Hidden by default: move **Music** to the bar or More in Settings → Tray. It controls YouTube Music from the tray with two sources, picked automatically (a picker appears when more than one is available):

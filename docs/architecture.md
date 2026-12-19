@@ -129,15 +129,15 @@ Other top-level folders: `Checks/` (standalone check executables) and `scripts/`
 
 Permanent-deletion decisions and their review history are in [cleanup-deletion-review.md](cleanup-deletion-review.md).
 
-### Startup items (What starts on your Mac)
+### Startup items (Programs that start on their own)
 
 | File | Role |
 |---|---|
 | `StartupItemsCore.swift` | Foundation models, plist parsing, guarded path resolution, grouping, summaries and localized text |
 | `StartupItemsScan.swift` | Read-only folder enumeration, file probes and bounded plist reads with a signature callback |
 | `StartupItemsSigning.swift` | Executable signature validation and signer identification through Security |
-| `StartupItemsService.swift` | Background review and summary I/O, main-thread app lookup, and Finder and settings actions |
-| `StartupItemsViews.swift` | Review window, Windows guide, item cards and detail sheets, and the System panel row |
+| `StartupItemsService.swift` | Background review and summary I/O, batched app name and icon lookup, and Finder and settings actions |
+| `StartupItemsViews.swift` | Summary, grouped cards, side inspector with contextual Windows help, and the System panel row |
 
 ### Zones
 
@@ -383,7 +383,10 @@ The check executables live outside the SwiftPM app target: each `scripts/check-*
 
 `Tests/CalaTests/` is the SwiftPM test target (`swift test`): cleanup engine, sources, presentation, history, bundles, deletion and recovery paths, and the Music parsers. `scripts/prototypes/drag-tap/` is a standalone prototype (with its own `README.md` and `build.sh`) of the drag tap that settled which event mask needs no extra permission.
 
-Four launch flags render fixtures to PNG through an offscreen `NSHostingView` and exit without starting modules or the app lifecycle: `--snapshot <dir>` (all builds; every Settings page and detail, off-module variants, the full Settings window at both sizes, the welcome steps, the Zones editor, the layout strip and the update window and indicator), `--snapshot-docker <dir> [en|es]` (Debug builds only; the Docker pane states), `--snapshot-startup <dir> [en|es]` (Debug builds only; What starts on your Mac and its System panel row, captured before the session lock) and `--render-system <dir>` (Debug builds only; the system panel fixtures). `--settings` is different: it only opens Settings at launch.
+Four launch flags render fixtures to PNG through an offscreen `NSHostingView` and exit without starting modules or the app lifecycle: `--snapshot <dir>` (all builds; every Settings page and detail, off-module variants, the full Settings window at both sizes, the welcome steps, the Zones editor, the layout strip and the update window and indicator), `--snapshot-docker <dir> [en|es]` (Debug builds only; the Docker pane states), `--snapshot-startup <dir> [en|es]` (Debug builds only; startup inventory and its System panel row) and `--render-system <dir>` (Debug builds only; the system panel fixtures). `--settings` is different: it only opens Settings at launch.
+
+`--snapshot-startup` renders both the grouped list and its scrolled end (`startup-list.png`, `startup-list-bottom.png`), three inspector states (`startup-inspector.png`, `startup-inspector-leftover.png`, `startup-inspector-tech.png`), expanded other files (`startup-other-files.png`), scan states (`startup-{scanning,empty,incomplete,allfailed}.png`), 720 pt views (`startup-narrow.png`, `startup-narrow-rows.png`), dark mode (`startup-list-dark.png`, `startup-inspector-dark.png`) and the five System panel row variants (`system-row-{never,count,none,atleast,stale}.png`). Run it once per language to produce separate Spanish and English directories. The inspector uses a 340 pt sidebar next to the list inside the hosting view, compatible with Cala's macOS 14 minimum.
+
 
 ## Scripts
 
@@ -449,7 +452,7 @@ Design, red-team findings and the fixture ladder are in [updates.md](updates.md)
 6. **Surface.** Settings → Help and diagnostics (Advanced options) holds the switches `updateChecks` (default on) and `updateAutoInstall` (default off); a dot on the menu-bar icon and a bar indicator lead to `UpdateWindowController`. `scripts/release.sh` and `scripts/ship.sh` produce and sign the feed (see [Scripts](#scripts)).
 
 ## Code signing and permissions
-**Startup review.** Cala reads `~/Library/LaunchAgents`, `/Library/LaunchAgents` and `/Library/LaunchDaemons`. The scanner screens each path and symlink destination against protected folders and the mount table, then enumerates and reads through local directory descriptors. Signing validation checks that the resolved path is allowed and opens it without following symlinks. The descriptor must refer to a regular file on a permitted local volume, including the writable data volume. `SecStaticCode` validates the signature with network access disabled and bundle resources skipped. Security can reopen the path after the descriptor check. Redirecting that lookup requires local write access and grants no new access. A replacement could cause a macOS privacy prompt (TCC). Cala runs none of the listed programs and needs no new entitlements. It prepares the inventory on a background queue and looks up associated app names in small batches on the main thread. Only the small summary is persisted, through an atomic replacement in Cala's local support directory.
+**Startup review.** Cala reads `~/Library/LaunchAgents`, `/Library/LaunchAgents` and `/Library/LaunchDaemons`. The scanner screens each path and symlink destination against protected folders and the mount table, then enumerates and reads through local directory descriptors. Signing validation checks that the resolved path is allowed and opens it without following symlinks. The descriptor must refer to a regular file on a permitted local volume, including the writable data volume. `SecStaticCode` validates the signature with network access disabled and bundle resources skipped. Security can reopen the path after the descriptor check. Redirecting that lookup requires local write access and grants no new access. A replacement could cause a macOS privacy prompt (TCC). Cala runs none of the listed programs and needs no new entitlements. It prepares the inventory on a background queue and looks up associated app names and icons in batches of four on the main thread. Icon lookups use the same protected-path and symlink checks as the scanner. Unavailable and protected bundles use a symbol tile. Only the small summary is persisted, through an atomic replacement in Cala's local support directory.
 
 Ad-hoc signed with a fixed designated requirement (`designated => identifier "<bundle id>"`, `local.cala` by default) so macOS keeps Accessibility / Screen Recording grants across rebuilds. Without it, every rebuild invalidates the grants. Private CoreGraphics cursor symbols are resolved with checked `dlopen` / `dlsym`, rather than mandatory link-time symbols. Ad-hoc builds also use the hardened runtime with `packaging/Cala.entitlements` (Apple Events, calendars, location); every `dlopen` targets Apple system frameworks, which library validation allows.
 

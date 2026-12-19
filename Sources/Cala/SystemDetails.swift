@@ -72,14 +72,14 @@ struct SystemDetailsModel {
                     value: memoryText(memoryWired)),
                 Row(label: calendarText("Compressed", "Comprimida"), icon: "arrow.down.right.and.arrow.up.left",
                     value: memoryText(memoryCompressed),
-                    help: StartupText.compressedMemoryHelp()),
+                    help: SystemMemoryText.compressedMemoryHelp()),
                 Row(label: calendarText("Pressure", "Presión"), icon: "gauge.with.dots.needle.67percent",
                     value: SystemRules.memoryStatus(pressure, state: pressureState), showsPressure: true,
-                    help: StartupText.memoryPressureHelp()),
+                    help: SystemMemoryText.memoryPressureHelp()),
                 Row(label: calendarText("Memory on disk", "Memoria en disco"), icon: "internaldrive",
                     value: calendarText("\(memoryText(swapUsed)) of \(memoryText(swapTotal))",
                                         "\(memoryText(swapUsed)) de \(memoryText(swapTotal))"),
-                    help: StartupText.memoryOnDiskHelp())
+                    help: SystemMemoryText.memoryOnDiskHelp())
             ], note: calendarText("The Mac uses the disk when it runs short of memory.",
                                   "El Mac usa el disco cuando se queda corto de memoria.")),
             Section(title: calendarText("Mac activity", "Actividad del Mac"), icon: "waveform.path", rows: [
@@ -175,5 +175,20 @@ struct SystemDetailsView: View {
         }
         .padding(8)
         .flyoutSection()
+    }
+}
+
+private enum SystemMemoryText {
+    static func memoryPressureHelp(lang: String? = appLanguage) -> String {
+        calendarText("Shows whether memory is short right now. When it's green there's enough, even if \"In use\" looks high. CPU and energy are checked separately.",
+                  "Indica si falta memoria ahora. En verde, la memoria alcanza aunque «En uso» parezca alto. CPU y energía se revisan aparte.", preferredLanguage: lang)
+    }
+    static func compressedMemoryHelp(lang: String? = appLanguage) -> String {
+        calendarText("macOS compresses what you aren't using so it doesn't have to use the disk. This is normal.",
+                  "macOS comprime lo que no usas para no ir al disco. Es normal.", preferredLanguage: lang)
+    }
+    static func memoryOnDiskHelp(lang: String? = appLanguage) -> String {
+        calendarText("Like the Windows page file. If it grows along with pressure while things feel slow, check what you have open.",
+                  "Como el archivo de paginación de Windows. Si sube junto con la presión mientras notas lentitud, revisa qué tienes abierto.", preferredLanguage: lang)
     }
 }
