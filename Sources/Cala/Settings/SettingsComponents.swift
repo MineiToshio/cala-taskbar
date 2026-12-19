@@ -3,8 +3,9 @@ import AppKit
 
 struct SectionTitle: View {
     let text: String
+    var foreground: Color = .secondary
     var body: some View {
-        Text(text.uppercased()).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).tracking(0.6)
+        Text(text.uppercased()).font(.system(size: 11, weight: .semibold)).foregroundStyle(foreground).tracking(0.6)
             .padding(.leading, 4).padding(.bottom, -10)
             .accessibilityAddTraits(.isHeader)
     }

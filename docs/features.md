@@ -192,9 +192,9 @@ In **Details → Memory**, Pressure, Compressed and Memory on disk each have a t
 
 The **Programs that start on their own** row in the System panel opens a read-only review. After the first review, the row shows how many programs Cala found, with a date if the review is more than seven days old. Opening the window or choosing **Check again** refreshes the list.
 
-The window groups programs by app or signer and shows when each one starts. The summary links to exceptions such as unknown authors, unchecked programs and files left by deleted apps. Cala counts those leftovers separately and keeps empty, incomplete and unreadable files under **Other files**.
+The window groups programs by app or signer and shows the startup conditions recorded in their files. Cala cannot tell which programs are running or which will start next time. The summary links to exceptions such as unknown authors, unchecked programs and files that point to programs Cala couldn’t find. Cala counts those leftovers separately and keeps empty, incomplete and unreadable files under **Other files**.
 
-Select a program to open its inspector. It explains when the program starts, who signed it and which app it likely belongs to, with a short Windows equivalent in context. **Technical details** shows paths and any identified interpreter or script. **Show in Finder** selects a verified local file. **Open Login Items** takes you to macOS settings, which cover additional login items and background activity.
+Select a program to open its inspector. It explains when the program can start, who signed it and which app it likely belongs to, with a short Windows equivalent in context. **Technical details** shows paths and any identified interpreter or script. **Show in Finder** selects a verified local file. **Open Login Items** takes you to macOS settings, which cover additional login items and background activity.
 
 The review covers the LaunchAgents folders for your account and all accounts, and the shared LaunchDaemons folder. Cala identifies folders it couldn't read. Use the arrow keys to move through the list, Return to open the inspector, Command-I to toggle it and Command-R to review again.
 

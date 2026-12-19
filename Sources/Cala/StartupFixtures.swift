@@ -62,7 +62,8 @@ enum StartupFixtures {
         job("com.apple.FileProvider.sync", domain: .userAgents, triggers: [.queueDirectories(count: 1)],
             signer: .valid(SignerIdentity(kind: .apple, name: "Apple", teamID: nil))),
         job("com.example.LongRunningPhotoLibrarySynchronization.backup", domain: .userAgents,
-            program: "/Volumes/Archive/Photo Sync.app/Contents/MacOS/Photo Sync", triggers: [.startOnMount],
+            program: "/Volumes/Archive/Photo Sync.app/Contents/MacOS/Photo Sync",
+            triggers: [.startOnMount, .watchPaths(count: 1)],
             target: .volumeUnavailable, disabled: true),
         job("local.external-index", domain: .daemons, triggers: [.watchPaths(count: 1)], target: .noAccess),
         job("local.backup-photos", domain: .userAgents, program: "/bin/bash",
@@ -85,36 +86,52 @@ enum StartupFixtures {
         let result = StartupScanResult(date: date, items: items, unavailableFolders: [])
         let names = ["com.google.Chrome": "Google Chrome.app",
                      "com.docker.docker": "Docker.app", "com.microsoft.Word": "Microsoft Word.app"]
-        let full = StartupItemsStore(fixture: result, appNames: names)
+        let icons: [StartupGroupKey: NSImage] = [
+            .app("com.docker.docker"): appIcon(symbol: "shippingbox.fill", tint: .systemBlue),
+            .app("com.google.Chrome"): appIcon(symbol: "globe", tint: .systemIndigo),
+            .app("com.microsoft.Word"): appIcon(symbol: "doc.text.fill", tint: .systemTeal)
+        ]
+        let full = StartupItemsStore(fixture: result, appNames: names, icons: icons)
         let scanning = StartupItemsStore(fixture: nil, scanning: true)
         let empty = StartupItemsStore(fixture: StartupScanResult(date: date, items: [], unavailableFolders: []))
         let issues = folders.map { StartupFolderIssue(folder: $0, errno: EACCES) }
         let incomplete = StartupItemsStore(fixture: StartupScanResult(date: date, items: [google], unavailableFolders: [issues[2]]),
-                                           appNames: names)
+                                           appNames: names, icons: icons)
+        let incompleteEmpty = StartupItemsStore(fixture: StartupScanResult(date: date, items: [], unavailableFolders: [issues[2]]))
         let failed = StartupItemsStore(fixture: StartupScanResult(date: date, items: [], unavailableFolders: issues))
         let diskItems = items.filter { $0.target == .volumeUnavailable }
         let diskOnly = StartupItemsStore(fixture: StartupScanResult(date: date, items: diskItems, unavailableFolders: []))
-        let narrow = CGSize(width: 720, height: 480)
+        let scriptItems = items.filter { $0.interpreter != nil }
+        let scriptOnly = StartupItemsStore(fixture: StartupScanResult(date: date, items: scriptItems, unavailableFolders: []))
+        let minimum = StartupWindowController.minimumContentSize
+        let narrow = CGSize(width: 720, height: 660)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let states = [("list", full), ("scanning", scanning), ("empty", empty), ("incomplete", incomplete), ("allfailed", failed)]
+            let states = [("list", full), ("scanning", scanning), ("empty", empty), ("incomplete", incomplete),
+                          ("incomplete-empty", incompleteEmpty), ("allfailed", failed)]
             for (name, store) in states {
                 try windowPNG(StartupWindowView(store: store, focusList: false), name: "startup-" + name, in: directory)
             }
             try windowPNG(StartupWindowView(store: full, scrollAnchor: .bottom, focusList: false),
                           name: "startup-list-bottom", in: directory)
+            try windowPNG(StartupWindowView(store: full, scrollAnchor: .bottom, focusList: false),
+                          name: "startup-list-bottom-dark", in: directory, scheme: .dark)
             try windowPNG(StartupWindowView(store: full, selected: google.id, focusList: false),
                           name: "startup-inspector", in: directory)
             try windowPNG(StartupWindowView(store: full, selected: leftover.id, scrollAnchor: .bottom, focusList: false),
                           name: "startup-inspector-leftover", in: directory)
+            try windowPNG(StartupWindowView(store: scriptOnly, selected: scriptItems.first?.id, focusList: false),
+                          name: "startup-inspector-script", in: directory)
             try windowPNG(StartupWindowView(store: full, selected: google.id, technicalExpanded: true, focusList: false),
                           name: "startup-inspector-tech", in: directory)
             try windowPNG(StartupWindowView(store: full, otherExpanded: true, scrollAnchor: .bottom, focusList: false),
                           name: "startup-other-files", in: directory)
             try windowPNG(StartupWindowView(store: full, selected: google.id, focusList: false),
-                          size: narrow, name: "startup-narrow", in: directory)
+                          size: minimum, name: "startup-narrow", in: directory)
             try windowPNG(StartupWindowView(store: diskOnly, selected: diskItems.first?.id, focusList: false),
-                          size: narrow, name: "startup-narrow-rows", in: directory)
+                          size: minimum, name: "startup-narrow-rows", in: directory)
+            try windowPNG(StartupWindowView(store: diskOnly, selected: diskItems.first?.id, focusList: false),
+                          size: narrow, name: "startup-720-rows", in: directory)
             try windowPNG(StartupWindowView(store: full, selected: google.id, focusList: false),
                           name: "startup-inspector-dark", in: directory, scheme: .dark)
             try windowPNG(StartupWindowView(store: full, focusList: false),
@@ -136,6 +153,23 @@ enum StartupFixtures {
         } catch {
             fputs("Startup render failed: \(error)\n", stderr)
             exit(1)
+        }
+    }
+
+    private static func appIcon(symbol: String, tint: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 64, height: 64), flipped: false) { bounds in
+            let tile = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 14, yRadius: 14)
+            let highlight = tint.blended(withFraction: 0.28, of: .white) ?? tint
+            if let gradient = NSGradient(starting: tint, ending: highlight) {
+                gradient.draw(in: tile, angle: 90)
+            } else {
+                tint.setFill()
+                tile.fill()
+            }
+            let configuration = NSImage.SymbolConfiguration(paletteColors: [.white])
+            NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)?
+                .draw(in: bounds.insetBy(dx: 15, dy: 15))
+            return true
         }
     }
 

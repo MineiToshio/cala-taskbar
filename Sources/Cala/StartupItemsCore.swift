@@ -860,7 +860,7 @@ struct StartupPresentation {
     init(_ result: StartupScanResult, appNames: [String: String] = [:], appKeys: [String: String] = [:],
          lang: String? = appLanguage) {
         let items = result.items.sorted {
-            let order = StartupText.displayName(of: $0).localizedCaseInsensitiveCompare(StartupText.displayName(of: $1))
+            let order = StartupText.displayName(of: $0, lang: lang).localizedCaseInsensitiveCompare(StartupText.displayName(of: $1, lang: lang))
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
         let bySection = Dictionary(grouping: items, by: StartupRules.section(for:))
@@ -908,11 +908,8 @@ enum StartupText {
     }
 
     static func headerSubtitle(lang: String? = appLanguage) -> String {
-        localized("They open without you opening them: when your Mac starts up, when you log in or every so often. Some may be turned off in System Settings.", "Se abren sin que los abras tú: al encender tu Mac, al iniciar sesión o cada cierto tiempo. Algunos pueden estar apagados en Ajustes.", lang)
-    }
-
-    static func readOnly(lang: String? = appLanguage) -> String {
-        localized("Cala only shows this list: it changes nothing.", "Cala solo muestra esta lista: no cambia nada.", lang)
+        localized("Startup depends on each program and your settings. Cala changes nothing.",
+                  "El inicio depende de cada programa y de tus ajustes. Cala no cambia nada.", lang)
     }
 
     static func whatCalaChecks(lang: String? = appLanguage) -> String {
@@ -920,7 +917,8 @@ enum StartupText {
     }
 
     static func whatCalaChecksBody(lang: String? = appLanguage) -> String {
-        localized("Cala looks in the three folders where apps leave programs so they start on their own. It doesn't see what opens at login from System Settings or what lives inside each app. To see everything, open Login Items.", "Cala mira las tres carpetas donde las apps dejan programas para que arranquen solos. No ve lo que se abre al iniciar sesión desde Ajustes ni lo que va dentro de cada app. Para verlo todo, abre Ítems de inicio.", lang)
+        localized("Cala reads startup instructions in three folders. They can ask macOS to start a program at login, on a schedule or when another app requests it. Cala can't tell what's running now or what will start next time. System Settings lists more login and background items, including items inside apps.",
+                  "Cala lee instrucciones de inicio en tres carpetas. Pueden pedirle a macOS que abra un programa al iniciar sesión, según un horario o cuando otra app lo solicita. Cala no sabe qué está en marcha ahora ni qué arrancará la próxima vez. En Ajustes hay más ítems de inicio y en segundo plano, incluidos los que van dentro de las apps.", lang)
     }
 
     static func checkAgain(lang: String? = appLanguage) -> String {
@@ -939,12 +937,18 @@ enum StartupText {
         localized("Looking for programs that start on their own", "Buscando programas que arrancan solos", lang)
     }
 
-    static func emptyTitle(lang: String? = appLanguage) -> String {
-        localized("Nothing starts on its own", "Ningún programa arranca solo", lang)
+    static func reviewTitle(lang: String? = appLanguage) -> String {
+        localized("Startup review", "Revisión de arranque", lang)
+    }
+
+    static func emptyTitle(complete: Bool, lang: String? = appLanguage) -> String {
+        complete
+            ? localized("Cala found no programs in the folders it checked", "Cala no encontró programas en las carpetas revisadas", lang)
+            : localized("Cala found no programs in the folders it could read", "Cala no encontró programas en las carpetas que pudo leer", lang)
     }
 
     static func emptyBody(lang: String? = appLanguage) -> String {
-        localized("There's nothing in the folders Cala checks. Some apps open at login from System Settings.", "En las carpetas que revisa Cala no hay nada. Algunas apps se abren al iniciar sesión desde Ajustes.", lang)
+        localized("System Settings may list other login items.", "En Ajustes puede haber otros ítems de inicio.", lang)
     }
 
     static func allFailedTitle(lang: String? = appLanguage) -> String {
@@ -960,7 +964,8 @@ enum StartupText {
     }
 
     static func inspectorEmptyBody(lang: String? = appLanguage) -> String {
-        localized("You'll see when it starts and who made it.", "Verás cuándo arranca y quién lo hizo.", lang)
+        localized("See how it can start and what Cala knows about its author.",
+                  "Consulta cómo puede arrancar y qué sabe Cala de su autor.", lang)
     }
 
     static func inspectorGone(lang: String? = appLanguage) -> String {
@@ -968,27 +973,33 @@ enum StartupText {
     }
 
     static func leftoversTitle(lang: String? = appLanguage) -> String {
-        localized("Left by deleted apps", "Restos de apps borradas", lang)
+        localized("Leftover files", "Restos de programas", lang)
     }
 
     static func leftoversNote(lang: String? = appLanguage) -> String {
-        localized("They point to a program that's gone, so they start nothing. You don't need to do anything.", "Apuntan a un programa que ya no está, así que no arrancan nada. No hace falta hacer nada.", lang)
+        localized("These files point to programs Cala couldn't find on disk. You don't need to do anything.",
+                  "Estos archivos apuntan a programas que Cala no encontró en el disco. No hace falta hacer nada.", lang)
     }
 
     static func otherFilesNote(lang: String? = appLanguage) -> String {
-        localized("They aren't programs that start. They're here so the list is complete.", "No son programas que arranquen. Están aquí para que la lista sea completa.", lang)
+        localized("Files that are empty, incomplete or couldn't be read.",
+                  "Archivos vacíos, incompletos o que Cala no pudo leer.", lang)
     }
 
     static func emptyFilesNote(lang: String? = appLanguage) -> String {
         localized("They start nothing. Some apps leave them so an old version doesn't come back.", "No arrancan nada. Algunas apps los dejan para que no vuelva una versión antigua.", lang)
     }
 
-    static func unreadableNote(lang: String? = appLanguage) -> String {
-        localized("Cala couldn't open them, so it can't tell what they start.", "Cala no pudo abrirlos, así que no sabe qué arrancan.", lang)
+    static func unreadableNote(_ count: Int, lang: String? = appLanguage) -> String {
+        count == 1
+            ? localized("Cala couldn't read this file and can't tell what program it could open.",
+                        "Cala no pudo leer este archivo y desconoce qué programa podría abrir.", lang)
+            : localized("Cala couldn't read these files and can't tell what programs they could open.",
+                        "Cala no pudo leer estos archivos y desconoce qué programas podrían abrir.", lang)
     }
 
     static func badgeMaybeOff(lang: String? = appLanguage) -> String {
-        localized("May be turned off", "Puede estar apagado", lang)
+        localized("May be disabled", "Puede estar desactivado", lang)
     }
 
     static func badgeScript(lang: String? = appLanguage) -> String {
@@ -1003,8 +1014,16 @@ enum StartupText {
         localized("Not checked", "Sin comprobar", lang)
     }
 
+    static func scriptExplanation(hasFile: Bool, lang: String? = appLanguage) -> String {
+        hasFile
+            ? localized("A script is a file with instructions for the interpreter.",
+                        "Un script es un archivo de instrucciones para el intérprete.", lang)
+            : localized("An interpreter can run instructions directly or read them from a script.",
+                        "Un intérprete puede ejecutar instrucciones directamente o leerlas de un script.", lang)
+    }
+
     static func whenLabel(lang: String? = appLanguage) -> String {
-        localized("When it starts", "Cuándo arranca", lang)
+        localized("When it can start", "Cuándo puede arrancar", lang)
     }
 
     static func whoLabel(lang: String? = appLanguage) -> String {
@@ -1020,7 +1039,7 @@ enum StartupText {
     }
 
     static func howToTurnItOffLabel(lang: String? = appLanguage) -> String {
-        localized("How to turn it off", "Cómo apagarlo", lang)
+        localized("How to disable it", "Cómo desactivarlo", lang)
     }
 
     static func technicalLabel(lang: String? = appLanguage) -> String {
@@ -1032,7 +1051,8 @@ enum StartupText {
     }
 
     static func unknownPurpose(lang: String? = appLanguage) -> String {
-        localized("Cala doesn't know what each program does. If you don't recognize the app, look it up before turning it off.", "Cala no sabe qué hace cada programa. Si no reconoces la app, búscala antes de apagarlo.", lang)
+        localized("If you don't recognize the program, find out what it does before disabling it.",
+                  "Si no reconoces el programa, averigua para qué sirve antes de desactivarlo.", lang)
     }
 
     static func showInFinder(lang: String? = appLanguage) -> String {
@@ -1161,17 +1181,19 @@ enum StartupText {
     }
 
     static func headerTitle(_ n: Int, lang: String? = appLanguage) -> String {
-        n == 1 ? localized("1 program starts on its own", "1 programa arranca solo", lang)
-               : localized("\(n) programs start on their own", "\(n) programas arrancan solos", lang)
+        if n == 0 { return reviewTitle(lang: lang) }
+        return n == 1 ? localized("1 program can start on its own", "1 programa puede arrancar solo", lang)
+                      : localized("\(n) programs can start on their own", "\(n) programas pueden arrancar solos", lang)
     }
 
     static func headerTitleAtLeast(_ n: Int, lang: String? = appLanguage) -> String {
-        localized("At least \(headerTitle(n, lang: "en"))", "Al menos \(headerTitle(n, lang: "es"))", lang)
+        if n == 0 { return reviewTitle(lang: lang) }
+        return localized("At least \(headerTitle(n, lang: "en"))", "Al menos \(headerTitle(n, lang: "es"))", lang)
     }
 
     static func chipLeftovers(_ n: Int, lang: String? = appLanguage) -> String {
-        n == 1 ? localized("1 left by a deleted app", "1 resto de una app borrada", lang)
-               : localized("\(n) left by deleted apps", "\(n) restos de apps borradas", lang)
+        n == 1 ? localized("1 leftover file", "1 resto", lang)
+               : localized("\(n) leftover files", "\(n) restos", lang)
     }
 
     static func chipUnknown(_ n: Int, lang: String? = appLanguage) -> String {
@@ -1235,13 +1257,15 @@ enum StartupText {
         return name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
     }
 
-    static func displayName(of item: StartupItem) -> String { humanize(label(of: item)) }
+    static func displayName(of item: StartupItem, lang: String? = appLanguage) -> String {
+        humanize(label(of: item), lang: lang)
+    }
 
     private static func capitalizedFirst(_ value: String) -> String {
         value.prefix(1).uppercased() + value.dropFirst()
     }
 
-    private static func humanize(_ label: String) -> String {
+    private static func humanize(_ label: String, lang: String? = nil) -> String {
         let domains: Set<String> = ["com", "org", "net", "io", "app", "dev", "co", "me", "de", "us", "local"]
         var parts = ArraySlice(label.split(separator: "."))
         if parts.count >= 3, let first = parts.first, domains.contains(String(first)) {
@@ -1259,7 +1283,14 @@ enum StartupText {
             .split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
         let name = capitalizedFirst(words.joined(separator: " "))
         guard name.count >= 3, !name.allSatisfy({ $0.isNumber || $0.isWhitespace }) else { return label }
-        return qualifier.map { name + " (" + $0 + ")" } ?? name
+        guard let qualifier else { return name }
+        let function: String
+        switch qualifier {
+        case "helper": function = localized("helper", "auxiliar", lang)
+        case "updater": function = localized("updater", "actualizador", lang)
+        default: function = String(qualifier)
+        }
+        return name + " (" + function + ")"
     }
 
     static func badges(for item: StartupItem, inGroup group: StartupGroupKey?, lang: String? = appLanguage) -> [String] {
@@ -1280,7 +1311,7 @@ enum StartupText {
     }
 
     static func whenShort(_ triggers: [LaunchTrigger], domain: StartupDomain, lang: String? = appLanguage) -> String {
-        if triggers.isEmpty { return localized("Only if another app opens it", "Solo si otra app lo abre", lang) }
+        if triggers.isEmpty { return localized("No automatic start specified", "Sin inicio automático indicado", lang) }
         let always = triggers.contains(.keepAlive(.always))
         let pieces = triggers.filter { !always || $0 != .atLoad }.prefix(2).map { shortTrigger($0, domain: domain, lang: lang) }
         return pieces.enumerated().map { index, piece in
@@ -1292,10 +1323,12 @@ enum StartupText {
         switch trigger {
         case .atLoad:
             return domain == .daemons ? localized("At startup", "Al encender", lang) : localized("At login", "Al iniciar sesión", lang)
-        case .keepAlive(.always): return localized("Always running", "Siempre en marcha", lang)
-        case .keepAlive(.restartOnFailure), .keepAlive(.restartOnCrash): return localized("Reopens if it fails", "Se reabre si falla", lang)
-        case .keepAlive(.restartOnSuccess), .keepAlive(.restartUnlessCrash): return localized("Reopens when it ends", "Se reabre al terminar", lang)
+        case .keepAlive(.always): return localized("Keep running", "Mantener en marcha", lang)
+        case .keepAlive(.restartOnFailure), .keepAlive(.restartOnCrash): return localized("Reopen if it fails", "Volver a abrir si falla", lang)
+        case .keepAlive(.restartOnSuccess), .keepAlive(.restartUnlessCrash): return localized("Reopen when it ends", "Volver a abrir al terminar", lang)
         case .keepAlive(.conditional): return localized("Under a condition", "Según una condición", lang)
+        case .interval(3600): return localized("Every hour", "Cada hora", lang)
+        case .interval(86400): return localized("Every day", "Cada día", lang)
         case .interval(let seconds): return localized("Every", "Cada", lang) + " " + interval(seconds: seconds, lang: lang)
         case .calendar(let entries):
             if entries.count == 1, let entry = entries.first { return capitalizedFirst(calendarEntry(entry, lang: lang)) }
@@ -1319,12 +1352,12 @@ enum StartupText {
         if let unknown = triggers.first(where: { if case .unknown = $0 { return true }; return false }) {
             pieces = [trigger(unknown, domain: domain, lang: lang)]
         } else if pieces.isEmpty {
-            pieces = [localized("It doesn't start by itself: only if another app opens it",
-                                "No arranca por sí mismo: solo si otra app lo abre", lang)]
+            pieces = [localized("This file doesn't specify an automatic start trigger.",
+                                "Este archivo no indica un inicio automático.", lang)]
         }
         if disabledHint {
-            pieces.append(localized("The file asks not to be loaded; macOS decides whether it's off",
-                                    "El archivo pide no cargarlo; macOS decide si está apagado", lang))
+            pieces.append(localized("The file asks macOS to leave it disabled.",
+                                    "El archivo pide a macOS que lo deje desactivado.", lang))
         }
         return pieces.joined(separator: " · ")
     }
@@ -1336,13 +1369,13 @@ enum StartupText {
                 ? localized("When your Mac starts up, before anyone logs in", "Al encender tu Mac, antes de iniciar sesión", lang)
                 : localized("When you log in", "Al iniciar sesión", lang)
         case .keepAlive(.always):
-            return localized("Always running: if it quits, macOS opens it again", "Siempre en marcha: si se cierra, macOS lo vuelve a abrir", lang)
-        case .keepAlive(.restartOnFailure): return localized("Opens again if it fails", "Se vuelve a abrir si falla", lang)
-        case .keepAlive(.restartOnSuccess): return localized("Opens again when it finishes normally", "Se vuelve a abrir cuando termina bien", lang)
-        case .keepAlive(.restartOnCrash): return localized("Opens again if it crashes", "Se vuelve a abrir si se cuelga", lang)
-        case .keepAlive(.restartUnlessCrash): return localized("Opens again unless it crashed", "Se vuelve a abrir salvo si se colgó", lang)
+            return localized("The file asks macOS to keep it running and reopen it if it quits.", "El archivo pide a macOS que lo mantenga en marcha y lo vuelva a abrir si se cierra.", lang)
+        case .keepAlive(.restartOnFailure): return localized("Can open again if it fails", "Puede volver a abrirse si falla", lang)
+        case .keepAlive(.restartOnSuccess): return localized("Can open again when it finishes normally", "Puede volver a abrirse cuando termina bien", lang)
+        case .keepAlive(.restartOnCrash): return localized("Can open again if it crashes", "Puede volver a abrirse si se cuelga", lang)
+        case .keepAlive(.restartUnlessCrash): return localized("Can open again unless it crashed", "Puede volver a abrirse salvo si se colgó", lang)
         case .keepAlive(.conditional):
-            return localized("Keeps running while a condition is met", "Sigue en marcha mientras se cumpla una condición", lang)
+            return localized("May stay running while a condition is met", "Puede seguir en marcha mientras se cumpla una condición", lang)
         case .interval:
             return shortTrigger(trigger, domain: domain, lang: lang)
                 + localized(", only while your Mac is awake", ", solo con tu Mac despierto", lang)
@@ -1360,8 +1393,8 @@ enum StartupText {
 
     static func whoMade(_ item: StartupItem, lang: String? = appLanguage) -> String {
         if item.interpreter != nil {
-            return localized("Unknown: it runs a script, and the interpreter's signature doesn't say who wrote it",
-                             "No se sabe: ejecuta un script, y la firma del intérprete no dice quién lo escribió", lang)
+            return localized("Unknown: the interpreter's signature doesn't identify who wrote the instructions",
+                             "No se sabe: la firma del intérprete no identifica a quien escribió las instrucciones", lang)
         }
         switch item.signature {
         case .valid(let signer):
@@ -1388,19 +1421,19 @@ enum StartupText {
         case .unreadable(let reason): return unreadable(reason, lang: lang)
         case .job:
             if item.target == .notFound {
-                return localized("Something left by an app that's gone: it asks to open a program that isn't on this disk, so it starts nothing. You don't need to do anything.",
-                                 "Un resto de una app que ya no está: pide abrir un programa que no existe en este disco, así que no arranca nada. No hace falta hacer nada.", lang)
+                return localized("This file points to a program Cala couldn't find on disk.",
+                                 "Este archivo apunta a un programa que Cala no encontró en el disco.", lang)
             }
             switch item.domain {
             case .userAgents:
-                return localized("A program without a window that runs while you're logged in.",
-                                 "Un programa sin ventana que funciona mientras tienes la sesión abierta.", lang)
+                return localized("This file registers a program for your login session.",
+                                 "Este archivo registra un programa para tu sesión.", lang)
             case .allUsersAgents:
-                return localized("A program without a window that runs for anyone who logs in to this Mac.",
-                                 "Un programa sin ventana que funciona en la sesión de cualquier persona que use este Mac.", lang)
+                return localized("This file registers a program for anyone who logs in to this Mac.",
+                                 "Este archivo registra un programa para cualquier persona que inicie sesión en tu Mac.", lang)
             case .daemons:
-                return localized("A program without a window that runs for the whole Mac, even before anyone logs in.",
-                                 "Un programa sin ventana que funciona para todo el Mac, incluso antes de iniciar sesión.", lang)
+                return localized("This file registers a program for the whole Mac. It can start before anyone logs in.",
+                                 "Este archivo registra un programa para todo tu Mac. Puede arrancar antes de que alguien inicie sesión.", lang)
             }
         }
     }
@@ -1422,8 +1455,8 @@ enum StartupText {
         }
         let pane = osMajor == 14 ? localized("Login Items", "Ítems de inicio", lang)
                                  : localized("Login Items & Extensions", "Ítems de inicio y extensiones", lang)
-        return localized("In System Settings › General › \(pane), look for it under “\(section)”. You can turn it back on in the same place.",
-                         "En Ajustes del Sistema › General › \(pane), búscalo en «\(section)». Se vuelve a activar en el mismo sitio.", lang)
+        return localized("If the program appears under “\(section)” in System Settings › General › \(pane), you can disable or re-enable it there.",
+                         "Si el programa aparece en «\(section)», en Ajustes del Sistema › General › \(pane), puedes desactivarlo o volver a activarlo ahí.", lang)
     }
 
     static func techKind(_ domain: StartupDomain, lang: String? = appLanguage) -> String {
@@ -1447,6 +1480,8 @@ enum StartupText {
 
     static func shortReason(_ item: StartupItem, lang: String? = appLanguage) -> String {
         switch item.definition {
+        case .job where item.target == .notFound:
+            return localized("Program not found", "Programa no encontrado", lang)
         case .job(let job): return whenShort(job, domain: item.domain, lang: lang)
         case .placeholder: return localized("Empty file", "Archivo vacío", lang)
         case .incomplete: return localized("Incomplete file", "Archivo incompleto", lang)

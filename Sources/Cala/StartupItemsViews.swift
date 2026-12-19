@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class StartupWindowController {
     static let shared = StartupWindowController()
+    static let minimumContentSize = CGSize(width: 720, height: 480)
     private var window: NSWindow?
 
     func show() {
@@ -16,7 +17,7 @@ final class StartupWindowController {
             let host = NSHostingView(rootView: StartupWindowView(store: store))
             host.sizingOptions = []
             window.contentView = host
-            window.contentMinSize = NSSize(width: 720, height: 480)
+            window.contentMinSize = Self.minimumContentSize
             window.center()
             self.window = window
         }
@@ -83,6 +84,13 @@ private enum StartupJump: Hashable {
     case group(StartupGroupKey), row(String), leftovers, otherFiles
 }
 
+private extension StartupItem {
+    var hasStartupDetails: Bool {
+        if case .job = definition { return target != .notFound }
+        return false
+    }
+}
+
 private struct StartupRowFrames: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]
 
@@ -100,7 +108,7 @@ struct StartupWindowView: View {
     @State private var otherExpanded: Bool
     @State private var finderError = false
     @State private var rowFrames: [String: CGRect] = [:]
-    @State private var viewportHeight: CGFloat = 0
+    @State private var viewportSize: CGSize = .zero
     private let technicalExpanded: Bool
     private let scrollAnchor: UnitPoint?
     private let focusList: Bool
@@ -167,12 +175,13 @@ struct StartupWindowView: View {
 
     private func inventory(_ published: StartupItemsStore.PublishedInventory) -> some View {
         let presentation = published.presentation
-        let showEmpty = presentation.groups.isEmpty && (presentation.leftovers.isEmpty || !published.result.isComplete)
+        let showEmpty = presentation.groups.isEmpty
+        let inspectorOffersSettings = inspectorShown && inspectedItem?.hasStartupDetails == true
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     StartupHeader(store: store, result: published.result, presentation: presentation,
-                                  showSettings: !showEmpty) { target in
+                                  showSettings: !showEmpty && !inspectorOffersSettings) { target in
                         if target == .otherFiles { otherExpanded = true }
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
                             proxy.scrollTo(target, anchor: .top)
@@ -181,7 +190,8 @@ struct StartupWindowView: View {
                     VStack(alignment: .leading, spacing: 28) {
                         if showEmpty {
                             ContentUnavailableView {
-                                Label(StartupText.emptyTitle(), systemImage: "power").foregroundStyle(StartupColors.secondary)
+                                Label(StartupText.emptyTitle(complete: published.result.isComplete), systemImage: "power")
+                                    .foregroundStyle(StartupColors.secondary)
                             } description: {
                                 Text(StartupText.emptyBody()).foregroundStyle(StartupColors.secondary)
                             } actions: {
@@ -201,7 +211,7 @@ struct StartupWindowView: View {
                         }
                         if !presentation.leftovers.isEmpty {
                             VStack(alignment: .leading, spacing: 14) {
-                                SectionTitle(text: StartupText.leftoversTitle())
+                                SectionTitle(text: StartupText.leftoversTitle(), foreground: StartupColors.secondary)
                                 StartupSectionNote(StartupText.leftoversNote())
                                 fileCard(presentation.leftovers, symbol: "app.dashed", compact: false)
                             }
@@ -239,13 +249,18 @@ struct StartupWindowView: View {
             .coordinateSpace(name: "startup-scroll")
             .background {
                 GeometryReader { geometry in
-                    Color.clear.onChange(of: geometry.size.height, initial: true) { _, height in
-                        viewportHeight = height
-                    }
+                    Color.clear.onChange(of: geometry.size, initial: true) { _, size in viewportSize = size }
                 }
             }
             .onPreferenceChange(StartupRowFrames.self) { rowFrames = $0 }
             .defaultScrollAnchor(scrollAnchor)
+            .task(id: viewportSize) {
+                guard scrollAnchor == nil, viewportSize.width > 0, let selection else { return }
+                // Wait for row frames at the new width before checking whether it needs to scroll.
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scrollToRowIfNeeded(selection, proxy: proxy, alignToNearestEdge: true)
+            }
         }
     }
 
@@ -289,7 +304,7 @@ struct StartupWindowView: View {
                 if !presentation.unreadable.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         fileTitle(StartupText.unreadableTitle(presentation.unreadable.count))
-                        StartupSectionNote(StartupText.unreadableNote())
+                        StartupSectionNote(StartupText.unreadableNote(presentation.unreadable.count))
                         fileCard(presentation.unreadable, symbol: "doc.questionmark", compact: true)
                     }
                 }
@@ -308,11 +323,14 @@ struct StartupWindowView: View {
         Text(title).font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
     }
 
+    private var inspectedItem: StartupItem? {
+        store.publishedInventory?.result.items.first { $0.id == selection }
+    }
+
     private var inspector: some View {
         let published = store.publishedInventory
         let group = published?.presentation.groups.first { $0.items.contains { $0.id == selection } }
-        let item = published?.result.items.first { $0.id == selection }
-        return StartupInspector(item: item, group: group, icon: group.flatMap { published?.icons[$0.key] },
+        return StartupInspector(item: inspectedItem, group: group, icon: group.flatMap { published?.icons[$0.key] },
                                 appNames: published?.appNames ?? [:], gone: selection != nil,
                                 store: store, close: closeInspector, reveal: reveal,
                                 initialTechnicalExpanded: technicalExpanded)
@@ -326,8 +344,16 @@ struct StartupWindowView: View {
         let index = rows.firstIndex { $0.id == selection }.map { max(0, min(rows.count - 1, $0 + step)) }
         let row = rows[index ?? (step > 0 ? 0 : rows.count - 1)]
         selection = row.id
-        if let frame = rowFrames[row.id], frame.minY >= 0, frame.maxY <= viewportHeight { return }
-        proxy.scrollTo(StartupJump.row(row.id), anchor: .center)
+        scrollToRowIfNeeded(row.id, proxy: proxy)
+    }
+
+    private func scrollToRowIfNeeded(_ id: String, proxy: ScrollViewProxy, alignToNearestEdge: Bool = false) {
+        var anchor = UnitPoint.center
+        if let frame = rowFrames[id] {
+            if frame.minY >= 0, frame.maxY <= viewportSize.height { return }
+            if alignToNearestEdge { anchor = frame.minY < 0 ? .top : .bottom }
+        }
+        proxy.scrollTo(StartupJump.row(id), anchor: anchor)
     }
 
     private func toggleInspector() {
@@ -406,21 +432,24 @@ private struct StartupHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    heading.fixedSize()
-                    Spacer(minLength: 0)
-                    StartupScanButton(store: store)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        heading(size: 22).fixedSize()
+                        Spacer(minLength: 0)
+                        StartupScanButton(store: store)
+                    }
+                    checkedTime
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    heading
-                    StartupScanButton(store: store)
+                VStack(alignment: .leading, spacing: 6) {
+                    heading(size: 18)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        checkedTime
+                        Spacer(minLength: 0)
+                        StartupScanButton(store: store)
+                    }
                 }
             }
-            Text(StartupText.headerSubtitle()).font(.system(size: 13)).foregroundStyle(StartupColors.secondary)
-                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 560, alignment: .leading)
-            Text(StartupText.checkedAt(result.date) + " · " + StartupText.readOnly())
-                .font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            StartupSectionNote(StartupText.headerSubtitle()).frame(maxWidth: 560, alignment: .leading)
             Button { showingCoverage.toggle() } label: {
                 Label(StartupText.whatCalaChecks(), systemImage: "info.circle")
                     .labelStyle(.titleAndIcon)
@@ -465,8 +494,14 @@ private struct StartupHeader: View {
         }
     }
 
-    private var heading: some View {
-        Text(title).font(.system(size: 22, weight: .bold)).monospacedDigit()
+    private var checkedTime: some View {
+        Text(StartupText.checkedAt(result.date))
+            .font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func heading(size: CGFloat) -> some View {
+        Text(title).font(.system(size: size, weight: .bold)).monospacedDigit()
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)
     }
@@ -748,20 +783,26 @@ private struct StartupItemRow: View {
                 StartupAppIcon(image: nil, symbol: symbol, size: compact ? 16 : 20)
             }
             if compact {
-                nameLabel
-                Spacer(minLength: 0)
-                subtitleLabel.layoutPriority(1)
-            } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    nameLabel
-                    subtitleLabel
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) { badgeLabels }.fixedSize()
-                    VStack(alignment: .trailing, spacing: 3) { badgeLabels }
+                    HStack(spacing: 8) {
+                        nameLabel.frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+                        subtitleLabel.fixedSize()
+                    }
+                    programText
                 }
-                .layoutPriority(1)
+            } else if badges.isEmpty {
+                programText
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        programText.frame(minWidth: 120)
+                        HStack(spacing: 4) { badgeLabels }.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        programText
+                        StartupChipLayout { badgeLabels }
+                    }
+                }
             }
         }
         .padding(.leading, symbol == nil ? 50 : 10)
@@ -772,12 +813,21 @@ private struct StartupItemRow: View {
         .contentShape(Rectangle())
     }
 
+    private var programText: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            nameLabel
+            subtitleLabel
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var nameLabel: some View {
         Text(name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
     }
 
     private var subtitleLabel: some View {
-        Text(subtitle).font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary).lineLimit(1)
+        Text(subtitle).font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var badgeLabels: some View {
@@ -844,9 +894,6 @@ private struct StartupInspector: View {
             Text(StartupText.displayName(of: item)).font(.system(size: 17, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            let byline = [StartupText.appName(item, appNames: appNames), StartupText.signerName(item)]
-                .compactMap { $0 }.joined(separator: " · ")
-            if !byline.isEmpty { StartupSectionNote(byline) }
             let badges = StartupText.badges(for: item, inGroup: group?.key)
             if !badges.isEmpty {
                 ViewThatFits(in: .horizontal) {
@@ -858,8 +905,8 @@ private struct StartupInspector: View {
     }
 
     @ViewBuilder private func details(_ item: StartupItem) -> some View {
-        let isProgram = StartupRules.section(for: item) == .configurations || StartupRules.section(for: item) == .notChecked
-        if case .job(let job) = item.definition {
+        let isProgram = item.hasStartupDetails
+        if isProgram, case .job(let job) = item.definition {
             field(StartupText.whenLabel()) {
                 Text(StartupText.when(job, domain: item.domain))
             }
@@ -887,9 +934,12 @@ private struct StartupInspector: View {
         }
         field(StartupText.whatLabel()) {
             Text(StartupText.whatItIs(item))
-            if case .job = item.definition {
+            if isProgram {
+                if let interpreter = item.interpreter {
+                    StartupSectionNote(StartupText.scriptExplanation(hasFile: interpreter.script != nil))
+                }
                 Text(StartupText.windowsEquivalent(item.domain))
-                    .font(.system(size: 11.5)).foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary)
             }
         }
         VStack(spacing: 6) {

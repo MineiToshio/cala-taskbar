@@ -73,20 +73,20 @@ func check(fixtures: URL, temporary: URL) throws {
            && [["Hour": 25], ["Minute": "x"], ["Minute": true], ["Hour": 1.0], []].allSatisfy { calendarTextFor($0) == unknown },
            "wildcards, order, Sunday aliases and invalid values")
     let intervals = [(86400, "1 día"), (5400, "1 h 30 min"), (300, "5 min"), (45, "45 s"), (90, "90 s")]
-    expect("P6", when("interval") == "Cada 1 h, solo con tu Mac despierto"
-           && when("interval", "en") == "Every 1 h, only while your Mac is awake"
+    expect("P6", when("interval") == "Cada hora, solo con tu Mac despierto"
+           && when("interval", "en") == "Every hour, only while your Mac is awake"
            && intervals.allSatisfy { StartupText.interval(seconds: $0.0, lang: "es") == $0.1 }
            && ([0, -5, "3600", true, 1.0] as [Any]).allSatisfy { text(StartupRules.triggers(["StartInterval": $0])) == unknown }
            && when("odd-types") == unknown, "interval formats and invalid types")
-    expect("P7", when("keepalive-dict") == runAtLoad + " · Se vuelve a abrir si falla", "run at load and restart on error")
+    expect("P7", when("keepalive-dict") == runAtLoad + " · Puede volver a abrirse si falla", "run at load and restart on error")
     func keepAlive(_ value: Any) -> String { text(StartupRules.triggers(["KeepAlive": value])) }
-    expect("P8", when("keepalive-true") == "Siempre en marcha: si se cierra, macOS lo vuelve a abrir"
-           && keepAlive(false) == "No arranca por sí mismo: solo si otra app lo abre"
-           && keepAlive(["Crashed": true]) == "Se vuelve a abrir si se cuelga"
-           && keepAlive(["Crashed": false]) == "Se vuelve a abrir salvo si se colgó"
-           && keepAlive(["SuccessfulExit": true]) == runAtLoad + " · Se vuelve a abrir cuando termina bien"
-           && keepAlive(["NetworkState": true]) == "No arranca por sí mismo: solo si otra app lo abre"
-           && keepAlive(["PathState": ["/opt/x": true]]) == "Sigue en marcha mientras se cumpla una condición"
+    expect("P8", when("keepalive-true") == "El archivo pide a macOS que lo mantenga en marcha y lo vuelva a abrir si se cierra."
+           && keepAlive(false) == "Este archivo no indica un inicio automático."
+           && keepAlive(["Crashed": true]) == "Puede volver a abrirse si se cuelga"
+           && keepAlive(["Crashed": false]) == "Puede volver a abrirse salvo si se colgó"
+           && keepAlive(["SuccessfulExit": true]) == runAtLoad + " · Puede volver a abrirse cuando termina bien"
+           && keepAlive(["NetworkState": true]) == "Este archivo no indica un inicio automático."
+           && keepAlive(["PathState": ["/opt/x": true]]) == "Puede seguir en marcha mientras se cumpla una condición"
            && keepAlive(["Foo": 1]) == unknown && keepAlive(["Crashed": 1]) == unknown, "KeepAlive variants")
     func declaredProgram(_ path: String) -> StartupDefinition {
         StartupRules.definition(from: ["Label": "com.example.test", "Program": path])
@@ -119,7 +119,7 @@ func check(fixtures: URL, temporary: URL) throws {
            && StartupRules.triggers(["MachServices": ["job": true], "Sockets": ["socket": [:]]]) == [.onDemand],
            "trigger ordering and deduplication")
     expect("P15", parsedJob("disabled")?.disabledHint == true
-           && when("disabled").hasSuffix("El archivo pide no cargarlo; macOS decide si está apagado"), "disabled hint")
+           && when("disabled").hasSuffix("El archivo pide a macOS que lo deje desactivado."), "disabled hint")
     expect("P16", parsedJob("associated")?.associatedBundleIDs == ["com.example.app"]
            && job(StartupRules.definition(from: ["Label": "a", "Program": "/usr/bin/true", "AssociatedBundleIdentifiers": 1]))?.associatedBundleIDs == [],
            "associated bundle identifiers")
@@ -635,12 +635,12 @@ func check(fixtures: URL, temporary: URL) throws {
         StartupText.checkedAt(date(day), now: now, calendar: calendar, locale: locale(lang), lang: lang)
             .replacingOccurrences(of: "\u{202F}", with: " ")
     }
-    expect("X3", StartupText.headerTitle(16, lang: "es") == "16 programas arrancan solos"
-           && StartupText.headerTitle(1, lang: "es") == "1 programa arranca solo"
-           && StartupText.headerTitle(1, lang: "en") == "1 program starts on its own"
-           && StartupText.headerTitleAtLeast(16, lang: "en") == "At least 16 programs start on their own"
-           && StartupText.headerTitleAtLeast(16, lang: "es") == "Al menos 16 programas arrancan solos"
-           && StartupText.readOnly(lang: "es") == "Cala solo muestra esta lista: no cambia nada."
+    expect("X3", StartupText.headerTitle(16, lang: "es") == "16 programas pueden arrancar solos"
+           && StartupText.headerTitle(1, lang: "es") == "1 programa puede arrancar solo"
+           && StartupText.headerTitle(1, lang: "en") == "1 program can start on its own"
+           && StartupText.headerTitleAtLeast(16, lang: "en") == "At least 16 programs can start on their own"
+           && StartupText.headerTitleAtLeast(16, lang: "es") == "Al menos 16 programas pueden arrancar solos"
+           && StartupText.headerSubtitle(lang: "es") == "El inicio depende de cada programa y de tus ajustes. Cala no cambia nada."
            && StartupText.whatCalaChecksBody(lang: "en").contains("three folders")
            && checked(21, "es") == "Revisado hoy a las 10:42"
            && checked(20, "es") == "Revisado ayer a las 10:42"
@@ -650,13 +650,14 @@ func check(fixtures: URL, temporary: URL) throws {
            && checked(19, "en") == "Checked Dec 19 at 10:42 AM", "header copy and localized timestamps")
 
     let shortTriggers: [(LaunchTrigger, String, String)] = [
-        (.atLoad, "Al iniciar sesión", "At login"), (.keepAlive(.always), "Siempre en marcha", "Always running"),
-        (.keepAlive(.restartOnFailure), "Se reabre si falla", "Reopens if it fails"),
-        (.keepAlive(.restartOnSuccess), "Se reabre al terminar", "Reopens when it ends"),
-        (.keepAlive(.restartOnCrash), "Se reabre si falla", "Reopens if it fails"),
-        (.keepAlive(.restartUnlessCrash), "Se reabre al terminar", "Reopens when it ends"),
+        (.atLoad, "Al iniciar sesión", "At login"), (.keepAlive(.always), "Mantener en marcha", "Keep running"),
+        (.keepAlive(.restartOnFailure), "Volver a abrir si falla", "Reopen if it fails"),
+        (.keepAlive(.restartOnSuccess), "Volver a abrir al terminar", "Reopen when it ends"),
+        (.keepAlive(.restartOnCrash), "Volver a abrir si falla", "Reopen if it fails"),
+        (.keepAlive(.restartUnlessCrash), "Volver a abrir al terminar", "Reopen when it ends"),
         (.keepAlive(.conditional), "Según una condición", "Under a condition"),
-        (.interval(seconds: 3600), "Cada 1 h", "Every 1 h"),
+        (.interval(seconds: 3600), "Cada hora", "Every hour"),
+        (.interval(seconds: 86400), "Cada día", "Every day"),
         (.calendar([CalendarEntry(minute: 0, hour: 3)]), "A las 3:00", "At 3:00"),
         (.calendar([CalendarEntry(hour: 3), CalendarEntry(hour: 4)]), "Según un horario", "On a schedule"),
         (.watchPaths(count: 1), "Si cambia un archivo", "When a file changes"),
@@ -670,9 +671,9 @@ func check(fixtures: URL, temporary: URL) throws {
         StartupText.whenShort([trigger], domain: .userAgents, lang: "es") == es
             && StartupText.whenShort([trigger], domain: .userAgents, lang: "en") == en
     } && StartupText.whenShort([.atLoad], domain: .daemons, lang: "es") == "Al encender"
-      && StartupText.whenShort([.atLoad, .keepAlive(.always)], domain: .userAgents, lang: "es") == "Siempre en marcha"
+      && StartupText.whenShort([.atLoad, .keepAlive(.always)], domain: .userAgents, lang: "es") == "Mantener en marcha"
       && StartupText.whenShort([.atLoad, .onDemand, .startOnMount], domain: .userAgents, lang: "en") == "At login · when another app asks"
-      && StartupText.whenShort([], domain: .userAgents, lang: "es") == "Solo si otra app lo abre", "short triggers, fusion and order")
+      && StartupText.whenShort([], domain: .userAgents, lang: "es") == "Sin inicio automático indicado", "short triggers, fusion and order")
 
     let labels = [
         ("com.google.GoogleUpdater.wake", "Google Updater (wake)"),
@@ -682,7 +683,10 @@ func check(fixtures: URL, temporary: URL) throws {
         ("com.demo.XMLReader.x86", "XML Reader (x86)"), ("com.demo.123", "com.demo.123")
     ]
     let named = labels.map { signedItem($0.0, apple) }
-    expect("X10", zip(named, labels).allSatisfy { StartupText.displayName(of: $0) == $1.1 }
+    expect("X10", zip(named, labels).allSatisfy { StartupText.displayName(of: $0, lang: "en") == $1.1 }
+           && StartupText.displayName(of: named[0], lang: "es") == "Google Updater (wake)"
+           && StartupText.displayName(of: named[2], lang: "es") == "Optionsplus (actualizador)"
+           && StartupText.displayName(of: signedItem("com.example.OldSync.helper", apple), lang: "es") == "Old Sync (auxiliar)"
            && StartupText.displayName(of: StartupItem(plistPath: "/local.backup-photos.plist", domain: .userAgents,
                                                        definition: .placeholder, target: .undetermined,
                                                        signature: .notChecked, associatedApp: .none)) == "Backup photos",
@@ -695,6 +699,15 @@ func check(fixtures: URL, temporary: URL) throws {
     enclosure.associatedApp = .enclosingBundle(path: "/Applications/Example.app", name: "Example.app")
     var leftover = signedItem("Old", .notChecked)
     leftover.target = .notFound
+    expect("X15", StartupText.shortReason(leftover, lang: "es") == "Programa no encontrado"
+           && StartupText.shortReason(leftover, lang: "en") == "Program not found"
+           && StartupText.whatItIs(leftover, lang: "es") == "Este archivo apunta a un programa que Cala no encontró en el disco."
+           && StartupText.headerTitle(0, lang: "es") == "Revisión de arranque"
+           && StartupText.headerTitleAtLeast(0, lang: "en") == "Startup review"
+           && StartupText.emptyTitle(complete: false, lang: "es").hasSuffix("que pudo leer")
+           && StartupText.unreadableNote(1, lang: "es").contains("este archivo")
+           && StartupText.unreadableNote(2, lang: "es").contains("estos archivos"),
+           "empty reviews, unreadable files and leftovers describe only what's known")
     let samples = [bundle, enclosure, signedItem("Other", developer), signedItem("Apple", apple),
                    signedItem("Unchecked", .notChecked), signedItem("Mine", .adHoc),
                    signedItem("Unknown", .unsigned, domain: .daemons), signedItem("Invalid", .invalid(-1)), leftover]
@@ -707,7 +720,7 @@ func check(fixtures: URL, temporary: URL) throws {
     expect("X11", Set(presentation.groups.map(\.key)) == Set(expectedKeys)
            && presentation.groups.map { $0.key.rank } == [0, 0, 1, 2, 3, 4, 5]
            && appGroup?.title == "Example" && appGroup?.subtitle == "Example · 2 programs"
-           && appGroup?.items.map(StartupText.displayName(of:)) == ["Alpha", "Zulu"],
+           && appGroup?.items.map { StartupText.displayName(of: $0, lang: "en") } == ["Alpha", "Zulu"],
            "app aliases, alphabetical program order and group order")
     let newCounts = StartupRules.summary(result)
     expect("X12", newCounts.configurations == 9 && newCounts.starting == 8 && newCounts.leftovers == 1
@@ -729,22 +742,23 @@ func check(fixtures: URL, temporary: URL) throws {
     func surface(_ lang: String) -> [String] {
         var texts = buttons(lang) + [
             StartupText.windowTitle(lang: lang), StartupText.headerTitle(16, lang: lang),
-            StartupText.headerSubtitle(lang: lang), StartupText.readOnly(lang: lang), StartupText.whatCalaChecksBody(lang: lang),
+            StartupText.headerSubtitle(lang: lang), StartupText.whatCalaChecksBody(lang: lang),
             StartupText.checking(lang: lang), StartupText.firstScan(lang: lang), StartupText.noticeIncomplete(1, lang: lang),
-            StartupText.noticeIncomplete(2, lang: lang), StartupText.emptyTitle(lang: lang), StartupText.emptyBody(lang: lang),
+            StartupText.noticeIncomplete(2, lang: lang), StartupText.emptyTitle(complete: true, lang: lang), StartupText.emptyTitle(complete: false, lang: lang),
+            StartupText.emptyBody(lang: lang),
             StartupText.allFailedTitle(lang: lang), StartupText.allFailedBody(lang: lang),
             StartupText.inspectorEmptyTitle(lang: lang), StartupText.inspectorEmptyBody(lang: lang), StartupText.inspectorGone(lang: lang),
             StartupText.leftoversTitle(lang: lang), StartupText.leftoversNote(lang: lang),
             StartupText.otherFilesTitle(6, lang: lang), StartupText.otherFilesNote(lang: lang),
             StartupText.emptyFilesTitle(5, lang: lang), StartupText.emptyFilesNote(lang: lang),
-            StartupText.unreadableTitle(1, lang: lang), StartupText.unreadableNote(lang: lang),
+            StartupText.unreadableTitle(1, lang: lang), StartupText.unreadableNote(1, lang: lang), StartupText.unreadableNote(2, lang: lang),
             StartupText.chipLeftovers(2, lang: lang), StartupText.chipUnknown(2, lang: lang),
             StartupText.chipInvalid(1, lang: lang), StartupText.chipNotChecked(1, lang: lang),
             StartupText.finderUnavailable(lang: lang), StartupText.itemHint(lang: lang), StartupText.chipHint(lang: lang),
             StartupText.rowHint(lang: lang), rowAX(nil, lang), rowAX(counted, lang),
             StartupText.howToTurnItOff(lang: lang), StartupText.unknownPurpose(lang: lang),
             StartupText.badgeMaybeOff(lang: lang), StartupText.badgeDiskOff(lang: lang), StartupText.badgeScript(lang: lang),
-            StartupText.badgeNotChecked(lang: lang), StartupText.appValueHelp(lang: lang), StartupText.appLabel(lang: lang),
+            StartupText.badgeNotChecked(lang: lang), StartupText.scriptExplanation(hasFile: true, lang: lang), StartupText.scriptExplanation(hasFile: false, lang: lang), StartupText.appValueHelp(lang: lang), StartupText.appLabel(lang: lang),
             StartupText.whenLabel(lang: lang), StartupText.whoLabel(lang: lang), StartupText.whatLabel(lang: lang),
             StartupText.howToTurnItOffLabel(lang: lang), StartupText.technicalLabel(lang: lang),
             StartupText.hideInspector(lang: lang), StartupText.showInspector(lang: lang), checked(19, lang)
