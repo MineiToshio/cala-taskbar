@@ -2,10 +2,11 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class StartupWindowController {
+final class StartupWindowController: NSObject, NSWindowDelegate {
     static let shared = StartupWindowController()
     static let minimumContentSize = CGSize(width: 720, height: 480)
     private var window: NSWindow?
+    private var windowIsOpen = false
 
     func show() {
         let store = StartupItemsStore.shared
@@ -18,15 +19,33 @@ final class StartupWindowController {
             host.sizingOptions = []
             window.contentView = host
             window.contentMinSize = Self.minimumContentSize
+            window.delegate = self
             window.center()
             self.window = window
         }
         guard let window else { return }
         window.title = StartupText.windowTitle()
+        windowIsOpen = true
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
+        updateLiveVisibility()
         store.scan()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { updateLiveVisibility() }
+    func windowDidMiniaturize(_ notification: Notification) { updateLiveVisibility() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateLiveVisibility() }
+
+    func windowWillClose(_ notification: Notification) {
+        windowIsOpen = false
+        updateLiveVisibility()
+    }
+
+    private func updateLiveVisibility() {
+        guard let window else { return }
+        StartupItemsStore.shared.setLiveVisible(windowIsOpen && window.isVisible && !window.isMiniaturized
+                                                && window.occlusionState.contains(.visible))
     }
 }
 
@@ -85,9 +104,13 @@ private enum StartupJump: Hashable {
 }
 
 private extension StartupItem {
-    var hasStartupDetails: Bool {
-        if case .job = definition { return target != .notFound }
+    var isStartupJob: Bool {
+        if case .job = definition { return true }
         return false
+    }
+
+    var hasStartupDetails: Bool {
+        isStartupJob && target != .notFound
     }
 }
 
@@ -202,7 +225,8 @@ struct StartupWindowView: View {
                         if !presentation.groups.isEmpty {
                             LazyVStack(spacing: 12) {
                                 ForEach(presentation.groups) { group in
-                                    StartupGroupCard(group: group, icon: published.icons[group.key]) { item in
+                                    StartupGroupCard(group: group, icon: published.icons[group.key],
+                                                     live: groupLive(group)) { item in
                                         itemRow(item, group: group.key)
                                     }
                                     .id(StartupJump.group(group.key))
@@ -264,9 +288,15 @@ struct StartupWindowView: View {
         }
     }
 
+    private func groupLive(_ group: StartupGroup) -> StartupLiveState? {
+        guard case .app = group.key else { return nil }
+        return StartupLiveState.group(group.items.map { store.liveStates[$0.id, default: .unknown] })
+    }
+
     private func itemRow(_ item: StartupItem, group: StartupGroupKey? = nil, symbol: String? = nil,
                          compact: Bool = false) -> some View {
         StartupItemRow(item: item, group: group, symbol: symbol, compact: compact,
+                       live: item.displayedLiveState(store.liveStates[item.id]),
                        selected: selection == item.id, focused: listFocused, select: {
             guard selection != item.id || !inspectorShown else { return }
             listFocused = true
@@ -332,6 +362,7 @@ struct StartupWindowView: View {
         let group = published?.presentation.groups.first { $0.items.contains { $0.id == selection } }
         return StartupInspector(item: inspectedItem, group: group, icon: group.flatMap { published?.icons[$0.key] },
                                 appNames: published?.appNames ?? [:], gone: selection != nil,
+                                live: inspectedItem.flatMap { $0.displayedLiveState(store.liveStates[$0.id]) },
                                 store: store, close: closeInspector, reveal: reveal,
                                 initialTechnicalExpanded: technicalExpanded)
             .id(selection)
@@ -437,20 +468,33 @@ private struct StartupHeader: View {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         heading(size: 22).fixedSize()
                         Spacer(minLength: 0)
-                        StartupScanButton(store: store)
+                        actions
                     }
                     checkedTime
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     heading(size: 18)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        checkedTime
-                        Spacer(minLength: 0)
-                        StartupScanButton(store: store)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            checkedTime
+                            Spacer(minLength: 0)
+                            actions
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            actions
+                            checkedTime
+                        }
                     }
                 }
             }
             StartupSectionNote(StartupText.headerSubtitle()).frame(maxWidth: 560, alignment: .leading)
+            let states = result.items.compactMap { item -> StartupLiveState? in
+                guard case .job = item.definition else { return nil }
+                return store.liveStates[item.id, default: .unknown]
+            }
+            if let summary = StartupText.liveSummary(states, complete: result.isComplete) {
+                StartupSectionNote(summary)
+            }
             Button { showingCoverage.toggle() } label: {
                 Label(StartupText.whatCalaChecks(), systemImage: "info.circle")
                     .labelStyle(.titleAndIcon)
@@ -477,22 +521,17 @@ private struct StartupHeader: View {
                 .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
             }
-            if showSettings || !chips.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        chipRow.fixedSize()
-                        Spacer(minLength: 0)
-                        if showSettings { StartupSettingsButton(store: store) }
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        StartupChipLayout { chipButtons }
-                        if showSettings {
-                            StartupSettingsButton(store: store).frame(maxWidth: .infinity, alignment: .trailing)
-                        }
-                    }
-                }.padding(.top, 4)
+            if !chips.isEmpty {
+                StartupChipLayout { chipButtons }.padding(.top, 4)
             }
         }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if showSettings { StartupSettingsButton(store: store) }
+            StartupScanButton(store: store)
+        }.fixedSize()
     }
 
     private var checkedTime: some View {
@@ -541,8 +580,6 @@ private struct StartupHeader: View {
         return chips
     }
 
-    private var chipRow: some View { HStack(spacing: 8) { chipButtons } }
-
     private var chipButtons: some View {
         ForEach(chips) { chip in
             StartupChip(text: chip.text, symbol: chip.symbol, attention: chip.attention) { jump(chip.id) }
@@ -551,6 +588,8 @@ private struct StartupHeader: View {
 }
 
 private struct StartupChipLayout: Layout {
+    var spacing: CGFloat = 8
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let (frames, height) = flow(width: proposal.width ?? .infinity, subviews: subviews)
         return CGSize(width: frames.map(\.maxX).max() ?? 0, height: height)
@@ -576,7 +615,7 @@ private struct StartupChipLayout: Layout {
                 rowHeight = 0
             }
             let frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
-            x += size.width + 8
+            x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
             return frame
         }
@@ -614,6 +653,7 @@ private struct StartupChip: View {
 private struct StartupGroupCard<Row: View>: View {
     let group: StartupGroup
     let icon: NSImage?
+    let live: StartupLiveState?
     @ViewBuilder var row: (StartupItem) -> Row
 
     var body: some View {
@@ -625,6 +665,10 @@ private struct StartupGroupCard<Row: View>: View {
                         .lineLimit(1).help(group.title)
                     Text(group.subtitle).font(.system(size: 11.5)).foregroundStyle(StartupColors.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let live {
+                        Text(StartupText.liveDetails(live)).font(.system(size: 11.5))
+                            .foregroundStyle(StartupColors.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -717,6 +761,7 @@ private struct StartupItemRow: View {
     let group: StartupGroupKey?
     let symbol: String?
     let compact: Bool
+    let live: StartupLiveState?
     let selected: Bool
     let focused: Bool
     let select: () -> Void
@@ -724,7 +769,11 @@ private struct StartupItemRow: View {
     @State private var hovered = false
 
     private var name: String { StartupText.displayName(of: item) }
-    private var subtitle: String { StartupText.shortReason(item) }
+    private var subtitle: String {
+        let reason = StartupText.shortReason(item)
+        guard let live else { return reason }
+        return reason + " · " + StartupText.liveDetails(live)
+    }
     private var badges: [String] { StartupText.badges(for: item, inGroup: group) }
     private var showingInfo: Bool { hovered || selected }
 
@@ -791,23 +840,16 @@ private struct StartupItemRow: View {
                     }
                     programText
                 }
-            } else if badges.isEmpty {
-                programText
+                .padding(.trailing, 24)
             } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        programText.frame(minWidth: 120)
-                        HStack(spacing: 4) { badgeLabels }.fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        programText
-                        StartupChipLayout { badgeLabels }
-                    }
+                VStack(alignment: .leading, spacing: 4) {
+                    programText.padding(.trailing, 24)
+                    if !badges.isEmpty { StartupChipLayout(spacing: 4) { badgeLabels } }
                 }
             }
         }
         .padding(.leading, symbol == nil ? 50 : 10)
-        .padding(.trailing, 32)
+        .padding(.trailing, 8)
         .padding(.vertical, compact ? 4 : 7)
         .frame(minHeight: compact ? 32 : 44)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -823,7 +865,7 @@ private struct StartupItemRow: View {
     }
 
     private var nameLabel: some View {
-        Text(name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+        Text(name).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
     }
 
     private var subtitleLabel: some View {
@@ -842,6 +884,7 @@ private struct StartupInspector: View {
     let icon: NSImage?
     let appNames: [String: String]
     let gone: Bool
+    let live: StartupLiveState?
     let store: StartupItemsStore
     let close: () -> Void
     let reveal: (StartupItem) -> Void
@@ -854,6 +897,10 @@ private struct StartupInspector: View {
                     VStack(alignment: .leading, spacing: 14) {
                         heading(item)
                         Divider()
+                        if let live {
+                            liveDetails(live)
+                            Divider()
+                        }
                         details(item)
                         Divider()
                         StartupTechnicalDetails(item: item, expanded: initialTechnicalExpanded)
@@ -872,6 +919,28 @@ private struct StartupInspector: View {
                 .overlay(alignment: .topTrailing) { closeButton.padding(20) }
             }
         }
+    }
+
+    private func liveDetails(_ live: StartupLiveState) -> some View {
+        field(StartupText.liveNow()) {
+            Text(StartupText.liveStatus(live))
+            if case .running(let memory, let cpu, let count, let complete, _) = live {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+                    liveMetric(StartupText.liveMemoryLabel(), memory.map { StartupText.liveMemory($0) })
+                    liveMetric(StartupText.liveCPULabel(), cpu.map { StartupText.liveCPU($0) })
+                }
+                if count > 1, complete || memory != nil { Text(StartupText.liveProcessCount(count)) }
+            }
+            if let note = StartupText.liveNote(live) { StartupSectionNote(note) }
+        }
+    }
+
+    private func liveMetric(_ label: String, _ value: String?) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(StartupColors.secondary)
+            Text(value ?? StartupText.liveUnavailable()).monospacedDigit()
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var closeButton: some View {
@@ -897,10 +966,7 @@ private struct StartupInspector: View {
                 .accessibilityAddTraits(.isHeader)
             let badges = StartupText.badges(for: item, inGroup: group?.key)
             if !badges.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) { ForEach(badges, id: \.self) { StartupBadge(text: $0) } }.fixedSize()
-                    VStack(alignment: .leading, spacing: 4) { ForEach(badges, id: \.self) { StartupBadge(text: $0) } }
-                }
+                StartupChipLayout { ForEach(badges, id: \.self) { StartupBadge(text: $0) } }
             }
         }
     }

@@ -137,7 +137,10 @@ Permanent-deletion decisions and their review history are in [cleanup-deletion-r
 | `StartupItemsScan.swift` | Read-only folder enumeration, file probes and bounded plist reads with a signature callback |
 | `StartupItemsSigning.swift` | Executable signature validation and signer identification through Security |
 | `StartupItemsService.swift` | Background review and summary I/O, batched app name and icon lookup, and Finder and settings actions |
+| `StartupItemsLive.swift`, `StartupItemsSampling.swift` | Pure process matching and totals, with background libproc reads and paired CPU samples while the window is visible |
 | `StartupItemsViews.swift` | Summary, grouped cards, side inspector with contextual Windows help, and the System panel row |
+
+Each live capture runs read-only `/bin/launchctl list` once in Cala’s login session. A listed agent owns its reported PID and descendants. A listed agent without a PID is stopped. A failed or truncated query leaves agents unknown. Items outside that list use unambiguous executable identities and process ancestry. Cala tries the kernel’s recorded launch path when libproc withholds a path. A process without either path affects only items with the same 16-byte executable name. Configured binaries are revalidated when their modification time or file identity changes. CPU uses the previous capture and the elapsed time for each process. The background sampler waits three seconds after each capture finishes and stops when the window closes or ceases to be visible.
 
 ### Zones
 
@@ -353,7 +356,7 @@ The check executables live outside the SwiftPM app target: each `scripts/check-*
 | Script | Coverage (sources under `Checks/`) |
 |---|---|
 | `scripts/check-rules.sh` | System and restart rules, formatting, calendar text and panel policy (`SystemRules`, `PanelDismiss`) |
-| `scripts/check-startup.sh` | Startup plist parsing, path protections, folder scans, executable signatures, grouping, summaries and bilingual text (`Startup`) |
+| `scripts/check-startup.sh` | Startup plist parsing, path protections, folder scans, executable signatures, grouping, live matching and measurements, and bilingual summaries (`Startup`) |
 | `scripts/check-edge-intent.sh` | Edge reveal, push and hide-delay rules and the bar-hide policy (`EdgeIntent`) |
 | `scripts/check-dock.sh` | The `no-bouncing` backup and restore rules, Dock visibility, relaunch handling and the attention cue; `DockRules.swift` must import only Foundation (`DockRules`) |
 | `scripts/check-menu-bar.sh` | Notch-aware menu-bar regions across displays (`MenuBar`; `MenuBarGeometry.swift` imports only CoreGraphics) |
@@ -385,7 +388,7 @@ The check executables live outside the SwiftPM app target: each `scripts/check-*
 
 Four launch flags render fixtures to PNG through an offscreen `NSHostingView` and exit without starting modules or the app lifecycle: `--snapshot <dir>` (all builds; every Settings page and detail, off-module variants, the full Settings window at both sizes, the welcome steps, the Zones editor, the layout strip and the update window and indicator), `--snapshot-docker <dir> [en|es]` (Debug builds only; the Docker pane states), `--snapshot-startup <dir> [en|es]` (Debug builds only; startup inventory and its System panel row) and `--render-system <dir>` (Debug builds only; the system panel fixtures). `--settings` is different: it only opens Settings at launch.
 
-`--snapshot-startup` renders both the grouped list and its scrolled end (`startup-list.png`, `startup-list-bottom.png`), inspector states (`startup-inspector.png`, `startup-inspector-leftover.png`, `startup-inspector-tech.png`, `startup-inspector-script.png`), expanded other files (`startup-other-files.png`), scan states (`startup-{scanning,empty,incomplete,incomplete-empty,allfailed}.png`), minimum-size views (`startup-narrow.png`, `startup-narrow-rows.png`) and the 720 × 660 badge stress case (`startup-720-rows.png`), dark mode (`startup-list-dark.png`, `startup-list-bottom-dark.png`, `startup-inspector-dark.png`) and the five System panel row variants (`system-row-{never,count,none,atleast,stale}.png`). Run it once per language to produce separate Spanish and English directories. The inspector uses a 340 pt sidebar next to the list inside the hosting view, compatible with Cala's macOS 14 minimum.
+`--snapshot-startup` renders both the grouped list and its scrolled end (`startup-list.png`, `startup-list-bottom.png`), inspector states (`startup-inspector.png`, `startup-inspector-leftover.png`, `startup-inspector-tech.png`, `startup-inspector-script.png`), expanded other files (`startup-other-files.png`), scan states (`startup-{scanning,empty,incomplete,incomplete-empty,allfailed}.png`), minimum-size views (`startup-narrow.png`, `startup-narrow-rows.png`) and the 720 × 660 badge stress case (`startup-720-rows.png`), dark mode (`startup-list-dark.png`, `startup-list-bottom-dark.png`, `startup-inspector-dark.png`) and the five System panel row variants (`system-row-{never,count,none,atleast,stale}.png`). Run it once per language to produce separate Spanish and English directories. In Debug builds, `--probe-startup-live` prints two readings through the same sampler for troubleshooting without opening the window. The inspector uses a 340 pt sidebar next to the list inside the hosting view, compatible with Cala's macOS 14 minimum.
 
 
 ## Scripts

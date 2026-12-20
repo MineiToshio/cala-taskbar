@@ -91,7 +91,19 @@ enum StartupFixtures {
             .app("com.google.Chrome"): appIcon(symbol: "globe", tint: .systemIndigo),
             .app("com.microsoft.Word"): appIcon(symbol: "doc.text.fill", tint: .systemTeal)
         ]
-        let full = StartupItemsStore(fixture: result, appNames: names, icons: icons)
+        let measured: [String: StartupLiveState] = [
+            "com.google.GoogleUpdater.wake": .running(memoryBytes: 180 * 1024 * 1024, cpuPercent: 2, processCount: 2),
+            "com.docker.vmnetd": .running(memoryBytes: nil, cpuPercent: nil, processCount: 1),
+            "com.microsoft.update.check": .running(memoryBytes: 84 * 1024 * 1024, cpuPercent: 0.4, processCount: 1),
+            "com.logi.optionsplus.helper": .running(memoryBytes: 1088 * 1024 * 1024, cpuPercent: 1.2, processCount: 1)
+        ]
+        let liveStates = Dictionary(uniqueKeysWithValues: items.map { item -> (String, StartupLiveState) in
+            guard case .job(let job) = item.definition, item.target == .present, item.interpreter == nil else {
+                return (item.id, .unknown)
+            }
+            return (item.id, measured[job.label, default: .notRunning])
+        })
+        let full = StartupItemsStore(fixture: result, appNames: names, icons: icons, liveStates: liveStates)
         let scanning = StartupItemsStore(fixture: nil, scanning: true)
         let empty = StartupItemsStore(fixture: StartupScanResult(date: date, items: [], unavailableFolders: []))
         let issues = folders.map { StartupFolderIssue(folder: $0, errno: EACCES) }
@@ -118,6 +130,9 @@ enum StartupFixtures {
                           name: "startup-list-bottom-dark", in: directory, scheme: .dark)
             try windowPNG(StartupWindowView(store: full, selected: google.id, focusList: false),
                           name: "startup-inspector", in: directory)
+            try windowPNG(StartupWindowView(store: full,
+                                            selected: plist("com.docker.vmnetd", domain: .daemons), focusList: false),
+                          size: narrow, name: "startup-inspector-unmeasured", in: directory)
             try windowPNG(StartupWindowView(store: full, selected: leftover.id, scrollAnchor: .bottom, focusList: false),
                           name: "startup-inspector-leftover", in: directory)
             try windowPNG(StartupWindowView(store: scriptOnly, selected: scriptItems.first?.id, focusList: false),

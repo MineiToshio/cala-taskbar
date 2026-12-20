@@ -37,21 +37,26 @@ final class StartupItemsStore: ObservableObject {
     @Published private(set) var summary: StartupScanSummary?
     @Published private(set) var publishedInventory: PublishedInventory?
     @Published private(set) var scanning = false
+    @Published private(set) var liveStates: [String: StartupLiveState] = [:]
 
     private let summaryQueue = DispatchQueue(label: "local.cala.startup-summary", qos: .utility)
+    private let liveQueue = DispatchQueue(label: "local.cala.startup-live", qos: .utility)
     private var requestedSummary = false
     private var generation = 0
+    private var liveVisible = false
+    private var liveCancellation: ModuleCancellation?
 
     private init() {}
 
     #if DEBUG
     init(fixture result: StartupScanResult?, scanning: Bool = false, appNames: [String: String] = [:],
-         icons: [StartupGroupKey: NSImage] = [:]) {
+         icons: [StartupGroupKey: NSImage] = [:], liveStates: [String: StartupLiveState] = [:]) {
         publishedInventory = result.map {
             PublishedInventory(result: $0, presentation: StartupPresentation($0, appNames: appNames),
                                appNames: appNames, icons: icons)
         }
         self.scanning = scanning
+        self.liveStates = liveStates
     }
     #endif
 
@@ -126,10 +131,32 @@ final class StartupItemsStore: ObservableObject {
             publishedInventory = PublishedInventory(result: result, presentation: presentation,
                                                     appNames: lookup.names, icons: lookup.icons)
             scanning = false
+            restartLiveSampling()
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in
                 self?.resolveAppNames(result, lookup: lookup, token: token)
             }
+        }
+    }
+
+    func setLiveVisible(_ visible: Bool) {
+        guard liveVisible != visible else { return }
+        liveVisible = visible
+        restartLiveSampling()
+    }
+
+    private func restartLiveSampling() {
+        liveCancellation?.cancel()
+        liveCancellation = nil
+        if !liveStates.isEmpty { liveStates = [:] }
+        guard liveVisible, let inventory = publishedInventory else { return }
+        let matcher = StartupLiveMatcher(inventory.result.items)
+        guard !matcher.visible.isEmpty else { return }
+        let cancellation = ModuleCancellation()
+        liveCancellation = cancellation
+        StartupLiveSampler.schedule(on: liveQueue, matcher: matcher, cancel: cancellation) { [weak self] states in
+            guard let self, self.liveCancellation === cancellation, self.liveStates != states else { return }
+            self.liveStates = states
         }
     }
 

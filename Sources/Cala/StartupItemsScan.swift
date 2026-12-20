@@ -19,6 +19,34 @@ enum StartupDisk {
         openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     }
 
+    static func executableID(_ path: String) -> StartupExecutableID? {
+        executableStamp(path)?.id
+    }
+
+    static func executableStamp(_ path: String) -> StartupExecutableStamp? {
+        withParent(of: path, unavailable: { _ in nil }) { directory, name in
+            var info = stat()
+            guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return StartupExecutableStamp(id: StartupExecutableID(device: info.st_dev, inode: info.st_ino),
+                                          seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+        }
+    }
+
+    static func executableKind(_ path: String) -> StartupExecutableKind {
+        withParent(of: path, unavailable: { _ in .unreadable }) { directory, name in
+            let descriptor = openPlist(directory, name)
+            guard descriptor >= 0 else { return .unreadable }
+            defer { close(descriptor) }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return .unreadable }
+            var prefix: [UInt8] = [0, 0]
+            let count = read(descriptor, &prefix, prefix.count)
+            guard count >= 0 else { return .unreadable }
+            return count == 2 && prefix == [35, 33] ? .script : .binary // #!
+        }
+    }
+
     static func readRegular(_ descriptor: Int32, limit: Int) -> Result<Data, UnreadableReason> {
         guard descriptor >= 0 else { return .failure(unreadable(errno)) }
         defer { close(descriptor) }
@@ -166,6 +194,7 @@ struct StartupScanner {
         var items: [StartupItem] = []
         var issues: [StartupFolderIssue] = []
         var signatures: [String: SignatureStatus] = [:]
+        var executables: [String: (StartupExecutableKind, StartupExecutableID?)] = [:]
         for folder in folders {
             if isCancelled() { break }
             let result = StartupRules.resolve(folder.path, mountedVolumes: volumes, fs: fs, protectedHomes: protectedHomes)
@@ -225,6 +254,11 @@ struct StartupScanner {
                         item.scriptTarget = StartupRules.isAbsolute(script)
                             ? StartupRules.resolve(script, mountedVolumes: volumes, fs: fs, protectedHomes: protectedHomes).state
                             : .undetermined
+                    }
+                    if item.interpreter == nil, let program = result.resolved, !isCancelled() {
+                        let metadata = executables[program] ?? (StartupDisk.executableKind(program), StartupDisk.executableID(program))
+                        executables[program] = metadata
+                        (item.executableKind, item.executableID) = metadata
                     }
                     if StartupRules.shouldCheckSignature(item), let program = result.resolved, !isCancelled() {
                         let status = signatures[program] ?? signature(program)

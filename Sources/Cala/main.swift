@@ -322,6 +322,54 @@ if CommandLine.arguments.contains("--snapshot-startup") {
     exit(1)
     #endif
 }
+if CommandLine.arguments.contains("--probe-startup-live") {
+    #if DEBUG
+    DispatchQueue.global(qos: .utility).async {
+        let scanner = StartupScanner(folders: StartupRules.standardFolders(home: NSHomeDirectory()),
+                                     signature: StartupSigning.status(forExecutableAt:))
+        let result = scanner.scan()
+        let matcher = StartupLiveMatcher(result.items)
+        let cancel = ModuleCancellation()
+
+        func report(_ sample: StartupLiveSample, since previous: StartupLiveSample?) {
+            let states = sample.states(since: previous)
+            print(previous == nil ? "Primera muestra (memoria)" : "Segunda muestra (memoria y CPU)")
+            print("Programa | fuente | estado | procesos | memoria MB | CPU % | ejecutable configurado | rutas observadas")
+            for item in result.items {
+                let state = states[item.id]
+                let label = StartupText.displayName(of: item, lang: "es")
+                let source = sample.attribution.sources[item.id]?.rawValue ?? "—"
+                let paths = Set(sample.processes.values.filter { $0.itemID == item.id }.compactMap(\.path)).sorted()
+                let details: (String, String, String, String)
+                switch state {
+                case .running(let memory, let cpu, let count, let complete, let cpuComplete):
+                    details = (complete && (cpuComplete || memory == nil) ? "running" : "running (parcial)", String(count),
+                               memory.map { String(format: "%.1f", Double($0) / 1_048_576) } ?? "—",
+                               cpu.map { String(format: "%.1f", $0) } ?? "—")
+                case .notRunning: details = ("notRunning", "0", "—", "—")
+                case .unknown: details = ("unknown", "—", "—", "—")
+                case nil: details = ("—", "—", "—", "—")
+                }
+                let observed = paths.isEmpty ? "—" : paths.joined(separator: ", ")
+                print("\(label) | \(source) | \(details.0) | \(details.1) | \(details.2) | \(details.3) | \(item.resolvedProgram ?? "—") | \(observed)")
+            }
+        }
+
+        var cache = StartupExecutableCache()
+        let first = StartupLiveSampler.capture(matcher, cancel: cancel, cache: &cache)
+        report(first, since: nil)
+        Thread.sleep(forTimeInterval: max(0, first.nextCapture - ProcessInfo.processInfo.systemUptime))
+        let second = StartupLiveSampler.capture(matcher, cancel: cancel, cache: &cache)
+        report(second, since: first)
+        print("Resumen: \(result.items.count) elementos de arranque; escaneo \(result.isComplete ? "completo" : "incompleto").")
+        exit(0)
+    }
+    dispatchMain()
+    #else
+    fputs(tx("--probe-startup-live is only available in Debug builds.\n", "--probe-startup-live solo está disponible en compilaciones Debug.\n"), stderr)
+    exit(1)
+    #endif
+}
 // Keep the raw descriptor open until kernel process teardown.
 guard CalaSessionLock.acquireForCurrentLogin() != nil else { exit(0) }
 let app = NSApplication.shared

@@ -47,6 +47,14 @@ enum StartupSection: Int, CaseIterable { case configurations, targetMissing, not
 
 struct StartupItem: Identifiable, Equatable {
     var id: String { plistPath }
+    var showsLiveState: Bool {
+        guard case .job = definition else { return false }
+        return resolvedProgram != nil && target != .notFound
+    }
+    func displayedLiveState(_ state: StartupLiveState?) -> StartupLiveState? {
+        if case .running = state { return state }
+        return showsLiveState ? state ?? .unknown : nil
+    }
     let plistPath: String
     let domain: StartupDomain
     let definition: StartupDefinition
@@ -54,6 +62,8 @@ struct StartupItem: Identifiable, Equatable {
     var target: TargetState
     var interpreter: InterpreterUse?
     var scriptTarget: TargetState?
+    var executableKind: StartupExecutableKind = .unreadable
+    var executableID: StartupExecutableID?
     var signature: SignatureStatus
     var associatedApp: AssociatedApp
     var canReveal = false
@@ -481,8 +491,8 @@ enum StartupRules {
         "metadata/corespotlight"
     ]
 
-    static func protection(of path: String, mountedVolumes: Set<String>) -> TargetState? {
-        PathProtection(mounts: mountedVolumes, homes: []).state(of: path)
+    static func protection(of path: String, mountedVolumes: Set<String>, protectedHomes: [String] = []) -> TargetState? {
+        PathProtection(mounts: mountedVolumes, homes: protectedHomes).state(of: path)
     }
 
     private struct PathProtection {
@@ -917,8 +927,135 @@ enum StartupText {
     }
 
     static func whatCalaChecksBody(lang: String? = appLanguage) -> String {
-        localized("Cala reads startup instructions in three folders. They can ask macOS to start a program at login, on a schedule or when another app requests it. Cala can't tell what's running now or what will start next time. System Settings lists more login and background items, including items inside apps.",
-                  "Cala lee instrucciones de inicio en tres carpetas. Pueden pedirle a macOS que abra un programa al iniciar sesión, según un horario o cuando otra app lo solicita. Cala no sabe qué está en marcha ahora ni qué arrancará la próxima vez. En Ajustes hay más ítems de inicio y en segundo plano, incluidos los que van dentro de las apps.", lang)
+        localized("Cala reads startup instructions in three folders. While this window is visible, it checks which programs your session started and looks for others by file location. Some programs can't be identified or measured. System Settings lists more login and background items, including items inside apps.",
+                  "Cala lee instrucciones de inicio en tres carpetas. Mientras esta ventana está visible, comprueba qué programas arrancó tu sesión y busca los demás por la ubicación de sus archivos. Algunos no se pueden identificar o medir. En Ajustes hay más ítems de inicio y en segundo plano, incluidos los que van dentro de las apps.", lang)
+    }
+
+    static func liveStatus(_ state: StartupLiveState, lang: String? = appLanguage) -> String {
+        switch state {
+        case .running: return localized("Running", "Corriendo", lang)
+        case .notRunning: return localized("Not running", "No está corriendo", lang)
+        case .unknown: return localized("Status unknown", "Estado desconocido", lang)
+        }
+    }
+
+    static func liveDetails(_ state: StartupLiveState, lang: String? = appLanguage) -> String {
+        var parts = [liveStatus(state, lang: lang)]
+        if case .running(let memory, let cpu, _, let complete, let cpuComplete) = state {
+            if let memory { parts.append(liveMemory(memory, lang: lang)) }
+            if let cpu { parts.append(liveCPU(cpu, lang: lang)) }
+            if !complete || (!cpuComplete && memory != nil) {
+                parts.append(localized("Partial reading", "Medición parcial", lang))
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func liveMemory(_ bytes: UInt64, lang: String? = appLanguage) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .memory
+        formatter.allowsNonnumericFormatting = false
+        let count = Int64(clamping: bytes)
+        let digits = NumberFormatter()
+        digits.numberStyle = .decimal
+        let largerUnits: [(UInt64, ByteCountFormatter.Units)] = [
+            (1 << 60, .useEB), (1 << 50, .usePB), (1 << 40, .useTB), (1 << 30, .useGB)
+        ]
+        let value: NSNumber?
+        let original: String
+        if let (unitBytes, unit) = largerUnits.first(where: { bytes >= $0.0 }) {
+            formatter.allowedUnits = unit
+            value = NSNumber(value: Double(bytes) / Double(unitBytes))
+            original = value?.stringValue ?? ""
+            digits.minimumFractionDigits = 1
+            digits.maximumFractionDigits = 1
+        } else {
+            formatter.includesUnit = false
+            original = formatter.string(fromByteCount: count)
+            value = digits.number(from: original)
+        }
+        digits.locale = Locale(identifier: localized("en", "es", lang))
+        formatter.includesCount = false
+        formatter.includesUnit = true
+        return (value.flatMap { digits.string(from: $0) } ?? original) + " " + formatter.string(fromByteCount: count)
+    }
+
+    static func liveCPU(_ percent: Double, lang: String? = appLanguage) -> String {
+        let number = percent < 1 ? "<1" : percent.rounded().formatted(.number.locale(Locale(identifier: localized("en", "es", lang))))
+        return number + localized("%", " %", lang)
+    }
+
+    static func liveSummary(_ states: [StartupLiveState], complete: Bool, lang: String? = appLanguage) -> String? {
+        guard !states.isEmpty else { return nil }
+        var running = 0
+        var measured = 0
+        var bytes: UInt64 = 0
+        var partialReadings = false
+        for case .running(let memory, _, _, let covered, _) in states {
+            running += 1
+            partialReadings = partialReadings || !covered
+            if let memory {
+                measured += 1
+                bytes += memory
+            }
+        }
+        let unknown = !complete || states.contains(.unknown)
+        if running == 0 {
+            return unknown
+                ? localized("Cala couldn't confirm which programs are running.", "Cala no pudo confirmar qué programas están corriendo.", lang)
+                : localized("No programs are running right now.", "Ahora mismo no hay ninguno corriendo.", lang)
+        }
+        let start = running == 1
+            ? localized("1 is running", "1 está corriendo", lang)
+            : localized("\(running) are running", "\(running) están corriendo", lang)
+        if partialReadings {
+            return start + localized(". Process readings are incomplete.", ". Las mediciones de los procesos están incompletas.", lang)
+        }
+        if measured == 0 {
+            return start + (running == 1
+                ? localized(". macOS doesn't let Cala measure it.", ". macOS no deja a Cala medirlo.", lang)
+                : localized(". macOS doesn't let Cala measure them.", ". macOS no deja a Cala medirlos.", lang))
+        }
+        let memory = liveMemory(bytes, lang: lang)
+        if measured == running {
+            return start + (running == 1
+                ? localized(" and uses \(memory).", " y usa \(memory).", lang)
+                : localized(" and use \(memory).", " y usan \(memory).", lang))
+        }
+        let subtotal = measured == 1
+            ? localized("1 of them uses \(memory)", "1 usa \(memory)", lang)
+            : localized("\(measured) of them use \(memory)", "\(measured) usan \(memory)", lang)
+        let missing = running - measured
+        let denied = missing == 1
+            ? localized("macOS doesn't let Cala measure the other one.", "macOS no deja medir el otro.", lang)
+            : localized("macOS doesn't let Cala measure the other \(missing).", "macOS no deja medir los otros \(missing).", lang)
+        return start + ". " + subtotal + "; " + denied
+    }
+
+    static func liveNow() -> String { localized("Now", "Ahora", appLanguage) }
+    static func liveMemoryLabel() -> String { localized("Memory", "Memoria", appLanguage) }
+    static func liveCPULabel() -> String { localized("CPU", "CPU", appLanguage) }
+    static func liveProcessCount(_ count: Int, lang: String? = appLanguage) -> String {
+        localized("Uses \(count) processes", "Usa \(count) procesos", lang)
+    }
+    static func liveUnavailable() -> String { localized("Unavailable", "No disponible", appLanguage) }
+    static func liveNote(_ state: StartupLiveState, lang: String? = appLanguage) -> String? {
+        switch state {
+        case .running(_, _, _, false, _):
+            return localized("Cala couldn’t measure all of this program’s processes.",
+                             "Cala no pudo medir todos los procesos de este programa.", lang)
+        case .running(nil, nil, _, _, _):
+            return localized("macOS doesn't let Cala measure this program.", "macOS no deja a Cala medir este programa.", lang)
+        case .running(_, _, _, true, false):
+            return localized("Cala couldn’t measure all of this program’s CPU use.",
+                             "Cala no pudo medir todo el uso de CPU de este programa.", lang)
+        case .running: return nil
+        case .notRunning:
+            return localized("It uses no CPU or memory while it isn't running.",
+                             "Mientras no está corriendo no gasta CPU ni memoria.", lang)
+        case .unknown:
+            return localized("Cala couldn't check whether it's running.", "Cala no pudo comprobar si está corriendo.", lang)
+        }
     }
 
     static func checkAgain(lang: String? = appLanguage) -> String {

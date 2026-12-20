@@ -8,6 +8,7 @@ struct ToolOutput: Equatable {
     var stderr: String
     var timedOut: Bool
     var launchFailed: Bool
+    var stdoutComplete = true
 }
 
 /// Runs a tool with explicit environment, working directory, and cancellation.
@@ -369,7 +370,7 @@ enum ToolProcess: ToolRunning {
                         let signal = status & 0x7f
                         let code = waited == pid ? (signal == 0 ? (status >> 8) & 0xff : 128 + signal) : -1
                         return .init(status: code, stdout: output.text, stderr: errors.text,
-                                     timedOut: false, launchFailed: false)
+                                     timedOut: false, launchFailed: false, stdoutComplete: output.complete)
                     }
                     if checked != 0, errno != EINTR {
                         return .init(status: -1, stdout: output.text, stderr: errors.text,
@@ -405,7 +406,9 @@ enum ToolProcess: ToolRunning {
         private var head = Data()
         private var tail = Data()
         private var truncated = false
+        private var failed = false
         private(set) var finished = false
+        var complete: Bool { finished && !truncated && !failed }
 
         var text: String {
             var data = head
@@ -422,6 +425,7 @@ enum ToolProcess: ToolRunning {
                 if count < 0, errno == EINTR { continue }
                 guard count > 0 else {
                     finished = count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)
+                    failed = count < 0 && finished
                     return
                 }
                 let prefix = min(count, headLimit - head.count)

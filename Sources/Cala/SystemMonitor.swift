@@ -284,9 +284,9 @@ final class SystemMonitor: ObservableObject {
                 counters[pid] = current
                 var cpu = 0.0
                 var energy = 0.0
-                if cpuWindow != nil, let before = previous?.counters[pid], before.start == current.start,
-                   current.cpuNanoseconds >= before.cpuNanoseconds {
-                    cpu = Double(current.cpuNanoseconds - before.cpuNanoseconds) / (elapsed * 1_000_000_000) * 100 / cores
+                if cpuWindow != nil, let before = previous?.counters[pid],
+                   let percent = current.cpuPercent(since: before, elapsed: elapsed) {
+                    cpu = percent / cores
                     energy = SystemRules.energyScore(from: before, to: current, elapsed: elapsed) ?? 0
                     withDeltas += 1
                 }
@@ -435,7 +435,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     /// One `proc_pid_rusage` read: the counters behind the energy score and the physical footprint. nil when unreadable.
-    fileprivate static func rusageCounters(_ pid: pid_t, timebase: mach_timebase_info_data_t) -> (EnergyCounters, UInt64)? {
+    static func rusageCounters(_ pid: pid_t, timebase: mach_timebase_info_data_t) -> (EnergyCounters, UInt64)? {
         var usage = rusage_info_v4()
         let result = withUnsafeMutablePointer(to: &usage) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
@@ -450,7 +450,7 @@ final class SystemMonitor: ObservableObject {
                 usage.ri_phys_footprint)
     }
 
-    fileprivate static func processTable() -> [pid_t: (parent: pid_t, uid: uid_t)]? {
+    static func processTable(includeShortNames: Bool = false) -> [pid_t: (parent: pid_t, uid: uid_t, shortName: Data?)]? {
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
         var size = 0
         guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
@@ -460,19 +460,23 @@ final class SystemMonitor: ObservableObject {
         defer { buffer.deallocate() }
         size = capacity * stride
         guard sysctl(&mib, u_int(mib.count), buffer, &size, nil, 0) == 0 else { return nil }
-        var table: [pid_t: (parent: pid_t, uid: uid_t)] = [:]
+        var table: [pid_t: (parent: pid_t, uid: uid_t, shortName: Data?)] = [:]
         for index in 0..<(size / stride) {
             let info = buffer[index]
             let pid = info.kp_proc.p_pid
-            if pid > 0 { table[pid] = (info.kp_eproc.e_ppid, info.kp_eproc.e_ucred.cr_uid) }
+            guard pid > 0 else { continue }
+            var shortName: Data?
+            if includeShortNames {
+                shortName = withUnsafeBytes(of: info.kp_proc.p_comm) { Data($0.prefix(16).prefix { $0 != 0 }) }
+            }
+            table[pid] = (info.kp_eproc.e_ppid, info.kp_eproc.e_ucred.cr_uid, shortName)
         }
         return table
     }
 
     private static func processName(_ pid: pid_t) -> (path: String, executable: String) {
-        var buffer = [CChar](repeating: 0, count: 4096)
-        if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 {
-            let path = String(cString: buffer)
+        let path = WorktreeProcessUsage.executablePath(pid)
+        if !path.isEmpty {
             return (path, (path as NSString).lastPathComponent)
         }
         var name = [CChar](repeating: 0, count: 256)
@@ -574,9 +578,8 @@ private final class EnergySampler: @unchecked Sendable {
         var energy = 0.0
         var measuredCPU = 0.0
         for (pid, current) in counters {
-            guard let old = before.counters[pid], old.start == current.start,
-                  current.cpuNanoseconds >= old.cpuNanoseconds else { continue }
-            measuredCPU += Double(current.cpuNanoseconds - old.cpuNanoseconds) / (elapsed * 1_000_000_000) * 100 / cores
+            guard let old = before.counters[pid], let percent = current.cpuPercent(since: old, elapsed: elapsed) else { continue }
+            measuredCPU += percent / cores
             energy += SystemRules.energyScore(from: old, to: current, elapsed: elapsed) ?? 0
         }
         let cpuWindow = Double(window.busy) / Double(window.total) * 100

@@ -111,6 +111,13 @@ struct EnergyCounters: Equatable {
     let start: UInt64            // Process start time, to detect a reused PID.
     let cpuNanoseconds: UInt64   // User plus system time.
     let wakeups: UInt64          // Package idle wakeups plus interrupt wakeups.
+
+    /// Percent of a single core. Callers showing machine-wide capacity divide by the core count.
+    func cpuPercent(since before: Self, elapsed: TimeInterval) -> Double? {
+        guard elapsed.isFinite, elapsed > 0, before.start == start,
+              cpuNanoseconds >= before.cpuNanoseconds else { return nil }
+        return Double(cpuNanoseconds - before.cpuNanoseconds) / (elapsed * 1_000_000_000) * 100
+    }
 }
 
 struct MeasuredProcess {

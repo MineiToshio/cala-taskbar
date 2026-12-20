@@ -93,7 +93,7 @@ struct WorktreeProcessUsage {
         }
     }
 
-    private static func executablePath(_ pid: pid_t) -> String {
+    static func executablePath(_ pid: pid_t) -> String {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
         return String(cString: buffer)
@@ -528,7 +528,7 @@ struct WorktreeProcessUsage {
                     uninspectableUsers: uninspectableUIDs.map { Login(uid: $0) }, files: openFiles)
     }
 
-    private static func processIDs() -> [pid_t]? {
+    static func processIDs() -> [pid_t]? {
         let count = proc_listallpids(nil, 0)
         guard count > 0 else { return nil }
         var pids = [pid_t](repeating: 0, count: Int(count) + 128)

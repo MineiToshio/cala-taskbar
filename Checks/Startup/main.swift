@@ -526,14 +526,29 @@ func check(fixtures: URL, temporary: URL) throws {
     let executable = URL(fileURLWithPath: CommandLine.arguments[0], isDirectory: false)
     let shell = temporary.appendingPathComponent("unsigned.sh")
     try Data("#!/bin/sh\nexit 0\n".utf8).write(to: shell)
+    expect("S11", StartupDisk.executableKind(shell.path) == .script
+           && StartupDisk.executableKind("/usr/bin/true") == .binary
+           && StartupDisk.executableKind(temporary.appendingPathComponent("absent-executable").path) == .unreadable,
+           "read-only shebang detection distinguishes scripts from binaries")
+    let shellAlias = temporary.appendingPathComponent("script-alias")
+    try fm.linkItem(at: shell, to: shellAlias)
+    expect("S12", StartupDisk.executableID(shell.path) != nil
+           && StartupDisk.executableID(shell.path) == StartupDisk.executableID(shellAlias.path),
+           "file identity recognizes two names for the same executable")
     let alteredBinary = temporary.appendingPathComponent("altered")
     let signedOriginal = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: false)
     var altered = try Data(contentsOf: signedOriginal)
     altered[altered.count / 2] ^= 1
     try altered.write(to: alteredBinary)
     let firstSignature = StartupSigning.status(forExecutableAt: "/bin/bash")
-    expect("G1", { if case .valid(let signer) = firstSignature { return signer.kind == .apple && signer.name == "Apple" }; return false }(),
-           "Apple signature on /bin/bash (\(firstSignature))")
+    let trustError: Int32 = -2147409622 // CSSMERR_TP_NOT_TRUSTED
+    if firstSignature == .failed(trustError),
+       ProcessInfo.processInfo.environment["CALA_STARTUP_APPLE_FIXTURE_UNAVAILABLE"] == "1" {
+        print("SKIP G1 Apple trust fixture unavailable to codesign in this environment")
+    } else {
+        expect("G1", { if case .valid(let signer) = firstSignature { return signer.kind == .apple && signer.name == "Apple" }; return false }(),
+               "Apple signature on /bin/bash (\(firstSignature))")
+    }
     #if arch(arm64)
     let expectedCheckSignature = SignatureStatus.adHoc
     #else
@@ -573,7 +588,6 @@ func check(fixtures: URL, temporary: URL) throws {
     } else {
         print("SKIP G8 no known Developer ID fixture verified by codesign in this environment")
     }
-    let trustError: Int32 = -2147409622 // CSSMERR_TP_NOT_TRUSTED, also returned for G1 in the sandbox.
     let trustFailure = StartupSigning.validationFailure(trustError)
     let integrityFailure = StartupSigning.validationFailure(errSecCSSignatureFailed)
     let trustGroup = StartupRules.group(for: signedItem("Trust", trustFailure))
@@ -929,7 +943,313 @@ func run() throws {
     try check(fixtures: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true), temporary: temporary)
 }
 
+func checkLive() {
+    func item(_ label: String, path: String?, domain: StartupDomain = .userAgents,
+              kind: StartupExecutableKind = .binary, fileID: StartupExecutableID? = nil) -> StartupItem {
+        let job = StartupJob(label: label, program: path.map(ProgramReference.absolute) ?? .unusable(""),
+                             arguments: [], triggers: [.atLoad], disabledHint: false, associatedBundleIDs: [])
+        return StartupItem(plistPath: label, domain: domain, definition: .job(job),
+                           resolvedProgram: path, target: path == nil ? .undetermined : .present,
+                           executableKind: kind, executableID: fileID, signature: .notChecked,
+                           associatedApp: StartupRules.associatedApp(programPath: path, bundleIDs: []))
+    }
+
+    func candidate(_ parent: Int32, _ path: String? = nil, name: String? = nil,
+                   id: StartupExecutableID? = nil) -> StartupLiveMatcher.Candidate {
+        .init(parent: parent, executable: path.map { .init(path: $0, fileID: id) },
+              shortName: name.map { Data($0.utf8.prefix(16)) })
+    }
+
+    typealias Metrics = (at: Double, cpu: UInt64, bytes: UInt64, birth: UInt64)
+    func sample(_ attribution: StartupLiveAttribution, metrics: [Int32: Metrics] = [:]) -> StartupLiveSample {
+        let readings = attribution.owners.map { pid, owner in
+            let measured = metrics[pid]
+            let counters = measured.map { EnergyCounters(start: $0.birth, cpuNanoseconds: $0.cpu, wakeups: 0) }
+            return (pid, StartupLiveSample.Reading(itemID: owner, path: nil, fileID: nil, uptime: measured?.at ?? 0,
+                                                  metrics: counters.flatMap { value in measured.map { (value, $0.bytes) } }))
+        }
+        return StartupLiveSample(processes: Dictionary(uniqueKeysWithValues: readings), attribution: attribution,
+                                 finishedAt: metrics.values.map(\.at).max() ?? 0)
+    }
+
+    let postgresPath = "/opt/homebrew/Cellar/postgresql@17/17.11_1/bin/postgres"
+    let bridgePath = "/Library/Printers/Brother/Utilities/Server/HttpToUsbBridge.app/Contents/MacOS/HttpToUsbBridge"
+    let dockerPath = "/Library/PrivilegedHelperTools/com.docker.vmnetd"
+    let postgres = item("com.pandatrack.postgres", path: postgresPath)
+    let bridge = item("com.brother.HttpToUsbBridge", path: bridgePath, domain: .allUsersAgents)
+    let daemon = item("com.docker.vmnetd", path: dockerPath, domain: .daemons)
+    let updater = item("com.google.GoogleUpdater.wake", path: "/opt/GoogleUpdater", domain: .allUsersAgents)
+    let absent = item("local.absent", path: "/opt/absent")
+    let keystone = item("com.google.keystone", path: nil)
+    let longA = item("local.long-a", path: "/opt/0123456789abcdefAlpha")
+    let longB = item("local.long-b", path: "/opt/0123456789abcdefBeta")
+    let script = item("local.script", path: "/opt/watch.sh", kind: .script)
+    let unreadable = item("local.unreadable", path: "/opt/private-tool", kind: .unreadable)
+    let matcher = StartupLiveMatcher([postgres, bridge, daemon, updater, absent, keystone, longA, longB, script, unreadable])
+    let printedList = """
+    PID	Status	Label
+    37656	0	com.pandatrack.postgres
+    77985 -9 com.brother.HttpToUsbBridge
+    -	0	com.google.GoogleUpdater.wake
+    90225	0	com.docker.vmnetd
+    """
+    let jobs = StartupLaunchJob.query(printedList)!
+    expect("L1", jobs[postgres.id] == .init(pid: 37656, status: 0)
+           && jobs[bridge.id] == .init(pid: 77985, status: -9)
+           && jobs[updater.id] == .init(pid: nil, status: 0)
+           && jobs[absent.id] == nil && StartupLaunchJob.query("11  bad  bad-status") == nil,
+           "launchctl list distinguishes a PID, a dash, and an absent label")
+
+    let candidates: [Int32: StartupLiveMatcher.Candidate] = [
+        37656: candidate(1, postgresPath),
+        37658: candidate(37656, postgresPath),
+        37659: candidate(37658, "/opt/postgres-worker"),
+        25678: candidate(1, postgresPath),
+        25679: candidate(25678, postgresPath),
+        71121: candidate(1, postgresPath),
+        77985: candidate(1, bridgePath),
+        637: candidate(1, dockerPath),
+        638: candidate(637, dockerPath),
+        639: candidate(638, "/opt/network-child"),
+        42: candidate(1, "/opt/GoogleUpdater"),
+        51: candidate(1, nil, name: "0123456789abcdef"),
+        52: candidate(1, nil, name: "unrelated"),
+        53: candidate(1, "/tmp/absent", name: "absent")
+    ]
+    let ownership = matcher.attribute(candidates, jobs: jobs)
+    func pids(_ owner: StartupItem, in attribution: StartupLiveAttribution) -> Set<Int32> {
+        Set(attribution.owners.filter { $0.value == owner.id }.keys)
+    }
+    expect("L2", pids(postgres, in: ownership) == [37656, 37658, 37659]
+           && pids(bridge, in: ownership) == [77985]
+           && ownership.sources[postgres.id] == .launchd && ownership.sources[bridge.id] == .launchd,
+           "launchd owns only the registered Postgres tree, including nonmatching grandchildren")
+    expect("L3", ownership.sources[updater.id] == .launchd && pids(updater, in: ownership).isEmpty
+           && sample(ownership).states()[updater.id] == .notRunning,
+           "a stopped launchd job wins over a matching executable elsewhere")
+    expect("L4", pids(daemon, in: ownership) == [637, 638, 639] && ownership.sources[daemon.id] == .path
+           && ownership.owners[90225] == nil,
+           "fallback starts from matching roots and descends, ignoring GUI launchd entries for daemons")
+    let fallback = matcher.attribute(candidates, jobs: [:])
+    expect("L5", fallback.sources[postgres.id] == .path && pids(postgres, in: fallback) == [25678, 25679, 37656, 37658, 37659, 71121],
+           "a job absent from launchctl falls back to path and file identity")
+    let baseline = sample(ownership, metrics: [37656: (10, 100_000_000, 180, 1), 37658: (10, 100_000_000, 20, 1),
+                                               37659: (10, 100_000_000, 10, 1), 77985: (10.2, 100_000_000, 60, 1)])
+    let states = baseline.states()
+    expect("L6", states[absent.id] == .notRunning && states[longA.id] == .unknown && states[longB.id] == .unknown
+           && states[script.id] == .unknown && states[unreadable.id] == .unknown && states[keystone.id] == .unknown
+           && keystone.displayedLiveState(states[keystone.id]) == nil,
+           "a pathless p_comm affects only matching 16-byte prefixes, and unresolvable leftovers have no badge")
+    expect("L7", states[postgres.id] == .running(memoryBytes: 210, cpuPercent: nil, processCount: 3)
+           && states[bridge.id] == .running(memoryBytes: 60, cpuPercent: nil, processCount: 1)
+           && states[daemon.id] == .running(memoryBytes: nil, cpuPercent: nil, processCount: 3, cpuComplete: false),
+           "first sample includes memory; fully measured and wholly denied jobs are not partial")
+
+    var withWorker = candidates
+    withWorker[37660] = candidate(37656, "/opt/new-worker")
+    let later = sample(matcher.attribute(withWorker, jobs: jobs), metrics: [
+        37656: (11.5, 130_000_000, 180, 1), 37658: (12, 120_000_000, 20, 1),
+        37659: (11.5, 130_000_000, 10, 2), 37660: (11.5, 50_000_000, 5, 1),
+        77985: (12.2, 120_000_000, 60, 1), 637: (12, 100_000_000, 15, 1)
+    ])
+    let current = later.states(since: baseline)
+    expect("L8", current[postgres.id] == .running(memoryBytes: 215, cpuPercent: 3, processCount: 4)
+           && current[bridge.id] == .running(memoryBytes: 60, cpuPercent: 1, processCount: 1),
+           "per-process CPU intervals survive new workers and reused PIDs")
+    let mixed = StartupLiveState.running(memoryBytes: 15, cpuPercent: nil, processCount: 3, complete: false, cpuComplete: false)
+    expect("L9", current[daemon.id] == mixed && StartupText.liveDetails(mixed, lang: "en").hasSuffix("Partial reading")
+           && StartupText.liveDetails(states[daemon.id]!, lang: "es") == "Corriendo",
+           "only an item with both measured and unavailable processes is partial")
+    let missingRoot = matcher.attribute([:], jobs: [postgres.id: .init(pid: 37656, status: 0)])
+    expect("L10", sample(missingRoot).states()[postgres.id] == .running(memoryBytes: nil, cpuPercent: nil, processCount: 1, cpuComplete: false),
+           "a positive launchd PID is authoritative when process details are inaccessible")
+
+    let logiPath = "/Library/Application Support/Logitech.localized/LogiOptionsPlus/logioptionsplus_agent.app/Contents/MacOS/logioptionsplus_agent"
+    let logiID = StartupExecutableID(device: 7, inode: 1274502612)
+    let agent = item("com.logi.cp-dev-mgr", path: logiPath, fileID: logiID)
+    let logi = StartupLiveMatcher([agent])
+    let argc: [UInt8] = [1, 0, 0, 0]
+    let payload = argc + Array(logiPath.utf8) + [0, 0] + Array("/ignored/argv0".utf8) + [0]
+    let recorded = StartupLiveMatcher.executablePath(vnode: "", error: ENOENT) { payload[...] }
+    let execAlias = logiPath.replacingOccurrences(of: "Logitech.localized", with: "LOGITECH.localized")
+    let recovered = logi.attribute([34837: candidate(1, recorded), 34_838: candidate(1, execAlias, id: logiID)], jobs: [:])
+    expect("L11", recorded == logiPath && pids(agent, in: recovered) == [34837, 34838]
+           && StartupLiveMatcher.executablePath(vnode: "", error: EPERM) { payload[...] } == logiPath
+           && StartupLiveMatcher.executablePath(vnode: "/vnode", error: 0) { payload[...] } == "/vnode",
+           "ENOENT and EPERM use the recorded exec path, and a usable vnode path takes priority")
+    let truncated = argc + Array(logiPath.utf8)
+    expect("L12", StartupLiveMatcher.executablePath(vnode: "", error: ENOENT) { truncated[...] } == nil
+           && StartupLiveMatcher.executablePath(vnode: "", error: ESRCH) { payload[...] } == nil,
+           "truncated records and vanished processes don't yield executable paths")
+    let independent = logi.attribute([34837: candidate(1, execAlias, id: .init(device: 8, inode: logiID.inode)),
+                                      34838: candidate(1, logiPath + "-other"),
+                                      34839: candidate(1, logiPath.replacingOccurrences(of: "logioptionsplus_agent", with: "helper"))],
+                                     jobs: [:])
+    expect("L13", sample(independent).states()[agent.id] == .notRunning,
+           "a different volume, spelling, or executable within a bundle cannot seed a path tree")
+
+    let measured = StartupLiveState.running(memoryBytes: 180 * 1_048_576, cpuPercent: 2, processCount: 2)
+    let large = StartupLiveState.running(memoryBytes: (1 << 30) + 32 * 1_048_576, cpuPercent: 0.4, processCount: 1)
+    let unmeasured = StartupLiveState.running(memoryBytes: nil, cpuPercent: nil, processCount: 1)
+    let summaryMeasured = StartupLiveState.running(memoryBytes: 960 * 1_048_576, cpuPercent: 1, processCount: 1)
+    let four = [measured, measured, summaryMeasured, unmeasured]
+    expect("L14", StartupText.liveSummary(four, complete: true, lang: "es")
+           == "4 están corriendo. 3 usan 1,3 GB; macOS no deja medir el otro."
+           && StartupText.liveSummary(four, complete: true, lang: "en")
+           == "4 are running. 3 of them use 1.3 GB; macOS doesn't let Cala measure the other one."
+           && StartupText.liveSummary([measured, unmeasured, unmeasured], complete: true, lang: "es")
+           == "3 están corriendo. 1 usa 180 MB; macOS no deja medir los otros 2.",
+           "bilingual summary counts measured and unmeasured programs and handles plural forms")
+    expect("L15", StartupText.liveSummary([measured, measured], complete: true, lang: "en") == "2 are running and use 360 MB."
+           && StartupText.liveSummary([.notRunning], complete: true, lang: "es") == "Ahora mismo no hay ninguno corriendo."
+           && StartupText.liveSummary([], complete: true, lang: "en") == nil
+           && StartupText.liveSummary([.unknown], complete: true, lang: "es") == "Cala no pudo confirmar qué programas están corriendo.",
+           "complete, empty and unknown inventory summaries")
+    expect("L16", StartupText.liveDetails(measured, lang: "en") == "Running · 180 MB · 2%"
+           && StartupText.liveDetails(large, lang: "es") == "Corriendo · 1,0 GB · <1 %"
+           && StartupText.liveDetails(.notRunning, lang: "es") == "No está corriendo"
+           && StartupText.liveDetails(.notRunning, lang: "en") == "Not running"
+           && StartupText.liveDetails(.unknown, lang: "es") == "Estado desconocido"
+           && StartupText.liveDetails(.unknown, lang: "en") == "Status unknown"
+           && StartupText.liveMemory(1_288_490_189, lang: "es") == "1,2 GB", "bilingual states and one-decimal memory above 1 GB")
+    expect("L17", StartupLiveState.group([measured]) == nil
+           && StartupLiveState.group([measured, .notRunning]) == nil
+           && StartupLiveState.group([measured, .unknown]) == nil
+           && StartupLiveState.group([measured, unmeasured]) == .running(memoryBytes: nil, cpuPercent: nil, processCount: 3)
+           && StartupLiveState.group([measured, measured]) == .running(memoryBytes: 360 * 1_048_576, cpuPercent: 4, processCount: 4),
+           "an app card totals only groups with at least two running programs")
+    expect("L18", StartupText.liveNote(measured, lang: "es") == nil
+           && StartupText.liveNote(unmeasured, lang: "es") == "macOS no deja a Cala medir este programa."
+           && StartupText.liveNote(.notRunning, lang: "es") == "Mientras no está corriendo no gasta CPU ni memoria."
+           && StartupText.liveNote(.unknown, lang: "es") == "Cala no pudo comprobar si está corriendo.",
+           "each inspector state has its own note")
+
+    let failedQueries = [StartupLaunchJob.query(""), StartupLaunchJob.query(printedList, status: 1),
+                         StartupLaunchJob.query(printedList, timedOut: true),
+                         StartupLaunchJob.query(printedList, launchFailed: true),
+                         StartupLaunchJob.query(printedList, stdoutComplete: false)]
+    expect("L19", failedQueries.allSatisfy {
+        let failed = matcher.attribute(candidates, jobs: $0)
+        return pids(postgres, in: failed).isEmpty && sample(failed).states()[postgres.id] == .unknown
+            && pids(daemon, in: failed) == [637, 638, 639]
+    } && StartupLaunchJob.query("PID\tStatus\tLabel") == [:],
+           "launchctl failures cannot claim unrelated Postgres trees, and a header-only listing is valid")
+    let formats = StartupLaunchJob.query("PID\tStatus\tLabel\n42    -9     label with words\n-\t0\tlabel\twith tab")
+    expect("L20", formats?["label with words"] == .init(pid: 42, status: -9)
+           && formats?["label\twith tab"] == .init(pid: nil, status: 0)
+           && StartupLaunchJob.query("PID\tStatus\tLabel\n…\n42\t0\tlabel") == nil,
+           "space and TSV delimiters preserve internal label characters and reject truncated text")
+
+    let prior = sample(ownership, metrics: [37656: (10, 100_000_000, 10, 1), 37659: (10, 100_000_000, 10, 1),
+                                           77985: (10, 100_000_000, 60, 1)])
+    let intervalFailure = sample(ownership, metrics: [37656: (13, 130_000_000, 25, 1),
+                                                      37658: (13, 130_000_000, 25, 1),
+                                                      37659: (14.8, 100_000_000, 25, 1),
+                                                      77985: (14.8, 100_000_000, 60, 1)])
+        .states(since: prior)
+    expect("L21", intervalFailure[bridge.id] == .running(memoryBytes: 60, cpuPercent: nil, processCount: 1, cpuComplete: false)
+           && intervalFailure[postgres.id] == .running(memoryBytes: 75, cpuPercent: 1, processCount: 3, cpuComplete: false),
+           "4.8-second intervals and denied baselines leave CPU incomplete while memory remains complete")
+
+    let duplicate = item("local.duplicate-daemon", path: dockerPath, domain: .daemons)
+    for order in [[daemon, duplicate], [duplicate, daemon]] {
+        let ambiguous = StartupLiveMatcher(order).attribute([637: candidate(1, dockerPath)], jobs: [:])
+        expect("L22", ambiguous.owners.isEmpty && sample(ambiguous).states()[daemon.id] == .unknown
+               && sample(ambiguous).states()[duplicate.id] == .unknown, "shared exact executable is ambiguous in either order")
+    }
+    let lostTable = matcher.attribute([:], jobs: jobs, enumerated: false)
+    expect("L23", sample(lostTable).states()[daemon.id] == .unknown
+           && sample(lostTable).states()[updater.id] == .notRunning
+           && sample(lostTable).states()[postgres.id] == .running(memoryBytes: nil, cpuPercent: nil, processCount: 1,
+                                                                 complete: false, cpuComplete: false),
+           "failure of both enumerations preserves launchd evidence and withholds inferred totals")
+    let possibleRoot = matcher.attribute([637: candidate(1, dockerPath), 638: candidate(637, dockerPath),
+                                          640: candidate(1, name: "com.docker.vmnetd")], jobs: [:])
+    expect("L24", sample(possibleRoot, metrics: [637: (10, 10, 180, 1), 638: (10, 10, 80, 1)]).states()[daemon.id]
+           == .running(memoryBytes: nil, cpuPercent: nil, processCount: 2, complete: false, cpuComplete: false),
+           "a second potential root with an unreadable path invalidates totals from a confirmed root")
+
+    let unresolved = matcher.attribute([303: candidate(1)], jobs: [keystone.id: .init(pid: 303, status: 0)])
+    let unresolvedState = sample(unresolved, metrics: [303: (10, 10, 120, 1)]).states()[keystone.id]
+    expect("L25", unresolved.sources[keystone.id] == .launchd
+           && keystone.displayedLiveState(unresolvedState) == .running(memoryBytes: 120, cpuPercent: nil, processCount: 1)
+           && StartupText.liveSummary([.notRunning, states[keystone.id]!], complete: true, lang: "en")
+           == "Cala couldn't confirm which programs are running.", "launchd can verify unresolved agents; the summary includes unchecked jobs")
+    expect("L26", StartupLiveSample(processes: [:], attribution: ownership, finishedAt: 24).nextCapture == 27
+           && StartupLiveSample(processes: [:], attribution: ownership, finishedAt: 31).nextCapture == 34,
+           "every capture gets three seconds of rest regardless of how long it took")
+
+    let cyclic = matcher.attribute([637: candidate(638, dockerPath), 638: candidate(637, dockerPath),
+                                    71121: candidate(71121, postgresPath)], jobs: [:])
+    let cycleStates = sample(cyclic).states()
+    expect("L27", cyclic.owners.isEmpty && cycleStates[daemon.id] == .unknown && cycleStates[postgres.id] == .unknown,
+           "a two-process cycle and a self-parent both have no reliable executable root")
+
+    let oldID = StartupExecutableID(device: 7, inode: 300)
+    let newID = StartupExecutableID(device: 7, inode: 301)
+    let installed = item("local.replaced", path: "/opt/replaced", fileID: oldID)
+    let oldMatcher = StartupLiveMatcher([installed])
+    let replacement: [Int32: StartupLiveMatcher.Candidate] = [123: candidate(1, "/opt/replaced", id: newID)]
+    let conflict = oldMatcher.attribute(replacement, jobs: [:])
+    let validated = oldMatcher.revalidated { _ in newID }.attribute(replacement, jobs: [:])
+    let unverified = oldMatcher.revalidated { _ in nil }.attribute(replacement, jobs: [:])
+    expect("L28", conflict.owners.isEmpty && sample(conflict).states()[installed.id] == .unknown
+           && validated.owners[123] == installed.id && sample(unverified).states()[installed.id] == .unknown,
+           "matching path with a contradictory inode waits for revalidation")
+
+    var cache = StartupExecutableCache()
+    var kindReads = 0
+    func validatedID(_ id: StartupExecutableID, mtime: Int, kind: StartupExecutableKind) -> StartupExecutableID? {
+        cache.validatedID(at: "/opt/replaced", stamp: .init(id: id, seconds: mtime, nanoseconds: 0)) {
+            kindReads += 1
+            return kind
+        }
+    }
+    expect("L29", validatedID(oldID, mtime: 1, kind: .binary) == oldID
+           && validatedID(oldID, mtime: 1, kind: .script) == oldID && kindReads == 1
+           && validatedID(newID, mtime: 1, kind: .binary) == newID && kindReads == 2
+           && validatedID(newID, mtime: 2, kind: .script) == nil && kindReads == 3,
+           "the identity cache reuses unchanged data and revalidates inode and mtime changes")
+    expect("L30", StartupText.liveSummary([measured, .unknown], complete: true, lang: "es") == "1 está corriendo y usa 180 MB."
+           && StartupText.liveSummary([measured, .unknown], complete: true, lang: "en") == "1 is running and uses 180 MB.",
+           "a live summary with running jobs leaves author coverage to the existing chip")
+
+    let vim = item("local.vim", path: "/usr/bin/vim", fileID: newID)
+    let alias = StartupLiveMatcher.Executable.identify("/usr/bin/vi", directID: nil) {
+        .init(path: "/usr/bin/vim", fileID: newID)
+    }
+    let unresolvedAlias = StartupLiveMatcher.Executable.identify("/usr/bin/vi", directID: nil) { nil }
+    let aliasMatch = StartupLiveMatcher([vim]).attribute(
+        [42: .init(parent: 1, executable: alias, shortName: nil)], jobs: [:])
+    expect("L31", aliasMatch.owners[42] == vim.id && unresolvedAlias.path == "/usr/bin/vi",
+           "a differently named symlink resolves to the configured executable, and a failed lookup retains the reported path")
+
+    let sharedBridge = StartupItem(plistPath: "shared-bridge.plist", domain: .userAgents, definition: bridge.definition,
+                                   resolvedProgram: bridgePath, target: .present, executableKind: .binary,
+                                   signature: .notChecked, associatedApp: bridge.associatedApp)
+    let bridgeDaemon = item("local.bridge-daemon", path: bridgePath, domain: .daemons)
+    let reserved = StartupLiveMatcher([bridge, sharedBridge, bridgeDaemon]).attribute(
+        [77985: candidate(1, bridgePath)], jobs: jobs)
+    let reservedStates = sample(reserved).states()
+    let withParent = StartupLiveMatcher([bridge, sharedBridge, bridgeDaemon]).attribute(
+        [637: candidate(1, bridgePath), 77985: candidate(637, bridgePath)], jobs: jobs)
+    expect("L32", reserved.owners[77985] == nil && reservedStates[bridge.id] == .unknown
+           && reservedStates[sharedBridge.id] == .unknown && reservedStates[bridgeDaemon.id] == .notRunning
+           && withParent.owners[637] == bridgeDaemon.id && withParent.owners[77985] == nil,
+           "an ambiguous launchd claim reserves its PID from path matching")
+
+    let denied = sample(ownership).states(since: baseline)[bridge.id]
+    let deniedState = StartupLiveState.running(memoryBytes: nil, cpuPercent: nil, processCount: 1, cpuComplete: false)
+    expect("L33", denied == deniedState && StartupText.liveDetails(deniedState, lang: "es") == "Corriendo",
+           "a wholly denied current reading has incomplete CPU coverage and no figures")
+
+    let leadingTabs = StartupLaunchJob.query("42\t0\t  label\twith tab")
+    expect("L34", leadingTabs?["  label\twith tab"] == .init(pid: 42, status: 0)
+           && leadingTabs?["label\twith tab"] == nil, "TSV preserves leading spaces and internal tabs in labels")
+}
+
 do { try run() }
 catch { expect("setup", false, String(describing: error)) }
+checkLive()
 print("\(passes) PASS, \(failures) FAIL")
 exit(failures == 0 ? 0 : 1)

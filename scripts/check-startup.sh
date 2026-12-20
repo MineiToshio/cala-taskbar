@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 core=Sources/Cala/StartupItemsCore.swift
 scan=Sources/Cala/StartupItemsScan.swift
 signing=Sources/Cala/StartupItemsSigning.swift
+live=Sources/Cala/StartupItemsLive.swift
+sampling=Sources/Cala/StartupItemsSampling.swift
 
 guard_imports() {
     local source=$1 allowed=$2
@@ -17,10 +19,12 @@ guard_imports() {
 guard_imports "$core" Foundation
 guard_imports "$scan" 'Foundation|Darwin'
 guard_imports "$signing" 'Foundation|Darwin|Security'
+guard_imports "$live" Foundation
+guard_imports "$sampling" 'Foundation|Darwin'
 
 service=Sources/Cala/StartupItemsService.swift
 views=Sources/Cala/StartupItemsViews.swift
-/usr/bin/python3 - "$core" "$scan" "$signing" "$service" "$views" <<'PYTHON'
+/usr/bin/python3 - "$core" "$scan" "$signing" "$live" "$sampling" "$service" "$views" <<'PYTHON'
 import re
 import sys
 from pathlib import Path
@@ -35,6 +39,10 @@ approved = {
     ],
     "StartupItemsSigning.swift": [
         'open(resolved, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)',
+    ],
+    "StartupItemsSampling.swift": [
+        'ToolProcess.live.run(ToolCommand(executable: "/bin/launchctl", arguments: ["list"], timeout: 1),'
+        ' environment: [:], cwd: "/", isCancelled: { cancel.isCancelled })',
     ],
     "StartupItemsService.swift": [
         'NSWorkspace.shared.activateFileViewerSelecting([selection])',
@@ -73,7 +81,7 @@ def forbidden(name, contents):
     source = remove_operations(source, approved.get(name, []))
     # Remove literal tokens before looking for operation names and POSIX write flags.
     source = re.sub(r'#?"(?:\\.|[^"\\])*"#?', ' ', source)
-    pattern = (r'\b(?:Process|NSTask|SMAppService|launchctl|popen|posix_spawn\w*|exec[lv]\w*|'
+    pattern = (r'\b(?:Process|NSTask|SMAppService|ToolProcess|launchctl|popen|posix_spawn\w*|exec[lv]\w*|'
                r'removeItem|trashItem|recycle|recycleURLs|moveItem|copyItem|createFile|replaceItemAt|'
                r'createDirectory|createSymbolicLink|forWriting|forUpdating|'
                r'write|writev|pwrite\w*|fwrite|fprintf|ftruncate|truncate|fopen|freopen|'
@@ -85,6 +93,8 @@ def forbidden(name, contents):
     return re.search(pattern, source)
 
 negatives = [
+    ("StartupItemsSampling.swift", 'ToolProcess.live.run(ToolCommand(executable: "/bin/launchctl", arguments: ["bootout"], timeout: 1),'
+                                  ' environment: [:], cwd: "/", isCancelled: { cancel.isCancelled })'),
     ("StartupItemsScan.swift", 'Darwin.open(path, O_RDONLY | O_CREAT)'),
     ("StartupItemsScan.swift", 'try payload.write(to: url)'),
     ("StartupItemsScan.swift", 'Darwin . write \n (fd, bytes, size)'),
@@ -109,7 +119,7 @@ PYTHON
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-startup" \
-    "$core" "$scan" "$signing" Sources/Cala/CalendarText.swift Checks/Startup/main.swift
+    "$core" "$scan" "$signing" "$live" Sources/Cala/{CalendarText,SystemRules,RestartRules,Formatting}.swift Checks/Startup/main.swift
 signed_original="$out/cala-startup"
 if [[ $(uname -m) == x86_64 ]]; then
     signed_original="$out/signed-original"
@@ -138,4 +148,10 @@ for app in "/Applications/Google Chrome.app" "/Applications/Brave Browser.app" "
         break
     fi
 done
-"$out/cala-startup" "${args[@]}"
+# Treat the Apple trust fixture as unavailable only when the system tool reports the same trust failure.
+apple_reference_unavailable=0
+if ! apple_reference=$(/usr/bin/codesign --verify --ignore-resources /bin/bash 2>&1) &&
+   [[ $apple_reference == *CSSMERR_TP_NOT_TRUSTED* ]]; then
+    apple_reference_unavailable=1
+fi
+CALA_STARTUP_APPLE_FIXTURE_UNAVAILABLE=$apple_reference_unavailable "$out/cala-startup" "${args[@]}"
