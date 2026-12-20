@@ -6,7 +6,7 @@ final class StartupWindowController: NSObject, NSWindowDelegate {
     static let shared = StartupWindowController()
     static let minimumContentSize = CGSize(width: 720, height: 480)
     private var window: NSWindow?
-    private var windowIsOpen = false
+    private var visibility = StartupWindowVisibility()
 
     func show() {
         let store = StartupItemsStore.shared
@@ -25,27 +25,26 @@ final class StartupWindowController: NSObject, NSWindowDelegate {
         }
         guard let window else { return }
         window.title = StartupText.windowTitle()
-        windowIsOpen = true
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        updateLiveVisibility()
+        // Ordering the window can precede the WindowServer's first occlusion update.
+        updateLiveVisibility(.shown)
         store.scan()
     }
 
-    func windowDidChangeOcclusionState(_ notification: Notification) { updateLiveVisibility() }
-    func windowDidMiniaturize(_ notification: Notification) { updateLiveVisibility() }
-    func windowDidDeminiaturize(_ notification: Notification) { updateLiveVisibility() }
-
-    func windowWillClose(_ notification: Notification) {
-        windowIsOpen = false
-        updateLiveVisibility()
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        updateLiveVisibility(.occlusionChanged(visible: window.occlusionState.contains(.visible)))
     }
 
-    private func updateLiveVisibility() {
-        guard let window else { return }
-        StartupItemsStore.shared.setLiveVisible(windowIsOpen && window.isVisible && !window.isMiniaturized
-                                                && window.occlusionState.contains(.visible))
+    func windowDidBecomeKey(_ notification: Notification) { updateLiveVisibility(.becameKey) }
+    func windowDidMiniaturize(_ notification: Notification) { updateLiveVisibility(.miniaturized) }
+    func windowDidDeminiaturize(_ notification: Notification) { updateLiveVisibility(.deminiaturized) }
+    func windowWillClose(_ notification: Notification) { updateLiveVisibility(.closed) }
+
+    private func updateLiveVisibility(_ event: StartupWindowVisibility.Event) {
+        StartupItemsStore.shared.setLiveVisible(visibility.update(event))
     }
 }
 
@@ -364,7 +363,7 @@ struct StartupWindowView: View {
                                 appNames: published?.appNames ?? [:], gone: selection != nil,
                                 live: inspectedItem.flatMap { $0.displayedLiveState(store.liveStates[$0.id]) },
                                 store: store, close: closeInspector, reveal: reveal,
-                                initialTechnicalExpanded: technicalExpanded)
+                                technicalExpanded: technicalExpanded)
             .id(selection)
     }
 
@@ -488,11 +487,7 @@ private struct StartupHeader: View {
                 }
             }
             StartupSectionNote(StartupText.headerSubtitle()).frame(maxWidth: 560, alignment: .leading)
-            let states = result.items.compactMap { item -> StartupLiveState? in
-                guard case .job = item.definition else { return nil }
-                return store.liveStates[item.id, default: .unknown]
-            }
-            if let summary = StartupText.liveSummary(states, complete: result.isComplete) {
+            if let summary = result.liveSummary(for: store.liveStates) {
                 StartupSectionNote(summary)
             }
             Button { showingCoverage.toggle() } label: {
@@ -888,27 +883,33 @@ private struct StartupInspector: View {
     let store: StartupItemsStore
     let close: () -> Void
     let reveal: (StartupItem) -> Void
-    let initialTechnicalExpanded: Bool
+    @State var technicalExpanded: Bool
+    private enum ScrollTarget: Hashable { case technicalDetails }
 
     var body: some View {
         Group {
             if let item {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        heading(item)
-                        Divider()
-                        if let live {
-                            liveDetails(live)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            heading(item)
                             Divider()
+                            if let live {
+                                liveDetails(live)
+                                Divider()
+                            }
+                            details(item)
+                            Divider()
+                            StartupTechnicalDetails(item: item, expanded: $technicalExpanded)
+                                .id(ScrollTarget.technicalDetails)
                         }
-                        details(item)
-                        Divider()
-                        StartupTechnicalDetails(item: item, expanded: initialTechnicalExpanded)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(20)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(20)
+                    .onChange(of: technicalExpanded, initial: true) { _, expanded in
+                        if expanded { proxy.scrollTo(ScrollTarget.technicalDetails, anchor: .top) }
+                    }
                 }
-                .defaultScrollAnchor(initialTechnicalExpanded ? .bottom : nil)
             } else {
                 ContentUnavailableView {
                     Label(gone ? StartupText.inspectorGone() : StartupText.inspectorEmptyTitle(),
@@ -1047,36 +1048,53 @@ private struct StartupInspector: View {
 
 private struct StartupTechnicalDetails: View {
     let item: StartupItem
-    @State var expanded: Bool
+    @Binding var expanded: Bool
 
     var body: some View {
-        DisclosureGroup(StartupText.technicalLabel(), isExpanded: $expanded) {
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 6) {
-                if case .job = item.definition {
-                    line(StartupText.techLabel(), StartupText.label(of: item))
-                    line(StartupText.techKind(), StartupText.techKind(item.domain), mono: false)
+        VStack(alignment: .leading, spacing: 8) {
+            Button { expanded.toggle() } label: {
+                Label {
+                    Text(StartupText.technicalLabel())
+                } icon: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 12)
                 }
-                line(StartupText.techFolder(), StartupText.folder(item.domain))
-                line(StartupText.techFile(), item.plistPath)
-                if case .job = item.definition {
-                    if let path = StartupText.programPath(item) { line(StartupText.techProgram(), path) }
-                    line(StartupText.techStatus(), StartupText.target(item.target), mono: false)
-                    if case .valid(let signer) = item.signature, let team = signer.teamID {
-                        line(StartupText.techTeam(), team)
-                    }
-                    if let description = StartupText.interpreterDetails(item).first {
-                        Text(description).font(.system(size: 11)).foregroundStyle(StartupColors.secondary)
-                            .fixedSize(horizontal: false, vertical: true).gridCellColumns(2)
-                    }
-                    if let script = item.interpreter?.script, let details = StartupText.interpreterDetails(item).last {
-                        line(StartupText.techScript(), details.contains(script) ? details : script)
-                    }
-                }
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .textSelection(.enabled)
-            .padding(.top, 8)
+            .buttonStyle(.plainPointer)
+            .accessibilityValue(expanded ? tx("Expanded", "Expandido") : tx("Collapsed", "Contraído"))
+
+            if expanded { technicalFields }
         }
         .font(.system(size: 13, weight: .semibold))
+    }
+
+    private var technicalFields: some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 6) {
+            if case .job = item.definition {
+                line(StartupText.techLabel(), StartupText.label(of: item))
+                line(StartupText.techKind(), StartupText.techKind(item.domain), mono: false)
+            }
+            line(StartupText.techFolder(), StartupText.folder(item.domain))
+            line(StartupText.techFile(), item.plistPath)
+            if case .job = item.definition {
+                if let path = StartupText.programPath(item) { line(StartupText.techProgram(), path) }
+                line(StartupText.techStatus(), StartupText.target(item.target), mono: false)
+                if case .valid(let signer) = item.signature, let team = signer.teamID {
+                    line(StartupText.techTeam(), team)
+                }
+                if let description = StartupText.interpreterDetails(item).first {
+                    Text(description).font(.system(size: 11)).foregroundStyle(StartupColors.secondary)
+                        .fixedSize(horizontal: false, vertical: true).gridCellColumns(2)
+                }
+                if let script = item.interpreter?.script, let details = StartupText.interpreterDetails(item).last {
+                    line(StartupText.techScript(), details.contains(script) ? details : script)
+                }
+            }
+        }
+        .textSelection(.enabled)
     }
 
     private func line(_ label: String, _ value: String, mono: Bool = true) -> some View {

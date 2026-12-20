@@ -1,5 +1,44 @@
 import Foundation
 
+struct StartupWindowVisibility {
+    enum Event {
+        case shown, becameKey, miniaturized, deminiaturized, closed
+        case occlusionChanged(visible: Bool)
+    }
+
+    private var isOpen = false
+    private var isMiniaturized = false
+
+    mutating func update(_ event: Event) -> Bool {
+        switch event {
+        case .shown:
+            isOpen = true
+            isMiniaturized = false
+        case .becameKey:
+            break
+        case .miniaturized:
+            isMiniaturized = true
+        case .deminiaturized:
+            isMiniaturized = false
+        case .closed:
+            isOpen = false
+        case .occlusionChanged(let visible):
+            return isOpen && !isMiniaturized && visible
+        }
+        return isOpen && !isMiniaturized
+    }
+}
+
+extension StartupScanResult {
+    func liveSummary(for states: [String: StartupLiveState], lang: String? = appLanguage) -> String? {
+        let jobStates = items.compactMap { item -> StartupLiveState? in
+            guard case .job = item.definition else { return nil }
+            return states[item.id, default: .unknown]
+        }
+        return StartupText.liveSummary(jobStates, complete: isComplete, lang: lang)
+    }
+}
+
 enum StartupLiveState: Equatable, Sendable {
     // CPU coverage is tracked separately from memory and process ownership.
     case running(memoryBytes: UInt64?, cpuPercent: Double?, processCount: Int,

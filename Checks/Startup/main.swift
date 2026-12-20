@@ -1246,10 +1246,41 @@ func checkLive() {
     let leadingTabs = StartupLaunchJob.query("42\t0\t  label\twith tab")
     expect("L34", leadingTabs?["  label\twith tab"] == .init(pid: 42, status: 0)
            && leadingTabs?["label\twith tab"] == nil, "TSV preserves leading spaces and internal tabs in labels")
+
+    let inventory = StartupScanResult(date: Date(), items: [postgres, absent], unavailableFolders: [])
+    expect("L35", postgres.displayedLiveState(nil) == .unknown
+           && inventory.liveSummary(for: [:], lang: "es") == "Cala no pudo confirmar qué programas están corriendo."
+           && postgres.displayedLiveState(current[postgres.id]).map { StartupText.liveDetails($0, lang: "es") }
+                == "Corriendo · 215 bytes · 3 %"
+           && absent.displayedLiveState(current[absent.id]) == .notRunning
+           && inventory.liveSummary(for: current, lang: "es") == "1 está corriendo y usa 215 bytes.",
+           "the same sample updates row and inspector figures and the inventory summary by item ID")
+}
+
+func checkWindowVisibility() {
+    var visibility = StartupWindowVisibility()
+    expect("W1", !visibility.update(.occlusionChanged(visible: true))
+           && visibility.update(.shown),
+           "opening starts sampling before any visible occlusion notification")
+    expect("W2", !visibility.update(.occlusionChanged(visible: false))
+           && visibility.update(.becameKey)
+           && !visibility.update(.occlusionChanged(visible: false))
+           && visibility.update(.occlusionChanged(visible: true)),
+           "covering pauses sampling; focusing or exposing the window resumes it")
+    expect("W3", !visibility.update(.miniaturized)
+           && !visibility.update(.occlusionChanged(visible: true))
+           && visibility.update(.deminiaturized),
+           "minimizing stops sampling and restoring starts it without an occlusion notification")
+    expect("W4", !visibility.update(.closed)
+           && !visibility.update(.becameKey)
+           && !visibility.update(.occlusionChanged(visible: true))
+           && visibility.update(.shown),
+           "callbacks after closing cannot restart sampling; reopening can")
 }
 
 do { try run() }
 catch { expect("setup", false, String(describing: error)) }
 checkLive()
+checkWindowVisibility()
 print("\(passes) PASS, \(failures) FAIL")
 exit(failures == 0 ? 0 : 1)
