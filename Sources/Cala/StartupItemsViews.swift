@@ -363,6 +363,7 @@ struct StartupWindowView: View {
 
     private func closeInspector() {
         inspectorShown = false
+        selection = nil
         listFocused = true
     }
 
