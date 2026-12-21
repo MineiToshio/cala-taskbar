@@ -415,9 +415,18 @@ final class BarController {
         if !store.config.autoHide { b.hidden = false }
         let target = barFrame(b, hidden: b.hidden)
         if animated {
+            let hidden = b.hidden
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 b.panel.animator().setFrame(target, display: true)
+            }
+            // macOS can stop running window frame animations for a whole login session: the frame never moves
+            // and the completion never fires. The bar would then look shown while Cala treats it as hidden
+            // and ignores its clicks. Land on the target once the animation should have ended.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak b] in
+                guard let self, let b, self.isRunning, self.bars.contains(where: { $0 === b }), b.hidden == hidden else { return }
+                let target = self.barFrame(b, hidden: hidden)
+                if b.panel.frame != target { b.panel.setFrame(target, display: true) }
             }
         } else {
             b.panel.setFrame(target, display: true)
