@@ -37,7 +37,7 @@ enum TasksTransport {
             return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile ? [] : nil
         } catch { return nil }
         var db: OpaquePointer?
-        let status = sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil)
+        let status = sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY, nil)
         defer { sqlite3_close(db) }
         guard status == SQLITE_OK else { return nil }
         sqlite3_busy_timeout(db, 2000)
