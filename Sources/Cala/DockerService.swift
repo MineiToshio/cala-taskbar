@@ -559,7 +559,10 @@ final class DockerService: ObservableObject {
             if state == .running { state = .stopped }
         }
         if endpoint != next { endpoint = next }
-        if !detected.hasSocket && dockerCLI == nil && app == nil {
+        if next == nil, state == .stopping {
+            deadline = nil
+            state = .unreachable(.context)
+        } else if !detected.hasSocket && dockerCLI == nil && app == nil {
             if state != .starting && state != .stopping {
                 if state != .notInstalled { resetConnection() }
                 state = .notInstalled
