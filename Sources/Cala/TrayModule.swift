@@ -180,7 +180,7 @@ final class TrayModule: CalaModule {
     private func updateVisibleControls(_ controller: BarController, opening: String? = nil) -> Bool {
         let kind = opening ?? (flyout?.isVisible == true ? flyout?.kind : nil)
         let barVisible = controller.bars.contains { !$0.hidden }
-        let visible = Set([trayWifi, trayVol, trayBT].filter { id in
+        let visible = Set([trayVol, trayBT].filter { id in
             guard controller.model.onConsole, controller.model.shownTray.contains(id) else { return false }
             return kind == id || (store.config.place(id) == .bar ? barVisible : kind == trayMore)
         })
@@ -204,7 +204,7 @@ final class TrayModule: CalaModule {
         }
         if updateVisibleControls(controller) || now.timeIntervalSince(lastTray) > 3 {
             lastTray = now
-            controller.model.refreshTray()
+            controller.model.refreshTray(polling: true)
             if services.contains(.weather) {
                 let kind = flyout?.isVisible == true ? flyout?.kind : nil
                 let barVisible = controller.bars.contains { !$0.hidden }

@@ -401,7 +401,7 @@ final class BarController {
             guard let self, self.tray?.isRunning == true, self.bars.contains(where: { $0.panel === e.window }),
                   self.hitInfo(NSEvent.mouseLocation)?.id == trayVol else { return e }
             SystemTray.setVolume(self.model.volume + Float(e.scrollingDeltaY) * (e.hasPreciseScrollingDeltas ? 0.004 : 0.03))
-            self.model.refreshTray()
+            self.model.refreshTray(polling: true)
             return nil
         }
     }

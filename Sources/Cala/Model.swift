@@ -67,7 +67,8 @@ final class TaskbarModel: ObservableObject {
     var visibleTrayControls = Set<String>()
     private static let wifiQueue = DispatchQueue(label: "local.cala.tray.wifi", qos: .utility)
     private var wifiInFlight = false
-    private var wifiRefreshPending = false
+    /// Bumped by each direct reading, so a background one that started earlier cannot overwrite it.
+    private var wifiRevision = 0
 
     init(store: ConfigStore, run: ModuleCancellation) {
         self.store = store
@@ -257,7 +258,8 @@ final class TaskbarModel: ObservableObject {
     }
 
     /// Reads the live state of the shown tray items only: a hidden item costs nothing.
-    func refreshTray() {
+    /// The periodic poll reads Wi-Fi in the background; opening a panel or using its switch needs the answer at once.
+    func refreshTray(polling: Bool = false) {
         guard let run = trayRunID else { return }
         let shown = shownTray
         if shown.contains(trayBatt) {
@@ -268,7 +270,14 @@ final class TaskbarModel: ObservableObject {
             let diskNow = DiskSpaceCache.shared.current()
             if disk != diskNow { disk = diskNow }
         }
-        refreshWifi()
+        if shown.contains(trayWifi) {
+            if polling {
+                pollWifi()
+            } else {
+                wifiRevision += 1
+                setWifi(Self.readWifi())
+            }
+        }
         if visibleTrayControls.contains(trayVol) {
             let vol = SystemTray.volume() ?? volume
             if volume != vol { volume = vol }
@@ -302,26 +311,28 @@ final class TaskbarModel: ObservableObject {
         }
     }
 
-    private func refreshWifi() {
-        guard let run = trayRunID, onConsole, visibleTrayControls.contains(trayWifi) else { return }
-        guard !wifiInFlight else { wifiRefreshPending = true; return }
+    private static func readWifi() -> (on: Bool, connected: Bool, signal: Double) {
+        (SystemTray.wifiOn() ?? true, SystemTray.wifiConnected(), SystemTray.signal(SystemTray.rssi()))
+    }
+
+    private func setWifi(_ wifi: (on: Bool, connected: Bool, signal: Double)) {
+        if wifiOn != wifi.on { wifiOn = wifi.on }
+        if wifiConnected != wifi.connected { wifiConnected = wifi.connected }
+        if wifiSignal != wifi.signal { wifiSignal = wifi.signal }
+    }
+
+    /// Keeps reading while the bar is hidden, so its first frame already shows the current state.
+    private func pollWifi() {
+        guard let run = trayRunID, !wifiInFlight else { return }
         wifiInFlight = true
+        let revision = wifiRevision
         Self.wifiQueue.async { [weak self] in
-            let wifi = SystemTray.wifiOn() ?? true
-            let connected = SystemTray.wifiConnected()
-            let signal = SystemTray.signal(SystemTray.rssi())
-            DispatchQueue.main.async { [weak self] in
+            let wifi = Self.readWifi()
+            DispatchQueue.main.async {
                 guard let self else { return }
                 self.wifiInFlight = false
-                if self.trayRunID == run, self.onConsole, self.visibleTrayControls.contains(trayWifi) {
-                    if self.wifiOn != wifi { self.wifiOn = wifi }
-                    if self.wifiConnected != connected { self.wifiConnected = connected }
-                    if self.wifiSignal != signal { self.wifiSignal = signal }
-                }
-                if self.wifiRefreshPending {
-                    self.wifiRefreshPending = false
-                    self.refreshWifi()
-                }
+                guard self.trayRunID == run, self.wifiRevision == revision, self.shownTray.contains(trayWifi) else { return }
+                self.setWifi(wifi)
             }
         }
     }
