@@ -169,8 +169,9 @@ func checkAttachmentFiles() throws {
            F.sanitize(String(repeating: "a", count: 400) + ".pdf").hasSuffix(".pdf")
                && F.sanitize(String(repeating: "é", count: 300) + ".pdf").hasSuffix(".pdf"))
 
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-att-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: directory) }
+    let fixture = FileManager.default.temporaryDirectory.appendingPathComponent("cala-att-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: fixture) }
+    let directory = fixture.appendingPathComponent("nested/downloads")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     try Data("first".utf8).write(to: directory.appendingPathComponent("a.pdf"))
     try Data("second".utf8).write(to: directory.appendingPathComponent("a 2.pdf"))
@@ -200,10 +201,14 @@ func checkAttachmentFiles() throws {
     let besideLink = try F.save(Data("new".utf8), named: "link.pdf", in: directory)
     expect("ATT save does not write through a symlink that has the chosen name",
            (try? Data(contentsOf: outside)) == Data("untouched".utf8) && besideLink.lastPathComponent != "link.pdf")
+    let escape = fixture.appendingPathComponent("escape.txt")
+    let sentinel = Data("untouched".utf8)
+    try sentinel.write(to: escape)
     let hostileSaved = try F.save(Data("x".utf8), named: "../../escape.txt", in: directory)
     expect("ATT save of a path-traversal name lands inside the directory",
            hostileSaved.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
-               && !FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().appendingPathComponent("escape.txt").path))
+               && !FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().appendingPathComponent("escape.txt").path)
+               && (try? Data(contentsOf: escape)) == sentinel)
     for (label, name) in longNames {
         let safe = F.sanitize(name)
         var longSaved: URL?
