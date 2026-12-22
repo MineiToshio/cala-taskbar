@@ -88,6 +88,13 @@ final class MusicYouTubeClient: YTMClient {
 
     func tracks(playlistID: String, cursor: YTMCursor?) async throws -> YTMPage<YTMPlaylistItem> {
         let id = YTMParser.playlistID(playlistID)
+        let result = try await readTracks(id: id, cursor: cursor)
+        if cursor == nil { tracksByPlaylist.removeAll() }
+        for item in result.items { tracksByPlaylist[id, default: [:]][item.sourceIndex] = item }
+        return result
+    }
+
+    private func readTracks(id: String, cursor: YTMCursor?) async throws -> YTMPage<YTMPlaylistItem> {
         let context = try await contextFor(.browse)
         let scope = context.scope
         let target = YTMCollection.playlist(id)
@@ -102,7 +109,7 @@ final class MusicYouTubeClient: YTMClient {
                 for key in ["params", "videoId", "index"] { payload[key] = watch[key] }
             }
         }
-        let result = try await request(endpoint, payload, context: context, cursor: cursor,
+        return try await request(endpoint, payload, context: context, cursor: cursor,
                                        collection: target, account: account) { root in
             let rows = try usesPreview ? Self.previewRows(root) : YTMParser.tracks(root)
             let offset = cursor?.offset ?? 0
@@ -118,8 +125,6 @@ final class MusicYouTubeClient: YTMClient {
             }
             return Self.page(tracks, rows: rows, cursor: cursor, collection: target, scope: scope)
         }
-        for item in result.items { tracksByPlaylist[id, default: [:]][item.sourceIndex] = item }
-        return result
     }
 
     func search(_ query: String, kind: YTMSearchKind?, cursor: YTMCursor?) async throws -> YTMSearchResults {
@@ -151,6 +156,7 @@ final class MusicYouTubeClient: YTMClient {
             }
             return result
         }
+        if cursor == nil { trackEndpoints.removeAll() }
         for track in result.songs?.items ?? [] {
             if let id = track.videoID, let endpoint = track.endpoint { trackEndpoints[id] = endpoint }
         }
@@ -481,8 +487,14 @@ final class MusicYouTubeClient: YTMClient {
             case .playlist(let id, let index):
                 try await startPlaylist(YTMParser.playlistID(id), index: index, in: context)
             case .album(let id, let index):
-                if tracksByPlaylist[id]?[index ?? 0] == nil { _ = try await tracks(playlistID: id, cursor: nil) }
-                let item = tracksByPlaylist[id]?[index ?? 0]
+                let sourceIndex = index ?? 0
+                let item: YTMPlaylistItem?
+                if let cached = tracksByPlaylist[id]?[sourceIndex] {
+                    item = cached
+                } else {
+                    let page = try await readTracks(id: YTMParser.playlistID(id), cursor: nil)
+                    item = page.items.first { $0.sourceIndex == sourceIndex }
+                }
                 guard let item, item.track.isPlayable else { throw YTMError.unavailable }
                 let watch = decode(item.track.endpoint)?["watchEndpoint"]
                 let playlistID = watch?["playlistId"].string ?? albumPlaylists[id]
