@@ -120,9 +120,8 @@ final class FakeIMAPWorld: @unchecked Sendable {
     var constrained = true
     var rules: [Rule] = []
     private(set) var entries: [Entry] = []
-    private(set) var connectionsStore: [FakeIMAPConnection] = []
-    var connections: [FakeIMAPConnection] { locked { connectionsStore } }
-    private var held: [(connection: FakeIMAPConnection, tag: String, command: String, entry: Int)] = []
+    private var connections: [FakeIMAPConnection.State] = []
+    private var held: [(connection: FakeIMAPConnection.State, tag: String, command: String, entry: Int)] = []
 
     init(uids: [(UInt32, Bool)] = []) {
         messages = uids.map { Message(uid: $0.0, unread: $0.1, raw: Self.simpleRaw($0.0), structure: Self.simpleStructure($0.0)) }
@@ -140,21 +139,22 @@ final class FakeIMAPWorld: @unchecked Sendable {
     func connect() -> FakeIMAPConnection {
         lastWorld = self
         return locked {
-            let connection = FakeIMAPConnection(world: self, number: connectionsStore.count + 1)
-            connectionsStore.append(connection)
-            return connection
+            let state = FakeIMAPConnection.State(number: connections.count + 1)
+            connections.append(state)
+            return FakeIMAPConnection(world: self, state: state)
         }
     }
 
     func add(_ rule: Rule) { locked { rules.append(rule) } }
     func on(_ prefix: String, _ action: Action, times: Int = 1) { add(Rule(prefix: prefix, action: action, times: times)) }
-    var connectionCount: Int { locked { connectionsStore.count } }
+    var connectionCount: Int { locked { connections.count } }
+    var latestConnectionClosed: Bool { locked { connections.last?.closed == true } }
     var log: [Entry] { locked { entries } }
     var commands: [String] { log.map(\.command) }
     func count(_ prefix: String) -> Int { log.filter { $0.command.hasPrefix(prefix) }.count }
     var heldCount: Int { locked { held.count } }
     /// The newest connection is open and parked in IDLE (nothing on the wire).
-    var isIdle: Bool { locked { connectionsStore.last.map { $0.idleTag != nil && !$0.closed && held.isEmpty } ?? false } }
+    var isIdle: Bool { locked { connections.last.map { $0.idleTag != nil && !$0.closed && held.isEmpty } ?? false } }
     var serverUnread: Int { locked { messages.filter(\.unread).count } }
     func mutate(_ body: (FakeIMAPWorld) -> Void) { locked { body(self) } }
 
@@ -169,7 +169,7 @@ final class FakeIMAPWorld: @unchecked Sendable {
     }
 
     // Called by connections, lock held by caller of `receive` paths.
-    fileprivate func handle(_ connection: FakeIMAPConnection, _ text: String) {
+    fileprivate func handle(_ connection: FakeIMAPConnection.State, _ text: String) {
         locked {
             guard !connection.closed else { return }
             let line = text.utf8.count >= 2 && text.utf8.suffix(2).elementsEqual([13, 10])
@@ -189,19 +189,21 @@ final class FakeIMAPWorld: @unchecked Sendable {
             entries.append(Entry(connection: connection.number, command: command, status: "-"))
             let entry = entries.count - 1
             if let index = rules.firstIndex(where: { command.hasPrefix($0.prefix) && $0.times > 0 }) {
+                let action = rules[index].action
                 rules[index].times -= 1
-                if case .hold = rules[index].action {
+                if rules[index].times == 0 { rules.remove(at: index) }
+                if case .hold = action {
                     held.append((connection, tag, command, entry))
                     return
                 }
-                perform(rules[index].action, connection: connection, tag: tag, command: command, entry: entry)
+                perform(action, connection: connection, tag: tag, command: command, entry: entry)
                 return
             }
             perform(nil, connection: connection, tag: tag, command: command, entry: entry)
         }
     }
 
-    private func perform(_ action: Action?, connection: FakeIMAPConnection, tag: String, command: String, entry: Int) {
+    private func perform(_ action: Action?, connection: FakeIMAPConnection.State, tag: String, command: String, entry: Int) {
         func status(of reply: Data) -> String {
             let text = String(decoding: reply, as: UTF8.self)
             return text.components(separatedBy: "\r\n").last(where: { $0.hasPrefix(tag + " ") })?
@@ -323,7 +325,7 @@ final class FakeIMAPWorld: @unchecked Sendable {
         return lines
     }
 
-    private func normal(_ connection: FakeIMAPConnection, tag: String, command: String) -> Data {
+    private func normal(_ connection: FakeIMAPConnection.State, tag: String, command: String) -> Data {
         let upper = command.uppercased()
         func ok(_ untagged: String = "") -> Data { Data((untagged + "\(tag) OK done\r\n").utf8) }
         if command == "DONE" { return ok() }
@@ -379,30 +381,36 @@ final class FakeIMAPWorld: @unchecked Sendable {
 }
 
 final class FakeIMAPConnection: MailIMAPTransport, @unchecked Sendable {
-    let world: FakeIMAPWorld
-    let number: Int
-    fileprivate var input = MailIMAPFramerBox()
-    fileprivate var closed = false
-    fileprivate var interrupted = false
-    fileprivate var idleTag: String?
-    fileprivate var forceTimeout = false
+    fileprivate final class State {
+        let number: Int
+        var input = MailIMAPFramerBox()
+        var closed = false
+        var interrupted = false
+        var idleTag: String?
+        var forceTimeout = false
 
-    init(world: FakeIMAPWorld, number: Int) { self.world = world; self.number = number }
+        init(number: Int) { self.number = number }
+    }
 
-    func start() { world.locked { input.append(Data("* OK ready\r\n".utf8)) } }
-    func close() { world.locked { closed = true } }
-    func interrupt() { world.locked { interrupted = true } }
-    func send(_ text: String) { world.handle(self, text) }
+    private let world: FakeIMAPWorld
+    private let state: State
+
+    fileprivate init(world: FakeIMAPWorld, state: State) { self.world = world; self.state = state }
+
+    func start() { world.locked { state.input.append(Data("* OK ready\r\n".utf8)) } }
+    func close() { world.locked { state.closed = true } }
+    func interrupt() { world.locked { state.interrupted = true } }
+    func send(_ text: String) { world.handle(state, text) }
     var isConstrainedPath: Bool { world.locked { world.constrained } }
-    var isClosed: Bool { world.locked { closed } }
+    var isClosed: Bool { world.locked { state.closed } }
 
     func receive(until deadline: DispatchTime, interruptible: Bool) async throws -> MailIMAPResponse? {
         while true {
             let step: Result<MailIMAPResponse?, Error>? = world.locked {
-                if let frame = input.next() { return .success(frame) }
-                if closed { return .failure(MailIMAPError.disconnected) }
-                if interruptible && interrupted { interrupted = false; return .success(nil) }
-                if forceTimeout && !interruptible { forceTimeout = false; return .success(nil) }
+                if let frame = state.input.next() { return .success(frame) }
+                if state.closed { return .failure(MailIMAPError.disconnected) }
+                if interruptible && state.interrupted { state.interrupted = false; return .success(nil) }
+                if state.forceTimeout && !interruptible { state.forceTimeout = false; return .success(nil) }
                 if DispatchTime.now() >= deadline { return .success(nil) }
                 return nil
             }
@@ -1664,13 +1672,25 @@ func checkReviewFindings() async throws {
     do {
         let world = FakeIMAPWorld(uids: base)
         world.mutate { $0.constrained = false }
-        world.on("UID FETCH 1:3 (UID RFC822.SIZE BODYSTRUCTURE)", .timeOut, times: 99)
+        let prefetch = "UID FETCH 1:3 (UID RFC822.SIZE BODYSTRUCTURE)"
+        world.on(prefetch, .timeOut, times: 99)
         let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-cache-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: cacheDirectory) }
         let h = try MailHarness(world: world, cache: MailBodyCache(directory: cacheDirectory))
         defer { h.finish() }
         h.service.start()
-        _ = await waitFor { world.count("UID FETCH 1:3 (UID RFC822.SIZE BODYSTRUCTURE)") >= 1 }
+        let injected = await waitFor { world.log.contains { $0.command == prefetch && $0.status == "timeout" } }
+        expect("I3 prefetch timeout: the server injects the timeout", injected)
+        if injected {
+            let resumed = await waitFor {
+                let entries = world.log
+                guard let timeout = entries.firstIndex(where: { $0.command == prefetch && $0.status == "timeout" }) else { return false }
+                return world.isIdle && entries.dropFirst(timeout + 1).contains {
+                    $0.connection == entries[timeout].connection && $0.command == "IDLE"
+                }
+            }
+            expect("I3 prefetch timeout: the same connection returns to IDLE after the timeout", resumed)
+        }
         _ = await waitFor(3.5) { false }   // long enough for a quick reconnect and a 2 s backoff retry
         expect("I3 prefetch timeout: the list stays and no notice is shown", h.service.messages.count == 3 && h.service.notices.isEmpty)
         expect("I3 a timed-out prefetch keeps the connection (no reconnect)", world.connectionCount == 1)
@@ -1687,7 +1707,7 @@ func checkReviewFindings() async throws {
         world.on("LOGIN", .drop, times: 999)
         world.on("DONE", .drop)
         h.service.refresh()
-        _ = await waitFor { world.connectionCount >= 2 && world.connections.last?.isClosed == true }
+        _ = await waitFor { world.connectionCount >= 2 && world.latestConnectionClosed }
         h.service.trash(target)
         expect("I4 offline delete still hides the row at once", !h.shows(2))
         let reverted = await waitFor(10) { h.service.notices.count == 1 && h.service.messages == before }

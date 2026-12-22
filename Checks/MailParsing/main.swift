@@ -1263,7 +1263,7 @@ private func checkMailCredentialOrder() async throws {
             if remove { await service.removeAccount(id) }
             else { try await service.addAccount(email: id, label: "Last", appPassword: second) }
         }
-        try await waitUntil { started && (remove || (world.connectionCount == 3 && world.connections.last?.isClosed == true)) }
+        try await waitUntil { started && (remove || (world.connectionCount == 3 && world.latestConnectionClosed)) }
         var atQuit: [MailAccount]?
         let waiting = service.deferQuitIfSaving { atQuit = service.accounts }
         expect("Quit waits for the credential write", waiting && atQuit == nil)
@@ -1376,18 +1376,81 @@ final class FakeKeychain: @unchecked Sendable {
     var reads: [String: Int] = [:]
     var failRead: [String: MailFailure] = [:]
     var failWrite: [String: MailFailure] = [:]
-    var onGet: ((String) -> Void)?
+    private let lock = NSLock()
     init(_ items: [String: String] = [:]) { self.items = items }
     func get(_ account: String) throws -> String? {
-        onGet?(account)
+        lock.lock()
+        defer { lock.unlock() }
         reads[account, default: 0] += 1
         if let failure = failRead[account] { throw failure }
         return items[account]
     }
     func set(_ password: String?, _ account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         if let failure = failWrite[account] { throw failure }
         items[account] = password
     }
+}
+
+private final class MigrationDefaults: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private var afterRead: (() -> Void)?
+
+    func observeNextRead(_ action: @escaping () -> Void) {
+        lock.withLock { afterRead = action }
+    }
+
+    override func string(forKey defaultName: String) -> String? {
+        let value = super.string(forKey: defaultName)
+        let action = lock.withLock {
+            defer { afterRead = nil }
+            return afterRead
+        }
+        action?()
+        return value
+    }
+}
+
+private func checkMigrationLockWait() {
+    let waiting = "waiting@example.test"
+    let own = MailCredentialStore.ownAccount(waiting)
+    let suite = "cala-mail-migration-wait-\(UUID().uuidString)"
+    guard let defaults = MigrationDefaults(suiteName: suite) else { expect("Migration race defaults", false); return }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let gate = MailKeychainGate(identity: "helper-A", defaults: defaults)
+    let keychain = FakeKeychain([waiting: "OLD-A"])
+    let store = MailCredentialStore(get: keychain.get, set: keychain.set, gate: gate)
+    let capturedFlag = DispatchSemaphore(value: 0), resumeRead = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    defaults.observeNextRead {
+        capturedFlag.signal()
+        _ = resumeRead.wait(timeout: .now() + 5)
+    }
+
+    nonisolated(unsafe) var waitingResult: String?
+    let reachedBranchInputs: Bool = {
+        store.generations.migration.lock()   // Another account holds the lock.
+        defer {
+            store.generations.migration.unlock()
+            resumeRead.signal()
+        }
+        Thread.detachNewThread {
+            waitingResult = try? store.read(waiting)
+            finished.signal()
+        }
+        // The reader has captured both the missing own item and the unmigrated flag.
+        guard capturedFlag.wait(timeout: .now() + 2) == .success else { return false }
+        try? store.write("NEW-A", waiting)
+        return true
+    }()
+    let completed = finished.wait(timeout: .now() + 2) == .success
+    expect("Migration race: reader captures the migration flag", reachedBranchInputs)
+    expect("Migration race: reader finishes after the migration lock is released", completed)
+    guard reachedBranchInputs && completed else { return }
+    expect("Migration race: a password saved while another account holds the migration lock wins; the old item is not read",
+           waitingResult == "NEW-A" && keychain.items[own] == "NEW-A" && keychain.reads[waiting] == nil
+           && gate.isMigrated(waiting))
 }
 
 private func checkCredentialMigration() {
@@ -1517,27 +1580,7 @@ private func checkCredentialMigration() {
     expect("Migration race: an account removed during the old-item read is not recreated or marked moved",
            keychain.items[Store.ownAccount(removed)] == nil && !gate.isMigrated(removed))
 
-    // Race: account A waits for the migration lock (another account's macOS window is open) and Settings saves A's
-    // new password meanwhile. A must not read its old item and must not overwrite the new password.
-    let waiting = "waiting@example.test"
-    keychain.items[waiting] = "OLD-A"
-    let reachedOwnItem = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
-    keychain.onGet = { account in if account == Store.ownAccount(waiting) { reachedOwnItem.signal() } }
-    store.generations.migration.lock()           // "account B's dialog is open"
-    nonisolated(unsafe) var waitingResult: String?
-    Thread.detachNewThread {
-        waitingResult = try? store.read(waiting)
-        finished.signal()
-    }
-    reachedOwnItem.wait()
-    keychain.onGet = nil
-    Thread.sleep(forTimeInterval: 0.05)          // A is now blocked on the migration lock
-    try? store.write("NEW-A", waiting)           // Settings saves while A waits
-    store.generations.migration.unlock()         // B's dialog closes
-    finished.wait()
-    expect("Migration race: a password saved while the account waited for another migration wins; the old item is not read",
-           waitingResult == "NEW-A" && keychain.items[Store.ownAccount(waiting)] == "NEW-A" && keychain.reads[waiting] == nil
-           && gate.isMigrated(waiting))
+    checkMigrationLockWait()
 
     let fresh = "new@example.test"
     try? store.write("brand-new", fresh)

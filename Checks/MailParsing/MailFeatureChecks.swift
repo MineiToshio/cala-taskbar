@@ -169,8 +169,9 @@ func checkAttachmentFiles() throws {
            F.sanitize(String(repeating: "a", count: 400) + ".pdf").hasSuffix(".pdf")
                && F.sanitize(String(repeating: "é", count: 300) + ".pdf").hasSuffix(".pdf"))
 
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-att-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: directory) }
+    let fixture = FileManager.default.temporaryDirectory.appendingPathComponent("cala-att-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: fixture) }
+    let directory = fixture.appendingPathComponent("nested/downloads")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     try Data("first".utf8).write(to: directory.appendingPathComponent("a.pdf"))
     try Data("second".utf8).write(to: directory.appendingPathComponent("a 2.pdf"))
@@ -200,10 +201,14 @@ func checkAttachmentFiles() throws {
     let besideLink = try F.save(Data("new".utf8), named: "link.pdf", in: directory)
     expect("ATT save does not write through a symlink that has the chosen name",
            (try? Data(contentsOf: outside)) == Data("untouched".utf8) && besideLink.lastPathComponent != "link.pdf")
+    let escape = fixture.appendingPathComponent("escape.txt")
+    let sentinel = Data("untouched".utf8)
+    try sentinel.write(to: escape)
     let hostileSaved = try F.save(Data("x".utf8), named: "../../escape.txt", in: directory)
     expect("ATT save of a path-traversal name lands inside the directory",
            hostileSaved.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
-               && !FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().appendingPathComponent("escape.txt").path))
+               && !FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().appendingPathComponent("escape.txt").path)
+               && (try? Data(contentsOf: escape)) == sentinel)
     for (label, name) in longNames {
         let safe = F.sanitize(name)
         var longSaved: URL?
@@ -216,13 +221,24 @@ func checkAttachmentFiles() throws {
 // MARK: (1) Attachments over the wire (.fast)
 
 func checkAttachmentWire() async throws {
+    weak var releasedWorld: FakeIMAPWorld?
+    do {
+        let world = FakeIMAPWorld(uids: [(1, false)])
+        releasedWorld = world
+        try await checkAttachmentWire(in: world)
+    }
+    _ = FakeIMAPWorld().connect()   // Replace the world retained for transcript diagnostics.
+    expect("ATT wire: a finished fixture releases its world", releasedWorld == nil)
+}
+
+private func checkAttachmentWire(in world: FakeIMAPWorld) async throws {
     let account = "unit@gmail.com"
-    let world = FakeIMAPWorld(uids: [(1, false)])
     world.mutate {
         $0.messages.append(.init(uid: 9, unread: true, raw: fixtureAttachments, structure: fixtureAttachmentsStructure))
         $0.messages.append(.init(uid: 10, unread: true, raw: fixtureMixed, structure: fixtureMixedStructure))
     }
     let imap = MailIMAP(socket: world.connect(), provider: .gmail, tuning: .fast)
+    defer { imap.close() }
     try await imap.open(email: account, password: "pw")
     let inbox = try await imap.synchronize(accountID: account)
     guard let row = inbox.messages.first(where: { $0.uid == 9 }), let mixedRow = inbox.messages.first(where: { $0.uid == 10 }) else {
@@ -279,6 +295,7 @@ func checkAttachmentWire() async throws {
     do { _ = try await imap.attachmentData(of: row, part: declared) } catch { hugeError = error }
     expect("ATT wire: a literal larger than the download limit is refused",
            { if case MailIMAPError.messageTooLarge? = hugeError { return true }; return false }())
+    expect("ATT wire: the oversized reply rule is discarded after use", world.locked { world.rules.isEmpty })
     start = world.log.count
     let tooBig = MailAttachment(section: "2", filename: "x", mime: "application/zip", size: 80 * 1024 * 1024, encoding: "base64")
     var tooBigError: Error?
@@ -778,20 +795,21 @@ func checkGFindings() async throws {
         defer { h.finish() }
         guard await h.start(rows: 25) else { expect("G-4 harness", false); return }
         var pages = 0
-        while h.service.messages.count < 25 + MailService.olderLimit && pages < 25 && h.service.canLoadOlder(accountID: nil) {
+        while h.service.messages.count < 525 && pages < 25 && h.service.canLoadOlder(accountID: nil) {
             let count = h.service.messages.count
             h.service.loadOlder(accountID: nil)
             _ = await h.settle { h.service.messages.count > count && h.service.olderLoading.isEmpty }
             pages += 1
         }
-        expect("G-4 older pages fill up to the 500-row cap", h.service.messages.count == 25 + MailService.olderLimit)
+        expect("G-4 older pages fill up to the 500-row cap", h.service.messages.count == 525)
+        expect("G-4 the account reports that it reached the cap", h.service.olderCapped == [MailHarness.account])
         let sent = world.log.count
         h.service.loadOlder(accountID: nil)
         _ = await waitFor(0.5) { false }
         _ = await h.settle()
         expect("G-4 at the 500-row cap, load older sends no further fetch and reports exhausted",
                !world.commands[sent...].contains { $0.hasPrefix("UID FETCH") || $0.hasPrefix("UID SEARCH UID") }
-                   && !h.service.canLoadOlder(accountID: nil) && h.service.messages.count == 25 + MailService.olderLimit)
+                   && !h.service.canLoadOlder(accountID: nil) && h.service.messages.count == 525)
     }
 
     // G-5: chunked downloads (parts over MailIMAP.attachmentChunk).
@@ -967,7 +985,7 @@ func checkMailServiceAttachmentLists() async throws {
             h.service.panelClosed()
         }
         world.release()
-        let settled = removing ? world.connections.last?.isClosed == true : await h.settle()
+        let settled = removing ? world.latestConnectionClosed : await h.settle()
         expect("MailService drops an attachment list answered after \(removing ? "removal" : "panel close")",
                held && settled && h.service.attachmentLists.isEmpty)
     }
