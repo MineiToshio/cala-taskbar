@@ -275,19 +275,20 @@ enum Uninstaller {
         }
         let fm = FileManager.default
         // 1. Give back what Cala changed in the system.
-        if store.config.hideNativeDock { DockControl.setHidden(false, store) }
-        if store.config.hideMenuBar {
-            if !ModuleRegistry.shared.isRunning(.bar) { MenuBarControl.onBarStop(store) }
-            MenuBarControl.setHidden(false, store)
-        }
+        let dockRestored = DockControl.restoreForUninstall(store)
+        MenuBarControl.setHidden(false, store)
+        if !ModuleRegistry.shared.isRunning(.bar) { MenuBarControl.onBarStop(store) }
         MenuBarIcons.restoreForTrayStop(store)
         // 2. Stop starting at login and stop the crash watchdog.
-        LoginItem.set(false)
+        let loginRemoved = LoginItem.set(false)
         LoginItem.removeLegacyAgents()
         Watchdog.cleanExit()
         store.config.relaunchOnCrash = false
         Watchdog.sync(store)
         // 3. Settings, logs, caches and preferences.
+        let menuBarRestored = !store.config.menuBarBackupSaved && store.config.menuBarIconBackupV2.isEmpty
+        let removeSupport = dockRestored && loginRemoved && menuBarRestored
+        if !removeSupport { log("uninstall: system cleanup incomplete, keeping Application Support") }
         store.disableSaving()
         let app = AppLocation.bundleURL
         let support = AppPaths.supportDirectory
@@ -304,7 +305,7 @@ enum Uninstaller {
         // helper once Cala has quit, because the log and the watchdog live there.
         do { try fm.trashItem(at: app, resultingItemURL: nil) } catch { log("uninstall: could not trash the app: \(error)") }
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].standardizedFileURL.path
-        let folders = [support, legacy].map(\.standardizedFileURL.path).filter {
+        let folders = (removeSupport ? [support, legacy] : []).map(\.standardizedFileURL.path).filter {
             // Only Cala's own folders, never anything else.
             ($0 == base + "/Cala" || $0 == base + "/MacTaskbar")
         }
