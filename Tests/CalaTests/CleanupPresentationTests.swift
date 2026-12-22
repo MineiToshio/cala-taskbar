@@ -173,6 +173,8 @@ final class CleanupPresentationTests: XCTestCase {
         try inSpanish {
             let (_, confirmation) = try fixture()
             XCTAssertEqual(confirmation.title, "¿Liberar ≈ 9,14 GB?")
+            let pending = CleanupConfirmation(offers: [], worktrees: [], total: .init(freed: 300_000_000, isProvisional: true))
+            XCTAssertEqual(pending.title, "¿Liberar espacio?")
             XCTAssertEqual(confirmation.deletionNotice, "Se borrarán 5 elementos para siempre.")
             XCTAssertEqual(confirmation.lossNotice, "3 tienen archivos sin copia que se perderán.")
             XCTAssertEqual(confirmation.processQuitNotice, "Cala cerrará: git (se puede perder lo no guardado).")

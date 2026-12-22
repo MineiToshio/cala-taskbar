@@ -1007,7 +1007,7 @@ struct CleanupConfirmation: Identifiable {
     }
 
     var title: String {
-        guard let size = total.displaySize else { return tx("Free up space?", "¿Liberar espacio?") }
+        guard !total.isProvisional, let size = total.displaySize else { return tx("Free up space?", "¿Liberar espacio?") }
         return tx("Free up \(size)?", "¿Liberar \(size)?")
     }
 
