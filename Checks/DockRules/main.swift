@@ -225,12 +225,10 @@ let emptyTile = BadgeTile(name: "WhatsApp", path: whatsappPath, label: "")
 check(badgeLabels([whatsappTile, secondTile, emptyTile], apps: [whatsapp(12)]) == [whatsappID: "2"],
       "duplicate paths use the last nonempty label in Dock order")
 
-check(!AppQuit.isAllowed(bundleID: "com.apple.finder", isRegular: true), "Finder is never quit")
-check(!AppQuit.isAllowed(bundleID: "com.apple.Finder", isRegular: true), "Finder is matched in any case")
-check(!AppQuit.isAllowed(bundleID: "com.apple.dock", isRegular: true), "the Dock is never quit")
-check(!AppQuit.isAllowed(bundleID: "com.example.agent", isRegular: false), "an app without a Dock icon is not quit")
-check(AppQuit.isAllowed(bundleID: "com.apple.Safari", isRegular: true) && AppQuit.isAllowed(bundleID: nil, isRegular: true),
-      "other apps can be quit")
+check(!AppQuit.isAllowed(bundleID: "com.apple.finder"), "Finder is never quit")
+check(!AppQuit.isAllowed(bundleID: "com.apple.Finder"), "Finder is matched in any case")
+check(!AppQuit.isAllowed(bundleID: "com.apple.dock"), "the Dock is never quit")
+check(AppQuit.isAllowed(bundleID: "com.apple.Safari") && AppQuit.isAllowed(bundleID: nil), "other apps can be quit")
 
 var budget = WindowReadBudget()
 budget.record(timedOut: true)
