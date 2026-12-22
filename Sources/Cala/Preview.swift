@@ -302,7 +302,7 @@ final class PreviewController {
             while !Task.isCancelled, self.captureGeneration == generation, !live.isEmpty {
                 await ThumbCache.shared.capture(live, width: width, shouldCapture: canCapture)
                 guard !Task.isCancelled, self.captureGeneration == generation else { return }
-                self.pm.images = ThumbCache.shared.images
+                self.pm.images = ThumbCache.shared.cached(ids: self.pm.windows.map(\.id))
                 width = 640
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
             }
@@ -329,5 +329,6 @@ final class PreviewController {
         hidePeek()
         shownID = nil
         panel?.orderOut(nil)
+        pm.images = [:]
     }
 }

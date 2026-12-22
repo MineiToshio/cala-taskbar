@@ -524,45 +524,72 @@ final class ThumbCache {
         var stamps: [CGWindowID: Date] = [:]
         var access: [CGWindowID: UInt64] = [:]
         var clock: UInt64 = 0
+        var lastScan = -Double.infinity
+        var scanning = false
 
         func touch(_ id: CGWindowID) {
             clock &+= 1
             access[id] = clock
         }
 
-        func prune() {
-            if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
-                let live = Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
-                for id in Array(images.keys) where !live.contains(id) { remove(id) }
-            }
+        func enforceCapacity() {
             while images.count > 100, let oldest = access.min(by: { $0.value < $1.value })?.key { remove(oldest) }
         }
 
-        private func remove(_ id: CGWindowID) {
+        func remove(_ id: CGWindowID) {
             images[id] = nil; stamps[id] = nil; access[id] = nil
         }
     }
 
-    @MainActor private static let state = State()
+    @MainActor private lazy var state = State()
+    private let liveIDs: () -> Set<CGWindowID>?
+
+    init(liveIDs: @escaping () -> Set<CGWindowID>? = {
+        let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]]
+        return list.map { Set($0.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }) }
+    }) {
+        self.liveIDs = liveIDs
+    }
 
     // Keep synchronous snapshot reads source-compatible for AppKit callers, including AX callbacks.
     private func onMain<T>(_ body: @MainActor (State) -> T) -> T {
-        if Thread.isMainThread { return MainActor.assumeIsolated { body(Self.state) } }
-        return DispatchQueue.main.sync { MainActor.assumeIsolated { body(Self.state) } }
+        if Thread.isMainThread { return MainActor.assumeIsolated { body(state) } }
+        return DispatchQueue.main.sync { MainActor.assumeIsolated { body(state) } }
     }
 
-    var images: [CGWindowID: NSImage] { onMain { $0.prune(); return $0.images } }
-    var stamps: [CGWindowID: Date] { onMain { $0.prune(); return $0.stamps } }
+    var stamps: [CGWindowID: Date] { onMain { $0.stamps } }
+
+    func store(_ image: NSImage, id: CGWindowID) {
+        onMain { state in
+            state.images[id] = image
+            state.stamps[id] = Date()
+            state.touch(id)
+            state.enforceCapacity()
+        }
+    }
+
+    @MainActor func prune(now: TimeInterval = ProcessInfo.processInfo.systemUptime) async {
+        guard !state.scanning, !state.images.isEmpty, now - state.lastScan >= 3 else { return }
+        state.lastScan = now
+        state.scanning = true
+        let snapshot = state.access
+        let live = await Task.detached(priority: .utility) { [liveIDs] in liveIDs() }.value
+        state.scanning = false
+        if let live {
+            for (id, access) in snapshot where !live.contains(id) && state.access[id] == access {
+                state.remove(id)
+            }
+        }
+    }
 
     func capture(ids: [CGWindowID]) async -> [CGWindowID: NSImage] {
         let windows = await scWindows(ids: ids)
         await capture(windows)
-        return images
+        return cached(ids: ids)
     }
 
     func cached(_ id: CGWindowID) -> NSImage? {
         onMain { state in
-            state.prune()
             guard let image = state.images[id] else { return nil }
             state.touch(id)
             return image
@@ -603,15 +630,11 @@ final class ThumbCache {
                 guard !Task.isCancelled else { break }
                 await MainActor.run {
                     guard !Task.isCancelled, shouldCapture(w.windowID) else { return }
-                    let state = Self.state
-                    state.images[w.windowID] = NSImage(cgImage: img, size: .zero)
-                    state.stamps[w.windowID] = Date()
-                    state.touch(w.windowID)
-                    state.prune()
+                    store(NSImage(cgImage: img, size: .zero), id: w.windowID)
                 }
             }
         }
-        onMain { $0.prune() }
+        if !Task.isCancelled { await prune() }
     }
 }
 

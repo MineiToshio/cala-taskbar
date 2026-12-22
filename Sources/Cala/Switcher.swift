@@ -370,7 +370,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
                 self.sm.windows = list
                 self.sm.selected = list.count > 1 ? (backwards ? list.count - 1 : 1) : 0
                 self.move(self.pendingMove)
-                self.sm.images = list.reduce(into: [:]) { if let i = ThumbCache.shared.cached($1.id) { $0[$1.id] = i } }
+                self.sm.images = ThumbCache.shared.cached(ids: list.map(\.id))
                 self.sm.appNames = Dictionary(list.map { $0.pid }.reduce(into: Set<pid_t>()) { $0.insert($1) }.compactMap { pid in
                     NSRunningApplication(processIdentifier: pid)?.localizedName.map { (pid, $0) } }, uniquingKeysWith: { a, _ in a })
                 self.sm.icons = Dictionary(list.map { $0.pid }.reduce(into: Set<pid_t>()) { $0.insert($1) }.compactMap { pid in
@@ -401,6 +401,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         finishSelection()
         active = false
         panel?.orderOut(nil)
+        sm.images = [:]
         log("switcher: pick #\(sm.selected)")
         if sm.windows.indices.contains(sm.selected) { WindowService.raise(sm.windows[sm.selected]) }
     }
@@ -494,6 +495,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         captureTask?.cancel()
         captureTask = nil
         panel?.orderOut(nil)
+        sm.images = [:]
     }
 
     private func show() {
