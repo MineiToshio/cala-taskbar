@@ -497,14 +497,27 @@ expect("A deleted or forbidden Vercel project leaves authorized project results 
        && authorizedDeployments?.compactMap(\.deploymentID) == ["dpl_refresh"]
        && authorizedDeployments?.first?.state == .failed)
 
-let checkFailure = ProjectFailure(kind: .ci, id: "fixture", label: "fixture")
-var checkBaseline: [ProjectFailure]?
-var checkAlerts: [Int] = []
-for (current, incomplete) in [([checkFailure], false), ([], true), ([checkFailure], false),
-                              ([], false), ([checkFailure], false)] {
-    checkAlerts.append(ProjectsCore.newlyFailed(previous: checkBaseline, current: current).count)
-    checkBaseline = ProjectsCore.githubFailureBaseline(previous: checkBaseline, current: current, incomplete: incomplete)
+let checkFailure = ProjectFailure(kind: .ci, id: "fixture/cala", label: "fixture")
+func checkRead(_ checks: ProjectCheck, incomplete: Bool) -> ProjectsGitHub {
+    ProjectsGitHub(login: "fixture", reviews: [], own: [],
+                   repositories: [ProjectRepository(name: "cala", nameWithOwner: "fixture/cala",
+                                                    url: URL(string: "https://github.com/fixture/cala")!,
+                                                    pushedAt: Date(), branch: "main", checks: checks)],
+                   checkDetailsIncomplete: incomplete)
 }
+func alertCounts(_ reads: [([ProjectFailure], ProjectsGitHub)]) -> [Int] {
+    var baseline: [ProjectFailure]?
+    return reads.map { current, github in
+        defer { baseline = ProjectsCore.githubFailureBaseline(previous: baseline, current: current, github: github) }
+        return ProjectsCore.newlyFailed(previous: baseline, current: current).count
+    }
+}
+let checkAlerts = alertCounts([([checkFailure], checkRead(.failure, incomplete: false)), ([], checkRead(.failure, incomplete: true)),
+                               ([checkFailure], checkRead(.failure, incomplete: false)), ([], checkRead(.success, incomplete: false)),
+                               ([checkFailure], checkRead(.failure, incomplete: false))])
+expect("GitHub: a repository that recovers during an incomplete read can alert again",
+       alertCounts([([checkFailure], checkRead(.failure, incomplete: false)), ([], checkRead(.success, incomplete: true)),
+                    ([checkFailure], checkRead(.failure, incomplete: true))]) == [0, 0, 1])
 expect("GitHub: an incomplete read preserves the failure alert baseline", checkAlerts == [0, 0, 0, 0, 1])
 
 let throttledProjects = Set((0..<10).map { String(format: "prj_%02d", $0) })

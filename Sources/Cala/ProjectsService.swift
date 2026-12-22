@@ -533,7 +533,7 @@ final class ProjectsService: ObservableObject {
                 githubAlertPending = false
                 alerts += ProjectsCore.newlyFailed(previous: githubFailures, current: built.githubFailures)
                 githubFailures = ProjectsCore.githubFailureBaseline(previous: githubFailures, current: built.githubFailures,
-                                                                    incomplete: github?.checkDetailsIncomplete == true)
+                                                                    github: github)
             }
             notify(alerts)
             if let next = built.nextUpdate {

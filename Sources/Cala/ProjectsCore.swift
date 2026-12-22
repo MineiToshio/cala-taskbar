@@ -1757,11 +1757,17 @@ enum ProjectsCore {
         return current.filter { seen.insert($0.notificationID).inserted }
     }
 
+    /// An incomplete read keeps only failures GitHub still reports: a recovered one can alert again.
     static func githubFailureBaseline(previous: [ProjectFailure]?, current: [ProjectFailure],
-                                      incomplete: Bool) -> [ProjectFailure] {
-        guard incomplete, let previous else { return current }
+                                      github: ProjectsGitHub?) -> [ProjectFailure] {
+        guard let github, github.checkDetailsIncomplete, let previous else { return current }
+        let repositories = Set(github.repositories.filter { $0.checks == .failure }.map(\.id))
+        let pullRequests = Set(github.own.filter { $0.checks == .failure }.map(\.id))
         var seen = Set(current.map(\.notificationID))
-        return current + previous.filter { seen.insert($0.notificationID).inserted }
+        return current + previous.filter { failure in
+            (failure.kind == .ci ? repositories : pullRequests).contains(failure.id)
+                && seen.insert(failure.notificationID).inserted
+        }
     }
 
     static func trayTitle(_ count: Int, partial: Bool = false) -> (english: String, spanish: String) {
