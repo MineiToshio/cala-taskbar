@@ -145,6 +145,16 @@ final class AgentHistorySourceTests: XCTestCase {
         }
     }
 
+    func testRecentClaudeMessageBeforeOlderRecordsKeepsConversation() throws {
+        let old = try write(transcript(uuid()), message(45), mtimeDays: 0.05)
+        for size in [0, 650_000] {
+            try write(transcript(uuid()), message(0.1) + message(45, extra: String(repeating: "x", count: size)), mtimeDays: 0.05)
+        }
+        let rows = source.discover(context())
+        XCTAssertEqual(try row(.olderThan30Days, rows).paths, [old])
+        XCTAssertEqual(try row(.allExceptOpen, rows).paths, [old])
+    }
+
     func testFourFiltersUseLastMessageAndAllocatedBytesIncludingCompanion() throws {
         let old = uuid(), week = uuid(), recent = uuid()
         let bookkeeping = "{\"type\":\"file-history-snapshot\",\"timestamp\":\"\(stamp(1))\"}\n"

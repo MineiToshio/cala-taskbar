@@ -132,7 +132,7 @@ struct ProjectSpaceSource: CleanupSource {
               CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
               WorktreeDirectoryID.read(offered.path) == offered.identity,
               let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner, onForeignOwner: onForeignOwner),
-              WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
+              !inventory.holdsBareRepository, WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
         var pinned = offered
         pinned.pinnedInventory = inventory
         return pinned
@@ -208,7 +208,8 @@ struct ProjectSpaceSource: CleanupSource {
             var didUnlink = false
             let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete, validate: {
                 guard let permission = offered.projectPermission else { return false }
-                return WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission
+                return WorktreeCleanupCore.isIgnored(wt: root, path: path)
+                    && WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission
                     && WorktreeDirectoryID.read(path) == offered.identity
             }, recordDeletedBytes: { freedBytes += $0 }, didUnlink: { didUnlink = true })
             if didUnlink { deleted.append(path) }
