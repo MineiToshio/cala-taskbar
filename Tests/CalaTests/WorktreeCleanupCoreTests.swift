@@ -73,6 +73,14 @@ final class WTSandbox {
             for key in keys { unsetenv(key) }
             setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1)
             setenv("GIT_CONFIG_NOSYSTEM", "1", 1)
+            // Foundation spells a /private/tmp home as /tmp, which the no-symlinks check rejects.
+            if let home = inherited["CFFIXED_USER_HOME"], wtReal(home).hasPrefix("/private/tmp/") {
+                let dataHome = "/System/Volumes/Data" + wtReal(home)
+                if wtExists(dataHome) {
+                    WTSandbox.savedEnv.append(("CFFIXED_USER_HOME", home))
+                    setenv("CFFIXED_USER_HOME", dataHome, 1)
+                }
+            }
         }
         base = wtReal(NSTemporaryDirectory()) + "/cala-wt-" + UUID().uuidString
         repo = base + "/repo"
