@@ -171,9 +171,11 @@ enum ProjectDiscovery {
                                 resolvedPaths: inout [String: String],
                                 isCancelled: @escaping () -> Bool) -> [DiscoveredProject] {
         var byPath: [String: DiscoveredProject] = [:]
+        var aliases = Set<String>()
         for candidate in candidates {
             guard !isCancelled() else { return [] }
             guard let path = paths.directory(candidate.path, allowSymlinks: true)?.path else { continue }
+            if path != candidate.path { aliases.insert(path) }
             if var existing = byPath[path] {
                 existing.origins.insert(candidate.origin)
                 existing.lastOpened = [existing.lastOpened, candidate.date].compactMap { $0 }.max()
@@ -184,9 +186,32 @@ enum ProjectDiscovery {
         }
 
         let order = byPath.values.sorted(by: mostRecentFirst)
-        let checkouts = lookup(order.map(\.repoRoot).filter { resolvedPaths[$0] == nil }, parallel: services.parallelGit, isCancelled: isCancelled) { candidate in
+        let unresolved = order.map(\.repoRoot).filter { resolvedPaths[$0] == nil }
+        var directChildren: [String: String] = [:]
+        let first = unresolved.filter { candidate in
+            let parent = (candidate as NSString).deletingLastPathComponent
+            guard !isCancelled(), byPath[parent] != nil, !aliases.contains(candidate) else { return true }
+            var marker = stat()
+            guard lstat(candidate + "/.git", &marker) != 0, errno == ENOENT else { return true }
+            directChildren[candidate] = parent
+            return false
+        }
+        func checkout(_ candidate: String) -> String? {
             guard let top = services.git(["rev-parse", "--show-toplevel"], candidate) else { return nil }
             return paths.directory(removingFinalNewline(top), allowSymlinks: true)?.path
+        }
+        var checkouts = lookup(first, parallel: services.parallelGit, isCancelled: isCancelled, read: checkout)
+        let remaining = unresolved.filter { candidate in
+            guard !isCancelled(), let parent = directChildren[candidate] else { return false }
+            var childInfo = stat(), parentInfo = stat()
+            guard checkouts[parent] == parent,
+                  stat(candidate, &childInfo) == 0, stat(parent, &parentInfo) == 0,
+                  childInfo.st_dev == parentInfo.st_dev else { return true }
+            checkouts[candidate] = parent
+            return false
+        }
+        checkouts.merge(lookup(remaining, parallel: services.parallelGit, isCancelled: isCancelled, read: checkout)) {
+            current, _ in current
         }
         let mainByCheckout = lookup(Array(Set(checkouts.values)).sorted(), parallel: services.parallelGit, isCancelled: isCancelled) { checkout in
             guard let list = services.git(["worktree", "list", "--porcelain", "-z"], checkout),
