@@ -46,7 +46,7 @@ enum Watchdog {
     # Cala watchdog: relaunches Cala if its process vanished without a clean-exit marker.
     PID="$1"; DIR="$2"; APP="$3"
     trap '' HUP
-    while read -r _; do :; done
+    if read -r _; then exit 0; fi
     while kill -0 "$PID" 2>/dev/null; do sleep 1; done
     sleep 1
     [ -d "$DIR" ] || exit 0
@@ -99,7 +99,8 @@ enum Watchdog {
         } catch { log("watchdog: could not write the script"); return }
         let pipe = Pipe()
         let writer = pipe.fileHandleForWriting
-        guard fcntl(writer.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+        guard fcntl(writer.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
             log("watchdog: could not prepare the pipe")
             return
         }
@@ -127,9 +128,9 @@ enum Watchdog {
     }
 
     static func stop() {
-        if let watcher, watcher.isRunning {
-            watcher.terminate()
-            watcher.waitUntilExit()
+        if watcher?.isRunning == true {
+            // A line stops the watcher. EOF alone means Cala exited.
+            try? lifetime?.write(contentsOf: Data([0x0a]))
         }
         watcher = nil
         lifetime = nil

@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="cala-watchdog-") as tmp:
     sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$SLEEP_LOG"\nexec /bin/sleep "$@"\n')
     sleep.chmod(0o700)
 
-    for mode in ("crash", "clean", "off", "update", "legacy-rollback", "loop", "removed", "old-input"):
+    for mode in ("crash", "clean", "off", "update", "legacy-rollback", "loop", "removed", "old-input", "stop"):
         fixture = root / mode
         fixture.mkdir()
         support = fixture / "support"
@@ -40,14 +40,18 @@ with tempfile.TemporaryDirectory(prefix="cala-watchdog-") as tmp:
             if mode == "loop":
                 (support / "relaunch-times").write_text(f"{int(time.time())}\n" * 3)
             watch = subprocess.Popen(
-                ["/bin/sh", "-c", script, "watchdog", str(parent.pid), str(support), "fixture-app"],
+                ["/bin/sh", "-c", 'trap "" TERM; exec "$@"', "launcher", "/bin/sh", "-c",
+                 script, "watchdog", str(parent.pid), str(support), "fixture-app"],
                 stdin=subprocess.DEVNULL if mode == "old-input" else subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
             if mode == "crash":
                 time.sleep(1.3)
                 assert watch.poll() is None and not sleeps.exists(), "watchdog must block without polling"
-            parent.kill()
-            parent.wait(timeout=5)
+            if mode == "stop":
+                watch.stdin.write(b"\n")
+            else:
+                parent.kill()
+                parent.wait(timeout=5)
             if mode == "removed":
                 support.rename(fixture / "removed-support")
             if watch.stdin is not None:
@@ -56,6 +60,8 @@ with tempfile.TemporaryDirectory(prefix="cala-watchdog-") as tmp:
             assert opens.exists() == (mode == "crash"), mode
             if mode == "crash":
                 assert opens.read_text().strip() == "fixture-app"
+            if mode == "stop":
+                assert parent.poll() is None and not sleeps.exists(), "stop must work while Cala is still running"
             if mode in ("clean", "old-input"):
                 assert not (support / f"clean-exit-{parent.pid}").exists(), mode
         finally:
