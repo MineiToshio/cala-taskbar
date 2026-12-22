@@ -638,7 +638,7 @@ final class BarController {
             model.hovered = model.items.first { $0.id == id }
         }
         if dragging || model.dragID != nil { model.hovered = nil }
-        if id != nil || overPreview { lastHover = Date() }
+        if PanelPolicy.keepsPreviewVisible(overAppIcon: model.hovered != nil, overPreview: overPreview) { lastHover = Date() }
 
         if let h = model.hovered, let b = hoverBar {
             if preview.shownID != h.id || overlayBar !== b,

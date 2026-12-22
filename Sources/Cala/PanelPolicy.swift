@@ -18,6 +18,10 @@ enum PanelPolicy {
         panelOpen && panelBarIsThisBar
     }
 
+    static func keepsPreviewVisible(overAppIcon: Bool, overPreview: Bool) -> Bool {
+        overAppIcon || overPreview
+    }
+
     /// Whether an auto-hiding bar slides away now. With a panel open on it, never; otherwise after `delay`
     /// seconds without the pointer on it (or on the screen edge that reveals it).
     static func barShouldHide(autoHide: Bool, barHidden: Bool, pointerNearBar: Bool,

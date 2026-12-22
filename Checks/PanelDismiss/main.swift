@@ -237,5 +237,9 @@ check(keys.handle(.keyDown, keyEvent(48, .maskAlternate)).0, "Option-Tab still o
 keys.reset()
 check(!keys.handle(.keyUp, keyEvent(48, [], down: false)).0, "reset clears a missed key-up")
 
+check(PanelPolicy.keepsPreviewVisible(overAppIcon: true, overPreview: false), "app icon keeps preview alive")
+check(PanelPolicy.keepsPreviewVisible(overAppIcon: false, overPreview: true), "preview keeps itself alive")
+check(!PanelPolicy.keepsPreviewVisible(overAppIcon: false, overPreview: false), "Start, clock, tray and empty space let the preview expire")
+
 if failures > 0 { print("\(failures) panel policy check(s) failed"); exit(1) }
 print("panel policy checks passed")
