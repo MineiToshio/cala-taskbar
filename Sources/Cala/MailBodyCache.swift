@@ -5,7 +5,7 @@ import Foundation
 /// read by the same sanitizer/format version.
 struct MailBodyKey: Hashable {
     /// Bump whenever MailMIME.content's output (sanitizer, inline images) or the stored format changes.
-    static let formatVersion = 1
+    static let formatVersion = 2
 
     let account: String
     let mailbox: String

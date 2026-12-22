@@ -370,8 +370,8 @@ final class FakeIMAPWorld: @unchecked Sendable {
         }
         if upper.hasPrefix("FETCH"), words.count >= 3 {
             let range = words[1].split(separator: ":")
-            let first = Int(range.first ?? "1") ?? 1
-            let selected = messages.enumerated().filter { $0.offset + 1 >= first }.map { ($0.offset + 1, $0.element) }
+            let first = Int(range.first ?? "1") ?? 1, last = Int(range.last ?? "*") ?? Int.max
+            let selected = messages.enumerated().filter { (first...max(first, last)).contains($0.offset + 1) }.map { ($0.offset + 1, $0.element) }
             return fetch(selected, items: items(command.split(separator: " ", maxSplits: 2).map(String.init)[2])) + ok()
         }
         return Data("\(tag) BAD unknown command\r\n".utf8)

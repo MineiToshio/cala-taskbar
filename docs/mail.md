@@ -16,6 +16,7 @@ Contents: [Source map](#source-map) · [Connection and sync](#connection-and-syn
 | `MailBodyStructure.swift` | Pure: BODYSTRUCTURE parser, `MailPartPlan`, `MailPartAssembler` |
 | `MailMIME.swift` | Pure Foundation: providers, MIME decoding, IMAP framing and tokens, `MailIMAPMailbox` (trash and archive selection). Must import only Foundation (`check-mail.sh` enforces it) |
 | `MailAttachment.swift` | Attachment list, decoding, file-name sanitizing, save, quarantine, Quick Look copies |
+| `MailPlainText.swift` | Pure: the links of a plain-text body, found in bounded pieces and a bounded time, off the main thread |
 | `MailWebBody.swift` | Message web view and its shared state |
 | `MailViews.swift` | Tray envelope, inbox panel, reader, selection bar, attachments row, Quick Look |
 | `MailKeychainAccess.swift` | Reads Keychain access lists (never passwords) to predict macOS windows |
@@ -102,7 +103,7 @@ Per sync (`synchronize`, `incrementalMessages`):
 
 1. Once per connection, if the server has MOVE or UIDPLUS: `LIST`, to learn whether archiving is possible (`canArchive`).
 2. `NOOP`.
-3. `FETCH n:* (UID FLAGS)` for the newest 25 sequence numbers. Rows flagged `\Deleted` are hidden (`deleted_hidden`), so the original of a half-done move never flashes.
+3. `FETCH n:* (UID FLAGS)` for the newest 25 sequence numbers. Rows flagged `\Deleted` are hidden (`deleted_hidden`), so the original of a half-done move never flashes, and they don't count as unread. If all 25 are flagged, the 25 before them are read the same way, up to four times, until there is a row to list.
 4. `UID FETCH <unknown UIDs> (UID INTERNALDATE [X-GM-THRID X-GM-MSGID] BODY.PEEK[HEADER.FIELDS (...)] BODY.PEEK[TEXT]<0.16384>)`. Known rows come from `MailKnownMessages` (per account and UIDVALIDITY, newest 200); a new UIDVALIDITY forgets them.
 5. `UID SEARCH UNSEEN` for unread state.
 6. Previews that are empty in the first 16 KB get one `UID FETCH (UID BODYSTRUCTURE)` and one partial fetch of a single text part (`BODY.PEEK[section]<0.32768>`). If the sync yielded first, those rows are marked `incomplete` and read again next time.
@@ -211,7 +212,7 @@ With `partialBodies`, opening a message takes two round trips:
 
 `MailPartAssembler` rebuilds a MIME message from BODYSTRUCTURE's skeleton, a fresh boundary and the fetched parts with their own headers; every other leaf becomes an empty attachment. `MailMIME.content` then parses it exactly as it parses a whole message. This keeps one parser for both paths.
 
-**Fallbacks to the whole message** (`UID FETCH <uid> (UID BODY.PEEK[])`, 25 MB cap, otherwise `messageTooLarge`): single-part messages; a `message/*` part anywhere; an attachment-disposition multipart; depth 25 or more; a multipart with no boundary; no or unparsable BODYSTRUCTURE; planned bytes over 20 MB; a missing part in the reply; a part containing the generated boundary; a rebuild that parses blank. Each is logged: `body-plan mode=full reason=...`. A body fetch fails only after 20 s with no byte at all (`bodyStallMS`), however long the whole reply takes.
+**Fallbacks to the whole message** (`UID FETCH <uid> (UID BODY.PEEK[])`, 25 MB cap, otherwise `messageTooLarge`): single-part messages; a `message/*` part anywhere; an attachment-disposition multipart; depth 25 or more; a multipart with no boundary; no or unparsable BODYSTRUCTURE; planned bytes over 20 MB; a missing part in the reply; a part containing the generated boundary; a rebuild that parses blank; a server that refuses the command for the parts. Each is logged: `body-plan mode=full reason=...`. A body fetch fails only after 20 s with no byte at all (`bodyStallMS`), however long the whole reply takes.
 
 ### Prefetch policy
 
@@ -311,7 +312,7 @@ Not measured: a cold open of a message that was not prefetched (every open in th
 
 ### Checks
 
-`./scripts/check-mail.sh` compiles `MailMIME.swift` (it fails if that file imports anything but Foundation) together with the Mail sources that do not need AppKit views, `AppPaths` and `CalendarText`, plus `Checks/MailParsing/` (`main.swift`, `MailFastChecks.swift`, `MailFeatureChecks.swift`), and runs the result. It prints `PASS`/`FAIL` per check and a total (663 PASS at the time of writing). `scripts/release.sh` runs every `scripts/check-*.sh`. `MAIL_DEBUG=1` prints the last 30 commands of the scripted server when a check fails.
+`./scripts/check-mail.sh` compiles `MailMIME.swift` (it fails if that file imports anything but Foundation) together with the Mail sources that do not need AppKit views, `AppPaths` and `CalendarText`, plus `Checks/MailParsing/` (`main.swift`, `MailFastChecks.swift`, `MailFeatureChecks.swift`, `MailParserChecks.swift`), and runs the result. It prints `PASS`/`FAIL` per check and a total (663 PASS at the time of writing). `scripts/release.sh` runs every `scripts/check-*.sh`. `MAIL_DEBUG=1` prints the last 30 commands of the scripted server when a check fails.
 
 | Group | What it pins |
 |---|---|
@@ -323,6 +324,7 @@ Not measured: a cold open of a message that was not prefetched (every open in th
 | Cache, structure | Body cache (keys, limits, purge, permissions, blank bodies); BODYSTRUCTURE parser, part plan and assembler (alternative, mixed, related, forwarded and malformed shapes; a rebuilt message must read exactly like the whole one) |
 | Dead link | DONE-ack timeout, stall extension, immediate reconnect |
 | Features (`MailFeatureChecks.swift`) | Attachment lists, names and saving, attachment wire and service (chunking, cancel, short chunks), bulk actions, older pager, older pages (races, gap fills, repeated gap searches, 500-row cap) |
+| Odd input (`MailParserChecks.swift`) | Malformed senders, text and structures; very large or repetitive messages under a CPU-time limit (never wall time) |
 
 Review findings that were fixed became ordinary checks (named `I*`, `M*`, `F-*`, `G-*`), so a regression fails the script.
 

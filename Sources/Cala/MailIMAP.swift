@@ -268,14 +268,25 @@ final class MailIMAP {
                                      yielded: (String) -> Bool) async throws -> SyncRows? {
         var window: [UInt32] = []
         var deleted: Set<UInt32> = []
-        if let range = MailSyncPlanner.window(exists: exists) {
-            let fetches = try await solicited(sequences: range.lowerBound...Int.max, flags: true) {
-                try await command("FETCH \(range.lowerBound):* (UID FLAGS)")
+        func readFlags(_ sequences: ClosedRange<Int>, _ set: String) async throws {
+            let fetches = try await solicited(sequences: sequences, flags: true) {
+                try await command("FETCH \(set) (UID FLAGS)")
             }.compactMap(\.fetch)
             for fetch in fetches {
                 // Only answers to this command carry FLAGS; a late reply to an abandoned body fetch does not.
                 guard let uid = fetch.uid, fetch.hasFlags else { continue }
                 if fetch.flags.contains("\\DELETED") { deleted.insert(uid) } else { window.append(uid) }
+            }
+        }
+        if let range = MailSyncPlanner.window(exists: exists) {
+            try await readFlags(range.lowerBound...Int.max, "\(range.lowerBound):*")
+            // Every one of them flagged \Deleted: look further back for rows to list, up to four windows more.
+            var first = range.lowerBound
+            for _ in 0..<4 where window.isEmpty && !deleted.isEmpty {
+                guard let earlier = MailSyncPlanner.window(exists: first - 1) else { break }
+                if yielded("window") { return nil }
+                try await readFlags(earlier, "\(earlier.lowerBound):\(earlier.upperBound)")
+                first = earlier.lowerBound
             }
         }
         let plan = MailSyncPlanner.plan(window: window, known: known, validity: validity)
@@ -291,7 +302,8 @@ final class MailIMAP {
             }
             if yielded("headers") { return nil }
         }
-        let unseen = try await unseenUIDs()
+        // Rows left out of the list don't count as unread either.
+        let unseen = try await unseenUIDs().subtracting(deleted)
         var rows = SyncRows(messages: [:], unseen: unseen, fetched: headers.count, deletedHidden: deleted.count)
         for uid in plan.known {
             guard var message = known?.message(uid) else { continue }
@@ -483,12 +495,20 @@ final class MailIMAP {
         }
         if let structure = info.bodyStructure { lastAttachments = MailAttachmentList.from(structure: structure) }
         if let structure = info.bodyStructure, let plan = MailPartPlan.plan(structure) {
-            if let parsed = try await partialContent(uid: message.uid, structure: structure, plan: plan) {
+            // A server may refuse the command itself (hundreds of parts make a very long line): read the whole message then.
+            var refused = false
+            var partial: MailContent?
+            do {
+                partial = try await partialContent(uid: message.uid, structure: structure, plan: plan)
+            } catch MailIMAPError.rejected {
+                refused = true
+            }
+            if let parsed = partial {
                 MailTiming.line("body-plan \(timingContext) mode=partial sections=\(plan.sections.count) part_bytes=\(plan.bytes) full_bytes=\(size)")
                 MailTiming.line("content-fetched \(timingContext) imap_and_parse_ms=\(MailTiming.ms(since: contentStart))")
                 return parsed
             }
-            MailTiming.line("body-plan \(timingContext) mode=full reason=assemble-or-blank full_bytes=\(size)")
+            MailTiming.line("body-plan \(timingContext) mode=full reason=\(refused ? "refused" : "assemble-or-blank") full_bytes=\(size)")
         } else {
             MailTiming.line("body-plan \(timingContext) mode=full reason=\(info.structureTokens == nil ? "no-structure" : "unsure") full_bytes=\(size)")
         }
@@ -527,7 +547,7 @@ final class MailIMAP {
     private func partialContent(uid: UInt32, structure: MailBodyPart, plan: MailPartPlan,
                                 timeout: Int = 300) async throws -> MailContent? {
         // A multipart's section asks only for its MIME header (its Content-ID); leaves come with their bodies.
-        let headerOnly = Set(plan.sections.filter { structure.part(at: $0)?.isMultipart == true })
+        let headerOnly = Set(structure.multiparts.map(\.section)).intersection(plan.sections)
         let items = plan.sections.map {
             headerOnly.contains($0) ? "BODY.PEEK[\($0).MIME]" : "BODY.PEEK[\($0).MIME] BODY.PEEK[\($0)]"
         }.joined(separator: " ")
@@ -575,7 +595,8 @@ final class MailIMAP {
             guard let uid = fetch.uid, let structure = fetch.bodyStructure else { continue }
             prefetchedAttachments[uid] = MailAttachmentList.from(structure: structure)
             guard let plan = MailPartPlan.plan(structure) else { continue }
-            let largest = structure.leaves.filter { plan.sections.contains($0.section) }.map(\.size).max() ?? 0
+            let planned = Set(plan.sections)
+            let largest = structure.leaves.filter { planned.contains($0.section) }.map(\.size).max() ?? 0
             plans[uid] = (structure, plan)
             sizes[uid] = (plan.bytes, largest)
         }

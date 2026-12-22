@@ -309,9 +309,8 @@ enum MailAttachmentFiles {
                 scalars.append(scalar == "/" || scalar == "\\" || scalar == ":" ? "_" : scalar)
             }
         }
-        var cleaned = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
-        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = String(String(scalars).trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "." })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "_" }) { cleaned = tx("Attachment", "Adjunto") }
         // Measured as the file system stores it (decomposed: "é" is two code points, three bytes).
         func bytes(_ text: String) -> Int { text.decomposedStringWithCanonicalMapping.utf8.count }

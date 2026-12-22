@@ -167,7 +167,9 @@ enum MailAvatar {
     /// Empty when nothing usable remains (the view then draws a person symbol).
     static func initials(name: String, address: String) -> String {
         func lead(_ word: Substring) -> Character? { word.first { $0.isLetter || $0.isNumber } }
-        let plain = name.replacingOccurrences(of: #"\([^)]*\)"#, with: " ", options: .regularExpression)
+        // Only up to the last ")": there every "(" has a closing one, so the pattern stays linear.
+        let end = name.unicodeScalars.lastIndex(of: ")").map(name.unicodeScalars.index(after:)) ?? name.startIndex
+        let plain = name[..<end].replacingOccurrences(of: #"\([^)]*\)"#, with: " ", options: .regularExpression) + name[end...]
         let words = plain.split(whereSeparator: \.isWhitespace).filter { lead($0) != nil }
         if let first = words.first.flatMap(lead) {
             let last = words.count > 1 ? words.last.flatMap(lead) : nil
@@ -193,30 +195,61 @@ enum MailMIME {
         var result = ""
         var end = 0
         var previousWasEncoded = false
+        // Some senders cut a UTF-8 character between two adjacent words: its first bytes wait here for the next word.
+        var carried = Data()
         for word in encodedWord.matches(in: source, range: NSRange(location: 0, length: text.length)) {
             let payload = text.substring(with: word.range(at: 3))
             let encoding = text.substring(with: word.range(at: 2)).lowercased()
-            let bytes = encoding == "b"
-                ? Data(base64Encoded: payload)
+            var bytes = encoding == "b"
+                ? Data(base64Encoded: payload) ?? MailAttachment.lenientBase64(Data(payload.utf8))
                 : quotedPrintable(Data(payload.replacingOccurrences(of: "_", with: " ").utf8))
             let gap = text.substring(with: NSRange(location: end, length: word.range.location - end))
-            if !previousWasEncoded || bytes == nil || !gap.allSatisfy(\.isWhitespace) {
-                result += gap
-            }
             let charset = text.substring(with: word.range(at: 1)).split(separator: "*").first.map(String.init)
+            let isUTF8 = ["utf-8", "utf8"].contains(charset?.lowercased())
+            let adjacent = previousWasEncoded && bytes != nil && gap.allSatisfy(\.isWhitespace)
+            if !adjacent || !isUTF8 {
+                result += String(decoding: carried, as: UTF8.self)
+                carried = Data()
+            }
+            if !adjacent { result += gap }
+            if isUTF8, let own = bytes {
+                let whole = carried + own
+                let cut = unfinishedCharacter(whole) ?? whole.endIndex
+                carried = Data(whole[cut...])
+                bytes = Data(whole[..<cut])
+            }
             result += bytes.map { decodeCharset($0, charset: charset) } ?? text.substring(with: word.range)
             previousWasEncoded = bytes != nil
             end = NSMaxRange(word.range)
         }
-        return result + text.substring(from: end)
+        return result + String(decoding: carried, as: UTF8.self) + text.substring(from: end)
+    }
+
+    /// Where a UTF-8 character that the end of `bytes` cuts short starts; nil when they end on a whole character.
+    private static func unfinishedCharacter(_ bytes: Data) -> Data.Index? {
+        guard let lead = bytes.suffix(3).lastIndex(where: { $0 & 0xC0 != 0x80 }) else { return nil }
+        let length: Int
+        switch bytes[lead] {
+        case 0xC2...0xDF: length = 2
+        case 0xE0...0xEF: length = 3
+        case 0xF0...0xF4: length = 4
+        default: length = 0
+        }
+        return bytes.endIndex - lead < length ? lead : nil
     }
 
     static func from(_ header: String) -> (name: String, address: String) {
         let value = header.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let open = value.lastIndex(of: "<"), let close = value[open...].firstIndex(of: ">") else {
-            return (value, value)
+        let open: String.Index, address: String
+        switch senderAddress(value) {
+        case let .bracketed(start, text): (open, address) = (start, text)
+        case let .bare(text): return (text, text)
+        case .unreadable:
+            guard let start = value.lastIndex(of: "<"), let close = value[start...].firstIndex(of: ">") else {
+                return (value, value)
+            }
+            (open, address) = (start, String(value[value.index(after: start)..<close]).trimmingCharacters(in: .whitespaces))
         }
-        let address = String(value[value.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
         var name = String(value[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
         if name.count >= 2, name.hasPrefix("\""), name.hasSuffix("\"") {
             name = String(name.dropFirst().dropLast())
@@ -226,11 +259,50 @@ enum MailMIME {
         return (name.isEmpty ? address : name, address)
     }
 
+    private enum SenderAddress {
+        case bracketed(String.Index, String)   // where its "<" is, and the text up to its ">"
+        case bare(String)
+        case unreadable                        // quotes or comments left open: "Joe :( <joe@example.test>"
+    }
+
+    /// The address of a From value: the last <...> outside quoted text and comments (RFC 5322 3.2.2, 3.2.4), without the
+    /// comments inside it. With none, the whole value, or what is outside when the brackets were in a comment or in quotes.
+    private static func senderAddress(_ value: String) -> SenderAddress {
+        let scalars = value.unicodeScalars
+        var open: String.Index?
+        var closed = false
+        var address = ""
+        var outside = ""
+        var quoted = false
+        var comments = 0
+        var escaped = false
+        for index in scalars.indices {
+            let scalar = scalars[index]
+            let literal = escaped
+            escaped = !literal && scalar == "\\" && (quoted || comments > 0)
+            if comments > 0 {
+                if !literal, scalar == "(" { comments += 1 }
+                if !literal, scalar == ")" { comments -= 1 }
+                continue
+            }
+            if !quoted, scalar == "(" { comments = 1; continue }
+            if !quoted, scalar == "<" { (open, closed, address) = (index, false, ""); continue }
+            if !quoted, scalar == ">", open != nil { closed = true }
+            if scalar == "\"", !literal { quoted.toggle() } else if !quoted { outside.unicodeScalars.append(scalar) }
+            if open != nil, !closed { address.unicodeScalars.append(scalar) }
+        }
+        if let open, closed { return .bracketed(open, address.trimmingCharacters(in: .whitespaces)) }
+        if quoted || comments > 0 { return .unreadable }
+        guard open == nil, value.contains("<"), outside.contains("@") else { return .bare(value) }
+        return .bare(outside.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     static func headers(_ bytes: Data) -> [String: String] {
         let text = decodeCharset(bytes, charset: nil)
             .replacingOccurrences(of: #"\r?\n[ \t]+"#, with: " ", options: .regularExpression)
         var fields: [String: String] = [:]
-        for line in text.split(whereSeparator: \.isNewline) {
+        // Only CR LF (one Character) and LF end a header line; any other line separator is part of the value.
+        for line in text.split(whereSeparator: { $0 == "\r\n" || $0 == "\n" }) {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = line[..<colon].lowercased()
             if fields[name] == nil {
@@ -443,10 +515,31 @@ enum MailMIME {
             } else if partial, compact.last == 61, compact.count % 4 == 3 {
                 compact.append(61)
             }
-            return Data(base64Encoded: compact)
+            return Data(base64Encoded: compact) ?? malformedBase64(bytes)
         default:
             return bytes
         }
+    }
+
+    /// Base64 the strict decoder refused: no final padding, or plain text after the data (a mailing-list footer). Reads
+    /// up to the first line that is text (two or more characters outside the alphabet); nil when nothing decodes.
+    private static func malformedBase64(_ bytes: Data) -> Data? {
+        var end = bytes.startIndex
+        for line in bytes.split(separator: 10, omittingEmptySubsequences: false) {
+            var content = line
+            while let last = content.last, [9, 13, 32].contains(last) { content.removeLast() }
+            var strays = 0
+            for byte in content {
+                switch byte {
+                case 65...90, 97...122, 48...57, 43, 47, 61: break
+                default: strays += 1
+                }
+            }
+            if strays > 1 { break }
+            end = line.endIndex
+        }
+        let decoded = MailAttachment.lenientBase64(Data(bytes[..<end]))
+        return decoded?.isEmpty == false ? decoded : nil
     }
 
     private static func quotedPrintable(_ bytes: Data, partial: Bool = false) -> Data {
@@ -490,41 +583,43 @@ enum MailMIME {
     static func decodeCharset(_ bytes: Data, charset: String?, partial: Bool = false) -> String {
         let charset = charset?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch charset {
-        case "iso-8859-1", "iso8859-1", "latin1", "latin-1":
-            return String(String.UnicodeScalarView(bytes.map { UnicodeScalar($0) }))
-        case "windows-1252", "windows1252", "cp1252":
+        // As browsers do: mail labelled Latin-1 with bytes 0x80 to 0x9F is Windows-1252 (curly quotes, dashes, the euro).
+        case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "windows-1252", "windows1252", "cp1252":
             return String(String.UnicodeScalarView(bytes.map { windowsScalar($0) }))
         case "utf-16", "utf16":
             if let text = String(data: bytes, encoding: .utf16) { return text }
         case "utf-8", "utf8", nil: break
         default:
             if let charset {
-                let id = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
-                if id != kCFStringEncodingInvalidId {
+                // GB18030 reads everything labelled gb2312; the strict table gets the characters it lacks wrong.
+                let labelled = charset == "gb2312" ? [] : [CFStringConvertIANACharSetNameToEncoding(charset as CFString)]
+                let vendor = (vendorCharsets[charset] ?? []).map { CFStringEncoding($0.rawValue) }
+                for id in labelled + vendor where id != kCFStringEncodingInvalidId {
                     let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(id))
                     if let text = String(data: bytes, encoding: encoding) { return text }
+                    // A preview may end inside a character of two to four bytes.
+                    for cut in 1...3 where partial && bytes.count > cut {
+                        if let text = String(data: bytes.dropLast(cut), encoding: encoding) { return text }
+                    }
                 }
             }
         }
 
         if let utf8 = String(data: bytes, encoding: .utf8) { return utf8 }
         if charset == "utf-8" || charset == "utf8" {
-            if partial, let lead = bytes.suffix(3).lastIndex(where: { $0 & 0xC0 != 0x80 }) {
-                let length: Int
-                switch bytes[lead] {
-                case 0xC2...0xDF: length = 2
-                case 0xE0...0xEF: length = 3
-                case 0xF0...0xF4: length = 4
-                default: length = 0
-                }
-                if bytes.endIndex - lead < length, let prefix = String(data: bytes[..<lead], encoding: .utf8) {
-                    return prefix
-                }
+            if partial, let cut = unfinishedCharacter(bytes), let prefix = String(data: bytes[..<cut], encoding: .utf8) {
+                return prefix
             }
             return String(decoding: bytes, as: UTF8.self)
         }
         return String(String.UnicodeScalarView(bytes.map { windowsScalar($0) }))
     }
+
+    /// The larger vendor table senders really use under these labels, tried when the standard one refuses the text.
+    private static let vendorCharsets: [String: [CFStringEncodings]] = [
+        "shift_jis": [.dosJapanese], "shift-jis": [.dosJapanese], "sjis": [.dosJapanese], "x-sjis": [.dosJapanese],
+        "euc-kr": [.dosKorean], "gb2312": [.GB_18030_2000], "big5": [.dosChineseTrad, .big5_HKSCS_1999]
+    ]
 
     private static let windowsControls: [UInt16] = [
         0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
@@ -797,31 +892,35 @@ enum MailMIME {
 
     private struct InlineImages {
         private static let cssCID = try! NSRegularExpression(
-            pattern: #"(?i)\burl\(\s*(?:"(cid:[^"]*)"|'(cid:[^']*)'|(cid:[^\s)]*))\s*\)"#
+            pattern: #"(?i)\burl\(\s*(?:"(cid:[^"]*)"|'(cid:[^']*)'|(cid:[^\s()]*))\s*\)"#
         )
         let parts: [String: InlineImage]
         private var budget = 10 * 1024 * 1024
         private var urls: [String: String] = [:]
+        /// Images already refused. The budget only shrinks, so a refusal is final and the image is not decoded again.
+        private var refused: Set<String> = []
 
         init(parts: [String: InlineImage]) { self.parts = parts }
 
         mutating func resolve(_ cidURL: String) -> String? {
             let cid = cidURL.dropFirst(4)
             let id = contentID(cid.removingPercentEncoding ?? String(cid))
-            let url: String
-            if let cached = urls[id] {
-                url = cached
-            } else {
-                guard let image = parts[id], image.bytes.count <= 2 * budget,
-                      imageType.firstMatch(in: image.mime, range: NSRange(image.mime.startIndex..., in: image.mime)) != nil,
-                      let bytes = decodeTransfer(image.bytes, encoding: image.encoding), !bytes.isEmpty,
-                      bytes.count <= budget * 3 / 4 else { return nil }
-                url = "data:\(image.mime);base64," + bytes.base64EncodedString()
+            guard !refused.contains(id) else { return nil }
+            guard let url = urls[id] ?? dataURL(id), url.utf8.count <= budget else {
+                refused.insert(id)
+                return nil
             }
-            guard url.utf8.count <= budget else { return nil }
             budget -= url.utf8.count
             urls[id] = url
             return url
+        }
+
+        private func dataURL(_ id: String) -> String? {
+            guard let image = parts[id], image.bytes.count <= 2 * budget,
+                  imageType.firstMatch(in: image.mime, range: NSRange(image.mime.startIndex..., in: image.mime)) != nil,
+                  let bytes = decodeTransfer(image.bytes, encoding: image.encoding), !bytes.isEmpty,
+                  bytes.count <= budget * 3 / 4 else { return nil }
+            return "data:\(image.mime);base64," + bytes.base64EncodedString()
         }
 
         mutating func sanitizeCSS(_ css: String) -> String? {
@@ -878,8 +977,9 @@ enum MailMIME {
     private static func decodeEntities(_ html: String) -> String {
         guard html.contains("&") else { return html }
         let text = html as NSString
-        let result = NSMutableString(string: html)
-        for match in entity.matches(in: html, range: NSRange(location: 0, length: text.length)).reversed() {
+        var result = ""
+        var end = 0
+        for match in entity.matches(in: html, range: NSRange(location: 0, length: text.length)) {
             let name = text.substring(with: match.range(at: 1))
             let replacement: String?
             if name.hasPrefix("#") {
@@ -894,9 +994,11 @@ enum MailMIME {
                     name.first?.isUppercase == true && $0.count == 1 ? $0.uppercased() : $0
                 }
             }
-            if let replacement { result.replaceCharacters(in: match.range, with: replacement) }
+            guard let replacement else { continue }
+            result += text.substring(with: NSRange(location: end, length: match.range.location - end)) + replacement
+            end = NSMaxRange(match.range)
         }
-        return result as String
+        return result + text.substring(from: end)
     }
 }
 
