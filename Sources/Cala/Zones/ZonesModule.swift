@@ -265,10 +265,10 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             if ready { log("zones: event tap active (mouse only, mask 0x\(String(ZoneDragTap.mask, radix: 16)))") }
         }
         if checkDrag {
-            let generation = tap.draggingGeneration
-            let leftButtonDown = generation != nil && CGEventSource.buttonState(.combinedSessionState, button: .left)
-            if dragSample.shouldCancel(generation: generation, leftButtonDown: leftButtonDown),
-               let generation, tap.cancelDrag(generation: generation) {
+            let drag = tap.activeDrag
+            let leftButtonDown = drag != nil && CGEventSource.buttonState(.combinedSessionState, button: .left)
+            if dragSample.shouldCancel(drag, leftButtonDown: leftButtonDown),
+               let drag, tap.cancelDrag(generation: drag.generation) {
                 endSession()
             }
         }

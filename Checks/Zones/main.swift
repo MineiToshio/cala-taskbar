@@ -1558,18 +1558,26 @@ do {
 
 do {
     var sample = ZoneTapHealth.DragSample()
+    func drag(_ generation: UInt64, x: CGFloat = 0) -> ZoneTapHealth.ActiveDrag {
+        .init(generation: generation, point: CGPoint(x: x, y: 0))
+    }
     expect("A single released-button sample leaves the drag alone",
-           !sample.shouldCancel(generation: 1, leftButtonDown: false))
+           !sample.shouldCancel(drag(1), leftButtonDown: false))
     expect("A new generation starts a new released-button sample",
-           !sample.shouldCancel(generation: 2, leftButtonDown: false))
+           !sample.shouldCancel(drag(2), leftButtonDown: false))
     expect("A held button clears the previous released-button sample",
-           !sample.shouldCancel(generation: 2, leftButtonDown: true)
-               && !sample.shouldCancel(generation: 2, leftButtonDown: false))
+           !sample.shouldCancel(drag(2), leftButtonDown: true)
+               && !sample.shouldCancel(drag(2), leftButtonDown: false))
     expect("Two released-button samples of the same drag cancel it",
-           sample.shouldCancel(generation: 2, leftButtonDown: false))
+           sample.shouldCancel(drag(2), leftButtonDown: false))
     expect("A sample with no drag clears the previous generation",
-           !sample.shouldCancel(generation: nil, leftButtonDown: false)
-               && !sample.shouldCancel(generation: 2, leftButtonDown: false))
+           !sample.shouldCancel(nil, leftButtonDown: false)
+               && !sample.shouldCancel(drag(2), leftButtonDown: false))
+    _ = sample.shouldCancel(nil, leftButtonDown: false)
+    expect("A drag that keeps moving is never cancelled, even if the button reads as released",
+           (0..<20).allSatisfy { !sample.shouldCancel(drag(3, x: CGFloat($0)), leftButtonDown: false) })
+    expect("A held button never cancels a resting drag",
+           (0..<20).allSatisfy { _ in !sample.shouldCancel(drag(3), leftButtonDown: true) })
 }
 
 do {

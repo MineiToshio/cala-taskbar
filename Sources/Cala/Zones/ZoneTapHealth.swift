@@ -32,13 +32,20 @@ struct ZoneTapHealth {
         var receivedOtherMouseEvents = false
     }
 
-    struct DragSample {
-        private var releasedGeneration: UInt64?
+    struct ActiveDrag: Equatable {
+        var generation: UInt64
+        var point: CGPoint
+    }
 
-        mutating func shouldCancel(generation: UInt64?, leftButtonDown: Bool) -> Bool {
-            let released = leftButtonDown ? nil : generation
-            defer { releasedGeneration = released }
-            return released != nil && released == releasedGeneration
+    /// A drag ends without its mouse-up only after two samples with the button up and no drag event in between:
+    /// a pointer that still drags proves the button is held, whatever the system's button state says.
+    struct DragSample {
+        private var released: ActiveDrag?
+
+        mutating func shouldCancel(_ drag: ActiveDrag?, leftButtonDown: Bool) -> Bool {
+            let current = leftButtonDown ? nil : drag
+            defer { released = current }
+            return current != nil && current == released
         }
     }
 

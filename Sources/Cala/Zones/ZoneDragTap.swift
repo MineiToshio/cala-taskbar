@@ -242,8 +242,10 @@ final class ZoneDragTap: @unchecked Sendable {
         state.withLockUnchecked { $0.machine.cancel(resetButtons: resetButtons) }
     }
 
-    var draggingGeneration: UInt64? {
-        state.withLockUnchecked { $0.machine.phase == .dragging ? $0.machine.generation : nil }
+    var activeDrag: ZoneTapHealth.ActiveDrag? {
+        state.withLockUnchecked { s in
+            s.machine.dragPoint(generation: s.machine.generation).map { .init(generation: s.machine.generation, point: $0) }
+        }
     }
 
     func cancelDrag(generation: UInt64) -> Bool {
