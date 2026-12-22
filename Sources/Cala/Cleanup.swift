@@ -1084,6 +1084,7 @@ struct CleanupScanReuse {
     }
 
     mutating func finished(at date: Date = Date()) { completedAt = date }
+    mutating func invalidate() { completedAt = nil }
 }
 
 final class CleanupSizeObservation: ObservableObject {
@@ -1349,7 +1350,7 @@ final class CleanupModel: ObservableObject {
         }.joined(separator: " ")
     }
     let engine: CleanupEngine
-    private var scanReuse = CleanupScanReuse()
+    private var scanReuse: CleanupScanReuse
     var scanOverride: ((CleanupScanReuse.Trigger) -> Void)?
     private var dependencyProjectOrder: [String] = []
 
@@ -1522,6 +1523,7 @@ final class CleanupModel: ObservableObject {
     private let worktreeScanQueue = DispatchQueue(label: "cala.cleanup.worktrees", qos: .userInitiated)
 
     var scanning: Bool { scanningWorktrees || scanningRows }
+    var refreshingRecovery: Bool { scanningWorktrees || enrichingWorktrees || recheckingRemoval }
     var showsScanProgress: Bool { scanReplacement == nil && (scanning || reviewing || enrichingWorktrees) }
     var canRescan: Bool { !working && !isConfirming && !scanning && !reviewing }
     var calculating: Bool { scanning || reviewing || enrichingWorktrees || discoveringConversations || estimatingSelection }
@@ -1532,10 +1534,12 @@ final class CleanupModel: ObservableObject {
 
     init(selectionEstimator: CleanupSelectionEstimator = .init(), runningApps: [RunningAppInfo] = [],
          scanContext: CleanupContext? = nil, cleanupSources: [CleanupSource]? = nil,
+         scanReuse: CleanupScanReuse = .init(),
          accountName: @escaping (uid_t) -> String? = CleanupSharedAccess.accountName) {
         self.accountName = accountName
         self.runningApps = runningApps
         self.scanContext = scanContext
+        self.scanReuse = scanReuse
         engine = CleanupEngine(sources: cleanupSources ?? [AppCacheSource(), XcodeSource(), ToolCacheSource(), DockerCleanupSource(),
                                          ProjectSpaceSource(), AgentHistorySource()],
                                cache: .init(selectionEstimator: selectionEstimator))
@@ -2050,6 +2054,7 @@ final class CleanupModel: ObservableObject {
     func closeWindow() {
         isWindowOpen = false
         sizeObservations.removeAll()
+        if recheckingRemoval { scanReuse.invalidate() }
         cancelRemovalRefresh()
         discardConfirmation()
         showRemoval = false
@@ -4122,7 +4127,7 @@ struct CleanupView: View {
     private var recovery: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(tx("Recover a worktree", "Recuperar un worktree")).font(.title2.weight(.semibold))
-            if model.scanningWorktrees {
+            if model.refreshingRecovery {
                 hint(CleanupWindowText.calculating)
             } else if model.trashedCopies.isEmpty && model.backups.isEmpty {
                 hint(tx("There are no worktrees to recover.", "No hay worktrees para recuperar."))
