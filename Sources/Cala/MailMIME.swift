@@ -248,6 +248,7 @@ enum MailMIME {
             guard let start = value.lastIndex(of: "<"), let close = value[start...].firstIndex(of: ">") else {
                 return (value, value)
             }
+            if value[close...].contains("@") { return (value, value) }
             (open, address) = (start, String(value[value.index(after: start)..<close]).trimmingCharacters(in: .whitespaces))
         }
         var name = String(value[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -267,10 +268,12 @@ enum MailMIME {
 
     /// The address of a From value: the last <...> outside quoted text and comments (RFC 5322 3.2.2, 3.2.4), without the
     /// comments inside it. With none, the whole value, or what is outside when the brackets were in a comment or in quotes.
+    /// Also the whole value when another address follows the brackets, so every address of the header can be seen.
     private static func senderAddress(_ value: String) -> SenderAddress {
         let scalars = value.unicodeScalars
         var open: String.Index?
         var closed = false
+        var followed = false
         var address = ""
         var outside = ""
         var quoted = false
@@ -286,11 +289,13 @@ enum MailMIME {
                 continue
             }
             if !quoted, scalar == "(" { comments = 1; continue }
-            if !quoted, scalar == "<" { (open, closed, address) = (index, false, ""); continue }
+            if !quoted, scalar == "<" { (open, closed, followed, address) = (index, false, false, ""); continue }
             if !quoted, scalar == ">", open != nil { closed = true }
+            if !quoted, scalar == "@", closed { followed = true }
             if scalar == "\"", !literal { quoted.toggle() } else if !quoted { outside.unicodeScalars.append(scalar) }
             if open != nil, !closed { address.unicodeScalars.append(scalar) }
         }
+        if followed { return .bare(value) }
         if let open, closed { return .bracketed(open, address.trimmingCharacters(in: .whitespaces)) }
         if quoted || comments > 0 { return .unreadable }
         guard open == nil, value.contains("<"), outside.contains("@") else { return .bare(value) }

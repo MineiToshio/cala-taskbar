@@ -42,6 +42,11 @@ func checkSenderAddress() {
                            ("quoted text before a bare address", #""Bank <security@bank.example>" evil@evil.example"#)] {
         expect("Sender address: \(label)", sender("From: " + value).address == "evil@evil.example")
     }
+    for value in ["Bank <security@bank.example>, evil@evil.example", "Bank <security@bank.example> evil@evil.example",
+                  "(Bank <security@bank.example> evil@evil.example", #""Bank <security@bank.example> evil@evil.example"#] {
+        let from = sender("From: " + value)
+        expect("Sender with another address after the brackets is shown whole: \(value)", from.name == value && from.address == value)
+    }
     for (label, separator) in [("U+2028", "\u{2028}"), ("U+0085", "\u{85}"), ("vertical tab", "\u{0B}"), ("form feed", "\u{0C}"),
                                ("bare CR", "\r")] {
         let from = sender("Subject: Hi\(separator)From: Bank <security@bank.example>\r\nFrom: Evil <evil@evil.example>")
@@ -53,6 +58,8 @@ func checkSenderAddress() {
         (#""Lee, Ann (Sales)" <ann@a.example>"#, "Lee, Ann (Sales)", "ann@a.example"),
         ("Joe :( <joe@a.example>", "Joe :(", "joe@a.example"),
         (#"5" Pipes <p@a.example>"#, #"5" Pipes"#, "p@a.example"),
+        ("Ann <ann@a.example> (ann@home.example)", "Ann", "ann@a.example"),
+        ("Bob <bob@a.example>, Ann <ann@a.example>", "Bob <bob@a.example>, Ann", "ann@a.example"),
         ("Ann (via Docs) <ann@a.example> (work)", "Ann (via Docs)", "ann@a.example"),
         (#""Foo <foo@old.example>" <ann@a.example>"#, "Foo <foo@old.example>", "ann@a.example"),
         ("ann@a.example (Ann Lee)", "ann@a.example (Ann Lee)", "ann@a.example (Ann Lee)"),
