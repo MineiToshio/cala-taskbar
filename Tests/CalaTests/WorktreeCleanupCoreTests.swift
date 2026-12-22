@@ -30,7 +30,9 @@ func wtRun(_ executable: String, _ arguments: [String], cwd: String? = nil) -> (
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
     if let cwd { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
-    var env = ProcessInfo.processInfo.environment
+    var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["LC_ALL"] = "C"
     env["GIT_AUTHOR_NAME"] = "Cala Test"
     env["GIT_AUTHOR_EMAIL"] = "test@example.com"
@@ -63,13 +65,22 @@ final class WTSandbox {
 
     init(withRepo: Bool = true) throws {
         CleanupBundle.applicationSupport = { URL(fileURLWithPath: $0).deletingLastPathComponent() }
-        // Keep the developer's global git config out of the fixtures (and out of the code under test).
+        // Give the code under test the same clean Git environment as fixture setup.
         if WTSandbox.live.isEmpty {
-            WTSandbox.savedEnv = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"].map { key in
-                (key, getenv(key).map { String(cString: $0) })
-            }
+            let inherited = ProcessInfo.processInfo.environment
+            let keys = Set(inherited.keys.filter { $0.hasPrefix("GIT_") }).union(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"])
+            WTSandbox.savedEnv = keys.map { ($0, inherited[$0]) }
+            for key in keys { unsetenv(key) }
             setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1)
             setenv("GIT_CONFIG_NOSYSTEM", "1", 1)
+            // Foundation spells a /private/tmp home as /tmp, which the no-symlinks check rejects.
+            if let home = inherited["CFFIXED_USER_HOME"], wtReal(home).hasPrefix("/private/tmp/") {
+                let dataHome = "/System/Volumes/Data" + wtReal(home)
+                if wtExists(dataHome) {
+                    WTSandbox.savedEnv.append(("CFFIXED_USER_HOME", home))
+                    setenv("CFFIXED_USER_HOME", dataHome, 1)
+                }
+            }
         }
         base = wtReal(NSTemporaryDirectory()) + "/cala-wt-" + UUID().uuidString
         repo = base + "/repo"
@@ -968,38 +979,19 @@ extension WTCases {
         expect(node.orphanCommits == 0 && node.verdict == .clean, "rebase leftovers are not work, \(describe(node)) orphans=\(node.orphanCommits)")
     }
 
-    // R2-7. The re-scan of the group before removal catches what changed after the list was shown.
-    static func r2_7SubtreeRescanCatchesLateChanges() throws {
+    static func r2_7GroupRemovalIsViewOnly() throws {
         let sb = try WTSandbox()
-        let other = sb.base + "/other"
-        try initForeignRepo(sb, at: other)
-        func family(_ x: String) throws -> (p: String, k: String, g: String) {
-            let p = sb.base + "/" + x, k = p + "/.work-copies/k", g = k + "/.work-copies/g"
-            try sb.addWorktree(p, branch: x)
-            try sb.addWorktree(k, branch: x + "-k")
-            try sb.addWorktree(g, branch: x + "-g")
-            return (p, k, g)
-        }
-        let cases: [(String, Bool, ((p: String, k: String, g: String)) throws -> Void)] = [
-            ("new unique file in a grandchild", true, { f in try sb.write("late.swift", "let work = 1\n", in: f.g) }),
-            ("new inner worktree", true, { f in try sb.addWorktree(f.p + "/.work-copies/new", branch: "late-new") }),
-            ("new .env.local", true, { f in try sb.write(".env.local", "SECRET=1\n", in: f.k) }),
-            ("lock after the scan", true, { f in try sb.git(["worktree", "lock", f.g]) }),
-            ("new foreign clone", true, { f in try sb.git(["clone", "-q", other, f.p + "/.work-copies/clone"], in: sb.base) }),
-            ("same-size edit", true, { f in try sb.write("notes.txt", "xyz\n", in: f.g) }),
-        ]
-        var families: [(String, (p: String, k: String, g: String))] = []
-        for (i, c) in cases.enumerated() { families.append((c.0, try family("f\(i)"))) }
-        try sb.write("notes.txt", "abc\n", in: families[5].1.g)   // unique at scan time, edited later
-        let result = scan(sb)
-        for (i, c) in cases.enumerated() {
-            let f = families[i].1
-            guard let node = find(result, f.p) else { expect(false, "\(c.0): family missing"); continue }
-            try c.2(f)
-            let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: c.1, busyDirs: [])
-            expect(message != nil, "\(c.0): removal must refuse")
-            expect([f.p, f.k, f.g].allSatisfy(wtExists), "\(c.0): nothing of the family may be removed")
-        }
+        let parent = sb.base + "/parent"
+        let child = parent + "/.work-copies/child"
+        let grandchild = child + "/.work-copies/grandchild"
+        try sb.addWorktree(parent, branch: "parent")
+        try sb.addWorktree(child, branch: "child")
+        try sb.addWorktree(grandchild, branch: "grandchild")
+        let node = try XCTUnwrap(find(scan(sb), parent))
+        XCTAssertFalse(node.children.isEmpty)
+        let message = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
+        XCTAssertEqual(message, node.name + ": " + tx("View only", "Solo mostrar"))
+        XCTAssertTrue([parent, child, grandchild].allSatisfy(wtExists))
     }
 }
 
@@ -1845,6 +1837,30 @@ final class WorktreeCleanupCoreTests: XCTestCase {
         super.tearDown()
     }
 
+    func testFixtureIgnoresAmbientGitRepository() throws {
+        let caller = try WTSandbox()
+        try caller.write("staged.txt", "caller's work")
+        try caller.git(["add", "staged.txt"])
+        let gitDir = caller.repo + "/.git"
+        let metadata = ["config", "index"].map { URL(fileURLWithPath: gitDir + "/" + $0) }
+        let expected = try metadata.map { try Data(contentsOf: $0) }
+        let head = try caller.head(in: caller.repo)
+        let overrides = ["GIT_DIR": gitDir, "GIT_WORK_TREE": caller.repo, "GIT_INDEX_FILE": gitDir + "/index"]
+        let saved = overrides.keys.map { ($0, getenv($0).map { String(cString: $0) }) }
+        defer {
+            for (key, value) in saved {
+                if let value { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        for (key, value) in overrides { setenv(key, value, 1) }
+
+        let fixture = try WTSandbox()
+        XCTAssertTrue(wtExists(fixture.repo + "/.git"))
+        XCTAssertEqual(try fixture.git(["log", "-1", "--format=%s"]), "base")
+        XCTAssertEqual(try caller.head(in: caller.repo), head)
+        XCTAssertEqual(try metadata.map { try Data(contentsOf: $0) }, expected)
+    }
+
     func testVerdictProperties() { WTCases.case0VerdictProperties() }
     func testCase1CleanAndMergedIsRemovable() throws { try WTCases.case1CleanMerged() }
     func testCase2DetachedOnAncestorOfMainIsCleanMerged() throws { try WTCases.case2DetachedOnAncestor() }
@@ -1877,7 +1893,7 @@ final class WorktreeCleanupCoreTests: XCTestCase {
     func testRound2Fix2EachPathIsCheckedRightBeforeRemoval() throws { try WTCases.r2_2EachPathIsCheckedRightBeforeRemoval() }
     func testRound2Fix3XcodePackageCheckoutsAreNotForeign() throws { try WTCases.r2_3XcodePackageCheckoutsAreNotForeign() }
     func testRound2Fix5RebaseIntermediatesAreNotOrphans() throws { try WTCases.r2_5RebaseIntermediatesAreNotOrphans() }
-    func testRound2Fix7SubtreeRescanCatchesLateChanges() throws { try WTCases.r2_7SubtreeRescanCatchesLateChanges() }
+    func testRound2Fix7GroupRemovalIsViewOnly() throws { try WTCases.r2_7GroupRemovalIsViewOnly() }
 
     // Third review round.
     func testRound3Fix1DependencyCheckoutsWithLocalWorkBlock() throws { try WTCases.r3_1DependencyCheckoutsAreInspected() }
@@ -2252,7 +2268,12 @@ extension WorktreeCleanupCoreTests {
         let node = try WTCases.node(sb, wt)
         XCTAssertEqual(node.verdict, .unique)
         try sb.git(["update-ref", "refs/cala-backups", "HEAD"])
-        XCTAssertNotNil(WorktreeCleanupCore.remove(node, repoRoot: sb.repo, busyDirs: []))
+        var verifiedSnapshot = false
+        WorktreeCleanupCore.beforeSnapshotVerification = { path in verifiedSnapshot = path == wt }
+        let problem = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
+        XCTAssertTrue(verifiedSnapshot)
+        XCTAssertEqual(problem, node.name + ": " + tx("Kept this worktree because Git could not verify or save its registration.",
+                                                     "Se conservó el worktree porque Git no pudo verificar o guardar su registro."))
         XCTAssertTrue(wtExists(wt + "/config/ports.env"))
     }
 
@@ -2727,7 +2748,7 @@ extension WorktreeCleanupCoreTests {
         let loose = sb.repo + "/.git/objects/" + blob.prefix(2) + "/" + blob.dropFirst(2)
         try FileManager.default.removeItem(atPath: String(loose))
         let issue = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
-        XCTAssertTrue(try XCTUnwrap(issue).contains("objetos de la copia"))
+        XCTAssertTrue(try XCTUnwrap(issue).contains(tx("all backup objects", "todos los objetos de la copia")))
         XCTAssertEqual(WTCases.calaRefs(sb), [prior])
         XCTAssertEqual(WTCases.refValue(sb, prior), pending)
         XCTAssertEqual(WTCases.text(wt + "/draft"), "keep my changes")

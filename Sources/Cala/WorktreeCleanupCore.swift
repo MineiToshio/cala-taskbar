@@ -209,7 +209,13 @@ struct WorktreeIgnoredLossSummary: Equatable {
         guard !known.isEmpty else { return nil }
         for separator in path.indices where path[separator] == 47 {
             let prefix = path.prefix(upTo: separator)
-            if known.contains(prefix) { return prefix }
+            guard known.contains(prefix) else { continue }
+            if prefix.split(separator: 47).last == Data(".turbo".utf8) {
+                let child = path.suffix(from: separator + 1)
+                guard let relative = String(data: child, encoding: .utf8),
+                      WorktreeCleanupCore.isTurboOutput(relative) else { return nil }
+            }
+            return prefix
         }
         return nil
     }
@@ -402,14 +408,48 @@ enum WorktreeGit {
             + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]).joined(separator: ":")
     }
 
-    static func ownerOtherThanCurrent(_ path: String) -> String? {
+    /// Replaced by tests, which cannot create files owned by another account.
+    static var ownerReader: (String) -> uid_t? = { path in
         var info = stat()
-        guard lstat(path, &info) == 0, info.st_uid != geteuid() else { return nil }
+        return lstat(path, &info) == 0 ? info.st_uid : nil
+    }
+
+    static func ownerOtherThanCurrent(_ path: String) -> String? {
+        guard let uid = ownerReader(path), uid != geteuid() else { return nil }
         var record = passwd(), result: UnsafeMutablePointer<passwd>?
         var buffer = [CChar](repeating: 0, count: 4096)
-        guard getpwuid_r(info.st_uid, &record, &buffer, buffer.count, &result) == 0,
-              result != nil, let name = record.pw_name else { return String(info.st_uid) }
+        guard getpwuid_r(uid, &record, &buffer, buffer.count, &result) == 0,
+              result != nil, let name = record.pw_name else { return String(uid) }
         return String(cString: name)
+    }
+
+    /// Reads that never start a configured program: no filter, hook, submodule, external diff or transport.
+    /// Anything else needs a `WorktreeConfigView`.
+    private static let plainReads: Set<String> = [
+        "bundle", "cat-file", "check-attr", "check-ignore", "config", "diff-index", "for-each-ref", "hash-object", "log",
+        "ls-files", "ls-tree", "merge-base", "pack-objects", "reflog", "rev-list", "rev-parse", "show", "show-ref", "stripspace",
+        "symbolic-ref", "worktree list"]
+    /// Writers that fire no hook. Any other one first turns off the hooks named in the configuration.
+    private static let hookFree: Set<String> = [
+        "bundle", "commit-tree", "for-each-ref", "hash-object", "pack-objects", "rev-parse", "symbolic-ref", "unpack-objects"]
+
+    private static func subcommand(_ args: [String]) -> String {
+        var rest = args[...]
+        while let first = rest.first, first.hasPrefix("-") { rest = rest.dropFirst(first == "-c" || first == "-C" ? 2 : 1) }
+        // `worktree add` checks files out. Only its listing is a plain read.
+        return rest.prefix(rest.first == "worktree" ? 2 : 1).joined(separator: " ")
+    }
+
+    /// Git 2.54 also runs hooks named in the configuration (`hook.<name>.command`), which `core.hooksPath` does not
+    /// cover. nil when they cannot be listed or named exactly.
+    private static func configuredHooks(_ cwd: String?) -> [String]? {
+        let r = readData(["config", "-z", "--name-only", "--get-regexp", #"^hook\."#], cwd: cwd)
+        if r.status == 1, r.out.isEmpty, r.err.isEmpty { return [] }
+        guard r.status == 0, let text = String(data: r.out, encoding: .utf8) else { return nil }
+        return Set(text.split(separator: "\0").compactMap { key -> String? in
+            guard let start = key.firstIndex(of: "."), let end = key.lastIndex(of: "."), start < end else { return nil }
+            return String(key[key.index(after: start)..<end])
+        }).sorted()
     }
 
     private static func trustedReadPath(_ cwd: String) -> String? {
@@ -451,6 +491,18 @@ enum WorktreeGit {
                                consume: ((ArraySlice<UInt8>) -> Bool)? = nil)
         -> (status: Int32, out: Data, err: String) {
         guard let executable else { return (-1, Data(), "git not available") }
+        let command = subcommand(args)
+        // Commands that compare working files start the programs a repository configures. They only run on a private
+        // copy of its configuration (`WorktreeConfigView`), so one added later without it fails instead of running them.
+        guard !readOnly || plainReads.contains(command) || extraEnv["GIT_COMMON_DIR"] != nil else {
+            return (-1, Data(), "configuration not isolated")
+        }
+        // Before taking a slot: this read needs one too.
+        var hooks: [String] = []
+        if !readOnly, !hookFree.contains(command) {
+            guard let names = configuredHooks(cwd) else { return (-1, Data(), "could not rule out configured hooks") }
+            hooks = names
+        }
         let cancelled = readOnly ? cancellation : { false }
         let waitUntil = ProcessInfo.processInfo.systemUptime + timeout
         while slots.wait(timeout: .now() + .milliseconds(25)) != .success {
@@ -467,22 +519,29 @@ enum WorktreeGit {
         env["GIT_NO_REPLACE_OBJECTS"] = "1"
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_OPTIONAL_LOCKS"] = "0"
+        // Overrides any protocol.<name>.allow, which would win over protocol.allow=never.
+        env["GIT_ALLOW_PROTOCOL"] = ""
+        if !hooks.isEmpty {
+            // The environment form accepts any name. "-c" splits at the first "=".
+            let first = Int(env["GIT_CONFIG_COUNT"] ?? "") ?? 0
+            for (i, name) in hooks.enumerated() {
+                env["GIT_CONFIG_KEY_\(first + i)"] = "hook." + name + ".enabled"
+                env["GIT_CONFIG_VALUE_\(first + i)"] = "false"
+            }
+            env["GIT_CONFIG_COUNT"] = String(first + hooks.count)
+        }
         env["LC_ALL"] = "C"
         env["PATH"] = searchPath(env["PATH"])
-        var options = readOnly
-            ? ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.hooksPath=/dev/null"]
-            : []
-        options += ["-c", "log.showSignature=false", "-c", "gpg.program=false", "-c", "gpg.ssh.program=false",
+        var options = readOnly ? ["-c", "core.untrackedCache=false"] : []
+        options += ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.alternateRefsCommand=:",
+                    "-c", "log.showSignature=false", "-c", "gpg.program=false", "-c", "gpg.ssh.program=false",
                     "-c", "gpg.x509.program=false", "-c", "core.pager=cat", "-c", "diff.external=",
                     "-c", "core.sshCommand=false", "-c", "protocol.allow=never"]
-        if readOnly, let cwd, let root = trustedReadPath(cwd) {
+        // Another account's repository. `plainReads` start nothing, whatever its configuration says or changes to.
+        if readOnly, plainReads.contains(command), let cwd, let root = trustedReadPath(cwd) {
             options += ["-c", "safe.directory=" + root]
         }
-        // Filter overrides precede the subcommand. Count status under its own name even with LFS configured.
-        var command = args[...]
-        while command.first == "-c" { command = command.dropFirst(2) }
-        let phase = command.starts(with: ["worktree", "list"]) ? "git worktree list" : "git " + (command.first ?? "read")
-        return CleanupTiming.measure(phase) {
+        return CleanupTiming.measure("git " + (command.isEmpty ? "read" : command)) {
             runProcess(executable, options + args, cwd: cwd, env: env, timeout: timeout, input: input,
                        files: files, inputFile: inputFile, cwdFD: cwdFD, consume: consume, isCancelled: cancelled)
         }
@@ -602,6 +661,102 @@ enum WorktreeGit {
             while waitpid(leader, &status, 0) < 0 && errno == EINTR {}
         }
         return failure(problem)
+    }
+}
+
+/// `git status` and `git diff` start whatever a repository's configuration names: filters, submodule checks. Here they
+/// never read that configuration. Cala lists it once (listing starts nothing), keeps the settings below in a private
+/// folder and gives Git that folder instead, with links to the real objects and refs. A setting that changes meanwhile
+/// has no effect, and Git needs no exception to read another account's repository.
+final class WorktreeConfigView {
+    /// A clean or process filter is configured in any scope: Git's comparison without it may not match the raw bytes.
+    let hasFilters: Bool
+    private let wt: String, directory: String
+    private let environment: [String: String]
+
+    /// Settings that change how files are compared or refs are read, and only hold data. Do not add one that names a
+    /// program or another configuration file. `extensions.*` is kept whole so that Git refuses one it does not know.
+    private static let settings: Set<String> = [
+        "core.repositoryformatversion", "core.filemode", "core.symlinks", "core.ignorecase", "core.precomposeunicode",
+        "core.protecthfs", "core.protectntfs", "core.trustctime", "core.checkstat", "core.ignorestat", "core.autocrlf",
+        "core.eol", "core.safecrlf", "core.checkroundtripencoding", "core.excludesfile", "core.attributesfile",
+        "core.sparsecheckout", "core.sparsecheckoutcone", "core.bigfilethreshold", "core.preloadindex", "index.sparse",
+        "index.threads", "status.renames", "status.renamelimit", "diff.renames", "diff.renamelimit", "diff.algorithm",
+        "diff.indentheuristic"]
+    private static let shared = ["objects", "refs", "packed-refs", "reftable", "info", "logs", "shallow", "modules", "worktrees"]
+
+    /// `gitDir` and `commonDir` when the caller already knows them. nil, with Git's message, when anything is unclear.
+    static func open(_ wt: String, gitDir: String? = nil, commonDir: String? = nil, error: inout String) -> WorktreeConfigView? {
+        var gitDir = gitDir, commonDir = commonDir
+        if gitDir == nil || commonDir == nil {
+            let r = WorktreeGit.readData(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], cwd: wt)
+            let lines = String(data: r.out, encoding: .utf8)?.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) ?? []
+            guard r.status == 0, lines.count == 4, let id = WorktreeDirectoryID.read(wt), WorktreeDirectoryID.read(lines[0]) == id else {
+                error = r.err
+                return nil
+            }
+            (gitDir, commonDir) = (lines[1], lines[2])
+        }
+        guard let gitDir, let commonDir else { return nil }
+        let list = WorktreeGit.readData(["config", "--list", "-z"], cwd: wt)
+        guard list.status == 0, list.err.isEmpty else { error = list.err; return nil }
+        var hasFilters = false
+        var text = Data()
+        for record in list.out.split(separator: 0) {
+            let end = record.firstIndex(of: 10) ?? record.endIndex
+            // Names that are not UTF-8 only occur in subsections: judged as filters here, never copied.
+            let key = String(decoding: record[..<end], as: UTF8.self)
+            if key.hasPrefix("filter."), key.hasSuffix(".clean") || key.hasSuffix(".process") { hasFilters = true }
+            let parts = key.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 2, settings.contains(key) || (parts[0] == "extensions" && parts[1] != "worktreeconfig") else { continue }
+            text.append(contentsOf: "[\(parts[0])]\n\t\(parts[1])".utf8)
+            if end < record.endIndex {
+                text.append(contentsOf: " = \"".utf8)
+                for byte in record[(end + 1)...] {
+                    switch byte {
+                    case 10: text.append(contentsOf: "\\n".utf8)
+                    case UInt8(ascii: "\""), UInt8(ascii: "\\"): text.append(contentsOf: [UInt8(ascii: "\\"), byte])
+                    default: text.append(byte)
+                    }
+                }
+                text.append(UInt8(ascii: "\""))
+            }
+            text.append(10)
+        }
+        var template = (WorktreeCleanupCore.realPath(NSTemporaryDirectory()) + "/cala-config-XXXXXX").utf8CString
+        guard let directory = template.withUnsafeMutableBufferPointer({ mkdtemp($0.baseAddress!).map { String(cString: $0) } }) else { return nil }
+        let view = WorktreeConfigView(wt: wt, directory: directory, gitDir: gitDir, hasFilters: hasFilters)
+        guard FileManager.default.createFile(atPath: directory + "/config", contents: text),
+              shared.allSatisfy({ symlink(commonDir + "/" + $0, directory + "/" + $0) == 0 }) else { return nil }
+        return view
+    }
+
+    private init(wt: String, directory: String, gitDir: String, hasFilters: Bool) {
+        self.wt = wt
+        self.directory = directory
+        self.hasFilters = hasFilters
+        environment = ["GIT_DIR": gitDir, "GIT_COMMON_DIR": directory, "GIT_WORK_TREE": wt, "GIT_CONFIG_GLOBAL": "/dev/null",
+                       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_PARAMETERS": ""]
+    }
+
+    deinit {
+        for name in Self.shared + ["config"] { unlink(directory + "/" + name) }
+        rmdir(directory)
+    }
+
+    /// Changes inside a submodule are not looked for: that starts Git there, with the submodule's own configuration.
+    /// The caller judges each submodule as the separate repository it is.
+    func status(_ options: [String], timeout: TimeInterval = 10) -> (status: Int32, out: String, err: String) {
+        read(["status", "--ignore-submodules=dirty", "--porcelain=v1", "-z"] + options, timeout: timeout)
+    }
+
+    func lineCounts() -> (status: Int32, out: String, err: String) {
+        // `git diff` otherwise rewrites the index on its way out, which would make an idle copy look recently used.
+        read(["-c", "diff.autoRefreshIndex=false", "diff", "HEAD", "--ignore-submodules=dirty", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"], timeout: 10)
+    }
+
+    private func read(_ args: [String], timeout: TimeInterval) -> (status: Int32, out: String, err: String) {
+        withExtendedLifetime(self) { WorktreeGit.readText(args, cwd: wt, timeout: timeout, extraEnv: environment) }
     }
 }
 
@@ -793,11 +948,6 @@ enum WorktreeCleanupCore {
         return CleanupFS.sameVolumeAsHome(resolved, home: home)
     }
 
-    static func canInspectStatus(_ path: String) -> Bool {
-        let result = WorktreeGit.readText(["config", "--get-regexp", #"^filter\..*\.(clean|process)$"#], cwd: path)
-        return result.status == 1 && result.out.isEmpty && result.err.isEmpty
-    }
-
     private static func evaluate(_ e: WorktreeListEntry, children: [WorktreeNode], parentBranch: String?,
                                  ctx: RepoContext, busyDirs: [String]?, retiredContainers: [String: WorktreeDirectoryID],
                                  pinInventory: Bool) -> WorktreeNode {
@@ -953,32 +1103,16 @@ enum WorktreeCleanupCore {
         var filterReview: WorktreeFilterReview?
     }
 
-    /// Inspect attributes before invoking status. Scan reads never run a repo's external filter commands.
-    /// Preserve staged facts from status, even when a filtered working file cannot be compared.
-    private static func filterOptions(wt: String, paths: [String], status: inout ClassificationStatus)
-        -> (options: [String], filtered: Set<String>)? {
-        let config = WorktreeGit.readText(["config", "-z", "--name-only", "--get-regexp",
-                                       #"^filter\..*\.(clean|process|required)$"#], cwd: wt)
-        guard config.status == 0 || (config.status == 1 && config.out.isEmpty && config.err.isEmpty) else {
-            status.issue = .init(git: .attributes, stderr: config.err)
-            return nil
-        }
-        let drivers = Set(config.out.split(separator: "\0").compactMap { key -> String? in
-            let name = key.dropFirst("filter.".count)
-            guard let separator = name.lastIndex(of: ".") else { return nil }
-            return String(name[..<separator])
-        })
-        let options = drivers.sorted().flatMap { driver in
-            ["-c", "filter.\(driver).process=", "-c", "filter.\(driver).clean=",
-             "-c", "filter.\(driver).smudge=", "-c", "filter.\(driver).required=false"]
-        }
-        guard !paths.isEmpty else { return (options, []) }
+    /// The files whose attributes name a filter. Status runs without filters (`WorktreeConfigView`), so it cannot
+    /// compare these.
+    private static func filteredPaths(wt: String, paths: [String], status: inout ClassificationStatus) -> Set<String> {
+        guard !paths.isEmpty else { return [] }
         let attrs = WorktreeGit.readText(["check-attr", "-z", "--stdin", "filter"], cwd: wt,
                                      input: Data(paths.map { $0 + "\0" }.joined().utf8))
         let fields = attrs.out.split(separator: "\0", omittingEmptySubsequences: false)
         guard attrs.status == 0, fields.count == paths.count * 3 + 1, readWarning(attrs.err) == nil else {
             status.issue = .init(git: .attributes, stderr: attrs.err)
-            return (options, Set(paths))
+            return Set(paths)
         }
         var filtered = Set<String>(), used: [String: Int] = [:]
         for i in stride(from: 0, to: fields.count - 1, by: 3) {
@@ -995,7 +1129,7 @@ enum WorktreeCleanupCore {
             status.filterReview = .init(driver: used.keys.sorted().joined(separator: ", "),
                                         count: filtered.count, missingLFS: missingLFS)
         }
-        return (options, filtered)
+        return filtered
     }
 
     private static func changes(in wt: String, head: String, childPaths: [String], parentBranch: String?,
@@ -1003,27 +1137,25 @@ enum WorktreeCleanupCore {
                                 classificationOnly: Bool, status: inout ClassificationStatus)
         -> Result<(changes: [WorktreeFileChange], regenerable: [WorktreeRegenerableDir],
                    ignoredActivity: Date?, ignoredActivityIncomplete: Bool), WorktreeCleanupError> {
-        var options: [String] = [], filtered = Set<String>()
+        var filtered = Set<String>(), configError = ""
         let ls: (status: Int32, out: String, err: String)
+        guard let view = WorktreeConfigView.open(wt, gitDir: ctx.adminDir(for: wt), commonDir: ctx.commonDir, error: &configError) else {
+            status.issue = .init(git: .attributes, stderr: configError)
+            return .failure(.init(message: status.issue?.text ?? "git config failed"))
+        }
         if classificationOnly {
             ls = WorktreeGit.readText(["ls-files", "-v", "-z"], cwd: wt)
             if ls.status != 0 { status.issue = .init(git: .index, stderr: ls.err) }
             let tracked = ls.status == 0 ? ls.out.split(separator: "\0").map { String($0.dropFirst(2)) } : []
-            guard let result = filterOptions(wt: wt, paths: Array(Set(tracked)), status: &status) else {
-                return .failure(.init(message: status.issue?.text ?? "git config failed"))
-            }
-            (options, filtered) = result
-            // Git must not run a nested repo's filter or walk submodule contents.
-            // The physical inventory rejects nested Git folders before a copy can be confirmed.
+            filtered = filteredPaths(wt: wt, paths: Array(Set(tracked)), status: &status)
         } else {
-            guard canInspectStatus(wt) else {
+            guard !view.hasFilters else {
                 return .failure(.init(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git.")))
             }
             ls = WorktreeGit.readText(["ls-files", "-v", "-z"], cwd: wt, timeout: 300)
         }
-        let st = WorktreeGit.readText(options + ["status", classificationOnly ? "--ignore-submodules=dirty" : "--ignore-submodules=none",
-                                                "--porcelain=v1", "-z", "--untracked-files=all",
-                                                "--ignored=matching"], cwd: wt)
+        // A submodule's own changes are not listed. A copy holding one is refused whole by `foreignNested`.
+        let st = view.status(["--untracked-files=all", "--ignored=matching"])
         if st.status != 0 || readWarning(st.err) != nil {
             status.issue = .init(git: .status, stderr: st.err)
             if st.status != 0 || !classificationOnly {
@@ -1163,7 +1295,7 @@ enum WorktreeCleanupCore {
         // Line counts of tracked changes ("-" for binaries).
         var numstat: [String: (Int, Int, Bool)] = [:]
         if raw.contains(where: { isTrackedStatus($0.status) && $0.status != hiddenStatus }) {
-            let ns = WorktreeGit.readText(["diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"], cwd: wt)
+            let ns = view.lineCounts()
             if ns.status == 0 {
                 for rec in ns.out.split(separator: "\0") {
                     let parts = rec.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
@@ -1559,9 +1691,10 @@ enum WorktreeCleanupCore {
     /// every commit of its HEAD, branches, tags, stash and reflogs is on a remote-tracking branch. Otherwise it blocks like any other repository inside (an editable
     /// `pip install -e git+…` with a local fix, say).
     static func dependencyCheckout(_ dir: String) -> NestedSearch {
-        guard canInspectStatus(dir) else { return .unreadable(dir) }
-        let st = WorktreeGit.readText(["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"],
-                                 cwd: dir, timeout: 120)
+        var configError = ""
+        guard let view = WorktreeConfigView.open(dir, error: &configError), !view.hasFilters else { return .unreadable(dir) }
+        // `dependencyCache` finds each populated submodule by its own `.git` and judges it here in turn.
+        let st = view.status(["--untracked-files=normal", "--ignored=matching"], timeout: 120)
         guard st.status == 0, readWarning(st.err) == nil else { return .unreadable(dir) }
         for (status, path) in parseStatus(st.out) {
             let isDir = path.hasSuffix("/")
@@ -1712,7 +1845,8 @@ enum WorktreeCleanupCore {
             metadataCount = 0
             walk(path, shouldContinue: { complete && !isCancelled() }, inspect)
         }
-        guard complete, !isCancelled(), files.ignored.isSubset(of: ignored), WorktreeDirectoryID.read(path) == id else { return nil }
+        guard complete, !isCancelled(), files.ignored.isSubset(of: ignored),
+              !holdsBareRepository(ignored), WorktreeDirectoryID.read(path) == id else { return nil }
         var remaining = CleanupLimits.snapshotMaxBytes
         var omitted = Set<String>()
         for change in node.changes where !change.status.contains("D") && change.status != "!!" {
@@ -1750,7 +1884,7 @@ enum WorktreeCleanupCore {
             readPinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled, preview: files,
                                 entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 })
         }
-        guard let inventory, inventory.identity == id else { return }
+        guard let inventory, inventory.identity == id, !holdsBareRepository(inventory.previewLosses) else { return }
         if node.mayExceedSnapshotLimits || node.verificationProblem != nil || node.filterReview != nil {
             guard let raw = try? rawTree(node, store: false) else { return }
             node.omittedFiles = Set(raw.omitted.keys)
@@ -1785,7 +1919,7 @@ enum WorktreeCleanupCore {
               let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled, entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
               let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled,
                                               entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
-              let ignored = ignoredLosses(node.path) else { return }
+              let ignored = ignoredLosses(node.path), !holdsBareRepository(ignored) else { return }
         // An ignore rule proves exclusion from Git, never that the contents can be recreated.
         // Reconcile byte-for-byte so that normalization or a collapsed Git entry cannot hide a file.
         let listed = WorktreeGit.readData(["ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd: node.path)
@@ -1805,6 +1939,26 @@ enum WorktreeCleanupCore {
         node.ignoredPaths = ignored
         node.adminInventory = metadata
         node.pinnedInventory = inventory
+    }
+
+    /// Bare repositories keep HEAD, objects and refs directly in the repository folder.
+    private static func holdsBareRepository(_ paths: Set<Data>) -> Bool {
+        let head = Data("HEAD".utf8), suffix = Data("/HEAD".utf8)
+        let roots = Set(paths.compactMap { path -> Data? in
+            guard path == head || path.suffix(suffix.count) == suffix else { return nil }
+            return path.dropLast(head.count)
+        })
+        guard !roots.isEmpty else { return false }
+        let objects = Data("objects".utf8), refs = Data("refs".utf8), packed = Data("packed-refs".utf8)
+        var stores = Set<Data>(), references = Set<Data>()
+        for path in paths {
+            for part in path.split(separator: 47).dropLast() where part == objects || part == refs {
+                let root = path.prefix(upTo: part.startIndex)
+                guard roots.contains(root) else { continue }
+                if part == objects { stores.insert(root) } else { references.insert(root) }
+            }
+        }
+        return stores.contains { references.contains($0) || paths.contains($0 + packed) }
     }
 
     private static func ignoredLosses(_ path: String) -> Set<Data>? {
@@ -2243,10 +2397,16 @@ enum WorktreeCleanupCore {
                 let marker = comment.status == 0 ? comment.out.trimmingCharacters(in: .newlines) : "#"
                 let scissors = Data((marker + " ------------------------ >8 ------------------------").utf8)
                 let text = data.split(separator: 10, omittingEmptySubsequences: false).prefix { $0 != scissors }
-                let stripped = WorktreeGit.readData(["stripspace", "--strip-comments"], cwd: repo,
-                                                     input: Data(text.joined(separator: [10])))
+                let message = Data(text.joined(separator: [10]))
+                let stripped = WorktreeGit.readData(["stripspace", "--strip-comments"], cwd: repo, input: message)
                 guard stripped.status == 0, stripped.err.isEmpty else { throw registrationFailure }
                 draft = stripped.out.isEmpty ? nil : stripped.out
+                // Git leaves a blank line above its instructions. A subject like "#123 Fix" starts on the first line.
+                if draft == nil, text.first?.contains(where: { ![9, 13, 32].contains($0) }) == true {
+                    let whole = WorktreeGit.readData(["stripspace"], cwd: repo, input: message)
+                    guard whole.status == 0, whole.err.isEmpty, !whole.out.isEmpty else { throw registrationFailure }
+                    draft = whole.out
+                }
                 continue
             }
             guard operationHead || path == "config.worktree" || path.hasPrefix("refs/") || path.hasPrefix("logs/") else {
@@ -2298,14 +2458,25 @@ enum WorktreeCleanupCore {
         guard sawHeadLog || isUnborn(head), pinnedInventory(admin) == inventory else { throw registrationFailure }
         // Do not infer reachability from reflog subjects. Keep both sides of resets
         // and every local ref target that shared branches, remotes and tags do not reach.
-        let ids = candidates.sorted()
+        var ids = candidates.sorted()
         if !ids.isEmpty {
             let types = WorktreeGit.readText(["--no-replace-objects", "cat-file", "--batch-check=%(objecttype)"],
-                                        cwd: repo, input: Data((ids.joined(separator: "\n") + "\n").utf8))
-            guard types.status == 0, types.err.isEmpty, types.out == String(repeating: "commit\n", count: ids.count)
-            else {
-                throw WorktreeCleanupError(message: tx("Kept the worktree. A commit in the Git records or FETCH_HEAD is missing or unreadable.",
-                    "Se conservó el worktree. Falta un commit del registro de Git o de FETCH_HEAD, o no se pudo leer."))
+                                             cwd: repo, input: Data((ids.joined(separator: "\n") + "\n").utf8))
+            let kinds = types.out.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+            let unreadable = WorktreeCleanupError(message: tx("Kept the worktree. A commit in the Git records or FETCH_HEAD is missing or unreadable.",
+                "Se conservó el worktree. Falta un commit del registro de Git o de FETCH_HEAD, o no se pudo leer."))
+            guard types.status == 0, types.err.isEmpty, types.out.last == "\n", kinds.count == ids.count,
+                  kinds.allSatisfy({ $0 == "commit" || $0 == "tag" }) else { throw unreadable }
+            if kinds.contains("tag") {
+                // FETCH_HEAD and MERGE_HEAD can name an annotated tag already kept by a shared tag ref.
+                let tags = WorktreeGit.readText(["for-each-ref", "--format=%(objectname)", "refs/tags"], cwd: repo)
+                guard tags.status == 0, tags.err.isEmpty else { throw unreadable }
+                let named = Set(tags.out.split(separator: "\n").map(String.init))
+                ids = try zip(ids, kinds).compactMap { id, kind in
+                    if kind == "commit" { return id }
+                    guard named.contains(id) else { throw unreadable }
+                    return nil
+                }
             }
         }
         for i in stride(from: 0, to: ids.count, by: 256) {
@@ -2831,6 +3002,7 @@ enum WorktreeCleanupCore {
 
         var fileCount: Int { entries.values.lazy.filter { !$0.isDirectory }.count }
         var metadataCount: Int { entries.values.lazy.filter { $0.hasMetadata || $0.hardLinked }.count }
+        var holdsBareRepository: Bool { WorktreeCleanupCore.holdsBareRepository(files) }
         fileprivate var files: Set<Data> { Set(entries.compactMap { $0.value.isDirectory ? nil : $0.key }) }
     }
 
@@ -3087,7 +3259,7 @@ enum WorktreeCleanupCore {
     }
 
     private static let projectDependencyLayouts: [ProjectDependencyLayout] = [
-        .init(directories: ["node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache"],
+        .init(directories: ["node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".turbo/cache", ".parcel-cache"],
               manifests: ["package.json"], locks: ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]),
         .init(directories: ["Pods"], manifests: ["Podfile"], locks: ["Podfile.lock"]),
         .init(directories: [".venv", "venv"], manifests: ["pyproject.toml", "requirements.txt", "Pipfile"],
@@ -3100,6 +3272,20 @@ enum WorktreeCleanupCore {
               locks: ["gradle.lockfile"]),
         .init(directories: ["vendor/bundle"], manifests: ["Gemfile"], locks: ["Gemfile.lock"]),
     ]
+
+    static func isTurboOutput(_ relative: String) -> Bool {
+        guard let slash = relative.firstIndex(of: "/") else { return relative.hasPrefix("turbo-") && relative.hasSuffix(".log") }
+        return generatedPairs.contains { $0.0 == ".turbo" && $0.1 == relative[..<slash] }
+    }
+
+    private static func holdsOnlyTurboOutput(_ path: String) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
+        return names.allSatisfy { name in
+            let child = path + "/" + name
+            if isRealDirectory(child) { return isTurboOutput(name + "/") }
+            return isRegularFile(child) && isTurboOutput(name)
+        }
+    }
 
     private static func requirementsArePinned(_ text: String) -> Bool {
         let exact = #"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._, -]+\])?\s*==\s*v?[0-9][A-Za-z0-9._+!-]*(?:\s*;[^#]+)?$"#
@@ -3213,6 +3399,7 @@ enum WorktreeCleanupCore {
         let git = wt + "/.git"
         guard owned(wt), owned(git), let rel = relative(path, to: wt), realDirectoryChain(wt: wt, rel: rel),
               !pathExists(git + "/index.lock"), errno == ENOENT else { return nil }
+        if path.hasSuffix("/.turbo"), !holdsOnlyTurboOutput(path) { return nil }
         let parent = (path as NSString).deletingLastPathComponent
         var inputs = Set<String>()
         var checksWorkspace = false
@@ -3250,6 +3437,14 @@ enum WorktreeCleanupCore {
         }
         guard result[git + "/index"] != nil, result[git + "/HEAD"] != nil else { return nil }
         return result
+    }
+
+    /// External ignore rules can change without changing any project file.
+    static func isIgnored(wt: String, path: String) -> Bool {
+        guard let rel = relative(path, to: wt) else { return false }
+        let input = Data((rel + "/\0").utf8)
+        let result = WorktreeGit.readData(["check-ignore", "-z", "--stdin"], cwd: wt, input: input)
+        return result.status == 0 && result.err.isEmpty && result.out == input
     }
 
     /// Classifies folders for verified deletion, only in the main checkout.
@@ -3462,7 +3657,7 @@ enum WorktreeCleanupCore {
                   !result.contains(where: { relative(path, to: $0.path) != nil }),
                   let identity = WorktreeDirectoryID.read(path) else { continue }
             let inventory = pinInventory ? pinnedInventory(path, isCancelled: isCancelled, entryOwner: entryOwner) : nil
-            guard !pinInventory || inventory != nil,
+            guard !pinInventory || inventory?.holdsBareRepository == false,
                   realDirectoryChain(wt: wt, rel: rel), WorktreeDirectoryID.read(path) == identity else { continue }
             let state = markers.sorted().map { marker in
                 marker + "\0" + fingerprint(wt + "/" + marker, hash: hashes[marker])

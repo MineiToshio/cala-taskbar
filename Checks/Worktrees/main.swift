@@ -32,7 +32,9 @@ func wtRun(_ executable: String, _ arguments: [String], cwd: String? = nil) -> (
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
     if let cwd { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
-    var env = ProcessInfo.processInfo.environment
+    var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["LC_ALL"] = "C"
     env["GIT_AUTHOR_NAME"] = "Cala Test"
     env["GIT_AUTHOR_EMAIL"] = "test@example.com"
@@ -60,13 +62,22 @@ final class WTSandbox {
 
     init(withRepo: Bool = true) throws {
         CleanupBundle.applicationSupport = { URL(fileURLWithPath: $0).deletingLastPathComponent() }
-        // Keep the developer's global git config out of the fixtures (and out of the code under test).
+        // Give the code under test the same clean Git environment as fixture setup.
         if WTSandbox.live.isEmpty {
-            WTSandbox.savedEnv = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"].map { key in
-                (key, getenv(key).map { String(cString: $0) })
-            }
+            let inherited = ProcessInfo.processInfo.environment
+            let keys = Set(inherited.keys.filter { $0.hasPrefix("GIT_") }).union(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"])
+            WTSandbox.savedEnv = keys.map { ($0, inherited[$0]) }
+            for key in keys { unsetenv(key) }
             setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1)
             setenv("GIT_CONFIG_NOSYSTEM", "1", 1)
+            // Foundation spells a /private/tmp home as /tmp, which the no-symlinks check rejects.
+            if let home = inherited["CFFIXED_USER_HOME"], wtReal(home).hasPrefix("/private/tmp/") {
+                let dataHome = "/System/Volumes/Data" + wtReal(home)
+                if wtExists(dataHome) {
+                    WTSandbox.savedEnv.append(("CFFIXED_USER_HOME", home))
+                    setenv("CFFIXED_USER_HOME", dataHome, 1)
+                }
+            }
         }
         base = wtReal(NSTemporaryDirectory()) + "/cala-wt-" + UUID().uuidString
         repo = base + "/repo"

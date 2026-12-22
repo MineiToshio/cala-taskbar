@@ -416,10 +416,18 @@ final class MusicYouTubeTests: XCTestCase {
         completions.first?(.success("late"))
         XCTAssertEqual(aborts, 1)
 
+        let started = expectation(description: "cancellable reply started")
         let task = Task { @MainActor in
-            try await MusicWebReply<String>().run(timeout: .seconds(3), abort: { aborts += 1 }) { completions.append($0) }
+            try await MusicWebReply<String>().run(timeout: .seconds(3), abort: { aborts += 1 }) {
+                completions.append($0)
+                started.fulfill()
+            }
         }
-        while completions.count < 2 { await Task.yield() }
+        guard await XCTWaiter().fulfillment(of: [started], timeout: 2) == .completed else {
+            task.cancel()
+            _ = await task.result
+            return XCTFail("The cancellable reply did not start")
+        }
         task.cancel()
         do {
             _ = try await task.value

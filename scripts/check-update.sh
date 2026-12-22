@@ -28,7 +28,7 @@ fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-python3 - "$out" <<'PY'
+python3 -E - "$out" <<'PY'
 import base64
 import json
 import os

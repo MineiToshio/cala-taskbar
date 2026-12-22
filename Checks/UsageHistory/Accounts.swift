@@ -228,6 +228,7 @@ private func weeklyArchive(accounts: Int, burn: Double, until end: Date) -> (lin
 
 private func write(_ lines: [Date: Data], to sessions: URL) throws {
     let format = DateFormatter()
+    format.locale = Locale(identifier: "en_US_POSIX")
     format.calendar = calendarUTC()
     format.timeZone = TimeZone(identifier: utc)
     format.dateFormat = "yyyy/MM/dd"

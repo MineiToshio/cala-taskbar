@@ -8,6 +8,31 @@ final class WorktreeDeletionTests: XCTestCase {
         super.tearDown()
     }
 
+    func testTurboSettingsAreExplicitInPreviewAndInventory() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/topic"
+        try sb.write("package.json", "{}")
+        try sb.write("package-lock.json", "{}")
+        try sb.write(".gitignore", ".turbo/\n")
+        try sb.commit("package")
+        try sb.addWorktree(wt, branch: "topic")
+        for file in ["cache/item", "cookies/id", "daemon/log", "runs/build", "turbo-1.log"] {
+            try sb.write(".turbo/" + file, "generated", in: wt)
+        }
+        let config = ".turbo/config.json"
+        for linked in [false, true] {
+            if linked { try sb.write(config, "settings", in: wt) }
+            let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [], readOnly: true, pinInventory: false)
+            var node = try XCTUnwrap(scan.roots.first)
+            XCTAssertNotNil(WorktreeCleanupCore.previewWorktree(&node, isCancelled: { false }))
+            let preview = node.ignoredLossSummary
+            XCTAssertEqual(preview.explicitPaths, linked ? [Data(config.utf8)] : [])
+            XCTAssertEqual(preview.rebuildFolders, [".turbo"])
+            WorktreeCleanupCore.pinForDeletion(&node)
+            XCTAssertNotNil(node.pinnedInventory)
+            XCTAssertEqual(node.ignoredLossSummary, preview)
+        }
+    }
+
     func testIgnoredDraftAndPatch() throws {
         let sb = try WTSandbox(), wt = sb.repo + "/.claude/worktrees/topic"
         try sb.write(".git/info/exclude", ".next/\n")
@@ -37,6 +62,38 @@ final class WorktreeDeletionTests: XCTestCase {
         XCTAssertEqual(outcome.removed, [wt], outcome.problems.joined())
         let ref = try XCTUnwrap(WTCases.calaRefs(sb).first)
         for path in files { XCTAssertNotEqual(wtRun("/usr/bin/git", ["cat-file", "-e", ref + ":" + path], cwd: sb.repo).status, 0) }
+    }
+
+    func testIgnoredBareRepositoryBlocksPreviewAndPin() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/topic"
+        try sb.write(".gitignore", ".build/\n")
+        try sb.write("Package.swift", "// package")
+        try sb.write("Package.resolved", "{}")
+        for file in ["HEAD", "objects/data", "refs/heads/main"] { try sb.write("fixture/" + file, "tracked") }
+        try sb.commit("package")
+        try sb.addWorktree(wt, branch: "topic")
+        try sb.write(".build/HEAD", "build", in: wt)
+        try sb.write(".build/objects/data", "generated", in: wt)
+        func check(blocked: Bool) throws {
+            let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [], readOnly: true, pinInventory: false)
+            var node = try XCTUnwrap(scan.roots.first)
+            var preview = node
+            XCTAssertEqual(WorktreeCleanupCore.previewWorktree(&preview, isCancelled: { false }) == nil, blocked)
+            WorktreeCleanupCore.previewDeletion(&node, isCancelled: { false })
+            XCTAssertEqual(node.pinnedInventory == nil, blocked)
+            WorktreeCleanupCore.pinForDeletion(&node)
+            XCTAssertEqual(node.pinnedInventory == nil, blocked)
+        }
+        try check(blocked: false)
+        let bare = wt + "/.build/repositories/local"
+        try sb.git(["init", "-q", "--bare", bare])
+        let tree = try sb.git(["write-tree"], in: bare)
+        let commit = try sb.git(["commit-tree", tree, "-m", "local only"], in: bare)
+        try sb.git(["update-ref", "refs/heads/topic", commit], in: bare)
+        try check(blocked: true)
+        try sb.git(["pack-refs", "--all", "--prune"], in: bare)
+        try check(blocked: true)
+        XCTAssertEqual(try sb.git(["show", "-s", "--format=%s", "refs/heads/topic"], in: bare), "local only")
     }
 
     func testChangedPublishedRefs() throws {

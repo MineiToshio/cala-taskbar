@@ -29,15 +29,33 @@ extension WorktreeCleanupCore {
                 throw WorktreeCleanupError(message: tx("This folder is not the main checkout.", "La carpeta no es la copia principal."))
             }
             let children = entries.dropFirst().compactMap { relative($0.path, to: root) }
-            guard canInspectStatus(root) else {
+            let folders = try read(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])
+                .split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            guard folders.count == 3 else {
+                throw WorktreeCleanupError(message: tx("Could not check the main checkout.", "No se pudo revisar la copia principal."))
+            }
+            let admin = folders[0]
+            var configError = ""
+            guard let view = WorktreeConfigView.open(root, gitDir: admin, commonDir: folders[1], error: &configError), !view.hasFilters else {
                 throw WorktreeCleanupError(message: tx("Could not rule out external Git filters.", "No se pudieron descartar filtros externos de Git."))
             }
-            let tracked = activityOnly ? [] : Set(try read(["ls-files", "-z"]).split(separator: "\0").map(String.init))
-            let status = try read(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status",
-                                   "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"])
+            let index = try read(["ls-files", "--stage", "-z"]).split(separator: "\0").compactMap { record in
+                record.firstIndex(of: "\t").map { (link: record.hasPrefix("160000 "), path: String(record[record.index(after: $0)...])) }
+            }
+            let tracked = Set(index.map(\.path))
+            let checked = view.status(["--ignored=matching", "--untracked-files=normal"])
+            guard checked.status == 0, readWarning(checked.err) == nil else {
+                throw WorktreeCleanupError(message: tx("Could not check the main checkout.", "No se pudo revisar la copia principal."))
+            }
+            let status = checked.out
             var ignored: [String] = [], untracked: [String] = []
-            let admin = try read(["rev-parse", "--path-format=absolute", "--git-dir"])
-            result.lastActivity = recentActivity(wt: root, admin: String(admin.dropLast())).newest
+            result.lastActivity = recentActivity(wt: root, admin: admin).newest
+            // Status does not look inside submodules, so each one counts as active on its folder's date, changed or not.
+            for link in index where link.link && pathExists(root + "/" + link.path + "/.git") {
+                guard let t = modificationTime(root + "/" + link.path) else { continue }
+                let date = Date(timeIntervalSince1970: t)
+                result.lastActivity = max(result.lastActivity ?? date, date)
+            }
             for (xy, path) in parseStatusXY(status) {
                 let rel = path.hasSuffix("/") ? String(path.dropLast()) : path
                 if children.contains(where: { rel == $0 || rel.hasPrefix($0 + "/") || $0.hasPrefix(rel + "/") }) { continue }

@@ -39,6 +39,25 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
+    func testTurboCleanupKeepsProjectSettings() throws {
+        for linked in [false, true] {
+            let name = linked ? "linked" : "plain"
+            let checkout = try project(name, folder: false)
+            try fixture.write(Data(".turbo/\n".utf8), at: name + "/.git/info/exclude")
+            for file in ["cache/item", "runs/build", "turbo-1.log"] {
+                try fixture.write(Data([1]), at: name + "/.turbo/" + file)
+            }
+            if linked { try fixture.write(Data([2]), at: name + "/.turbo/config.json") }
+            let source = ProjectSpaceSource(), ctx = fixture.context(projects: [checkout])
+            let row = try XCTUnwrap(source.discover(ctx).first)
+            let turbo = checkout.repoRoot + "/.turbo"
+            XCTAssertEqual(row.paths, [linked ? turbo + "/cache" : turbo])
+            XCTAssertTrue(source.perform(row, ctx).done)
+            XCTAssertFalse(wtExists(turbo + "/cache/item"))
+            XCTAssertEqual(wtExists(turbo + "/config.json"), linked)
+        }
+    }
+
     func testWorkspaceLockfilesCoverOnlyTheirMembers() throws {
         let locks = [
             ("npm", "package-lock.json", #"{"packages":{"":{},"packages/app":{}}}"#),
@@ -123,6 +142,23 @@ final class ProjectSpaceSourceTests: XCTestCase {
                      "-c", "commit.gpgsign=false", "commit", "-qm", "requirements"], in: checkout.repoRoot)
             let row = try XCTUnwrap(ProjectSpaceSource().discover(fixture.context(projects: [checkout])).first)
             XCTAssertEqual(row.dependencyState, .needsVerification, requirements)
+        }
+    }
+
+    func testBareRepositoryInProjectCacheBlocksBothInventoryPaths() throws {
+        let checkout = try project("project", folder: false)
+        let base = "project/node_modules/mirror/"
+        for file in ["HEAD", "objects/data"] { try fixture.write(Data([1]), at: base + file) }
+        let source = ProjectSpaceSource()
+        var ctx = fixture.context(projects: [checkout])
+        XCTAssertEqual(source.discover(ctx).count, 1)
+        ctx.deferChecks = true
+        let offer = try XCTUnwrap(source.discover(ctx).first)
+        for file in ["refs/heads/main", "packed-refs"] {
+            try fixture.write(Data([2]), at: base + file)
+            XCTAssertTrue(source.prepareForMeasurement(offer, ctx).paths.isEmpty)
+            XCTAssertTrue(source.discover(fixture.context(projects: [checkout])).isEmpty)
+            try FileManager.default.removeItem(atPath: fixture.home + "/" + base + file)
         }
     }
 
@@ -535,6 +571,25 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertEqual(result.freedBytes, 0)
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: outside + "/keep")), Data([42]))
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory + "-original/payload"))
+    }
+
+    func testRechecksExternalIgnoreRuleBeforeDeletion() throws {
+        for changed in [false, true] {
+            let name = changed ? "changed" : "unchanged"
+            let checkout = try project(name, folder: false)
+            try fixture.write(Data(".next/\n".utf8), at: "excludes")
+            try git(["config", "core.excludesFile", fixture.home + "/excludes"], in: checkout.repoRoot)
+            try fixture.write(Data([1]), at: name + "/.next/work")
+            let ctx = fixture.context(projects: [checkout])
+            let engine = CleanupEngine(sources: [ProjectSpaceSource()])
+            var rows: [CleanupRow] = []
+            engine.discoverAll(ctx) { rows = $0 }
+            let row = try XCTUnwrap(rows.first)
+            if changed { try fixture.write(Data(), at: "excludes") }
+            let result = try XCTUnwrap(engine.perform([row], ctx).first)
+            XCTAssertEqual(result.done, !changed, result.problems.joined())
+            XCTAssertEqual(wtExists(checkout.repoRoot + "/.next/work"), changed)
+        }
     }
 
     func testRechecksCleanLockAfterCheckingUse() throws {

@@ -154,4 +154,4 @@ if ! apple_reference=$(/usr/bin/codesign --verify --ignore-resources /bin/bash 2
    [[ $apple_reference == *CSSMERR_TP_NOT_TRUSTED* ]]; then
     apple_reference_unavailable=1
 fi
-CALA_STARTUP_APPLE_FIXTURE_UNAVAILABLE=$apple_reference_unavailable "$out/cala-startup" "${args[@]}"
+TMPDIR="$out/" CALA_STARTUP_APPLE_FIXTURE_UNAVAILABLE=$apple_reference_unavailable "$out/cala-startup" "${args[@]}"
