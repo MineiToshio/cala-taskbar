@@ -101,6 +101,17 @@ for key in en:
         if key not in same and not key.startswith('v12.content.'):
             assert en[key] != es[key], key
 
+# Disclosures the app's behaviour requires, using the labels the app shows.
+disclosures = {
+    'en': ('“ok”', 'Keep player ready', 'YouTube Music (Cala)', 'Sign out of YouTube Music'),
+    'es': ('«ok»', 'Mantener reproductor listo', 'YouTube Music (Cala)', 'Cerrar sesión en YouTube Music'),
+}
+for lang, phrases in disclosures.items():
+    policy = (root / 'content/legal' / f'privacy.{lang}.md').read_text()
+    missing = [phrase for phrase in phrases if phrase not in policy]
+    assert not missing, f'{lang} privacy policy: {missing}'
+    assert phrases[0] in values[lang]['lower.usageTech'], f'{lang}: renewal request undisclosed'
+
 approved_markup = RenderedCopy((design / 'index.html').read_text())
 for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]

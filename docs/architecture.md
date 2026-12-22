@@ -351,10 +351,11 @@ The monitor tracks continuous critical memory pressure and thermal state separat
 
 ## Automated checks
 
-The check executables live outside the SwiftPM app target: each `scripts/check-*.sh` compiles a handful of `Sources/Cala` files together with its `Checks/<name>/` sources into a throwaway executable and runs it. The scripts guard imports where a source file has a framework restriction. `scripts/release.sh` runs every `scripts/check-*.sh` (in parallel; `CALA_CHECKS_SERIAL=1` runs them one by one) before building the release, and `scripts/release.sh --checks-only` runs just the checks on a copy of the working tree. `AGENTS.md` requires them to pass before a change is shipped.
+Apart from `check-xctest.sh`, which runs `swift test`, the check executables live outside the SwiftPM app target: each `scripts/check-*.sh` compiles a handful of `Sources/Cala` files together with its `Checks/<name>/` sources into a throwaway executable and runs it. The scripts guard imports where a source file has a framework restriction. `scripts/release.sh` runs every `scripts/check-*.sh` (in parallel; `CALA_CHECKS_SERIAL=1` runs them one by one) before building the release, and `scripts/release.sh --checks-only` runs just the checks on a copy of the working tree. `AGENTS.md` requires them to pass before a change is shipped.
 
 | Script | Coverage (sources under `Checks/`) |
 |---|---|
+| `scripts/check-xctest.sh` | The `CalaTests` XCTest suite (`swift test`), with a temporary HOME, except two speed-dependent tests it names and counts. See [release.md](release.md) |
 | `scripts/check-rules.sh` | System and restart rules, formatting, calendar text and panel policy (`SystemRules`, `PanelDismiss`) |
 | `scripts/check-startup.sh` | Startup plist parsing, path protections, folder scans, executable signatures, grouping, live matching and measurements, and bilingual summaries (`Startup`) |
 | `scripts/check-edge-intent.sh` | Edge reveal, push and hide-delay rules and the bar-hide policy (`EdgeIntent`) |
