@@ -235,6 +235,36 @@ final class CleanupPresentationTests: XCTestCase {
         }
     }
 
+    func testSameNamedProcessesAreCountedOnceAndListedInDetails() throws {
+        try inSpanish {
+            func process(_ pid: pid_t, _ name: String, _ executable: String = "/fixture/bin/tool") -> WorktreeProcessUsage.Owner {
+                .init(pid: pid, name: name, identity: .init(uid: geteuid(), seconds: 1, microseconds: 0, executable: executable))
+            }
+            let long = String(repeating: "n", count: 40)
+            var modules = dependency("sample", "node_modules", bytes: 100), build = dependency("sample", ".next", bytes: 100)
+            modules.processUsers = [process(8002, "node"), process(8001, "node"), process(8003, "vite")]
+            build.processUsers = [process(8001, "node"), process(8004, long), process(8005, long)]
+            var busy = try worktree("sample", "editing", bytes: 100, shared: false)
+            busy.processUsers = [process(8001, "node"), process(8006, "node")]
+            busy.processOwner = process(8006, "node")
+            let confirmation = CleanupConfirmation(offers: [modules, build], worktrees: [busy], total: .init(freed: 300))
+            XCTAssertEqual(confirmation.processQuitNotice,
+                           "Cala cerrará: \(String(repeating: "n", count: 29))… (2), node (3), vite (se puede perder lo no guardado).")
+
+            func uses(_ facts: [CleanupStatus]) -> [String?] { facts.filter { $0.kind == .process }.map(\.detail) }
+            func closing(_ name: String) -> String { "\(name) está usando esta carpeta. Cala lo cerrará al confirmar." }
+            XCTAssertEqual(uses(modules.cleanupFacts), ["node (pid 8001)", "node (pid 8002)", "vite (pid 8003)"].map(closing))
+            XCTAssertEqual(uses(busy.cleanupFacts()), ["node (pid 8006)", "node (pid 8001)"].map(closing))
+            XCTAssertEqual(Array(modules.cleanupFacts.dropFirst(3)).map(\.label), ["Se regenera"])
+
+            // Nothing is closed when one of them is protected.
+            modules.processUsers.insert(process(8007, "helper", "/System/helper"))
+            XCTAssertEqual(uses(modules.cleanupFacts),
+                           ["En uso por helper. Cala no puede cerrar el proceso de forma segura, así que se conservará este elemento."])
+            XCTAssertNil(CleanupConfirmation(offers: [modules], worktrees: [], total: .init(freed: 100)).processQuitNotice)
+        }
+    }
+
     func testConfirmationNoticeCountsOnlyMarkedSharedRows() throws {
         try inSpanish {
             let scratch = try CleanupShardFixture()

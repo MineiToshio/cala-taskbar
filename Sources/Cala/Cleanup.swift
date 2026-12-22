@@ -988,7 +988,7 @@ struct CleanupConfirmation: Identifiable {
     let count: Int
     let itemsWithLosses: Int
     let approvedBrowserIDs: Set<String>
-    private let quitNames: [String]
+    private let quitNames: [(name: String, processes: Int)]
     let sharedNotice: String?
 
     init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = [],
@@ -1015,8 +1015,9 @@ struct CleanupConfirmation: Identifiable {
         approvedBrowserIDs = Set(openBrowsers.flatMap { $0.1 })
         // Conversation rows never close processes; their open conversations are kept instead.
         let users = worktrees.map(\.processUsers) + offers.filter { $0.conversationItems == nil }.map(\.processUsers)
-        let processNames = users.filter { $0.allSatisfy(\.canTerminate) }.flatMap { $0.map(\.cleanupName) }
-        quitNames = Set(openBrowsers.map { $0.0 } + processNames).sorted()
+        let processes = Dictionary(grouping: users.filter { $0.allSatisfy(\.canTerminate) }.joined(), by: \.cleanupName)
+            .mapValues { Set($0.map(\.pid)).count }
+        quitNames = Set(openBrowsers.map { $0.0 } + processes.keys).sorted().map { ($0, processes[$0] ?? 1) }
     }
 
     var title: String {
@@ -1040,9 +1041,10 @@ struct CleanupConfirmation: Identifiable {
 
     var processQuitNotice: String? {
         guard !quitNames.isEmpty else { return nil }
-        var names = quitNames.prefix(3).map { name in
+        var names = quitNames.prefix(3).map { name, processes in
             let singleLine = name.components(separatedBy: .controlCharacters).joined(separator: " ")
-            return singleLine.count > 30 ? String(singleLine.prefix(29)) + "…" : singleLine
+            let short = singleLine.count > 30 ? String(singleLine.prefix(29)) + "…" : singleLine
+            return processes > 1 ? "\(short) (\(processes))" : short
         }.joined(separator: ", ")
         let remaining = quitNames.count - 3
         if remaining > 0 { names += tx(" and \(remaining) more", " y \(remaining) más") }

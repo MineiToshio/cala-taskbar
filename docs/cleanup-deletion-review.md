@@ -16,7 +16,7 @@ Por decisión del propietario, la confirmación autoriza el borrado definitivo d
 
 ### Procesos y consentimiento
 
-«Seguros» excluye los elementos en uso, bloqueados, sin verificar o accesibles por otra cuenta. En «Todos» la fila identifica al proceso y la confirmación enumera los nombres y PID que Cala podrá cerrar. La advertencia de acceso por otra cuenta sigue requiriendo aprobación por fila.
+«Seguros» excluye los elementos en uso, bloqueados, sin verificar o accesibles por otra cuenta. En «Todos» la fila identifica al proceso y la confirmación enumera los nombres de los procesos que Cala podrá cerrar, con su número si varios se llaman igual. Los detalles de la fila muestran cada PID. La advertencia de acceso por otra cuenta sigue requiriendo aprobación por fila.
 
 Hay una única captura de procesos al iniciar el borrado. Tanto el análisis como el borrado excluyen el PID de Cala. Aunque falte la ruta del ejecutable, Cala intenta leer el directorio de trabajo, los descriptores y los mapeos. Una lectura incompleta de un proceso ajeno al elemento no bloquea el resto. Para recorrer mapeos de archivos, Cala prueba [PROC_PIDREGIONPATHINFO2 de Darwin](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h) y conserva la consulta anterior si el sistema no admite esa opción.
 

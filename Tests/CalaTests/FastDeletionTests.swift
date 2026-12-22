@@ -313,7 +313,7 @@ final class FastDeletionTests: XCTestCase {
         let row = try XCTUnwrap(found.first)
         XCTAssertFalse(CleanupItem.offer(row).visible(in: .safe))
         let notice = try XCTUnwrap(CleanupConfirmation(offers: [row], worktrees: [], total: .init(freed: 0)).processQuitNotice)
-        XCTAssertEqual(notice, tx("Cala will quit: sleep (unsaved work may be lost).", "Cala cerrará: sleep (se puede perder lo no guardado)."))
+        XCTAssertEqual(notice, tx("Cala will quit: sleep (2) (unsaved work may be lost).", "Cala cerrará: sleep (2) (se puede perder lo no guardado)."))
         let result = try XCTUnwrap(engine.perform([row], ctx).first)
         XCTAssertTrue(result.done, result.problems.joined())
         XCTAssertGreaterThan(calls, 1)
