@@ -50,6 +50,7 @@ final class TasksService: ObservableObject {
     private var accessToken: (value: String, expires: Date)?
     private var refreshToken: String?
     private var loopback: OAuthLoopback?
+    private var connectTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var refreshID: UUID?
     private var refreshingListsOnly = false
@@ -181,10 +182,11 @@ final class TasksService: ObservableObject {
         let server = OAuthLoopback(spanish: tx("en", "es") == "es")
         loopback?.cancel()
         loopback = server
-        Task {
+        connectTask = Task {
             do {
                 await revocation?.value
                 let port = try await server.start(expectedState: state)
+                try Task.checkCancellation()
                 let redirect = "http://127.0.0.1:\(port)"
                 NSWorkspace.shared.open(GoogleOAuth.authURL(client: client, redirect: redirect, challenge: challenge,
                                                             state: state, loginHint: hint))
@@ -193,6 +195,8 @@ final class TasksService: ObservableObject {
                 guard let newRefresh = tokens.refresh_token, let access = tokens.access_token else { throw TasksError.signInFailed }
                 guard tokens.grantsTasks else { throw TasksError.missingScope }
                 guard let address = tokens.id_token.flatMap(GoogleOAuth.email(fromIDToken:)) else { throw TasksError.signInFailed }
+                try Task.checkCancellation()
+                connectTask = nil
                 try await Self.keychainSet(newRefresh, account: address)
                 if let old = email, old.lowercased() != address.lowercased() {
                     do { revoke(try await Self.removeCredentials(account: old, token: refreshToken)) } catch {
@@ -220,16 +224,18 @@ final class TasksService: ObservableObject {
                 refreshForSettings(force: true)
                 SettingsWindowController.shared.show(detail: .tasks)
             } catch {
-                log("tasks: sign-in failed \(error as? TasksError ?? .signInFailed)")
+                let failure = Task.isCancelled ? TasksError.signInFailed : (error as? TasksError ?? .signInFailed)
+                log("tasks: sign-in failed \(failure)")
                 phase = email == nil ? .disconnected : previous
-                connectError = (error as? TasksError)?.message ?? TasksError.signInFailed.message
+                connectError = failure.message
             }
-            if loopback === server { loopback = nil }
+            if loopback === server { loopback = nil; connectTask = nil }
             server.cancel()
         }
     }
 
     func cancelConnect() {
+        connectTask?.cancel()
         loopback?.cancel()
     }
 
