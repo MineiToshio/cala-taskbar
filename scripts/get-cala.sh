@@ -37,7 +37,19 @@ fi
 
 tmp=$(mktemp -d)
 mnt="$tmp/mnt"
-cleanup() { hdiutil detach -quiet "$mnt" 2>/dev/null || true; rm -rf "$tmp"; }
+staged= previous= installed=0
+cleanup() {
+  if [[ -n "$previous" && ( -e "$previous" || -L "$previous" ) ]]; then
+    if (( installed )); then
+      rm -rf -- "$previous" || true
+    elif [[ ! -e "$dest" && ! -L "$dest" ]]; then
+      mv "$previous" "$dest" || true
+    fi
+  fi
+  [[ -z "$staged" ]] || rm -rf -- "$staged" || true
+  hdiutil detach -quiet "$mnt" 2>/dev/null || true
+  rm -rf -- "$tmp"
+}
 trap cleanup EXIT
 
 say "› Downloading $(basename "$CALA_DMG_URL")…"
@@ -57,21 +69,33 @@ new_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$mnt/Cala.app/C
 if [[ -w /Applications ]]; then dest_dir=/Applications; else dest_dir="$HOME/Applications"; mkdir -p "$dest_dir"; fi
 dest="$dest_dir/Cala.app"
 
+# Replace only a previous Cala, never anything else with that name.
+if [[ -e "$dest" || -L "$dest" ]]; then
+  old_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$dest/Contents/Info.plist" 2>/dev/null || true)
+  [[ "$old_id" == "$BUNDLE_ID" ]] || fail "$dest exists and is not Cala; move it away and run this again."
+fi
+say "› Installing in ${dest_dir}…"
+staged=$(mktemp -d "$dest_dir/.cala-install.XXXXXX")
+incoming="$staged/Cala.app"
+ditto "$mnt/Cala.app" "$incoming"
+new_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$incoming/Contents/Info.plist")
+[[ "$new_id" == "$BUNDLE_ID" ]] || fail "Unexpected app in the disk image ($new_id); nothing was installed."
+codesign --verify --deep --strict "$incoming"
+
 # Quit a running Cala (a normal quit: it puts the Dock and menu bar back) before replacing it.
 if pgrep -x Cala >/dev/null; then
   say "› Closing the running Cala…"
   pkill -x Cala || true
   for _ in $(seq 1 50); do pgrep -x Cala >/dev/null || break; sleep 0.1; done
 fi
-# Replace only a previous Cala, never anything else with that name.
-if [[ -e "$dest" ]]; then
-  old_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$dest/Contents/Info.plist" 2>/dev/null || true)
-  [[ "$old_id" == "$BUNDLE_ID" ]] || fail "$dest exists and is not Cala; move it away and run this again."
-  rm -rf "$dest"
+if [[ -e "$dest" || -L "$dest" ]]; then
+  [[ ! -e "$staged.previous" && ! -L "$staged.previous" ]]
+  previous="$staged.previous"
+  mv "$dest" "$previous"
 fi
 
-say "› Installing in $dest_dir…"
-ditto "$mnt/Cala.app" "$dest"
+mv "$incoming" "$dest"
+installed=1
 xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$dest/Contents/Info.plist")
 open "$dest"
