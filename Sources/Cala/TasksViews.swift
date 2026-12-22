@@ -778,6 +778,7 @@ private struct TaskRow: View {
     @State private var hover = false
     @State private var title = ""
     @State private var notes = ""
+    @State private var base = TaskText(title: "", notes: "")
     @State private var settled = true
     @State private var pickDate = false
     @FocusState private var focus: TaskField?
@@ -956,8 +957,9 @@ private struct TaskRow: View {
 
     private func open() {
         guard !task.isCompleted, !local else { return }
-        title = task.displayTitle
-        notes = task.trimmedNotes ?? ""
+        base = TaskText(task)
+        title = base.title
+        notes = base.notes
         settled = false
         editing = task.id
     }
@@ -966,8 +968,8 @@ private struct TaskRow: View {
     private func commit() {
         guard !settled else { return }
         settled = true
-        service.rename(task, to: title, listID: listID)
-        service.setNotes(task, notes, listID: listID)
+        let changes = TasksLogic.changedFields(base: base, draft: TaskText(title: title, notes: notes))
+        service.editText(task, changes: changes, listID: listID)
     }
 
     private func discard() {

@@ -47,6 +47,7 @@ final class TasksService: ObservableObject {
     /// One token refresh at a time; concurrent callers await it.
     private var tokenTask: Task<String, Error>?
     private var generation = 0
+    private var edits: [String: [String: UUID]] = [:]
 
     static let backgroundInterval: TimeInterval = 10 * 60
     static let panelRefreshAfter: TimeInterval = 30
@@ -149,6 +150,7 @@ final class TasksService: ObservableObject {
                 }
                 try await Self.keychainSet(newRefresh, account: address)
                 generation += 1
+                edits = [:]
                 tokenTask = nil
                 refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false
                 refreshToken = newRefresh
@@ -178,6 +180,7 @@ final class TasksService: ObservableObject {
     func disconnect() {
         let account = email, token = refreshToken
         generation += 1
+        edits = [:]
         refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false
         tokenTask?.cancel(); tokenTask = nil
         email = nil; refreshToken = nil; accessToken = nil
@@ -402,21 +405,22 @@ final class TasksService: ObservableObject {
     }
 
     func setDue(_ task: GTask, _ due: TaskDay?, listID: String) {
-        edit(task, listID: listID, request: TasksAPI.setDue(list: listID, task: task.id, due),
-             change: { $0.due = due?.rfc3339 }, revert: { $0.due = task.due })
+        var draft = task
+        draft.due = due?.rfc3339
+        edit(task, draft: draft, listID: listID, request: TasksAPI.setDue(list: listID, task: task.id, due)) {
+            $0.due = $1.due
+        }
     }
 
-    func rename(_ task: GTask, to title: String, listID: String) {
-        guard let title = TasksLogic.cleanTitle(title), title != task.displayTitle else { return }
-        edit(task, listID: listID, request: TasksAPI.rename(list: listID, task: task.id, title: title),
-             change: { $0.title = title }, revert: { $0.title = task.title })
-    }
-
-    func setNotes(_ task: GTask, _ notes: String, listID: String) {
-        let clean = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean != (task.trimmedNotes ?? "") else { return }
-        edit(task, listID: listID, request: TasksAPI.setNotes(list: listID, task: task.id, notes: clean),
-             change: { $0.notes = clean.isEmpty ? nil : clean }, revert: { $0.notes = task.notes })
+    func editText(_ task: GTask, changes: TaskTextChanges, listID: String) {
+        guard !changes.isEmpty else { return }
+        var draft = task
+        if let title = changes.title { draft.title = title }
+        if let notes = changes.notes { draft.notes = notes.isEmpty ? nil : notes }
+        edit(task, draft: draft, listID: listID, request: TasksAPI.editText(list: listID, task: task.id, changes: changes)) {
+            if changes.title != nil { $0.title = $1.title }
+            if changes.notes != nil { $0.notes = $1.notes }
+        }
     }
 
     /// Drag and drop: moves `task` onto `target`'s place among `siblings` (the ids in their shown order,
@@ -468,27 +472,31 @@ final class TasksService: ObservableObject {
         }
     }
 
-    /// `revert` undoes only the field this edit changed, so another edit that went through meanwhile stays.
-    private func edit(_ task: GTask, listID: String, request: URLRequest, change: (inout GTask) -> Void,
-                      revert: @escaping (inout GTask) -> Void) {
+    private func edit(_ task: GTask, draft: GTask, listID: String, request: URLRequest,
+                      apply: @escaping (inout GTask, GTask) -> Void) {
         guard !task.id.hasPrefix("local-") else { return }
-        // Start from the stored copy, so two edits in a row (title, then details) keep each other.
-        var next = (pending[listID] ?? []).first(where: { $0.id == task.id })
-            ?? (completed[listID] ?? []).first(where: { $0.id == task.id }) ?? task
-        change(&next)
+        func current() -> GTask? {
+            pending[listID]?.first(where: { $0.id == task.id }) ?? completed[listID]?.first(where: { $0.id == task.id })
+        }
+        let previous = current() ?? task
+        var next = previous
+        apply(&next, draft)
         replace(task.id, in: listID, with: next)
         let gen = generation
+        let id = UUID()
+        edits[listID, default: [:]][task.id] = id
         Task {
+            defer { if edits[listID]?[task.id] == id { edits[listID]?[task.id] = nil } }
             do {
                 let saved: GTask = try await call(request)
-                guard gen == generation else { return }
-                replace(saved.id, in: listID, with: saved)
+                guard gen == generation, edits[listID]?[task.id] == id, var row = current() else { return }
+                apply(&row, saved)
+                replace(task.id, in: listID, with: row)
             } catch {
                 guard gen == generation else { return }
-                if var current = (pending[listID] ?? []).first(where: { $0.id == task.id })
-                    ?? (completed[listID] ?? []).first(where: { $0.id == task.id }) {
-                    revert(&current)
-                    replace(task.id, in: listID, with: current)
+                if edits[listID]?[task.id] == id, var row = current() {
+                    apply(&row, previous)
+                    replace(task.id, in: listID, with: row)
                 }
                 report(error, tx("Couldn’t update “\(task.displayTitle)”.", "No se pudo actualizar «\(task.displayTitle)»."))
             }

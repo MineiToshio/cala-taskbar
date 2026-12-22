@@ -223,6 +223,18 @@ expect("a plus in a page token is escaped", doneReq.url!.absoluteString.contains
 func json(_ r: URLRequest) -> [String: Any] {
     (try? JSONSerialization.jsonObject(with: r.httpBody ?? Data())) as? [String: Any] ?? [:]
 }
+let originalText = TaskText(title: "Old", notes: "")
+let titleEdit = TasksLogic.changedFields(base: originalText, draft: TaskText(title: "New", notes: ""))
+let titlePatch = TasksAPI.editText(list: "L", task: "T", changes: titleEdit)
+expect("a title edit leaves remotely changed notes alone", titlePatch.httpMethod == "PATCH"
+       && json(titlePatch)["title"] as? String == "New" && json(titlePatch)["notes"] == nil)
+let notesEdit = TasksLogic.changedFields(base: originalText, draft: TaskText(title: "Old", notes: "Details"))
+expect("a notes edit leaves the title alone", notesEdit == TaskTextChanges(title: nil, notes: "Details"))
+let both = TasksLogic.changedFields(base: TaskText(title: "Old", notes: "Details"), draft: TaskText(title: "New", notes: " "))
+let combined = json(TasksAPI.editText(list: "L", task: "T", changes: both))
+expect("a combined edit sends both fields in one patch", combined["title"] as? String == "New" && combined["notes"] is NSNull)
+expect("unchanged edit sends neither field", TasksLogic.changedFields(base: originalText, draft: originalText).isEmpty)
+
 let insert = TasksAPI.insert(list: "L", title: "Llamar", due: today)
 expect("insert", insert.httpMethod == "POST" && insert.url?.path == "/tasks/v1/lists/L/tasks"
        && json(insert)["title"] as? String == "Llamar" && json(insert)["due"] as? String == "2026-11-28T00:00:00.000Z"

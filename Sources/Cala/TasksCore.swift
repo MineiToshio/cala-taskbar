@@ -95,6 +95,27 @@ struct TaskDay: Hashable, Comparable, Codable {
     static func < (a: TaskDay, b: TaskDay) -> Bool { (a.year, a.month, a.day) < (b.year, b.month, b.day) }
 }
 
+struct TaskText: Equatable {
+    var title: String
+    var notes: String
+
+    init(title: String, notes: String) {
+        self.title = title
+        self.notes = notes
+    }
+
+    init(_ task: GTask) {
+        self.init(title: task.displayTitle, notes: task.trimmedNotes ?? "")
+    }
+}
+
+struct TaskTextChanges: Equatable {
+    var title: String?
+    var notes: String?
+
+    var isEmpty: Bool { title == nil && notes == nil }
+}
+
 enum TaskDueBucket: Equatable {
     case overdue, today, tomorrow, soon, later, none
 }
@@ -102,6 +123,12 @@ enum TaskDueBucket: Equatable {
 // MARK: - Logic
 
 enum TasksLogic {
+    static func changedFields(base: TaskText, draft: TaskText) -> TaskTextChanges {
+        let title = cleanTitle(draft.title)
+        let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TaskTextChanges(title: title == base.title ? nil : title, notes: notes == base.notes ? nil : notes)
+    }
+
     static func bucket(_ due: TaskDay?, today: TaskDay, calendar: Calendar) -> TaskDueBucket {
         guard let due, let delta = due.days(from: today, calendar: calendar) else { return .none }
         switch delta {
@@ -406,12 +433,11 @@ enum TasksAPI {
         patch(list: list, task: task, ["due": due.map { $0.rfc3339 as Any } ?? NSNull()])
     }
 
-    static func rename(list: String, task: String, title: String) -> URLRequest {
-        patch(list: list, task: task, ["title": title])
-    }
-
-    static func setNotes(list: String, task: String, notes: String) -> URLRequest {
-        patch(list: list, task: task, ["notes": notes.isEmpty ? NSNull() : notes])
+    static func editText(list: String, task: String, changes: TaskTextChanges) -> URLRequest {
+        var fields: [String: Any] = [:]
+        if let title = changes.title { fields["title"] = title }
+        if let notes = changes.notes { fields["notes"] = notes.isEmpty ? NSNull() : notes }
+        return patch(list: list, task: task, fields)
     }
 
     static func delete(list: String, task: String) -> URLRequest {
