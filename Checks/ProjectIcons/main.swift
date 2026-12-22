@@ -59,7 +59,7 @@ func run() async {
 
     // 1. A fetched logo is stored on disk and comes back on the next launch without a fetch.
     let fetches = Counter()
-    let first = ProjectIconStore(directory: folder) { _ in fetches.add(); return ok }
+    let first = ProjectIconStore(directory: folder) { _ in fetches.add(); return .body(normalized.png) }
     first.start()
     await waitFor("first preload") { first.isPreloaded }
     first.update(links: [link], completeTeams: ["team_t"])
@@ -154,6 +154,15 @@ func run() async {
     expect("Store: an inline <mask> SVG decodes but is rejected as blank",
            maskedImage != nil && maskedImage.flatMap(ProjectIconStore.normalize) == nil)
     expect("Store: a plain SVG logo is kept", NSImage(data: Data(plain.utf8)).flatMap(ProjectIconStore.normalize) != nil)
+    let large = plain.replacingOccurrences(of: #"width="48" height="48""#,
+                                           with: #"width="120000" height="120000" viewBox="0 0 48 48""#)
+    expect("Store: an oversized SVG is rejected", NSImage(data: Data(large.utf8)).flatMap(ProjectIconStore.normalize) == nil)
+    let referenced = ##"<svg width="48" height="48" xmlns="http://www.w3.org/2000/svg"><defs><circle id="logo" cx="24" cy="24" r="20" fill="#0070f3"/></defs><use href="#logo"/></svg>"##
+    expect("Store: a small SVG with a reference is accepted", ProjectIconCore.hasBoundedSVGExpansion(Data(referenced.utf8)))
+    let manyShapes = "<svg>" + String(repeating: "<circle/>", count: 4096) + "</svg>"
+    expect("Store: an SVG beyond the element budget is rejected", !ProjectIconCore.hasBoundedSVGExpansion(Data(manyShapes.utf8)))
+    expect("Store: a normal PNG passes the input check", ProjectIconStore.normalize(normalized.png) != nil)
+
 }
 
 await run()

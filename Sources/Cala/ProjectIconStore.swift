@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
 
 /// Vercel project avatars, kept as one normalized 64×64 PNG per project under Caches/<bundle id>/ProjectIcons.
 ///
@@ -20,6 +21,7 @@ final class ProjectIconStore: ObservableObject {
 
     /// What one fetch produced. Internal so offline checks can stand in for the network.
     enum Fetched: Sendable {
+        case body(Data)
         case ok(png: Data, traits: ProjectIconCore.Traits)
         case outcome(ProjectIconCore.Outcome)
     }
@@ -255,10 +257,29 @@ final class ProjectIconStore: ObservableObject {
             let id = link.projectID
             let generation = generation
             tasks[id] = Task { [weak self] in
-                let result = await fetch(url)
+                var result = await fetch(url)
+                if case .body(let data) = result {
+                    guard await self?.recordDecodeAttempt(id, avatar: avatar, generation: generation) == true else {
+                        self?.finish(id, avatar: avatar, generation: generation, result: .outcome(.transient))
+                        return
+                    }
+                    result = await Self.decode(data)
+                }
                 self?.finish(id, avatar: avatar, generation: generation, result: result)
             }
         }
+    }
+
+    private func recordDecodeAttempt(_ id: String, avatar: String, generation: Int) async -> Bool {
+        guard started, ProjectIconCore.shouldApply(fetched: (id, avatar, generation), current: links,
+                                                   generation: self.generation) else { return false }
+        let failures = (entries[id]?.failures ?? 0) + 1
+        entries[id] = Entry(avatar: avatar, failures: failures,
+                            retryAt: Date().addingTimeInterval(ProjectIconCore.retryDelay(failures: failures)))
+        persist()
+        await drainDisk()
+        return !Task.isCancelled && ProjectIconCore.shouldApply(fetched: (id, avatar, generation), current: links,
+                                                                 generation: self.generation)
     }
 
     private func finish(_ id: String, avatar: String, generation: Int, result: Fetched) {
@@ -277,7 +298,7 @@ final class ProjectIconStore: ObservableObject {
             let folder = directory
             disk.async { Self.write(png, named: file, in: folder) }
             revision += 1
-        case .outcome(.transient), .outcome(.ok):
+        case .body, .outcome(.transient), .outcome(.ok):
             pausedUntil[id] = Date().addingTimeInterval(300)
             return
         case .outcome(.rejected):
@@ -302,11 +323,31 @@ final class ProjectIconStore: ObservableObject {
         switch result {
         case .failed: return .outcome(.failed)
         case .transient: return .outcome(.transient)
-        case .body(let data):
-            guard !ProjectIconCore.isVercelPlaceholder(data), let image = NSImage(data: data),
-                  let normalized = normalize(image) else { return .outcome(.rejected) }
-            return .ok(png: normalized.png, traits: normalized.traits)
+        case .body(let data): return .body(data)
         }
+    }
+
+    private nonisolated static func decode(_ data: Data) async -> Fetched {
+        guard let normalized = normalize(data) else { return .outcome(.rejected) }
+        return .ok(png: normalized.png, traits: normalized.traits)
+    }
+
+    nonisolated static func normalize(_ data: Data) -> (png: Data, traits: ProjectIconCore.Traits)? {
+        guard !ProjectIconCore.isVercelPlaceholder(data) else { return nil }
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithData(data as CFData, options),
+           let type = CGImageSourceGetType(source) as String?,
+           ["public.png", "public.jpeg", "com.compuserve.gif", "com.microsoft.ico", "org.webmproject.webp"].contains(type) {
+            for index in 0..<CGImageSourceGetCount(source) {
+                guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, options) as? [String: Any],
+                      let width = properties[kCGImagePropertyPixelWidth as String] as? Int, (1...4096).contains(width),
+                      let height = properties[kCGImagePropertyPixelHeight as String] as? Int, (1...4096).contains(height)
+                else { return nil }
+            }
+        } else {
+            guard ProjectIconCore.hasBoundedSVGExpansion(data) else { return nil }
+        }
+        return NSImage(data: data).flatMap(normalize)
     }
 
     /// One request read in chunks: it stops as soon as the status, type or size is wrong. Follows only same-host
@@ -399,9 +440,10 @@ final class ProjectIconStore: ObservableObject {
         let bitmaps = image.representations.compactMap { $0 as? NSBitmapImageRep }
         let largest = bitmaps.max { $0.pixelsWide < $1.pixelsWide }
         let sourcePixels = largest?.pixelsWide ?? side
-        let width = Double(largest?.pixelsWide ?? Int(image.size.width))
-        let height = Double(largest?.pixelsHigh ?? Int(image.size.height))
-        guard width > 0, height > 0,
+        let width = largest.map { Double($0.pixelsWide) } ?? Double(image.size.width)
+        let height = largest.map { Double($0.pixelsHigh) } ?? Double(image.size.height)
+        guard width.isFinite, height.isFinite, width > 0, height > 0, width <= 100_000, height <= 100_000,
+              bitmaps.allSatisfy({ $0.pixelsWide <= 4096 && $0.pixelsHigh <= 4096 }),
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
                                          samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                          bytesPerRow: side * 4, bitsPerPixel: 32),

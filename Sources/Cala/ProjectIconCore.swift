@@ -94,6 +94,76 @@ enum ProjectIconCore {
             || (head.contains(#"shape-rendering="crispEdges""#) && head.contains(#"<rect width="64" height="64""#))
     }
 
+    static func hasBoundedSVGExpansion(_ data: Data) -> Bool {
+        let delegate = SVGExpansion()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = delegate
+        return parser.parse() && delegate.isBounded()
+    }
+
+    private final class SVGExpansion: NSObject, XMLParserDelegate {
+        private var children: [[Int]] = []
+        private var references: [Int: [String]] = [:]
+        private var ids: [String: Int] = [:]
+        private var parents: [Int] = []
+        private var valid = true
+
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes: [String: String]) {
+            guard (children.isEmpty ? name == "svg" : !parents.isEmpty),
+                  children.count < 4096, parents.count < 128 else {
+                valid = false
+                parser.abortParsing()
+                return
+            }
+            let index = children.count
+            children.append([])
+            if let parent = parents.last { children[parent].append(index) }
+            parents.append(index)
+            if let id = attributes["id"], ids.updateValue(index, forKey: id) != nil {
+                valid = false
+                parser.abortParsing()
+                return
+            }
+            if name == "use" {
+                references[index] = attributes.compactMap { key, value in
+                    guard key == "href" || key.hasSuffix(":href") else { return nil }
+                    let href = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard href.hasPrefix("#") else { return nil }
+                    return String(href.dropFirst()).removingPercentEncoding
+                }
+            }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+            _ = parents.popLast()
+        }
+
+        func isBounded() -> Bool {
+            guard valid, !children.isEmpty else { return false }
+            var costs: [Int: Int] = [:]
+            var visiting: Set<Int> = []
+            func cost(_ index: Int, depth: Int) -> Int? {
+                guard depth < 128 else { return nil }
+                if let known = costs[index] { return known }
+                guard visiting.insert(index).inserted else { return nil }
+                defer { visiting.remove(index) }
+                let targets = (references[index] ?? []).compactMap { ids[$0] }
+                var total = 1
+                for child in children[index] + targets {
+                    guard let amount = cost(child, depth: depth + 1) else { return nil }
+                    total += amount
+                    guard total <= 8192 else { return nil }
+                }
+                costs[index] = total
+                return total
+            }
+            return cost(0, depth: 0) != nil
+        }
+    }
+
     // MARK: Link map
 
     /// Upserts by projectID (fields a read left out keep their stored value). For each team in `completeTeams` (a
