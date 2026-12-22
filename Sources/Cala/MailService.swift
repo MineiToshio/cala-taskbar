@@ -1704,8 +1704,8 @@ final class MailService: ObservableObject {
     }
 
     /// When the panel opens: one UID FETCH <older set> (UID FLAGS) so rows deleted elsewhere go and \Seen is current.
-    private func refreshOlder() {
-        for (id, rows) in older where !rows.isEmpty {
+    private func refreshOlder(accountID: String? = nil) {
+        for (id, rows) in older where !rows.isEmpty && (accountID == nil || accountID == id) {
             guard let run = runs[id] else { continue }
             let generation = olderGeneration[id]
             Task { @MainActor [weak self] in
@@ -2189,8 +2189,8 @@ final class MailService: ObservableObject {
         MailTiming.line("signin-end acct=\(name) ok keychain_ms=\(keychainMS) imap_ms=\(MailTiming.ms(since: began) - keychainMS) total_ms=\(MailTiming.ms(since: began))")
     }
 
-    /// Sends the queue in order. Returns true right after a bulk operation (mark all read) succeeded: the caller reads the
-    /// inbox before sending anything else.
+    /// Sends the queue in order. Returns true after a bulk operation (mark all read) settles so the caller reads the inbox
+    /// before sending anything else.
     private func performOperations(for id: String, run: AccountRun, on connection: MailIMAP) async throws -> Bool {
         while runs[id] === run, var pending = run.pending.first {
             pending.attempts += 1
@@ -2285,7 +2285,10 @@ final class MailService: ObservableObject {
                 // The server's answer for archive / trash / mark read; the list already showed the change at tap time.
                 MailTiming.line("row-gone op=\(timing.id) kind=\(timing.kind) acct=\(logName(id)) result=\(performed) publish_ms=\(MailTiming.ms(since: publishStart)) total_tap_ms=\(MailTiming.ms(since: timing.tapped))")
             }
-            if case .success = result, pending.operation.isBulk { return true }
+            if pending.operation.isBulk {
+                refreshOlder(accountID: id)
+                return true
+            }
         }
         return false
     }

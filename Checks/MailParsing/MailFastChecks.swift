@@ -1921,3 +1921,21 @@ func checkMailServiceQueuedRead() async throws {
     expect("MailService final queued read wins after a bulk unread",
            settled && h.row(1)?.unread == false && h.row(2)?.unread == true && world.serverUnread == 1 && h.service.unreadCount == 1)
 }
+
+@MainActor
+func checkMailServicePartialMarkAll() async throws {
+    let world = FakeIMAPWorld(uids: (UInt32(1)...301).map { ($0, true) })
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 25) else { expect("MailService partial mark-all fixture synced", false); return }
+    h.service.loadOlder(accountID: nil)
+    guard await h.settle(5, { h.service.messages.count == 50 }) else {
+        expect("MailService partial mark-all fixture paged", false)
+        return
+    }
+    world.on("UID STORE 301 ", .reply("§ NO [OVERQUOTA] refused"))
+    h.service.markAllRead(accountID: nil)
+    let settled = await h.settle(5, { h.service.notices.count == 1 && h.service.unreadCount == 1 && h.row(276)?.unread == false })
+    expect("MailService partial mark-all refreshes badge and older flags without a manual refresh",
+           settled && world.serverUnread == 1 && h.row(301)?.unread == true)
+}
