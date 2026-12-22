@@ -161,7 +161,6 @@ struct ClaudeStatusLine {
             let original: Data?
             var object: [String: Any]
             do { (original, object) = try read(settings) }
-            catch ReconciliationError.symbolicLink { throw ReconciliationError.symbolicLink }
             catch {
                 // After finding our command, inability to read a newer version must also keep the retry state.
                 if requireReadable || attempt > 0 { throw error }
@@ -231,8 +230,9 @@ struct ClaudeStatusLine {
         ' "$0"
         """
         let bytes = Data(body.utf8)
-        guard (try? self.bytes(at: script)) != bytes else { return }
-        try bytes.write(to: script, options: .atomic)
+        if (try? self.bytes(at: script)) != bytes {
+            try bytes.write(to: script, options: .atomic)
+        }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
     }
 }

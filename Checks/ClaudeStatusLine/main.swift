@@ -47,6 +47,10 @@ private func run() throws {
     let permissions = try fm.attributesOfItem(atPath: file(first).path)[.posixPermissions] as? Int
     expect("Install preserves permissions of regular settings", permissions == 0o640)
     let script = support.appendingPathComponent("claude-statusline.sh")
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: script.path)
+    let repaired = try coordinator().reconcile(enabled: true, directory: first.path)
+    expect("Re-enabling restores execute permissions on the matching script",
+           repaired == .alreadyInstalled && fm.isExecutableFile(atPath: script.path))
     func runStatusLine(profile: String?) throws -> (String, [String: Any]) {
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = script
@@ -192,6 +196,11 @@ private func run() throws {
     }
     try fm.removeItem(at: settings)
     try original.write(to: settings)
+    let unrelated = try coordinator().reconcile(enabled: false, directory: linked.path)
+    let targetAfterCleanup = try Data(contentsOf: credential)
+    expect("Optional cleanup leaves unrelated linked settings untouched",
+           unrelated == .removed && targetAfterCleanup == original)
+
     try fm.createSymbolicLink(at: linkedBackup, withDestinationURL: credential)
     do {
         _ = try coordinator().reconcile(enabled: true, directory: linked.path)
