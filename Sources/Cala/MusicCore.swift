@@ -99,6 +99,18 @@ struct MusicIssue: Equatable, Identifiable, Sendable {
     let failure: MusicFailure
     var id: String { app?.rawValue ?? MusicSource.youtubeMusicCala.rawValue }
 
+    func isCurrent(running: [MusicApp: Int32], previous: [MusicApp: Int32]) -> Bool {
+        guard let app else { return true }
+        return running[app] == previous[app]
+    }
+
+    static func merging(_ issues: [Self], action: Self?) -> [Self] {
+        guard let action else { return issues }
+        if action.app == nil { return issues.filter { $0.id != action.id } + [action] }
+        if issues.contains(where: { $0.id == action.id }) { return issues }
+        return issues + [action]
+    }
+
     func resolved(by successfulApps: Set<MusicApp>) -> Bool {
         guard failure == .automationDenied, let app else { return false }
         return successfulApps.contains(app)
@@ -186,6 +198,10 @@ enum MusicWebPolicy {
 
     static func isSelectable(session: MusicWebSession, reading: MusicWebReading?, failure: MusicFailure?) -> Bool {
         failure != .playerLoadFailed && (session == .signedIn || reading?.reading.playback == .playing)
+    }
+
+    static func shouldRecover(enabled: Bool, prepared: Bool, failed: Bool, loading: Bool) -> Bool {
+        enabled && prepared && failed && !loading
     }
 
     static func prepareAtStartup(enabled: Bool, keepReady: Bool, signedIn: Bool) -> Bool {
