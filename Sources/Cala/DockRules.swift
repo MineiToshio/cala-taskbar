@@ -14,6 +14,13 @@ enum AppSlot {
     }
 }
 
+enum AppQuit {
+    /// Apps Cala offers to quit, in the bar's menu and with Q in the switcher. macOS does not reopen Finder after a normal quit.
+    static func isAllowed(bundleID: String?, isRegular: Bool) -> Bool {
+        isRegular && !["com.apple.finder", "com.apple.dock"].contains(bundleID?.lowercased() ?? "")
+    }
+}
+
 struct WindowReadBudget {
     private var timeouts = 0
     var exhausted: Bool { timeouts >= 2 }
