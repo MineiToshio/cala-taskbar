@@ -150,7 +150,6 @@ final class BarController {
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        LaunchFeedback.shared.model = model
         rebuildBars()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -178,6 +177,7 @@ final class BarController {
 
     private func resumeInput() {
         guard isRunning, timer == nil else { return }
+        LaunchFeedback.shared.model = model
         model.onConsole = true
         for bar in bars { bar.presentation.update(shown: !bar.hidden) }
         enableBackgroundCursor()
