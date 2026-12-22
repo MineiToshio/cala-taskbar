@@ -198,12 +198,13 @@ let nestedRollout = parseRollout(rolloutJSON.replacingOccurrences(of: "\"account
 let conflictingRollout = parseRollout(rolloutJSON.replacingOccurrences(of: "\"account_id\":null", with: "\"account_id\":\"account-a\",\"user_id\":\"subject-a\""))
 expect("Outer, nested and conflicting rollout identities fail closed",
        [outerRollout, nestedRollout, conflictingRollout].allSatisfy {
-           UsageService.latestCodexRollout([$0], activeAccount: activeCodex, since: nil, now: now)?.identified == false
+           UsageService.latestCodexRollout([$0], activeAccount: activeCodex, since: nil, now: now) == nil
        } && matchingRollout.identity(for: activeCodex) == .matching && foreignSpanRollout.identity(for: activeCodex) == .unlabeled)
 
 let accountOnly = parseRollout(rolloutJSON.replacingOccurrences(of: "account-b", with: "account-a"))
-for (event, canAlert) in [(accountOnly, true), (foreignSpanRollout, false), (foreignRollout, false)] {
-    let selected = UsageService.latestCodexRollout([event], activeAccount: activeCodex, since: nil, now: now)!
+for (event, account, canAlert) in [(accountOnly, activeCodex, true), (foreignSpanRollout, activeCodex, false),
+                                    (foreignRollout, nil, false)] {
+    let selected = UsageService.latestCodexRollout([event], activeAccount: account, since: nil, now: now)!
     rolloutDisplay.acceptReading(selected.reading, original: nil)
     expect("A tail scan uses only the row identity (\(event.identity(for: activeCodex)))",
            rolloutDisplay.remaining(now) == 5 && (UsagePace.thresholdAlert(rolloutDisplay, selected.reading.windows[0],
@@ -231,6 +232,34 @@ expect("A row and its file combine fail-closed",
 let meta = UsageJSON.object(Data(#"{"timestamp":"2026-11-05T09:00:00Z","type":"session_meta","payload":{"id":"s","creator_account_id":"account-a","creator_user_id":"user-a"}}"#.utf8))!
 expect("session_meta exposes its creator ids", UsageJSON.codexSessionCreator(meta).map { $0.account == "account-a" && $0.user == "user-a" } == true
        && UsageJSON.codexSessionCreator(UsageJSON.object(Data(rolloutJSON.utf8))!) == nil)
+do {
+    let url = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("rollout-creator.jsonl")
+    let foreignMeta = #"{"type":"session_meta","payload":{"creator_account_id":"account-b"}}"#
+    let matchingMeta = foreignMeta.replacingOccurrences(of: "account-b", with: "account-a")
+    let unlabeled = rolloutJSON.replacingOccurrences(of: "\"account_id\":\"account-b\",", with: "")
+        .replacingOccurrences(of: "\n", with: "")
+    let filler = String(repeating: " ", count: 262_144)
+    var cached: UsageService.CodexCreator?
+    func read(_ meta: String) throws -> [UsageJSON.CodexRollout] {
+        try Data((meta + "\n" + filler + "\n" + unlabeled + "\n").utf8).write(to: url, options: .atomic)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        return UsageService.readCodexRollouts(file, creator: &cached)
+    }
+    let foreign = try read(foreignMeta)
+    let events = foreign + [matchingRollout]
+    expect("A foreign creator outside the tail cannot replace the active account's balance",
+           foreign.count == 1
+           && UsageService.latestCodexRollout(events, activeAccount: creatorCodex, since: nil, now: now)?.reading.date
+           == matchingRollout.reading.date)
+    let anonymous = UsageService.latestCodexRollout(events, activeAccount: nil, since: nil, now: now)
+    expect("A missing active account still allows the latest rollout as display-only",
+           anonymous?.identified == false && anonymous?.reading.date == foreign.first?.reading.date)
+    let replacement = try read(matchingMeta)
+    expect("A replacement rollout is attributed to its own creator",
+           UsageService.latestCodexRollout(replacement, activeAccount: creatorCodex, since: nil, now: now)?.identified == true)
+}
+
 func jwtPart(_ object: [String: Any]) -> String {
     try! JSONSerialization.data(withJSONObject: object).base64EncodedString()
         .replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")

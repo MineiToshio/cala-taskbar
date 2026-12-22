@@ -388,6 +388,7 @@ final class UsageService: ObservableObject {
     private var codexWatcher: UsageWatcher?
     private var watchedCodexPath: String?
     private var recentCodexRollouts: [URL] = []
+    private var codexCreators: [URL: CodexCreator] = [:]
     private var claudeWatcher: UsageFileWatcher?
     private let environment = ProcessInfo.processInfo.environment
     private var hasLoadedCache = false
@@ -698,7 +699,7 @@ final class UsageService: ObservableObject {
                 if let old = quotaLogins.removeValue(forKey: p) { quotaHistory.deactivate(old, at: Date()) }
                 quotaLocalSince[p] = Date()
                 quotaContext[p] = nil
-                if p == .codex { cancelBackfill(); recentCodexRollouts.removeAll() }
+                if p == .codex { cancelBackfill(); recentCodexRollouts.removeAll(); codexCreators.removeAll() }
                 let i = index(p), cooldown = states[index(p)].cooldownUntil
                 generations[p] = (generations[p] ?? 0) + 1
                 clearResetState(p)
@@ -2092,6 +2093,7 @@ final class UsageService: ObservableObject {
                 }
             }
             recentCodexRollouts = newest.map { $0.0 }
+            codexCreators = codexCreators.filter { recentCodexRollouts.contains($0.key) }
         }
         // The active login may have changed since the last periodic identity check.
         if !newest.isEmpty { updateQuotaLogin(.codex, signedIn: states[index(.codex)].signedIn) }
@@ -2101,14 +2103,7 @@ final class UsageService: ObservableObject {
             guard !run.isCancelled else { return }
             guard let h = try? FileHandle(forReadingFrom: url) else { continue }
             defer { try? h.close() }
-            guard let size = try? h.seekToEnd() else { continue }
-            let offset = size > 262_144 ? size - 262_144 : 0
-            guard (try? h.seek(toOffset: offset)) != nil, let data = try? h.read(upToCount: 262_144) else { continue }
-            var lines = data.split(separator: 10)
-            if offset > 0 && !lines.isEmpty { lines.removeFirst() }
-            for line in lines {
-                if let event = UsageJSON.codexRollout(Data(line)) { events.append(event) }
-            }
+            events += Self.readCodexRollouts(h, creator: &codexCreators[url])
         }
         if let best = Self.latestCodexRollout(events, activeAccount: activeAccount,
                                              since: quotaLogins[.codex]?.switchedAt, now: Date(), current: states[index(.codex)].reading) {
@@ -2125,6 +2120,36 @@ final class UsageService: ObservableObject {
         }
         publish()
     }
+    struct CodexCreator {
+        let device: dev_t
+        let inode: ino_t
+        let ids: (account: String?, user: String?)?
+    }
+
+    static func readCodexRollouts(_ file: FileHandle, creator: inout CodexCreator?) -> [UsageJSON.CodexRollout] {
+        let limit = 262_144
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0 else { return [] }
+        if creator?.device != info.st_dev || creator?.inode != info.st_ino {
+            creator = nil
+            if (try? file.seek(toOffset: 0)) != nil, let head = try? file.read(upToCount: limit + 1),
+               let end = head.firstIndex(of: 10) {
+                let ids = UsageJSON.object(Data(head[..<end])).flatMap(UsageJSON.codexSessionCreator)
+                creator = CodexCreator(device: info.st_dev, inode: info.st_ino, ids: ids)
+            }
+        }
+        guard let size = try? file.seekToEnd() else { return [] }
+        let offset = size > UInt64(limit) ? size - UInt64(limit) : 0
+        guard (try? file.seek(toOffset: offset)) != nil, let data = try? file.read(upToCount: limit) else { return [] }
+        var lines = data.split(separator: 10)
+        if offset > 0 && !lines.isEmpty { lines.removeFirst() }
+        return lines.compactMap {
+            guard var event = UsageJSON.codexRollout(Data($0)) else { return nil }
+            event.creator = creator?.ids
+            return event
+        }
+    }
+
     static func latestCodexRollout(_ events: [UsageJSON.CodexRollout], activeAccount: QuotaAccount?, since: Date?, now: Date,
                                    current: UsageReading? = nil)
         -> (reading: UsageReading, identified: Bool)? {
@@ -2132,6 +2157,7 @@ final class UsageService: ObservableObject {
         let latest = events.filter {
             !$0.reading.windows.isEmpty && $0.reading.date >= (since ?? .distantPast)
                 && UsageJSON.observationDate($0.reading.date, now: now) != nil
+                && (activeAccount == nil || $0.identity(for: activeAccount) != .foreign)
         }.max { lhs, rhs in
             if lhs.reading.date == rhs.reading.date { return lhs.identity(for: activeAccount) != .matching && rhs.identity(for: activeAccount) == .matching }
             return lhs.reading.date < rhs.reading.date
