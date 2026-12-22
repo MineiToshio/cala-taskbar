@@ -3,6 +3,29 @@ import XCTest
 @testable import Cala
 
 final class XDGCacheSourceTests: XCTestCase {
+    func testChangedRootIsPartialOnlyAfterFreeingSpace() throws {
+        let fixture = try CacheSourceFixture()
+        let build = try fixture.directory("Build"), logs = try fixture.directory("Logs")
+        let file = try fixture.file("Build/file", data: Data(repeating: 1, count: 8192))
+        var row = CleanupRow(id: "xcode:test", source: .xcode, title: "Xcode", detail: "",
+                             safety: .review, recognized: true, autoMarkable: false,
+                             operation: .emptyContents(roots: [build, logs], keep: []))
+        for path in [build, logs, file] { row.identities[path] = try XCTUnwrap(CleanupFS.Identity.read(path)) }
+        let added = try fixture.file("Logs/new")
+        let blocked = CacheSourceSupport.perform(row, fresh: [row], ctx: fixture.context(), stopBeforeRemoval: { "Stopped" })
+        XCTAssertNil(blocked.partialDeletion)
+        XCTAssertFalse(blocked.done)
+        XCTAssertTrue(wtExists(file))
+        let result = CacheSourceSupport.perform(row, fresh: [row], ctx: fixture.context())
+        XCTAssertFalse(result.done)
+        XCTAssertFalse(wtExists(file))
+        XCTAssertTrue(wtExists(added))
+        let bytes = try XCTUnwrap(result.freedBytes)
+        XCTAssertGreaterThan(bytes, 0)
+        XCTAssertEqual(result.partialDeletion?.deletedFolders, [diskBytes(bytes)])
+        XCTAssertEqual(result.partialDeletion?.keptFolders, [try XCTUnwrap(result.problems.first)])
+    }
+
     func testConfiguredCredentialAndModelStorageStayProtectedWithoutAListingSource() throws {
         let fixture = try CacheSourceFixture()
         let token = try fixture.file("private/access")

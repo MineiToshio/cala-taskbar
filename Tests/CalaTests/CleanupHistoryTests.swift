@@ -289,6 +289,7 @@ final class CleanupHistoryTests: XCTestCase {
         XCTAssertEqual((items2[0]["closedProcesses"] as? [[String: Any]])?.first?["pid"] as? Int, 7)
         XCTAssertNotNil(items2[1]["reason"])
         XCTAssertEqual(items2[2]["freedBytes"] as? Int, 40)
+        XCTAssertEqual(try records(history.url).last?["results"] as? [String: Int], ["kept": 1, "failed": 1, "partial": 1])
         XCTAssertNil(try records(history.url).last?["measuredFreedBytes"])
     }
 

@@ -2802,12 +2802,16 @@ final class CleanupModel: ObservableObject {
             history.recordFreeSpace(before: before, after: nil)
             var outcome = WorktreeRemoval.Outcome()
             if !plan.isEmpty {
+                func finishWorktree(_ deleted: Bool, _ bytes: Int64, _ problem: String?, _ kept: Bool?) {
+                    let partial = !deleted && bytes > 0 ? CleanupPartialDeletion(deletedFolders: [diskBytes(bytes)],
+                        keptFolders: [problem ?? tx("Cala could not complete the operation.", "Cala no pudo completar la operación.")]) : nil
+                    run.finish(deleted: deleted, bytes: bytes, reason: problem, kept: kept, partial: partial)
+                }
                 if let runWorktrees {
                     // Injected executor used by model tests. The live path reports inside the plan loop.
                     outcome = runWorktrees(plan)
                     for row in plan.deletions where run.begin(worktreeItem(row)) {
-                        run.finish(deleted: outcome.removed.contains(row.id), bytes: outcome.deletedBytes[row.id] ?? 0,
-                                   reason: outcome.problems.first, kept: false)
+                        finishWorktree(outcome.removed.contains(row.id), outcome.deletedBytes[row.id] ?? 0, outcome.problems.first, false)
                     }
                 } else {
                     let capture = removal.context?.liveUsage ?? { WorktreeProcessUsage.capture() }
@@ -2816,7 +2820,7 @@ final class CleanupModel: ObservableObject {
                         progress: run.report,
                         home: removal.context?.home ?? FileManager.default.homeDirectoryForCurrentUser.path,
                         entryOwner: removal.context?.entryOwner ?? { _, uid in uid }, didFinish: { _, deleted, bytes, problem, keptBeforeUnlink in
-                            run.finish(deleted: deleted, bytes: bytes, reason: problem, kept: keptBeforeUnlink ? true : nil)
+                            finishWorktree(deleted, bytes, problem, keptBeforeUnlink ? true : nil)
                         })
                 }
             }

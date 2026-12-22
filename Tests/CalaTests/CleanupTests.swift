@@ -32,12 +32,14 @@ final class CleanupTests: XCTestCase {
         model.performRemoval(freeBytes: { 500 }, runWorktrees: { plan in
             XCTAssertEqual(plan.deletions, [copy])
             XCTAssertTrue(plan.empty.isEmpty)
-            return .init(problems: ["Move failed"])
+            return .init(problems: ["Move failed"], deletedBytes: [path: 512])
         }, finished: { completed.fulfill() })
         wait(for: [completed], timeout: 2)
         XCTAssertEqual(model.result?.freed, 0)
         XCTAssertEqual(model.result?.skipped, 1)
         XCTAssertTrue(try XCTUnwrap(model.result).notes.contains("Move failed"))
+        XCTAssertEqual(model.deletionProgress.value?.states[path],
+                       .partial(.init(deletedFolders: [diskBytes(512)], keptFolders: ["Move failed"])))
         XCTAssertTrue(wtExists(path))
     }
 

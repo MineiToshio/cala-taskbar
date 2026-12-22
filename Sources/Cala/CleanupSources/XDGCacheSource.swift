@@ -237,6 +237,9 @@ enum CacheSourceSupport {
                                                       verifyVersions: verifyVersions, stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
         var problems = removal.problems
         if roots.count < offered.count { problems.append(changed) }
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes)
+        let partial = removal.bytes > 0 ? problems.first.map {
+            CleanupPartialDeletion(deletedFolders: [diskBytes(removal.bytes)], keptFolders: [$0])
+        } : nil
+        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes, partialDeletion: partial)
     }
 }
