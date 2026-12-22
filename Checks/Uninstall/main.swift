@@ -55,7 +55,8 @@ print("PASS a failed system restore stops the uninstall with a warning, and it c
 for step in ["dock", "login"] {
     uninstall(answers: [.alertSecondButtonReturn, .alertFirstButtonReturn], failing: [step], quits: false)
     expect("Cancel after \(step) failed again deletes nothing", services.union(files).isDisjoint(with: events))
-    expect("the second \(step) failure offers to go on", Script.alerts.last?.buttons == ["Cancel", "Uninstall anyway"])
+    expect("the second \(step) failure offers to go on", Script.alerts.last?.buttons == ["Cancel", "Uninstall anyway"]
+           && Script.alerts.last?.informativeText.contains("Cala’s settings stay on this Mac") == true)
     uninstall(answers: [.alertSecondButtonReturn, .alertSecondButtonReturn], failing: [step], quits: true)
     expect("going on without \(step) removes the rest", services.union(files).isSubset(of: events))
     expect("what can still restore \(step) stays", Journal.shared.logs.contains { $0.contains("keeping Application Support") })

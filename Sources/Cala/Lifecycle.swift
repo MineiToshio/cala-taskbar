@@ -284,8 +284,8 @@ enum Uninstaller {
             tx("Cala couldn’t put the Dock back", "Cala no pudo devolver el Dock a como estaba"),
             retry: tx("Cala is still installed. Wait a moment and try again.",
                       "Cala sigue instalada. Espera un momento y vuelve a intentarlo."),
-            anyway: tx("If you continue, the Dock may stay hidden. To show it, turn off “Automatically hide and show the Dock” in System Settings → Desktop & Dock.",
-                       "Si continúas, el Dock puede seguir oculto. Para mostrarlo, desactiva “Ocultar y mostrar el Dock automáticamente” en Ajustes del Sistema → Escritorio y Dock."))
+            anyway: tx("If you continue, Cala’s settings stay on this Mac and the Dock may stay hidden. To show it, turn off “Automatically hide and show the Dock” in System Settings → Desktop & Dock.",
+                       "Si continúas, los ajustes de Cala se quedan en este Mac y el Dock puede seguir oculto. Para mostrarlo, desactiva “Ocultar y mostrar el Dock automáticamente” en Ajustes del Sistema → Escritorio y Dock."))
         else { return }
         MenuBarControl.setHidden(false, store)
         if !ModuleRegistry.shared.isRunning(.bar) { MenuBarControl.onBarStop(store) }
@@ -296,8 +296,8 @@ enum Uninstaller {
             tx("Cala couldn’t stop opening at login", "Cala no pudo dejar de abrirse al iniciar sesión"),
             retry: tx("Cala is still installed. Remove Cala in System Settings → General → Login Items and try again.",
                       "Cala sigue instalada. Quita Cala en Ajustes del Sistema → General → Ítems de inicio y vuelve a intentarlo."),
-            anyway: tx("If you continue, Cala may stay listed in System Settings → General → Login Items. You can remove it there.",
-                       "Si continúas, Cala puede seguir en la lista de Ajustes del Sistema → General → Ítems de inicio. Puedes quitarla allí."))
+            anyway: tx("If you continue, Cala’s settings stay on this Mac and Cala may stay listed in System Settings → General → Login Items. You can remove it there.",
+                       "Si continúas, los ajustes de Cala se quedan en este Mac y Cala puede seguir en la lista de Ajustes del Sistema → General → Ítems de inicio. Puedes quitarla allí."))
         else { return }
         // 3. The saved sign-ins, while the files that list their accounts still exist.
         running = true
