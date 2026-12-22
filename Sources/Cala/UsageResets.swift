@@ -186,6 +186,7 @@ struct UsageResetState {
     var lastAttempt: Date?
     var loading = false
     var failed = false
+    var couldNotLoad: Bool { !loading && (failed || (inventory == nil && lastAttempt != nil)) }
     var codexConsumeAccount: CodexResetAccount?
     var canConsume: Bool { codexConsumeAccount != nil }
     var consume: UsageResetOutcome?
