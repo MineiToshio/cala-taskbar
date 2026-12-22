@@ -227,8 +227,25 @@ final class DiskService: ObservableObject {
     private var lastExtra: [String] = []
     private var scan: ModuleCancellation?
 
+    static func extraPath(_ path: String, home: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespaces)
+        let expanded: String
+        if trimmed == "~" || trimmed.hasPrefix("~/") {
+            expanded = home + trimmed.dropFirst()
+        } else {
+            expanded = (trimmed as NSString).expandingTildeInPath
+        }
+        let normalized = (expanded as NSString).standardizingPath
+        return normalized.isEmpty || normalized == home ? nil : normalized
+    }
+
+    static func exclusions(for path: String, among paths: [String]) -> [String] {
+        let prefix = path == "/" ? path : path + "/"
+        return paths.filter { $0 != path && $0.hasPrefix(prefix) }
+    }
+
     static func candidates(extra: [String]) -> [DiskFolder] {
-        let h = NSHomeDirectory()
+        let h = (NSHomeDirectory() as NSString).standardizingPath
         let builtin: [(String, String, String)] = [
             ("/Applications", tx("Applications", "Aplicaciones"), "app.fill"),
             (h + "/Library/Developer", tx("Xcode and simulators", "Xcode y simuladores"), "hammer.fill"),
@@ -260,13 +277,13 @@ final class DiskService: ObservableObject {
             add("/Users/" + u, tx("Account: ", "Sesión: ") + u, "person.fill")
         }
         for e in extra {
-            let p = (e.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
-            if !p.isEmpty { add(p, (p as NSString).lastPathComponent, "folder.badge.gearshape") }
+            if let p = extraPath(e, home: h) { add(p, (p as NSString).lastPathComponent, "folder.badge.gearshape") }
         }
         // Everything else in the user's own folder (Documents, Downloads, Desktop, Movies...), so the list adds up.
         // Reading those folders makes macOS ask for permission once each.
-        let inHome = out.map(\.path).filter { $0.hasPrefix(h + "/") }
-        out.append(DiskFolder(path: h, name: tx("Your home folder (rest)", "Tu carpeta personal (resto)"), symbol: "house.fill", bytes: nil, excluding: inHome))
+        out.append(DiskFolder(path: h, name: tx("Your home folder (rest)", "Tu carpeta personal (resto)"), symbol: "house.fill", bytes: nil))
+        let paths = out.map(\.path)
+        for i in out.indices { out[i].excluding = exclusions(for: out[i].path, among: paths) }
         return out
     }
 
