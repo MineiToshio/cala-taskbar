@@ -1699,6 +1699,17 @@ expect("Vercel list fallback: a Hobby staging branch alias shows before the deta
        wp3Hobby2.domains == ["site.com"] && wp3Hobby2.branchEntries.map(\.name) == ["staging.site.com"]
        && wp3HobbyGroups.map(\.environment) == [.production, .branch("staging")]
        && wp3HobbyGroups[1].primary?.name == "staging.site.com")
+let customGitBranch = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
+{"id":"prj_custom","name":"site","alias":[
+  {"domain":"my-git-tools.example.com","gitBranch":"staging"},
+  {"domain":"site-git-staging-me.vercel.app","gitBranch":"staging"}]}
+""".utf8))
+expect("Vercel list fallback: -git- in a custom branch name is kept",
+       customGitBranch.branchEntries.map(\.name) == ["my-git-tools.example.com"])
+expect("Vercel list fallback: a production environment's domain is eligible as primary",
+       VercelCore.primaryDomain([wp3("live.example.com", env: "env_p"), wp3("a.example.com", env: "env_empty")],
+                                project: "site", productionBranch: nil, environments: [wp3ProdEnv, wp3Envs[5]])?.name
+       == "live.example.com")
 let wp3Bare = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
 {"id":"prj_bare","name":"bare","alias":[{"domain":"bare.example.com","environment":"production"}]}
 """.utf8))
