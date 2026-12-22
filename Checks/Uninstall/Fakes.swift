@@ -48,7 +48,8 @@ final class NSAlert {
     final class Button { var hasDestructiveAction = false }
     var alertStyle = Style.warning
     var messageText = "", informativeText = ""
-    @discardableResult func addButton(withTitle: String) -> Button { Button() }
+    var buttons: [String] = []
+    @discardableResult func addButton(withTitle title: String) -> Button { buttons.append(title); return Button() }
     @discardableResult func runModal() -> Response {
         Script.alerts.append(self)
         Journal.shared.add("alert")
@@ -76,6 +77,7 @@ enum LoginFocusHelper {
 final class UsageService {
     nonisolated(unsafe) static let shared = UsageService()
     func removeStatusLineNow(config: FakeConfig) throws { try Script.step("statusLine") }
+    func start(store: ConfigStore, visible: Bool) { Journal.shared.add("usage") }
 }
 enum DockControl { static func restoreForUninstall(_ store: ConfigStore) -> Bool { (try? Script.step("dock")) != nil } }
 enum MenuBarControl {
@@ -85,7 +87,10 @@ enum MenuBarControl {
 enum MenuBarIcons { static func restoreForTrayStop(_ store: ConfigStore) {} }
 final class ModuleRegistry {
     enum Module { case bar }
+    enum Service { case usage }
+    struct Tray { func isServiceRunning(_ service: Service) -> Bool { true } }
     nonisolated(unsafe) static let shared = ModuleRegistry()
+    let tray = Tray()
     func isRunning(_ module: Module) -> Bool { true }
 }
 enum LoginItem {
