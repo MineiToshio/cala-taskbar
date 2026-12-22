@@ -156,13 +156,6 @@ enum EdgeIntent {
         !others.contains { abs($0.maxY - screen.minY) <= 1 && $0.minX <= x && x < $0.maxX }
     }
 
-    static func overlapsScreen(_ bar: Rect, others: [Rect]) -> Bool {
-        others.contains {
-            max(bar.minX, $0.minX) < min(bar.maxX, $0.maxX) &&
-                max(bar.minY, $0.minY) < min(bar.maxY, $0.maxY)
-        }
-    }
-
     private static func dwelled(_ s: inout State, _ i: Input, _ dwell: TimeInterval, _ c: Config) -> Bool {
         if abs(i.x - s.anchorX) > c.anchorTolerance { anchor(&s, i.x, i.now) }
         guard let since = s.anchorT else { return false }

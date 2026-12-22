@@ -177,18 +177,6 @@ final class TrayModule: CalaModule {
         !store.config.autoHide || bar.controller?.bars.contains(where: { !$0.hidden }) == true
     }
 
-    private func updateVisibleControls(_ controller: BarController, opening: String? = nil) -> Bool {
-        let kind = opening ?? (flyout?.isVisible == true ? flyout?.kind : nil)
-        let barVisible = controller.bars.contains { !$0.hidden }
-        let visible = Set([trayVol, trayBT].filter { id in
-            guard controller.model.onConsole, controller.model.shownTray.contains(id) else { return false }
-            return kind == id || (store.config.place(id) == .bar ? barVisible : kind == trayMore)
-        })
-        let appeared = !visible.isSubset(of: controller.model.visibleTrayControls)
-        controller.model.visibleTrayControls = visible
-        return appeared
-    }
-
     func tick() {
         guard isRunning, let controller = bar.controller else { return }
         let now = Date()
@@ -202,9 +190,9 @@ final class TrayModule: CalaModule {
                 ? kind == trayMore : controller.bars.contains { !$0.hidden })
             MainActor.assumeIsolated { MusicService.shared.tick(visible: visible) }
         }
-        if updateVisibleControls(controller) || now.timeIntervalSince(lastTray) > 3 {
+        if now.timeIntervalSince(lastTray) > 3 {
             lastTray = now
-            controller.model.refreshTray(polling: true)
+            controller.model.refreshTray()
             if services.contains(.weather) {
                 let kind = flyout?.isVisible == true ? flyout?.kind : nil
                 let barVisible = controller.bars.contains { !$0.hidden }
@@ -263,8 +251,7 @@ final class TrayModule: CalaModule {
                                                       placeable: TrayItems.all.map(\.id)) else { return }
         if id == trayJoin {
             controller.closeFlyout()
-            if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date(),
-                                                   preferredID: bar.presentation.joinOccurrenceID), let url = e.joinURL {
+            if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date()), let url = e.joinURL {
                 NSWorkspace.shared.open(url)
                 // Joined: the button has done its job and stops taking bar space for this meeting.
                 JoinDismissals.shared.dismiss(e.id)
@@ -277,7 +264,6 @@ final class TrayModule: CalaModule {
         }
         self.flyout = flyout
         if flyout.isVisible && flyout.kind == id { controller.closeFlyout(); return }
-        _ = updateVisibleControls(controller, opening: id)
         controller.model.refreshTray()
         controller.overlayBar = bar
         controller.flyoutBar = bar

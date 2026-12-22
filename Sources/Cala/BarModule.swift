@@ -29,20 +29,10 @@ final class BarPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-final class BarPresentation: ObservableObject {
-    @Published private(set) var shown = false
-    var joinOccurrenceID: String?
-
-    func update(shown: Bool) {
-        if self.shown != shown { self.shown = shown }
-    }
-}
-
 final class Bar {
     var screen: NSScreen
     let primary: Bool
     let panel: BarPanel
-    let presentation = BarPresentation()
     var frames: [String: CGRect] = [:]
     var hidden = false
     /// systemUptime of the last moment the pointer was on (or revealing) this bar.
@@ -62,7 +52,7 @@ final class Bar {
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
-        panel.contentView = NSHostingView(rootView: BarView(model: model, store: store, presentation: presentation, screenKey: screen.key,
+        panel.contentView = NSHostingView(rootView: BarView(model: model, store: store, screenKey: screen.key,
                                                             onFrames: { [weak self] in self?.frames = $0 }))
     }
 }
@@ -134,8 +124,6 @@ final class BarController {
     private var windowsInFlight = false
     private var badgesInFlight = false
     private var failedResizeIDs = Set<CGWindowID>()
-    private let reserveQueue = DispatchQueue(label: "local.cala.windows.reserve", qos: .utility)
-    private var reserveInFlight = false
     /// Attention glow at the bottom edge while the bar is auto-hidden (see AttentionEdgeCue).
     private lazy var attentionEdge = AttentionEdgeCue { [weak self] in self?.attentionEdgeTargets() ?? [] }
 
@@ -151,6 +139,7 @@ final class BarController {
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        LaunchFeedback.shared.model = model
         rebuildBars()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -178,16 +167,12 @@ final class BarController {
 
     private func resumeInput() {
         guard isRunning, timer == nil else { return }
-        LaunchFeedback.shared.model = model
-        model.onConsole = true
-        lastBadge = .distantPast
-        for bar in bars { bar.presentation.update(shown: !bar.hidden) }
         enableBackgroundCursor()
         lastTick = ProcessInfo.processInfo.systemUptime
         installMonitors()
         syncMoveMonitors()
         AppAttention.shared.start()
-        AppMenus.shared.start { [weak self] in self?.model.items.map(\.key) ?? [] }
+        AppMenus.shared.start { [weak self] in self?.model.items.map(\.id) ?? [] }
         syncAttentionEdge()
         timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in self?.tick() }
     }
@@ -203,8 +188,6 @@ final class BarController {
     private func suspendInput() {
         timer?.invalidate()
         timer = nil
-        if model.onConsole { model.onConsole = false }
-        model.visibleTrayControls = []
         AppAttention.shared.stop()
         AppMenus.shared.stop()
         attentionEdge.stop()
@@ -213,10 +196,7 @@ final class BarController {
         moveMonitors.forEach(NSEvent.removeMonitor)
         moveMonitors.removeAll()
         lastPressAt = nil
-        for bar in bars {
-            bar.presentation.update(shown: false)
-            bar.edge = EdgeIntent.State()
-        }
+        for bar in bars { bar.edge = EdgeIntent.State() }
         hoverBar = nil
         hoverID = nil
         model.hovered = nil
@@ -401,7 +381,7 @@ final class BarController {
             guard let self, self.tray?.isRunning == true, self.bars.contains(where: { $0.panel === e.window }),
                   self.hitInfo(NSEvent.mouseLocation)?.id == trayVol else { return e }
             SystemTray.setVolume(self.model.volume + Float(e.scrollingDeltaY) * (e.hasPreciseScrollingDeltas ? 0.004 : 0.03))
-            self.model.refreshTray(polling: true)
+            self.model.refreshTray()
             return nil
         }
     }
@@ -431,32 +411,14 @@ final class BarController {
         return NSRect(x: f.minX, y: hidden ? f.minY - h : f.minY, width: f.width, height: h)
     }
 
-    private func updatePanelVisibility(_ b: Bar, frame: NSRect, hidden: Bool) {
-        let covered = hidden && EdgeIntent.overlapsScreen(EdgeIntent.Rect(frame),
-            others: NSScreen.screens.filter { $0.key != b.screen.key }.map { EdgeIntent.Rect($0.frame) })
-        b.panel.alphaValue = covered ? 0 : 1
-        // Assigning it, even false, makes AppKit stop passing clicks through clear pixels: leave the default alone.
-        if b.panel.ignoresMouseEvents != covered { b.panel.ignoresMouseEvents = covered }
-    }
-
     func layoutBar(_ b: Bar, animated: Bool) {
-        if b.hidden, !store.config.autoHide {
-            b.hidden = false
-            lastBadge = .distantPast
-        }
+        if !store.config.autoHide { b.hidden = false }
         let target = barFrame(b, hidden: b.hidden)
-        let hidden = b.hidden
-        if !hidden {
-            updatePanelVisibility(b, frame: target, hidden: false)
-            b.presentation.update(shown: SessionActivity.shared.isOnConsole)
-        }
         if animated {
+            let hidden = b.hidden
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 b.panel.animator().setFrame(target, display: true)
-            } completionHandler: { [weak b] in
-                guard hidden, let b, b.hidden, b.panel.frame == target else { return }
-                b.presentation.update(shown: false)
             }
             // macOS can stop running window frame animations for a whole login session: the frame never moves
             // and the completion never fires. The bar would then look shown while Cala treats it as hidden
@@ -465,17 +427,9 @@ final class BarController {
                 guard let self, let b, self.isRunning, self.bars.contains(where: { $0 === b }), b.hidden == hidden else { return }
                 let target = self.barFrame(b, hidden: hidden)
                 if b.panel.frame != target { b.panel.setFrame(target, display: true) }
-                if hidden {
-                    self.updatePanelVisibility(b, frame: target, hidden: true)
-                    b.presentation.update(shown: false)
-                }
             }
         } else {
             b.panel.setFrame(target, display: true)
-            if hidden {
-                updatePanelVisibility(b, frame: target, hidden: true)
-                b.presentation.update(shown: false)
-            }
         }
     }
 
@@ -599,7 +553,6 @@ final class BarController {
                     b.lastInside = now
                     if b.hidden {
                         b.hidden = false
-                        lastBadge = .distantPast
                         EdgeIntent.didShow(&b.edge, now: now)
                         layoutBar(b, animated: true)
                     }
@@ -646,7 +599,7 @@ final class BarController {
             model.hovered = model.items.first { $0.id == id }
         }
         if dragging || model.dragID != nil { model.hovered = nil }
-        if PanelPolicy.keepsPreviewVisible(overAppIcon: model.hovered != nil, overPreview: overPreview) { lastHover = Date() }
+        if id != nil || overPreview { lastHover = Date() }
 
         if let h = model.hovered, let b = hoverBar {
             if preview.shownID != h.id || overlayBar !== b,
@@ -659,13 +612,7 @@ final class BarController {
         }
 
         tray?.tick()
-        // Also while the pointer is near a hidden bar's edge, so the bar slides in with current badges and indicators.
-        let barNeeded = bars.contains {
-            let f = $0.screen.frame
-            return !$0.hidden || (m.x >= f.minX && m.x < f.maxX && m.y >= f.minY && m.y < f.minY + 200)
-        }
-        if barNeeded, Date().timeIntervalSince(lastBadge) > 2,
-           !windowsInFlight || !badgesInFlight {
+        if Date().timeIntervalSince(lastBadge) > 2 {
             lastBadge = Date()
             if !windowsInFlight {
                 windowsInFlight = true
@@ -678,7 +625,7 @@ final class BarController {
                         if ownWindowless { none.insert(ownPID) }
                         for pid in pids where pid != ownPID {
                             guard !run.isCancelled else { return }
-                            if !WindowService.hasWindow(for: pid, run: run) { none.insert(pid) }
+                            if WindowService.windows(for: pid, run: run).isEmpty { none.insert(pid) }
                         }
                     }
                     let windowless = none
@@ -759,24 +706,20 @@ final class BarController {
         // Default action: minimize every visible window of every regular app (thumbnails first).
         let me = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let pids = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular && $0.processIdentifier != me && !$0.isHidden
-        }.map(\.processIdentifier)
-        desktopTask = Task { @MainActor [weak self, run] in
-            let candidates = await Task.detached(priority: .userInitiated) {
-                pids.flatMap { WindowService.windows(for: $0, run: run) }.filter { !$0.minimized && $0.ax != nil }
-            }.value
+        var found: [WinRef] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier != me && !app.isHidden {
+            found += WindowService.windows(for: app.processIdentifier).filter { !$0.minimized && $0.ax != nil }
+        }
+        let candidates = found
+        let ids = candidates.map(\.id)
+        desktopTask = Task { @MainActor [weak self] in
+            await WindowService.snapshot(ids)
             guard !Task.isCancelled, let self, self.isRunning else { return }
             defer { self.desktopInProgress = false; self.desktopTask = nil }
-            await WindowService.snapshot(candidates.map(\.id))
-            guard !Task.isCancelled else { return }
-            let done = await Task.detached(priority: .userInitiated) {
-                candidates.filter { w in
-                    guard !run.isCancelled, let ax = w.ax else { return false }
-                    return AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
-                }
-            }.value
-            guard !Task.isCancelled else { return }
+            var done: [WinRef] = []
+            for w in candidates {
+                if let ax = w.ax, AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success { done.append(w) }
+            }
             if !done.isEmpty {
                 if self.desktopMinimized.isEmpty { self.desktopFront = front }
                 let recorded = Set(self.desktopMinimized.map(\.id))
@@ -786,15 +729,12 @@ final class BarController {
             }
             // Nothing left to minimize: the desktop is already clear, so bring back what the last click minimized.
             let wins = self.desktopMinimized
-            let remaining = await Task.detached(priority: .userInitiated) {
-                wins.filter { w in
-                    guard !run.isCancelled, let ax = w.ax else { return false }
-                    let result = AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                    return result != .success && result != .invalidUIElement
-                }
-            }.value
-            guard !Task.isCancelled else { return }
-            self.desktopMinimized = remaining
+            self.desktopMinimized = []
+            for w in wins {
+                guard let ax = w.ax else { continue }
+                let result = AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                if result != .success, result != .invalidUIElement { self.desktopMinimized.append(w) }
+            }
             if let pid = self.desktopFront, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
                 bringFront(app)
             }
@@ -805,42 +745,27 @@ final class BarController {
 
     /// With the bar always visible, keep the front window from sliding under it (main screen only).
     func reserveSpace() {
-        guard !reserveInFlight, !store.config.autoHide, let pb = bars.first(where: { $0.primary }), !pb.hidden,
+        guard !store.config.autoHide, let pb = bars.first(where: { $0.primary }), !pb.hidden,
               NSEvent.pressedMouseButtons == 0,
               let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              let first = NSScreen.screens.first else { return }
-        let pid = app.processIdentifier
+              let w = WindowService.focusedWindow(pid: app.processIdentifier),
+              !WindowService.isFullScreen(w),
+              let f = WindowService.frame(w) else { return }
+        guard let first = NSScreen.screens.first else { return }
         let primary = first.frame
+        guard f.minX >= primary.minX - 5, f.minX < primary.maxX else { return }
         let barTop = primary.height - store.barHeight
-        reserveInFlight = true
-        let queue = reserveQueue
-        queue.async { [weak self, run] in
-            let proposal: (AXUIElement, CGWindowID, CGRect)? = {
-                guard !run.isCancelled, let w = WindowService.focusedWindow(pid: pid), !WindowService.isFullScreen(w),
-                      let f = WindowService.frame(w), f.minX >= primary.minX - 5, f.minX < primary.maxX,
-                      f.maxY > barTop + 1, f.minY < barTop - 120 else { return nil }
-                var id: CGWindowID = 0
-                guard _AXUIElementGetWindow(w, &id) == .success, id != 0 else { return nil }
-                return (w, id, f)
-            }()
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.reserveInFlight = false
-                guard let (w, id, f) = proposal, self.isRunning, self.model.onConsole,
-                      !self.store.config.autoHide, NSEvent.pressedMouseButtons == 0,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                      NSScreen.screens.first?.frame == primary, primary.height - self.store.barHeight == barTop,
-                      self.failedResizeIDs.insert(id).inserted else { return }
-                let height = barTop - f.minY
-                queue.async {
-                    guard !run.isCancelled else { return }
-                    WindowService.setHeight(w, height, width: f.width)
-                    queue.asyncAfter(deadline: .now() + 0.15) {
-                        guard !run.isCancelled, let resized = WindowService.frame(w),
-                              abs(resized.height - height) <= 1 else { return }
-                        DispatchQueue.main.async { _ = self.failedResizeIDs.remove(id) }
-                    }
+        if f.maxY > barTop + 1 && f.minY < barTop - 120 {
+            var id: CGWindowID = 0
+            guard _AXUIElementGetWindow(w, &id) == .success, id != 0, !failedResizeIDs.contains(id) else { return }
+            let height = barTop - f.minY
+            failedResizeIDs.insert(id)
+            WindowService.setHeight(w, height, width: f.width)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.isRunning else { return }
+                if let resized = WindowService.frame(w), abs(resized.height - height) <= 1 {
+                    self.failedResizeIDs.remove(id)
                 }
             }
         }
@@ -881,7 +806,7 @@ final class BarController {
         var settings: SettingsPane?
         let menu: NSMenu
         if id == trayJoin {
-            menu = joinMenu(bar: bar) { settings = .calendar }
+            menu = joinMenu { settings = .calendar }
         } else if TrayItems.info(id) != nil {
             menu = trayMenu(id, settings: { settings = .tray }, move: { destination = $0 })
         } else {
@@ -903,9 +828,9 @@ final class BarController {
         }
     }
 
-    private func joinMenu(bar: Bar, settings: @escaping () -> Void) -> NSMenu {
+    private func joinMenu(settings: @escaping () -> Void) -> NSMenu {
         let menu = NSMenu()
-        if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date(), preferredID: bar.presentation.joinOccurrenceID) {
+        if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date()) {
             menu.addItem(BlockItem(calendarText("Hide for this meeting", "Ocultar en esta reunión")) {
                 JoinDismissals.shared.dismiss(e.id)
             })
@@ -980,7 +905,7 @@ final class BarController {
         } else if let pid = item.pid {
             menu.addItem(.separator())
             menu.addItem(BlockItem(calendarText("Close all windows", "Cerrar todas las ventanas")) { [run] in
-                WindowService.closeAll(pid: pid, run: run)
+                WindowService.windows(for: pid, run: run).forEach { WindowService.close($0, run: run) }
             })
             if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
                AppQuit.isAllowed(bundleID: app.bundleIdentifier) {

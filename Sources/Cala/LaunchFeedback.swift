@@ -84,7 +84,7 @@ final class LaunchFeedback {
     private func watch(_ item: AppItem) {
         guard let model else { return }
         let id = item.id
-        let bundle = item.url.flatMap { Bundle(url: $0)?.bundleIdentifier } ?? item.key
+        let bundle = item.url.flatMap { Bundle(url: $0)?.bundleIdentifier } ?? item.id
         let baseline = windowCount(pid: item.pid, bundle: bundle)
         watches[id]?.invalidate()
         model.launching.insert(id)

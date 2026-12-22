@@ -1,32 +1,9 @@
 import Foundation
 
-enum AppSlot {
-    static func id(key: String, pid: pid_t, seen: inout Set<String>, reserved: Set<String>) -> String {
-        if seen.insert(key).inserted { return key }
-        var id = "\(key)#\(pid)"
-        while reserved.contains(id) || !seen.insert(id).inserted { id += "#" }
-        return id
-    }
-
-    static func order(_ keys: [String]) -> [String] {
-        var seen = Set<String>()
-        return keys.filter { seen.insert($0).inserted }
-    }
-}
-
 enum AppQuit {
     /// Neither the bar's menu nor Q in the switcher quits Finder or the Dock: macOS does not reopen Finder after a normal quit.
     static func isAllowed(bundleID: String?) -> Bool {
         !["com.apple.finder", "com.apple.dock"].contains(bundleID?.lowercased() ?? "")
-    }
-}
-
-struct WindowReadBudget {
-    private var timeouts = 0
-    var exhausted: Bool { timeouts >= 2 }
-
-    mutating func record(timedOut: Bool) {
-        if timedOut { timeouts += 1 }
     }
 }
 

@@ -157,14 +157,6 @@ final class DownloadsModel: ObservableObject {
     @Published var denied = false
     @Published var loaded = false
 
-    static func isPermissionError(_ error: Error) -> Bool {
-        let error = error as NSError
-        if error.domain == NSCocoaErrorDomain && error.code == CocoaError.fileReadNoPermission.rawValue { return true }
-        if error.domain == NSPOSIXErrorDomain && [Int(EPERM), Int(EACCES)].contains(error.code) { return true }
-        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError { return isPermissionError(underlying) }
-        return false
-    }
-
     func reload() {
         DispatchQueue.global(qos: .userInitiated).async {
             let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
@@ -183,8 +175,7 @@ final class DownloadsModel: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.files = []; self.total = 0
-                    self.denied = Self.isPermissionError(error); self.loaded = true
+                    self.denied = true; self.loaded = true
                     NotificationCenter.default.post(name: .flyoutRefit, object: nil)
                 }
             }
@@ -280,11 +271,7 @@ enum TrashService {
     /// Calls back on the main thread with the number of items (nil if unknown) and whether Automation was denied.
     static func count(_ done: @escaping (Int?, Bool) -> Void) {
         queue.async {
-            let r = run("""
-                with timeout of 3 seconds
-                    tell application "Finder" to count items of trash
-                end timeout
-                """)
+            let r = run("tell application \"Finder\" to count items of trash")
             let n = r.value.map { Int($0.int32Value) }
             // Through the run loop: the confirmation it can open must not hold the main queue while it is up.
             DispatchQueue.main.async {
@@ -307,67 +294,25 @@ final class TrashModel: ObservableObject {
     @Published var denied = false
     @Published var working = false
     @Published var message = ""
-    private let readCount: (@escaping (Int?, Bool) -> Void) -> Void
-    private let confirm: (Int?) -> Bool
-    private let empty: (@escaping (Bool, Int64) -> Void) -> Void
-
-    init(readCount: @escaping (@escaping (Int?, Bool) -> Void) -> Void = TrashService.count,
-         confirm: @escaping (Int?) -> Bool = TrashModel.askToEmpty,
-         empty: @escaping (@escaping (Bool, Int64) -> Void) -> Void = TrashModel.emptyAndMeasure) {
-        self.readCount = readCount
-        self.confirm = confirm
-        self.empty = empty
-    }
 
     func refresh() {
-        readCount { n, denied in self.updateCount(n, denied: denied) }
-    }
-
-    private func updateCount(_ n: Int?, denied: Bool) {
-        count = n; self.denied = denied
-        NotificationCenter.default.post(name: .flyoutRefit, object: nil)
+        TrashService.count { n, denied in
+            self.count = n; self.denied = denied
+            NotificationCenter.default.post(name: .flyoutRefit, object: nil)
+        }
     }
 
     /// Confirms first (Cancel is the default button), then empties the Trash through Finder.
     func confirmAndEmpty() {
         guard !working else { return }
-        working = true
-        readCount { n, denied in
-            self.updateCount(n, denied: denied)
-            guard !denied else { self.working = false; return }
-            self.confirmCount(n)
-        }
-    }
-
-    private func confirmCount(_ confirmed: Int?) {
-        guard confirm(confirmed) else { working = false; return }
-        readCount { n, denied in
-            self.updateCount(n, denied: denied)
-            guard !denied else { self.working = false; return }
-            if let confirmed, n.map({ $0 > confirmed }) ?? true {
-                self.confirmCount(n)
-                return
-            }
-            self.message = ""
-            self.empty { ok, freed in
-                self.working = false
-                self.message = ok ? tx("Trash emptied. Freed about \(diskBytes(freed)).", "Papelera vaciada. Liberados unos \(diskBytes(freed)).") : tx("Couldn't empty the Trash.", "No se pudo vaciar la Papelera.")
-                self.refresh()
-            }
-        }
-    }
-
-    private static func askToEmpty(_ count: Int?) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = tx("Empty the Trash?", "¿Vaciar la Papelera?")
         alert.informativeText = (count.map { tx("\($0) item(s) will be permanently deleted. ", "Se eliminarán \($0) elemento(s) de forma definitiva. ") } ?? tx("Everything in the Trash will be permanently deleted. ", "Se eliminará todo lo que hay en la Papelera. ")) + tx("This can't be undone.", "Esto no se puede deshacer.")
         alert.addButton(withTitle: tx("Cancel", "Cancelar"))
         alert.addButton(withTitle: tx("Empty Trash", "Vaciar Papelera")).hasDestructiveAction = true
-        return alert.runModal() == .alertSecondButtonReturn
-    }
-
-    private static func emptyAndMeasure(_ done: @escaping (Bool, Int64) -> Void) {
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        working = true; message = ""
         // Free space is measured off the main thread, before and after the Finder call.
         DispatchQueue.global(qos: .userInitiated).async {
             let before = DiskSpaceCache.shared.fresh()?.available ?? 0
@@ -376,8 +321,11 @@ final class TrashModel: ObservableObject {
                     DispatchQueue.global(qos: .userInitiated).async {
                         let after = DiskSpaceCache.shared.fresh()?.available ?? 0
                         DispatchQueue.main.async {
+                            self.working = false
+                            let freed = max(0, after - before)
+                            self.message = ok ? tx("Trash emptied. Freed about \(diskBytes(freed)).", "Papelera vaciada. Liberados unos \(diskBytes(freed)).") : tx("Couldn't empty the Trash.", "No se pudo vaciar la Papelera.")
                             log("trash: emptied=\(ok)")
-                            done(ok, max(0, after - before))
+                            self.refresh()
                         }
                     }
                 }

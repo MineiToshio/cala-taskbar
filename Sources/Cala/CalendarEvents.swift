@@ -85,11 +85,10 @@ enum CalendarLogic {
     /// still running. If several qualify, the one whose start is closest to now.
     /// Meetings in `dismissed` (joined from Cala or dismissed from the button's menu) are skipped.
     static func joinCandidate(_ events: [UpcomingEvent], now: Date, lead: TimeInterval = 300,
-                              dismissed: Set<String> = JoinDismissals.shared.ids, preferredID: String? = nil) -> UpcomingEvent? {
-        let eligible = events.filter { !$0.allDay && $0.joinURL != nil && !dismissed.contains($0.id)
+                              dismissed: Set<String> = JoinDismissals.shared.ids) -> UpcomingEvent? {
+        events.filter { !$0.allDay && $0.joinURL != nil && !dismissed.contains($0.id)
                         && $0.start.addingTimeInterval(-lead) <= now && $0.end > now }
-        if let preferredID, let displayed = eligible.first(where: { $0.id == preferredID }) { return displayed }
-        return eligible.min { abs($0.start.timeIntervalSince(now)) < abs($1.start.timeIntervalSince(now)) }
+            .min { abs($0.start.timeIntervalSince(now)) < abs($1.start.timeIntervalSince(now)) }
     }
     static func nextID(_ events: [UpcomingEvent], now: Date) -> String? {
         events.first { !$0.allDay && $0.start > now }?.id

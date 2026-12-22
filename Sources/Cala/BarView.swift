@@ -23,7 +23,6 @@ let updateID = "__update"
 struct BarView: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject var store: ConfigStore
-    @ObservedObject var presentation: BarPresentation
     @ObservedObject private var updates = UpdateService.shared
     @ObservedObject private var attention = AppAttention.shared
     var screenKey = ""
@@ -43,7 +42,7 @@ struct BarView: View {
                            badge: model.badge(for: item),
                            windowless: item.pid.map { model.windowless.contains($0) } ?? false,
                            launching: model.launching.contains(item.id),
-                           attention: presentation.shown && item.pid.map { attention.pids.contains($0) } == true)
+                           attention: item.pid.map { attention.pids.contains($0) } ?? false)
                     // VoiceOver: the bar's clicks are handled by an event monitor, so give each icon its own action.
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(item.name)
@@ -66,9 +65,9 @@ struct BarView: View {
                 Spacer(minLength: 8)
                 if let version = updates.available?.version { UpdateButton(version: version, hovering: model.updateHover).reportFrame(updateID) }
                 if model.trayVisible {
-                    JoinPill(model: model, presentation: presentation)
-                    TrayView(model: model, screenKey: screenKey, shown: presentation.shown)
-                    ClockView(model: model, shown: presentation.shown, screenKey: screenKey)
+                    JoinPill(model: model)
+                    TrayView(model: model, screenKey: screenKey)
+                    ClockView(model: model)
                 }
                 DeskStrip(hovering: model.deskHover).reportFrame(deskID)
             }
@@ -82,7 +81,7 @@ struct BarView: View {
                     .position(x: model.dragX, y: store.barHeight / 2)
             } else if model.trayVisible, model.dragScreen == screenKey,
                       let id = model.dragID, store.config.barTrayIDs.contains(id) {
-                TrayView(model: model, screenKey: screenKey, liftedID: id, shown: presentation.shown)
+                TrayView(model: model, screenKey: screenKey, liftedID: id)
                     .fixedSize(horizontal: true, vertical: false)
                     .scaleEffect(1.12)
                     .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
@@ -251,7 +250,6 @@ struct StartButton: View {
 /// Clicks are routed by the app delegate (the bar is a non-activating panel), see `trayClick`.
 struct JoinPill: View {
     @ObservedObject var model: TaskbarModel
-    let presentation: BarPresentation
     @ObservedObject private var agenda = CalendarService.shared
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var dismissals = JoinDismissals.shared
@@ -293,39 +291,19 @@ struct JoinPill: View {
                 .padding(.horizontal, 6)
                 .frame(maxHeight: .infinity)
                 .reportFrame(trayJoin)
-                .onAppear { presentation.joinOccurrenceID = e.id }
-                .onChange(of: e.id) { _, id in presentation.joinOccurrenceID = id }
-                .onDisappear { presentation.joinOccurrenceID = nil }
                 .help(calendarText("Right-click to hide it for this meeting", "Clic derecho para ocultarlo en esta reunión"))
             }
         }
     }
 }
 
-/// Every second while shown. Out of view once a minute is enough: showing it again draws the current time at once.
-private struct VisibleTimeline<Content: View>: View {
-    let shown: Bool
-    @ViewBuilder let content: (Date) -> Content
-
-    var body: some View {
-        // The entry's date can be older than now (just shown, after sleep) or a few milliseconds ahead of it.
-        if shown {
-            TimelineView(.periodic(from: .now, by: 1)) { content(max($0.date, .now)) }
-        } else {
-            TimelineView(.everyMinute) { content(max($0.date, .now)) }
-        }
-    }
-}
-
 struct ClockView: View {
     @ObservedObject var model: TaskbarModel
-    let shown: Bool
-    let screenKey: String
     var body: some View {
-        VisibleTimeline(shown: shown) { now in
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
             VStack(alignment: .trailing, spacing: 0) {
-                Text(now, format: .dateTime.hour().minute())
-                Text(now, format: .dateTime.day().month().year())
+                Text(ctx.date, format: .dateTime.hour().minute())
+                Text(ctx.date, format: .dateTime.day().month().year())
             }
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
@@ -336,8 +314,7 @@ struct ClockView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(tx("Shows your calendar", "Muestra tu calendario"))
             .accessibilityAction {
-                if let app = (NSApp.delegate as? AppDelegate)?.bar,
-                   let bar = app.bars.first(where: { $0.screen.key == screenKey }) { app.trayClick(trayClock, bar: bar) }
+                if let app = (NSApp.delegate as? AppDelegate)?.bar, let bar = app.bars.first { app.trayClick(trayClock, bar: bar) }
             }
             .reportFrame(trayClock)
         }
@@ -348,7 +325,6 @@ struct TrayView: View {
     @ObservedObject var model: TaskbarModel
     var screenKey = ""
     var liftedID: String? = nil
-    var shown = true
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var monitor = SystemMonitor.shared
     @ObservedObject private var advisor = RestartAdvisor.shared
@@ -411,7 +387,7 @@ struct TrayView: View {
     @ViewBuilder func item(_ id: String) -> some View {
         switch id {
         case trayUsage:
-            UsageTrayView(model: model, hovering: hovering(id), shown: shown)
+            UsageTrayView(model: model, hovering: hovering(id))
         case traySystem:
             let pending = advisor.visible ? RestartRules.summary(advisor.advice, lang: appLanguage)?.text : nil
             cell(nil, id: id, text: nil, custom: AnyView(TrayItemFace(id: id, model: model)))
@@ -549,10 +525,10 @@ struct UsageFace: View {
     /// In the More panel each service fills one slot, so it lines up with the icons above and below.
     var slot: CGFloat?
     var body: some View {
-        VisibleTimeline(shown: model.onConsole) { now in
+        TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(spacing: slot == nil ? 10 : 0) {
                 ForEach(model.usage.filter(\.available)) { state in
-                    let remaining = state.remaining(now)
+                    let remaining = state.remaining(context.date)
                     VStack(spacing: 3) {
                         ProviderMark(provider: state.provider).frame(width: 14, height: 14)
                         Text(remaining.map { "\($0)%" } ?? tx("n/a", "n/d"))
@@ -571,14 +547,13 @@ struct UsageTrayView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var model: TaskbarModel
     let hovering: Bool
-    let shown: Bool
     var body: some View {
-        VisibleTimeline(shown: shown) { now in
+        TimelineView(.periodic(from: .now, by: 1)) { context in
             let states = model.usage.filter(\.available)
             if !states.isEmpty {
                 HStack(spacing: 10) {
                     ForEach(states) { state in
-                        let remaining = state.remaining(now)
+                        let remaining = state.remaining(context.date)
                         VStack(spacing: 3) {
                             ProviderMark(provider: state.provider).frame(width: 14, height: 14)
                             Text(remaining.map { "\($0)%" } ?? tx("n/a", "n/d"))
@@ -593,7 +568,7 @@ struct UsageTrayView: View {
                 .contentShape(Rectangle())
                 .help(tx("Claude and Codex · remaining plan usage", "Claude y Codex · uso restante del plan"))
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(states.map { $0.provider.title + " " + ($0.remaining(now).map { tx("\($0)% left", "\($0)% restante") } ?? tx("unavailable", "no disponible")) }.joined(separator: ", "))
+                .accessibilityLabel(states.map { $0.provider.title + " " + ($0.remaining(context.date).map { tx("\($0)% left", "\($0)% restante") } ?? tx("unavailable", "no disponible")) }.joined(separator: ", "))
                 .accessibilityAddTraits(.isButton)
             }
         }
