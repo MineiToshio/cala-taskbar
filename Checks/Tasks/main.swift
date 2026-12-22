@@ -299,4 +299,9 @@ expect("403 without the Tasks permission", TasksHTTPOutcome.of(status: 403, body
 expect("token grants tasks", GoogleTokenResponse(scope: "openid https://www.googleapis.com/auth/tasks email").grantsTasks)
 expect("token without tasks", !GoogleTokenResponse(scope: "openid email").grantsTasks && !GoogleTokenResponse().grantsTasks)
 
+let transport = TasksTransport.configuration()
+expect("Tasks uses neither a URL cache nor cookie storage",
+       transport.urlCache == nil && transport.httpCookieStorage == nil
+       && transport.requestCachePolicy == .reloadIgnoringLocalCacheData)
+
 print("PASS tasks: \(checks) checks")

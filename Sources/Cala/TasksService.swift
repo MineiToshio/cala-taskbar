@@ -7,6 +7,7 @@ import Network
 @MainActor
 final class TasksService: ObservableObject {
     static let shared = TasksService()
+    private static let session = URLSession(configuration: TasksTransport.configuration())
 
     enum Phase: Equatable {
         /// This build carries no Google client (built without ~/.config/cala/google-oauth-client.json).
@@ -65,7 +66,21 @@ final class TasksService: ObservableObject {
 
     private init() {
         loadState()
+        Self.clearLegacyCache()
         if Self.client == nil { phase = .unavailable } else if email != nil { phase = .connected }
+    }
+
+    private static func clearLegacyCache() {
+        let key = "tasksURLCacheMigrated"
+        guard !UserDefaults.standard.bool(forKey: key), let bundleID = Bundle.main.bundleIdentifier,
+              let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let database = caches.appendingPathComponent(bundleID).appendingPathComponent("Cache.db")
+        Task {
+            let migrated = await Task.detached(priority: .utility) {
+                TasksTransport.removeLegacyResponses(database: database, cache: .shared)
+            }.value
+            if migrated { UserDefaults.standard.set(true, forKey: key) }
+        }
     }
 
     // MARK: Configuration
@@ -226,7 +241,7 @@ final class TasksService: ObservableObject {
                 request.httpMethod = "POST"
                 request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
                 request.httpBody = GoogleOAuth.revokeBody(token: token)
-                _ = try? await URLSession.shared.data(for: request)
+                _ = try? await Self.session.data(for: request)
             }
         }
     }
@@ -711,7 +726,7 @@ final class TasksService: ObservableObject {
             let result = errorCode.map { "failed code=\($0)" } ?? "status=\(status ?? 0) bytes=\(bytes ?? 0)"
             log("tasks: \(method?.rawValue ?? "unknown") \(route?.rawValue ?? "unknown") \(result) \(ms) ms")
         }
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch {
+        do { (data, response) = try await Self.session.data(for: request) } catch {
             record(errorCode: (error as NSError).code)
             throw TasksError.offline
         }
@@ -751,7 +766,7 @@ final class TasksService: ObservableObject {
             request.httpBody = GoogleOAuth.refreshBody(client: client, refreshToken: refresh)
             request.timeoutInterval = 20
             let data: Data, response: URLResponse
-            do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw TasksError.offline }
+            do { (data, response) = try await Self.session.data(for: request) } catch { throw TasksError.offline }
             // Disconnected or another account meanwhile: keep nothing from this one.
             guard gen == generation else { throw TasksError.needsSignIn }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -777,7 +792,7 @@ final class TasksService: ObservableObject {
         request.httpBody = GoogleOAuth.codeExchangeBody(client: client, code: code, verifier: verifier, redirect: redirect)
         request.timeoutInterval = 30
         let data: Data
-        do { (data, _) = try await URLSession.shared.data(for: request) } catch { throw TasksError.offline }
+        do { (data, _) = try await Self.session.data(for: request) } catch { throw TasksError.offline }
         guard let tokens = try? JSONDecoder().decode(GoogleTokenResponse.self, from: data) else { throw TasksError.signInFailed }
         if tokens.error != nil { throw TasksError.signInFailed }
         return tokens
