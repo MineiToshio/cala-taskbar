@@ -498,6 +498,10 @@ struct DockerVolume: Decodable, Identifiable {
     var id: String { Name ?? "" }
     var size: Int64? { UsageData?.Size.flatMap { $0 >= 0 ? $0 : nil } }
 
+    func matchesInspection(_ volume: DockerVolume) -> Bool {
+        !id.isEmpty && id == volume.id && CreatedAt == volume.CreatedAt && Driver == volume.Driver
+    }
+
     func usedBy(_ containers: [DockerContainer]) -> [String] {
         containers.filter { $0.Mounts?.contains { $0.Type == "volume" && $0.Name == id } == true }
             .map(\.name).sorted { $0.localizedStandardCompare($1) == .orderedAscending }

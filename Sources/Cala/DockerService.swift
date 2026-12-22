@@ -950,20 +950,25 @@ final class DockerService: ObservableObject {
 
     func removeVolume(_ volume: DockerVolume, shown: DockerListing?) {
         guard let containers, volume.usedBy(containers).isEmpty else { return }
-        resourceAction("volume:" + volume.id, "/volumes/" + dockerURLComponent(volume.id), tab: .volumes, shown: shown)
+        resourceAction("volume:" + volume.id, "/volumes/" + dockerURLComponent(volume.id),
+                       tab: .volumes, shown: shown, volume: volume)
     }
 
-    private func resourceAction(_ key: String, _ path: String, method: String = "DELETE", tab: DockerTab, shown: DockerListing?) {
+    private func resourceAction(_ key: String, _ path: String, method: String = "DELETE", tab: DockerTab,
+                                shown: DockerListing?, volume: DockerVolume? = nil) {
         guard let endpoint = actionEndpoint(for: shown), pendingRows.insert(key).inserted else { return }
         clearError(key)
         let io = connection
         Task {
-            let error = await mutate(endpoint, path, method: method, io: io)
+            let error = await mutate(endpoint, path, method: method, io: io, volume: volume)
             guard connection === io else { return }
             pendingRows.remove(key)
             if let error {
                 if case DockerSocketError.endpointChanged = error { reloadEngine() }
-                else { showError(key, actionError(error)) }
+                else {
+                    showError(key, actionError(error))
+                    if volume != nil, case DockerHTTPError.status(404) = error { loadTab(tab, reload: true) }
+                }
             } else {
                 loadTab(tab, reload: true)
                 invalidateUsage()
@@ -977,7 +982,8 @@ final class DockerService: ObservableObject {
         if !switchingContext { discover() }
     }
 
-    private func mutate(_ endpoint: DockerEndpoint, _ path: String, method: String, timeout: Int = 15, io: DockerIO) async -> Error? {
+    private func mutate(_ endpoint: DockerEndpoint, _ path: String, method: String, timeout: Int = 15,
+                        io: DockerIO, volume: DockerVolume? = nil) async -> Error? {
         let app = preferredApp
         return await withCheckedContinuation { continuation in
             requests.async {
@@ -986,6 +992,11 @@ final class DockerService: ObservableObject {
                     // The context may also have been changed by a terminal outside Cala.
                     guard DockerLocal.discover(preferredApp: app).active?.resolvedPath == endpoint.resolvedPath else {
                         throw DockerSocketError.endpointChanged
+                    }
+                    if let volume {
+                        let response = try DockerSocket.request(endpoint, path, io: io)
+                        let inspected = try JSONDecoder().decode(DockerVolume.self, from: response.body)
+                        guard volume.matchesInspection(inspected) else { throw DockerHTTPError.status(404) }
                     }
                     _ = try DockerSocket.request(endpoint, path, method: method, timeout: timeout, io: io)
                     continuation.resume(returning: nil)

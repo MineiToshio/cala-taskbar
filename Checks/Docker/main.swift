@@ -397,6 +397,14 @@ func runChecks() throws {
                 {"Name":"bind-only","Driver":"local"}],"Warnings":null}
     """#)
     let shared = volumes.Volumes![0]
+    let replacement = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"local","CreatedAt":"2025-06-16T14:00:00Z"}"#)
+    let same = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"local","CreatedAt":"2025-06-15T14:00:00Z"}"#)
+    let differentDriver = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"other","CreatedAt":"2025-06-15T14:00:00Z"}"#)
+    let undated = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"local"}"#)
+    try expect("volume inspection rejects a replacement with the same name", !shared.matchesInspection(replacement))
+    try expect("volume inspection accepts matching creation time and driver", shared.matchesInspection(same))
+    try expect("volume inspection rejects a different driver", !shared.matchesInspection(differentDriver))
+    try expect("volume inspection accepts two missing dates", undated.matchesInspection(undated))
     try expect("volume metadata", shared.Driver == "local" && shared.CreatedAt != nil && shared.Labels?["com.docker.compose.volume"] == "data")
     try expect("volume use includes any container and filters mount type",
                shared.usedBy(containers) == ["garden-db-1", "garden-web-1"] && volumes.Volumes![1].usedBy(containers).isEmpty)
