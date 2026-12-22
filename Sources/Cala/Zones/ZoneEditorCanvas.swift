@@ -381,21 +381,19 @@ final class ZoneCanvasView: NSView {
         guard let layout = session.layout, !session.usable.isEmpty else { return }
         let shift = event.modifierFlags.contains(.shift)
         let linked = session.linked
-        let hit = editorHit(at: point, in: layout, drawing: shift && !linked)
-        let alreadyOnly = hit.map { session.selectedZone == $0.zone.id && session.extraSelection.isEmpty } ?? false
-        let splitsOnClick = linked && alreadyOnly && hit?.edges.isEmpty == true
-        let hitsPreview = splitsOnClick && session.splitPreview?.zone == hit?.zone.id
-        if linked && shift && !hitsPreview {
-            // Linked ⇧-click builds a selection to merge unless it applies the turned split preview.
+        if linked && shift {
+            // Linked ⇧-click builds a selection to merge.
             if let zone = ZonePicking.chosen(point, zones: layout.zones, usable: session.usable) { session.toggleSelection(zone.id) }
             session.splitPreview = nil
             return
         }
+        let hit = editorHit(at: point, in: layout, drawing: shift && !linked)
         guard hit != nil || isOnCanvas(point) else { return }
+        let alreadyOnly = hit.map { session.selectedZone == $0.zone.id && session.extraSelection.isEmpty } ?? false
         var toggles: UUID?
-        if shift && !linked {
+        if shift {
             toggles = ZonePicking.chosen(point, zones: layout.zones, usable: session.usable)?.id
-        } else if !shift {
+        } else {
             session.selectOnly(hit?.zone.id)
         }
         if !linked, event.clickCount == 2, hit != nil {
@@ -405,7 +403,7 @@ final class ZoneCanvasView: NSView {
         gesture = Gesture(start: fraction(point), hit: hit,
                           others: layout.zones.filter { $0.id != hit?.zone.id }.map(\.rect),
                           zones: layout.zones, linked: linked,
-                          splitsOnClick: splitsOnClick, toggles: toggles)
+                          splitsOnClick: linked && alreadyOnly && hit?.edges.isEmpty == true, toggles: toggles)
         if !(gesture?.splitsOnClick ?? false) { session.splitPreview = nil }
     }
 
@@ -417,7 +415,7 @@ final class ZoneCanvasView: NSView {
         guard let zone = ZonePicking.chosen(point, zones: layout.zones, usable: session.usable) else { return nil }
         resetGesture()
         session.splitPreview = nil
-        session.makePrimary(zone.id)
+        if !session.selection.contains(zone.id) { session.selectOnly(zone.id) }
         let session = session
         let menu = NSMenu()
         menu.autoenablesItems = false
