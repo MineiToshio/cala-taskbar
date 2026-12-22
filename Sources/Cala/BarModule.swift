@@ -29,10 +29,19 @@ final class BarPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+final class BarPresentation: ObservableObject {
+    @Published private(set) var shown = false
+
+    func update(shown: Bool) {
+        if self.shown != shown { self.shown = shown }
+    }
+}
+
 final class Bar {
     var screen: NSScreen
     let primary: Bool
     let panel: BarPanel
+    let presentation = BarPresentation()
     var frames: [String: CGRect] = [:]
     var hidden = false
     /// systemUptime of the last moment the pointer was on (or revealing) this bar.
@@ -52,7 +61,7 @@ final class Bar {
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
-        panel.contentView = NSHostingView(rootView: BarView(model: model, store: store, screenKey: screen.key,
+        panel.contentView = NSHostingView(rootView: BarView(model: model, store: store, presentation: presentation, screenKey: screen.key,
                                                             onFrames: { [weak self] in self?.frames = $0 }))
     }
 }
@@ -167,6 +176,7 @@ final class BarController {
 
     private func resumeInput() {
         guard isRunning, timer == nil else { return }
+        for bar in bars { bar.presentation.update(shown: !bar.hidden) }
         enableBackgroundCursor()
         lastTick = ProcessInfo.processInfo.systemUptime
         installMonitors()
@@ -196,7 +206,10 @@ final class BarController {
         moveMonitors.forEach(NSEvent.removeMonitor)
         moveMonitors.removeAll()
         lastPressAt = nil
-        for bar in bars { bar.edge = EdgeIntent.State() }
+        for bar in bars {
+            bar.presentation.update(shown: false)
+            bar.edge = EdgeIntent.State()
+        }
         hoverBar = nil
         hoverID = nil
         model.hovered = nil
@@ -414,11 +427,15 @@ final class BarController {
     func layoutBar(_ b: Bar, animated: Bool) {
         if !store.config.autoHide { b.hidden = false }
         let target = barFrame(b, hidden: b.hidden)
+        let hidden = b.hidden
+        if !hidden { b.presentation.update(shown: SessionActivity.shared.isOnConsole) }
         if animated {
-            let hidden = b.hidden
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 b.panel.animator().setFrame(target, display: true)
+            } completionHandler: { [weak b] in
+                guard hidden, let b, b.hidden, b.panel.frame == target else { return }
+                b.presentation.update(shown: false)
             }
             // macOS can stop running window frame animations for a whole login session: the frame never moves
             // and the completion never fires. The bar would then look shown while Cala treats it as hidden
@@ -427,9 +444,11 @@ final class BarController {
                 guard let self, let b, self.isRunning, self.bars.contains(where: { $0 === b }), b.hidden == hidden else { return }
                 let target = self.barFrame(b, hidden: hidden)
                 if b.panel.frame != target { b.panel.setFrame(target, display: true) }
+                if hidden { b.presentation.update(shown: false) }
             }
         } else {
             b.panel.setFrame(target, display: true)
+            if hidden { b.presentation.update(shown: false) }
         }
     }
 

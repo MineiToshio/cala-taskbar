@@ -23,6 +23,7 @@ let updateID = "__update"
 struct BarView: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject var store: ConfigStore
+    @ObservedObject var presentation: BarPresentation
     @ObservedObject private var updates = UpdateService.shared
     @ObservedObject private var attention = AppAttention.shared
     var screenKey = ""
@@ -42,7 +43,7 @@ struct BarView: View {
                            badge: model.badge(for: item),
                            windowless: item.pid.map { model.windowless.contains($0) } ?? false,
                            launching: model.launching.contains(item.id),
-                           attention: item.pid.map { attention.pids.contains($0) } ?? false)
+                           attention: presentation.shown && item.pid.map { attention.pids.contains($0) } == true)
                     // VoiceOver: the bar's clicks are handled by an event monitor, so give each icon its own action.
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(item.name)
