@@ -628,6 +628,16 @@ final class ZoneEditorSession {
         extraSelection = []
     }
 
+    func makePrimary(_ id: UUID) {
+        let selection = self.selection
+        if selection.contains(id) {
+            extraSelection = selection.subtracting([id])
+            selectedZone = id
+        } else {
+            selectOnly(id)
+        }
+    }
+
     /// ⇧-click adds a zone to the selection or takes it out.
     func toggleSelection(_ id: UUID) {
         if selectedZone == id {

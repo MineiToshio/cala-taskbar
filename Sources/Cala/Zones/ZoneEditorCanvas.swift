@@ -415,7 +415,7 @@ final class ZoneCanvasView: NSView {
         guard let zone = ZonePicking.chosen(point, zones: layout.zones, usable: session.usable) else { return nil }
         resetGesture()
         session.splitPreview = nil
-        if !session.selection.contains(zone.id) { session.selectOnly(zone.id) }
+        session.makePrimary(zone.id)
         let session = session
         let menu = NSMenu()
         menu.autoenablesItems = false
