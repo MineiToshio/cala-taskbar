@@ -40,11 +40,20 @@ if [[ -f "$CONFIG" && "$(get dockBackupNoBouncingSaved)" == "true" && "$(default
   if [[ -n "$(get dockBackupNoBouncing)" ]]; then defaults write com.apple.dock no-bouncing -bool "$(get dockBackupNoBouncing)"; else defaults delete com.apple.dock no-bouncing 2>/dev/null; fi
   restart_dock=1
 fi
-if [[ -f "$CONFIG" && "$(get hideNativeDock)" == "true" ]]; then
-  if [[ -n "$(get dockBackupAutohide)" ]]; then defaults write com.apple.dock autohide -bool "$(get dockBackupAutohide)"; else defaults delete com.apple.dock autohide 2>/dev/null; fi
-  if [[ -n "$(get dockBackupDelay)" ]]; then defaults write com.apple.dock autohide-delay -float "$(get dockBackupDelay)"; else defaults delete com.apple.dock autohide-delay 2>/dev/null; fi
-  restart_dock=1
-  echo "Dock restaurado"
+if [[ -f "$CONFIG" && "$(get dockBackupSaved)" == "true" ]]; then
+  dock_autohide=$(defaults read com.apple.dock autohide 2>/dev/null)
+  dock_delay=$(defaults read com.apple.dock autohide-delay 2>/dev/null)
+  dock_pending=$(get dockOverridePending)
+  if [[ "$dock_delay" =~ '^[0-9]+([.][0-9]+)?$' ]] &&
+     { [[ "$dock_pending" != "false" ]] && (( dock_delay == 1000 )) ||
+       [[ "$dock_pending" == "false" && "$dock_autohide" == "1" ]] && (( dock_delay >= 100 )); }; then
+    if [[ "$dock_autohide" == "1" ]]; then
+      if [[ -n "$(get dockBackupAutohide)" ]]; then defaults write com.apple.dock autohide -bool "$(get dockBackupAutohide)"; else defaults delete com.apple.dock autohide 2>/dev/null; fi
+    fi
+    if [[ -n "$(get dockBackupDelay)" ]]; then defaults write com.apple.dock autohide-delay -float "$(get dockBackupDelay)"; else defaults delete com.apple.dock autohide-delay 2>/dev/null; fi
+    restart_dock=1
+    echo "Dock restaurado"
+  fi
 fi
 # The Dock only picks these up (and bouncing only comes back) after a restart: once, after every write.
 (( restart_dock )) && killall Dock 2>/dev/null
