@@ -159,6 +159,9 @@ struct DockVisibility: Equatable {
     /// A relaunch can find Cala's delay missing. Keep the original settings in that case.
     func backupForHide(saved: DockVisibility?, overridePending: Bool?) -> DockVisibility {
         if overridePending != false, autohide == true, delay == nil, let saved { return saved }
+        if autohide != true, delay == Self.hidden.delay {
+            return DockVisibility(autohide: autohide, delay: overridePending == false ? nil : saved?.delay)
+        }
         return self
     }
 }
@@ -205,9 +208,14 @@ enum DockRestore {
     /// nil: nothing recorded, nothing to do.
     static func plan(_ i: Input) -> Plan? {
         guard i.backup != nil || i.noBouncingRecord.saved else { return nil }
-        // Legacy backups have no ownership flag. Match the values Cala wrote before using one.
-        let canRestore = i.overridePending == false ? i.includeAdopted && i.current.isHidden : i.current == .hidden
-        let visibility = canRestore && i.backup != i.current ? i.backup : nil
+        var target: DockVisibility?
+        if i.overridePending == false {
+            if i.includeAdopted && i.current.isHidden { target = i.backup }
+        } else if i.current.delay == DockVisibility.hidden.delay, let backup = i.backup {
+            target = DockVisibility(autohide: i.current.autohide == true ? backup.autohide : i.current.autohide,
+                                    delay: backup.delay)
+        }
+        let visibility = target != i.current ? target : nil
         // `no-bouncing` goes back whenever Cala's value is still there, even if the Dock stays hidden by the user:
         // with the bar gone, nothing else would show attention requests.
         let bounce = DockNoBouncing.restore(current: i.noBouncing, backup: i.noBouncingRecord)

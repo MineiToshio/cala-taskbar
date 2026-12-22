@@ -50,8 +50,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             w.title = tx("Welcome to Cala", "Te damos la bienvenida a Cala")
             w.delegate = self
             window = w
+            PermissionCenter.shared.beginWatching()
         }
-        PermissionCenter.shared.beginWatching()
         NSApp.activate(ignoringOtherApps: true)
         window?.center()
         window?.makeKeyAndOrderFront(nil)
@@ -227,8 +227,9 @@ struct OnboardingView: View {
         config.trayEnabled = set.tray
         config.zonesEnabled = set.zones
         config.modulesChosen = true
-        OnboardingWindowController.markChosen()
         store.config = config
+        if store.save() { OnboardingWindowController.markChosen() }
+        else { log("onboarding: module choice not saved") }
         if changed { log("onboarding: chose \(ModulePlan.summary(set))") }
     }
 

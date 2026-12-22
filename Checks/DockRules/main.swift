@@ -96,6 +96,17 @@ check(nativeAutohide.backupForHide(saved: original, overridePending: false) == n
 let edited = DockVisibility(autohide: true, delay: 0.8)
 check(edited.backupForHide(saved: original, overridePending: true) == edited,
       "an explicit delay is the new backup when hiding again")
+let toggledOff = DockVisibility(autohide: false, delay: DockVisibility.hidden.delay)
+for delay in [nil, 0.4] as [Double?] {
+    let backup = DockVisibility(autohide: true, delay: delay)
+    let expected = DockVisibility(autohide: false, delay: delay)
+    plan = DockRestore.plan(input(backup, current: toggledOff, record: B()))!
+    check(plan.visibility == expected && plan.restartDock, "quit restores the delay without undoing the native toggle")
+    check(toggledOff.backupForHide(saved: backup, overridePending: true) == expected,
+          "hiding again keeps the original delay and the new auto-hide choice")
+}
+check(toggledOff.backupForHide(saved: original, overridePending: false) == .init(autohide: false, delay: nil),
+      "a retired record is not reused when replacing an orphaned delay")
 
 // A quit for a relaunch keeps the Dock hidden, so the Dock is not restarted twice (each restart shows it).
 check(DockRelaunch.keepsHidden(relaunching: true, markerAge: nil), "in-app relaunch keeps the Dock hidden")

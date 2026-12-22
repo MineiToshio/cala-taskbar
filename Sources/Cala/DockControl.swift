@@ -123,14 +123,15 @@ enum DockControl {
         finishNoBouncing()
     }
 
-    private static func restore(_ store: ConfigStore, includeAdopted: Bool) {
+    @discardableResult
+    private static func restore(_ store: ConfigStore, includeAdopted: Bool) -> Bool {
         var config = store.config
         let current = visibility
         let noBouncing = value(noBouncingKey)
         guard let plan = DockRestore.plan(.init(
             current: current, backup: visibilityBackup(config), overridePending: config.dockOverridePending,
             includeAdopted: includeAdopted, noBouncing: noBouncing as? Bool, noBouncingRecord: noBouncingBackup(config)
-        )) else { return }
+        )) else { return true }
         write(plan.noBouncing)
         if let desired = plan.visibility { write(desired, replacing: current) }
         let synced = plan.needsSync ? synchronize() : true
@@ -139,7 +140,7 @@ enum DockControl {
             if let desired = plan.visibility { write(current, replacing: desired) }
             if plan.noBouncing != .keep { set(noBouncingKey, noBouncing) }
             log("dock: restore not saved, backup kept")
-            return
+            return false
         }
         record(plan.noBouncingRecord, in: &config)
         if config.dockBackupSaved {
@@ -149,6 +150,7 @@ enum DockControl {
         store.config = config
         // Bouncing only comes back after a Dock restart, even when only `no-bouncing` changed.
         if plan.restartDock { restartDock(reason: "restore") }
+        return true
     }
 
     /// Re-apply the user's choice or adopt a Dock already hidden by hand while the bar runs.
@@ -179,6 +181,11 @@ enum DockControl {
 
     static func onBarStop(_ store: ConfigStore) {
         restore(store, includeAdopted: true)
+    }
+
+    static func restoreForUninstall(_ store: ConfigStore) -> Bool {
+        store.config.hideNativeDock = false
+        return restore(store, includeAdopted: true)
     }
 
     /// Restore only a pending Cala override when launching with the bar disabled.

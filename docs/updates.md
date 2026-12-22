@@ -303,7 +303,7 @@ swift scripts/update-sign.swift verify --keys packaging/update-public-keys --fee
 
 **`scripts/make-update-fixture.sh` (new, test only):** `--out DIR --version V --build N --keys DIR [--corrupt sig|sha|size] [--crash-at-launch]`. It builds with `CALA_UPDATE_TEST=1 CALA_BUILD_DIR=DIR/app` into a DMG and a test-signed `latest.json` in `DIR`, and refuses an output folder inside the repository.
 
-**Bootstrap:** 1.0.0 installs have no updater. The first release with it is installed by hand once. `scripts/get-cala.sh` (the one-line installer in the README) is a separate path: it downloads the latest versioned DMG, checks its `.sha256` and installs it, and also works as a manual update.
+**Bootstrap:** 1.0.0 installs have no updater. The first release with it is installed by hand once. `scripts/get-cala.sh` (the one-line installer in the README) downloads the latest versioned DMG from GitHub, checks its `.sha256` and verifies the bundle before installing it. This path trusts GitHub. The in-app updater also verifies Cala's signed manifest.
 
 ## 11. End-to-end plan: the fixture ladder
 

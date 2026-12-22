@@ -69,7 +69,7 @@ Cala 1.0.0 se actualiza a mano una vez para instalar la primera versión que inc
 - La licencia es PolyForm Noncommercial 1.0.0 (`LICENSE`): uso y modificación gratis sin fines comerciales; vender o usar el código comercialmente requiere tu permiso. Como autor puedes vender Cala o cambiar la licencia de versiones futuras.
 - Opcional: `CALA_SENTRY_DSN` para que *Reportar un problema* envíe informes. Sin él, los usuarios usan *Copiar informe* y lo pegan en un issue.
 
-**Instalador de una línea:** `scripts/get-cala.sh` usa el tag del último release publicado para elegir el DMG con versión y su `.sha256` en la API de GitHub. Verifica la suma, instala en `/Applications` si es escribible o en `~/Applications` si no lo es, y abre Cala sin el bloqueo de Gatekeeper (curl no marca la descarga). Necesita un repo público con ambos archivos. Para probarlo con un build local: `CALA_DMG_URL=file://$PWD/build/Cala-X.dmg CALA_SHA_URL=file://$PWD/build/Cala-X.dmg.sha256 bash scripts/get-cala.sh`.
+**Instalador de una línea:** `scripts/get-cala.sh` usa el tag del último release publicado para elegir el DMG con versión y su `.sha256` en la API de GitHub. Verifica la suma y el bundle antes de instalar en `/Applications` si es escribible o en `~/Applications` si no lo es, y abre Cala sin el bloqueo de Gatekeeper (curl no marca la descarga). El instalador confía en GitHub. El actualizador dentro de Cala también verifica el manifiesto firmado por Cala. Necesita un repo público con ambos archivos. Para probarlo con un build local: `CALA_DMG_URL=file://$PWD/build/Cala-X.dmg CALA_SHA_URL=file://$PWD/build/Cala-X.dmg.sha256 bash scripts/get-cala.sh`.
 
 **Cómo probar una versión antes de publicarla:** en otra Mac u otra cuenta de usuario, descarga el DMG del borrador y sigue el README tal cual. En la Mac donde se compiló no aparece el bloqueo de macOS (macOS recuerda que los archivos se crearon ahí), así que ahí no sirve como prueba.
 
@@ -175,7 +175,6 @@ CALA_SKIP_NOTARIZE=1 ./scripts/release.sh
 | `CALA_SENTRY_DSN` | Destino de *Reportar un problema* | vacío (reportes apagados) |
 | `CALA_NOTARY_PROFILE` | Perfil de `notarytool store-credentials` | — |
 | `CALA_NOTARY_KEY`, `CALA_NOTARY_KEY_ID`, `CALA_NOTARY_ISSUER` | API key de App Store Connect, para CI | — |
-| `CALA_APPLE_ID`, `CALA_TEAM_ID`, `CALA_APP_PASSWORD` | Apple ID + contraseña de app | — |
 | `CALA_SKIP_NOTARIZE` | `1` = firma sin notarizar | — |
 | `CALA_CHECKS_SERIAL` | `1` = `release.sh` ejecuta los checks uno a uno | en paralelo |
 | `CALA_MODULE_CACHE` | Caché de módulos de Swift para los checks | `~/Library/Caches/cala/modules` |

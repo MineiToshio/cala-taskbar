@@ -8,8 +8,10 @@ final class SettingsWindowController {
     static let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
     private(set) var window: NSWindow?
     private let navigation = SettingsNavigation()
+    private lazy var host = NSHostingView(rootView: SettingsView(store: ConfigStore.shared, navigation: navigation))
     private var pendingRoute: SettingsRoute?
     private var sheetObserver: NSObjectProtocol?
+    private var closeObserver: NSObjectProtocol?
 
     func show(pane: SettingsPane? = nil) { show(route: pane.map(SettingsRoute.pane)) }
 
@@ -29,8 +31,7 @@ final class SettingsWindowController {
             // Background dragging interferes with SwiftUI sliders on macOS 26.
             w.isReleasedWhenClosed = false
             w.title = tx("Cala · Settings", "Cala · Configuración")
-            w.contentView = NSHostingView(rootView: SettingsView(store: ConfigStore.shared, navigation: navigation))
-            w.contentMinSize = Self.minimumSize
+            w.contentView = nil
             w.center()
             window = w
             sheetObserver = NotificationCenter.default.addObserver(forName: NSWindow.didEndSheetNotification,
@@ -39,6 +40,14 @@ final class SettingsWindowController {
                 self.pendingRoute = nil
                 self.navigation.select(route)
             }
+            closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                                   object: w, queue: .main) { [weak self] _ in
+                self?.window?.contentView = nil
+            }
+        }
+        if let window, window.contentView == nil {
+            window.contentView = host
+            window.contentMinSize = Self.minimumSize
         }
         NSApp.activate(ignoringOtherApps: true)
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
@@ -221,6 +230,8 @@ struct SettingsView: View {
     @ObservedObject var navigation: SettingsNavigation
     @FocusState private var focusedDetail: SettingsDetail?
     @State private var returnFocus: (detail: SettingsDetail, sequence: UInt64)?
+    /// The request already shown when the window closed: reopening keeps the scroll position instead of repeating it.
+    @State private var closedRequest: SettingsNavigation.Request?
     private let sidebarWidth: CGFloat = 228
 
     var body: some View {
@@ -236,7 +247,8 @@ struct SettingsView: View {
                     }
                     .id(navigation.selection.page)
                     .onAppear {
-                        if navigation.request.pane.sectionAnchor != nil { scroll(to: navigation.request, using: proxy) }
+                        if navigation.request.pane.sectionAnchor != nil, closedRequest != navigation.request { scroll(to: navigation.request, using: proxy) }
+                        closedRequest = nil
                         if navigation.path.isEmpty { restoreDetailFocus() }
                     }
                     .onChange(of: navigation.request) { _, request in scroll(to: request, using: proxy) }
@@ -254,6 +266,7 @@ struct SettingsView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: SettingsWindowController.minimumSize.width, minHeight: SettingsWindowController.minimumSize.height)
+        .onDisappear { closedRequest = navigation.request }
     }
 
     private func scroll(to request: SettingsNavigation.Request, using proxy: ScrollViewProxy) {

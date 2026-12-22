@@ -4,7 +4,7 @@
 set -uo pipefail
 ID=${CALA_BUNDLE_ID:-local.cala}
 SUPPORT="$HOME/Library/Application Support"
-[[ "$ID" =~ '^[A-Za-z0-9.-]+$' && ${#ID} -le 220 ]] || { print -u2 'Invalid CALA_BUNDLE_ID'; exit 64; }
+[[ "$ID" =~ '^[A-Za-z0-9.-]+$' && "$ID" != "." && "$ID" != ".." && ${#ID} -le 220 ]] || { print -u2 'Invalid CALA_BUNDLE_ID'; exit 64; }
 label="$ID.login-focus"
 if [[ -e "/Library/LaunchDaemons/$label.plist" || -L "/Library/LaunchDaemons/$label.plist" ||
       -e "/Library/PrivilegedHelperTools/$label" || -L "/Library/PrivilegedHelperTools/$label" ]]; then
@@ -40,11 +40,20 @@ if [[ -f "$CONFIG" && "$(get dockBackupNoBouncingSaved)" == "true" && "$(default
   if [[ -n "$(get dockBackupNoBouncing)" ]]; then defaults write com.apple.dock no-bouncing -bool "$(get dockBackupNoBouncing)"; else defaults delete com.apple.dock no-bouncing 2>/dev/null; fi
   restart_dock=1
 fi
-if [[ -f "$CONFIG" && "$(get hideNativeDock)" == "true" ]]; then
-  if [[ -n "$(get dockBackupAutohide)" ]]; then defaults write com.apple.dock autohide -bool "$(get dockBackupAutohide)"; else defaults delete com.apple.dock autohide 2>/dev/null; fi
-  if [[ -n "$(get dockBackupDelay)" ]]; then defaults write com.apple.dock autohide-delay -float "$(get dockBackupDelay)"; else defaults delete com.apple.dock autohide-delay 2>/dev/null; fi
-  restart_dock=1
-  echo "Dock restaurado"
+if [[ -f "$CONFIG" && "$(get dockBackupSaved)" == "true" ]]; then
+  dock_autohide=$(defaults read com.apple.dock autohide 2>/dev/null)
+  dock_delay=$(defaults read com.apple.dock autohide-delay 2>/dev/null)
+  dock_pending=$(get dockOverridePending)
+  if [[ "$dock_delay" =~ '^[0-9]+([.][0-9]+)?$' ]] &&
+     { [[ "$dock_pending" != "false" ]] && (( dock_delay == 1000 )) ||
+       [[ "$dock_pending" == "false" && "$dock_autohide" == "1" ]] && (( dock_delay >= 100 )); }; then
+    if [[ "$dock_autohide" == "1" ]]; then
+      if [[ -n "$(get dockBackupAutohide)" ]]; then defaults write com.apple.dock autohide -bool "$(get dockBackupAutohide)"; else defaults delete com.apple.dock autohide 2>/dev/null; fi
+    fi
+    if [[ -n "$(get dockBackupDelay)" ]]; then defaults write com.apple.dock autohide-delay -float "$(get dockBackupDelay)"; else defaults delete com.apple.dock autohide-delay 2>/dev/null; fi
+    restart_dock=1
+    echo "Dock restaurado"
+  fi
 fi
 # The Dock only picks these up (and bouncing only comes back) after a restart: once, after every write.
 (( restart_dock )) && killall Dock 2>/dev/null
@@ -55,12 +64,38 @@ fi
 for agent in "$HOME/Library/LaunchAgents/local.cala.plist" "$HOME/Library/LaunchAgents/local.mactaskbar.plist"; do
   [[ -f "$agent" ]] && { launchctl bootout "gui/$(id -u)" "$agent" 2>/dev/null; rm -f "$agent"; }
 done
-rm -rf "$SUPPORT/Cala"
-[[ -L "$SUPPORT/MacTaskbar" ]] && rm -f "$SUPPORT/MacTaskbar"
-defaults delete "$ID" 2>/dev/null
-rm -rf "$HOME/Library/Caches/$ID" "$HOME/Library/HTTPStorages/$ID" "$HOME/Library/Saved Application State/$ID.savedState"
-for app in /Applications/Cala.app "$HOME/Applications/Cala.app"; do
-  [[ -d "$app" ]] && mv "$app" "$HOME/.Trash/" && echo "Movida a la Papelera: $app"
+for f in "$SUPPORT/Cala" "$SUPPORT/MacTaskbar"; do
+  backups="$f/Worktree Backups"
+  if [[ ! -L "$f" && -d "$backups" ]] &&
+     { [[ -L "$backups" ]] || ! contents=$(/usr/bin/find "$backups" -mindepth 1 -maxdepth 1 -print -quit) || [[ -n "$contents" ]]; }; then
+    /usr/bin/find "$f" -mindepth 1 -maxdepth 1 ! -name 'Worktree Backups' -exec /bin/rm -rf -- {} +
+    echo "Se conservaron las copias de worktrees en: $backups"
+  else
+    /bin/rm -rf -- "$f"
+  fi
 done
+defaults delete "$ID" 2>/dev/null
+rm -rf "$HOME/Library/Caches/$ID" "$HOME/Library/HTTPStorages/$ID" "$HOME/Library/HTTPStorages/$ID.binarycookies" \
+       "$HOME/Library/WebKit/$ID" "$HOME/Library/Saved Application State/$ID.savedState"
+failed=0
+for app in /Applications/Cala.app "$HOME/Applications/Cala.app"; do
+  [[ -d "$app" ]] || continue
+  dest="$HOME/.Trash/Cala.app"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    stamp=$(date +%Y%m%d-%H%M%S)
+    dest="$HOME/.Trash/Cala $stamp.app"
+    n=1
+    while [[ -e "$dest" || -L "$dest" ]]; do
+      dest="$HOME/.Trash/Cala $stamp-$n.app"
+      (( n += 1 ))
+    done
+  fi
+  if mv "$app" "$dest"; then
+    echo "Movida a la Papelera: $app"
+  else
+    failed=1
+  fi
+done
+(( failed == 0 )) || exit 1
 echo "Cala desinstalada. Para quitar también sus permisos:"
 echo "  tccutil reset All $ID"

@@ -135,7 +135,7 @@ Why fractions:
 - The module loads the file at startup. With Zones off, Settings → Zones reads without saving when opened. Changing a layout there or opening the editor can open a writable store. The developer snapshot also reads without saving.
 - **Repair on load:** rectangles that are not finite numbers are dropped; the rest are clamped into the screen with a minimum size of 5 %; duplicate layout or zone IDs keep the first entry. Missing or null IDs get deterministic UUIDs that avoid collisions with explicit IDs. A malformed explicit UUID causes a decode failure. Assignments pointing at a missing layout are removed, valid assignment UUIDs are normalized, `"off"` is kept, empty layout lists are reseeded and a missing default becomes the first layout.
 - **Damaged file:** if it cannot be decoded it is moved to the first free backup path (`zones.json.bad`, then `zones.json.bad.1`, `zones.json.bad.2`, and so on). Existing entries, including dangling symlinks, are preserved. Cala then writes freshly seeded templates. If the backup move itself fails, the store keeps the original file, exposes seeded templates in memory and refuses saves. If `zones.json` cannot be loaded at all, the module logs `zones: could not load zones.json` and does not start.
-- The uninstaller deletes the whole support folder, so it needs no special case.
+- The uninstaller deletes everything in the support folder except saved worktree copies, so it needs no special case.
 
 ## Monitors
 

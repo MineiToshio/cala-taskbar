@@ -143,7 +143,14 @@ fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+mkdir "$out/config"
+cat > "$out/AppPaths.swift" <<'SWIFT'
+import Foundation
+enum AppPaths {
+    static let supportDirectory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+}
+SWIFT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-settings-tray" \
-    Sources/Cala/{TrayOrder,TrayLayout,Config,ModulePlan,WeatherCore,AppPaths,CalendarText}.swift \
-    "$plan" Checks/SettingsTray/main.swift
-"$out/cala-settings-tray"
+    Sources/Cala/{TrayOrder,TrayLayout,Config,ModulePlan,WeatherCore,CalendarText}.swift \
+    "$out/AppPaths.swift" "$plan" Checks/SettingsTray/main.swift
+"$out/cala-settings-tray" "$out/config"

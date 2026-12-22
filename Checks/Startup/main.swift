@@ -736,6 +736,19 @@ func check(fixtures: URL, temporary: URL) throws {
            && appGroup?.title == "Example" && appGroup?.subtitle == "Example · 2 programs"
            && appGroup?.items.map { StartupText.displayName(of: $0, lang: "en") } == ["Alpha", "Zulu"],
            "app aliases, alphabetical program order and group order")
+    let otherDeveloper = SignatureStatus.valid(SignerIdentity(kind: .developerID, name: "Other", teamID: "OTHER"))
+    var otherBundle = bundle
+    otherBundle.signature = otherDeveloper
+    var otherEnclosure = enclosure
+    otherEnclosure.signature = otherDeveloper
+    let mixedGroups = [[bundle, otherEnclosure], [enclosure, otherBundle]].map { items in
+        StartupPresentation(StartupScanResult(date: now, items: items, unavailableFolders: []),
+                            appNames: ["com.example.app": "Example.app"],
+                            appKeys: ["com.example.app": "/Applications/Example.app"], lang: "en").groups
+    }
+    expect("X11a", mixedGroups.allSatisfy { $0.count == 1 && $0[0].subtitle == "Example, Other · 2 programs"
+           && $0[0].items.map { StartupText.displayName(of: $0, lang: "en") } == ["Alpha", "Zulu"] },
+           "app group lists both developers in the same order regardless of which program sorts first")
     let newCounts = StartupRules.summary(result)
     expect("X12", newCounts.configurations == 9 && newCounts.starting == 8 && newCounts.leftovers == 1
            && newCounts.unknownAuthor == 2 && newCounts.invalidSignature == 1 && newCounts.notChecked == 1

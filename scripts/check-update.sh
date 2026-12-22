@@ -32,11 +32,13 @@ python3 - "$out" <<'PY'
 import base64
 import json
 import os
+import plistlib
 import subprocess
 import sys
 from pathlib import Path
 
 fixture = Path(sys.argv[1]).resolve()
+(fixture / "home").mkdir()
 for name, body in {
     "curl": """#!/bin/bash
 url="${@: -1}"
@@ -60,13 +62,16 @@ fi
     stub.write_text(body)
     stub.chmod(0o700)
 
-env = {**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}", "CALA_ASSET_FIXTURE": str(fixture)}
+env = {**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}", "CALA_ASSET_FIXTURE": str(fixture),
+       "HOME": str(fixture / "home"), "TMPDIR": str(fixture)}
 for name in ("CALA_DMG_URL", "CALA_SHA_URL"):
     env.pop(name, None)
 
 base = "https://github.com/MineiToshio/cala-taskbar/releases/download/v1.2.3/"
 versioned = ["Cala-1.2.3.dmg", "Cala-1.2.3.dmg.sha256"]
 downloads = fixture / "downloads"
+installer = Path("scripts/get-cala.sh").read_text()
+download = installer[:installer.index('\nmkdir -p "$mnt"')]
 for assets, expected, message in [
     (["Cala.dmg", "Cala-9.8.7.dmg.sha256", "latest.json", *versioned], versioned,
      "does not match its published checksum"),
@@ -79,10 +84,98 @@ for assets, expected, message in [
         "tag_name": "v1.2.3",
         "assets": [{"browser_download_url": base + name} for name in assets],
     }))
-    result = subprocess.run(["/bin/bash", "scripts/get-cala.sh"], env=env, capture_output=True, text=True)
+    result = subprocess.run(["/bin/bash", "-c", download], env=env, capture_output=True, text=True)
     assert result.returncode == 1 and message in result.stderr, (result.stdout, result.stderr)
     assert downloads.read_text().splitlines() == [base + name for name in expected], assets
 print("PASS installer selects the versioned DMG and its matching checksum")
+
+start = installer.index("tmp=$(mktemp -d)")
+cleanup = installer[start:installer.index('say "› Downloading', start)]
+publish_app = installer[installer.index('dest="$dest_dir/Cala.app"'):]
+installer_fixture = r'''
+set -euo pipefail
+BUNDLE_ID=local.cala
+say() { :; }
+fail() { echo "$*" >&2; exit 1; }
+hdiutil() { :; }
+xattr() { :; }
+ditto() {
+  mkdir -p "$2"
+  if [[ "$TEST_MODE" == copy ]]; then
+    touch "$2/partial"
+    return 1
+  fi
+  /bin/cp -R "$1"/. "$2"
+}
+codesign() {
+  [[ "$1 $2 $3" == "--verify --deep --strict" && -f "$4/Contents/Info.plist" && "$TEST_MODE" != verify ]]
+}
+pgrep() { [[ ! -f "$HOME/quit" ]]; }
+pkill() { touch "$HOME/quit"; }
+open() { touch "$HOME/open"; }
+mv() {
+  if [[ "$TEST_MODE" == swap && "$1" == */.cala-install.*/Cala.app ]]; then return 1; fi
+  /bin/mv "$@"
+}
+'''
+for mode in ("copy", "verify", "swap", "unrelated", "success", "fresh"):
+    home = fixture / f"install-{mode}"
+    dest_dir = home / "Applications"
+    dest = dest_dir / "Cala.app"
+    image = home / "image"
+    new = image / "Cala.app"
+    assert all(path != fixture and path.is_relative_to(fixture) for path in [home, dest, new])
+    dest_dir.mkdir(parents=True)
+    for bundle, version, identifier in [(new, "2.0.0", "local.cala"), (dest, "1.0.0", "other.app" if mode == "unrelated" else "local.cala")]:
+        if bundle == dest and mode == "fresh":
+            continue
+        (bundle / "Contents").mkdir(parents=True)
+        (bundle / "Contents/Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleIdentifier": identifier, "CFBundleShortVersionString": version}))
+    command = installer_fixture + cleanup + '\nmnt="$FIXTURE_IMAGE"\ndest_dir="$HOME/Applications"\n' + publish_app
+    result = subprocess.run(["/bin/bash", "-c", command],
+                            env={**env, "HOME": str(home), "FIXTURE_IMAGE": str(image), "TEST_MODE": mode},
+                            capture_output=True, text=True)
+    installed = mode in ("success", "fresh")
+    assert result.returncode == int(not installed), (mode, result.returncode, result.stdout, result.stderr)
+    assert (home / "quit").exists() == (installed or mode == "swap"), mode
+    assert (home / "open").exists() == installed, mode
+    assert not list(dest_dir.glob(".cala-install.*")), mode
+    plist = plistlib.loads((dest / "Contents/Info.plist").read_bytes())
+    assert plist["CFBundleShortVersionString"] == ("2.0.0" if installed else "1.0.0"), mode
+print("PASS installer stages and verifies bundles before replacement, with rollback on failure")
+
+notarize = Path("scripts/notarize.sh").read_text().split("\nauth=()\n", 1)[1]
+notary_fixture = r'''
+set -euo pipefail
+file=$1
+xcrun() {
+  print -r -- "$1 $2" >> "$NOTARY_CALLS"
+  if [[ "$1 $2" == "notarytool submit" ]]; then
+    print -r -- "{\"status\":\"$NOTARY_RESULT\",\"id\":\"fixture-id\"}"
+  fi
+}
+auth=()
+'''
+notary_file = fixture / "fixture.dmg"
+notary_file.touch()
+notary_calls = fixture / "notary-calls"
+notary_env = {key: value for key, value in env.items()
+              if not key.startswith(("CALA_NOTARY_", "CALA_APPLE_", "CALA_TEAM_", "CALA_APP_PASSWORD"))}
+for verdict, code, calls in [("Accepted", 0, ["notarytool submit", "stapler staple", "stapler validate"]),
+                             ("Invalid", 1, ["notarytool submit"]), ("legacy", 2, [])]:
+    notary_calls.write_text("")
+    credentials = ({"CALA_APPLE_ID": "fixture", "CALA_TEAM_ID": "fixture", "CALA_APP_PASSWORD": "fixture"}
+                   if verdict == "legacy" else {"CALA_NOTARY_PROFILE": "fixture"})
+    result = subprocess.run(["/bin/zsh", "-f", "-c", notary_fixture + notarize, "notarize", str(notary_file)],
+                            env={**notary_env, **credentials, "NOTARY_RESULT": verdict, "NOTARY_CALLS": str(notary_calls)},
+                            capture_output=True, text=True)
+    assert result.returncode == code and notary_calls.read_text().splitlines() == calls, (verdict, result.stderr)
+    if verdict == "Invalid":
+        assert "fixture-id" in result.stderr
+    if verdict == "legacy":
+        assert "notarytool store-credentials" in result.stderr
+print("PASS notarization staples accepted submissions and requires supported credentials")
 
 # Resume with a saved feed, using only the publishing block and local command stubs.
 draft = fixture / "draft"

@@ -90,12 +90,18 @@ enum LoginItem {
     /// Older versions started at login through a LaunchAgent pointing at a fixed path. Move that choice to Login Items
     /// once, keeping it on only if it was on, and only for an installed copy (never a build folder).
     static func migrateLegacy() {
+        guard AppLocation.isInstalled, legacyAgents.contains(where: { FileManager.default.fileExists(atPath: $0.path) })
+        else { return }
+        if savedPreference == nil { defaults.set(true, forKey: desiredKey) }
+        removeLegacyAgents()
+    }
+
+    static func removeLegacyAgents() {
         let fm = FileManager.default
         let found = legacyAgents.filter { fm.fileExists(atPath: $0.path) }
         guard !found.isEmpty else { return }
         for url in found { try? fm.removeItem(at: url) }
         log("login item: removed legacy launch agent(s) \(found.map(\.lastPathComponent))")
-        if AppLocation.isInstalled, savedPreference == nil { defaults.set(true, forKey: desiredKey) }
     }
 
     static func openSystemSettings() {
@@ -141,13 +147,21 @@ enum AppLocation {
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let destination = folder.appendingPathComponent(bundleURL.lastPathComponent)
         let source = originalURL() ?? bundleURL
+        let staged = folder.appendingPathComponent(".cala-move-\(UUID().uuidString)")
+        var trashed: NSURL?
+        defer { try? fm.removeItem(at: staged) }
         do {
+            try fm.copyItem(at: bundleURL, to: staged)
             if fm.fileExists(atPath: destination.path) {
                 // An older copy: put it in the Trash rather than deleting it.
-                try fm.trashItem(at: destination, resultingItemURL: nil)
+                try fm.trashItem(at: destination, resultingItemURL: &trashed)
             }
-            try fm.copyItem(at: bundleURL, to: destination)
+            try fm.moveItem(at: staged, to: destination)
         } catch {
+            if let trashed = trashed as URL? {
+                do { try fm.moveItem(at: trashed, to: destination) }
+                catch { log("move: could not put back the previous copy: \(error)") }
+            }
             log("move: copy to \(folder.path) failed: \(error)")
             return tx("Could not copy Cala to \(folder.path). Drag it to Applications in Finder instead.",
                       "No se pudo copiar Cala a \(folder.path). Arrástrala a Aplicaciones en Finder.")
@@ -261,42 +275,64 @@ enum Uninstaller {
         }
         let fm = FileManager.default
         // 1. Give back what Cala changed in the system.
-        if store.config.hideNativeDock { DockControl.setHidden(false, store) }
-        if store.config.hideMenuBar {
-            if !ModuleRegistry.shared.isRunning(.bar) { MenuBarControl.onBarStop(store) }
-            MenuBarControl.setHidden(false, store)
-        }
+        let dockRestored = DockControl.restoreForUninstall(store)
+        MenuBarControl.setHidden(false, store)
+        if !ModuleRegistry.shared.isRunning(.bar) { MenuBarControl.onBarStop(store) }
         MenuBarIcons.restoreForTrayStop(store)
         // 2. Stop starting at login and stop the crash watchdog.
-        LoginItem.set(false)
-        LoginItem.migrateLegacy()
+        let loginRemoved = LoginItem.set(false)
+        LoginItem.removeLegacyAgents()
+        Watchdog.cleanExit()
+        // The settings file can outlive an incomplete cleanup: keep the user's own choice in it.
+        store.disableSaving()
         store.config.relaunchOnCrash = false
         Watchdog.sync(store)
-        Watchdog.cleanExit()
         // 3. Settings, logs, caches and preferences.
-        store.disableSaving()
+        let menuBarRestored = !store.config.menuBarBackupSaved && store.config.menuBarIconBackupV2.isEmpty
+        let removeSupport = dockRestored && loginRemoved && menuBarRestored
+        if !removeSupport { log("uninstall: system cleanup incomplete, keeping Application Support") }
         let app = AppLocation.bundleURL
         let support = AppPaths.supportDirectory
         let legacy = AppPaths.legacySupportDirectory
-        if let id = Bundle.main.bundleIdentifier {
+        var webData: [String] = []
+        if let id = Bundle.main.bundleIdentifier, !id.isEmpty, id != ".", id != "..", !id.contains("/") {
             UserDefaults.standard.removePersistentDomain(forName: id)
             UserDefaults.standard.synchronize()
             let library = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
-            for path in ["Caches/\(id)", "HTTPStorages/\(id)", "Saved Application State/\(id).savedState"] {
+            for path in ["Caches/\(id)", "Saved Application State/\(id).savedState"] {
                 try? fm.removeItem(at: library.appendingPathComponent(path))
             }
+            webData = ["HTTPStorages/\(id)", "HTTPStorages/\(id).binarycookies", "WebKit/\(id)"]
+                .map { library.appendingPathComponent($0).standardizedFileURL.path }
         }
         // 4. The app goes to the Trash (recoverable; a running app can be moved). The support folder is removed by a
         // helper once Cala has quit, because the log and the watchdog live there.
         do { try fm.trashItem(at: app, resultingItemURL: nil) } catch { log("uninstall: could not trash the app: \(error)") }
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].standardizedFileURL.path
-        let folders = [support, legacy].map(\.standardizedFileURL.path).filter {
+        let folders = (removeSupport ? [support, legacy] : []).map(\.standardizedFileURL.path).filter {
             // Only Cala's own folders, never anything else.
             ($0 == base + "/Cala" || $0 == base + "/MacTaskbar")
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 1; for f in \"$@\"; do /bin/rm -rf \"$f\"; done", "cala-uninstall"] + folders
+        let script = """
+        while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done
+        shift
+        while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+            f="$1"
+            shift
+            backups="$f/Worktree Backups"
+            if [ ! -L "$f" ] && [ -d "$backups" ] &&
+                { [ -L "$backups" ] || ! contents=$(/usr/bin/find "$backups" -mindepth 1 -maxdepth 1 -print -quit) || [ -n "$contents" ]; }; then
+                /usr/bin/find "$f" -mindepth 1 -maxdepth 1 ! -name 'Worktree Backups' -exec /bin/rm -rf -- {} +
+            else
+                /bin/rm -rf -- "$f"
+            fi
+        done
+        if [ "$#" -gt 0 ]; then shift; fi
+        for f in "$@"; do /bin/rm -rf -- "$f"; done
+        """
+        p.arguments = ["-c", script, "cala-uninstall", String(ProcessInfo.processInfo.processIdentifier)] + folders + ["--"] + webData
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         try? p.run()
         log("uninstall: done, quitting")

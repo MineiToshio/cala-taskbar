@@ -869,10 +869,10 @@ struct StartupPresentation {
 
     init(_ result: StartupScanResult, appNames: [String: String] = [:], appKeys: [String: String] = [:],
          lang: String? = appLanguage) {
-        let items = result.items.sorted {
-            let order = StartupText.displayName(of: $0, lang: lang).localizedCaseInsensitiveCompare(StartupText.displayName(of: $1, lang: lang))
-            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-        }
+        let items = result.items.map { (item: $0, name: StartupText.displayName(of: $0, lang: lang)) }.sorted {
+            let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+            return order == .orderedSame ? $0.item.id < $1.item.id : order == .orderedAscending
+        }.map(\.item)
         let bySection = Dictionary(grouping: items, by: StartupRules.section(for:))
         leftovers = bySection[.targetMissing, default: []]
         emptyFiles = bySection[.placeholders, default: []]
@@ -887,8 +887,7 @@ struct StartupPresentation {
             if case .app(let id) = key, let path = appKeys[id] { return StartupGroupKey.app(path) }
             return key
         }.compactMap { key, items in
-            guard let first = items.first else { return nil }
-            let copy = StartupText.group(key, item: first, count: items.count, appNames: appNames, lang: lang)
+            guard let copy = StartupText.group(key, items: items, appNames: appNames, lang: lang) else { return nil }
             return StartupGroup(key: key, title: copy.title, subtitle: copy.subtitle, items: items)
         }.sorted {
             if $0.key.rank != $1.key.rank { return $0.key.rank < $1.key.rank }
@@ -1349,14 +1348,15 @@ enum StartupText {
         n == 1 ? localized("1 program", "1 programa", lang) : localized("\(n) programs", "\(n) programas", lang)
     }
 
-    static func group(_ key: StartupGroupKey, item: StartupItem, count: Int, appNames: [String: String] = [:],
-                      lang: String? = appLanguage) -> (title: String, subtitle: String) {
+    static func group(_ key: StartupGroupKey, items: [StartupItem], appNames: [String: String] = [:],
+                      lang: String? = appLanguage) -> (title: String, subtitle: String)? {
+        guard let item = items.first else { return nil }
+        let count = items.count
         let suffix = count > 1 ? " · " + groupCount(count, lang: lang) : ""
         switch key {
         case .app(let id):
             let title = appName(item, appNames: appNames) ?? id
-            let developer = signerName(item) ?? ""
-            return (title, developer + suffix)
+            return (title, signerNames(items).joined(separator: ", ") + suffix)
         case .developer(let name, _):
             return (name, localized("No app identified", "Sin app identificada", lang) + suffix)
         case .apple:
@@ -1382,6 +1382,10 @@ enum StartupText {
     static func signerName(_ item: StartupItem) -> String? {
         guard item.interpreter == nil, case .valid(let signer) = item.signature else { return nil }
         return signer.kind == .apple ? "Apple" : signer.name
+    }
+
+    static func signerNames(_ items: [StartupItem]) -> [String] {
+        Set(items.compactMap(signerName)).sorted()
     }
 
     static func appName(_ item: StartupItem, appNames: [String: String]) -> String? {

@@ -683,9 +683,8 @@ private struct StartupGroupCard<Row: View>: View {
 
     private var accessibilityTitle: String {
         var parts = [group.title]
-        if case .app = group.key, let item = group.items.first,
-           let developer = StartupText.signerName(item), developer != group.title {
-            parts.append(developer)
+        if case .app = group.key {
+            parts += StartupText.signerNames(group.items).filter { $0 != group.title }
         }
         parts.append(StartupText.groupCount(group.items.count))
         return parts.joined(separator: ", ")
