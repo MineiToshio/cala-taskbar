@@ -1735,6 +1735,7 @@ final class MailQuickLook: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDel
     /// The Mail panel closed: drop the copy unless the preview is still on screen.
     func panelClosed() {
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared()?.isVisible == true { return }
+        request += 1
         cleanUp()
     }
 
