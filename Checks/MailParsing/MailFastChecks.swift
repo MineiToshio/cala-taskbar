@@ -992,6 +992,25 @@ func checkBodyCache() throws {
     expect("C cache key from a message: INBOX, its UIDVALIDITY and UID, current format; none without UIDVALIDITY",
            MailBodyKey(message) == k && MailBodyKey(noEpoch) == nil)
 
+    // Saved mail outlives an update: the file name and contents every version since the first has written.
+    let saved = MailBodyKey(account: account, validity: 7, uid: 900)
+    let savedFile = cache.fileURL(for: saved)
+    expect("C cache: the saved format is still version 1", MailBodyKey.formatVersion == 1 && savedFile?.lastPathComponent == "900.v1.json")
+    if let savedFile {
+        for (label, json, attachments) in [
+            ("without an attachment list", #"{"html":"<p>Hola<\/p>","text":"Hola"}"#, nil),
+            ("with an attachment list", #"{"attachments":[{"encoding":"base64","filename":"a.pdf","mime":"application\/pdf","section":"2","size":9000000000000000000}],"html":"<p>Hola<\/p>","text":"Hola"}"#,
+             [MailAttachment(section: "2", filename: "a.pdf", mime: "application/pdf", size: 9_000_000_000_000_000_000, encoding: "base64")])
+        ] as [(String, String, [MailAttachment]?)] {
+            try Data(json.utf8).write(to: savedFile)
+            let updated = MailBodyCache(directory: directory)
+            let read = updated.content(for: saved)
+            let list = updated.attachments(for: saved)
+            expect("C cache: a body saved before an update is read from disk, \(label)",
+                   read?.content == body && read?.source == .disk && list == attachments && list?.first?.isTooLarge != false)
+        }
+    }
+
     // Permissions, layout and privacy.
     guard let file = cache.fileURL(for: k) else { expect("C cache file URL", false); return }
     func mode(_ url: URL) -> Int {

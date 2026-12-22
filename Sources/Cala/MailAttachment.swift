@@ -18,7 +18,7 @@ struct MailAttachment: Codable, Equatable, Hashable, Identifiable {
     var id: String { section }
 
     /// Decoded size estimate for display (base64 carries 3 bytes in 4).
-    var approximateBytes: Int { encoding == "base64" ? size * 3 / 4 : size }
+    var approximateBytes: Int { encoding == "base64" ? size / 4 * 3 + size % 4 * 3 / 4 : size }
 
     /// The part's bytes as the server sent them, with the transfer encoding undone. Base64 is read leniently (anything
     /// outside the alphabet is ignored and missing padding is added); nil only when nothing decodable remains.
@@ -228,12 +228,13 @@ enum MailAttachmentList {
 
     // MARK: Minimal MIME reading for the raw fallback
 
+    /// `body` is a slice of `entity`, as each of `parts` is of its body: nested levels share the bytes of the message.
     private static func split(_ entity: Data) -> (header: Data, body: Data) {
-        if entity.starts(with: [13, 10]) { return (Data(), Data(entity.dropFirst(2))) }
-        if entity.starts(with: [10]) { return (Data(), Data(entity.dropFirst())) }
+        if entity.starts(with: [13, 10]) { return (Data(), entity.dropFirst(2)) }
+        if entity.starts(with: [10]) { return (Data(), entity.dropFirst()) }
         let candidates = [Data([13, 10, 13, 10]), Data([10, 10])].compactMap { entity.range(of: $0) }
         guard let separator = candidates.min(by: { $0.lowerBound < $1.lowerBound }) else { return (entity, Data()) }
-        return (Data(entity[..<separator.lowerBound]), Data(entity[separator.upperBound...]))
+        return (Data(entity[..<separator.lowerBound]), entity[separator.upperBound...])
     }
 
     private static func parts(_ body: Data, boundary: String) -> [Data] {
@@ -254,7 +255,7 @@ enum MailAttachmentList {
                         var end = lineStart
                         if end > start, body[end - 1] == 10 { end -= 1 }
                         if end > start, body[end - 1] == 13 { end -= 1 }
-                        result.append(Data(body[start..<end]))
+                        result.append(body[start..<end])
                     }
                     if closing { return result }
                     start = next
@@ -262,7 +263,7 @@ enum MailAttachmentList {
             }
             lineStart = next
         }
-        if let start, start < body.endIndex { result.append(Data(body[start...])) }
+        if let start, start < body.endIndex { result.append(body[start...]) }
         return result
     }
 
@@ -309,7 +310,7 @@ enum MailAttachmentFiles {
                 scalars.append(scalar == "/" || scalar == "\\" || scalar == ":" ? "_" : scalar)
             }
         }
-        var cleaned = String(String(scalars).trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "." })
+        var cleaned = MailMIME.streamSafe(String(scalars.drop { $0 == "." || $0.properties.isWhitespace }))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "_" }) { cleaned = tx("Attachment", "Adjunto") }
         // Measured as the file system stores it (decomposed: "é" is two code points, three bytes).
@@ -327,6 +328,7 @@ enum MailAttachmentFiles {
             kept.append(character)
             used += size
         }
+        if kept.isEmpty { kept = tx("Attachment", "Adjunto") }   // its first character alone is over the limit
         return keepExtension ? kept + "." + ext : kept
     }
 

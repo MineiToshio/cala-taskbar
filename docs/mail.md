@@ -201,7 +201,7 @@ Stores parsed `MailContent` (`html`, `text`, plus the attachment list), never ra
 | Tray turned off (`TrayModule` calls `stop()` then `purgeCache()`; `stop(purgingCache: true)` does the same) | Everything, 3 s later (`purgeAll`); a quick `start()` or turning the Tray on again cancels it (`cancelPendingPurge`). Hiding only the Mail item keeps the cache |
 | Quit, update relaunch (`isShuttingDown`) | Nothing: the cache survives |
 
-**When to bump `MailBodyKey.formatVersion`:** whenever `MailMIME.content`'s output changes (sanitizer rules, inline-image handling, anything that alters what a cached body would show) or the stored JSON format changes incompatibly. Old `.v<n>.json` files are not read; they age out through the 30-day and size trimming. Adding an optional field does not need a bump: `attachments` is optional in the file, and an entry without it triggers a `structure` fetch (`UID FETCH (UID BODYSTRUCTURE)`) to fill the list.
+**When to bump `MailBodyKey.formatVersion`:** only when bodies already saved can no longer be shown, or the stored JSON format changes incompatibly. A bump makes every saved message unavailable offline until it is downloaded again, so it needs the owner's approval; a parser correction does not need one, and a body saved before it keeps its old reading until it leaves the cache. After a bump, old `.v<n>.json` files are not read; they age out through the 30-day and size trimming. Adding an optional field does not need a bump: `attachments` is optional in the file, and an entry without it triggers a `structure` fetch (`UID FETCH (UID BODYSTRUCTURE)`) to fill the list.
 
 ### Partial fetch (`MailPartPlan`, `MailPartAssembler`)
 
@@ -209,6 +209,8 @@ With `partialBodies`, opening a message takes two round trips:
 
 1. `UID FETCH <uid> (UID RFC822.SIZE BODYSTRUCTURE)`. The attachment list comes from this structure.
 2. `UID FETCH <uid> (UID BODY.PEEK[s.MIME] BODY.PEEK[s] ...)` for the readable leaves only: non-attachment `text/plain` and `text/html`, plus the images of a `multipart/related` that carry a Content-ID. A multipart that a `related` `start` may point to is fetched as `BODY.PEEK[s.MIME]` only (for its Content-ID).
+
+A message with hundreds of parts takes several such commands, each under 8,000 bytes.
 
 `MailPartAssembler` rebuilds a MIME message from BODYSTRUCTURE's skeleton, a fresh boundary and the fetched parts with their own headers; every other leaf becomes an empty attachment. `MailMIME.content` then parses it exactly as it parses a whole message. This keeps one parser for both paths.
 

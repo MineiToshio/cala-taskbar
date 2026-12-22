@@ -33,19 +33,24 @@ func checkSenderAddress() {
     func sender(_ header: String) -> (name: String, address: String) {
         MailMIME.from(MailMIME.headers(wire(header + "\r\n"))["from"] ?? "")
     }
-    for (label, value) in [("comment before a bare address", "(Bank <security@bank.example>) evil@evil.example"),
-                           ("comment after a bare address", "evil@evil.example (<security@bank.example>)"),
-                           ("comment after the brackets", #""Bank" <evil@evil.example> (<security@bank.example>)"#),
-                           ("open comment after the brackets", #""Bank" <evil@evil.example> (<security@bank.example>"#),
-                           ("comment inside the brackets", "Bank <(security@bank.example>) evil@evil.example>"),
-                           ("nested comment with an escape", #"(a (b\) <x@bank.example>) <y@bank.example>) <evil@evil.example>"#),
-                           ("quoted text before a bare address", #""Bank <security@bank.example>" evil@evil.example"#)] {
-        expect("Sender address: \(label)", sender("From: " + value).address == "evil@evil.example")
+    for (label, value) in [("comment before a bare address", "(Shop <news@shop.example>) bob@b.example"),
+                           ("comment after a bare address", "bob@b.example (<news@shop.example>)"),
+                           ("comment after the brackets", #""Shop" <bob@b.example> (<news@shop.example>)"#),
+                           ("open comment after the brackets", #""Shop" <bob@b.example> (<news@shop.example>"#),
+                           ("comment inside the brackets", "Shop <(news@shop.example>) bob@b.example>"),
+                           ("nested comment with an escape", #"(a (b\) <x@shop.example>) <y@shop.example>) <bob@b.example>"#),
+                           ("quoted text before a bare address", #""Shop <news@shop.example>" bob@b.example"#)] {
+        expect("Sender address: \(label)", sender("From: " + value).address == "bob@b.example")
+    }
+    for value in ["Shop <news@shop.example>, bob@b.example", "Shop <news@shop.example> bob@b.example",
+                  "(Shop <news@shop.example> bob@b.example", #""Shop <news@shop.example> bob@b.example"#] {
+        let from = sender("From: " + value)
+        expect("Sender with another address after the brackets is shown whole: \(value)", from.name == value && from.address == value)
     }
     for (label, separator) in [("U+2028", "\u{2028}"), ("U+0085", "\u{85}"), ("vertical tab", "\u{0B}"), ("form feed", "\u{0C}"),
                                ("bare CR", "\r")] {
-        let from = sender("Subject: Hi\(separator)From: Bank <security@bank.example>\r\nFrom: Evil <evil@evil.example>")
-        expect("Header lines end only at line breaks: \(label) stays in the Subject", from.name == "Evil" && from.address == "evil@evil.example")
+        let from = sender("Subject: Hi\(separator)From: Shop <news@shop.example>\r\nFrom: Bob <bob@b.example>")
+        expect("Header lines end only at line breaks: \(label) stays in the Subject", from.name == "Bob" && from.address == "bob@b.example")
     }
     let lines = MailMIME.headers(wire("A: 1\nB: 2\r\nC: 3\r\n\td\n"))
     expect("Header lines end at LF and CR LF, folded lines join", lines == ["a": "1", "b": "2", "c": "3 d"])
@@ -53,6 +58,8 @@ func checkSenderAddress() {
         (#""Lee, Ann (Sales)" <ann@a.example>"#, "Lee, Ann (Sales)", "ann@a.example"),
         ("Joe :( <joe@a.example>", "Joe :(", "joe@a.example"),
         (#"5" Pipes <p@a.example>"#, #"5" Pipes"#, "p@a.example"),
+        ("Ann <ann@a.example> (ann@home.example)", "Ann", "ann@a.example"),
+        ("Bob <bob@a.example>, Ann <ann@a.example>", "Bob <bob@a.example>, Ann", "ann@a.example"),
         ("Ann (via Docs) <ann@a.example> (work)", "Ann (via Docs)", "ann@a.example"),
         (#""Foo <foo@old.example>" <ann@a.example>"#, "Foo <foo@old.example>", "ann@a.example"),
         ("ann@a.example (Ann Lee)", "ann@a.example (Ann Lee)", "ann@a.example (Ann Lee)"),
@@ -61,6 +68,25 @@ func checkSenderAddress() {
         let from = sender("From: " + value)
         expect("Ordinary sender unchanged: \(value)", from.name == name && from.address == address)
     }
+}
+
+// MARK: Marks that carry a combining character
+
+func checkCombinedMarks() async throws {
+    for mark in ["\u{301}", "\u{338}", "\u{FE0F}"] {
+        let html = MailMIME.content(part("text/html; charset=utf-8",
+                                         wire("<p title='\"\(mark) a=1'>x</p><img alt='&quot;\(mark) b=1'><p title='>\(mark)'>"))).html ?? ""
+        expect("An attribute keeps its quotes and brackets escaped before U+\(String(mark.unicodeScalars.first!.value, radix: 16))",
+               html.contains("<p title=\"&quot;\(mark) a=1\">x</p>") && html.contains("<img alt=\"&quot;\(mark) b=1\">")
+                   && html.contains("<p title=\"&gt;\(mark)\">"))
+    }
+    expect("Plain text is escaped before a combining character",
+           MailPlainText.linkified("a<\u{338} \"\u{301} &\u{301}") == "a&lt;\u{338} &quot;\u{301} &amp;\u{301}")
+    let world = FakeIMAPWorld()
+    let imap = MailIMAP(socket: world.connect(), provider: .gmail, tuning: .fast)
+    try? await imap.open(email: "unit@gmail.com", password: "p\"\u{301}\\\u{301}w")
+    expect("A quoted IMAP string escapes quotes and backslashes before a combining character",
+           world.commands.contains("LOGIN \"unit@gmail.com\" \"p\\\"\u{301}\\\\\u{301}w\""))
 }
 
 // MARK: Large or repetitive input
@@ -103,6 +129,37 @@ func checkRepetitiveMail() {
     expectCheap("An attachment name with 400,000 leading dots", under: 2) {
         MailAttachmentFiles.sanitize(String(repeating: ".", count: 400_000) + "a.pdf") == "a.pdf"
     }
+    expect("An attachment name never starts with a dot, whatever separates or follows the dots",
+           [". .a.pdf", " .. . .a.pdf", ".\u{A0}.a.pdf", ".\u{200B}.a.pdf"].allSatisfy { MailAttachmentFiles.sanitize($0) == "a.pdf" }
+               && MailAttachmentFiles.sanitize(".\u{301}a.pdf") == "\u{301}a.pdf")
+}
+
+/// Runs of combining marks, whole and in the pieces the parser joins (tags, entities, encoded words, separators it drops).
+func checkMarkRuns() {
+    let marks = String(repeating: "\u{316}\u{301}", count: 14)
+    func many(_ unit: String) -> String { repeated(unit, bytes: 512 * 1024) }
+    func html(_ source: String) -> Data { part("text/html; charset=utf-8", wire(source)) }
+    for (label, source) in [("text", "<p>" + many(marks)), ("text across tags", many(marks + "<b>")), ("entities", many("&#790;&#769;")),
+                            ("a tag name", "<p\(many(marks))>"), ("an attribute", "<p title='\(many(marks))'>"),
+                            ("a style with spaces", "<p style='\(many(marks + " "))'>")] {
+        expectCheap("512 KB of combining marks in \(label) is read in linear time", under: 4) {
+            MailMIME.content(html("<p>hi</p>" + source)).text.hasPrefix("hi")
+        }
+    }
+    expectCheap("512 KB of combining marks in a cid: address is read in linear time", under: 4) {
+        MailMIME.content(relatedMail("hi<img src='cid:\(many("%CC%96%CC%81"))'>", image: "abc")).text == "hi"
+    }
+    expectCheap("512 KB of combining marks in a header is read in linear time", under: 4) {
+        let fields = MailMIME.headers(wire("Subject: \(many("=?utf-8?B?zJbMgcyWzIE=?= "))\r\nFrom: A <a\(many(marks + "(x)"))@a.example>\r\n"))
+        return !MailMIME.decodeHeader(fields["subject"] ?? "").isEmpty && MailMIME.from(fields["from"] ?? "").name == "A"
+    }
+    expectCheap("512 KB of combining marks in an attachment name is read in linear time", under: 4) {
+        MailAttachmentFiles.sanitize("a" + many(marks + "\u{200B}") + ".pdf") == tx("Attachment", "Adjunto") + ".pdf"
+    }
+    let accents = "a" + String(repeating: "\u{301}", count: 30)
+    expect("Text with up to 30 marks in a row is unchanged, a longer run gets an invisible joiner",
+           MailMIME.streamSafe(accents).unicodeScalars.elementsEqual(accents.unicodeScalars)
+               && MailMIME.streamSafe(accents + "\u{316}b").unicodeScalars.elementsEqual((accents + "\u{34F}\u{316}b").unicodeScalars))
 }
 
 // MARK: Slightly malformed text
@@ -197,6 +254,30 @@ func checkManyParts() async throws {
            content.text == "Hola 5" && world.commands.contains("UID FETCH 5 (UID BODY.PEEK[])"))
 }
 
+func checkManyImages() async throws {
+    let count = 400
+    var raw = "From: Ann <ann@a.example>\r\nSubject: S\r\nContent-Type: multipart/related; boundary=b\r\n\r\n--b\r\n"
+        + "Content-Type: text/html\r\n\r\n<p>hi" + (1...count).map { "<img src=cid:i\($0)>" }.joined() + "\r\n"
+    var structure = #"(("TEXT" "HTML" NIL NIL NIL "7BIT" 9 1)"#
+    for index in 1...count {
+        raw += "--b\r\nContent-Type: image/png\r\nContent-ID: <i\(index)>\r\n\r\npicture \(index)\r\n"
+        structure += #"("IMAGE" "PNG" NIL "<i\#(index)>" NIL "7BIT" 11)"#
+    }
+    let world = FakeIMAPWorld()
+    world.mutate { $0.messages = [.init(uid: 5, unread: true, raw: wire(raw + "--b--\r\n"), structure: structure + #" "RELATED" ("BOUNDARY" "b"))"#)] }
+    let imap = try await fastConnection(world)
+    guard let row = try await imap.synchronize(accountID: "unit@gmail.com").messages.first else { expect("Many images: listed", false); return }
+    let content = try await imap.content(of: row)
+    let requests = world.commands.filter { $0.hasPrefix("UID FETCH 5 (UID BODY.PEEK[") }
+    expect("A message with 400 inline images is requested in commands every server accepts, and shows them all",
+           requests.count == 2 && requests.allSatisfy { $0.utf8.count < 7_990 } && content == MailMIME.content(wire(raw + "--b--\r\n"))
+               && content.html?.components(separatedBy: "data:image/png;base64,").count == count + 1)
+    var asked = 0
+    let stopped = try? await imap.prefetch([row]) { asked += 1; return asked > 1 }
+    expect("Prefetch gives way between the commands of one message", stopped == nil
+               && world.commands.filter { $0.hasPrefix("UID FETCH 5 (UID BODY.PEEK[") }.count == requests.count + 1)
+}
+
 // MARK: Rows flagged \Deleted by another client
 
 func checkDeletedWindow() async throws {
@@ -235,15 +316,17 @@ func checkPlainTextLinks() {
     let lines = (0..<2_500).map { "2026-12-22 10:11:12 INFO worker[\($0)] GET https://example.test/items/\($0)?a=1 done" }
     let log = lines.joined(separator: "\n")
     expectCheap("Plain text: every link of a 200 KB log", under: 10) { links(MailPlainText.linkified(log, seconds: 10)) == 2_500 }
-    for length in [5_000, 16_000] {
-        let long = "https://example.test/c?d=" + String(repeating: "ab-c/d=e_", count: length / 9)
+    for length in [5_000, 16_000, 30_000] {
+        let long = "https://example.test/c?d=" + String(repeating: "%3D0a", count: length / 5)
         let html = MailPlainText.linkified(String(repeating: "Hi, see this. ", count: 400) + long + " and https://example.test/b\n")
         expect("Plain text: a link of \(length) characters stays whole and clickable", links(html) == 2 && html.contains(">\(long)</a>"))
     }
     let odd = [("one line", repeated("<=http:////ftp://", bytes: 1 << 20)), ("one run", repeated("http://", bytes: 1 << 20)),
-               ("long lines", repeated(repeated("mailto:_(https://", bytes: 3_400) + "\n", bytes: 1 << 20))]
+               ("long lines", repeated(repeated("mailto:_(https://", bytes: 3_400) + "\n", bytes: 1 << 20)),
+               ("runs of 16 KB", repeated(repeated("mailto:_(https://", bytes: 16_000) + "\n", bytes: 1 << 20))]
     for (label, text) in odd {
-        expectCheap("Plain text: 1 MB of broken addresses in \(label) stops in bounded time and keeps the text", under: 8) {
+        // One second of search, whatever a single piece would cost, plus building the text.
+        expectCheap("Plain text: 1 MB of broken addresses in \(label) stops in bounded time and keeps the text", under: 3) {
             let html = MailPlainText.linkified(text, seconds: 1)
             return html.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
                 .replacingOccurrences(of: "&lt;", with: "<") == text
@@ -257,9 +340,12 @@ func checkPlainTextLinks() {
 func runMailParserChecks() async {
     checkSenderAddress()
     checkRepetitiveMail()
+    checkMarkRuns()
     checkMalformedText()
     checkPlainTextLinks()
     await checkStructureLimits()
+    do { try await checkCombinedMarks() } catch { expect("Combined marks checks ran (\(error))", false) }
     do { try await checkDeletedWindow() } catch { expect("Deleted window checks ran (\(error))", false) }
+    do { try await checkManyImages() } catch { expect("Many images checks ran (\(error))", false) }
     do { try await checkManyParts() } catch { expect("Many parts checks ran (\(error))", false) }
 }

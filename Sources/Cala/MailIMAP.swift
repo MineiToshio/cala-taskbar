@@ -495,7 +495,7 @@ final class MailIMAP {
         }
         if let structure = info.bodyStructure { lastAttachments = MailAttachmentList.from(structure: structure) }
         if let structure = info.bodyStructure, let plan = MailPartPlan.plan(structure) {
-            // A server may refuse the command itself (hundreds of parts make a very long line): read the whole message then.
+            // A server may refuse the command for the parts: read the whole message then.
             var refused = false
             var partial: MailContent?
             do {
@@ -548,20 +548,38 @@ final class MailIMAP {
                                 timeout: Int = 300) async throws -> MailContent? {
         // A multipart's section asks only for its MIME header (its Content-ID); leaves come with their bodies.
         let headerOnly = Set(structure.multiparts.map(\.section)).intersection(plan.sections)
-        let items = plan.sections.map {
-            headerOnly.contains($0) ? "BODY.PEEK[\($0).MIME]" : "BODY.PEEK[\($0).MIME] BODY.PEEK[\($0)]"
-        }.joined(separator: " ")
-        let responses = try await solicited(uids: [uid]) {
-            try await command("UID FETCH \(uid) (UID \(items))", timeout: timeout, stallMS: Self.bodyStallMS, abandonOnTimeout: true)
+        func items(_ section: String) -> String {
+            headerOnly.contains(section) ? "BODY.PEEK[\(section).MIME]" : "BODY.PEEK[\(section).MIME] BODY.PEEK[\(section)]"
         }
+        // Several commands when one would be longer than the 8,000 bytes every server accepts (RFC 2683 3.2.1.5).
+        var groups: [[String]] = []
+        var room = 0
+        for section in plan.sections {
+            let length = items(section).utf8.count + 1
+            if length > room {
+                groups.append([])
+                room = 7_900
+            }
+            groups[groups.count - 1].append(section)
+            room -= length
+        }
+        let deadline = DispatchTime.now() + .seconds(timeout)
         var parts: [String: MailPartAssembler.Part] = [:]
-        for fetch in responses.compactMap(\.fetch) where fetch.uid == uid {
-            for section in plan.sections where parts[section] == nil {
-                guard let header = fetch.body(section + ".MIME") else { continue }
-                if headerOnly.contains(section) {
-                    parts[section] = MailPartAssembler.Part(header: header, body: Data())
-                } else if let body = fetch.body(section) {
-                    parts[section] = MailPartAssembler.Part(header: header, body: body)
+        for sections in groups {
+            // Between commands too, a background download gives way to what the person is waiting for.
+            if !parts.isEmpty, abandonCheck?() == true { throw MailIMAPError.timedOut }
+            let responses = try await solicited(uids: [uid]) {
+                try await command("UID FETCH \(uid) (UID \(sections.map(items).joined(separator: " ")))", until: deadline,
+                                  stallMS: Self.bodyStallMS, abandonOnTimeout: true)
+            }
+            for fetch in responses.compactMap(\.fetch) where fetch.uid == uid {
+                for section in sections where parts[section] == nil {
+                    guard let header = fetch.body(section + ".MIME") else { continue }
+                    if headerOnly.contains(section) {
+                        parts[section] = MailPartAssembler.Part(header: header, body: Data())
+                    } else if let body = fetch.body(section) {
+                        parts[section] = MailPartAssembler.Part(header: header, body: body)
+                    }
                 }
             }
         }
@@ -1143,8 +1161,8 @@ final class MailIMAP {
         guard !text.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 }) else {
             throw MailIMAPError.invalidResponse
         }
-        return "\"" + text.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        return "\"" + text.replacingOccurrences(of: "\\", with: "\\\\", options: .literal)
+            .replacingOccurrences(of: "\"", with: "\\\"", options: .literal) + "\""
     }
 
     private static func serverError(_ response: MailIMAPResponse) -> MailIMAPError {

@@ -66,11 +66,11 @@ enum MailBodyStructure {
         case .closeList:
             return nil
         case let .atom(text):
-            return .value(text.uppercased() == "NIL" ? nil : text)
+            return .value(text.uppercased() == "NIL" ? nil : MailMIME.streamSafe(text))
         case let .quoted(text):
-            return .value(text)
+            return .value(MailMIME.streamSafe(text))
         case let .literal(bytes):
-            return .value(String(decoding: bytes, as: UTF8.self))
+            return .value(MailMIME.streamSafe(String(decoding: bytes, as: UTF8.self)))
         }
     }
 
