@@ -264,15 +264,17 @@ func checkPlainTextLinks() {
     let lines = (0..<2_500).map { "2026-12-22 10:11:12 INFO worker[\($0)] GET https://example.test/items/\($0)?a=1 done" }
     let log = lines.joined(separator: "\n")
     expectCheap("Plain text: every link of a 200 KB log", under: 10) { links(MailPlainText.linkified(log, seconds: 10)) == 2_500 }
-    for length in [5_000, 16_000] {
-        let long = "https://example.test/c?d=" + String(repeating: "ab-c/d=e_", count: length / 9)
+    for length in [5_000, 16_000, 30_000] {
+        let long = "https://example.test/c?d=" + String(repeating: "%3D0a", count: length / 5)
         let html = MailPlainText.linkified(String(repeating: "Hi, see this. ", count: 400) + long + " and https://example.test/b\n")
         expect("Plain text: a link of \(length) characters stays whole and clickable", links(html) == 2 && html.contains(">\(long)</a>"))
     }
     let odd = [("one line", repeated("<=http:////ftp://", bytes: 1 << 20)), ("one run", repeated("http://", bytes: 1 << 20)),
-               ("long lines", repeated(repeated("mailto:_(https://", bytes: 3_400) + "\n", bytes: 1 << 20))]
+               ("long lines", repeated(repeated("mailto:_(https://", bytes: 3_400) + "\n", bytes: 1 << 20)),
+               ("runs of 16 KB", repeated(repeated("mailto:_(https://", bytes: 16_000) + "\n", bytes: 1 << 20))]
     for (label, text) in odd {
-        expectCheap("Plain text: 1 MB of broken addresses in \(label) stops in bounded time and keeps the text", under: 8) {
+        // One second of search, whatever a single piece would cost, plus building the text.
+        expectCheap("Plain text: 1 MB of broken addresses in \(label) stops in bounded time and keeps the text", under: 3) {
             let html = MailPlainText.linkified(text, seconds: 1)
             return html.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
                 .replacingOccurrences(of: "&lt;", with: "<") == text
