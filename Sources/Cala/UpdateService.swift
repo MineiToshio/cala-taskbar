@@ -92,7 +92,7 @@ final class UpdateService: ObservableObject {
             if AppLocation.isTranslocated { location = .translocated }
             else if AppLocation.onDiskImage { location = .diskImage }
             else { location = AppLocation.isInstalled ? .applications : .other }
-            return UpdateRules.installPath(location: location,
+            return UpdateRules.installPath(location: location, bundleName: target.lastPathComponent,
                                            bundleWritable: access(target.path, W_OK) == 0
                                             && access(target.appendingPathComponent("Contents").path, W_OK) == 0,
                                            parentWritable: access(target.deletingLastPathComponent().path, W_OK) == 0)

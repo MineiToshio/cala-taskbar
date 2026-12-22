@@ -25,8 +25,8 @@ Now that installs need no privileges, the custom version is small. It verifies o
   - The updater sets group write only on entries whose effective group is `admin`. In a standard account’s `~/Applications`, a retained `staff` group receives read and directory traversal permissions.
   - A DMG drag or `get-cala.sh` produces `<user>:admin` 755: new entries take the group of their parent folder. Updating such a copy works for its owner, and the update then adds `g+w`.
 - **Install path** (`UpdateRules.installPath`, pure):
-  - `.ready`: the bundle is in `/Applications` or `~/Applications`, not translocated, not running from the disk image (`AppLocation` in `Lifecycle.swift`). The user can write the bundle folder, its `Contents` and the parent folder (`access(W_OK)`).
-  - `.needsAdmin`: anything else, for example a standard account or a copy owned by another user without group write. The UI says "Ask an administrator to install this update, or install it by hand" and links to the release page. Cala never escalates.
+  - `.ready`: `Cala.app` is in `/Applications` or `~/Applications`, not translocated, not running from the disk image (`AppLocation` in `Lifecycle.swift`). The user can write the bundle folder, its `Contents` and the parent folder (`access(W_OK)`).
+  - `.needsAdmin`: A renamed copy or an Applications folder install without the required write access. The UI says "Ask an administrator to install this update, or install it by hand" and links to the release page. Cala never escalates.
   - `.unsupported`: not in an Applications folder.
 - **Other accounts.** When one account installs, another account's Cala that is still running compares the on-disk marketing version and then the numeric build with the running copy. `BundleUpdateMonitor.check` relaunches it once it has seen the same newer version on disk for at least 5 s and no `UpdatePolicy` blocker is active (an inactive session waits until it becomes active). It also relaunches with the same wait and blockers when the running build was withdrawn and the restored version is on disk. If the relaunch is cancelled it retries 60 s later.
 
