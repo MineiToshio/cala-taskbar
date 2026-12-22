@@ -164,7 +164,8 @@ func checkClaudeRenewal(in root: URL) throws {
     state.setClaudeCredentialPresent(true)
     state.acceptReading(UsageJSON.claude(["five_hour": ["utilization": 40]], at: clock), original: nil)
     let login = QuotaLogin(directory: "fixture", profile: QuotaProfileID(rawValue: "one"), identified: true, switchedAt: nil)
-    let cache = UsageService.Cache(directories: [:], readings: ["claude": state.reading!], cooldowns: [:], failures: [:],
+    let cache = UsageService.Cache(directories: ["claude": login.directory], readings: ["claude": state.reading!],
+                                   cooldowns: [:], failures: [:], observations: ["claude": state.windowObservations],
                                    claudeProfile: login.profile)
     var restored = UsageState(provider: .claude, signedIn: true)
     let other = QuotaLogin(directory: "fixture", profile: QuotaProfileID(rawValue: "other"), identified: true, switchedAt: nil)
@@ -172,6 +173,21 @@ func checkClaudeRenewal(in root: URL) throws {
     expect("A different account cannot restore cached Claude usage", restored.reading == nil)
     cache.restoreClaudeReading(into: &restored, login: login, now: clock)
     expect("The identified account recovers its last reading after a restart", restored.remaining(clock) == 60)
+    var resaved = UsageService.Cache(directories: ["claude": login.directory], readings: [:],
+                                     cooldowns: [:], failures: [:], observations: [:])
+    resaved.preservePendingClaude(cache)
+    let cacheFile = home.appendingPathComponent("resaved-usage.json")
+    try resaved.write(to: cacheFile)
+    let reopened = try JSONDecoder().decode(UsageService.Cache.self, from: Data(contentsOf: cacheFile))
+    var pending = UsageState(provider: .claude, signedIn: true)
+    reopened.restoreClaudeReading(into: &pending, login: other, now: clock)
+    expect("An unrelated save does not let a different account restore pending Claude usage", pending.reading == nil)
+    reopened.restoreClaudeReading(into: &pending, login: login, now: clock)
+    expect("An unrelated save preserves the pending Claude reading and observations",
+           pending.reading?.date == state.reading?.date && pending.windowObservations.mapValues(\.observedAt) == state.windowObservations.mapValues(\.observedAt))
+    resaved = UsageService.Cache(directories: ["claude": "elsewhere"], readings: [:], cooldowns: [:], failures: [:])
+    resaved.preservePendingClaude(cache)
+    expect("An unrelated save never moves pending Claude usage to a different folder", resaved.readings.isEmpty)
     state.fetching = true
     let readingDate = state.reading?.date
     launchBody = {

@@ -707,7 +707,7 @@ final class UsageService: ObservableObject {
                 states[i].cooldownUntil = cooldown
                 states[i].fetching = active.contains(p)
                 errorCounts[p] = 0; retryNotBefore[p] = nil
-                if p == .claude { blockedClaudeStamp = nil; knownClaudeStamp = nil; claudeLocalSince = Date() }
+                if p == .claude { pendingClaudeCache = nil; blockedClaudeStamp = nil; knownClaudeStamp = nil; claudeLocalSince = Date() }
                 else { knownCodexCredential = nil; rejectedCodexCredential = nil }
             }
             consumedResets.removeAll()
@@ -2182,6 +2182,15 @@ final class UsageService: ObservableObject {
             restoreReading(into: &state, now: now)
         }
 
+        mutating func preservePendingClaude(_ pending: Cache?) {
+            let key = UsageProvider.claude.rawValue
+            guard readings[key] == nil, let pending, let directory = directories[key],
+                  pending.directories[key] == directory, let reading = pending.readings[key] else { return }
+            readings[key] = reading
+            observations?[key] = pending.observations?[key]
+            claudeProfile = pending.claudeProfile
+        }
+
         func write(to url: URL) throws {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(self).write(to: url, options: .atomic)
@@ -2232,9 +2241,10 @@ final class UsageService: ObservableObject {
         var readings: [String: UsageReading] = [:], cooldowns: [String: Date] = [:], counts: [String: Int] = [:]
         for s in states { readings[s.id] = s.reading; cooldowns[s.id] = s.cooldownUntil; counts[s.id] = failures[s.provider] }
         let observations = Dictionary(uniqueKeysWithValues: states.map { ($0.id, $0.windowObservations) })
-        let cache = Cache(directories: ["claude": claudeDir, "codex": codexHome], readings: readings,
+        var cache = Cache(directories: ["claude": claudeDir, "codex": codexHome], readings: readings,
                           cooldowns: cooldowns, failures: counts, observations: observations,
                           claudeProfile: quotaLogins[.claude].flatMap { $0.identified ? $0.profile : nil })
+        cache.preservePendingClaude(pendingClaudeCache)
         do {
             try cache.write(to: support.appendingPathComponent("usage-cache.json"))
         } catch { log("usage: cache write failed") }
