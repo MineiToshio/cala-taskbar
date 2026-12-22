@@ -18,6 +18,7 @@ final class CleanupTests: XCTestCase {
         node.lastActivity = Date(timeIntervalSinceNow: -172_800)
         let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node, deleteBytes: 1024)
         let model = CleanupModel()
+        model.filter = .all
         model.worktrees = [copy]
         model.setAction(copy.id, .delete)
         model.selected.insert("__trash")
@@ -31,12 +32,14 @@ final class CleanupTests: XCTestCase {
         model.performRemoval(freeBytes: { 500 }, runWorktrees: { plan in
             XCTAssertEqual(plan.deletions, [copy])
             XCTAssertTrue(plan.empty.isEmpty)
-            return .init(problems: ["Move failed"])
+            return .init(problems: ["Move failed"], deletedBytes: [path: 512])
         }, finished: { completed.fulfill() })
         wait(for: [completed], timeout: 2)
         XCTAssertEqual(model.result?.freed, 0)
         XCTAssertEqual(model.result?.skipped, 1)
         XCTAssertTrue(try XCTUnwrap(model.result).notes.contains("Move failed"))
+        XCTAssertEqual(model.deletionProgress.value?.states[path],
+                       .partial(.init(deletedFolders: [diskBytes(512)], keptFolders: ["Move failed"])))
         XCTAssertTrue(wtExists(path))
     }
 
@@ -44,6 +47,7 @@ final class CleanupTests: XCTestCase {
         let sb = try WTSandbox(), path = sb.base + "/done"
         try sb.addWorktree(path, branch: "done")
         let model = CleanupModel()
+        model.filter = .all
         let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 4096)
         model.worktrees = [row]
         model.setAction(row.id, .delete)
@@ -123,6 +127,7 @@ final class CleanupTests: XCTestCase {
 
     func testPendingJointTotalIsProvisionalAndUpperBoundsStaySeparate() {
         let model = CleanupModel()
+        model.filter = .all
         model.rows = [
             .init(id: "xcode:one", source: .xcode, title: "A", detail: "", measureRoots: ["/fixture/a"],
                   safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: 200_000_000, kind: .exact),
@@ -283,7 +288,10 @@ final class CleanupTests: XCTestCase {
             return 42
         }
         let model = CleanupModel(selectionEstimator: estimator)
+        var reads = 0
+        model.readRunningApps = { reads += 1; return [] }
         model.beginWindowSession()
+        XCTAssertEqual(reads, 1)
         model.rows = ["/fixture/one", "/fixture/two"].map { path in
             .init(id: "xcode:" + path, source: .xcode, title: "", detail: "", measureRoots: [path],
                   safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: 200_000_000, kind: .exact),
@@ -294,6 +302,9 @@ final class CleanupTests: XCTestCase {
         model.closeWindow()
         model.scan(.manual)
         wait(for: [cancelled], timeout: 3)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        XCTAssertEqual(reads, 1)
         XCTAssertFalse(model.scanning)
         XCTAssertFalse(model.reviewing)
         XCTAssertEqual(model.selectionBytes, 0)
@@ -306,6 +317,7 @@ final class CleanupTests: XCTestCase {
         try sb.addWorktree(path, branch: "finished")
         let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 1024)
         let model = CleanupModel()
+        model.filter = .all
         model.beginWindowSession()
         model.worktrees = [copy]
         model.setAction(copy.id, .delete)
@@ -549,6 +561,7 @@ final class CleanupTests: XCTestCase {
     // Busy: every reported path (working folders and open files), once each; sockets and pipes are not paths.
     func testCleanupTotalsSeparateExactAndReportedEstimates() {
         let model = CleanupModel()
+        model.filter = .all
         let permanent = CleanupRow(id: "docker:cache", source: .docker, title: "Docker", detail: "",
             safety: .review, recognized: true, autoMarkable: false,
             estimate: .init(bytes: 500_000_000, kind: .reported), operation: .commands([]))
@@ -1483,6 +1496,7 @@ final class CleanupTests: XCTestCase {
         let path = sb.base + "/copy"
         try sb.addWorktree(path, branch: "first")
         let model = CleanupModel()
+        model.filter = .all
         let first = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), agentManaged: true, deleteBytes: 1024)
         model.worktrees = [first]
         model.setAction(path, .delete)
@@ -1621,16 +1635,53 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(paths(idle), [])
     }
 
-    func testConfigurationPointsToProjectSearchInCalaMenu() throws {
+    func testCancelledCloneTaskSkipsProjectPaths() async throws {
+        let fixture = try CacheSourceFixture()
+        try fixture.directory("repo/.git")
+        let candidates = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return Cleanup.projectPaths(extra: [fixture.home], home: fixture.home)
+        }.value
+        XCTAssertTrue(candidates.isEmpty)
+    }
+
+    func testCloneCandidatesUseCodexTablePaths() throws {
+        let fixture = try CacheSourceFixture()
+        for name in ["single", "double", "a\"b", "comment"] { try fixture.directory(name + "/.git") }
+        let config = """
+        [projects.'\(fixture.home)/single'] # one
+        [projects."\(fixture.home)/double"]
+        [projects."\(fixture.home)/a\\\"b"]
+        # [projects."\(fixture.home)/comment"]
+        [projects.'\(fixture.home)/missing']
+        """
+        try fixture.file(".codex/config.toml", data: Data(config.utf8))
+        XCTAssertEqual(Cleanup.projectPaths(extra: [], home: fixture.home),
+                       ["single", "double", "a\"b"].map { fixture.home + "/" + $0 })
+    }
+
+    func testCloneCandidatesStopAtCancellation() throws {
+        let fixture = try CacheSourceFixture()
+        let root = try fixture.directory("projects")
+        for i in 0..<12 { try fixture.directory("projects/\(i)/.git") }
+        XCTAssertEqual(Cleanup.projectPaths(extra: [root], home: fixture.home).count, 12)
+        for limit in [1, 8] {
+            var checks = 0
+            XCTAssertTrue(Cleanup.projectPaths(extra: [root], home: fixture.home) {
+                checks += 1
+                return checks >= limit
+            }.isEmpty)
+            XCTAssertEqual(checks, limit)
+        }
+    }
+
+    func testConfigurationPointsToProjectSearchInCleanupHeader() throws {
         appLanguageOverride = "en"
-        let menu = NSMenu()
-        CleanupWindowController.shared.addMenuItems(to: menu)
-        XCTAssertNotNil(menu.item(withTitle: CleanupText.title.text() + "…"))
-        let title = CleanupWindowText.searchProjects
-        XCTAssertNotNil(menu.item(withTitle: title))
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let guide = try String(contentsOf: repo.appendingPathComponent("docs/configuration.md"))
-        XCTAssertTrue(guide.contains("**" + title + "** in the Cala menu"))
+        XCTAssertTrue(guide.contains("in the " + CleanupText.title.text() + " window."))
+        XCTAssertTrue(guide.contains("**" + CleanupWindowText.searchProjects + "** in that window's header"))
+        XCTAssertTrue(guide.contains("the Disk tray panel opens it with **" + CleanupText.reviewAndFreeSpace.text() + "**"))
     }
 
     func testRunningAppsSnapshotReadsOnMainFromACleanupWorker() {

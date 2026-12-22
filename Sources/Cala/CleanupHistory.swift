@@ -145,6 +145,7 @@ final class CleanupHistory: @unchecked Sendable {
             var info: ItemInfo
             var started: Date
             var conversations: [Conversation]
+            var conversationIndices: [String: Int]
             var processes: [Int32: String] = [:]
             var apps: [String] = []
         }
@@ -173,24 +174,28 @@ final class CleanupHistory: @unchecked Sendable {
 
         func beginItem(_ info: ItemInfo) {
             lock.withLock {
-                pending = Pending(info: info, started: history.clock(), conversations: info.conversations)
+                let indices = Dictionary(info.conversations.enumerated().map { ($0.element.id, $0.offset) },
+                                         uniquingKeysWith: { first, _ in first })
+                pending = Pending(info: info, started: history.clock(), conversations: info.conversations, conversationIndices: indices)
             }
         }
 
         /// The outcome of one conversation of the item in progress.
         func noteConversation(_ conversation: Conversation) {
             lock.withLock {
-                guard var current = pending else { return }
-                if let index = current.conversations.firstIndex(where: { $0.id == conversation.id }) {
+                guard pending != nil else { return }
+                if let index = pending!.conversationIndices[conversation.id] {
+                    let previous = pending!.conversations[index]
                     var merged = conversation
-                    if merged.paths.isEmpty { merged.paths = current.conversations[index].paths }
-                    if merged.lastActivity == nil { merged.lastActivity = current.conversations[index].lastActivity }
-                    if merged.bytes == nil { merged.bytes = current.conversations[index].bytes }
-                    current.conversations[index] = merged
+                    if merged.paths.isEmpty { merged.paths = previous.paths }
+                    if merged.lastActivity == nil { merged.lastActivity = previous.lastActivity }
+                    if merged.bytes == nil { merged.bytes = previous.bytes }
+                    pending!.conversations[index] = merged
                 } else {
-                    current.conversations.append(conversation)
+                    let index = pending!.conversations.count
+                    pending!.conversationIndices[conversation.id] = index
+                    pending!.conversations.append(conversation)
                 }
-                pending = current
             }
         }
 

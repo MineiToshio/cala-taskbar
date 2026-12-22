@@ -17,6 +17,7 @@ final class CleanupTimingTests: XCTestCase {
         let started = ProcessInfo.processInfo.systemUptime
         let context = CleanupModel.context(config: config, serverPaths: [], apps: CleanupModel.runningAppsOnMain(),
                                            ownBundleID: nil, token: token, benchmark: true, progressive: true)
+        XCTAssertNil(context.previewCache)
         func log(_ message: String) {
             print(String(format: "%7.3fs %@", ProcessInfo.processInfo.systemUptime - started, message))
             fflush(stdout)

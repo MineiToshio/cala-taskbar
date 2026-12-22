@@ -2,6 +2,99 @@ import XCTest
 @testable import Cala
 
 final class CleanupRemovalRefreshTests: XCTestCase {
+    func testReviewResultInSafeCannotBeMarkedOrConfirmed() throws {
+        var row = offer("review", bytes: 8192)
+        row.safety = .review
+        let source = Source(id: .xcode, action: { row, _ in
+            .init(rowID: row.id, done: false, problems: ["Changed."])
+        }, recheck: { $0 })
+        let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+        model.filter = .all
+        model.rows = [row]
+        model.setSelected(row.id, true)
+        XCTAssertNotNil(model.requestRemoval())
+        let refreshed = expectation(description: "review result")
+        model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() }, finished: {})
+        wait(for: [refreshed], timeout: 5)
+        XCTAssertEqual(model.selected, [row.id])
+        model.filter = .safe
+        XCTAssertEqual(model.visibleSections.flatMap(\.items).map(\.id), [row.id])
+        XCTAssertTrue(model.selected.isEmpty)
+        XCTAssertFalse(model.canSelect(.offer(row)))
+        model.toggleAllSelection()
+        model.setSelected([row], true)
+        XCTAssertTrue(model.selected.isEmpty)
+        model.selected.insert(row.id)
+        XCTAssertNil(model.requestRemoval())
+        XCTAssertTrue(model.selected.isEmpty)
+        model.filter = .all
+        model.setSelected(row.id, true)
+        XCTAssertNotNil(model.requestRemoval())
+    }
+
+    func testRetryKeepsOnlyShrinkingInventoriesMarked() throws {
+        let fixture = try CacheSourceFixture()
+        let path = try fixture.file("cache/item")
+        let identity = try XCTUnwrap(CleanupFS.Identity.read(path))
+        let larger = offer("larger", bytes: 8192)
+        var smaller = offer("smaller", bytes: 8192)
+        smaller.identities[path] = identity
+        let source = Source(id: .xcode, action: { row, _ in
+            .init(rowID: row.id, done: false, problems: ["Changed."])
+        }, recheck: { rows in
+            rows.map { old in
+                var current = old
+                current.identities[path] = old.id == larger.id ? identity : nil
+                return current
+            }
+        })
+        let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+        model.filter = .all
+        model.rows = [larger, smaller]
+        model.toggleAllSelection()
+        XCTAssertNotNil(model.requestRemoval())
+        let refreshed = expectation(description: "updated inventories")
+        model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() }, finished: {})
+        wait(for: [refreshed], timeout: 5)
+        XCTAssertEqual(model.rows.first?.identities[path], identity)
+        XCTAssertEqual(model.selected, [smaller.id])
+        XCTAssertFalse(model.message.isEmpty)
+        model.restoreChoices()
+        XCTAssertEqual(model.selected, [smaller.id])
+        XCTAssertEqual(model.requestRemoval()?.count, 1)
+    }
+
+    func testRetryWithNewIgnoredFileNeedsNewWorktreeMarkInAll() throws {
+        defer { WTSandbox.cleanupAll() }
+        let sb = try WTSandbox(), path = sb.base + "/copy"
+        try sb.addWorktree(path, branch: "copy")
+        try sb.write(".env.local", "first", in: path)
+        let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 8192)
+        let model = CleanupModel(scanContext: context())
+        model.filter = .all
+        model.worktrees = [row]
+        model.setAction(path, .delete)
+        XCTAssertNotNil(model.requestRemoval())
+        try sb.write("other.local.txt", "second", in: path)
+        let refreshed = expectation(description: "new ignored file")
+        model.performRemoval(freeBytes: { 500 }, runWorktrees: { _ in .init(problems: ["Changed."]) },
+                             rechecked: { refreshed.fulfill() }, finished: {})
+        wait(for: [refreshed], timeout: 20)
+        let current = try XCTUnwrap(model.worktrees.first)
+        XCTAssertTrue(current.node.ignoredPaths.contains(Data("other.local.txt".utf8)))
+        XCTAssertTrue(model.actions.isEmpty)
+        XCTAssertNil(model.requestRemoval())
+        model.setAction(path, .delete)
+        XCTAssertTrue(model.isSelected(.worktree(current)))
+        model.filter = .safe
+        XCTAssertTrue(model.visibleSections.flatMap(\.items).contains { $0.id == path })
+        XCTAssertFalse(model.canSelect(.worktree(current)))
+        XCTAssertTrue(model.actions.isEmpty)
+        model.toggleAllSelection()
+        model.setAction(path, .delete)
+        XCTAssertNil(model.requestRemoval())
+    }
+
     func testRemovalUpdatesVisibleRowsSelectionAndSummaryWithoutGlobalDiscovery() throws {
         let deleted = offer("deleted", bytes: 8192)
         let kept = offer("kept", bytes: 4096)
@@ -33,7 +126,7 @@ final class CleanupRemovalRefreshTests: XCTestCase {
         _ = try XCTUnwrap(model.requestRemoval())
         let refreshed = expectation(description: "scoped refresh")
         var free: [Int64] = [50_000, 49_000]
-        model.performRemoval(freeBytes: { free.removeFirst() }, rechecked: { refreshed.fulfill() })
+        model.performRemoval(freeBytes: { free.removeFirst() }, rechecked: { refreshed.fulfill() }, finished: {})
         wait(for: [refreshed], timeout: 5)
 
         XCTAssertFalse(model.scanning)
@@ -53,6 +146,69 @@ final class CleanupRemovalRefreshTests: XCTestCase {
                                                 retained: .init(bytes: 10_240)))
     }
 
+    func testOnlyInterruptedOpenScanResumesAfterRecheck() throws {
+        for (scanning, close) in [(true, false), (true, true), (false, false)] {
+            let source = Source(id: .xcode, action: { row, _ in
+                .init(rowID: row.id, done: true, freedBytes: 8192)
+            }, recheck: { $0 })
+            let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+            var scans: [CleanupScanReuse.Trigger] = []
+            model.scanOverride = { scans.append($0) }
+            model.beginWindowSession()
+            if scanning { model.scan(.reopen) }
+            let ready = offer("ready", bytes: 8192)
+            var pending = offer("pending", source: .toolCaches, bytes: 4096)
+            pending.isMeasuring = true
+            model.rows = [ready, pending]
+            model.setSelected(ready.id, true)
+            XCTAssertNotNil(model.requestRemoval())
+            let refreshed = expectation(description: "rechecked")
+            model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() }, finished: {})
+            if close { model.closeWindow() }
+            wait(for: [refreshed], timeout: 5)
+            XCTAssertEqual(scans.filter { $0 == .cleanup }.count, scanning && !close ? 1 : 0)
+            XCTAssertEqual(model.scanning, scanning && !close)
+            XCTAssertFalse(model.recheckingRemoval)
+        }
+    }
+
+    func testReopenRefreshesOnlyAnInterruptedRemovalRecheck() throws {
+        for interrupt in [true, false] {
+            let row = offer("retry", bytes: 8192)
+            let source = Source(id: .xcode, action: { row, _ in
+                .init(rowID: row.id, done: false, problems: ["Changed."])
+            }, recheck: { $0 })
+            var recent = CleanupScanReuse()
+            recent.finished()
+            let model = CleanupModel(scanContext: context(), cleanupSources: [source], scanReuse: recent)
+            var scans: [CleanupScanReuse.Trigger] = []
+            model.scanOverride = { scans.append($0) }
+            model.beginWindowSession()
+            model.rows = [row]
+            model.setSelected(row.id, true)
+            XCTAssertNotNil(model.requestRemoval())
+            let closed = expectation(description: "closed")
+            model.performRemoval(freeBytes: { 500 }, rechecked: {
+                if !interrupt {
+                    XCTAssertFalse(model.recheckingRemoval)
+                    model.closeWindow()
+                    closed.fulfill()
+                }
+            }, finished: {
+                XCTAssertTrue(model.recheckingRemoval)
+                if interrupt {
+                    model.closeWindow()
+                    closed.fulfill()
+                }
+            })
+            wait(for: [closed], timeout: 5)
+            model.beginWindowSession()
+            model.scan(.reopen)
+            XCTAssertEqual(scans, interrupt ? [.reopen] : [])
+            model.closeWindow()
+        }
+    }
+
     func testCanceledRemovalClearsOnlyDeletedRowsAndReportsThePendingBytes() throws {
         let deleted = offer("deleted", bytes: 4096)
         let pending = offer("pending", bytes: 8192)
@@ -69,7 +225,7 @@ final class CleanupRemovalRefreshTests: XCTestCase {
         model.selected = [deleted.id, pending.id]
         _ = try XCTUnwrap(model.requestRemoval())
         let refreshed = expectation(description: "scoped refresh after canceling")
-        model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() })
+        model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() }, finished: {})
         wait(for: [refreshed], timeout: 5)
 
         XCTAssertEqual(model.rows.map(\.id), [pending.id])
@@ -143,7 +299,7 @@ final class CleanupRemovalRefreshTests: XCTestCase {
         XCTAssertTrue(model.selected.contains(row.id))
         XCTAssertNil(try XCTUnwrap(model.requestRemoval()).sharedNotice)
         let refreshed = expectation(description: "refresh applies shared reachability")
-        model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() })
+        model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() }, finished: {})
         wait(for: [refreshed], timeout: 5)
         XCTAssertEqual(model.rows.first?.sharedAccess.users, [60_001])
         return (model, row.id)
