@@ -85,7 +85,8 @@ const [url,engine,shots]=process.argv.slice(2);
     assert.equal(await settings.evaluate(el=>document.activeElement===el),true);
     assert.deepEqual(await panel.evaluate(scroll),position,`${width}px Weather scroll stays in place`);
     await page.keyboard.press('Escape');
-    await page.waitForFunction(()=>document.activeElement?.dataset.widget==='weather');
+    // Native focus restoration can precede the dialog's close handler, which cancels the timer.
+    await page.waitForFunction(()=>displays.widgets.flyout.hidden&&document.activeElement?.dataset.widget==='weather');
     await page.clock.fastForward(3_600_000);
     assert.equal(await hour.getAttribute('datetime'),new Date(next).toISOString(),'closed panel forecast stays untouched');
     console.log(`${width}px → actualización con el panel abierto, teclado y desplazamiento verificados`);
