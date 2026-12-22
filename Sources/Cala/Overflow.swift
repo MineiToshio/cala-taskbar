@@ -157,6 +157,14 @@ final class DownloadsModel: ObservableObject {
     @Published var denied = false
     @Published var loaded = false
 
+    static func isPermissionError(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain && error.code == CocoaError.fileReadNoPermission.rawValue { return true }
+        if error.domain == NSPOSIXErrorDomain && [Int(EPERM), Int(EACCES)].contains(error.code) { return true }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError { return isPermissionError(underlying) }
+        return false
+    }
+
     func reload() {
         DispatchQueue.global(qos: .userInitiated).async {
             let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
@@ -175,7 +183,8 @@ final class DownloadsModel: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.denied = true; self.loaded = true
+                    self.files = []; self.total = 0
+                    self.denied = Self.isPermissionError(error); self.loaded = true
                     NotificationCenter.default.post(name: .flyoutRefit, object: nil)
                 }
             }
