@@ -400,10 +400,9 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: newToken))
     }
 
-    func testFailedCleanupReportsAnErrorInTheAppLanguage() throws {
+    func testChangedBunCacheReportsTheReasonInSpanish() throws {
         let path = try directory("bun")
         runner.respond("bun", ["pm", "cache"], [.success(path)])
-        runner.respond("bun", ["pm", "cache", "rm"], [.failure("Cache is locked\nAdditional detail\n")])
         let ctx = context(["bun"])
         let row = try XCTUnwrap(source.discover(ctx).only)
 
@@ -411,7 +410,9 @@ final class ToolCacheSourceTests: XCTestCase {
         let previous = appLanguageOverride
         defer { appLanguageOverride = previous }
         appLanguageOverride = "es"
-        XCTAssertFalse(source.perform(row, ctx).done)
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.problems, ["La caché cambió. Vuelve a buscarla."])
         XCTAssertFalse(runner.calls.contains { $0.command.arguments.contains("rm") })
         XCTAssertTrue(FileManager.default.fileExists(atPath: path + "/new-file"))
     }
