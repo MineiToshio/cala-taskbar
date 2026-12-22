@@ -259,28 +259,47 @@ enum Uninstaller {
         }
     }
 
+    private static func warn(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
+
     private static func run(store: ConfigStore) {
         log("uninstall: start")
         do {
             try UsageService.shared.removeStatusLineNow(config: store.config)
         } catch {
             log("uninstall: Claude statusLine cleanup failed: \(error)")
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = tx("Cala couldn’t remove its Claude Code command", "Cala no pudo retirar su comando de Claude Code")
-            alert.informativeText = tx("Cala is still installed. Check the Claude Code settings file and retry. \(error.localizedDescription)",
-                                       "Cala sigue instalada. Revisa el archivo de ajustes de Claude Code y vuelve a intentarlo. \(error.localizedDescription)")
-            alert.runModal()
+            warn(tx("Cala couldn’t remove its Claude Code command", "Cala no pudo retirar su comando de Claude Code"),
+                 tx("Cala is still installed. Check the Claude Code settings file and retry. \(error.localizedDescription)",
+                    "Cala sigue instalada. Revisa el archivo de ajustes de Claude Code y vuelve a intentarlo. \(error.localizedDescription)"))
             return
         }
-        let fm = FileManager.default
-        // 1. Give back what Cala changed in the system.
+        // 1. Give back what Cala changed in the system. If macOS refuses, stop while Cala can still try again.
         let dockRestored = DockControl.restoreForUninstall(store)
+        guard dockRestored else {
+            log("uninstall: stopped, the Dock was not restored")
+            warn(tx("Cala couldn’t put the Dock back", "Cala no pudo devolver el Dock a como estaba"),
+                 tx("Cala is still installed. Wait a moment and try again.",
+                    "Cala sigue instalada. Espera un momento y vuelve a intentarlo."))
+            return
+        }
         MenuBarControl.setHidden(false, store)
         if !ModuleRegistry.shared.isRunning(.bar) { MenuBarControl.onBarStop(store) }
         MenuBarIcons.restoreForTrayStop(store)
         // 2. Stop starting at login and stop the crash watchdog.
         let loginRemoved = LoginItem.set(false)
+        guard loginRemoved else {
+            log("uninstall: stopped, the login item was not removed")
+            warn(tx("Cala couldn’t stop opening at login", "Cala no pudo dejar de abrirse al iniciar sesión"),
+                 tx("Cala is still installed. Remove Cala in System Settings → General → Login Items and try again.",
+                    "Cala sigue instalada. Quita Cala en Ajustes del Sistema → General → Ítems de inicio y vuelve a intentarlo."))
+            return
+        }
+        let fm = FileManager.default
         LoginItem.removeLegacyAgents()
         Watchdog.cleanExit()
         // The settings file can outlive an incomplete cleanup: keep the user's own choice in it.
