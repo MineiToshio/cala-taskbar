@@ -68,7 +68,10 @@ final class ServersService: ObservableObject {
         let found = await Task.detached(priority: .utility) { ServersScan.servers(roots: roots) }.value
         guard loop != nil || panelOpen else { return }
         learnRoots(found)
-        let alive = Set(found.flatMap(\.members))
+        let previous = Dictionary(uniqueKeysWithValues: (servers ?? []).compactMap { server in
+            server.memberStarts[server.pid].map { (server.pid, $0) }
+        })
+        let alive = Set(found.filter { $0.memberStarts[$0.pid] == previous[$0.pid] }.map(\.pid))
         stopping = stopping.filter(alive.contains)
         stubborn = stubborn.filter(alive.contains)
         if servers != found { servers = found }
@@ -87,29 +90,46 @@ final class ServersService: ObservableObject {
     /// Sends SIGTERM to the server and the runners above it (npm, `node next dev`). If it is still there after
     /// 4 s, the row offers Force Quit.
     func stop(_ server: LocalServer) {
+        let targets = stopTargets(server)
+        guard !targets.isEmpty else { Task { await refresh() }; return }
         stopping.insert(server.pid)
         stubborn.remove(server.pid)
-        ServersScan.signal(ServersLogic.stopTargets(server, table: ServersScan.processTable()), SIGTERM)
+        ServersScan.signal(targets, SIGTERM)
         Task {
             for _ in 0..<8 {
                 try? await Task.sleep(for: .milliseconds(500))
                 await refresh()
-                if !(servers ?? []).contains(where: { $0.pid == server.pid }) { return }
+                if !contains(server) { return }
             }
             stopping.remove(server.pid)
-            if (servers ?? []).contains(where: { $0.pid == server.pid }) { stubborn.insert(server.pid) }
+            stubborn.insert(server.pid)
         }
     }
 
     func forceQuit(_ server: LocalServer) {
+        let targets = stopTargets(server)
+        guard !targets.isEmpty else { Task { await refresh() }; return }
         stubborn.remove(server.pid)
         stopping.insert(server.pid)
-        ServersScan.signal(ServersLogic.stopTargets(server, table: ServersScan.processTable()), SIGKILL)
+        ServersScan.signal(targets, SIGKILL)
         Task {
             try? await Task.sleep(for: .milliseconds(400))
             await refresh()
-            stopping.remove(server.pid)
+            if contains(server) { stopping.remove(server.pid) }
         }
+    }
+
+    private func contains(_ server: LocalServer) -> Bool {
+        servers?.contains {
+            $0.pid == server.pid && $0.memberStarts[$0.pid] == server.memberStarts[server.pid]
+        } == true
+    }
+
+    private func stopTargets(_ server: LocalServer) -> [(pid: Int32, start: ServerStart)] {
+        let table = ServersScan.processTable()
+        let listening = Set((servers ?? []).flatMap(\.members))
+        return ServersLogic.stopTargets(server, table: table, listening: listening, arguments: ServersScan.arguments)
+            .compactMap { pid in table[pid].map { (pid, $0.start) } }
     }
 
     func stopAll() {
@@ -169,15 +189,13 @@ enum ServersScan {
         let me = getuid()
         var processes: [ServerProcess] = []
         for pid in allPIDs() {
-            var bsd = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size, bsd.pbi_uid == me else { continue }
+            guard let bsd = processInfo(pid, uid: me) else { continue }
             let listening = listeners(pid)
             let name = withUnsafeBytes(of: bsd.pbi_comm) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
             guard !listening.isEmpty else {
                 // Parents matter only to fold children together; their path and arguments are not read.
                 processes.append(ServerProcess(pid: pid, parent: Int32(bsd.pbi_ppid), name: name, path: "", arguments: [],
-                                               directory: nil, started: nil, memory: 0, listeners: []))
+                                               directory: nil, started: nil, start: startTime(bsd), memory: 0, listeners: []))
                 continue
             }
             let path = executablePath(pid)
@@ -186,6 +204,7 @@ enum ServersScan {
                 name: path.isEmpty ? name : (path as NSString).lastPathComponent,
                 path: path, arguments: arguments(pid), directory: workingDirectory(pid),
                 started: Date(timeIntervalSince1970: TimeInterval(bsd.pbi_start_tvsec)),
+                start: startTime(bsd),
                 memory: footprint(pid), listeners: listening))
         }
         let fm = FileManager.default
@@ -193,23 +212,35 @@ enum ServersScan {
                                     exists: { fm.fileExists(atPath: $0) })
     }
 
-    /// pid → parent and executable name, for the runners a stop also signals.
-    static func processTable() -> [Int32: (parent: Int32, name: String)] {
-        var table: [Int32: (parent: Int32, name: String)] = [:]
+    /// Current process identities and parents, for the runners a stop also signals.
+    static func processTable() -> [Int32: ServerParent] {
+        var table: [Int32: ServerParent] = [:]
         let me = getuid()
         for pid in allPIDs() {
-            var bsd = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size, bsd.pbi_uid == me else { continue }
+            guard let bsd = processInfo(pid, uid: me) else { continue }
             let name = withUnsafeBytes(of: bsd.pbi_comm) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-            table[pid] = (Int32(bsd.pbi_ppid), name)
+            table[pid] = ServerParent(parent: Int32(bsd.pbi_ppid), name: name, start: startTime(bsd))
         }
         return table
     }
 
-    static func signal(_ pids: [Int32], _ signal: Int32) {
-        let own = getpid()
-        for pid in pids where pid > 1 && pid != own { kill(pid, signal) }
+    static func signal(_ targets: [(pid: Int32, start: ServerStart)], _ signal: Int32) {
+        let own = getpid(), uid = getuid()
+        for (pid, start) in targets where pid > 1 && pid != own {
+            guard let bsd = processInfo(pid, uid: uid), startTime(bsd) == start else { continue }
+            kill(pid, signal)
+        }
+    }
+
+    private static func processInfo(_ pid: pid_t, uid: uid_t) -> proc_bsdinfo? {
+        var bsd = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size, bsd.pbi_uid == uid else { return nil }
+        return bsd
+    }
+
+    private static func startTime(_ bsd: proc_bsdinfo) -> ServerStart {
+        ServerStart(seconds: bsd.pbi_start_tvsec, microseconds: bsd.pbi_start_tvusec)
     }
 
     private static func allPIDs() -> [pid_t] {
@@ -272,7 +303,7 @@ enum ServersScan {
     }
 
     /// argv from KERN_PROCARGS2: argc, the executable path, padding, then the arguments.
-    private static func arguments(_ pid: pid_t) -> [String] {
+    static func arguments(_ pid: pid_t) -> [String] {
         var mib = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }

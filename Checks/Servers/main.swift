@@ -1,5 +1,6 @@
 import Foundation
 
+let start = ServerStart(seconds: 0, microseconds: 1)
 var failures = 0
 func expect<T: Equatable>(_ name: String, _ actual: T, _ expected: T) {
     if actual == expected { print("PASS \(name)") } else { print("FAIL \(name): \(actual) != \(expected)"); failures += 1 }
@@ -8,7 +9,7 @@ func expect<T: Equatable>(_ name: String, _ actual: T, _ expected: T) {
 func proc(_ pid: Int32, parent: Int32 = 1, _ name: String, path: String? = nil, args: [String] = [], dir: String? = nil,
           ports: [Int] = [], exposed: Bool = false, memory: UInt64 = 100 << 20) -> ServerProcess {
     ServerProcess(pid: pid, parent: parent, name: name, path: path ?? "/opt/homebrew/bin/\(name)", arguments: args,
-                  directory: dir, started: Date(timeIntervalSince1970: 0), memory: memory,
+                  directory: dir, started: Date(timeIntervalSince1970: 0), start: start, memory: memory,
                   listeners: ports.map { ServerListener(port: $0, exposed: exposed) })
 }
 
@@ -50,8 +51,8 @@ expect("root is not a project", ServersLogic.project(of: "/", home: home, exists
 // MARK: Build
 let table = [
     proc(10, "zsh", args: ["-zsh"]),
-    proc(11, parent: 10, "npm", args: ["npm", "run", "dev"]),
-    proc(12, parent: 11, "sh", args: ["sh", "-c", "next dev"]),
+    proc(11, parent: 10, "node", args: ["npm run dev"]),
+    proc(12, parent: 11, "bash", args: ["sh", "-c", "next dev"]),
     proc(13, parent: 12, "node", args: ["node", "/x/.bin/next", "dev"], dir: "/Users/Shared/Proyectos/funko", ports: [3000], exposed: true),
     proc(14, parent: 13, "node", args: ["next-server (v15.1.0)"], dir: "/Users/Shared/Proyectos/funko", ports: [53001]),
     proc(20, "postgres", args: ["postgres", "-D", "/Users/me/.local/share/funko-pg"], dir: "/Users/me/.local/share/funko-pg", ports: [5432, 5432]),
@@ -92,7 +93,7 @@ expect("strip data suffixes", ServersLogic.linkedProject(dataFolder: "/d/funko_d
        roots: ["/Users/Shared/Proyectos"], exists: exists)?.name, "funko")
 expect("no project of that name", ServersLogic.linkedProject(dataFolder: "/d/shop-pg", home: home,
        roots: ["/Users/Shared/Proyectos"], exists: exists)?.name, nil)
-let mono = LocalServer(pid: 50, members: [50], kind: .web("Next.js"), ports: [3000], exposed: false, project: "mono",
+let mono = LocalServer(pid: 50, members: [50], memberStarts: [50: start], kind: .web("Next.js"), ports: [3000], exposed: false, project: "mono",
                        projectPath: "/Users/Shared/Proyectos/mono", subpath: "apps/web", directory: nil, command: "next dev",
                        memory: 0, started: nil)
 expect("monorepo app title is its folder", mono.name, "web")
@@ -101,7 +102,7 @@ expect("generic node inside a project counts", servers.first { $0.pid == 33 }?.k
 
 // MARK: Order
 func server(_ pid: Int32, web: Bool, started: TimeInterval, port: Int = 1) -> LocalServer {
-    LocalServer(pid: pid, members: [pid], kind: web ? .web("Vite") : .database("Redis", "redis"), ports: [port],
+    LocalServer(pid: pid, members: [pid], memberStarts: [pid: start], kind: web ? .web("Vite") : .database("Redis", "redis"), ports: [port],
                 exposed: false, project: nil, projectPath: nil, subpath: nil, directory: nil, command: "", memory: 0,
                 started: Date(timeIntervalSince1970: started))
 }
@@ -109,13 +110,38 @@ expect("apps first, newest first", ServersLogic.ordered([server(1, web: false, s
                                                           server(3, web: true, started: 5)]).map(\.pid), [3, 2, 1])
 
 // MARK: Stop targets
-let names = Dictionary(uniqueKeysWithValues: table.map { ($0.pid, (parent: $0.parent, name: $0.name)) })
-expect("stop walks up runners, never the shell", next.map { ServersLogic.stopTargets($0, table: names) }, [14, 13, 12, 11])
-expect("database stops alone", pg.map { ServersLogic.stopTargets($0, table: names) }, [20])
-let vscodeShell = [Int32(40): (parent: Int32(1), name: "zsh"), 41: (parent: 40, name: "sh"), 42: (parent: 41, name: "node")]
-let lone = LocalServer(pid: 42, members: [42], kind: .runtime("Node.js"), ports: [1], exposed: false, project: nil,
+func stopTargets(_ server: LocalServer, _ processes: [ServerProcess],
+                 changed: [Int32: ServerParent] = [:]) -> [Int32] {
+    var parents = Dictionary(uniqueKeysWithValues: processes.map { ($0.pid, ServerParent(parent: $0.parent, name: $0.name, start: $0.start)) })
+    parents.merge(changed) { _, replacement in replacement }
+    let listening = Set(processes.filter { !$0.listeners.isEmpty }.map(\.pid))
+    return ServersLogic.stopTargets(server, table: parents, listening: listening) { pid in
+        processes.first { $0.pid == pid }?.arguments ?? []
+    }
+}
+expect("stop walks up runners, never the shell", next.map { stopTargets($0, table) }, [14, 13, 12, 11])
+expect("database stops alone", pg.map { stopTargets($0, table) }, [20])
+let vscodeShell = [proc(40, "zsh"), proc(41, parent: 40, "bash"), proc(42, parent: 41, "node")]
+let lone = LocalServer(pid: 42, members: [42], memberStarts: [42: start], kind: .runtime("Node.js"), ports: [1], exposed: false, project: nil,
                        projectPath: nil, subpath: nil, directory: nil, command: "", memory: 0, started: nil)
-expect("a shell not run by a runner stays", ServersLogic.stopTargets(lone, table: vscodeShell), [42])
+expect("a shell not run by a runner stays", stopTargets(lone, vscodeShell), [42])
+let shared = [proc(40, "node", args: ["node", "supervisor.js"]), proc(42, parent: 40, "node", ports: [3000]),
+              proc(43, parent: 40, "node", ports: [4000])]
+expect("shared node supervisor stays", stopTargets(lone, shared), [42])
+let pnpm = proc(40, "node", args: ["node", "/tools/pnpm.cjs", "-r", "dev"])
+let children = [proc(41, parent: 40, "bash"), proc(42, parent: 41, "node", ports: [3000]),
+                proc(43, parent: 40, "bash"), proc(44, parent: 43, "node", ports: [4000])]
+expect("recursive pnpm stays", stopTargets(lone, [pnpm] + children), [42, 41])
+expect("esbuild helper does not make runner shared",
+       stopTargets(lone, [pnpm] + children.prefix(2) + [proc(45, parent: 40, "esbuild")]), [42, 41, 40])
+let agent = [proc(38, "node", args: ["node", "agent.js"]), proc(39, parent: 38, "zsh"),
+             proc(40, parent: 39, "node", args: ["node", "/tools/npm-cli.js", "run", "dev"])]
+expect("stopping npm leaves its caller alone", stopTargets(lone, agent + children.prefix(2)), [42, 41, 40])
+let later = ServerStart(seconds: 0, microseconds: 2)
+expect("replaced main is skipped with its new ancestors",
+       next.map { stopTargets($0, table, changed: [13: ServerParent(parent: 11, name: "node", start: later)]) }, [])
+expect("replaced worker is skipped",
+       next.map { stopTargets($0, table, changed: [14: ServerParent(parent: 13, name: "node", start: later)]) }, [13, 12, 11])
 
 // MARK: Text
 expect("memory MB", ServersLogic.memoryText(412 << 20), "412 MB")

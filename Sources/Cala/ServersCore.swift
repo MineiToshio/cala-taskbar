@@ -10,6 +10,21 @@ struct ServerListener: Equatable {
     let exposed: Bool
 }
 
+struct ServerStart: Equatable {
+    let seconds: UInt64
+    let microseconds: UInt64
+
+    func precedesOrMatches(_ other: Self) -> Bool {
+        (seconds, microseconds) <= (other.seconds, other.microseconds)
+    }
+}
+
+struct ServerParent {
+    let parent: Int32
+    let name: String
+    let start: ServerStart
+}
+
 /// A process of this user, as read from libproc. `listeners` is empty for processes that only matter as parents.
 struct ServerProcess: Equatable {
     let pid: Int32
@@ -23,6 +38,7 @@ struct ServerProcess: Equatable {
     /// Working directory.
     let directory: String?
     let started: Date?
+    let start: ServerStart
     /// Physical footprint in bytes.
     let memory: UInt64
     var listeners: [ServerListener]
@@ -55,6 +71,7 @@ struct LocalServer: Identifiable, Equatable {
     let pid: Int32
     /// Every listening process folded into this one (the main pid first).
     let members: [Int32]
+    let memberStarts: [Int32: ServerStart]
     let kind: ServerKind
     /// Sorted, without duplicates. Never empty.
     let ports: [Int]
@@ -108,6 +125,8 @@ enum ServersLogic {
     static let runners: Set<String> = ["npm", "npx", "pnpm", "yarn", "bun", "bunx", "node", "nodemon", "tsx",
                                        "ts-node", "vite", "next", "deno"]
     static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish"]
+    private static let runtimes: Set<String> = ["node", "bun", "deno"]
+    private static let runnerScripts = runners.subtracting(runtimes).union(["npm-cli", "npx-cli", "pnpm-cli"])
 
     // MARK: Kind
 
@@ -298,7 +317,11 @@ enum ServersLogic {
             let commandSource = members.compactMap { candidates[$0]?.0 }
                 .first { kind.known ? self.kind(name: $0.name, arguments: $0.arguments) == kind : true } ?? process
             out.append(LocalServer(
-                pid: main, members: members, kind: kind, ports: ports,
+                pid: main, members: members,
+                memberStarts: Dictionary(uniqueKeysWithValues: members.compactMap { pid in
+                    candidates[pid].map { (pid, $0.0.start) }
+                }),
+                kind: kind, ports: ports,
                 exposed: listeners.contains(where: \.exposed),
                 project: found?.name, projectPath: found?.path, subpath: found?.subpath,
                 directory: found == nil || !kind.web ? directory.flatMap { $0 == "/" ? nil : $0 } : nil,
@@ -347,18 +370,53 @@ enum ServersLogic {
 
     /// The processes to signal to stop `server`, children first: its listening members, then the runners above it
     /// (`node next dev`, the `sh -c` npm uses for scripts, npm itself). The terminal's shell is never included.
-    static func stopTargets(_ server: LocalServer, table: [Int32: (parent: Int32, name: String)]) -> [Int32] {
-        var out = Array(server.members.reversed())
-        var current = table[server.pid]?.parent ?? 0
+    static func stopTargets(_ server: LocalServer, table: [Int32: ServerParent], listening: Set<Int32>,
+                            arguments: (Int32) -> [String]) -> [Int32] {
+        guard let main = table[server.pid], main.start == server.memberStarts[server.pid] else { return [] }
+        var out = server.members.reversed().filter { pid in
+            guard let entry = table[pid] else { return false }
+            return entry.start == server.memberStarts[pid]
+        }
+        let children = Dictionary(grouping: table.keys) { table[$0]?.parent ?? 0 }
+        var runnersByPID: [Int32: Bool] = [:]
+        func isRunner(_ pid: Int32) -> Bool {
+            if let known = runnersByPID[pid] { return known }
+            guard let name = table[pid]?.name.lowercased() else { return false }
+            let result: Bool
+            if runtimes.contains(name) {
+                let args = arguments(pid)
+                let title = args.first?.split(separator: " ", maxSplits: 1) ?? []
+                result = title.count == 2 && title[0] == "npm" && title[1].hasPrefix("run ")
+                    || args.first.map { runnerScripts.contains(clean($0)) } == true
+                    || args.dropFirst().first.map { !$0.hasPrefix("-") && runnerScripts.contains(clean($0)) } == true
+            } else {
+                result = runners.contains(name)
+            }
+            runnersByPID[pid] = result
+            return result
+        }
+        func hasOtherBranch(_ pid: Int32, below child: Int32) -> Bool {
+            var pending = (children[pid] ?? []).filter { $0 != child }
+            var visited: Set<Int32> = [pid]
+            while let other = pending.popLast() {
+                guard visited.insert(other).inserted else { continue }
+                if listening.contains(other) || shells.contains(table[other]?.name.lowercased() ?? "") || isRunner(other) {
+                    return true
+                }
+                pending.append(contentsOf: children[other] ?? [])
+            }
+            return false
+        }
+        var child = server.pid
+        var current = main.parent
         var hops = 0
         while current > 1, hops < 6, let entry = table[current] {
-            let name = entry.name.lowercased()
-            let parentName = table[entry.parent]?.name.lowercased() ?? ""
-            if runners.contains(name) || (shells.contains(name) && runners.contains(parentName)) {
-                out.append(current)
-            } else {
-                break
-            }
+            guard let childStart = table[child]?.start, entry.start.precedesOrMatches(childStart),
+                  isRunner(current) || (shells.contains(entry.name.lowercased())
+                    && table[entry.parent]?.start.precedesOrMatches(entry.start) == true && isRunner(entry.parent)),
+                  !hasOtherBranch(current, below: child) else { break }
+            out.append(current)
+            child = current
             current = entry.parent
             hops += 1
         }
