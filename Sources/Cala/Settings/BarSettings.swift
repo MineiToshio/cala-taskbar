@@ -89,6 +89,22 @@ struct AlignOption: View {
     }
 }
 
+extension Config {
+    func alignment(for key: String, legacyKey: String) -> String {
+        alignments[key] ?? alignments[legacyKey] ?? "left"
+    }
+
+    func alignments(setting alignment: String, for key: String, siblingKeys: [String]) -> [String: String] {
+        var updated = alignments
+        // Keep any inherited alignment before changing the shared fallback key.
+        for sibling in siblingKeys where sibling != key && alignments[sibling] == nil {
+            updated[sibling] = self.alignment(for: sibling, legacyKey: key)
+        }
+        updated[key] = alignment
+        return updated
+    }
+}
+
 struct ScreensPane: View {
     @ObservedObject var store: ConfigStore
     @State private var tick = 0
@@ -96,11 +112,15 @@ struct ScreensPane: View {
     var body: some View {
         let _ = tick
         let screens = NSScreen.screens
+        let keys = ZoneDisplays.keys(for: screens)
         VStack(alignment: .leading, spacing: 20) {
             if screens.isEmpty { Text(tx("No displays connected", "No hay pantallas conectadas")).foregroundStyle(.secondary) }
             ForEach(Array(screens.enumerated()), id: \.offset) { i, sc in
-                let key = sc.key
-                let cur = store.config.alignments[key] ?? "left"
+                let legacyKey = sc.key
+                let key = ZoneDisplays.id(for: sc).flatMap { keys[$0] } ?? legacyKey
+                let cur = store.config.alignment(for: key, legacyKey: legacyKey)
+                let siblings = key == legacyKey ? screens.filter { $0.key == legacyKey }
+                    .compactMap { ZoneDisplays.id(for: $0).flatMap { keys[$0] } } : []
                 Card {
                     HStack(spacing: 12) {
                         Image(systemName: "display").font(.system(size: 18)).foregroundStyle(.secondary).frame(width: 28)
@@ -120,8 +140,12 @@ struct ScreensPane: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(tx("Icon alignment", "Alineación de los iconos")).font(.system(size: 13, weight: .medium))
                         HStack(spacing: 18) {
-                            AlignOption(label: tx("Left", "Izquierda"), center: false, selected: cur == "left") { store.config.alignments[key] = "left" }
-                            AlignOption(label: tx("Center", "Centro"), center: true, selected: cur == "center") { store.config.alignments[key] = "center" }
+                            AlignOption(label: tx("Left", "Izquierda"), center: false, selected: cur == "left") {
+                                store.config.alignments = store.config.alignments(setting: "left", for: key, siblingKeys: siblings)
+                            }
+                            AlignOption(label: tx("Center", "Centro"), center: true, selected: cur == "center") {
+                                store.config.alignments = store.config.alignments(setting: "center", for: key, siblingKeys: siblings)
+                            }
                         }
                     }
                     .padding(16).frame(maxWidth: .infinity, alignment: .leading)

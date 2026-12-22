@@ -40,6 +40,7 @@ final class BarPresentation: ObservableObject {
 
 final class Bar {
     var screen: NSScreen
+    let screenKey: String
     let primary: Bool
     let panel: BarPanel
     let presentation = BarPresentation()
@@ -50,8 +51,9 @@ final class Bar {
     /// Reveal / quick-hide state for the bottom edge (EdgeIntent).
     var edge = EdgeIntent.State()
 
-    init(screen: NSScreen, primary: Bool, model: TaskbarModel, store: ConfigStore) {
+    init(screen: NSScreen, screenKey: String, primary: Bool, model: TaskbarModel, store: ConfigStore) {
         self.screen = screen
+        self.screenKey = screenKey
         self.primary = primary
         panel = BarPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                          backing: .buffered, defer: false)
@@ -62,7 +64,8 @@ final class Bar {
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
-        panel.contentView = NSHostingView(rootView: BarView(model: model, store: store, presentation: presentation, screenKey: screen.key,
+        panel.contentView = NSHostingView(rootView: BarView(model: model, store: store, presentation: presentation,
+                                                            screenKey: screenKey, legacyScreenKey: screen.key,
                                                             onFrames: { [weak self] in self?.frames = $0 }))
     }
 }
@@ -356,7 +359,7 @@ final class BarController {
                     let order = self.store.config.barTrayIDs.filter(self.trayItemAvailable)
                     self.trayDrag = TrayBarDrag(id: p.id, order: order, frames: p.bar.frames)
                 }
-                self.model.dragScreen = p.bar.screen.key; self.model.dragID = p.id
+                self.model.dragScreen = p.bar.screenKey; self.model.dragID = p.id
             }
             guard self.dragging else { return nil }
             let x = m.x - self.grab - p.bar.panel.frame.minX
@@ -416,8 +419,11 @@ final class BarController {
         hoverBar = nil; overlayBar = nil
         closeBars()
         preview.hide(); closeFlyout()
-        bars = NSScreen.screens.enumerated().map { i, sc in
-            Bar(screen: sc, primary: i == 0, model: model, store: store)
+        let screens = NSScreen.screens
+        let keys = ZoneDisplays.keys(for: screens)
+        bars = screens.enumerated().map { i, sc in
+            let key = ZoneDisplays.id(for: sc).flatMap { keys[$0] } ?? sc.key
+            return Bar(screen: sc, screenKey: key, primary: i == 0, model: model, store: store)
         }
         layoutAll(animated: false)
         bars.forEach { $0.panel.orderFrontRegardless() }
