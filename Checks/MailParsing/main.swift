@@ -1451,6 +1451,7 @@ private func checkCredentialMigration() {
 }
 
 await runFastMailChecks()
+await runMailParserChecks()
 
 print("\(passes) PASS, \(failures) FAIL")
 exit(failures == 0 ? 0 : 1)

@@ -213,10 +213,16 @@ enum MailMIME {
 
     static func from(_ header: String) -> (name: String, address: String) {
         let value = header.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let open = value.lastIndex(of: "<"), let close = value[open...].firstIndex(of: ">") else {
-            return (value, value)
+        let open: String.Index, address: String
+        switch senderAddress(value) {
+        case let .bracketed(start, text): (open, address) = (start, text)
+        case let .bare(text): return (text, text)
+        case .unreadable:
+            guard let start = value.lastIndex(of: "<"), let close = value[start...].firstIndex(of: ">") else {
+                return (value, value)
+            }
+            (open, address) = (start, String(value[value.index(after: start)..<close]).trimmingCharacters(in: .whitespaces))
         }
-        let address = String(value[value.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
         var name = String(value[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
         if name.count >= 2, name.hasPrefix("\""), name.hasSuffix("\"") {
             name = String(name.dropFirst().dropLast())
@@ -226,11 +232,50 @@ enum MailMIME {
         return (name.isEmpty ? address : name, address)
     }
 
+    private enum SenderAddress {
+        case bracketed(String.Index, String)   // where its "<" is, and the text up to its ">"
+        case bare(String)
+        case unreadable                        // quotes or comments left open: "Joe :( <joe@example.test>"
+    }
+
+    /// The address of a From value: the last <...> outside quoted text and comments (RFC 5322 3.2.2, 3.2.4), without the
+    /// comments inside it. With none, the whole value, or what is outside when the brackets were in a comment or in quotes.
+    private static func senderAddress(_ value: String) -> SenderAddress {
+        let scalars = value.unicodeScalars
+        var open: String.Index?
+        var closed = false
+        var address = ""
+        var outside = ""
+        var quoted = false
+        var comments = 0
+        var escaped = false
+        for index in scalars.indices {
+            let scalar = scalars[index]
+            let literal = escaped
+            escaped = !literal && scalar == "\\" && (quoted || comments > 0)
+            if comments > 0 {
+                if !literal, scalar == "(" { comments += 1 }
+                if !literal, scalar == ")" { comments -= 1 }
+                continue
+            }
+            if !quoted, scalar == "(" { comments = 1; continue }
+            if !quoted, scalar == "<" { (open, closed, address) = (index, false, ""); continue }
+            if !quoted, scalar == ">", open != nil { closed = true }
+            if scalar == "\"", !literal { quoted.toggle() } else if !quoted { outside.unicodeScalars.append(scalar) }
+            if open != nil, !closed { address.unicodeScalars.append(scalar) }
+        }
+        if let open, closed { return .bracketed(open, address.trimmingCharacters(in: .whitespaces)) }
+        if quoted || comments > 0 { return .unreadable }
+        guard open == nil, value.contains("<"), outside.contains("@") else { return .bare(value) }
+        return .bare(outside.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     static func headers(_ bytes: Data) -> [String: String] {
         let text = decodeCharset(bytes, charset: nil)
             .replacingOccurrences(of: #"\r?\n[ \t]+"#, with: " ", options: .regularExpression)
         var fields: [String: String] = [:]
-        for line in text.split(whereSeparator: \.isNewline) {
+        // Only CR LF (one Character) and LF end a header line; any other line separator is part of the value.
+        for line in text.split(whereSeparator: { $0 == "\r\n" || $0 == "\n" }) {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = line[..<colon].lowercased()
             if fields[name] == nil {

@@ -311,7 +311,7 @@ Not measured: a cold open of a message that was not prefetched (every open in th
 
 ### Checks
 
-`./scripts/check-mail.sh` compiles `MailMIME.swift` (it fails if that file imports anything but Foundation) together with the Mail sources that do not need AppKit views, `AppPaths` and `CalendarText`, plus `Checks/MailParsing/` (`main.swift`, `MailFastChecks.swift`, `MailFeatureChecks.swift`), and runs the result. It prints `PASS`/`FAIL` per check and a total (663 PASS at the time of writing). `scripts/release.sh` runs every `scripts/check-*.sh`. `MAIL_DEBUG=1` prints the last 30 commands of the scripted server when a check fails.
+`./scripts/check-mail.sh` compiles `MailMIME.swift` (it fails if that file imports anything but Foundation) together with the Mail sources that do not need AppKit views, `AppPaths` and `CalendarText`, plus `Checks/MailParsing/` (`main.swift`, `MailFastChecks.swift`, `MailFeatureChecks.swift`, `MailParserChecks.swift`), and runs the result. It prints `PASS`/`FAIL` per check and a total (663 PASS at the time of writing). `scripts/release.sh` runs every `scripts/check-*.sh`. `MAIL_DEBUG=1` prints the last 30 commands of the scripted server when a check fails.
 
 | Group | What it pins |
 |---|---|
@@ -323,6 +323,7 @@ Not measured: a cold open of a message that was not prefetched (every open in th
 | Cache, structure | Body cache (keys, limits, purge, permissions, blank bodies); BODYSTRUCTURE parser, part plan and assembler (alternative, mixed, related, forwarded and malformed shapes; a rebuilt message must read exactly like the whole one) |
 | Dead link | DONE-ack timeout, stall extension, immediate reconnect |
 | Features (`MailFeatureChecks.swift`) | Attachment lists, names and saving, attachment wire and service (chunking, cancel, short chunks), bulk actions, older pager, older pages (races, gap fills, repeated gap searches, 500-row cap) |
+| Odd input (`MailParserChecks.swift`) | Malformed senders, text and structures; very large or repetitive messages under a CPU-time limit (never wall time) |
 
 Review findings that were fixed became ordinary checks (named `I*`, `M*`, `F-*`, `G-*`), so a regression fails the script.
 
