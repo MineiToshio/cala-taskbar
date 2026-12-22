@@ -8,7 +8,6 @@ func expect(_ name: String, _ actual: [String], _ expected: [String]) {
     print("PASS \(name)")
 }
 
-// ConfigStore references the app logger. These checks only decode Config and never open the store.
 func log(_ message: String) { print(message) }
 
 let preMusicConfig = """
@@ -278,3 +277,18 @@ let uOrigin = trayMoreSlotOrigin(["a", "b", "u", "c", "d"], of: "c", columns: 3,
 guard uOrigin == CGPoint(x: 80, y: 30) else { fatalError("FAIL More slot origin after a two-slot item, got \(String(describing: uOrigin))") }
 guard trayMoreSlotOrigin(["a"], of: "z", columns: 3, slot: 40, rowHeight: 30, span: moreSpan) == nil else { fatalError("FAIL More slot origin of a missing item") }
 print("PASS More slot origin follows the grid, two-slot items included")
+
+// A directory makes the read fail even when the fixture runs as root.
+let directory = AppPaths.supportDirectory
+let unreadable = directory.appendingPathComponent("config.json", isDirectory: true)
+let bad = directory.appendingPathComponent("config.json.bad")
+let previousBackup = Data("previous backup".utf8)
+try FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: false)
+try previousBackup.write(to: bad)
+let store = ConfigStore.shared
+guard store.existedAtLaunch, store.configLoadFailed, !store.save(),
+      FileManager.default.fileExists(atPath: unreadable.path),
+      try Data(contentsOf: bad) == previousBackup else {
+    fatalError("FAIL a configuration read error must preserve both files and block saves")
+}
+print("PASS configuration read errors preserve the original and existing backup")
