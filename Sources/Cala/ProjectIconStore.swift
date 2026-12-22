@@ -49,6 +49,7 @@ final class ProjectIconStore: ObservableObject {
     private nonisolated static let maxEntries = 400
     private nonisolated static let maxBytes = 256 * 1024
     private nonisolated static let maxConcurrent = 2
+    private nonisolated static let maxPixels = 4096
     private nonisolated static let imageTypes: Set<String> = [
         "image/png", "image/svg+xml", "image/jpeg", "image/webp", "image/x-icon", "image/vnd.microsoft.icon", "image/gif"
     ]
@@ -348,20 +349,32 @@ final class ProjectIconStore: ObservableObject {
         return .ok(png: normalized.png, traits: normalized.traits)
     }
 
+    /// The longest side of a bitmap file's largest image, read without decoding it (`Int.max` when it can't be
+    /// read); nil when the data is no bitmap.
+    private nonisolated static func bitmapSide(_ data: Data) -> Int? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              let type = CGImageSourceGetType(source) as String?,
+              ["public.png", "public.jpeg", "com.compuserve.gif", "com.microsoft.ico", "org.webmproject.webp"].contains(type)
+        else { return nil }
+        var side = 0
+        for index in 0..<CGImageSourceGetCount(source) {
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, options) as? [String: Any],
+                  let width = properties[kCGImagePropertyPixelWidth as String] as? Int, width > 0,
+                  let height = properties[kCGImagePropertyPixelHeight as String] as? Int, height > 0 else { return .max }
+            side = max(side, width, height)
+        }
+        return side
+    }
+
     nonisolated static func normalize(_ data: Data) -> (png: Data, traits: ProjectIconCore.Traits)? {
         guard !ProjectIconCore.isVercelPlaceholder(data) else { return nil }
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        if let source = CGImageSourceCreateWithData(data as CFData, options),
-           let type = CGImageSourceGetType(source) as String?,
-           ["public.png", "public.jpeg", "com.compuserve.gif", "com.microsoft.ico", "org.webmproject.webp"].contains(type) {
-            for index in 0..<CGImageSourceGetCount(source) {
-                guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, options) as? [String: Any],
-                      let width = properties[kCGImagePropertyPixelWidth as String] as? Int, (1...4096).contains(width),
-                      let height = properties[kCGImagePropertyPixelHeight as String] as? Int, (1...4096).contains(height)
-                else { return nil }
-            }
+        if let side = bitmapSide(data) {
+            guard side <= maxPixels else { return nil }
         } else {
-            guard ProjectIconCore.hasBoundedSVGExpansion(data) else { return nil }
+            guard ProjectIconCore.hasBoundedSVGExpansion(data, bitmapCost: { embedded in
+                bitmapSide(embedded).map { $0 <= maxPixels ? $0 * $0 / (side * side) : .max }
+            }) else { return nil }
         }
         return NSImage(data: data).flatMap(normalize)
     }
@@ -456,10 +469,10 @@ final class ProjectIconStore: ObservableObject {
         let bitmaps = image.representations.compactMap { $0 as? NSBitmapImageRep }
         let largest = bitmaps.max { $0.pixelsWide < $1.pixelsWide }
         let sourcePixels = largest?.pixelsWide ?? side
-        let width = largest.map { Double($0.pixelsWide) } ?? Double(image.size.width)
-        let height = largest.map { Double($0.pixelsHigh) } ?? Double(image.size.height)
+        let width = largest.map { Double($0.pixelsWide) } ?? Double(image.size.width).rounded(.down)
+        let height = largest.map { Double($0.pixelsHigh) } ?? Double(image.size.height).rounded(.down)
         guard width.isFinite, height.isFinite, width > 0, height > 0, width <= 100_000, height <= 100_000,
-              bitmaps.allSatisfy({ $0.pixelsWide <= 4096 && $0.pixelsHigh <= 4096 }),
+              bitmaps.allSatisfy({ $0.pixelsWide <= maxPixels && $0.pixelsHigh <= maxPixels }),
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
                                          samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                          bytesPerRow: side * 4, bitsPerPixel: 32),
