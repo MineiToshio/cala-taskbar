@@ -390,6 +390,31 @@ final class CleanupHistoryTests: XCTestCase {
         XCTAssertEqual(parsed.filter { $0["run"] as? String == run.id }.count, 3)
     }
 
+    func testReverseConversationUpdatesKeepOrderAndMergeFields() throws {
+        let history = history(), count = 2000
+        let run = history.beginRun(info())
+        let entries = (0..<count).map {
+            CleanupHistory.Conversation(id: String($0), source: "claude", paths: ["/p/\($0)"], lastActivity: now, bytes: Int64($0))
+        }
+        run.beginItem(.init(id: "row", title: "Claude", conversations: entries))
+        for i in (0...count).reversed() {
+            run.noteConversation(.init(id: String(i), source: "claude", result: "kept"))
+        }
+        run.noteConversation(.init(id: String(count), source: "claude", result: "deleted"))
+        run.finishItem(result: "partial", freedBytes: 0, reason: nil)
+        run.end(measuredFreedBytes: nil, canceled: false)
+        history.flush()
+        let notes = try records(history.url).flatMap { $0["conversations"] as? [[String: Any]] ?? [] }
+        XCTAssertEqual(notes.compactMap { $0["id"] as? String }, (0...count).map(String.init))
+        XCTAssertEqual(notes.last?["result"] as? String, "deleted")
+        for (i, note) in notes.prefix(count).enumerated() {
+            XCTAssertEqual(note["paths"] as? [String], ["/p/\(i)"])
+            XCTAssertEqual(note["bytes"] as? Int, i)
+            XCTAssertNotNil(note["lastActivity"])
+            XCTAssertEqual(note["result"] as? String, "kept")
+        }
+    }
+
     func testAHugeConversationRowIsSplitIntoBoundedLinesWithoutLosingAny() throws {
         let history = history()
         let run = history.beginRun(info())
