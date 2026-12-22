@@ -983,6 +983,22 @@ final class DownloadFile {
         return dir
     }
 
+    static func removeSuperseded(in base: URL, keeping current: UpdateManifest) {
+        guard let updates = try? descriptor(open(base.appendingPathComponent("local.cala/Updates").path, directoryFlags)),
+              let info = try? status(updates), info.st_uid == geteuid(),
+              let directory = try? volumeURL(info),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let keep = "\(current.version)-\(current.build)"
+        for name in names where name != keep {
+            let parts = name.components(separatedBy: "-")
+            guard parts.count == 2, AppVersion(version: parts[0], build: parts[1]) != nil else { continue }
+            var entry = stat()
+            guard fstatat(updates.fileDescriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+                  entry.st_mode & S_IFMT == S_IFDIR, entry.st_uid == geteuid() else { continue }
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
     init(base: URL, manifest: UpdateManifest, saved: URL?) throws {
         directory = try Self.directory(base, manifest, create: true)
         let path = base.appendingPathComponent("local.cala/Updates/\(manifest.version)-\(manifest.build)")

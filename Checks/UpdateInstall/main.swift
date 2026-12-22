@@ -329,6 +329,23 @@ func suite() throws {
     do { _ = try DownloadFile(base: baseDir, manifest: base, saved: nil); check(false, "symlink cache rejected") }
     catch { check(true, "symlink cache rejected") }
 
+    let retained = try Fixture()
+    let cacheBase = retained.tools.cacheDirectory
+    let current = try DownloadFile(base: cacheBase, manifest: base, saved: retained.image)
+    let updates = retained.image.deletingLastPathComponent().deletingLastPathComponent()
+    let oldCache = updates.appendingPathComponent("1.0.0-1")
+    let emptyCache = updates.appendingPathComponent("1.0.1-2")
+    let link = updates.appendingPathComponent("1.0.2-3")
+    try mkdir(oldCache)
+    try mkdir(emptyCache)
+    try imageBytes.write(to: oldCache.appendingPathComponent("old.dmg"))
+    try fm.createSymbolicLink(at: link, withDestinationURL: retained.dir)
+    DownloadFile.removeSuperseded(in: cacheBase, keeping: base)
+    let reused = try DownloadFile(base: cacheBase, manifest: base, saved: retained.image)
+    check(current.cached && reused.cached && reused.savedURL == current.savedURL, "current retry image survives cache cleanup")
+    check(!fm.fileExists(atPath: oldCache.path) && !fm.fileExists(atPath: emptyCache.path), "superseded cache folders removed")
+    check(fm.fileExists(atPath: link.path) && fm.fileExists(atPath: retained.target.path), "cache cleanup ignores symlinks")
+
     let live = try Fixture()
     let support = live.tools.supportDirectory()
     let backup = live.dir.appendingPathComponent(".cala-update.fixture/previous/Cala.app")

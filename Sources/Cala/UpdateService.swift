@@ -539,8 +539,9 @@ final class UpdateService: ObservableObject {
                 return
             }
             do {
-                let file = try DownloadFile(base: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0],
-                                            manifest: manifest, saved: cached)
+                let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                let file = try DownloadFile(base: cache, manifest: manifest, saved: cached)
+                DownloadFile.removeSuperseded(in: cache, keeping: manifest)
                 DispatchQueue.main.async {
                     guard self.store != nil, self.activity == .preparing else { if !file.cached { file.discard() }; return }
                     if file.cached { self.installDownloaded(file, manifest: manifest, site: site, userStarted: userStarted) }
