@@ -279,8 +279,8 @@ final class CleanupPresentationTests: XCTestCase {
     func testRenderDirectionASnapshots() throws {
         try inSpanish {
             let (model, confirmation) = try fixture()
-            let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            let output = root.appendingPathComponent(".build-a/ux-snap")
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent("ux-snap-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: output) }
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             var frames: [String: CGRect] = [:]
             let content = CleanupView(model: model,
@@ -296,11 +296,12 @@ final class CleanupPresentationTests: XCTestCase {
                 row.sharedAccess = .init()
                 return row
             }
+            var privateWorktrees: CGRect?
             let privateHost = makeHost(CleanupView(model: privateModel,
                 disk: .init(total: 994_000_000_000, available: 182_000_000_000, purgeable: 0),
-                recordFrame: { if $0 == "worktrees" { frames[$0] = $1 } }))
+                recordFrame: { if $0 == "worktrees" { privateWorktrees = $1 } }))
             settleLayout(privateHost)
-            XCTAssertEqual(try XCTUnwrap(frames["worktrees"]).minY, worktreesTop, accuracy: 1)
+            XCTAssertEqual(try XCTUnwrap(privateWorktrees).minY, worktreesTop, accuracy: 1)
             let node = try XCTUnwrap(model.visibleSections.flatMap(descendants).first { $0.title == "feat/payments" })
             let popoverBackground = Color(nsColor: .windowBackgroundColor)
             try render(content.overlay(alignment: .topLeading) {
@@ -389,8 +390,8 @@ final class CleanupPresentationTests: XCTestCase {
                 XCTAssertLessThanOrEqual(heading.maxY, tile.minY)
             }
 
-            let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            let output = root.appendingPathComponent(".build-a/ux-snap")
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent("ux-snap-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: output) }
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             try saveSnapshot(host, to: output.appendingPathComponent("seguros-streamed.png"))
         }
