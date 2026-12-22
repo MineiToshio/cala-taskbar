@@ -72,24 +72,49 @@ final class WifiInfo {
     let loc = CLLocationManager()
     private let scanQueue = DispatchQueue(label: "local.cala.wifi.scan", qos: .utility)
     private var scanning = false
-    private var scanRevision = 0
+    private var panelOpen = false
+    private var scanCancellation = ModuleCancellation()
+    private var pendingScan: Bool?
+    private var retryTask: Task<Void, Never>?
     private var runID: UUID?
 
     func start() {
         guard runID == nil else { return }
         runID = UUID()
-        scan()
     }
 
     func stop() {
         runID = nil
-        clearResults()
-    }
-
-    func clearResults() {
-        scanRevision += 1
+        closePanel()
         nearby.removeAll()
         objects.removeAll()
+    }
+
+    func openPanel() {
+        guard runID != nil, !panelOpen else { return }
+        panelOpen = true
+        scan(retryIfEmpty: false)
+    }
+
+    func closePanel() {
+        panelOpen = false
+        cancelScans()
+    }
+
+    func powerChanged(_ on: Bool) {
+        guard panelOpen else { return }
+        cancelScans()
+        nearby.removeAll()
+        objects.removeAll()
+        if on { scan(retryIfEmpty: true) }
+    }
+
+    private func cancelScans() {
+        scanCancellation.cancel()
+        scanCancellation = ModuleCancellation()
+        pendingScan = nil
+        retryTask?.cancel()
+        retryTask = nil
     }
 
     func requestLocation() {
@@ -100,22 +125,42 @@ final class WifiInfo {
         let profiles = CWWiFiClient.shared().interface()?.configuration()?.networkProfiles.array as? [CWNetworkProfile] ?? []
         return profiles.compactMap(\.ssid)
     }
-    func scan() {
-        guard let runID, !scanning, let i = CWWiFiClient.shared().interface(), i.powerOn() else { return }
-        let revision = scanRevision
+    private func scan(retryIfEmpty: Bool) {
+        guard panelOpen, runID != nil else { return }
+        guard !scanning else { pendingScan = retryIfEmpty; return }
+        let cancellation = scanCancellation
         scanning = true
         scanQueue.async {
-            let nets = (try? i.scanForNetworks(withSSID: nil)) ?? []
             var seen = Set<String>(); var out: [(String, Int, Bool)] = []; var objs: [String: CWNetwork] = [:]
-            for n in nets.sorted(by: { $0.rssiValue > $1.rssiValue }) {
-                guard let s = n.ssid, !s.isEmpty, seen.insert(s).inserted else { continue }
-                out.append((s, n.rssiValue, !n.supportsSecurity(.none))); objs[s] = n
+            if !cancellation.isCancelled, let i = CWWiFiClient.shared().interface(),
+               i.powerOn(), !cancellation.isCancelled {
+                let nets = (try? i.scanForNetworks(withSSID: nil)) ?? []
+                for n in nets.sorted(by: { $0.rssiValue > $1.rssiValue }) {
+                    guard let s = n.ssid, !s.isEmpty, seen.insert(s).inserted else { continue }
+                    out.append((s, n.rssiValue, !n.supportsSecurity(.none))); objs[s] = n
+                }
             }
             DispatchQueue.main.async {
                 self.scanning = false
-                guard self.runID == runID, self.scanRevision == revision else { self.scan(); return }
-                self.nearby = out; self.objects = objs
+                if !cancellation.isCancelled {
+                    self.nearby = out; self.objects = objs
+                    if retryIfEmpty, out.isEmpty { self.scheduleRetry() }
+                }
+                if let pending = self.pendingScan {
+                    self.pendingScan = nil
+                    self.scan(retryIfEmpty: pending)
+                }
             }
+        }
+    }
+
+    private func scheduleRetry() {
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self else { return }
+            self.retryTask = nil
+            guard self.nearby.isEmpty, PermissionCenter.shared.granted(.location) else { return }
+            self.scan(retryIfEmpty: false)
         }
     }
     func connect(_ ssid: String) {

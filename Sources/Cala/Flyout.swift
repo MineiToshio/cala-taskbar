@@ -203,7 +203,6 @@ struct FlyoutView: View {
 struct WifiPane: View {
     @ObservedObject var model: TaskbarModel
     @State private var rev = 0
-    @State private var retryScan = false
     var body: some View {
         let w = WifiInfo.shared
         let cur = w.current
@@ -237,18 +236,7 @@ struct WifiPane: View {
             Divider().padding(.vertical, 2)
             LinkRow(title: tx("Wi-Fi Settings…", "Ajustes de Wi-Fi…"), pane: "com.apple.wifi-settings-extension")
         }
-        .onAppear { w.scan() }
-        .onChange(of: model.wifiOn) { _, on in
-            retryScan = on
-            if on { w.scan() } else { w.clearResults() }
-        }
-        .task(id: retryScan) {
-            guard retryScan else { return }
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled, model.wifiOn, w.nearby.isEmpty,
-                  PermissionCenter.shared.granted(.location) else { return }
-            w.scan()
-        }
+        .onChange(of: model.wifiOn) { _, on in w.powerChanged(on) }
         .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in rev += 1 }
     }
 }
@@ -488,7 +476,14 @@ final class FlyoutController {
         observers.append(NotificationCenter.default.addObserver(forName: MenuTracking.willRunAction, object: panel, queue: .main) { [weak self] _ in
             self?.fitAfterInteraction()
         })
-        kindObserver = fm.$kind.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
+        kindObserver = fm.$kind.dropFirst().handleEvents(receiveOutput: { [weak self] kind in
+            guard let self else { return }
+            if kind == trayWifi, self.isVisible, SessionActivity.shared.isOnConsole {
+                WifiInfo.shared.openPanel()
+            } else if self.fm.kind == trayWifi, kind != trayWifi {
+                WifiInfo.shared.closePanel()
+            }
+        }).receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.queueRefit()
         }
     }
@@ -514,11 +509,11 @@ final class FlyoutController {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        hide()
         kindObserver?.cancel()
         kindObserver = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
-        hide()
         panel.close()
         panel.contentView = nil
         host = nil
@@ -639,10 +634,15 @@ final class FlyoutController {
         preparePresentation(kind: kind, barTop: barTop, centerX: centerX, screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
         shownAt = ProcessInfo.processInfo.systemUptime
         panel.makeKeyAndOrderFront(nil)
+        if kind == trayWifi { WifiInfo.shared.openPanel() }
         panel.refreshPopupShadow()
         if sessionObserver == nil {
             sessionObserver = SessionActivity.shared.observe { [weak self] active in
                 guard let self else { return }
+                if self.kind == trayWifi {
+                    if active, self.isVisible { WifiInfo.shared.openPanel() }
+                    else { WifiInfo.shared.closePanel() }
+                }
                 if active { self.installMonitors() }
                 else if FlyoutPointer.grabbing { self.hide() } // Cancels the grid's SwiftUI drag, including its local state.
                 else { self.removeMonitors() }
