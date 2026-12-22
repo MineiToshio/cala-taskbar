@@ -126,39 +126,48 @@ enum DockerSocketError: Error {
 enum DockerSocket {
     static func request(_ endpoint: DockerEndpoint, _ path: String, method: String = "GET",
                         timeout: Int = 15, io: DockerIO = DockerIO()) throws -> DockerHTTPResponse {
-        try connection(endpoint, path, method: method, timeout: timeout, io: io) { fd in
-            var response = Data()
-            while let data = try read(fd, io: io) { response.append(data) }
-            let parsed = try DockerHTTPResponse.parse(response)
-            guard (200...299).contains(parsed.head.status) else { throw DockerHTTPError.status(parsed.head.status) }
-            return parsed
+        let deadline = ProcessInfo.processInfo.systemUptime + TimeInterval(timeout)
+        return try connection(endpoint, path, method: method, timeout: timeout, io: io) { fd in
+            try readResponse(fd, io: io, deadline: deadline)
         }
+    }
+
+    static func readResponse(_ fd: Int32, io: DockerIO, deadline: TimeInterval) throws -> DockerHTTPResponse {
+        var response = Data()
+        while let data = try read(fd, io: io, deadline: deadline) { response.append(data) }
+        let parsed = try DockerHTTPResponse.parse(response)
+        guard (200...299).contains(parsed.head.status) else { throw DockerHTTPError.status(parsed.head.status) }
+        return parsed
     }
 
     static func events(_ endpoint: DockerEndpoint, io: DockerIO,
                        onReady: () -> Void, onEvent: (DockerEvent) -> Void) throws {
         let filter = dockerURLComponent(#"{"type":["container"]}"#)
         try connection(endpoint, "/events?filters=" + filter, io: io) { fd in
-            var header = Data()
-            while let bytes = try read(fd, io: io) {
-                header.append(bytes)
-                let response: (head: DockerHTTPHead, remainder: Data)
-                do { response = try DockerHTTPHead.parse(header) }
-                catch DockerHTTPError.incomplete { continue }
-                guard response.head.status == 200 else { throw DockerHTTPError.status(response.head.status) }
-                // A peer that already closed can reject this change. Still deliver the buffered events.
-                var wait = timeval()
-                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait)))
-                onReady()
-                var stream = DockerEventStream(chunked: response.head.isChunked)
-                for event in try stream.append(response.remainder) { onEvent(event) }
-                while !stream.finished, let bytes = try read(fd, io: io, allowIdle: true) {
-                    for event in try stream.append(bytes) { onEvent(event) }
-                }
-                return
-            }
-            throw DockerHTTPError.incomplete
+            try readEvents(fd, io: io, onReady: onReady, onEvent: onEvent)
         }
+    }
+
+    static func readEvents(_ fd: Int32, io: DockerIO, onReady: () -> Void, onEvent: (DockerEvent) -> Void) throws {
+        var header = Data()
+        while let bytes = try read(fd, io: io) {
+            header.append(bytes)
+            let response: (head: DockerHTTPHead, remainder: Data)
+            do { response = try DockerHTTPHead.parse(header) }
+            catch DockerHTTPError.incomplete { continue }
+            guard response.head.status == 200 else { throw DockerHTTPError.status(response.head.status) }
+            // A peer that already closed can reject this change. Still deliver the buffered events.
+            var wait = timeval()
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait)))
+            onReady()
+            var stream = DockerEventStream(chunked: response.head.isChunked)
+            for event in try stream.append(response.remainder) { onEvent(event) }
+            while !stream.finished, let bytes = try read(fd, io: io, allowIdle: true) {
+                for event in try stream.append(bytes) { onEvent(event) }
+            }
+            return
+        }
+        throw DockerHTTPError.incomplete
     }
 
     private static func connection<Value>(_ endpoint: DockerEndpoint, _ path: String, method: String = "GET",
@@ -208,9 +217,18 @@ enum DockerSocket {
         return try use(fd)
     }
 
-    private static func read(_ fd: Int32, io: DockerIO, allowIdle: Bool = false) throws -> Data? {
+    private static func read(_ fd: Int32, io: DockerIO, allowIdle: Bool = false, deadline: TimeInterval? = nil) throws -> Data? {
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         while !io.isCancelled {
+            if let deadline {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { throw DockerSocketError.posix(EAGAIN) }
+                let seconds = Int(remaining)
+                let microseconds = max(1, Int32((remaining - Double(seconds)) * 1_000_000))
+                var wait = timeval(tv_sec: seconds, tv_usec: microseconds)
+                guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait))) == 0
+                else { throw DockerSocketError.posix(errno) }
+            }
             let count = Darwin.read(fd, &buffer, buffer.count)
             if count > 0 { return Data(buffer.prefix(count)) }
             if count == 0 { return nil }
@@ -333,6 +351,8 @@ final class DockerService: ObservableObject {
 
     private let detection = DispatchQueue(label: "Cala.docker.discovery", qos: .utility)
     private let requests = DispatchQueue(label: "Cala.docker.http", qos: .utility)
+    private let diskRequests = DispatchQueue(label: "Cala.docker.usage", qos: .utility)
+    private let mutations = DispatchQueue(label: "Cala.docker.actions", qos: .utility)
     private let events = DispatchQueue(label: "Cala.docker.events", qos: .utility)
     private let commands = DispatchQueue(label: "Cala.docker.commands", qos: .utility)
     private var lifetime: DockerIO?
@@ -746,9 +766,10 @@ final class DockerService: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func decode<T: Decodable>(_: T.Type, _ path: String, at endpoint: DockerEndpoint, io: DockerIO) async throws -> T {
+    private func decode<T: Decodable>(_: T.Type, _ path: String, at endpoint: DockerEndpoint, io: DockerIO,
+                                      queue: DispatchQueue? = nil) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            requests.async {
+            (queue ?? requests).async {
                 continuation.resume(with: Result {
                     let response = try DockerSocket.request(endpoint, path, io: io)
                     return try JSONDecoder().decode(T.self, from: response.body)
@@ -869,7 +890,7 @@ final class DockerService: ObservableObject {
     private func loadUsage() {
         guard let io = panelIO, let endpoint, let token = usageLoad.begin() else { return }
         Task {
-            let result = try? await decode(DockerDiskUsage.self, "/system/df?verbose=true", at: endpoint, io: io)
+            let result = try? await decode(DockerDiskUsage.self, "/system/df?verbose=true", at: endpoint, io: io, queue: diskRequests)
             guard panelIO === io else { return }
             guard usageLoad.accepts(token) else { return }
             usage = result
@@ -986,7 +1007,7 @@ final class DockerService: ObservableObject {
                         io: DockerIO, volume: DockerVolume? = nil) async -> Error? {
         let app = preferredApp
         return await withCheckedContinuation { continuation in
-            requests.async {
+            mutations.async {
                 do {
                     guard !io.isCancelled else { throw CancellationError() }
                     // The context may also have been changed by a terminal outside Cala.

@@ -566,7 +566,8 @@ func runChecks() throws {
 }
 
 #if DOCKER_CHECK
-func testStream(on endpoint: DockerEndpoint, response: String, beforeRead: (String) -> Void) throws -> [String] {
+func withTestSocket<T>(on endpoint: DockerEndpoint, response: [String], interval: TimeInterval = 0,
+                       request: (Int32?) throws -> T) throws -> T {
     var address = sockaddr_un()
     let path = Array(endpoint.resolvedPath.utf8)
     let length = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)! + path.count + 1
@@ -576,38 +577,68 @@ func testStream(on endpoint: DockerEndpoint, response: String, beforeRead: (Stri
 
     let listener = socket(AF_UNIX, SOCK_STREAM, 0)
     guard listener >= 0 else { throw DockerSocketError.posix(errno) }
-    defer { close(listener); unlink(endpoint.resolvedPath) }
+    defer { close(listener) }
     let bound = withUnsafePointer(to: &address) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(length)) }
     }
-    guard bound == 0 else { throw NSError(domain: "test socket bind", code: Int(errno)) }
+    if bound != 0 {
+        let error = errno
+        // Sandboxed checks can use an anonymous pair when they cannot bind a named socket.
+        guard error == EPERM || error == EACCES else { throw NSError(domain: "test socket bind", code: Int(error)) }
+        var pair = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw DockerSocketError.posix(errno) }
+        let client = pair[0], peer = pair[1]
+        defer { close(client) }
+        DispatchQueue.global().async { sendTestResponse(response, interval: interval, to: peer, readRequest: false) }
+        return try request(client)
+    }
+    defer { unlink(endpoint.resolvedPath) }
     guard listen(listener, 1) == 0 else { throw NSError(domain: "test socket listen", code: Int(errno)) }
     DispatchQueue.global().async {
         let fd = accept(listener, nil, nil)
         guard fd >= 0 else { return }
-        defer { close(fd) }
+        sendTestResponse(response, interval: interval, to: fd, readRequest: true)
+    }
+    return try request(nil)
+}
+
+func sendTestResponse(_ response: [String], interval: TimeInterval, to fd: Int32, readRequest: Bool) {
+    defer { close(fd) }
+    var noSignal: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+    if readRequest {
         var wait = timeval(tv_sec: 2, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait)))
         var request = [UInt8](repeating: 0, count: 4096)
         guard read(fd, &request, request.count) > 0 else { return }
-        _ = Data(response.utf8).withUnsafeBytes { bytes in
+    }
+    for (index, fragment) in response.enumerated() {
+        if index > 0, interval > 0 { Thread.sleep(forTimeInterval: interval) }
+        let written = Data(fragment.utf8).withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return 0 }
             return write(fd, base, bytes.count)
         }
+        if written != fragment.utf8.count { return }
     }
-    var order: [String] = []
-    try DockerSocket.events(endpoint, io: DockerIO(), onReady: {
-        order.append("headers")
-        beforeRead("headers")
-    }, onEvent: {
-        order.append($0.Action ?? "")
-    })
-    return order
+}
+
+func testStream(on endpoint: DockerEndpoint, response: String, beforeRead: @escaping (String) -> Void) throws -> [String] {
+    try withTestSocket(on: endpoint, response: [response]) { fd in
+        var order: [String] = []
+        let ready = {
+            order.append("headers")
+            beforeRead("headers")
+        }
+        let event: (DockerEvent) -> Void = { order.append($0.Action ?? "") }
+        if let fd { try DockerSocket.readEvents(fd, io: DockerIO(), onReady: ready, onEvent: event) }
+        else { try DockerSocket.events(endpoint, io: DockerIO(), onReady: ready, onEvent: event) }
+        return order
+    }
 }
 
 func runTransportChecks() throws {
     let fm = FileManager.default
-    let root = URL(fileURLWithPath: "/private/tmp/cala-docker-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
+    let root = fm.temporaryDirectory.appendingPathComponent("cala-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
 
@@ -626,6 +657,21 @@ func runTransportChecks() throws {
                            beforeRead: { _ in fatalError("failed subscription must not report readiness") })
         try expect("non-200 event stream rejected", false)
     } catch DockerHTTPError.status(404) { try expect("non-200 event stream rejected", true) }
+
+    let fragmented = ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", "a", "b", "c", "d"]
+    do {
+        _ = try withTestSocket(on: endpoint, response: fragmented, interval: 0.35) { fd in
+            if let fd {
+                var wait = timeval(tv_sec: 1, tv_usec: 0)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait)))
+                return try DockerSocket.readResponse(fd, io: DockerIO(), deadline: ProcessInfo.processInfo.systemUptime + 1)
+            }
+            return try DockerSocket.request(endpoint, "/slow", timeout: 1)
+        }
+        try expect("slow fragments hit the total request deadline", false)
+    } catch DockerSocketError.posix(EAGAIN) {
+        try expect("slow fragments hit the total request deadline", true)
+    }
 
     try fm.removeItem(atPath: alias)
     try fm.createSymbolicLink(atPath: alias, withDestinationPath: "replacement.sock")
