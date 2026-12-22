@@ -49,6 +49,13 @@ final class TasksService: ObservableObject {
     private var generation = 0
     private var edits: [String: [String: UUID]] = [:]
 
+    private var listVersion = 0
+    private var listRevisions: [String: TaskListRevision] = [:]
+    private var pendingReads: [String: (id: UUID, task: Task<Bool, Never>)] = [:]
+    private var completedReads: [String: Task<Void, Never>] = [:]
+    private var subtaskInserts: [String: [String: (id: String, task: Task<Void, Never>)]] = [:]
+    private var insertSequence: UInt64 = 0
+
     static let backgroundInterval: TimeInterval = 10 * 60
     static let panelRefreshAfter: TimeInterval = 30
 
@@ -105,8 +112,8 @@ final class TasksService: ObservableObject {
         timer?.invalidate(); timer = nil
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
-        refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false
-        completed = [:]
+        cancelReads()
+        clearCompleted()
     }
 
     /// The panel opened: fresh data unless the last sync was moments ago.
@@ -115,8 +122,21 @@ final class TasksService: ObservableObject {
     }
 
     func panelClosed() {
-        completed = [:]
+        clearCompleted()
         notice = nil
+    }
+
+    private func cancelReads() {
+        refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false
+        for read in pendingReads.values { read.task.cancel() }
+        pendingReads = [:]
+        loadingLists = []
+    }
+
+    private func clearCompleted() {
+        for read in completedReads.values { read.cancel() }
+        completedReads = [:]
+        completed = [:]
     }
 
     // MARK: Sign-in
@@ -152,7 +172,10 @@ final class TasksService: ObservableObject {
                 generation += 1
                 edits = [:]
                 tokenTask = nil
-                refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false
+                cancelReads()
+                clearCompleted()
+                listRevisions = [:]
+                subtaskInserts = [:]
                 refreshToken = newRefresh
                 accessToken = (access, Date().addingTimeInterval((tokens.expires_in ?? 3600) - 60))
                 email = address
@@ -181,7 +204,10 @@ final class TasksService: ObservableObject {
         let account = email, token = refreshToken
         generation += 1
         edits = [:]
-        refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false
+        cancelReads()
+        clearCompleted()
+        listRevisions = [:]
+        subtaskInserts = [:]
         tokenTask?.cancel(); tokenTask = nil
         email = nil; refreshToken = nil; accessToken = nil
         lists = []; shownListIDs = []; selectedListID = nil; pending = [:]; completed = [:]
@@ -208,9 +234,12 @@ final class TasksService: ObservableObject {
             shownListIDs.append(listID)
             if selectedListID == nil { selectedListID = listID }
             saveState()
-            Task { await loadPending(listIDs: [listID]) }
+            _ = pendingRead(listID)
         } else {
             shownListIDs.removeAll { $0 == listID }
+            pendingReads.removeValue(forKey: listID)?.task.cancel()
+            loadingLists.remove(listID)
+            completedReads.removeValue(forKey: listID)?.cancel()
             pending[listID] = nil; completed[listID] = nil
             if selectedListID == listID { selectedListID = shownListIDs.first }
             saveState()
@@ -232,6 +261,7 @@ final class TasksService: ObservableObject {
             do {
                 let list: GTaskList = try await call(TasksAPI.createList(title: title))
                 guard gen == generation else { return }
+                listVersion += 1
                 lists.append(list)
                 setShown(list.id, true)
                 selectedListID = list.id
@@ -254,16 +284,25 @@ final class TasksService: ObservableObject {
         syncing = true
         refreshTask = Task {
             // Only this run clears the handle: a run cancelled by stop() must not clear the next one's.
-            defer { if refreshID == id { refreshID = nil; refreshTask = nil; syncing = false } }
+            var reload = false
+            defer {
+                if refreshID == id {
+                    refreshID = nil; refreshTask = nil; syncing = false
+                    if reload { refresh(force: true) }
+                }
+            }
             do {
+                let version = listVersion
                 var all: [GTaskList] = []
                 var token: String?
                 repeat {
+                    try Task.checkCancellation()
                     let page: GPage<GTaskList> = try await call(TasksAPI.lists(pageToken: token))
                     all += page.items ?? []
                     token = page.nextPageToken
                 } while token != nil && all.count < 1000
-                guard gen == generation else { return }
+                guard gen == generation, !Task.isCancelled else { return }
+                guard version == listVersion else { reload = true; return }
                 lists = all
                 let known = Set(all.map(\.id))
                 if shownListIDs.contains(where: { !known.contains($0) }) {
@@ -271,7 +310,11 @@ final class TasksService: ObservableObject {
                     saveState()
                 }
                 for listID in pending.keys where !known.contains(listID) { pending[listID] = nil }
-                let loaded = await loadPending(listIDs: shownListIDs)
+                let jobs = shownListIDs.map { pendingRead($0) }
+                var loaded = true
+                for job in jobs {
+                    if await job?.value != true { loaded = false }
+                }
                 guard gen == generation, !Task.isCancelled else { return }
                 // A list that failed to load keeps the warning and is retried on the next panel open.
                 if loaded { lastSync = Date(); syncProblem = nil }
@@ -282,64 +325,99 @@ final class TasksService: ObservableObject {
         }
     }
 
-    /// Loads the pending tasks of `listIDs`. false when any list failed (the failure is reported).
     @discardableResult
-    private func loadPending(listIDs: [String]) async -> Bool {
-        let gen = generation
-        var failure: Error?
-        // One plain task per list, started together and awaited in order (a task group here never yielded its
-        // results on the main actor).
-        for id in listIDs { loadingLists.insert(id) }
-        let jobs = listIDs.map { id in (id, Task { try await self.allTasks(list: id, completedSince: nil) }) }
-        for (id, job) in jobs {
-            let result = await job.result
-            guard gen == generation else { continue }
-            loadingLists.remove(id)
-            switch result {
-            case .success(let tasks):
-                guard shownListIDs.contains(id) else { break }
-                // Tasks added here and still on their way to Google stay on top.
-                let inFlight = (pending[id] ?? []).filter { $0.id.hasPrefix("local-") }
-                pending[id] = inFlight + tasks
-            case .failure(let error):
-                failure = error
+    private func pendingRead(_ listID: String) -> Task<Bool, Never>? {
+        guard running, phase == .connected, shownListIDs.contains(listID) else { return nil }
+        let revision = listRevisions[listID] ?? TaskListRevision()
+        if revision.writes > 0 {
+            listRevisions[listID]?.reloadNeeded = true
+            lastSync = nil
+            return nil
+        }
+        if let read = pendingReads[listID] { return read.task }
+        let id = UUID()
+        loadingLists.insert(listID)
+        let task = Task {
+            defer {
+                if pendingReads[listID]?.id == id {
+                    pendingReads[listID] = nil
+                    loadingLists.remove(listID)
+                    reloadPendingIfNeeded(listID)
+                }
+            }
+            do {
+                let read = try await allTasks(list: listID, completedSince: nil)
+                guard !Task.isCancelled, pendingReads[listID]?.id == id else { return false }
+                guard (listRevisions[listID] ?? TaskListRevision()).canApply(revision.version) else { return false }
+                pending[listID] = TasksLogic.mergeRead(read.rows, with: pending[listID] ?? [], complete: read.complete)
+                if !read.complete { lastSync = nil }
+                return read.complete
+            } catch {
+                guard !Task.isCancelled, pendingReads[listID]?.id == id else { return false }
+                if (listRevisions[listID] ?? TaskListRevision()).canApply(revision.version) { report(error, nil) }
+                return false
             }
         }
-        guard gen == generation else { return false }
-        if let failure, !Task.isCancelled { report(failure, nil) }
-        return failure == nil
+        pendingReads[listID] = (id, task)
+        return task
+    }
+
+    private func beginWrite(_ listID: String, reload: Bool = false) {
+        listRevisions[listID, default: TaskListRevision()].beginWrite()
+        if reload || pendingReads[listID] != nil {
+            listRevisions[listID]?.reloadNeeded = true
+            lastSync = nil
+        }
+    }
+
+    private func endWrite(_ listID: String, generation gen: Int) {
+        guard gen == generation else { return }
+        listRevisions[listID]?.endWrite()
+        reloadPendingIfNeeded(listID)
+    }
+
+    private func reloadPendingIfNeeded(_ listID: String) {
+        guard pendingReads[listID] == nil, let revision = listRevisions[listID],
+              revision.writes == 0, revision.reloadNeeded else { return }
+        listRevisions[listID]?.reloadNeeded = false
+        pendingRead(listID)
     }
 
     func loadCompleted(_ listID: String) {
+        guard running, phase == .connected, completedReads[listID] == nil else { return }
         let gen = generation
-        Task {
+        completedReads[listID] = Task {
+            defer { if !Task.isCancelled, gen == generation { completedReads[listID] = nil } }
             do {
                 let since = Calendar.current.date(byAdding: .day, value: -14, to: Date()) ?? Date()
-                let tasks = try await allTasks(list: listID, completedSince: since)
-                completed[listID] = TasksLogic.recentlyCompleted(tasks)
+                let read = try await allTasks(list: listID, completedSince: since)
+                guard !Task.isCancelled, gen == generation else { return }
+                let rows = TasksLogic.mergeRead(read.rows, with: completed[listID] ?? [], complete: read.complete)
+                completed[listID] = TasksLogic.recentlyCompleted(rows)
             } catch {
-                guard gen == generation else { return }
+                guard !Task.isCancelled, gen == generation else { return }
                 completed[listID] = [] // Ends the spinner; the notice says what happened.
                 report(error, tx("Couldn’t load completed tasks.", "No se pudieron cargar las completadas."))
             }
         }
     }
 
-    private func allTasks(list: String, completedSince: Date?) async throws -> [GTask] {
+    private func allTasks(list: String, completedSince: Date?) async throws -> (rows: [GTask], complete: Bool) {
         var out: [GTask] = []
         var token: String?
+        var seen: Set<String> = []
         var pages = 0
         repeat {
+            try Task.checkCancellation()
             let page: GPage<GTask> = try await call(TasksAPI.tasks(list: list, completedSince: completedSince, pageToken: token))
             out += page.items ?? []
             pages += 1
-            // Google pages before filtering, so a list with many completed tasks can return empty pages; stop at a
-            // sane bound, and never follow a token that does not move.
-            if page.nextPageToken == token { break }
             token = page.nextPageToken
+            // Google pages before filtering, so even empty pages may have a continuation.
+            if let token, !seen.insert(token).inserted { break }
         } while token != nil && out.count < 2000 && pages < 20
-        if pages > 1 { log("tasks: list read in \(pages) pages, \(out.count) tasks") }
-        return out
+        if pages > 1 || token != nil { log("tasks: list read in \(pages) pages, \(out.count) tasks, complete=\(token == nil)") }
+        return (out, token == nil)
     }
 
     // MARK: Edits (optimistic; a failure puts the list back and says so)
@@ -347,30 +425,40 @@ final class TasksService: ObservableObject {
     func add(title: String, due: TaskDay?, notes: String? = nil, parent: String? = nil, listID: String) {
         guard let title = TasksLogic.cleanTitle(title) else { return }
         let notes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
-        // A task goes first; a subtask goes last under its task, so subtasks read in the order they were written.
-        let previous = parent.flatMap { id in
-            TasksLogic.ordered(pending[listID] ?? []).last { $0.task.parent == id && !$0.task.id.hasPrefix("local-") }?.task.id
-        }
+        let queued = parent.flatMap { subtaskInserts[listID]?[$0]?.task }
+        insertSequence += 1
         var temp = GTask(id: "local-" + UUID().uuidString, title: title, status: "needsAction", due: due?.rfc3339,
-                         position: parent == nil ? "" : "~")
+                         position: parent == nil ? "" : TasksLogic.temporarySubtaskPosition(insertSequence))
         temp.notes = notes?.isEmpty == false ? notes : nil
         temp.parent = parent
         pending[listID, default: []].insert(temp, at: 0)
         let gen = generation
-        Task {
+        beginWrite(listID)
+        let insert = Task {
+            defer {
+                if let parent, subtaskInserts[listID]?[parent]?.id == temp.id { subtaskInserts[listID]?[parent] = nil }
+                endWrite(listID, generation: gen)
+            }
+            await queued?.value
+            guard gen == generation else { return }
+            // Choose the last acknowledged subtask after the preceding insert has finished.
+            let previous = parent.flatMap { id in
+                TasksLogic.ordered(pending[listID] ?? []).last {
+                    $0.task.parent == id && !$0.task.id.hasPrefix("local-")
+                }?.task.id
+            }
             do {
                 let created: GTask = try await call(TasksAPI.insert(list: listID, title: title, due: due, notes: temp.notes, parent: parent,
                                                                        previous: previous))
-                guard gen == generation else { return }
-                if !replace(temp.id, in: listID, with: created), !(pending[listID] ?? []).contains(where: { $0.id == created.id }) {
-                    pending[listID, default: []].insert(created, at: 0)
-                }
+                guard gen == generation, shownListIDs.contains(listID) else { return }
+                pending[listID] = TasksLogic.acknowledgeInsert(created, temporaryID: temp.id, in: pending[listID] ?? [])
             } catch {
                 guard gen == generation else { return }
                 pending[listID]?.removeAll { $0.id == temp.id }
                 report(error, tx("Couldn’t add “\(title)”.", "No se pudo añadir «\(title)»."))
             }
         }
+        if let parent { subtaskInserts[listID, default: [:]][parent] = (temp.id, insert) }
     }
 
     func toggle(_ task: GTask, listID: String) {
@@ -387,7 +475,9 @@ final class TasksService: ObservableObject {
             pending[listID, default: []].append(next)
         }
         let gen = generation
+        beginWrite(listID)
         Task {
+            defer { endWrite(listID, generation: gen) }
             do {
                 let saved: GTask = try await call(TasksAPI.setCompleted(list: listID, task: task.id, next.isCompleted))
                 guard gen == generation else { return }
@@ -433,27 +523,31 @@ final class TasksService: ObservableObject {
             }
         }
         let gen = generation
+        beginWrite(listID, reload: true)
         Task {
+            defer { endWrite(listID, generation: gen) }
             do {
                 let _: GTask = try await call(TasksAPI.move(list: listID, task: task.id, parent: parent, previous: result.previous))
             } catch {
                 guard gen == generation else { return }
                 report(error, tx("Couldn’t move “\(task.displayTitle)”.", "No se pudo mover «\(task.displayTitle)»."))
             }
-            guard gen == generation else { return }
-            _ = await loadPending(listIDs: [listID])
         }
     }
 
     func delete(_ task: GTask, listID: String) {
         guard !task.id.hasPrefix("local-") else { return }
         // Its subtasks go with it, as in Google Tasks.
-        let removed = (pending[listID] ?? []).filter { $0.id == task.id || $0.parent == task.id }
+        let removed = (pending[listID] ?? []).filter {
+            ($0.id == task.id || $0.parent == task.id) && !$0.id.hasPrefix("local-")
+        }
         let removedDone = (completed[listID] ?? []).filter { $0.id == task.id }
         pending[listID]?.removeAll { $0.id == task.id || $0.parent == task.id }
         completed[listID]?.removeAll { $0.id == task.id }
         let gen = generation
+        beginWrite(listID, reload: (listRevisions[listID]?.writes ?? 0) > 0)
         Task {
+            defer { endWrite(listID, generation: gen) }
             do {
                 try await callEmpty(TasksAPI.delete(list: listID, task: task.id))
             } catch TasksError.notFound {
@@ -485,7 +579,9 @@ final class TasksService: ObservableObject {
         let gen = generation
         let id = UUID()
         edits[listID, default: [:]][task.id] = id
+        beginWrite(listID)
         Task {
+            defer { endWrite(listID, generation: gen) }
             defer { if edits[listID]?[task.id] == id { edits[listID]?[task.id] = nil } }
             do {
                 let saved: GTask = try await call(request)
@@ -544,7 +640,11 @@ final class TasksService: ObservableObject {
     }
 
     private func authorized(_ request: URLRequest, retried: Bool = false) async throws -> Data {
+        try Task.checkCancellation()
+        let gen = generation
         let token = try await validAccessToken(forceRefresh: retried)
+        try Task.checkCancellation()
+        guard gen == generation else { throw CancellationError() }
         var request = request
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 20
@@ -566,6 +666,8 @@ final class TasksService: ObservableObject {
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         record(status: status, bytes: data.count)
+        try Task.checkCancellation()
+        guard gen == generation else { throw CancellationError() }
         switch TasksHTTPOutcome.of(status: status, body: data) {
         case .ok: return data
         case .unauthorized:

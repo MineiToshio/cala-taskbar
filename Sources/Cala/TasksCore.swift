@@ -120,6 +120,21 @@ enum TaskDueBucket: Equatable {
     case overdue, today, tomorrow, soon, later, none
 }
 
+struct TaskListRevision {
+    private(set) var version = 0
+    private(set) var writes = 0
+    var reloadNeeded = false
+
+    mutating func beginWrite() {
+        version += 1
+        writes += 1
+    }
+
+    mutating func endWrite() { writes -= 1 }
+
+    func canApply(_ snapshot: Int) -> Bool { snapshot == version && writes == 0 }
+}
+
 // MARK: - Logic
 
 enum TasksLogic {
@@ -145,6 +160,19 @@ enum TasksLogic {
         tasks.reduce(into: 0) { count, task in
             if !task.isCompleted, task.deleted != true, let due = task.dueDay, due <= today { count += 1 }
         }
+    }
+
+    static func mergeRead(_ read: [GTask], with previous: [GTask], complete: Bool) -> [GTask] {
+        let received = Set(read.map(\.id))
+        return previous.filter { !received.contains($0.id) && (!complete || $0.id.hasPrefix("local-")) } + read
+    }
+
+    static func acknowledgeInsert(_ created: GTask, temporaryID: String, in tasks: [GTask]) -> [GTask] {
+        [created] + tasks.filter { $0.id != temporaryID && $0.id != created.id }
+    }
+
+    static func temporarySubtaskPosition(_ submission: UInt64) -> String {
+        String(format: "~%020llu", submission)
     }
 
     /// Pending tasks in Google's order, each subtask right under its parent. A subtask whose parent is not in the

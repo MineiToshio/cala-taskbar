@@ -92,6 +92,35 @@ expect("ties keep a stable order", TasksLogic.ordered([task("y"), task("x")]).ma
 expect("a subtask whose parent is completed shows at the top level",
        TasksLogic.ordered([task("p", status: "completed"), task("c", parent: "p")]).map(\.depth) == [0])
 
+var revision = TaskListRevision()
+let beforeWrite = revision.version
+revision.beginWrite()
+expect("pending read started before delete or completion cannot apply during the write", !revision.canApply(beforeWrite))
+let duringWrite = revision.version
+expect("pending read taken during a write cannot apply yet", !revision.canApply(duringWrite))
+revision.endWrite()
+expect("older read cannot resurrect a deleted or completed task", !revision.canApply(beforeWrite))
+expect("reconciliation can publish after the last write", revision.canApply(revision.version))
+let created = task("google")
+expect("insert acknowledgement coalesces the server row and placeholder",
+       TasksLogic.acknowledgeInsert(created, temporaryID: "local-temp", in: [task("local-temp"), task("google"), task("other")])
+       == [created, task("other")])
+let updated = task("a", "New title")
+expect("a partial read updates received rows and keeps the others",
+       TasksLogic.mergeRead([updated], with: [task("a"), task("b"), task("local-temp")], complete: false)
+       == [task("b"), task("local-temp"), updated])
+expect("a complete read keeps only received and temporary rows",
+       TasksLogic.mergeRead([updated], with: [task("a"), task("b"), task("local-temp")], complete: true)
+       == [task("local-temp"), updated])
+let optimistic = [
+    task("parent"),
+    task("local-a", parent: "parent", position: TasksLogic.temporarySubtaskPosition(10)),
+    task("real", parent: "parent", position: "123"),
+    task("local-z", parent: "parent", position: TasksLogic.temporarySubtaskPosition(9)),
+]
+expect("temporary subtasks follow real siblings in submission order",
+       TasksLogic.ordered(optimistic).map(\.task.id) == ["parent", "real", "local-z", "local-a"])
+
 let counted = [
     task("1", due: "2026-11-27T00:00:00.000Z"),
     task("2", due: "2026-11-28T00:00:00.000Z"),
