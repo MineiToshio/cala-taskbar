@@ -72,6 +72,18 @@ func checkClaudeVersion(in directory: URL) throws {
 }
 
 func checkUsageResets() {
+    var resets = UsageResetState()
+    expect("Resets have no failure before the first request", !resets.couldNotLoad)
+    resets.lastAttempt = Date(timeIntervalSince1970: 1_800_000_000)
+    resets.loading = true
+    expect("An active reset request shows progress", !resets.couldNotLoad)
+    resets.loading = false
+    expect("A completed reset request without inventory offers a retry", resets.couldNotLoad)
+    resets.inventory = UsageResetInventory()
+    expect("Returned inventory is displayed", !resets.couldNotLoad)
+    resets.failed = true
+    expect("An explicit failure still offers a retry", resets.couldNotLoad)
+
     func json(_ source: String) -> [String: Any] {
         guard let object = UsageJSON.object(Data(source.utf8)) else { fatalError("Invalid reset fixture") }
         return object

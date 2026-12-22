@@ -16,6 +16,17 @@ enum InstallerFaults: String {
 private let directoryFlags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC
 private let readFlags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
 
+private func removeBlockReserves(in stage: FileHandle, root: URL) {
+    guard let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
+    for entry in entries where entry.hasPrefix("block-") {
+        var info = stat()
+        guard UUID(uuidString: String(entry.dropFirst(6))) != nil,
+              fstatat(stage.fileDescriptor, entry, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_size == 0, info.st_nlink == 1 else { continue }
+        unlinkat(stage.fileDescriptor, entry, 0)
+    }
+}
+
 private func posixError(_ code: Int32 = errno) -> NSError {
     NSError(domain: NSPOSIXErrorDomain, code: Int(code))
 }
@@ -310,7 +321,8 @@ final class UpdateInstaller {
         let verified = work.appendingPathComponent("verified.dmg")
         var workRemoved = false
         var mountMayExist = false
-        var children: [String] = []
+        var container: FileHandle?
+        var stagedApp: stat?
         defer {
             if mountMayExist {
                 do { try tools.detach(mount, true); mountMayExist = false }
@@ -321,11 +333,13 @@ final class UpdateInstaller {
                 do { try fm.removeItem(at: work) } catch { log("update: temporary cleanup: \(error)") }
             }
             if !committed {
-                for child in children {
-                    let entry = root.appendingPathComponent(child)
-                    do { try fm.removeItem(at: entry) }
-                    catch let e as CocoaError where e.code == .fileNoSuchFile {}
-                    catch { log("update: stage cleanup: \(error)") }
+                removeBlockReserves(in: stage, root: root)
+                if let container, let info = try? status(container) {
+                    if let stagedApp, sameEntry(container, "Cala.app", stagedApp) {
+                        do { try fm.removeItem(at: volumeURL(info).appendingPathComponent("Cala.app")) }
+                        catch { log("update: stage cleanup: \(error)") }
+                    }
+                    if sameEntry(stage, "previous", info) { unlinkat(stage.fileDescriptor, "previous", AT_REMOVEDIR) }
                 }
             }
         }
@@ -335,7 +349,8 @@ final class UpdateInstaller {
         func discardDownload() {
             // A stale cache record can point anywhere, even into the installed bundle.
             // Only files in this release's managed cache are ours to unlink.
-            guard let cache = try? openCache(for: m, create: false),
+            guard DownloadFile.isManagedImage(image.lastPathComponent),
+                  let cache = try? openCache(for: m, create: false),
                   let cacheInfo = try? status(cache), let inputInfo = try? status(inputDirectory),
                   cacheInfo.st_dev == inputInfo.st_dev, cacheInfo.st_ino == inputInfo.st_ino,
                   cacheInfo.st_uid == geteuid(), sameEntry(cache, image.lastPathComponent, sourceInfo) else { return }
@@ -352,10 +367,9 @@ final class UpdateInstaller {
         } catch let error as InstallResult { discardDownload(); throw error }
         catch is FeedFailure { discardDownload(); throw InstallResult.verificationFailed("size") }
 
-        for child in ["previous"] {
-            guard mkdirat(stage.fileDescriptor, child, 0o700) == 0 else { throw posixError() }
-            children.append(child)
-        }
+        guard mkdirat(stage.fileDescriptor, "previous", 0o700) == 0 else { throw posixError() }
+        let incoming = try descriptor(openat(stage.fileDescriptor, "previous", directoryFlags))
+        container = incoming
         try fm.createDirectory(at: mount, withIntermediateDirectories: false)
         let new = work.appendingPathComponent("Cala.app", isDirectory: true)
         mountMayExist = true
@@ -385,17 +399,20 @@ final class UpdateInstaller {
         try fm.copyItem(at: oldURL, to: oldCopy)
         try verify(m, staged: staged, at: new, installed: installed, at: oldCopy)
         try Self.normalize(new)
-        let incoming = try descriptor(openat(stage.fileDescriptor, "previous", directoryFlags))
         let workFD = try descriptor(open(work.path, directoryFlags))
         // Transfer the validated tree without resolving the public stage name.
         // An external home directory can put the private temp on another volume.
         if renameat(workFD.fileDescriptor, "Cala.app", incoming.fileDescriptor, "Cala.app") != 0 {
             guard errno == EXDEV else { throw posixError() }
-            let destination = root.appendingPathComponent("previous/Cala.app")
+            let destination = try volumeURL(status(incoming)).appendingPathComponent("Cala.app")
             try fm.copyItem(at: new, to: destination)
+            stagedApp = try status(descriptor(openat(incoming.fileDescriptor, "Cala.app", directoryFlags)))
             try Self.normalize(destination)
+        } else {
+            stagedApp = try status(staged)
         }
         let ready = try descriptor(openat(incoming.fileDescriptor, "Cala.app", directoryFlags))
+        guard let stagedApp, sameEntry(incoming, "Cala.app", stagedApp) else { throw InstallResult.busy }
         guard fsync(stage.fileDescriptor) == 0 else { throw posixError() }
         #if CALA_UPDATE_TEST
         if faults == .beforeSwap { throw InstallResult.failed("before-swap") }
@@ -410,10 +427,18 @@ final class UpdateInstaller {
         verifiedHelperDigest = try UpdateSignature.hash(trustedHelper, limit: Int64.max).1
         try journal.write(in: support)
         defer {
-            if !committed { try? UpdateJournal.remove("update-pending.json", in: support) }
+            if !committed {
+                try? UpdateJournal.remove("update-pending.json", in: support)
+                if let watcher {
+                    let deadline = ProcessInfo.processInfo.systemUptime + 2
+                    while watcher.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    if watcher.isRunning { watcher.terminate() }
+                }
+            }
         }
         watcher = try tools.arm(helper, lock, support, target)
-        defer { if !committed, let watcher, watcher.isRunning { watcher.terminate() } }
         for file in [verified, mount] {
             do { try tools.cleanup(file) } catch { log("update: cleanup: \(error)") }
         }
@@ -426,6 +451,7 @@ final class UpdateInstaller {
         var currentParent = stat()
         guard lstat(parentURL.path, &currentParent) == 0,
               currentParent.st_dev == parentInfo.st_dev, currentParent.st_ino == parentInfo.st_ino,
+              sameEntry(stage, "previous", try status(incoming)),
               sameEntry(incoming, "Cala.app", readyInfo), sameEntry(parent, name, stageInfo),
               sameEntry(parent, lockName, lockInfo), sameEntry(parent, "Cala.app", original) else { throw InstallResult.busy }
         guard tools.swap(incoming.fileDescriptor, parent.fileDescriptor) == 0 else {
@@ -625,7 +651,7 @@ struct UpdateJournal: Codable, Equatable {
 
     var target: URL {
         URL(fileURLWithPath: previous).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Cala.app").resolvingSymlinksInPath()
+            .deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent("Cala.app")
     }
 
     static func fileID(_ info: stat) -> String { "\(UInt32(bitPattern: info.st_dev)):\(info.st_ino)" }
@@ -692,6 +718,7 @@ struct UpdateJournal: Codable, Equatable {
     }
 
     static func remove(_ name: String, in dir: URL) throws {
+        guard !name.contains("/"), !name.utf8.contains(0) else { throw InstallResult.failed("invalid journal entry") }
         if unlink(dir.appendingPathComponent(name).path) != 0 && errno != ENOENT { throw posixError() }
     }
 
@@ -716,11 +743,26 @@ struct UpdateJournal: Codable, Equatable {
         guard expectedStage.map({ $0.st_dev == info.st_dev && $0.st_ino == info.st_ino }) ?? true,
               info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700 else { throw InstallResult.busy }
         let root = try volumeURL(info)
-        for child in try FileManager.default.contentsOfDirectory(atPath: root.path) {
-            try FileManager.default.removeItem(at: root.appendingPathComponent(child))
+        let child = URL(fileURLWithPath: previous).deletingLastPathComponent().lastPathComponent
+        if let container = try? descriptor(openat(fd, child, directoryFlags)) {
+            let containerInfo = try status(container)
+            if let app = try? descriptor(openat(container.fileDescriptor, "Cala.app", directoryFlags)) {
+                let appInfo = try status(app)
+                let isBackup = backupID == Self.fileID(appInfo)
+                let isIncoming = executableID != nil && (try? Self.executableID(in: app)) == executableID
+                let legacy = backupID == nil && executableID == nil
+                    && ((try? diskState(at: volumeURL(appInfo))) ?? .superseded) != .superseded
+                if (isBackup || isIncoming || legacy), sameEntry(container, "Cala.app", appInfo) {
+                    try FileManager.default.removeItem(at: volumeURL(containerInfo).appendingPathComponent("Cala.app"))
+                }
+            }
+            if sameEntry(dir, child, containerInfo) { unlinkat(fd, child, AT_REMOVEDIR) }
         }
-        guard sameEntry(parent, stage.lastPathComponent, info),
-              unlinkat(parent.fileDescriptor, stage.lastPathComponent, AT_REMOVEDIR) == 0 else { throw InstallResult.busy }
+        removeBlockReserves(in: dir, root: root)
+        guard sameEntry(parent, stage.lastPathComponent, info) else { throw InstallResult.busy }
+        if unlinkat(parent.fileDescriptor, stage.lastPathComponent, AT_REMOVEDIR) != 0 && errno != ENOTEMPTY {
+            throw posixError()
+        }
     }
 
     static func identity(at app: URL) throws -> String {
@@ -743,20 +785,101 @@ struct UpdateJournal: Codable, Equatable {
         return build == to ? .incoming : .superseded
     }
 
+    static func withRecoveryLock(target: URL, create: Bool, _ recover: () throws -> Void) throws {
+        let parentFD = open(target.deletingLastPathComponent().path, directoryFlags)
+        if parentFD < 0 && !create && errno == ENOENT {
+            try recover()
+            return
+        }
+        let parent = try descriptor(parentFD)
+        let name = ".cala-update.lock"
+        let fd = openat(parent.fileDescriptor, name, readFlags | (create ? O_CREAT : 0), 0o664)
+        if fd < 0 && !create && errno == ENOENT {
+            try recover()
+            return
+        }
+        let lock = try descriptor(fd)
+        try withExtendedLifetime(lock) {
+            let info = try status(lock)
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  flock(fd, LOCK_EX | LOCK_NB) == 0, sameEntry(parent, name, info) else { throw InstallResult.busy }
+            try recover()
+        }
+    }
+
+    // Called under the recorded location's recovery lock.
+    func closeMoved(in support: URL, runningTarget: URL) throws {
+        guard target.path != runningTarget.path, try Self.read(in: support) == self else { return }
+        try clearPending(in: support)
+    }
+
+    // Called under the install lock after the running build has passed its launch delay.
+    func completeHealthy(in support: URL, target: URL, runningBuild: String, runningID: String?) throws -> Bool {
+        guard producedRunning(runningBuild, target: target), let runningID,
+              try Self.read(in: support) == self, try diskState(at: target) == .incoming else { return false }
+        _ = try stage(for: target)
+        let parent = try descriptor(open(target.deletingLastPathComponent().path, directoryFlags))
+        let bundle = try descriptor(openat(parent.fileDescriptor, "Cala.app", directoryFlags))
+        let bundleInfo = try status(bundle)
+        let diskID = try Self.executableID(in: bundle)
+        guard diskID == runningID, executableID.map({ $0 == diskID }) ?? true,
+              try Self.identity(at: volumeURL(bundleInfo)) == to, sameEntry(parent, "Cala.app", bundleInfo) else { return false }
+
+        let blockFile = support.appendingPathComponent("update-blocked.json")
+        var blocked = try Self.readBlocked(in: support)
+        if blocked.remove(to) != nil {
+            try JSONEncoder().encode(blocked.sorted()).write(to: blockFile, options: .atomic)
+            let file = try descriptor(open(blockFile.path, readFlags))
+            let dir = try descriptor(open(support.path, directoryFlags))
+            guard fsync(file.fileDescriptor) == 0, fsync(dir.fileDescriptor) == 0 else { throw posixError() }
+        }
+        let name = Self.blockPrefix + to
+        var block = stat()
+        if fstatat(parent.fileDescriptor, name, &block, AT_SYMLINK_NOFOLLOW) == 0 {
+            if block.st_mode & S_IFMT == S_IFREG, block.st_size == 0, block.st_nlink == 1, block.st_uid == geteuid() {
+                guard unlinkat(parent.fileDescriptor, name, 0) == 0, fsync(parent.fileDescriptor) == 0 else { throw posixError() }
+            }
+        } else if errno != ENOENT { throw posixError() }
+        try cleanStage(for: target)
+        try clearPending(in: support)
+        return true
+    }
+
+    private func clearPending(in support: URL) throws {
+        try Self.remove("update-rollback", in: support)
+        try Self.remove(marker, in: support)
+        try Self.remove("update-pending.json", in: support)
+    }
+
+    private static func readBlocked(in support: URL) throws -> Set<String> {
+        let file = support.appendingPathComponent("update-blocked.json")
+        do { return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: file)) }
+        catch let e as CocoaError where e.code == .fileReadNoSuchFile { return [] }
+    }
+
     // Called under flock. Even if the volume filled up during rollback, the
     // original pending record survives until the failed identity is durable.
-    static func reconcileRestored(in support: URL, target: URL) throws {
+    @discardableResult
+    static func reconcileRestored(in support: URL, target: URL) throws -> Bool {
         guard let pending = try read(in: support) else {
             // Older clients could unlink pending before clearing the watchdog sentinel.
             try remove("update-rollback", in: support)
-            return
+            return false
         }
         _ = try pending.stage(for: target)
         let disk = try pending.diskState(at: target)
-        if disk == .incoming { return }
+        if disk == .incoming { return false }
         if disk == .superseded {
             try pending.closeSuperseded(in: support, target: target)
-            return
+            return false
+        }
+        var blocked = try readBlocked(in: support)
+        let restoring = pending.transaction == nil || blocked.contains(pending.to)
+            || FileManager.default.fileExists(atPath: support.appendingPathComponent("update-rollback").path)
+        guard restoring else {
+            try pending.cleanStage(for: target)
+            try pending.clearPending(in: support)
+            return false
         }
         let parts = pending.to.components(separatedBy: "+")
         guard parts.count == 2, AppVersion(version: parts[0], build: parts[1]) != nil else {
@@ -771,9 +894,6 @@ struct UpdateJournal: Codable, Equatable {
         guard fstatat(parent.fileDescriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
               entry.st_mode & S_IFMT == S_IFREG, fsync(parent.fileDescriptor) == 0 else { throw posixError() }
         let file = support.appendingPathComponent("update-blocked.json")
-        var blocked: Set<String>
-        do { blocked = try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: file)) }
-        catch let e as CocoaError where e.code == .fileReadNoSuchFile { blocked = [] }
         if blocked.insert(pending.to).inserted {
             try JSONEncoder().encode(blocked.sorted()).write(to: file, options: .atomic)
         }
@@ -783,9 +903,8 @@ struct UpdateJournal: Codable, Equatable {
         guard fsync(dir.fileDescriptor) == 0 else { throw posixError() }
         do { try pending.cleanStage(for: target) }
         catch { log("update: restored bundle stage cleanup: \(error)") }
-        try remove("update-rollback", in: support)
-        try remove(pending.marker, in: support)
-        try remove("update-pending.json", in: support)
+        try pending.clearPending(in: support)
+        return true
     }
 
     private func closeSuperseded(in support: URL, target: URL) throws {
@@ -910,12 +1029,41 @@ final class DownloadFile {
         return dir
     }
 
+    fileprivate static func isManagedImage(_ name: String) -> Bool {
+        name.hasSuffix(".dmg") && UUID(uuidString: String(name.dropLast(4))) != nil
+    }
+
+    static func removeSuperseded(in base: URL, keeping current: UpdateManifest) {
+        guard let cache = try? descriptor(open(base.path, directoryFlags)),
+              let updates = try? descriptor(openat(cache.fileDescriptor, "local.cala/Updates",
+                                                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)),
+              let info = try? status(updates), info.st_uid == geteuid(),
+              let directory = try? volumeURL(info),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let keep = "\(current.version)-\(current.build)"
+        for name in names where name != keep {
+            let parts = name.components(separatedBy: "-")
+            guard parts.count == 2, AppVersion(version: parts[0], build: parts[1]) != nil else { continue }
+            guard let folder = try? descriptor(openat(updates.fileDescriptor, name, directoryFlags)),
+                  let entry = try? status(folder), entry.st_uid == geteuid(), entry.st_mode & 0o777 == 0o700,
+                  let root = try? volumeURL(entry),
+                  let files = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { continue }
+            for file in files where isManagedImage(file) {
+                var image = stat()
+                guard fstatat(folder.fileDescriptor, file, &image, AT_SYMLINK_NOFOLLOW) == 0,
+                      image.st_mode & S_IFMT == S_IFREG, image.st_uid == geteuid(), image.st_nlink == 1 else { continue }
+                unlinkat(folder.fileDescriptor, file, 0)
+            }
+            if sameEntry(updates, name, entry) { unlinkat(updates.fileDescriptor, name, AT_REMOVEDIR) }
+        }
+    }
+
     init(base: URL, manifest: UpdateManifest, saved: URL?) throws {
         directory = try Self.directory(base, manifest, create: true)
         let path = base.appendingPathComponent("local.cala/Updates/\(manifest.version)-\(manifest.build)")
         var existing: FileHandle?
         if let saved, saved.deletingLastPathComponent().standardizedFileURL.path == path.standardizedFileURL.path,
-           saved.pathExtension == "dmg" {
+           Self.isManagedImage(saved.lastPathComponent) {
             let fd = openat(directory.fileDescriptor, saved.lastPathComponent, readFlags)
             if fd >= 0 {
                 let handle = try descriptor(fd)

@@ -148,9 +148,12 @@ enum UsageJSON {
         let reading: UsageReading
         let accounts: Set<String>
         let subjects: Set<String>
+        var creator: (account: String?, user: String?)?
 
         func identity(for active: QuotaAccount?) -> Identity {
-            Self.identity(accounts: accounts, subjects: subjects, active: active)
+            let row = Self.identity(accounts: accounts, subjects: subjects, active: active)
+            let file = Self.creatorIdentity(account: creator?.account, user: creator?.user, active: active)
+            return Self.combined(row, file)
         }
 
         static func identity(accounts: Set<String>, subjects: Set<String>, active: QuotaAccount?) -> Identity {

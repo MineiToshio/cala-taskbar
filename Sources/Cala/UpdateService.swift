@@ -92,7 +92,7 @@ final class UpdateService: ObservableObject {
             if AppLocation.isTranslocated { location = .translocated }
             else if AppLocation.onDiskImage { location = .diskImage }
             else { location = AppLocation.isInstalled ? .applications : .other }
-            return UpdateRules.installPath(location: location,
+            return UpdateRules.installPath(location: location, bundleName: target.lastPathComponent,
                                            bundleWritable: access(target.path, W_OK) == 0
                                             && access(target.appendingPathComponent("Contents").path, W_OK) == 0,
                                            parentWritable: access(target.deletingLastPathComponent().path, W_OK) == 0)
@@ -167,7 +167,7 @@ final class UpdateService: ObservableObject {
             let path = site.path()
             var saved = Self.load()
             self.recoverLaunch(site: site, launched: launched)
-            let newlyBlocked = Self.readBlocked().subtracting(saved.blockedBuilds)
+            let newlyBlocked = Self.readBlocked().subtracting(saved.blockedBuilds).subtracting([site.running.identity])
             saved.blockedBuilds.formUnion(newlyBlocked)
             if let pending = try? UpdateJournal.read(in: AppPaths.supportDirectory), newlyBlocked.contains(pending.to), pending.from == site.running.identity {
                 saved.lastResult = .rolledBack(Self.marketingVersion(pending.to), site.running.version)
@@ -301,7 +301,11 @@ final class UpdateService: ObservableObject {
             }
         }
         guard store.config.updateChecks else { return }
-        if Date() >= nextCheck { check(manual: false); return }
+        if Date() >= nextCheck {
+            guard sharedBlocks != nil else { return }
+            check(manual: false)
+            return
+        }
         guard store.config.updateAutoInstall, installPath == .ready, available != nil, !retryInstall,
               Date() >= nextAutoProbe, !autoProbeInFlight,
               BundleUpdateMonitor.blockers(sessionActive: sessionActive).isEmpty else { return }
@@ -442,7 +446,10 @@ final class UpdateService: ObservableObject {
         case .verificationFailed:
             if !retryInstall { available = nil; offer = nil }
             state = lastResult
-        case .diskFull, .busy, .blockedByMacOS, .failed:
+        case .blockedByMacOS:
+            retryInstall = false
+            saved.installFailed = false
+        case .diskFull, .busy, .failed:
             if retryInstall { state = lastResult }
         default: break
         }
@@ -532,8 +539,9 @@ final class UpdateService: ObservableObject {
                 return
             }
             do {
-                let file = try DownloadFile(base: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0],
-                                            manifest: manifest, saved: cached)
+                let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                let file = try DownloadFile(base: cache, manifest: manifest, saved: cached)
+                DownloadFile.removeSuperseded(in: cache, keeping: manifest)
                 DispatchQueue.main.async {
                     guard self.store != nil, self.activity == .preparing else { if !file.cached { file.discard() }; return }
                     if file.cached { self.installDownloaded(file, manifest: manifest, site: site, userStarted: userStarted) }
@@ -726,8 +734,8 @@ final class UpdateService: ObservableObject {
             }
             return
         }
-        guard pending.target.path == site.target.path else { return }
-        if pending.to == site.running.identity {
+        guard pending.target.path == site.target.path || (AppLocation.isInstalled && site.target.lastPathComponent == "Cala.app") else { return }
+        if pending.producedRunning(site.running.identity, target: site.target) {
             pending.scheduleHealth(in: support, runningBundle: site.target, delay: max(0, 20 - Date().timeIntervalSince(launched)),
                                    work: work) {
                 self.recover(pending, site: site)
@@ -739,39 +747,40 @@ final class UpdateService: ObservableObject {
 
     private func recover(_ pending: UpdateJournal?, site: Site) {
         let support = AppPaths.supportDirectory
-        guard (try? UpdateJournal.read(in: support)) == pending else { return }
-        let path = site.target.deletingLastPathComponent().appendingPathComponent(".cala-update.lock")
-        let fd = open(path.path, O_CREAT | O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0o664)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            work.asyncAfter(deadline: .now() + 2) { self.recover(pending, site: site) }
-            return
-        }
+        let location = pending?.target ?? site.target
+        let moved = location.path != site.target.path
         do {
-            guard try UpdateJournal.read(in: support) == pending else { return }
-            guard let pending else {
-                try UpdateJournal.reconcileRestored(in: support, target: site.target)
-                return
-            }
-            let disk = try pending.diskState(at: site.target)
-            if disk == .original {
-                try UpdateJournal.reconcileRestored(in: support, target: site.target)
-                DispatchQueue.main.async {
-                    guard self.site != nil else { return } // start() imports the list before setting site.
-                    self.saved.blockedBuilds.insert(pending.to)
-                    if self.offer.map(Build.init)?.identity == pending.to { self.offer = nil; self.available = nil }
-                    self.setResult(.rolledBack(Self.marketingVersion(pending.to), site.running.version))
+            try UpdateJournal.withRecoveryLock(target: location, create: !moved) {
+                guard try UpdateJournal.read(in: support) == pending else { return }
+                if moved {
+                    try pending?.closeMoved(in: support, runningTarget: site.target)
+                } else if let pending, pending.to == site.running.identity,
+                          try pending.completeHealthy(in: support, target: site.target, runningBuild: site.running.identity,
+                                                      runningID: UpdateJournal.runningExecutableID()) {
+                    let blocks = try? UpdateJournal.sharedBlocksUnderLock(target: site.target)
+                    DispatchQueue.main.async {
+                        guard self.site != nil else { return }
+                        self.sharedBlocks = blocks
+                        self.saved.blockedBuilds.remove(pending.to)
+                        let falseRollback = UpdateState.rolledBack(Self.marketingVersion(pending.to), site.running.version)
+                        if self.saved.lastResult == falseRollback { self.saved.lastResult = nil }
+                        if self.state == falseRollback {
+                            self.state = .idle
+                            self.restoreState(cached: self.offer)
+                        }
+                        self.persist()
+                    }
+                } else if try UpdateJournal.reconcileRestored(in: support, target: site.target), let pending {
+                    DispatchQueue.main.async {
+                        guard self.site != nil else { return } // start() imports the list before setting site.
+                        self.saved.blockedBuilds.insert(pending.to)
+                        if self.offer.map(Build.init)?.identity == pending.to { self.offer = nil; self.available = nil }
+                        self.setResult(.rolledBack(Self.marketingVersion(pending.to), site.running.version))
+                    }
                 }
-            } else if disk == .superseded {
-                try UpdateJournal.reconcileRestored(in: support, target: site.target)
-            } else if pending.to == site.running.identity, try pending.acceptsReceipt(in: support),
-                      !Self.readBlocked().contains(pending.to) {
-                try pending.cleanStage(for: site.target)
-                try UpdateJournal.remove("update-rollback", in: support)
-                try UpdateJournal.remove("update-pending.json", in: support)
-                try UpdateJournal.remove(pending.marker, in: support)
             }
+        } catch InstallResult.busy {
+            work.asyncAfter(deadline: .now() + 2) { self.recover(pending, site: site) }
         } catch {
             log("update: recovery failed: \(error)")
             work.asyncAfter(deadline: .now() + 60) { self.recover(pending, site: site) }

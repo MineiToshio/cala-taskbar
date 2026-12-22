@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import CoreServices
 import SwiftUI
 
 if let path = ProcessInfo.processInfo.environment["CALA_FIXTURE_LOCK"] {
@@ -197,12 +198,13 @@ let nestedRollout = parseRollout(rolloutJSON.replacingOccurrences(of: "\"account
 let conflictingRollout = parseRollout(rolloutJSON.replacingOccurrences(of: "\"account_id\":null", with: "\"account_id\":\"account-a\",\"user_id\":\"subject-a\""))
 expect("Outer, nested and conflicting rollout identities fail closed",
        [outerRollout, nestedRollout, conflictingRollout].allSatisfy {
-           UsageService.latestCodexRollout([$0], activeAccount: activeCodex, since: nil, now: now)?.identified == false
+           UsageService.latestCodexRollout([$0], activeAccount: activeCodex, since: nil, now: now) == nil
        } && matchingRollout.identity(for: activeCodex) == .matching && foreignSpanRollout.identity(for: activeCodex) == .unlabeled)
 
 let accountOnly = parseRollout(rolloutJSON.replacingOccurrences(of: "account-b", with: "account-a"))
-for (event, canAlert) in [(accountOnly, true), (foreignSpanRollout, false), (foreignRollout, false)] {
-    let selected = UsageService.latestCodexRollout([event], activeAccount: activeCodex, since: nil, now: now)!
+for (event, account, canAlert) in [(accountOnly, activeCodex, true), (foreignSpanRollout, activeCodex, false),
+                                    (foreignRollout, nil, false)] {
+    let selected = UsageService.latestCodexRollout([event], activeAccount: account, since: nil, now: now)!
     rolloutDisplay.acceptReading(selected.reading, original: nil)
     expect("A tail scan uses only the row identity (\(event.identity(for: activeCodex)))",
            rolloutDisplay.remaining(now) == 5 && (UsagePace.thresholdAlert(rolloutDisplay, selected.reading.windows[0],
@@ -230,6 +232,34 @@ expect("A row and its file combine fail-closed",
 let meta = UsageJSON.object(Data(#"{"timestamp":"2026-11-05T09:00:00Z","type":"session_meta","payload":{"id":"s","creator_account_id":"account-a","creator_user_id":"user-a"}}"#.utf8))!
 expect("session_meta exposes its creator ids", UsageJSON.codexSessionCreator(meta).map { $0.account == "account-a" && $0.user == "user-a" } == true
        && UsageJSON.codexSessionCreator(UsageJSON.object(Data(rolloutJSON.utf8))!) == nil)
+do {
+    let url = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("rollout-creator.jsonl")
+    let foreignMeta = #"{"type":"session_meta","payload":{"creator_account_id":"account-b"}}"#
+    let matchingMeta = foreignMeta.replacingOccurrences(of: "account-b", with: "account-a")
+    let unlabeled = rolloutJSON.replacingOccurrences(of: "\"account_id\":\"account-b\",", with: "")
+        .replacingOccurrences(of: "\n", with: "")
+    let filler = String(repeating: " ", count: 262_144)
+    var cached: UsageService.CodexCreator?
+    func read(_ meta: String) throws -> [UsageJSON.CodexRollout] {
+        try Data((meta + "\n" + filler + "\n" + unlabeled + "\n").utf8).write(to: url, options: .atomic)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        return UsageService.readCodexRollouts(file, creator: &cached)
+    }
+    let foreign = try read(foreignMeta)
+    let events = foreign + [matchingRollout]
+    expect("A foreign creator outside the tail cannot replace the active account's balance",
+           foreign.count == 1
+           && UsageService.latestCodexRollout(events, activeAccount: creatorCodex, since: nil, now: now)?.reading.date
+           == matchingRollout.reading.date)
+    let anonymous = UsageService.latestCodexRollout(events, activeAccount: nil, since: nil, now: now)
+    expect("A missing active account still allows the latest rollout as display-only",
+           anonymous?.identified == false && anonymous?.reading.date == foreign.first?.reading.date)
+    let replacement = try read(matchingMeta)
+    expect("A replacement rollout is attributed to its own creator",
+           UsageService.latestCodexRollout(replacement, activeAccount: creatorCodex, since: nil, now: now)?.identified == true)
+}
+
 func jwtPart(_ object: [String: Any]) -> String {
     try! JSONSerialization.data(withJSONObject: object).base64EncodedString()
         .replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
@@ -251,6 +281,27 @@ for format in ["http", "rpc"] {
     expect("A \(format) balance takes priority through 15 minutes inclusive",
            fallback(900) == nil && rolloutDisplay.remaining(now) == 80 && fallback(901)?.codexRolloutIdentified == false)
 }
+
+let eventPaths = ["/sessions/old/rollout-resumed.jsonl", "/sessions/other.txt"]
+let fileFlags = eventPaths.map { _ in FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile) }
+let scheduleRolloutScan = UsageService.changedCodexRollouts
+let currentCodexAPI = rolloutDisplay.reading
+expect("Fresh API results and disabled Codex suppress session scans",
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(900), nil) == []
+       && scheduleRolloutScan(eventPaths, fileFlags, false, nil, now, nil) == [])
+expect("Expired API results rescan only changed rollouts, including resumed sessions",
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(901), [])?.map(\.path)
+       == [eventPaths[0]])
+expect("The first event after skipped API-window changes rebuilds the shortlist",
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(901), nil) == nil)
+expect("Removing a shortlisted rollout brings the next file back into consideration",
+       scheduleRolloutScan([eventPaths[0]], [FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved)],
+                           true, nil, now, [URL(fileURLWithPath: eventPaths[0])]) == nil)
+expect("Directory changes and missed events request a full walk",
+       [kFSEventStreamEventFlagItemIsDir, kFSEventStreamEventFlagMustScanSubDirs,
+        kFSEventStreamEventFlagUserDropped, kFSEventStreamEventFlagKernelDropped].allSatisfy {
+           scheduleRolloutScan(["/sessions/old"], [FSEventStreamEventFlags($0)], true, nil, now, []) == nil
+       })
 
 func codexReading(_ slot: String, used: Double = 20, reset: Date, at date: Date = now, model: String? = nil,
                   minutes: Int = 10080) -> UsageReading {
@@ -282,6 +333,12 @@ func thresholdAlerts(_ reading: UsageReading) -> [UsagePace.AlertContext] {
     state.acceptReading(reading, original: nil)
     return state.orderedWindows.compactMap { UsagePace.thresholdAlert(state, $0, threshold: 20, now: now) }
 }
+
+expect("A fresh exhausted window triggers the threshold alert",
+       thresholdAlerts(codexReading("primary", used: 100, reset: weeklyReset)).count == 1)
+expect("A stale or reset exhausted window does not trigger the threshold alert",
+       thresholdAlerts(codexReading("primary", used: 100, reset: weeklyReset, at: now.addingTimeInterval(-day))).isEmpty
+       && thresholdAlerts(codexReading("primary", used: 100, reset: now)).isEmpty)
 
 let minute = Int(weeklyReset.timeIntervalSince1970 / 60)
 let minuteReset = Date(timeIntervalSince1970: Double(minute) * 60)

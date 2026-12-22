@@ -311,14 +311,14 @@ final class UsageWatcher {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
     private var stream: FSEventStreamRef?
-    private let changed: ([String]) -> Void
-    init(paths: [String], queue: DispatchQueue, changed: @escaping ([String]) -> Void) {
+    private let changed: ([String], [FSEventStreamEventFlags]) -> Void
+    init(paths: [String], queue: DispatchQueue, changed: @escaping ([String], [FSEventStreamEventFlags]) -> Void) {
         self.changed = changed
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
-        stream = FSEventStreamCreate(nil, { _, info, _, paths, _, _ in
+        stream = FSEventStreamCreate(nil, { _, info, count, paths, flags, _ in
             guard let info else { return }
             let events = Unmanaged<CFArray>.fromOpaque(paths).takeUnretainedValue() as? [String] ?? []
-            Unmanaged<UsageWatcher>.fromOpaque(info).takeUnretainedValue().changed(events)
+            Unmanaged<UsageWatcher>.fromOpaque(info).takeUnretainedValue().changed(events, Array(UnsafeBufferPointer(start: flags, count: count)))
         }, &context, paths as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1,
         FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagUseCFTypes))
         if let stream {
@@ -380,6 +380,7 @@ final class UsageService: ObservableObject {
     // Keep resource teardown independent of credential subprocesses and file reads on the service queue.
     private let resourceQueue = DispatchQueue(label: "local.cala.usage.resources", qos: .utility)
     private let fileDescriptors = DispatchGroup()
+    private static let finalWrites = DispatchGroup()
     private var states = UsageProvider.allCases.map { UsageState(provider: $0) }
     private var config = Config()
     private var subscription: AnyCancellable?
@@ -387,6 +388,8 @@ final class UsageService: ObservableObject {
     private var timer: DispatchSourceTimer?
     private var codexWatcher: UsageWatcher?
     private var watchedCodexPath: String?
+    private var recentCodexRollouts: [URL]?
+    private var codexCreators: [URL: CodexCreator] = [:]
     private var claudeWatcher: UsageFileWatcher?
     private let environment = ProcessInfo.processInfo.environment
     private var hasLoadedCache = false
@@ -503,6 +506,11 @@ final class UsageService: ObservableObject {
         }
     }
 
+    static func waitForFinalWrites(timeout: DispatchTime) {
+        _ = finalWrites.wait(timeout: timeout)
+        UsagePace.waitForFinalWrite(timeout: timeout)
+    }
+
     func stop() {
         guard let run = mainRun else { return }
         mainRun = nil
@@ -511,7 +519,9 @@ final class UsageService: ObservableObject {
         quotaWakeObservers.removeAll()
         let stoppedAt = Date()
         // Order the final flush after this run's service work and before a subsequent start.
+        Self.finalWrites.enter()
         queue.async {
+            defer { Self.finalWrites.leave() }
             self.quotaHistory.breakCoverage(at: stoppedAt, allowsQuiet: true, flush: true)
             // Hidden item or tray off: an unwritable history folder no longer keeps a 60 s retry alive.
             self.quotaHistory.cancelScheduledFlush()
@@ -697,7 +707,7 @@ final class UsageService: ObservableObject {
                 if let old = quotaLogins.removeValue(forKey: p) { quotaHistory.deactivate(old, at: Date()) }
                 quotaLocalSince[p] = Date()
                 quotaContext[p] = nil
-                if p == .codex { cancelBackfill() }
+                if p == .codex { cancelBackfill(); recentCodexRollouts = nil; codexCreators.removeAll() }
                 let i = index(p), cooldown = states[index(p)].cooldownUntil
                 generations[p] = (generations[p] ?? 0) + 1
                 clearResetState(p)
@@ -705,7 +715,7 @@ final class UsageService: ObservableObject {
                 states[i].cooldownUntil = cooldown
                 states[i].fetching = active.contains(p)
                 errorCounts[p] = 0; retryNotBefore[p] = nil
-                if p == .claude { blockedClaudeStamp = nil; knownClaudeStamp = nil; claudeLocalSince = Date() }
+                if p == .claude { pendingClaudeCache = nil; blockedClaudeStamp = nil; knownClaudeStamp = nil; claudeLocalSince = Date() }
                 else { knownCodexCredential = nil; rejectedCodexCredential = nil }
             }
             consumedResets.removeAll()
@@ -746,7 +756,7 @@ final class UsageService: ObservableObject {
         executable = codexExecutable()
         states[1].enabled = config.usageEnabled && config.usageCodexEnabled
         detectCodexSession(updateLogin: true)
-        let codexPath = UsageWatcher.resolvedPath(codexHome + "/sessions")
+        let codexPath = states[1].enabled ? UsageWatcher.resolvedPath(codexHome + "/sessions") : nil
         let claudePath = states[0].enabled && config.usageClaudeStatusLine == true
             ? support.appendingPathComponent("claude-usage.json").path : nil
         updateWatchers(codexPath: codexPath, claudePath: claudePath, run: run)
@@ -845,12 +855,17 @@ final class UsageService: ObservableObject {
         if hadReading { saveCache() }
     }
 
-    private func updateWatchers(codexPath: String, claudePath: String?, run: ModuleCancellation) {
+    private func updateWatchers(codexPath: String?, claudePath: String?, run: ModuleCancellation) {
         resourceQueue.async { [weak self] in
             guard let self, !run.isCancelled else { return }
             if self.watchedCodexPath != codexPath {
-                self.codexWatcher = UsageWatcher(paths: [codexPath], queue: self.resourceQueue) { [weak self] paths in
-                    self?.enqueueLocalEvents(paths, run: run)
+                self.codexWatcher = codexPath.map { root in
+                    UsageWatcher(paths: [root], queue: self.resourceQueue) { [weak self] paths, flags in
+                        self?.queue.async { [weak self] in
+                            guard let self, !run.isCancelled else { return }
+                            self.localCodexEvents(paths, flags: flags, root: root)
+                        }
+                    }
                 }
                 self.watchedCodexPath = codexPath
             }
@@ -858,20 +873,16 @@ final class UsageService: ObservableObject {
                 if self.claudeWatcher == nil {
                     self.claudeWatcher = UsageFileWatcher(path: claudePath, queue: self.resourceQueue,
                                                           descriptors: self.fileDescriptors) { [weak self] in
-                        self?.enqueueLocalEvents([claudePath], run: run)
+                        self?.queue.async { [weak self] in
+                            guard !run.isCancelled else { return }
+                            self?.readLocal(codex: false)
+                        }
                     }
                 }
                 self.claudeWatcher?.refresh()
             } else {
                 self.claudeWatcher = nil
             }
-        }
-    }
-
-    private func enqueueLocalEvents(_ paths: [String], run: ModuleCancellation) {
-        queue.async { [weak self] in
-            guard !run.isCancelled else { return }
-            self?.localEvents(paths)
         }
     }
 
@@ -1824,10 +1835,15 @@ final class UsageService: ObservableObject {
                 cache.restoreClaudeReading(into: &states[0], login: login, now: now)
             }
         }
-        if provider == .codex, let reading = state.reading, let login,
-           reading.date < (login.switchedAt ?? .distantPast) || (reading.codexProfile != nil && reading.codexProfile != login.profile.rawValue) {
-            states[index(provider)].reading = nil
-            states[index(provider)].windowObservations.removeAll()
+        if provider == .codex, let reading = state.reading {
+            if let login {
+                if reading.date < (login.switchedAt ?? .distantPast)
+                    || (reading.codexProfile != nil && reading.codexProfile != login.profile.rawValue) {
+                    states[index(provider)].clearReading()
+                }
+            } else if signedIn && quotaHistory.codexAccountDiffers(account?.account, directory: directory) {
+                states[index(provider)].clearReading()
+            }
         }
         if provider == .codex && account == nil && states[index(provider)].reading?.codexRolloutIdentified == true {
             states[index(provider)].reading?.codexRolloutIdentified = false
@@ -1905,7 +1921,7 @@ final class UsageService: ObservableObject {
             self.quotaEpoch += 1
             self.quotaHistory.breakCoverage(at: date, allowsQuiet: true, flush: asleep)
             self.quotaFeed.send(.discontinuity(nil))
-            if asleep { self.cancelBackfill() }
+            if asleep { self.cancelBackfill(); self.recentCodexRollouts = nil }
             else {
                 self.lastQuotaWake = date
                 for provider in UsageProvider.allCases { self.quotaLocalSince[provider] = date }
@@ -2027,15 +2043,38 @@ final class UsageService: ObservableObject {
         if !reading.windows.isEmpty { states[i].error = nil }
         saveCache()
     }
-    private func localEvents(_ paths: [String]) {
-        guard run?.isCancelled == false, !asleep else { return }
-        let root = UsageWatcher.resolvedPath(codexHome + "/sessions")
-        let local = UsageWatcher.resolvedPath(support.appendingPathComponent("claude-usage.json").path)
-        let resolved = paths.map(UsageWatcher.resolvedPath)
-        let codex = resolved.contains { $0 == root || $0.hasPrefix(root + "/") }
-        let claude = resolved.contains(local)
-        if codex || claude { readLocal(codex: codex, claude: claude) }
+    private func localCodexEvents(_ paths: [String], flags: [FSEventStreamEventFlags], root: String) {
+        guard states[1].enabled, !asleep, root == UsageWatcher.resolvedPath(codexHome + "/sessions") else { return }
+        let now = Date()
+        // Events skipped during the API window can change all three newest files.
+        if Self.hasFreshCodexAPI(states[1].reading, now: now) { recentCodexRollouts = nil }
+        let changed = Self.changedCodexRollouts(paths, flags: flags, enabled: states[1].enabled,
+                                               current: states[1].reading, now: now, baseline: recentCodexRollouts)
+        if changed?.isEmpty != true { readLocal(claude: false, changedCodex: changed) }
     }
+
+    // nil requests a full scan; an empty list needs no scan.
+    static func changedCodexRollouts(_ paths: [String], flags: [FSEventStreamEventFlags], enabled: Bool,
+                                     current: UsageReading?, now: Date, baseline: [URL]?) -> [URL]? {
+        guard enabled, !hasFreshCodexAPI(current, now: now) else { return [] }
+        let rescan = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped
+            | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagRootChanged)
+        guard let baseline, paths.count == flags.count, !flags.contains(where: { $0 & rescan != 0 }) else { return nil }
+        let removed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)
+        let known = Set(baseline.map(\.path))
+        if zip(paths, flags).contains(where: { known.contains($0.0) && $0.1 & removed != 0 }) { return nil }
+        return paths.map { URL(fileURLWithPath: $0) }.filter(isCodexRollout)
+    }
+
+    private static func isCodexRollout(_ url: URL) -> Bool {
+        url.lastPathComponent.hasPrefix("rollout-") && url.pathExtension == "jsonl"
+    }
+
+    private static func hasFreshCodexAPI(_ reading: UsageReading?, now: Date) -> Bool {
+        guard let reading, !reading.windows.isEmpty, let api = reading.apiDate else { return false }
+        return now.timeIntervalSince(api) <= 900
+    }
+
     static func mergingClaudeLocal(_ reading: UsageReading, previous: UsageReading?) -> UsageReading {
         var merged = reading
         merged.apiDate = previous?.apiDate
@@ -2044,23 +2083,42 @@ final class UsageService: ObservableObject {
         }
         return merged
     }
-    private func readLocal(codex: Bool = true, claude: Bool = true) {
+    private func readLocal(codex: Bool = true, claude: Bool = true, changedCodex: [URL]? = nil) {
         guard let run, !run.isCancelled, !asleep else { return }
         let fm = FileManager.default
-        let root = URL(fileURLWithPath: codexHome + "/sessions")
+        let root = URL(fileURLWithPath: UsageWatcher.resolvedPath(codexHome + "/sessions"))
         var newest: [(URL, Date)] = []
-        if codex && states[1].enabled, let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey], options: [.skipsHiddenFiles]) {
-            // Walk metadata only; retain just three paths and read at most 256 KiB per file.
-            let deadline = Date().addingTimeInterval(2)
-            for case let url as URL in enumerator {
-                if run.isCancelled { return }
-                if Date() >= deadline { log("usage: local scan reached time budget"); break }
-                guard url.lastPathComponent.hasPrefix("rollout-"), url.pathExtension == "jsonl" else { continue }
-                if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]), values.isRegularFile == true {
-                    newest.append((url, values.contentModificationDate ?? .distantPast)); newest.sort { $0.1 > $1.1 }
-                    if newest.count > 3 { newest.removeLast() }
-                }
+        if codex && states[1].enabled && !Self.hasFreshCodexAPI(states[1].reading, now: Date()) {
+            let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+            func consider(_ url: URL) {
+                guard Self.isCodexRollout(url),
+                      let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return }
+                newest.append((url, values.contentModificationDate ?? .distantPast))
+                newest.sort { $0.1 > $1.1 }
+                if newest.count > 3 { newest.removeLast() }
             }
+            var complete = true
+            if let changedCodex, let recentCodexRollouts {
+                // Re-create URLs so resource values from a previous walk are not reused.
+                var seen = Set<String>()
+                for path in (recentCodexRollouts + changedCodex).map(\.path) where seen.insert(path).inserted {
+                    guard path.hasPrefix(root.path + "/"), !path.dropFirst(root.path.count).contains("/.") else { continue }
+                    guard !run.isCancelled else { return }
+                    consider(URL(fileURLWithPath: path))
+                }
+            } else if let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) {
+                let deadline = Date().addingTimeInterval(2)
+                for case let url as URL in enumerator {
+                    guard !run.isCancelled else { return }
+                    if Date() >= deadline { complete = false; log("usage: local scan reached time budget"); break }
+                    consider(url)
+                }
+            } else { complete = false }
+            let selected = newest.map { $0.0 }
+            recentCodexRollouts = complete ? selected : nil
+            codexCreators = codexCreators.filter { selected.contains($0.key) }
+        } else if codex {
+            recentCodexRollouts = nil
         }
         // The active login may have changed since the last periodic identity check.
         if !newest.isEmpty { updateQuotaLogin(.codex, signedIn: states[index(.codex)].signedIn) }
@@ -2070,14 +2128,7 @@ final class UsageService: ObservableObject {
             guard !run.isCancelled else { return }
             guard let h = try? FileHandle(forReadingFrom: url) else { continue }
             defer { try? h.close() }
-            guard let size = try? h.seekToEnd() else { continue }
-            let offset = size > 262_144 ? size - 262_144 : 0
-            guard (try? h.seek(toOffset: offset)) != nil, let data = try? h.read(upToCount: 262_144) else { continue }
-            var lines = data.split(separator: 10)
-            if offset > 0 && !lines.isEmpty { lines.removeFirst() }
-            for line in lines {
-                if let event = UsageJSON.codexRollout(Data(line)) { events.append(event) }
-            }
+            events += Self.readCodexRollouts(h, creator: &codexCreators[url])
         }
         if let best = Self.latestCodexRollout(events, activeAccount: activeAccount,
                                              since: quotaLogins[.codex]?.switchedAt, now: Date(), current: states[index(.codex)].reading) {
@@ -2094,13 +2145,44 @@ final class UsageService: ObservableObject {
         }
         publish()
     }
+    struct CodexCreator {
+        let device: dev_t
+        let inode: ino_t
+        let ids: (account: String?, user: String?)?
+    }
+
+    static func readCodexRollouts(_ file: FileHandle, creator: inout CodexCreator?) -> [UsageJSON.CodexRollout] {
+        let limit = 262_144
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0 else { return [] }
+        if creator?.device != info.st_dev || creator?.inode != info.st_ino {
+            creator = nil
+            if (try? file.seek(toOffset: 0)) != nil, let head = try? file.read(upToCount: limit + 1),
+               let end = head.firstIndex(of: 10) {
+                let ids = UsageJSON.object(Data(head[..<end])).flatMap(UsageJSON.codexSessionCreator)
+                creator = CodexCreator(device: info.st_dev, inode: info.st_ino, ids: ids)
+            }
+        }
+        guard let size = try? file.seekToEnd() else { return [] }
+        let offset = size > UInt64(limit) ? size - UInt64(limit) : 0
+        guard (try? file.seek(toOffset: offset)) != nil, let data = try? file.read(upToCount: limit) else { return [] }
+        var lines = data.split(separator: 10)
+        if offset > 0 && !lines.isEmpty { lines.removeFirst() }
+        return lines.compactMap {
+            guard var event = UsageJSON.codexRollout(Data($0)) else { return nil }
+            event.creator = creator?.ids
+            return event
+        }
+    }
+
     static func latestCodexRollout(_ events: [UsageJSON.CodexRollout], activeAccount: QuotaAccount?, since: Date?, now: Date,
                                    current: UsageReading? = nil)
         -> (reading: UsageReading, identified: Bool)? {
-        if let api = current?.apiDate, current?.windows.isEmpty == false, now.timeIntervalSince(api) <= 900 { return nil }
+        if hasFreshCodexAPI(current, now: now) { return nil }
         let latest = events.filter {
             !$0.reading.windows.isEmpty && $0.reading.date >= (since ?? .distantPast)
                 && UsageJSON.observationDate($0.reading.date, now: now) != nil
+                && (activeAccount == nil || $0.identity(for: activeAccount) != .foreign)
         }.max { lhs, rhs in
             if lhs.reading.date == rhs.reading.date { return lhs.identity(for: activeAccount) != .matching && rhs.identity(for: activeAccount) == .matching }
             return lhs.reading.date < rhs.reading.date
@@ -2123,6 +2205,15 @@ final class UsageService: ObservableObject {
         func restoreClaudeReading(into state: inout UsageState, login: QuotaLogin?, now: Date) {
             guard let login, login.identified, login.profile == claudeProfile, state.available, state.reading == nil else { return }
             restoreReading(into: &state, now: now)
+        }
+
+        mutating func preservePendingClaude(_ pending: Cache?) {
+            let key = UsageProvider.claude.rawValue
+            guard readings[key] == nil, let pending, let directory = directories[key],
+                  pending.directories[key] == directory, let reading = pending.readings[key] else { return }
+            readings[key] = reading
+            observations?[key] = pending.observations?[key]
+            claudeProfile = pending.claudeProfile
         }
 
         func write(to url: URL) throws {
@@ -2175,9 +2266,10 @@ final class UsageService: ObservableObject {
         var readings: [String: UsageReading] = [:], cooldowns: [String: Date] = [:], counts: [String: Int] = [:]
         for s in states { readings[s.id] = s.reading; cooldowns[s.id] = s.cooldownUntil; counts[s.id] = failures[s.provider] }
         let observations = Dictionary(uniqueKeysWithValues: states.map { ($0.id, $0.windowObservations) })
-        let cache = Cache(directories: ["claude": claudeDir, "codex": codexHome], readings: readings,
+        var cache = Cache(directories: ["claude": claudeDir, "codex": codexHome], readings: readings,
                           cooldowns: cooldowns, failures: counts, observations: observations,
                           claudeProfile: quotaLogins[.claude].flatMap { $0.identified ? $0.profile : nil })
+        cache.preservePendingClaude(pendingClaudeCache)
         do {
             try cache.write(to: support.appendingPathComponent("usage-cache.json"))
         } catch { log("usage: cache write failed") }

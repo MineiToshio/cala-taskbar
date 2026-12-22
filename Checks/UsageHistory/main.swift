@@ -605,6 +605,8 @@ do {
     try FileManager.default.createDirectory(at: early, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: late, withIntermediateDirectories: true)
     var a = Data()
+    let older = date(-7 * 24 * 60)
+    appendLine(try rollout(older, 90, anchor: reset.addingTimeInterval(-7 * 86_400)), to: &a)
     appendLine(try rollout(date(2), 2), to: &a)
     appendLine(try rollout(date(30), 6), to: &a)
     try a.write(to: early.appendingPathComponent("rollout-a.jsonl"))
@@ -615,7 +617,7 @@ do {
     let account = QuotaAccount(account: "account", subject: "person")
     let pass = scan(UsageCodexBackfill(sessionsRoot: sessions, now: now, calendar: calendarUTC(), account: account))
     check(pass.foreignSeen && pass.candidates.allSatisfy { $0.provenance == .unlabeledStrict }
-          && pass.candidates.map(\.reading.date).sorted() == [date(2), date(30)],
+          && pass.candidates.map(\.reading.date).sorted() == [older, date(2), date(30)],
           "with a foreign identity only unlabeled rows outside its span survive a clean scan")
     check(UsageCodexBackfill.attributed(pass.candidates, key: key, anchors: [], switchedAt: nil, now: date(31)).isEmpty,
           "strict unlabeled rows need a fresh same-cycle API sample")
@@ -631,6 +633,20 @@ do {
                                          limits: .init(maxLineBytes: 1024)))
     check(hidden.foreignSeen && hidden.incompleteFiles == 1 && hidden.candidates.isEmpty,
           "an incomplete file in a multi-account archive withholds unlabeled rows everywhere")
+}
+
+do {
+    let short = QuotaSeries(provider: .codex, profile: profile, plan: "plus", meter: session, timeZoneID: utc)
+    let weeklyRows = Array(repeating: observation(date(1), 20, source: .rollout, attribution: .provisional), count: 100_001)
+    let shortRow = observation(date(1), 30, short, reset: date(120), source: .rollout, attribution: .provisional)
+    for (index, rows) in [weeklyRows + [shortRow], [shortRow] + weeklyRows].enumerated() {
+        let name = "large-import-\(index)"
+        let history = store(name)
+        history.replaceImport(rows, for: key, complete: true, now: now)
+        check(history.flush(), "large import is written")
+        let reloaded = store(name)
+        check(!buckets(reloaded).isEmpty && !buckets(reloaded, short).isEmpty, "both meters survive a large import")
+    }
 }
 
 do {
@@ -727,6 +743,45 @@ do {
     check(attributed.map(\.date).sorted() == [date(2), date(8), date(12), date(15)]
           && attributed.filter { $0.attribution == .provisional }.map(\.date) == [date(15)],
           "concurrent A at minute 8 cannot authorize either unlabeled row at minute 10; clean minute 15 survives")
+}
+
+do {
+    let partial = store("partial-conflict")
+    partial.replaceImport([observation(t, 10, source: .rollout, attribution: .verifiedArchive),
+                           observation(date(20), 15, source: .rollout, attribution: .verifiedArchive)],
+                          for: key, complete: false, now: now)
+    check(partial.flush() && gaps(partial).count == 1, "first-pass history is available")
+    partial.replaceImport([], for: key, complete: true, now: now)
+    check(partial.flush() && buckets(partial).isEmpty && gaps(partial).isEmpty,
+          "the final scan can withdraw all tentative readings from a conflicting file")
+}
+
+do {
+    let name = "revision-three"
+    let history = store(name)
+    let verified = [observation(t, 10, source: .rollout, attribution: .verifiedArchive),
+                    observation(date(20), 15, source: .rollout, attribution: .verifiedArchive)]
+    let provisional = observation(date(-90), 3, source: .rollout, attribution: .provisional)
+    history.replaceImport(verified + [provisional], for: key, complete: true, now: now)
+    history.ingest([observation(date(65), 20), observation(date(75), 22)], now: now)
+    check(history.flush() && history.importComplete(key), "seed the previous import")
+    let manifest = root.appendingPathComponent(name + "/manifest.json")
+    var header = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as! [String: Any]
+    header["importRevision"] = 3
+    try JSONSerialization.data(withJSONObject: header).write(to: manifest)
+    let upgrading = store(name)
+    check(!upgrading.importComplete(key) && buckets(upgrading).map(\.start) == [t, date(60)],
+          "the new import rechecks provisional rows and keeps verified and live history")
+    upgrading.replaceImport([], for: key, complete: false, now: now)
+    check(upgrading.flush(), "persist an interrupted rescan")
+    let resumed = store(name)
+    check(!resumed.importComplete(key) && buckets(resumed).map(\.deltaHundredths) == [500, 200]
+          && gaps(resumed).count == 1, "an incomplete archive cannot erase the verified prefix")
+    resumed.replaceImport(verified, for: key, complete: true, now: now)
+    check(resumed.flush(), "rebuild the previous import")
+    let migrated = store(name)
+    check(migrated.importComplete(key) && buckets(migrated).map(\.deltaHundredths) == [500, 200]
+          && gaps(migrated).count == 1, "replaying the archive duplicates neither debits nor gaps")
 }
 
 do {

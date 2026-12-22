@@ -98,7 +98,7 @@ final class Fixture {
         dir = root.appendingPathComponent(UUID().uuidString)
         target = dir.appendingPathComponent("Cala.app")
         let cache = dir.appendingPathComponent("cache")
-        image = cache.appendingPathComponent("local.cala/Updates/1.1.0-2/download.dmg")
+        image = cache.appendingPathComponent("local.cala/Updates/1.1.0-2/" + UUID().uuidString + ".dmg")
         tools.cacheDirectory = cache
         try mkdir(image.deletingLastPathComponent())
         try mkdir(dir)
@@ -307,6 +307,7 @@ func suite() throws {
     check(try UpdateJournal.read(in: noHelper.tools.supportDirectory()) == nil, "unarmed journal cancelled")
 
     let deferred = try Fixture()
+    deferred.tools.arm = UpdateWatch.start
     deferred.tools.beforeSwap = {
         check(try UpdateJournal.read(in: deferred.tools.supportDirectory())?.from == "1.0.0+99999",
               "pending identifies locked disk bundle")
@@ -323,11 +324,46 @@ func suite() throws {
     try fm.createSymbolicLink(at: releaseDir, withDestinationURL: cache.dir)
     let outside = cache.dir.appendingPathComponent(file.savedURL.lastPathComponent)
     try mkdir(outside)
-    try file.receive(movedCache.appendingPathComponent("download.dmg"), size: base.dmg.size)
+    try file.receive(movedCache.appendingPathComponent(cache.image.lastPathComponent), size: base.dmg.size)
     file.discard()
     check(fm.fileExists(atPath: outside.path) && !fm.fileExists(atPath: file.pinnedURL.path), "pinned download and unlink")
     do { _ = try DownloadFile(base: baseDir, manifest: base, saved: nil); check(false, "symlink cache rejected") }
     catch { check(true, "symlink cache rejected") }
+
+    let retained = try Fixture()
+    let cacheBase = retained.tools.cacheDirectory
+    let current = try DownloadFile(base: cacheBase, manifest: base, saved: retained.image)
+    let updates = retained.image.deletingLastPathComponent().deletingLastPathComponent()
+    let oldCache = updates.appendingPathComponent("1.0.0-1")
+    let emptyCache = updates.appendingPathComponent("1.0.1-2")
+    let link = updates.appendingPathComponent("1.0.2-3")
+    try mkdir(oldCache)
+    try mkdir(emptyCache)
+    for folder in [oldCache, emptyCache] { try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+    try imageBytes.write(to: oldCache.appendingPathComponent(UUID().uuidString + ".dmg"))
+    let mixed = updates.appendingPathComponent("1.0.3-4")
+    try fm.createDirectory(at: mixed, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let otherFile = mixed.appendingPathComponent("old.dmg")
+    let otherLink = mixed.appendingPathComponent(UUID().uuidString + ".dmg")
+    try imageBytes.write(to: otherFile)
+    try fm.createSymbolicLink(at: otherLink, withDestinationURL: retained.target)
+    try fm.createSymbolicLink(at: link, withDestinationURL: retained.dir)
+    DownloadFile.removeSuperseded(in: cacheBase, keeping: base)
+    let reused = try DownloadFile(base: cacheBase, manifest: base, saved: retained.image)
+    check(current.cached && reused.cached && reused.savedURL == current.savedURL, "current retry image survives cache cleanup")
+    check(!fm.fileExists(atPath: oldCache.path) && !fm.fileExists(atPath: emptyCache.path), "superseded cache folders removed")
+    check(fm.fileExists(atPath: link.path) && fm.fileExists(atPath: retained.target.path), "cache cleanup ignores symlinks")
+
+    check(try Data(contentsOf: otherFile) == imageBytes && fm.fileExists(atPath: otherLink.path),
+          "only managed images in a release folder are removed")
+    let redirected = retained.dir.appendingPathComponent("redirected")
+    try mkdir(redirected)
+    try fm.createSymbolicLink(at: redirected.appendingPathComponent("local.cala"),
+                              withDestinationURL: cacheBase.appendingPathComponent("local.cala"))
+    let untouched = mixed.appendingPathComponent(UUID().uuidString + ".dmg")
+    try imageBytes.write(to: untouched)
+    DownloadFile.removeSuperseded(in: redirected, keeping: base)
+    check(try Data(contentsOf: untouched) == imageBytes, "cache cleanup rejects an intermediate link")
 
     let live = try Fixture()
     let support = live.tools.supportDirectory()
@@ -363,12 +399,42 @@ func suite() throws {
     try Data("rollback".utf8).write(to: receipt)
     try journal.record("quit", in: support, runningBundle: live.target, runningID: runningID)
     check(try !journal.acceptsReceipt(in: support), "late quit cannot overwrite rollback claim")
-    try fm.removeItem(at: receipt)
+    let sentinel = support.appendingPathComponent("update-rollback")
+    let localBlock = support.appendingPathComponent("update-blocked.json")
+    let sharedBlock = live.dir.appendingPathComponent(UpdateJournal.blockPrefix + journal.to)
+    let stage = try journal.stage(for: live.target)
+    try mkdir(stage)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stage.path)
+    try Data().write(to: sentinel)
+    try Data().write(to: sharedBlock)
+    try JSONEncoder().encode([journal.to, "0.8.0+1"]).write(to: localBlock)
+    let liveLock = open(live.dir.appendingPathComponent(".cala-update.lock").path, O_CREAT | O_RDONLY, 0o664)
+    check(liveLock >= 0 && flock(liveLock, LOCK_EX | LOCK_NB) == 0, "launch recovery lock fixture")
+    func completeHealthy(_ id: String) throws -> Bool {
+        var complete = false
+        try UpdateJournal.withRecoveryLock(target: live.target, create: true) {
+            complete = try journal.completeHealthy(in: support, target: live.target, runningBuild: journal.to, runningID: id)
+        }
+        return complete
+    }
+    do { _ = try completeHealthy(runningID); check(false, "active helper keeps its journal") }
+    catch InstallResult.busy { check(try UpdateJournal.read(in: support) == journal, "active helper keeps its journal") }
+    close(liveLock)
+    check(try !completeHealthy("0:0") && UpdateJournal.read(in: support) == journal, "another executable cannot close the journal")
+    check(try completeHealthy(runningID), "healthy installed build closes the transaction")
+    check(try UpdateJournal.read(in: support) == nil && UpdateJournal.identity(at: live.target) == journal.to
+          && [sentinel, receipt, sharedBlock, stage].allSatisfy { !fm.fileExists(atPath: $0.path) },
+          "healthy recovery retains the installed build and clears transaction artifacts")
+    check(try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: localBlock)) == ["0.8.0+1"],
+          "healthy recovery clears only the installed build's block")
+
     ping()
     let other = UpdateJournal(from: journal.from, to: journal.to, previous: journal.previous, transaction: UUID())
     try other.write(in: support)
     RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     check(!fm.fileExists(atPath: receipt.path), "stale transaction cannot acknowledge")
+    try UpdateJournal.remove("update-pending.json", in: support)
+    guard case .installed = live.run() else { check(false, "healthy recovery permits the next install"); return }
 
     func contender() throws -> Int32 {
         let p = Process()
@@ -413,6 +479,51 @@ func suite() throws {
         check(try UpdateJournal.read(in: active.tools.supportDirectory()) == nil && !fm.fileExists(atPath: activeBackup.path),
               "deferred restart released after verified same-version replacement")
     }
+
+    let prepared = try Fixture()
+    let preparedSupport = prepared.tools.supportDirectory()
+    let pendingPreparation = UpdateJournal(from: "1.0.0+99999", to: "1.1.0+2",
+        previous: prepared.dir.appendingPathComponent(".cala-update.prepared/previous/Cala.app").path, transaction: UUID())
+    let abandoned = try pendingPreparation.stage(for: prepared.target)
+    try fm.createDirectory(at: abandoned, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let unrelated = abandoned.appendingPathComponent("block-not-a-reserve")
+    try imageBytes.write(to: unrelated)
+    let reserve = abandoned.appendingPathComponent("block-" + UUID().uuidString)
+    try Data().write(to: reserve)
+    try pendingPreparation.write(in: preparedSupport)
+    guard case .installed = prepared.run() else { check(false, "abandoned preparation can retry the same build"); return }
+    check(try UpdateJournal.sharedBlocksUnderLock(target: prepared.target).isEmpty
+          && prepared.tools.blocked().isEmpty, "abandoned preparation creates no block")
+
+    check(try Data(contentsOf: unrelated) == imageBytes && !fm.fileExists(atPath: reserve.path),
+          "preparation recovery removes only the helper reservation")
+
+    let relocated = try Fixture()
+    let movedSupport = relocated.tools.supportDirectory()
+    let oldParent = relocated.dir.appendingPathComponent("old-location")
+    let oldStage = oldParent.appendingPathComponent(".cala-update.previous")
+    try mkdir(oldStage)
+    let movedJournal = UpdateJournal(from: "1.0.0+99999", to: "1.1.0+2",
+        previous: oldStage.appendingPathComponent("previous/Cala.app").path, transaction: UUID())
+    try movedJournal.write(in: movedSupport)
+    let oldLock = open(oldParent.appendingPathComponent(".cala-update.lock").path, O_CREAT | O_RDONLY, 0o664)
+    check(oldLock >= 0 && flock(oldLock, LOCK_EX | LOCK_NB) == 0, "old install lock fixture")
+    func closeMoved() throws {
+        try UpdateJournal.withRecoveryLock(target: movedJournal.target, create: false) {
+            try movedJournal.closeMoved(in: movedSupport, runningTarget: relocated.target)
+        }
+    }
+    do { try closeMoved(); check(false, "old helper keeps its transaction") }
+    catch InstallResult.busy { check(try UpdateJournal.read(in: movedSupport) == movedJournal, "old helper keeps its transaction") }
+    close(oldLock)
+    try closeMoved()
+    check(fm.fileExists(atPath: oldStage.path), "transaction cleanup does not remove the old stage")
+    try movedJournal.write(in: movedSupport)
+    try fm.removeItem(at: oldParent)
+    try closeMoved()
+    check(try UpdateJournal.read(in: movedSupport) == nil && !fm.fileExists(atPath: oldParent.path),
+          "moving locations clears a stale journal without creating an old lock")
+    guard case .installed = relocated.run() else { check(false, "current copy can update after moving locations"); return }
 
     let diskFull = try Fixture()
     let diskSupport = diskFull.tools.supportDirectory()
@@ -477,6 +588,11 @@ func suite() throws {
     check(verification(stale.run(localFile: wrongFile)), "stale cache path rejected")
     check(try snapshot(stale.target) == oldBytes, "stale cache path cannot delete installed files")
 
+    let unmanaged = stale.image.deletingLastPathComponent().appendingPathComponent("other.dmg")
+    try Data("other".utf8).write(to: unmanaged)
+    check(verification(stale.run(localFile: unmanaged)) && fm.fileExists(atPath: unmanaged.path),
+          "a cache filename not created by the downloader is left alone")
+
     let inputLink = try Fixture()
     try fm.removeItem(at: inputLink.image)
     try fm.createSymbolicLink(at: inputLink.image, withDestinationURL: old.appendingPathComponent(resource))
@@ -490,6 +606,20 @@ func suite() throws {
     }
     try race.cleanFailure("target inode changed", unchanged: false) { $0 == .busy }
     check(try snapshot(target) == oldBytes && snapshot(elsewhere) == oldBytes, "replacement not overwritten")
+
+    let replacedStage = try Fixture()
+    var replacement: URL?
+    replacedStage.tools.beforeSwap = {
+        let pending = try UpdateJournal.read(in: replacedStage.tools.supportDirectory())!
+        let staged = URL(fileURLWithPath: pending.previous)
+        try fm.moveItem(at: staged, to: staged.deletingLastPathComponent().appendingPathComponent("moved"))
+        try mkdir(staged)
+        replacement = staged.appendingPathComponent("other")
+        try imageBytes.write(to: replacement!)
+        throw InstallResult.deferred
+    }
+    check(replacedStage.run() == .deferred, "cancel after stage replacement")
+    check(try Data(contentsOf: replacement!) == imageBytes, "cancelling preserves a replacement stage entry")
 
     let lateRace = try Fixture()
     let path = lateRace.target, moved = lateRace.dir.appendingPathComponent("moved")
@@ -556,6 +686,7 @@ func suite() throws {
     }
     for code in [EPERM, EACCES] {
         let f = try Fixture()
+        f.tools.arm = UpdateWatch.start
         f.tools.swap = { _, _ in errno = code; return -1 }
         try f.cleanFailure("macOS denial") { $0 == .blockedByMacOS }
     }

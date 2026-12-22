@@ -49,7 +49,7 @@ struct UsageResetsPane: View {
                 }
             }
             if let outcome = resets.consume { consumeStatus(outcome) }
-            if resets.failed && !resets.loading {
+            if resets.couldNotLoad {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(tx("Couldn’t load resets", "No se pudieron cargar los restablecimientos"), systemImage: "exclamationmark.circle")
                         .font(.system(size: 11)).flyoutSecondary().fixedSize(horizontal: false, vertical: true)

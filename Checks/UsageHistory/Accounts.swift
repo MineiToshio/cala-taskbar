@@ -14,6 +14,7 @@ func checkArchiveAccounts() throws {
     try checkMixedAccounts()
     try checkPlusGlobalReset()
     try checkImportRetries()
+    checkSuspendedAccount()
 }
 
 /// A zstd frame of raw blocks, enough to drive the backfill's compressed path without an encoder.
@@ -506,4 +507,22 @@ private func checkImportRetries() throws {
     // Another profile or time zone is another import.
     check({ if case .scan = waiting.step(for: QuotaImportKey(profile: profile, timeZoneID: "Europe/Madrid"), account: login) { return true } else { return false } }(),
           "an import of another key still scans")
+}
+
+
+private func checkSuspendedAccount() {
+    let history = store("suspended-account")
+    let directory = "/fixture/codex"
+    let a = QuotaAccount(account: "a", subject: nil)
+    check(history.login(provider: .codex, directory: directory, account: a, signedIn: true, now: date(0)) != nil,
+          "account A is known")
+    check(history.login(provider: .codex, directory: directory, account: nil, signedIn: false, now: date(1)) == nil,
+          "sign-out suspends the login")
+    let b = QuotaAccount(account: "b", subject: nil)
+    check(history.login(provider: .codex, directory: directory, account: b, signedIn: true,
+                        now: date(2), allowResume: false) == nil, "detection does not resume the suspended login")
+    check(history.codexAccountDiffers(b.account, directory: directory)
+          && !history.codexAccountDiffers(a.account, directory: directory)
+          && !history.codexAccountDiffers(nil, directory: directory),
+          "a suspended login still distinguishes a different account from the same or an unknown account")
 }

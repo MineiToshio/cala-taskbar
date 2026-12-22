@@ -187,10 +187,10 @@ check(delay(now.addingTimeInterval(-28*3600),0,nil,1) == 0, "overdue wake")
 for (failure,hours) in [1:1, 2:2, 3:4, 5:16, 6:24, 100:24] { check(delay(now,failure,nil,0) == Double(hours*3600), "backoff") }
 check(delay(now,2,100_000,0) == 100_000 && delay(now,2,3,0) == 7200, "Retry-After floor")
 for location in [AppLocationKind.other, .translocated, .diskImage] {
-    check(UpdateRules.installPath(location: location, bundleWritable: true, parentWritable: true) == .unsupported, "location")
+    check(UpdateRules.installPath(location: location, bundleName: "Cala.app", bundleWritable: true, parentWritable: true) == .unsupported, "location")
 }
 for bundle in [true,false] { for parent in [true,false] {
-    check(UpdateRules.installPath(location: .applications, bundleWritable: bundle, parentWritable: parent) ==
+    check(UpdateRules.installPath(location: .applications, bundleName: "Cala.app", bundleWritable: bundle, parentWritable: parent) ==
           (bundle && parent ? .ready : .needsAdmin), "write access")
 } }
 for excluded in 0...7 {
@@ -210,6 +210,9 @@ let config = UpdateFeed.configuration(version: "1.2.3", background: true)
 check(!config.httpShouldSetCookies && config.httpCookieStorage == nil && !config.allowsConstrainedNetworkAccess &&
       config.httpAdditionalHeaders?["User-Agent"] as? String == "Cala/1.2.3", "background network policy")
 check(UpdateFeed.configuration(version: "1", background: false).allowsConstrainedNetworkAccess, "foreground network policy")
+check(UpdateRules.installPath(location: .applications, bundleName: "Cala 2.app",
+                              bundleWritable: true, parentWritable: true) == .needsAdmin, "renamed bundle uses manual install")
+
 // A rollback notice survives cached re-evaluations, but a completed check replaces it. The failed build stays blocked.
 check(UpdateRules.keepsRollbackNotice(completedCheck: false), "rollback notice kept until a check completes")
 check(!UpdateRules.keepsRollbackNotice(completedCheck: true), "completed check replaces the rollback notice")
@@ -225,4 +228,3 @@ do {
                                blocked: ["1.1.0+2"], testURLs: false) == .upToDate, "blocked build stays up to date after the rollback is replaced")
 }
 print("PASS \(count) update core checks")
-

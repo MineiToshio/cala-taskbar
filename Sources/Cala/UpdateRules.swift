@@ -98,8 +98,8 @@ enum UpdateRules {
         enabled && path == .ready && idleSeconds >= idleThreshold && blockers == 0 && !presenting && !skipped && !blocked
     }
 
-    static func installPath(location: AppLocationKind, bundleWritable: Bool, parentWritable: Bool) -> InstallPath {
+    static func installPath(location: AppLocationKind, bundleName: String, bundleWritable: Bool, parentWritable: Bool) -> InstallPath {
         guard location == .applications else { return .unsupported }
-        return bundleWritable && parentWritable ? .ready : .needsAdmin
+        return bundleName == "Cala.app" && bundleWritable && parentWritable ? .ready : .needsAdmin
     }
 }

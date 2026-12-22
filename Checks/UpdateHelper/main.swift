@@ -68,6 +68,8 @@ private func watchCase(_ name: String, healthy: Bool, signedPrevious: Bool = tru
     let fakeOpen = support.appendingPathComponent("fake-open")
     try fm.createDirectory(at: support, withIntermediateDirectories: true)
     try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let unrelated = stage.appendingPathComponent("unrelated")
+    if name == "extra-entry" { try Data("keep".utf8).write(to: unrelated) }
     try makeApp(previous, version: "1.0.0", build: "120", sign: signedPrevious)
     try makeApp(target, version: "1.1.0", build: "131", sign: true)
     let corruptList = name == "unreadable-list"
@@ -146,7 +148,12 @@ private func watchCase(_ name: String, healthy: Bool, signedPrevious: Bool = tru
     let expectedLaunches = healthy ? "1.1.0\n" : changed ? "1.1.0\n" : name == "hung-open" ? "1.0.0\n" : "1.1.0\n1.0.0\n"
     expect(launchLog == expectedLaunches, "unexpected opens for \(name)")
     expect(fm.fileExists(atPath: sentinel.path) == full, "unexpected rollback sentinel")
-    expect(fm.fileExists(atPath: stage.path) == (changed || full), "unexpected stage cleanup for \(name)")
+    if name == "extra-entry" {
+        let entries = try fm.contentsOfDirectory(atPath: stage.path)
+        expect(entries == ["unrelated"], "only unrelated stage entries survive acceptance")
+    } else {
+        expect(fm.fileExists(atPath: stage.path) == (changed || full), "unexpected stage cleanup for \(name)")
+    }
     expect(fm.fileExists(atPath: pending.path) == (changed || full), "unexpected pending state for \(name)")
     expect(blockedBuilds == (healthy || full || changed ? ["0.9.0+119"] : ["0.9.0+119", "1.1.0+131"]),
            "unexpected blocked list for \(name)")
@@ -160,6 +167,7 @@ private func watchCase(_ name: String, healthy: Bool, signedPrevious: Bool = tru
 
 try watchCase("marker", healthy: true)
 try watchCase("quit", healthy: true)
+try watchCase("extra-entry", healthy: true)
 try watchCase("timeout", healthy: false)
 try watchCase("unsigned", healthy: false, signedPrevious: false)
 for fault in ["frozen", "wrong-inode", "unreadable-list", "hung-open", "restore-error", "replaced-backup", "block-write-failure"] {

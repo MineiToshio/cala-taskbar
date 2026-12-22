@@ -624,7 +624,9 @@ final class UsageCodexBackfill {
                 compatible = archivalAnchor.used <= lived.used + 1
             } else { compatible = false }
             return rows.filter { row in
-                row.attribution == .verifiedArchive || compatible
+                if row.attribution == .verifiedArchive { return true }
+                guard compatible, let lived else { return false }
+                return abs(row.reset.timeIntervalSince(lived.reset)) <= QuotaObservation.explicitResetJitter
             }
         }
 

@@ -237,6 +237,11 @@ final class UsagePace {
         case absent, unknown, unresolved, inactive, active(Int, Date)
     }
 
+    private static let finalWrite = DispatchGroup()
+    static func waitForFinalWrite(timeout: DispatchTime) {
+        _ = finalWrite.wait(timeout: timeout)
+    }
+
     private let worker = DispatchQueue(label: "local.cala.usage.forecast", qos: .utility)
     private var entries: [MeterKey: Entry] = [:]
     private var nextAllowed: [MeterKey: TimeInterval] = [:]
@@ -302,7 +307,11 @@ final class UsagePace {
         refreshTimer?.invalidate()
         refreshTimer = nil
         scheduledForecasts.removeAll()
-        worker.async { self.legacyHistory?.save(now: Date(), force: true) }
+        Self.finalWrite.enter()
+        worker.async {
+            defer { Self.finalWrite.leave() }
+            self.legacyHistory?.save(now: Date(), force: true)
+        }
         entries.removeAll()
         nextAllowed.removeAll()
         states.removeAll()
@@ -939,7 +948,7 @@ final class UsagePace {
     }
 
     private static func alertContext(_ state: UsageState, _ window: UsageWindow, now: Date) -> AlertContext? {
-        guard state.available, state.reading?.codexRolloutIdentified != false, (0..<100).contains(window.used),
+        guard state.available, state.reading?.codexRolloutIdentified != false, (0...100).contains(window.used),
               let reset = UsageJSON.boundedDate(window.resetsAt), reset > now,
               let observation = state.observation(for: window), !observation.inactive,
               !isStale(observation.observedAt, meter: observation.meter, now: now),
