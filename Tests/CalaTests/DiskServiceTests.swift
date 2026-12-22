@@ -39,15 +39,25 @@ final class DiskServiceTests: XCTestCase {
 
     func testNestedFoldersAndHardLinksCountOneAllocationInEitherScanOrder() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = fixture.appendingPathComponent("real/root", isDirectory: true)
         let child = root.appendingPathComponent("child", isDirectory: true)
         try fm.createDirectory(at: child, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
+        defer { try? fm.removeItem(at: fixture) }
         let file = child.appendingPathComponent("file")
         try Data(repeating: 42, count: 65536).write(to: file)
         let one = DiskService.size(of: child.path).bytes
         XCTAssertGreaterThan(one, 0)
         XCTAssertEqual(DiskService.size(of: root.path, excluding: [child.path]).bytes, 0)
+        let alias = fixture.appendingPathComponent("alias", isDirectory: true)
+        try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: "real")
+        let linkedRoot = alias.appendingPathComponent("root", isDirectory: true)
+        let linkedChild = linkedRoot.appendingPathComponent("child", isDirectory: true)
+        XCTAssertEqual(DiskService.size(of: alias.path).bytes, 0)
+        XCTAssertEqual(DiskService.size(of: linkedRoot.path).bytes, one)
+        XCTAssertEqual(DiskService.size(of: linkedRoot.path, excluding: [linkedChild.path]).bytes, 0)
+        XCTAssertEqual(DiskService.size(of: fixture.path, excluding: [alias.path]).bytes, one)
+        XCTAssertEqual(DiskService.size(of: fixture.path, excluding: [alias.path, linkedChild.path]).bytes, 0)
         try fm.linkItem(at: file, to: child.appendingPathComponent("second"))
         try fm.linkItem(at: file, to: root.appendingPathComponent("third"))
         let paths = [child.path, root.path]

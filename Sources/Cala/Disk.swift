@@ -361,7 +361,11 @@ final class DiskService: ObservableObject {
     static func size(of path: String, excluding: [String] = [], cancel: ModuleCancellation? = nil,
                      links: HardLinks = HardLinks(), row: Int = 0) -> (bytes: Int64, partial: Bool) {
         guard cancel?.isCancelled != true else { return (0, true) }
-        let skip = Set(excluding)
+        // Match the enumerator's spelling of linked ancestors, keeping a final symlink as its own entry.
+        let skip = Set(excluding.map { excluded in
+            let url = URL(fileURLWithPath: excluded, isDirectory: true)
+            return (try? url.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath) ?? excluded
+        })
         let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .isDirectoryKey, .linkCountKey]
         var partial = false
         guard let e = FileManager.default.enumerator(at: URL(fileURLWithPath: path, isDirectory: true), includingPropertiesForKeys: Array(keys),
@@ -369,7 +373,10 @@ final class DiskService: ObservableObject {
         var total: Int64 = 0
         for case let u as URL in e {
             if cancel?.isCancelled == true { return (total, true) }
-            if !skip.isEmpty, skip.contains(u.path) { e.skipDescendants(); continue }
+            if !skip.isEmpty, skip.contains(u.path) {
+                if u.hasDirectoryPath { e.skipDescendants() }
+                continue
+            }
             guard let v = try? u.resourceValues(forKeys: keys), v.isDirectory != true else { continue }
             let bytes = Int64(v.totalFileAllocatedSize ?? 0)
             if bytes > 0, (v.linkCount ?? 1) > 1,
