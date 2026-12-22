@@ -3,7 +3,7 @@ import XCTest
 @testable import Cala
 
 final class XDGCacheSourceTests: XCTestCase {
-    func testChangedRootIsPartialOnlyAfterFreeingSpace() throws {
+    func testChangedRootIsPartialOnlyAfterAnUnlink() throws {
         let fixture = try CacheSourceFixture()
         let build = try fixture.directory("Build"), logs = try fixture.directory("Logs")
         let file = try fixture.file("Build/file", data: Data(repeating: 1, count: 8192))
@@ -22,8 +22,9 @@ final class XDGCacheSourceTests: XCTestCase {
         XCTAssertTrue(wtExists(added))
         let bytes = try XCTUnwrap(result.freedBytes)
         XCTAssertGreaterThan(bytes, 0)
-        XCTAssertEqual(result.partialDeletion?.deletedFolders, [diskBytes(bytes)])
-        XCTAssertEqual(result.partialDeletion?.keptFolders, [try XCTUnwrap(result.problems.first)])
+        XCTAssertEqual(result.partialDeletion?.deletedFolders, ["Build"])
+        XCTAssertEqual(result.partialDeletion?.keptFolders, ["Logs"])
+        XCTAssertTrue(try XCTUnwrap(result.problems.first).hasPrefix(logs + ":"))
     }
 
     func testConfiguredCredentialAndModelStorageStayProtectedWithoutAListingSource() throws {

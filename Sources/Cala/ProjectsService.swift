@@ -251,7 +251,12 @@ final class ProjectsService: ObservableObject {
         let diskFolders = store?.config.diskFolders ?? []
         let worker = Task.detached(priority: .utility) {
             let known = serverPaths + Cleanup.projectPaths(extra: diskFolders)
-            let paths = Set(known.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
+            var paths = Set<String>()
+            for path in known {
+                guard !Task.isCancelled else { return [String: String]() }
+                paths.insert(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+            }
+            guard !Task.isCancelled else { return [String: String]() }
             var origins: [String: [String]] = [:]
             for path in paths.sorted() {
                 guard !Task.isCancelled else { return [String: String]() }

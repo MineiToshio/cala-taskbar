@@ -4302,7 +4302,7 @@ struct RepoContext {
         let oh = WorktreeGit.readText(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd: root, timeout: 30)
         let ohRef = oh.out.trimmingCharacters(in: .whitespacesAndNewlines)
         if oh.status == 0, ohRef.hasPrefix("refs/remotes/origin/") { mainBranch = String(ohRef.dropFirst("refs/remotes/origin/".count)) }
-        if mainBranch.map({ !refExists("refs/heads/" + $0) }) ?? true {
+        if mainBranch.map({ !refExists("refs/heads/" + $0) && !refExists("refs/remotes/origin/" + $0) }) ?? true {
             mainBranch = ["main", "master"].first { refExists("refs/heads/" + $0) }
         }
         // Not found: nothing counts as merged ("main" is only a label; the current branch is never taken for it).

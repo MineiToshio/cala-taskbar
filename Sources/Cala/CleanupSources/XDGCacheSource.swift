@@ -237,9 +237,14 @@ enum CacheSourceSupport {
                                                       verifyVersions: verifyVersions, stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
         var problems = removal.problems
         if roots.count < offered.count { problems.append(changed) }
-        let partial = removal.bytes > 0 ? problems.first.map {
-            CleanupPartialDeletion(deletedFolders: [diskBytes(removal.bytes)], keptFolders: [$0])
-        } : nil
+        let retained = Set(offered).subtracting(removal.completed)
+        func names(_ paths: Set<String>) -> [String] {
+            let prefix = offered.reduce(roots[0]) { $0.commonPrefix(with: $1) }
+            let parent = String(prefix.prefix(upTo: prefix.lastIndex(of: "/") ?? prefix.startIndex))
+            return paths.map { WorktreeCleanupCore.relative($0, to: parent) ?? $0 }.sorted()
+        }
+        let partial = !removal.unlinked.isEmpty && !retained.isEmpty
+            ? CleanupPartialDeletion(deletedFolders: names(removal.unlinked), keptFolders: names(retained)) : nil
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes, partialDeletion: partial)
     }
 }

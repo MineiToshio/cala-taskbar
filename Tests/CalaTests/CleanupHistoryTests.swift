@@ -42,6 +42,17 @@ final class CleanupHistoryTests: XCTestCase {
         return run
     }
 
+    func testBoundedFlushTimesOutThenDrainsTheFinalRecord() throws {
+        let queue = DispatchQueue(label: "test.cleanup-history")
+        let history = CleanupHistory(directory: directory, queue: queue)
+        queue.suspend()
+        _ = finishedRun(history)
+        XCTAssertFalse(history.flush(timeout: .now() + 0.1))
+        queue.resume()
+        XCTAssertTrue(history.flush(timeout: .now() + 1))
+        XCTAssertEqual(try records(history.url).last?["type"] as? String, "end")
+    }
+
     func testRunItemAndEndRecordsHaveTheDocumentedShape() throws {
         let history = history()
         let run = history.beginRun(info())

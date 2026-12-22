@@ -197,7 +197,7 @@ struct WorktreeRow: Identifiable, Equatable {
     func matchesPreviewLosses(_ checked: WorktreeRow) -> Bool {
         checked.node.ignoredPaths == node.ignoredPaths && checked.ignoredLossSummary == ignoredLossSummary
             && checked.node.untrackedPaths == node.untrackedPaths
-            && checked.node.omittedFiles == node.omittedFiles
+            && checked.node.omittedFiles.isSubset(of: node.omittedFiles)
             && checked.node.pinnedInventory?.metadataCount == (node.pinnedInventory?.metadataCount ?? node.previewMetadataCount)
     }
 
@@ -223,7 +223,8 @@ struct WorktreeRow: Identifiable, Equatable {
 
     func preselectedForCleanup(now: Date = Date()) -> Bool {
         agentManaged && !checkingState && node.ownershipVerified && node.otherOwner == nil && node.filterReview == nil
-            && finishedForCleanup && node.inMain && node.branch != mainBranch && !node.ignoredActivityIncomplete
+            && finishedForCleanup && node.inMain && node.branch != mainBranch
+            && node.branch != "main" && node.branch != "master" && !node.ignoredActivityIncomplete
             && verdict == .cleanMerged && snapshotWarning == nil && !isActive(now: now)
     }
 

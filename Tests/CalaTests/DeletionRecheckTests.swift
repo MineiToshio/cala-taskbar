@@ -26,6 +26,30 @@ final class DeletionRecheckTests: XCTestCase {
         return pending ? result : result.pinInventory(isCancelled: { false })
     }
 
+    func testStagedBytesMayReduceButNeverAddPreviewOmissions() throws {
+        let (sb, wt) = try fixture()
+        func resize(_ name: String, to megabytes: UInt64) throws {
+            let file = try FileHandle(forWritingTo: URL(fileURLWithPath: wt + "/" + name))
+            defer { try? file.close() }
+            try file.truncate(atOffset: megabytes * 1024 * 1024)
+        }
+        for name in ["a", "b", "c"] {
+            try sb.write(name, "", in: wt)
+            try resize(name, to: 72)
+        }
+        try sb.git(["add", "a"], in: wt)
+        var preview = try row(sb, pending: true)
+        XCTAssertNotNil(Core.previewWorktree(&preview.node, isCancelled: { false }))
+        XCTAssertEqual(preview.node.omittedFiles, ["c"])
+        let checked = try XCTUnwrap(preview.prepareInventory(isCancelled: { false }))
+        XCTAssertTrue(checked.node.omittedFiles.isEmpty)
+        XCTAssertTrue(preview.matchesPreviewLosses(checked))
+        try resize("b", to: 101)
+        let grown = try XCTUnwrap(preview.prepareInventory(isCancelled: { false }))
+        XCTAssertTrue(grown.node.omittedFiles.contains("b"))
+        XCTAssertFalse(preview.matchesPreviewLosses(grown))
+    }
+
     func testSearchRightsUseACLAndMembership() throws {
         let f = try CleanupShardFixture()
         defer { try? f.remove() }
