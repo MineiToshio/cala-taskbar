@@ -1645,6 +1645,21 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(candidates.isEmpty)
     }
 
+    func testCloneCandidatesUseCodexTablePaths() throws {
+        let fixture = try CacheSourceFixture()
+        for name in ["single", "double", "a\"b", "comment"] { try fixture.directory(name + "/.git") }
+        let config = """
+        [projects.'\(fixture.home)/single'] # one
+        [projects."\(fixture.home)/double"]
+        [projects."\(fixture.home)/a\\\"b"]
+        # [projects."\(fixture.home)/comment"]
+        [projects.'\(fixture.home)/missing']
+        """
+        try fixture.file(".codex/config.toml", data: Data(config.utf8))
+        XCTAssertEqual(Cleanup.projectPaths(extra: [], home: fixture.home),
+                       ["single", "double", "a\"b"].map { fixture.home + "/" + $0 })
+    }
+
     func testCloneCandidatesStopAtCancellation() throws {
         let fixture = try CacheSourceFixture()
         let root = try fixture.directory("projects")

@@ -542,10 +542,8 @@ enum Cleanup {
             out += projects.keys
         }
         guard !isCancelled() else { return [] }
-        if let toml = try? String(contentsOfFile: home + "/.codex/config.toml", encoding: .utf8),
-           let regex = try? NSRegularExpression(pattern: #"\[projects\."([^"]+)"\]"#) {
-            let range = NSRange(toml.startIndex..., in: toml)
-            for m in regex.matches(in: toml, range: range) { if let r = Range(m.range(at: 1), in: toml) { out.append(String(toml[r])) } }
+        if let toml = try? String(contentsOfFile: home + "/.codex/config.toml", encoding: .utf8) {
+            out += ProjectDiscovery.codexConfigPaths(toml)
         }
         for root in extra {
             guard !isCancelled() else { return [] }

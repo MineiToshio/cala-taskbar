@@ -245,7 +245,7 @@ enum ProjectDiscovery {
         string.hasSuffix("\n") ? String(string.dropLast()) : string
     }
 
-    private static func codexConfigPaths(_ toml: String) -> [String] {
+    static func codexConfigPaths(_ toml: String) -> [String] {
         let pattern = #"(?m)^\h*\[projects\.(?:"((?:[^"\\\r\n]|\\.)*)"|'([^'\r\n]+)')\]\h*(?:#[^\r\n]*)?\r?$"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         return regex.matches(in: toml, range: NSRange(toml.startIndex..., in: toml)).compactMap { match in
