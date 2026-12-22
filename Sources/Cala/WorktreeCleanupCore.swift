@@ -209,7 +209,13 @@ struct WorktreeIgnoredLossSummary: Equatable {
         guard !known.isEmpty else { return nil }
         for separator in path.indices where path[separator] == 47 {
             let prefix = path.prefix(upTo: separator)
-            if known.contains(prefix) { return prefix }
+            guard known.contains(prefix) else { continue }
+            if prefix.split(separator: 47).last == Data(".turbo".utf8) {
+                let child = path.suffix(from: separator + 1)
+                guard let relative = String(data: child, encoding: .utf8),
+                      WorktreeCleanupCore.isTurboOutput(relative) else { return nil }
+            }
+            return prefix
         }
         return nil
     }
@@ -3098,7 +3104,7 @@ enum WorktreeCleanupCore {
     }
 
     private static let projectDependencyLayouts: [ProjectDependencyLayout] = [
-        .init(directories: ["node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache"],
+        .init(directories: ["node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".turbo/cache", ".parcel-cache"],
               manifests: ["package.json"], locks: ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]),
         .init(directories: ["Pods"], manifests: ["Podfile"], locks: ["Podfile.lock"]),
         .init(directories: [".venv", "venv"], manifests: ["pyproject.toml", "requirements.txt", "Pipfile"],
@@ -3111,6 +3117,20 @@ enum WorktreeCleanupCore {
               locks: ["gradle.lockfile"]),
         .init(directories: ["vendor/bundle"], manifests: ["Gemfile"], locks: ["Gemfile.lock"]),
     ]
+
+    static func isTurboOutput(_ relative: String) -> Bool {
+        guard let slash = relative.firstIndex(of: "/") else { return relative.hasPrefix("turbo-") && relative.hasSuffix(".log") }
+        return generatedPairs.contains { $0.0 == ".turbo" && $0.1 == relative[..<slash] }
+    }
+
+    private static func holdsOnlyTurboOutput(_ path: String) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
+        return names.allSatisfy { name in
+            let child = path + "/" + name
+            if isRealDirectory(child) { return isTurboOutput(name + "/") }
+            return isRegularFile(child) && isTurboOutput(name)
+        }
+    }
 
     private static func requirementsArePinned(_ text: String) -> Bool {
         let exact = #"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._, -]+\])?\s*==\s*v?[0-9][A-Za-z0-9._+!-]*(?:\s*;[^#]+)?$"#
@@ -3224,6 +3244,7 @@ enum WorktreeCleanupCore {
         let git = wt + "/.git"
         guard owned(wt), owned(git), let rel = relative(path, to: wt), realDirectoryChain(wt: wt, rel: rel),
               !pathExists(git + "/index.lock"), errno == ENOENT else { return nil }
+        if path.hasSuffix("/.turbo"), !holdsOnlyTurboOutput(path) { return nil }
         let parent = (path as NSString).deletingLastPathComponent
         var inputs = Set<String>()
         var checksWorkspace = false

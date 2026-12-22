@@ -8,6 +8,31 @@ final class WorktreeDeletionTests: XCTestCase {
         super.tearDown()
     }
 
+    func testTurboSettingsAreExplicitInPreviewAndInventory() throws {
+        let sb = try WTSandbox(), wt = sb.base + "/topic"
+        try sb.write("package.json", "{}")
+        try sb.write("package-lock.json", "{}")
+        try sb.write(".gitignore", ".turbo/\n")
+        try sb.commit("package")
+        try sb.addWorktree(wt, branch: "topic")
+        for file in ["cache/item", "cookies/id", "daemon/log", "runs/build", "turbo-1.log"] {
+            try sb.write(".turbo/" + file, "generated", in: wt)
+        }
+        let config = ".turbo/config.json"
+        for linked in [false, true] {
+            if linked { try sb.write(config, "settings", in: wt) }
+            let scan = WorktreeCleanupCore.scan(repoRoot: sb.repo, busyDirs: [], readOnly: true, pinInventory: false)
+            var node = try XCTUnwrap(scan.roots.first)
+            XCTAssertNotNil(WorktreeCleanupCore.previewWorktree(&node, isCancelled: { false }))
+            let preview = node.ignoredLossSummary
+            XCTAssertEqual(preview.explicitPaths, linked ? [Data(config.utf8)] : [])
+            XCTAssertEqual(preview.rebuildFolders, [".turbo"])
+            WorktreeCleanupCore.pinForDeletion(&node)
+            XCTAssertNotNil(node.pinnedInventory)
+            XCTAssertEqual(node.ignoredLossSummary, preview)
+        }
+    }
+
     func testIgnoredDraftAndPatch() throws {
         let sb = try WTSandbox(), wt = sb.repo + "/.claude/worktrees/topic"
         try sb.write(".git/info/exclude", ".next/\n")

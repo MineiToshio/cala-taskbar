@@ -39,6 +39,25 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
+    func testTurboCleanupKeepsProjectSettings() throws {
+        for linked in [false, true] {
+            let name = linked ? "linked" : "plain"
+            let checkout = try project(name, folder: false)
+            try fixture.write(Data(".turbo/\n".utf8), at: name + "/.git/info/exclude")
+            for file in ["cache/item", "runs/build", "turbo-1.log"] {
+                try fixture.write(Data([1]), at: name + "/.turbo/" + file)
+            }
+            if linked { try fixture.write(Data([2]), at: name + "/.turbo/config.json") }
+            let source = ProjectSpaceSource(), ctx = fixture.context(projects: [checkout])
+            let row = try XCTUnwrap(source.discover(ctx).first)
+            let turbo = checkout.repoRoot + "/.turbo"
+            XCTAssertEqual(row.paths, [linked ? turbo + "/cache" : turbo])
+            XCTAssertTrue(source.perform(row, ctx).done)
+            XCTAssertFalse(wtExists(turbo + "/cache/item"))
+            XCTAssertEqual(wtExists(turbo + "/config.json"), linked)
+        }
+    }
+
     func testWorkspaceLockfilesCoverOnlyTheirMembers() throws {
         let locks = [
             ("npm", "package-lock.json", #"{"packages":{"":{},"packages/app":{}}}"#),
