@@ -625,7 +625,7 @@ struct UpdateJournal: Codable, Equatable {
 
     var target: URL {
         URL(fileURLWithPath: previous).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Cala.app").resolvingSymlinksInPath()
+            .deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent("Cala.app")
     }
 
     static func fileID(_ info: stat) -> String { "\(UInt32(bitPattern: info.st_dev)):\(info.st_ino)" }
@@ -743,20 +743,97 @@ struct UpdateJournal: Codable, Equatable {
         return build == to ? .incoming : .superseded
     }
 
+    static func withRecoveryLock(target: URL, create: Bool, _ recover: () throws -> Void) throws {
+        let parentFD = open(target.deletingLastPathComponent().path, directoryFlags)
+        if parentFD < 0 && !create && errno == ENOENT {
+            try recover()
+            return
+        }
+        let parent = try descriptor(parentFD)
+        let name = ".cala-update.lock"
+        let fd = openat(parent.fileDescriptor, name, readFlags | (create ? O_CREAT : 0), 0o664)
+        if fd < 0 && !create && errno == ENOENT {
+            try recover()
+            return
+        }
+        let lock = try descriptor(fd)
+        try withExtendedLifetime(lock) {
+            let info = try status(lock)
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  flock(fd, LOCK_EX | LOCK_NB) == 0, sameEntry(parent, name, info) else { throw InstallResult.busy }
+            try recover()
+        }
+    }
+
+    // Called under the recorded location's recovery lock.
+    func closeMoved(in support: URL, runningTarget: URL) throws {
+        guard target.path != runningTarget.path, try Self.read(in: support) == self else { return }
+        try clearPending(in: support)
+    }
+
+    // Called under the install lock after the running build has passed its launch delay.
+    func completeHealthy(in support: URL, target: URL, runningBuild: String, runningID: String?) throws -> Bool {
+        guard producedRunning(runningBuild, target: target), let runningID,
+              try Self.read(in: support) == self, try diskState(at: target) == .incoming else { return false }
+        _ = try stage(for: target)
+        let parent = try descriptor(open(target.deletingLastPathComponent().path, directoryFlags))
+        let bundle = try descriptor(openat(parent.fileDescriptor, "Cala.app", directoryFlags))
+        let bundleInfo = try status(bundle)
+        let diskID = try Self.executableID(in: bundle)
+        guard diskID == runningID, executableID.map({ $0 == diskID }) ?? true,
+              try Self.identity(at: volumeURL(bundleInfo)) == to, sameEntry(parent, "Cala.app", bundleInfo) else { return false }
+
+        let blockFile = support.appendingPathComponent("update-blocked.json")
+        var blocked = try Self.readBlocked(in: support)
+        if blocked.remove(to) != nil {
+            try JSONEncoder().encode(blocked.sorted()).write(to: blockFile, options: .atomic)
+            let file = try descriptor(open(blockFile.path, readFlags))
+            let dir = try descriptor(open(support.path, directoryFlags))
+            guard fsync(file.fileDescriptor) == 0, fsync(dir.fileDescriptor) == 0 else { throw posixError() }
+        }
+        if unlinkat(parent.fileDescriptor, Self.blockPrefix + to, 0) == 0 {
+            guard fsync(parent.fileDescriptor) == 0 else { throw posixError() }
+        } else if errno != ENOENT { throw posixError() }
+        try cleanStage(for: target)
+        try clearPending(in: support)
+        return true
+    }
+
+    private func clearPending(in support: URL) throws {
+        try Self.remove("update-rollback", in: support)
+        try Self.remove(marker, in: support)
+        try Self.remove("update-pending.json", in: support)
+    }
+
+    private static func readBlocked(in support: URL) throws -> Set<String> {
+        let file = support.appendingPathComponent("update-blocked.json")
+        do { return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: file)) }
+        catch let e as CocoaError where e.code == .fileReadNoSuchFile { return [] }
+    }
+
     // Called under flock. Even if the volume filled up during rollback, the
     // original pending record survives until the failed identity is durable.
-    static func reconcileRestored(in support: URL, target: URL) throws {
+    @discardableResult
+    static func reconcileRestored(in support: URL, target: URL) throws -> Bool {
         guard let pending = try read(in: support) else {
             // Older clients could unlink pending before clearing the watchdog sentinel.
             try remove("update-rollback", in: support)
-            return
+            return false
         }
         _ = try pending.stage(for: target)
         let disk = try pending.diskState(at: target)
-        if disk == .incoming { return }
+        if disk == .incoming { return false }
         if disk == .superseded {
             try pending.closeSuperseded(in: support, target: target)
-            return
+            return false
+        }
+        var blocked = try readBlocked(in: support)
+        let restoring = pending.transaction == nil || blocked.contains(pending.to)
+            || FileManager.default.fileExists(atPath: support.appendingPathComponent("update-rollback").path)
+        guard restoring else {
+            try pending.cleanStage(for: target)
+            try pending.clearPending(in: support)
+            return false
         }
         let parts = pending.to.components(separatedBy: "+")
         guard parts.count == 2, AppVersion(version: parts[0], build: parts[1]) != nil else {
@@ -771,9 +848,6 @@ struct UpdateJournal: Codable, Equatable {
         guard fstatat(parent.fileDescriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
               entry.st_mode & S_IFMT == S_IFREG, fsync(parent.fileDescriptor) == 0 else { throw posixError() }
         let file = support.appendingPathComponent("update-blocked.json")
-        var blocked: Set<String>
-        do { blocked = try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: file)) }
-        catch let e as CocoaError where e.code == .fileReadNoSuchFile { blocked = [] }
         if blocked.insert(pending.to).inserted {
             try JSONEncoder().encode(blocked.sorted()).write(to: file, options: .atomic)
         }
@@ -783,9 +857,8 @@ struct UpdateJournal: Codable, Equatable {
         guard fsync(dir.fileDescriptor) == 0 else { throw posixError() }
         do { try pending.cleanStage(for: target) }
         catch { log("update: restored bundle stage cleanup: \(error)") }
-        try remove("update-rollback", in: support)
-        try remove(pending.marker, in: support)
-        try remove("update-pending.json", in: support)
+        try pending.clearPending(in: support)
+        return true
     }
 
     private func closeSuperseded(in support: URL, target: URL) throws {

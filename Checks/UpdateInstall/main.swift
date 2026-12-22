@@ -363,12 +363,42 @@ func suite() throws {
     try Data("rollback".utf8).write(to: receipt)
     try journal.record("quit", in: support, runningBundle: live.target, runningID: runningID)
     check(try !journal.acceptsReceipt(in: support), "late quit cannot overwrite rollback claim")
-    try fm.removeItem(at: receipt)
+    let sentinel = support.appendingPathComponent("update-rollback")
+    let localBlock = support.appendingPathComponent("update-blocked.json")
+    let sharedBlock = live.dir.appendingPathComponent(UpdateJournal.blockPrefix + journal.to)
+    let stage = try journal.stage(for: live.target)
+    try mkdir(stage)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stage.path)
+    try Data().write(to: sentinel)
+    try Data().write(to: sharedBlock)
+    try JSONEncoder().encode([journal.to, "0.8.0+1"]).write(to: localBlock)
+    let liveLock = open(live.dir.appendingPathComponent(".cala-update.lock").path, O_CREAT | O_RDONLY, 0o664)
+    check(liveLock >= 0 && flock(liveLock, LOCK_EX | LOCK_NB) == 0, "launch recovery lock fixture")
+    func completeHealthy(_ id: String) throws -> Bool {
+        var complete = false
+        try UpdateJournal.withRecoveryLock(target: live.target, create: true) {
+            complete = try journal.completeHealthy(in: support, target: live.target, runningBuild: journal.to, runningID: id)
+        }
+        return complete
+    }
+    do { _ = try completeHealthy(runningID); check(false, "active helper keeps its journal") }
+    catch InstallResult.busy { check(try UpdateJournal.read(in: support) == journal, "active helper keeps its journal") }
+    close(liveLock)
+    check(try !completeHealthy("0:0") && UpdateJournal.read(in: support) == journal, "another executable cannot close the journal")
+    check(try completeHealthy(runningID), "healthy installed build closes the transaction")
+    check(try UpdateJournal.read(in: support) == nil && UpdateJournal.identity(at: live.target) == journal.to
+          && [sentinel, receipt, sharedBlock, stage].allSatisfy { !fm.fileExists(atPath: $0.path) },
+          "healthy recovery retains the installed build and clears transaction artifacts")
+    check(try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: localBlock)) == ["0.8.0+1"],
+          "healthy recovery clears only the installed build's block")
+
     ping()
     let other = UpdateJournal(from: journal.from, to: journal.to, previous: journal.previous, transaction: UUID())
     try other.write(in: support)
     RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     check(!fm.fileExists(atPath: receipt.path), "stale transaction cannot acknowledge")
+    try UpdateJournal.remove("update-pending.json", in: support)
+    guard case .installed = live.run() else { check(false, "healthy recovery permits the next install"); return }
 
     func contender() throws -> Int32 {
         let p = Process()
@@ -413,6 +443,42 @@ func suite() throws {
         check(try UpdateJournal.read(in: active.tools.supportDirectory()) == nil && !fm.fileExists(atPath: activeBackup.path),
               "deferred restart released after verified same-version replacement")
     }
+
+    let prepared = try Fixture()
+    let preparedSupport = prepared.tools.supportDirectory()
+    let pendingPreparation = UpdateJournal(from: "1.0.0+99999", to: "1.1.0+2",
+        previous: prepared.dir.appendingPathComponent(".cala-update.prepared/previous/Cala.app").path, transaction: UUID())
+    try pendingPreparation.write(in: preparedSupport)
+    guard case .installed = prepared.run() else { check(false, "abandoned preparation can retry the same build"); return }
+    check(try UpdateJournal.sharedBlocksUnderLock(target: prepared.target).isEmpty
+          && prepared.tools.blocked().isEmpty, "abandoned preparation creates no block")
+
+    let relocated = try Fixture()
+    let movedSupport = relocated.tools.supportDirectory()
+    let oldParent = relocated.dir.appendingPathComponent("old-location")
+    let oldStage = oldParent.appendingPathComponent(".cala-update.previous")
+    try mkdir(oldStage)
+    let movedJournal = UpdateJournal(from: "1.0.0+99999", to: "1.1.0+2",
+        previous: oldStage.appendingPathComponent("previous/Cala.app").path, transaction: UUID())
+    try movedJournal.write(in: movedSupport)
+    let oldLock = open(oldParent.appendingPathComponent(".cala-update.lock").path, O_CREAT | O_RDONLY, 0o664)
+    check(oldLock >= 0 && flock(oldLock, LOCK_EX | LOCK_NB) == 0, "old install lock fixture")
+    func closeMoved() throws {
+        try UpdateJournal.withRecoveryLock(target: movedJournal.target, create: false) {
+            try movedJournal.closeMoved(in: movedSupport, runningTarget: relocated.target)
+        }
+    }
+    do { try closeMoved(); check(false, "old helper keeps its transaction") }
+    catch InstallResult.busy { check(try UpdateJournal.read(in: movedSupport) == movedJournal, "old helper keeps its transaction") }
+    close(oldLock)
+    try closeMoved()
+    check(fm.fileExists(atPath: oldStage.path), "transaction cleanup does not remove the old stage")
+    try movedJournal.write(in: movedSupport)
+    try fm.removeItem(at: oldParent)
+    try closeMoved()
+    check(try UpdateJournal.read(in: movedSupport) == nil && !fm.fileExists(atPath: oldParent.path),
+          "moving locations clears a stale journal without creating an old lock")
+    guard case .installed = relocated.run() else { check(false, "current copy can update after moving locations"); return }
 
     let diskFull = try Fixture()
     let diskSupport = diskFull.tools.supportDirectory()
