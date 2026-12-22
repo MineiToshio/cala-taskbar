@@ -160,4 +160,64 @@ mv() {
         if fail:
             assert str(shared_app) in result.stderr
 print("PASS standalone uninstall handles Trash name collisions and reports failed moves")
+
+install = Path("install.sh").read_text()
+after_publish = install.split("\npublish\n", 1)[1].split('\nif ! rm -rf "$LEGACY_DIR/', 1)[0]
+harness = r'''
+set -euo pipefail
+PB=mock_plistbuddy
+mock_plistbuddy() { [[ "$MODE" != migration ]]; }
+launchctl() { :; }
+pgrep() { return 1; }
+pkill() {
+    [[ -f "$HOME/Library/Application Support/Cala/relaunch-pending" ]]
+    print quit >> "$HOME/calls"
+}
+open() {
+    print open >> "$HOME/calls"
+    if [[ "$MODE" == retry ]]; then
+        [[ -f "$HOME/first-open" ]] && return 0
+        touch "$HOME/first-open"
+    fi
+    return 1
+}
+defaults() {
+    if [[ "$1" == read ]]; then
+        print -r -- "$TEST_DELAY"
+    else
+        print -r -- "$*" >> "$HOME/calls"
+    fi
+}
+killall() { print -r -- "restart $*" >> "$HOME/calls"; }
+'''
+with tempfile.TemporaryDirectory(prefix="cala-install-relaunch-") as tmp:
+    root = Path(tmp).resolve()
+    for mode, pending, delay, status in [
+        ("migration", True, "1000", 1),
+        ("retry", True, "1000", 0),
+        ("owned", True, "1000.0", 1),
+        ("user-delay", True, "0.4", 1),
+        ("released", False, "1000", 1),
+    ]:
+        home = root / mode
+        support = home / "Library" / "Application Support" / "Cala"
+        old_plist, plist, dest = home / "old.plist", home / "current.plist", home / "Applications" / "Cala.app"
+        assert all(path != root and path.is_relative_to(root) for path in [home, support, old_plist, plist, dest])
+        support.mkdir(parents=True)
+        config = support / "config.json"
+        original = json.dumps({"dockOverridePending": pending})
+        config.write_text(original)
+        if mode == "migration":
+            old_plist.touch()
+        (home / "calls").touch()
+        result = subprocess.run(["/bin/zsh", "-f", "-c", harness + after_publish], capture_output=True, text=True,
+                                env={**os.environ, "HOME": str(home), "OLD_PLIST": str(old_plist), "PLIST": str(plist),
+                                     "DEST": str(dest), "uid": str(os.getuid()), "MODE": mode, "TEST_DELAY": delay})
+        calls = (home / "calls").read_text().splitlines()
+        expected = [] if mode == "migration" else ["quit", "quit", "open", "open"]
+        if mode == "owned":
+            expected += ["delete com.apple.dock autohide-delay", "restart Dock"]
+        assert result.returncode == status and calls == expected, (mode, result.returncode, calls, result.stderr)
+        assert config.read_text() == original
+print("PASS installer retries relaunch and gives the Dock back if both attempts fail")
 PY

@@ -282,6 +282,16 @@ PUBLISH
 # Publish while Cala is still running, so a failed copy or cancelled password prompt leaves it alone.
 publish
 
+# Preserve the old login choice for Cala to migrate to SMAppService at first launch.
+if [[ -f "$OLD_PLIST" ]]; then
+  if [[ ! -f "$PLIST" ]]; then
+    mv "$OLD_PLIST" "$PLIST"
+    $PB -c "Set :Label local.cala" "$PLIST"
+  else
+    rm -f "$OLD_PLIST"
+  fi
+fi
+
 # The new bundle is on disk. Wait for the running copy to quit before opening it.
 # The marker tells the quitting copy to keep the native Dock hidden: the new copy hides it again at once, and giving it
 # back in between restarts the Dock twice, which shows it for a moment each time.
@@ -305,16 +315,13 @@ if pgrep -u "$uid" -x Cala >/dev/null; then
   exit 1
 fi
 
-# Preserve the old login choice for Cala to migrate to SMAppService at first launch.
-if [[ -f "$OLD_PLIST" ]]; then
-  if [[ ! -f "$PLIST" ]]; then
-    mv "$OLD_PLIST" "$PLIST"
-    $PB -c "Set :Label local.cala" "$PLIST"
-  else
-    rm -f "$OLD_PLIST"
+if ! open "$DEST" && ! open "$DEST"; then
+  config="${relaunch_marker:h}/config.json"
+  if [[ "$(/usr/bin/plutil -extract dockOverridePending raw -o - "$config" 2>/dev/null)" == "true" &&
+        "$(defaults read com.apple.dock autohide-delay 2>/dev/null)" =~ '^1000([.]0+)?$' ]]; then
+    if defaults delete com.apple.dock autohide-delay; then killall Dock 2>/dev/null || true; fi
   fi
-fi
-if ! open "$DEST"; then
+  rm -f "$relaunch_marker" || true
   print -u2 "Cala was installed. Use the command below to open it. / Cala se instaló. Usa el comando de abajo para abrirla."
   print -u2 "  open $DEST"
   exit 1
