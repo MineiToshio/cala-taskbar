@@ -149,7 +149,7 @@ struct MailPane: View {
             service.panelClosed()
         }
         .onChange(of: service.messages) { _, messages in
-            if let reading, !messages.contains(where: { $0.id == reading.id }) {
+            if let reading, service.leftInbox(reading) {
                 self.reading = nil
             }
             if !selection.isEmpty {
@@ -928,9 +928,9 @@ private struct MailReader: View {
                 service.markUnread(message)
                 close()
             }
-            if service.canArchive(message) {
+            if service.canArchive(message, fromReader: true) {
                 MailToolbarButton(title: tx("Archive", "Archivar"), symbol: "archivebox") {
-                    service.archive(message)
+                    service.archive(message, fromReader: true)
                     close()
                 }
             }

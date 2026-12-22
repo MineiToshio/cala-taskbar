@@ -1277,14 +1277,32 @@ final class MailService: ObservableObject {
         }
     }
 
-    func canArchive(_ message: MailMessage) -> Bool {
-        guard let snapshot = snapshots[message.accountID], snapshot.canArchive else { return false }
-        return loaded(message.accountID).ids.contains(message.id)
+    /// An open message can fall below the synced window while it is still in the inbox.
+    func leftInbox(_ message: MailMessage) -> Bool {
+        let id = message.accountID
+        guard let snapshot = snapshots[id], snapshot.validity == message.uidValidity else { return true }
+        if messages.contains(where: { $0.id == message.id }) { return false }
+        guard let lowest = snapshot.messages.map(\.uid).min(), message.uid < lowest else { return true }
+        return overlays[id]?.entries.contains { entry in
+            guard entry.state != .held else { return false }
+            switch entry.effect {
+            case let .hide(messageID): return messageID == message.id
+            case let .hideMany(messageIDs): return messageIDs.contains(message.id)
+            default: return false
+            }
+        } ?? false
     }
 
-    func archive(_ message: MailMessage) {
+    func canArchive(_ message: MailMessage) -> Bool { canArchive(message, fromReader: false) }
+
+    func canArchive(_ message: MailMessage, fromReader: Bool) -> Bool {
+        guard let snapshot = snapshots[message.accountID], snapshot.canArchive else { return false }
+        return fromReader ? !leftInbox(message) : loaded(message.accountID).ids.contains(message.id)
+    }
+
+    func archive(_ message: MailMessage, fromReader: Bool = false) {
         let tapped = MailTiming.now()
-        guard canArchive(message) else { return }
+        guard canArchive(message, fromReader: fromReader) else { return }
         dropDeferredRead(message.id)
         enqueue(.archive(currentValidity(for: message)), for: message.accountID, tapped: tapped,
                 effect: .hide(messageID: message.id))

@@ -972,3 +972,32 @@ func checkMailServiceAttachmentLists() async throws {
                held && settled && h.service.attachmentLists.isEmpty)
     }
 }
+
+@MainActor
+func checkMailServiceReaderWindow() async throws {
+    let world = manyRows(Array(1...26))
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 25), let bottom = h.row(2), let interior = h.row(10), let newest = h.row(26) else {
+        expect("MailService reader window fixture synced", false)
+        return
+    }
+    world.mutate {
+        $0.messages.removeAll { $0.uid == 10 }
+        for uid: UInt32 in 27...28 { $0.messages.append(.init(uid: uid, unread: false, raw: FakeIMAPWorld.simpleRaw(uid))) }
+    }
+    h.service.refresh()
+    let shifted = await h.settle { h.shows(28) }
+    expect("MailService reader can keep a message displaced by new mail and still archive it",
+           shifted && !h.shows(2) && !h.service.leftInbox(bottom) && h.service.canArchive(bottom, fromReader: true))
+    expect("MailService reader closes for a message deleted inside the window", !h.shows(10) && h.service.leftInbox(interior))
+    h.service.archive(bottom, fromReader: true)
+    expect("MailService reader recognizes a local archive below the window", h.service.leftInbox(bottom))
+    let archived = await h.settle { world.count("UID MOVE 2 ") == 1 }
+    expect("MailService reader archive reaches the server below the window", archived)
+    world.on("DONE", .drop)
+    world.mutate { $0.validity = 8 }
+    h.service.refresh()
+    let changed = await h.settle { h.service.messages.first?.uidValidity == 8 }
+    expect("MailService reader closes when UIDVALIDITY changes", changed && h.service.leftInbox(newest))
+}
