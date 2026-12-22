@@ -227,3 +227,42 @@ with tempfile.TemporaryDirectory(prefix="cala-install-relaunch-") as tmp:
         assert config.read_text() == original
 print("PASS installer retries relaunch and gives the Dock back if both attempts fail")
 PY
+
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+python3 -E - "$out/QuitCode.swift" <<'PY'
+import sys
+from pathlib import Path
+
+app = Path("Sources/Cala/main.swift").read_text()
+relaunch = Path("Sources/Cala/Lifecycle.swift").read_text().split("enum Relaunch {", 1)[1]
+quit = "    func applicationShouldTerminate(" + app.split("    func applicationShouldTerminate(", 1)[1].split("    func applicationWillTerminate(", 1)[0]
+source = "        let source = DispatchSource.makeSignalSource(signal: SIGTERM" + app.split("        let source = DispatchSource.makeSignalSource(signal: SIGTERM", 1)[1].split("        source.resume()\n", 1)[0]
+update = "    static func quitForUpdate() {" + relaunch.split("    static func quitForUpdate() {", 1)[1].split("\n    }\n", 1)[0] + "\n    }\n"
+Path(sys.argv[1]).write_text(f"""import AppKit
+final class AppDelegate: NSObject, NSApplicationDelegate {{
+    private var receivedTerminationSignal = false
+    private var terminationSource: DispatchSourceSignal?
+    private var quitLimit: Timer?
+{quit}
+    func installSignalSource() {{
+{source}        source.resume()
+    }}
+}}
+enum Relaunch {{
+    static var helperReopens = false
+{update}}}
+""")
+PY
+swiftc -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-quit" "$out/QuitCode.swift" Checks/Quit/main.swift
+quits() { # mode, expected result: a hang prints "still running"
+    local result=$("$out/cala-quit" "$1")
+    [[ "$result" == "$2" ]] || { print -u2 "FAIL quit: $1: $result"; exit 1; }
+}
+quits save-stuck-quit "quit unsaved"
+quits save-stuck-update "update unsaved"
+quits save-stuck-signal "quit unsaved"
+quits save-ends-update "update saved"
+quits save-ends-signal "quit saved"
+quits modal-signal "quit saved"
+print "PASS quitting waits for an account being saved, never without a limit"

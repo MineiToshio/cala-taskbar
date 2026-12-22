@@ -193,9 +193,12 @@ enum Relaunch {
 
     /// Quit so the update helper can swap the bundle and reopen Cala.
     static func quitForUpdate() {
-        helperReopens = true
-        defer { helperReopens = false }
-        NSApp.terminate(nil)
+        // Outside the caller's main-queue block, so a mail account being saved can finish while AppKit waits.
+        RunLoop.main.perform(inModes: [.common]) {
+            helperReopens = true
+            defer { helperReopens = false }
+            NSApp.terminate(nil)
+        }
     }
 
     /// Start the helper only after AppKit commits to quitting and module cleanup has finished.
