@@ -497,6 +497,16 @@ expect("A deleted or forbidden Vercel project leaves authorized project results 
        && authorizedDeployments?.compactMap(\.deploymentID) == ["dpl_refresh"]
        && authorizedDeployments?.first?.state == .failed)
 
+let checkFailure = ProjectFailure(kind: .ci, id: "fixture", label: "fixture")
+var checkBaseline: [ProjectFailure]?
+var checkAlerts: [Int] = []
+for (current, incomplete) in [([checkFailure], false), ([], true), ([checkFailure], false),
+                              ([], false), ([checkFailure], false)] {
+    checkAlerts.append(ProjectsCore.newlyFailed(previous: checkBaseline, current: current).count)
+    checkBaseline = ProjectsCore.githubFailureBaseline(previous: checkBaseline, current: current, incomplete: incomplete)
+}
+expect("GitHub: an incomplete read preserves the failure alert baseline", checkAlerts == [0, 0, 0, 0, 1])
+
 let throttledProjects = Set((0..<10).map { String(format: "prj_%02d", $0) })
 let retryAt = Date().addingTimeInterval(600)
 let throttled = await ProjectsCore.vercelProjectDeployments(recent: [], directory: throttledProjects) { id, _ in

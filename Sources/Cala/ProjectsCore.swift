@@ -1757,6 +1757,13 @@ enum ProjectsCore {
         return current.filter { seen.insert($0.notificationID).inserted }
     }
 
+    static func githubFailureBaseline(previous: [ProjectFailure]?, current: [ProjectFailure],
+                                      incomplete: Bool) -> [ProjectFailure] {
+        guard incomplete, let previous else { return current }
+        var seen = Set(current.map(\.notificationID))
+        return current + previous.filter { seen.insert($0.notificationID).inserted }
+    }
+
     static func trayTitle(_ count: Int, partial: Bool = false) -> (english: String, spanish: String) {
         let countText = count == 1 ? ("1 pending", "1 pendiente") : ("\(count) pending", "\(count) pendientes")
         let english = "Projects · " + countText.0
