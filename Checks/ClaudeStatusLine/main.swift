@@ -194,12 +194,13 @@ private func run() throws {
         expect("Install rejects linked settings and leaves the target intact",
                bytes == original && !fm.fileExists(atPath: linkedBackup.path))
     }
-    try fm.removeItem(at: settings)
-    try original.write(to: settings)
     let unrelated = try coordinator().reconcile(enabled: false, directory: linked.path)
     let targetAfterCleanup = try Data(contentsOf: credential)
+    let linkAfterCleanup = try fm.destinationOfSymbolicLink(atPath: settings.path)
     expect("Optional cleanup leaves unrelated linked settings untouched",
-           unrelated == .removed && targetAfterCleanup == original)
+           unrelated == .removed && targetAfterCleanup == original && linkAfterCleanup == credential.path)
+    try fm.removeItem(at: settings)
+    try original.write(to: settings)
 
     try fm.createSymbolicLink(at: linkedBackup, withDestinationURL: credential)
     do {
