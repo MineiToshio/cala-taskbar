@@ -538,6 +538,10 @@ expect("Every built-in tiles; overlaps, holes and an empty layout do not",
        ZoneTemplates.ids.allSatisfy { ZoneTiling.tiles(ZoneTemplates.zones($0)) }
        && !ZoneTiling.tiles([rect(0, 0, 0.6, 1), rect(0.5, 0, 0.5, 1)]) && !ZoneTiling.tiles([rect(0, 0, 0.5, 1)])
        && !ZoneTiling.tiles([]) && ZoneTiling.tiles([rect(0, 0, 0.3333331, 1), rect(0.3333336, 0, 0.6666664, 1)]))
+expect("Tiles refuses gaps wider than the divider tolerance even when the area is close",
+       !ZoneTiling.tiles([rect(0, 0, 0.499, 1), rect(0.5, 0, 0.5, 1)])
+       && !ZoneTiling.tiles([rect(0, 0, 0.49, 0.1), rect(0.5, 0, 0.5, 0.1), rect(0, 0.1, 1, 0.9)])
+       && ZoneTiling.tiles([rect(0, 0, 0.4997, 1), rect(0.5, 0, 0.5, 1)]))
 expect("Mode is inferred from geometry: built-ins Linked, overlapping or blank Free; a stored mode wins",
        ZoneTemplates.seedState().layouts.allSatisfy { $0.mode == .linked }
        && ZoneLayout(name: "Overlap", zones: [Zone(rect: rect(0, 0, 0.7, 1)), Zone(rect: rect(0.3, 0, 0.7, 1))]).mode == .free

@@ -168,7 +168,37 @@ enum ZoneTiling {
             for j in zones.indices where j > i && ZoneLinking.overlaps(zones[i], zones[j]) { return false }
         }
         // Inside the screen and not overlapping, so they cover it exactly when their areas add up to it.
-        return abs(zones.map(\.area).reduce(0, +) - 1) <= 4 * slack
+        guard abs(zones.map(\.area).reduce(0, +) - 1) <= 4 * slack else { return false }
+        for i in zones.indices {
+            let border = borderEdges(zones[i])
+            for edge in [ZoneSnapping.Edges.left, .right, .top, .bottom] where !border.contains(edge) {
+                if !edgeIsShared(zones, index: i, edge: edge) { return false }
+            }
+        }
+        return true
+    }
+
+    /// An interior divider has a matching edge along its full span, possibly across several neighbours.
+    private static func edgeIsShared(_ zones: [ZoneRect], index: Int, edge: ZoneSnapping.Edges) -> Bool {
+        let horizontal = edge == .left || edge == .right
+        let isMax = edge == .right || edge == .bottom
+        func position(_ zone: ZoneRect, max: Bool) -> Double {
+            horizontal ? (max ? zone.maxX : zone.x) : (max ? zone.maxY : zone.y)
+        }
+        func span(_ zone: ZoneRect) -> (Double, Double) {
+            horizontal ? (zone.y, zone.maxY) : (zone.x, zone.maxX)
+        }
+        let divider = position(zones[index], max: isMax)
+        let (start, end) = span(zones[index])
+        let neighbours = zones.filter { abs(position($0, max: !isMax) - divider) <= slack }
+            .map(span).sorted { $0.0 < $1.0 }
+        var reached = start
+        for (low, high) in neighbours {
+            if low > reached + slack { break }
+            reached = max(reached, high)
+            if reached >= end - slack { return true }
+        }
+        return false
     }
 
     /// Edges of the zone that lie on the screen's border. In Linked mode they are not draggable (a hole would open).
