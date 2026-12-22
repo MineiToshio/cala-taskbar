@@ -90,12 +90,18 @@ enum LoginItem {
     /// Older versions started at login through a LaunchAgent pointing at a fixed path. Move that choice to Login Items
     /// once, keeping it on only if it was on, and only for an installed copy (never a build folder).
     static func migrateLegacy() {
+        guard AppLocation.isInstalled, legacyAgents.contains(where: { FileManager.default.fileExists(atPath: $0.path) })
+        else { return }
+        if savedPreference == nil { defaults.set(true, forKey: desiredKey) }
+        removeLegacyAgents()
+    }
+
+    static func removeLegacyAgents() {
         let fm = FileManager.default
         let found = legacyAgents.filter { fm.fileExists(atPath: $0.path) }
         guard !found.isEmpty else { return }
         for url in found { try? fm.removeItem(at: url) }
         log("login item: removed legacy launch agent(s) \(found.map(\.lastPathComponent))")
-        if AppLocation.isInstalled, savedPreference == nil { defaults.set(true, forKey: desiredKey) }
     }
 
     static func openSystemSettings() {
@@ -277,7 +283,7 @@ enum Uninstaller {
         MenuBarIcons.restoreForTrayStop(store)
         // 2. Stop starting at login and stop the crash watchdog.
         LoginItem.set(false)
-        LoginItem.migrateLegacy()
+        LoginItem.removeLegacyAgents()
         Watchdog.cleanExit()
         store.config.relaunchOnCrash = false
         Watchdog.sync(store)
