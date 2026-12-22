@@ -72,6 +72,7 @@ final class WifiInfo {
     let loc = CLLocationManager()
     private let scanQueue = DispatchQueue(label: "local.cala.wifi.scan", qos: .utility)
     private var scanning = false
+    private var scanRevision = 0
     private var runID: UUID?
 
     func start() {
@@ -82,6 +83,11 @@ final class WifiInfo {
 
     func stop() {
         runID = nil
+        clearResults()
+    }
+
+    func clearResults() {
+        scanRevision += 1
         nearby.removeAll()
         objects.removeAll()
     }
@@ -96,6 +102,7 @@ final class WifiInfo {
     }
     func scan() {
         guard let runID, !scanning, let i = CWWiFiClient.shared().interface(), i.powerOn() else { return }
+        let revision = scanRevision
         scanning = true
         scanQueue.async {
             let nets = (try? i.scanForNetworks(withSSID: nil)) ?? []
@@ -106,7 +113,7 @@ final class WifiInfo {
             }
             DispatchQueue.main.async {
                 self.scanning = false
-                guard self.runID == runID else { self.scan(); return }
+                guard self.runID == runID, self.scanRevision == revision else { self.scan(); return }
                 self.nearby = out; self.objects = objs
             }
         }

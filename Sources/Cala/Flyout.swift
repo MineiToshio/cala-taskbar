@@ -203,6 +203,7 @@ struct FlyoutView: View {
 struct WifiPane: View {
     @ObservedObject var model: TaskbarModel
     @State private var rev = 0
+    @State private var retryScan = false
     var body: some View {
         let w = WifiInfo.shared
         let cur = w.current
@@ -236,7 +237,18 @@ struct WifiPane: View {
             Divider().padding(.vertical, 2)
             LinkRow(title: tx("Wi-Fi Settings…", "Ajustes de Wi-Fi…"), pane: "com.apple.wifi-settings-extension")
         }
-        .onAppear { WifiInfo.shared.scan() }
+        .onAppear { w.scan() }
+        .onChange(of: model.wifiOn) { _, on in
+            retryScan = on
+            if on { w.scan() } else { w.clearResults() }
+        }
+        .task(id: retryScan) {
+            guard retryScan else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, model.wifiOn, w.nearby.isEmpty,
+                  PermissionCenter.shared.granted(.location) else { return }
+            w.scan()
+        }
         .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in rev += 1 }
     }
 }
