@@ -477,7 +477,7 @@ enum WindowService {
         Task { @MainActor in
             guard !run.isCancelled else { return }
             let windows = await ThumbCache.shared.scWindows(ids: [w.id])
-            await ThumbCache.shared.capture(windows, shouldCapture: { _ in !run.isCancelled })
+            await ThumbCache.shared.capture(windows, shouldCapture: { _ in run.isCancelled ? .skip : .capture })
             guard !run.isCancelled else { return }
             AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
         }
@@ -615,27 +615,43 @@ final class ThumbCache {
         return content.windows.filter { ids.contains($0.windowID) && $0.frame.width > 1 }
     }
 
-    /// Captures already-resolved windows; the main-thread predicate is rechecked before publishing each image.
+    enum CaptureDecision { case capture, skip, retryLater }
+
+    /// A timeout ends the batch so the caller can wait before trying again.
+    @discardableResult
     func capture(_ windows: [SCWindow], width: CGFloat = 720,
-                 shouldCapture: @escaping @MainActor (CGWindowID) -> Bool = { _ in true }) async {
-        for w in windows {
-            guard !Task.isCancelled else { break }
-            guard w.frame.width > 1, await MainActor.run(body: { shouldCapture(w.windowID) }) else { continue }
+                 shouldCapture: @escaping @MainActor (CGWindowID) async -> CaptureDecision = { _ in .capture }) async -> Bool {
+        let byID = Dictionary(windows.filter { $0.frame.width > 1 }.map { ($0.windowID, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        return await capture(ids: windows.map(\.windowID), shouldCapture: shouldCapture) { id in
+            guard let window = byID[id] else { return nil }
             let cfg = SCStreamConfiguration()
-            let scale = width / w.frame.width
-            cfg.width = max(1, Int(w.frame.width * scale))
-            cfg.height = max(1, Int(w.frame.height * scale))
+            let scale = width / window.frame.width
+            cfg.width = max(1, Int(width))
+            cfg.height = max(1, Int(window.frame.height * scale))
             cfg.showsCursor = false
-            if let img = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: cfg) {
-                guard !Task.isCancelled else { break }
-                await MainActor.run {
-                    guard !Task.isCancelled, shouldCapture(w.windowID) else { return }
-                    store(NSImage(cgImage: img, size: .zero), id: w.windowID)
-                }
-            }
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
+            return NSImage(cgImage: image, size: .zero)
+        }
+    }
+
+    @MainActor func capture(ids: [CGWindowID],
+                            shouldCapture: @MainActor (CGWindowID) async -> CaptureDecision,
+                            image: (CGWindowID) async -> NSImage?) async -> Bool {
+        for id in ids {
+            guard !Task.isCancelled else { return false }
+            let before = await shouldCapture(id)
+            if before == .retryLater { return true }
+            guard before == .capture, !Task.isCancelled, let thumbnail = await image(id), !Task.isCancelled else { continue }
+            let after = await shouldCapture(id)
+            if after == .retryLater { return true }
+            if after == .capture, !Task.isCancelled { store(thumbnail, id: id) }
         }
         if !Task.isCancelled { await prune() }
+        return false
     }
+
 }
 
 

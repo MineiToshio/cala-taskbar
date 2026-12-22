@@ -292,19 +292,25 @@ final class PreviewController {
         captureTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let live = await ThumbCache.shared.scWindows(ids: visibleIDs)
-            let canCapture: @MainActor (CGWindowID) -> Bool = { [weak self] id in
+            let canCapture: @MainActor (CGWindowID) async -> ThumbCache.CaptureDecision = { [weak self] id in
                 guard let self, self.captureGeneration == generation,
-                      let w = self.pm.windows.first(where: { $0.id == id }), !w.minimized else { return false }
-                if let ax = w.ax { return (WindowService.attr(ax, kAXMinimizedAttribute) as? Bool) == false }
-                return self.onScreen(id)
+                      let w = self.pm.windows.first(where: { $0.id == id }), !w.minimized else { return .skip }
+                guard let ax = w.ax else { return self.onScreen(id) ? .capture : .skip }
+                let result = await Task.detached(priority: .userInitiated) {
+                    let (value, error) = WindowService.attribute(ax, kAXMinimizedAttribute)
+                    if error == .cannotComplete { return ThumbCache.CaptureDecision.retryLater }
+                    return (value as? Bool) == false ? .capture : .skip
+                }.value
+                guard !Task.isCancelled, self.captureGeneration == generation else { return .skip }
+                return result
             }
             var width: CGFloat = 720
             while !Task.isCancelled, self.captureGeneration == generation, !live.isEmpty {
-                await ThumbCache.shared.capture(live, width: width, shouldCapture: canCapture)
+                let slow = await ThumbCache.shared.capture(live, width: width, shouldCapture: canCapture)
                 guard !Task.isCancelled, self.captureGeneration == generation else { return }
                 self.pm.images = ThumbCache.shared.cached(ids: self.pm.windows.map(\.id))
                 width = 640
-                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: slow ? 1_000_000_000 : 100_000_000) } catch { return }
             }
         }
     }
