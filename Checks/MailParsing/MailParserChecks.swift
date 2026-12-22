@@ -197,6 +197,33 @@ func checkManyParts() async throws {
            content.text == "Hola 5" && world.commands.contains("UID FETCH 5 (UID BODY.PEEK[])"))
 }
 
+// MARK: Rows flagged \Deleted by another client
+
+func checkDeletedWindow() async throws {
+    func sync(_ count: Int, visible: Set<UInt32>, unread: Set<UInt32>) async throws -> (inbox: MailInboxSnapshot, flagReads: [String]) {
+        let world = FakeIMAPWorld(uids: (1...UInt32(count)).map { ($0, unread.contains($0)) })
+        world.mutate { world in
+            for index in world.messages.indices { world.messages[index].deleted = !visible.contains(world.messages[index].uid) }
+        }
+        let inbox = try await fastConnection(world).synchronize(accountID: "unit@gmail.com")
+        return (inbox, world.commands.filter { $0.hasPrefix("FETCH ") })
+    }
+    let hidden = try await sync(26, visible: [1], unread: [1, 20])
+    expect("The newest 25 flagged \\Deleted: the older message is listed and counted",
+           hidden.inbox.messages.map(\.uid) == [1] && hidden.inbox.unread == 1
+               && hidden.flagReads == ["FETCH 2:* (UID FLAGS)", "FETCH 1:1 (UID FLAGS)"])
+    let far = try await sync(90, visible: [3, 14, 15], unread: [])
+    expect("Several windows flagged \\Deleted: reads back until there are rows",
+           far.inbox.messages.map(\.uid) == [15, 14, 3]
+               && far.flagReads == ["FETCH 66:* (UID FLAGS)", "FETCH 41:65 (UID FLAGS)", "FETCH 16:40 (UID FLAGS)", "FETCH 1:15 (UID FLAGS)"])
+    let one = try await sync(3, visible: [1, 2], unread: [3])
+    expect("An unread row flagged \\Deleted is not counted as unread, with no extra command",
+           one.inbox.messages.map(\.uid) == [2, 1] && one.inbox.unread == 0 && one.flagReads == ["FETCH 1:* (UID FLAGS)"])
+    let none = try await sync(200, visible: [], unread: [200])
+    expect("A mailbox with only \\Deleted rows ends after five reads and is empty",
+           none.inbox.messages.isEmpty && none.inbox.unread == 0 && none.flagReads.count == 5)
+}
+
 // MARK: Entry point
 
 @MainActor
@@ -205,5 +232,6 @@ func runMailParserChecks() async {
     checkRepetitiveMail()
     checkMalformedText()
     await checkStructureLimits()
+    do { try await checkDeletedWindow() } catch { expect("Deleted window checks ran (\(error))", false) }
     do { try await checkManyParts() } catch { expect("Many parts checks ran (\(error))", false) }
 }

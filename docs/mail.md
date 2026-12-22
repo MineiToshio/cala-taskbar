@@ -102,7 +102,7 @@ Per sync (`synchronize`, `incrementalMessages`):
 
 1. Once per connection, if the server has MOVE or UIDPLUS: `LIST`, to learn whether archiving is possible (`canArchive`).
 2. `NOOP`.
-3. `FETCH n:* (UID FLAGS)` for the newest 25 sequence numbers. Rows flagged `\Deleted` are hidden (`deleted_hidden`), so the original of a half-done move never flashes.
+3. `FETCH n:* (UID FLAGS)` for the newest 25 sequence numbers. Rows flagged `\Deleted` are hidden (`deleted_hidden`), so the original of a half-done move never flashes, and they don't count as unread. If all 25 are flagged, the 25 before them are read the same way, up to four times, until there is a row to list.
 4. `UID FETCH <unknown UIDs> (UID INTERNALDATE [X-GM-THRID X-GM-MSGID] BODY.PEEK[HEADER.FIELDS (...)] BODY.PEEK[TEXT]<0.16384>)`. Known rows come from `MailKnownMessages` (per account and UIDVALIDITY, newest 200); a new UIDVALIDITY forgets them.
 5. `UID SEARCH UNSEEN` for unread state.
 6. Previews that are empty in the first 16 KB get one `UID FETCH (UID BODYSTRUCTURE)` and one partial fetch of a single text part (`BODY.PEEK[section]<0.32768>`). If the sync yielded first, those rows are marked `incomplete` and read again next time.
