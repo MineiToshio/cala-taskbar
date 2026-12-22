@@ -291,8 +291,17 @@ final class ConfigStore: ObservableObject {
         config = Config()
         existedAtLaunch = FileManager.default.fileExists(atPath: url.path)
         guard existedAtLaunch else { save(); return }
+        let data: Data
         do {
-            config = try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
+            data = try Data(contentsOf: url)
+        } catch {
+            configLoadFailed = true
+            canSave = false
+            log("config: read failed: \(error)")
+            return
+        }
+        do {
+            config = try JSONDecoder().decode(Config.self, from: data)
             if config.recoveredFromInvalidFields { log("config: invalid fields replaced with defaults") }
         } catch {
             configLoadFailed = true

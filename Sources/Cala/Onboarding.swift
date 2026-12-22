@@ -227,8 +227,9 @@ struct OnboardingView: View {
         config.trayEnabled = set.tray
         config.zonesEnabled = set.zones
         config.modulesChosen = true
-        OnboardingWindowController.markChosen()
         store.config = config
+        if store.save() { OnboardingWindowController.markChosen() }
+        else { log("onboarding: module choice not saved") }
         if changed { log("onboarding: chose \(ModulePlan.summary(set))") }
     }
 
