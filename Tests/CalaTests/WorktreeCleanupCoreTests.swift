@@ -30,7 +30,9 @@ func wtRun(_ executable: String, _ arguments: [String], cwd: String? = nil) -> (
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
     if let cwd { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
-    var env = ProcessInfo.processInfo.environment
+    var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["LC_ALL"] = "C"
     env["GIT_AUTHOR_NAME"] = "Cala Test"
     env["GIT_AUTHOR_EMAIL"] = "test@example.com"
@@ -63,11 +65,12 @@ final class WTSandbox {
 
     init(withRepo: Bool = true) throws {
         CleanupBundle.applicationSupport = { URL(fileURLWithPath: $0).deletingLastPathComponent() }
-        // Keep the developer's global git config out of the fixtures (and out of the code under test).
+        // Give the code under test the same clean Git environment as fixture setup.
         if WTSandbox.live.isEmpty {
-            WTSandbox.savedEnv = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"].map { key in
-                (key, getenv(key).map { String(cString: $0) })
-            }
+            let inherited = ProcessInfo.processInfo.environment
+            let keys = Set(inherited.keys.filter { $0.hasPrefix("GIT_") }).union(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"])
+            WTSandbox.savedEnv = keys.map { ($0, inherited[$0]) }
+            for key in keys { unsetenv(key) }
             setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1)
             setenv("GIT_CONFIG_NOSYSTEM", "1", 1)
         }
@@ -1843,6 +1846,30 @@ final class WorktreeCleanupCoreTests: XCTestCase {
         WorktreeCleanupCore.beforeSnapshotVerification = nil
         WTSandbox.cleanupAll()
         super.tearDown()
+    }
+
+    func testFixtureIgnoresAmbientGitRepository() throws {
+        let caller = try WTSandbox()
+        try caller.write("staged.txt", "caller's work")
+        try caller.git(["add", "staged.txt"])
+        let gitDir = caller.repo + "/.git"
+        let metadata = ["config", "index"].map { URL(fileURLWithPath: gitDir + "/" + $0) }
+        let expected = try metadata.map { try Data(contentsOf: $0) }
+        let head = try caller.head(in: caller.repo)
+        let overrides = ["GIT_DIR": gitDir, "GIT_WORK_TREE": caller.repo, "GIT_INDEX_FILE": gitDir + "/index"]
+        let saved = overrides.keys.map { ($0, getenv($0).map { String(cString: $0) }) }
+        defer {
+            for (key, value) in saved {
+                if let value { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        for (key, value) in overrides { setenv(key, value, 1) }
+
+        let fixture = try WTSandbox()
+        XCTAssertTrue(wtExists(fixture.repo + "/.git"))
+        XCTAssertEqual(try fixture.git(["log", "-1", "--format=%s"]), "base")
+        XCTAssertEqual(try caller.head(in: caller.repo), head)
+        XCTAssertEqual(try metadata.map { try Data(contentsOf: $0) }, expected)
     }
 
     func testVerdictProperties() { WTCases.case0VerdictProperties() }
