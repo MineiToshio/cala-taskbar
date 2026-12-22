@@ -1968,3 +1968,28 @@ func checkMailServiceInterruptedMoveRecheck() async throws {
                    && h.service.notices.count == 1 && world.count("UID MOVE") == 1 && world.count(verify) == 1)
     }
 }
+
+@MainActor
+func checkMailServiceStoppedRead() async throws {
+    for sent in [false, true] {
+        let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 2), let row = h.row(1) else { expect("MailService stopped read fixture synced", false); return }
+        if sent {
+            world.on("UID STORE", .applyThenDrop)
+            world.on("LOGIN", .hold)
+        }
+        h.service.markRead(row)
+        if sent {
+            let reconnecting = await waitFor { world.serverUnread == 1 && world.heldCount == 1 }
+            expect("MailService read reached the server before stop", reconnecting)
+        }
+        h.service.stop()
+        if sent {
+            expect("MailService does not claim an attempted read was dropped", h.service.notices.isEmpty)
+        } else {
+            expect("MailService still reports a read stopped before sending", world.count("UID STORE") == 0 && h.service.notices.count == 1)
+        }
+    }
+}

@@ -2507,7 +2507,11 @@ final class MailService: ObservableObject {
                 case .verifyMove, .verifyMany: mayHaveHappened = true
                 default: break
                 }
-                if mayHaveHappened { unknown.append(pending.operation) } else { dropped.append(pending.operation) }
+                if mayHaveHappened {
+                    unknown.append(pending.operation)
+                } else if pending.attempts == 0 {
+                    dropped.append(pending.operation)
+                }
             }
             pending.contentResult?.resume(throwing: error)
             return true
