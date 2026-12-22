@@ -420,7 +420,7 @@ final class BarController {
         closeBars()
         preview.hide(); closeFlyout()
         let screens = NSScreen.screens
-        let keys = ZoneDisplays.keys(for: screens)
+        let keys = ZoneDisplays.keys(for: screens, suffixFirstDuplicate: true)
         bars = screens.enumerated().map { i, sc in
             let key = ZoneDisplays.id(for: sc).flatMap { keys[$0] } ?? sc.key
             return Bar(screen: sc, screenKey: key, primary: i == 0, model: model, store: store)

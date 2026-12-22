@@ -14,7 +14,7 @@ File: `~/Library/Application Support/Cala/config.json`. Created on first run and
 | `iconSize` | number | `28` | Icon size in points, 20–44 (bar height = size + 20) |
 | `previewDelay` | seconds | `0.05` | Hover time before a preview appears (0–0.6) |
 | `previewWidth` | number | `420` | Thumbnail width, 300–560 |
-| `alignments` | object | `{}` | Display UUID (or numeric display ID) → `"left"` or `"center"`. Displays sharing a UUID use `#2`, `#3`, etc. in arrangement order. A missing suffixed key inherits the UUID's alignment, and a missing UUID uses left |
+| `alignments` | object | `{}` | Display UUID (or numeric display ID) → `"left"` or `"center"`. While several connected displays share a UUID, their overrides use `#1`, `#2`, etc. in arrangement order. A missing override inherits the UUID's alignment, and a missing UUID uses left |
 | `theme` | string | `"system"` | `system`, `graphite`, `midnight`, `ocean`, `sunset`, `forest`, `lavender`, `candy`, `snow`. An unknown id behaves as `system` |
 | `menuBarHiddenIcons` | array of ids | `[]` | macOS menu bar icons to hide: `wifi`, `battery`, `user`, `input` |
 | `menuBarIconBackupV2` | object | `{}` | Original per-host value of each hidden icon (a string representation of the preference value, or `"nil"` when the key did not exist), restored verbatim |
