@@ -424,11 +424,21 @@ final class BarController {
         return NSRect(x: f.minX, y: hidden ? f.minY - h : f.minY, width: f.width, height: h)
     }
 
+    private func updatePanelVisibility(_ b: Bar, frame: NSRect, hidden: Bool) {
+        let covered = hidden && EdgeIntent.overlapsScreen(EdgeIntent.Rect(frame),
+            others: NSScreen.screens.filter { $0.key != b.screen.key }.map { EdgeIntent.Rect($0.frame) })
+        b.panel.alphaValue = covered ? 0 : 1
+        b.panel.ignoresMouseEvents = covered
+    }
+
     func layoutBar(_ b: Bar, animated: Bool) {
         if !store.config.autoHide { b.hidden = false }
         let target = barFrame(b, hidden: b.hidden)
         let hidden = b.hidden
-        if !hidden { b.presentation.update(shown: SessionActivity.shared.isOnConsole) }
+        if !hidden {
+            updatePanelVisibility(b, frame: target, hidden: false)
+            b.presentation.update(shown: SessionActivity.shared.isOnConsole)
+        }
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
@@ -444,11 +454,17 @@ final class BarController {
                 guard let self, let b, self.isRunning, self.bars.contains(where: { $0 === b }), b.hidden == hidden else { return }
                 let target = self.barFrame(b, hidden: hidden)
                 if b.panel.frame != target { b.panel.setFrame(target, display: true) }
-                if hidden { b.presentation.update(shown: false) }
+                if hidden {
+                    self.updatePanelVisibility(b, frame: target, hidden: true)
+                    b.presentation.update(shown: false)
+                }
             }
         } else {
             b.panel.setFrame(target, display: true)
-            if hidden { b.presentation.update(shown: false) }
+            if hidden {
+                updatePanelVisibility(b, frame: target, hidden: true)
+                b.presentation.update(shown: false)
+            }
         }
     }
 

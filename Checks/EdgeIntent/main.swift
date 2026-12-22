@@ -240,5 +240,14 @@ do {
     check(!EdgeIntent.reveal(&b, input(0.29, y: 2.5), c) && b.anchorT == nil, "minY + 2.5 is out of band")
 }
 
+do {
+    let bar = EdgeIntent.Rect(x: 0, y: 852, w: 1440, h: 48)
+    check(EdgeIntent.overlapsScreen(bar, others: [.init(x: 0, y: 0, w: 1440, h: 900)]), "stacked screens")
+    check(EdgeIntent.overlapsScreen(bar, others: [.init(x: 1200, y: 0, w: 1440, h: 900)]), "partly stacked screens")
+    check(!EdgeIntent.overlapsScreen(bar, others: [.init(x: 1440, y: 900, w: 1440, h: 900)]), "side by side")
+    check(!EdgeIntent.overlapsScreen(bar, others: [.init(x: 1440, y: 820, w: 1440, h: 900)]), "offset side by side")
+    check(!EdgeIntent.overlapsScreen(bar, others: []), "single screen")
+}
+
 if failures > 0 { print("\(failures) edge intent check(s) failed"); exit(1) }
 print("edge intent checks passed")
