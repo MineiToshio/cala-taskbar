@@ -480,8 +480,9 @@ struct DockerImage: Decodable, Identifiable {
     let Containers: Int?
 
     var id: String { Id ?? "" }
+    var tags: [String] { (RepoTags ?? []).filter { !$0.isEmpty && $0 != "<none>:<none>" && $0 != "<none>" } }
     var reference: (repo: String, tag: String?)? {
-        guard let ref = RepoTags?.first(where: { !$0.isEmpty && $0 != "<none>:<none>" && $0 != "<none>" }) else { return nil }
+        guard let ref = tags.first else { return nil }
         if let colon = ref.lastIndex(of: ":"), ref.lastIndex(of: "/").map({ $0 < colon }) ?? true {
             return (String(ref[..<colon]), String(ref[ref.index(after: colon)...]))
         }
@@ -489,6 +490,27 @@ struct DockerImage: Decodable, Identifiable {
     }
 
     func inUse(by containers: [DockerContainer]) -> Bool { containers.contains { $0.ImageID == id } }
+
+    /// Docker refuses to delete an image with several tags by its ID, so each tag goes in turn and the last one
+    /// takes the image. Never forced. A tag that no longer names this image is left alone; the first error stops.
+    func removeTags(_ request: (_ method: String, _ path: String) throws -> Data) throws {
+        // Removing one of several tags succeeds even when a container uses the image.
+        let containers = try JSONDecoder().decode([DockerContainer].self, from: request("GET", "/containers/json?all=1"))
+        guard !inUse(by: containers) else { throw DockerHTTPError.status(409) }
+        var removed = false
+        for tag in tags {
+            // The slashes of a reference stay in the path, as Docker's own client sends them.
+            let path = "/images/" + tag.split(separator: "/", omittingEmptySubsequences: false)
+                .map { dockerURLComponent(String($0)) }.joined(separator: "/")
+            do {
+                let current = try JSONDecoder().decode(DockerImage.self, from: request("GET", path + "/json"))
+                guard !id.isEmpty, current.id == id else { continue }
+            } catch DockerHTTPError.status(404) { continue }
+            _ = try request("DELETE", path)
+            removed = true
+        }
+        if !removed { throw DockerHTTPError.status(404) }
+    }
 }
 
 struct DockerVolume: Decodable, Identifiable {

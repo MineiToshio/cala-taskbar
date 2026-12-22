@@ -15,6 +15,10 @@ final class ServersService: ObservableObject {
     @Published private(set) var stopping: Set<Int32> = []
     /// Servers that ignored SIGTERM: the panel offers Force Quit.
     @Published private(set) var stubborn: Set<Int32> = []
+    /// Servers that Homebrew starts again after a stop.
+    @Published private(set) var homebrewKept: Set<Int32> = []
+    /// Servers already looked up since the panel opened, so each one is read once.
+    private var homebrewChecked: [Int32: ServerStart] = [:]
 
     /// Folders where this user keeps projects: the parents of every project a server ran in, remembered across
     /// launches, plus the usual names. A database whose data lives elsewhere links to a project here by name.
@@ -49,10 +53,13 @@ final class ServersService: ObservableObject {
         servers = nil
         stopping = []
         stubborn = []
+        homebrewKept = []
+        homebrewChecked = [:]
     }
 
     func panelOpened() {
         panelOpen = true
+        homebrewChecked = [:]
         Task { await refresh() }
         // Wake the loop so it switches to the faster pace now, not after the current 10 s sleep.
         if loop != nil { loop?.cancel(); loop = nil; start() }
@@ -75,6 +82,16 @@ final class ServersService: ObservableObject {
         stopping = stopping.filter(alive.contains)
         stubborn = stubborn.filter(alive.contains)
         if servers != found { servers = found }
+        if panelOpen { await checkHomebrew(found) }
+    }
+
+    private func checkHomebrew(_ found: [LocalServer]) async {
+        let new = found.filter { homebrewChecked[$0.pid] != $0.memberStarts[$0.pid] }
+        guard !new.isEmpty else { return }
+        for server in new { homebrewChecked[server.pid] = server.memberStarts[server.pid] }
+        let kept = await Task.detached(priority: .utility) { ServersScan.keptByHomebrew(new) }.value
+        let next = homebrewKept.subtracting(new.map(\.pid)).union(kept).intersection(found.map(\.pid))
+        if homebrewKept != next { homebrewKept = next }
     }
 
     private func learnRoots(_ found: [LocalServer]) {
@@ -222,6 +239,24 @@ enum ServersScan {
             table[pid] = ServerParent(parent: Int32(bsd.pbi_ppid), name: name, start: startTime(bsd))
         }
         return table
+    }
+
+    /// The servers among `servers` that a Homebrew service always starts again. Asks launchd only when one may be a job.
+    static func keptByHomebrew(_ servers: [LocalServer]) -> Set<Int32> {
+        let table = processTable()
+        let roots = servers.compactMap { server in ServersLogic.launchRoot(server, table: table).map { (server.pid, $0) } }
+        guard !roots.isEmpty else { return [] }
+        let result = ToolProcess.live.run(ToolCommand(executable: "/bin/launchctl", arguments: ["list"], timeout: 1),
+                                          environment: [:], cwd: "/", isCancelled: { false })
+        guard let jobs = StartupLaunchJob.query(result.stdout, status: result.status, timedOut: result.timedOut,
+                                                launchFailed: result.launchFailed, stdoutComplete: result.stdoutComplete)?
+            .compactMapValues(\.pid) else { return [] }
+        return Set(roots.filter { _, root in
+            guard let label = ServersLogic.homebrewLabel(root: root, jobs: jobs),
+                  let plist = ServersLogic.homebrewPlists(label, home: NSHomeDirectory()).lazy
+                    .compactMap({ FileManager.default.contents(atPath: $0) }).first else { return false }
+            return ServersLogic.alwaysRestarts(plist: plist)
+        }.map(\.0))
     }
 
     static func signal(_ targets: [(pid: Int32, start: ServerStart)], _ signal: Int32) {

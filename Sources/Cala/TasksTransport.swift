@@ -19,6 +19,12 @@ enum TasksTransport {
         return saved
     }
 
+    /// False when Google may still keep the access: the saved token was unreadable or the request failed.
+    static func endAccess(token: String?, revoke: (String) async throws -> Void) async -> Bool {
+        guard let token else { return false }
+        do { try await revoke(token); return true } catch { return false }
+    }
+
     static func revocationSucceeded(status: Int, body: Data) -> Bool {
         if status == 200 { return true }
         return status == 400 && (try? JSONDecoder().decode(GoogleTokenResponse.self, from: body))?.error == "invalid_token"

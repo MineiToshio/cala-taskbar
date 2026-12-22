@@ -222,8 +222,10 @@ struct TasksPane: View {
         let cap = min(max(80, availableHeight - 200), 320)
         let measured = listContentHeight > 0 ? listContentHeight : CGFloat(rows.count) * 34
         return VStack(alignment: .leading, spacing: 8) {
+            let incomplete = service.incompletePending.contains(listID)
             if creatingList { newListField }
             problems
+            if incomplete { incompleteLine }
             if editing == Self.newTaskID {
                 TaskComposer(location: TaskDraftLocation(account: service.email ?? "", listID: listID, itemID: nil), dark: dark) {
                     editing = nil
@@ -233,7 +235,7 @@ struct TasksPane: View {
             if rows.isEmpty {
                 if service.loadingLists.contains(listID) && service.pending[listID] == nil {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 56)
-                } else if editing != Self.newTaskID {
+                } else if editing != Self.newTaskID && !incomplete {
                     emptyState
                 }
             } else {
@@ -374,7 +376,11 @@ struct TasksPane: View {
             .buttonStyle(.plainPointer)
             if showCompleted {
                 if let done {
-                    if done.isEmpty {
+                    let incomplete = service.incompleteCompleted.contains(listID)
+                    if incomplete { incompleteLine }
+                    if done.isEmpty && incomplete {
+                        EmptyView()
+                    } else if done.isEmpty {
                         Text(tx("Nothing completed in the last two weeks.", "Nada completado en las últimas dos semanas."))
                             .font(.system(size: 11)).flyoutTertiary()
                     } else {
@@ -394,6 +400,10 @@ struct TasksPane: View {
                 }
             }
         }
+    }
+
+    private var incompleteLine: some View {
+        noticeLine(tx("Incomplete list: some tasks may be missing.", "Lista incompleta: pueden faltar tareas."), dismiss: nil)
     }
 
     private func noticeLine(_ text: String, dismiss: (() -> Void)?) -> some View {
@@ -1051,7 +1061,15 @@ struct TasksSettingsPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             SectionTitle(text: tx("Account", "Cuenta"))
-            Card { accountRow }
+            Card {
+                accountRow
+                if service.accessRemains {
+                    RowDivider()
+                    SettingRow(title: tx("Google may still keep Cala’s access", "Google podría conservar el acceso de Cala"),
+                               caption: tx("The account is no longer on this Mac. You can remove Cala’s access from your Google Account.",
+                                           "La cuenta ya no está en este Mac. Puedes quitar el acceso de Cala desde tu cuenta de Google.")) { EmptyView() }
+                }
+            }
             if service.hasAccount && service.phase == .connected {
                 SectionTitle(text: tx("Lists shown in Cala", "Listas que muestra Cala"))
                 Card {
@@ -1091,6 +1109,7 @@ struct TasksSettingsPane: View {
             }
         }
         .onAppear { service.refreshForSettings() }
+        .onDisappear { service.accessNoticeSeen() }
     }
 
     private func create() {

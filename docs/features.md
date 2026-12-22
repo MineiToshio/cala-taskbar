@@ -75,7 +75,7 @@ Nine themes: System (translucent material), Graphite, Midnight, Ocean, Sunset, F
 Like Cmd+Tab, but **per window instead of per app**: two windows of the same editor appear as two cards.
 - Hold **Option** and press **Tab**: a panel with one thumbnail card per window (app icon + title), most recently used first, minimized windows included. The first Tab selects the previous window.
 - Tab / right / down = next; Shift+Tab / left / up = previous; click a card to pick it; Esc cancels; releasing Option opens the selected window. These keys belong to the switcher only while Option is held: plain Tab and anything typed after releasing Option go to the app, even if the window list is still loading.
-- While the switcher is open: **W** closes the selected window, **Q** quits its app, **M** minimizes or restores it (the card stays in the list). **Type** any letters to filter by window title or app name (Backspace edits, Esc clears the search first, then cancels); once a search has started W/Q/M are just letters, and `/` starts a search explicitly so you can look for a name that begins with w, q or m.
+- While the switcher is open: **W** closes the selected window, **Q** quits its app (it does nothing on Finder, the Dock or apps without a Dock icon, which the bar’s menu does not quit either), **M** minimizes or restores it (the card stays in the list). **Type** any letters to filter by window title or app name (Backspace edits, Esc clears the search first, then cancels); once a search has started W/Q/M are just letters, and `/` starts a search explicitly so you can look for a name that begins with w, q or m.
 - Optional **Cmd+Tab replacement** (Settings → Window switcher): the app intercepts Cmd+Tab before macOS and shows this switcher instead.
 - Uses the active theme. Needs Accessibility. Up to 20 windows: current-Space windows in front-to-back order first, followed by other windows reported by Accessibility, including minimized windows and windows on other Spaces. Picking one on another Space can switch Spaces.
 
@@ -229,21 +229,21 @@ Google Tasks in the tray. Connect in Settings → Integrations → Tasks: the br
 - **Right-click** a pending task: Add Subtask, Date (Today, Tomorrow, Choose Date…, Remove Date), Edit, Open in Google Tasks, Delete Task.
 - **Reorder:** drag a task among tasks, or a subtask among the subtasks of the same task. A line shows where it lands, and the order syncs with Google Tasks.
 - **Completed:** the last two weeks, with completed subtasks under their task. A completed subtask whose task is still pending shows that task's name.
-- **Sync:** every 10 minutes, on wake and when the panel opens. Everything syncs with Google Tasks on Android, iPhone, Gmail and Google Calendar. Details for maintainers: [tasks.md](tasks.md).
+- **Sync:** every 10 minutes, on wake and when the panel opens. A list too long to read whole says that some tasks may be missing. Everything syncs with Google Tasks on Android, iPhone, Gmail and Google Calendar. Details for maintainers: [tasks.md](tasks.md).
 
 ## Docker
 
-Click the whale (with the running container count, and a note when a container crashed) to see local containers grouped by Compose project (start or stop a whole project), images and volumes in tabs, search containers, and open published ports in the browser. A container's menu opens its logs or a shell in Terminal (when the Docker CLI is installed), restarts it or removes it after a confirmation. The panel works with Docker Desktop, Colima, OrbStack, Podman and Rancher Desktop, can switch the engine on or off, and shows engine status, running count and RAM.
+Click the whale (with the running container count, and a note when a container crashed) to see local containers grouped by Compose project (start or stop a whole project), images and volumes in tabs, search containers, and open published ports in the browser. A container's menu opens its logs or a shell in Terminal (when the Docker CLI is installed), restarts it or removes it after a confirmation. Removing an image with several tags lists them all in the confirmation and removes them together; an image used by a container is not removed. The panel works with Docker Desktop, Colima, OrbStack, Podman and Rancher Desktop, can switch the engine on or off, and shows engine status, running count and RAM.
 
 ## Local servers
 The **Local servers** item (a server rack icon with a count) lists what is listening on a port on your Mac: Next.js, Vite, Django, Postgres, Redis and more. One row per server, titled with its project. Apps come first and databases after, under a small label when both are running; the newest is on top in each.
 - The title is the project, or the app's folder in a monorepo (`mission-control`, with the repo on the second line). The second line says what it is and how long it has been running. Hover for the command, folder, memory and every port. A Wi-Fi mark means other devices on your network can reach it.
 - Click the port to open `localhost` in the browser. For a database, the click copies its address (`postgresql://localhost:5432`).
-- The stop button sends a normal quit to the server and to the `npm run dev` above it, so the terminal returns to its prompt. If it does not stop within a few seconds, the row offers Force Quit. **Stop all** asks before stopping every server.
+- The stop button sends a normal quit to the server and to the `npm run dev` above it, so the terminal returns to its prompt. If it does not stop within a few seconds, the row offers Force Quit. **Stop all** asks before stopping every server. A server that a Homebrew service keeps running says that Homebrew starts it again; Stop does not turn the service off.
 - The ⋯ menu (on hover) and the right-click menu of a row open its folder in your code editor (Cursor, VS Code, Zed or Windsurf), Terminal or Finder.
 - The project is the folder's git repository, or its closest package folder. A database whose data lives elsewhere (`~/.local/share/shop-pg`) joins the project with that name (`shop`) in a folder where your other projects run. Databases with no project, like a Homebrew service, show what they are and go last.
 - macOS services, desktop app helpers, AI agents and Docker (which has its own panel) are left out.
-- It reads only your own processes with libproc: no admin password, no `lsof`. It scans every 10 seconds, and every 2 seconds while the panel is open. Hiding the item stops the scan.
+- It reads only your own processes with libproc: no admin password, no `lsof`. It scans every 10 seconds, and every 2 seconds while the panel is open. With the panel open it also asks launchd, once per server, whether Homebrew keeps it running. Hiding the item stops the scan.
 
 ## Projects
 

@@ -450,7 +450,10 @@ final class WindowSwitcher: CalaModule, ObservableObject {
             WindowService.close(w, run: run)
             remove { $0.id == w.id }
         case .quit:
-            NSRunningApplication(processIdentifier: w.pid)?.terminate()
+            if let app = NSRunningApplication(processIdentifier: w.pid) {
+                guard AppQuit.isAllowed(bundleID: app.bundleIdentifier, isRegular: app.activationPolicy == .regular) else { return }
+                app.terminate()
+            }
             remove { $0.pid == w.pid }
         case .minimize:
             guard let ax = w.ax else { return }

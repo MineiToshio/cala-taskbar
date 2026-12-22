@@ -990,7 +990,8 @@ final class DockerService: ObservableObject {
 
     func removeImage(_ image: DockerImage, shown: DockerListing?) {
         guard let containers, !image.inUse(by: containers) else { return }
-        resourceAction("image:" + image.id, "/images/" + dockerURLComponent(image.id), tab: .images, shown: shown)
+        resourceAction("image:" + image.id, "/images/" + dockerURLComponent(image.id), tab: .images, shown: shown,
+                       image: image.tags.count > 1 ? image : nil)
     }
 
     func pruneImages(shown: DockerListing?) {
@@ -1005,19 +1006,20 @@ final class DockerService: ObservableObject {
     }
 
     private func resourceAction(_ key: String, _ path: String, method: String = "DELETE", tab: DockerTab,
-                                shown: DockerListing?, volume: DockerVolume? = nil) {
+                                shown: DockerListing?, volume: DockerVolume? = nil, image: DockerImage? = nil) {
         guard let endpoint = actionEndpoint(for: shown), pendingRows.insert(key).inserted else { return }
         clearError(key)
         let io = connection
         Task {
-            let error = await mutate(endpoint, path, method: method, io: io, volume: volume)
+            let error = await mutate(endpoint, path, method: method, io: io, volume: volume, image: image)
             guard connection === io else { return }
             pendingRows.remove(key)
             if let error {
                 if case DockerSocketError.endpointChanged = error { reloadEngine() }
                 else {
                     showError(key, actionError(error))
-                    if volume != nil, case DockerHTTPError.status(404) = error { loadTab(tab, reload: true) }
+                    if image != nil { loadTab(tab, reload: true) } // Some of its tags may be gone.
+                    else if volume != nil, case DockerHTTPError.status(404) = error { loadTab(tab, reload: true) }
                 }
             } else {
                 loadTab(tab, reload: true)
@@ -1033,7 +1035,7 @@ final class DockerService: ObservableObject {
     }
 
     private func mutate(_ endpoint: DockerEndpoint, _ path: String, method: String, timeout: Int = 15,
-                        io: DockerIO, volume: DockerVolume? = nil) async -> Error? {
+                        io: DockerIO, volume: DockerVolume? = nil, image: DockerImage? = nil) async -> Error? {
         let app = preferredApp
         return await withCheckedContinuation { continuation in
             mutations.async {
@@ -1042,6 +1044,11 @@ final class DockerService: ObservableObject {
                     // The context may also have been changed by a terminal outside Cala.
                     guard DockerLocal.discover(preferredApp: app).active?.resolvedPath == endpoint.resolvedPath else {
                         throw DockerSocketError.endpointChanged
+                    }
+                    if let image {
+                        try image.removeTags { try DockerSocket.request(endpoint, $1, method: $0, timeout: timeout, io: io).body }
+                        continuation.resume(returning: nil)
+                        return
                     }
                     if let volume {
                         let response = try DockerSocket.request(endpoint, path, io: io)

@@ -988,8 +988,8 @@ final class BarController {
             menu.addItem(BlockItem(calendarText("Close all windows", "Cerrar todas las ventanas")) { [run] in
                 WindowService.closeAll(pid: pid, run: run)
             })
-            if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
-               !["com.apple.finder", "com.apple.dock"].contains(app.bundleIdentifier?.lowercased() ?? "") {
+            if let app = NSRunningApplication(processIdentifier: pid),
+               AppQuit.isAllowed(bundleID: app.bundleIdentifier, isRegular: app.activationPolicy == .regular) {
                 menu.addItem(BlockItem(calendarText("Quit \(item.name)", "Salir de \(item.name)")) {
                     app.terminate()
                 })

@@ -145,6 +145,10 @@ struct ServersPane: View {
                         }
                     }
                     Text(subtitle(server)).font(.system(size: 11)).flyoutSecondary().lineLimit(1).truncationMode(.tail)
+                    if service.homebrewKept.contains(server.pid) {
+                        Text(tx("If you stop it, Homebrew starts it again.", "Si lo detienes, Homebrew lo inicia de nuevo."))
+                            .font(.system(size: 11)).flyoutTertiary().fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .layoutPriority(1)
                 .help(details(server))

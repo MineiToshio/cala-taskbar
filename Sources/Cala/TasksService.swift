@@ -28,6 +28,9 @@ final class TasksService: ObservableObject {
     @Published private(set) var pending: [String: [GTask]] = [:]
     /// Recently completed tasks by list id, loaded when the Completed section is opened.
     @Published private(set) var completed: [String: [GTask]] = [:]
+    /// Lists whose last read ended before Google's last page.
+    @Published private(set) var incompletePending: Set<String> = []
+    @Published private(set) var incompleteCompleted: Set<String> = []
     @Published private(set) var loadingLists: Set<String> = []
     @Published private(set) var syncing = false
     @Published private(set) var lastSync: Date?
@@ -37,6 +40,8 @@ final class TasksService: ObservableObject {
     @Published private(set) var syncProblem: TasksError?
     @Published private(set) var connectError: String?
     @Published private(set) var disconnecting = false
+    /// An account left this Mac but its access could not be ended at Google. Settings shows it once.
+    @Published private(set) var accessRemains = false
 
     @Published private(set) var composerDrafts: [TaskDraftLocation: [TaskComposerDraft]] = [:]
     private var editDrafts: [TaskDraftLocation: [TaskEditDraft]] = [:]
@@ -167,6 +172,7 @@ final class TasksService: ObservableObject {
         for read in completedReads.values { read.cancel() }
         completedReads = [:]
         completed = [:]
+        incompleteCompleted = []
     }
 
     // MARK: Sign-in
@@ -176,6 +182,7 @@ final class TasksService: ObservableObject {
         let previous = phase
         phase = .connecting
         connectError = nil
+        accessRemains = false
         let verifier = Self.randomURLSafe(64)
         let challenge = GoogleOAuth.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
         let state = Self.randomURLSafe(24)
@@ -204,7 +211,7 @@ final class TasksService: ObservableObject {
                         log("tasks: could not remove the previous sign-in")
                     }
                     email = address
-                    shownListIDs = []; selectedListID = nil; lists = []; pending = [:]
+                    shownListIDs = []; selectedListID = nil; lists = []; pending = [:]; incompletePending = []
                     notice = nil; syncProblem = nil; lastSync = nil
                 }
                 generation += 1
@@ -218,6 +225,7 @@ final class TasksService: ObservableObject {
                 accessToken = (access, Date().addingTimeInterval((tokens.expires_in ?? 3600) - 60))
                 email = address
                 connectError = nil
+                accessRemains = false
                 phase = .connected
                 saveState()
                 log("tasks: signed in")
@@ -262,7 +270,7 @@ final class TasksService: ObservableObject {
             generation += 1
             edits = [:]; listRevisions = [:]; subtaskInserts = [:]; tokenTask = nil
             email = nil; refreshToken = nil; accessToken = nil
-            lists = []; shownListIDs = []; selectedListID = nil; pending = [:]
+            lists = []; shownListIDs = []; selectedListID = nil; pending = [:]; incompletePending = []
             notice = nil; syncProblem = nil; lastSync = nil
             phase = Self.client == nil ? .unavailable : .disconnected
             saveState()
@@ -287,13 +295,19 @@ final class TasksService: ObservableObject {
 
     /// Runs after the account is gone from this Mac, so being offline never keeps it listed.
     private func revoke(_ token: String?) {
-        guard let token else { return log("tasks: no saved token to revoke") }
+        if token == nil { log("tasks: no saved token to revoke") }
         revocation = Task {
-            do { try await Self.sendRevocation(token) } catch {
-                log("tasks: revocation failed \(error as? TasksError ?? .offline)")
+            let ended = await TasksTransport.endAccess(token: token) { token in
+                do { try await Self.sendRevocation(token) } catch {
+                    log("tasks: revocation failed \(error as? TasksError ?? .offline)")
+                    throw error
+                }
             }
+            accessRemains = !ended
         }
     }
+
+    func accessNoticeSeen() { accessRemains = false }
 
     private static func sendRevocation(_ token: String) async throws {
         var request = URLRequest(url: GoogleOAuth.revokeEndpoint)
@@ -322,6 +336,7 @@ final class TasksService: ObservableObject {
             loadingLists.remove(listID)
             completedReads.removeValue(forKey: listID)?.cancel()
             pending[listID] = nil; completed[listID] = nil
+            incompletePending.remove(listID); incompleteCompleted.remove(listID)
             if selectedListID == listID { selectedListID = shownListIDs.first }
             saveState()
         }
@@ -439,7 +454,8 @@ final class TasksService: ObservableObject {
                 guard !Task.isCancelled, pendingReads[listID]?.id == id else { return false }
                 guard (listRevisions[listID] ?? TaskListRevision()).canApply(revision.version) else { return false }
                 pending[listID] = TasksLogic.mergeRead(read.rows, with: pending[listID] ?? [], complete: read.complete)
-                if !read.complete { lastSync = nil }
+                if read.complete { incompletePending.remove(listID) }
+                else { incompletePending.insert(listID); lastSync = nil }
                 return read.complete
             } catch {
                 guard !Task.isCancelled, pendingReads[listID]?.id == id else { return false }
@@ -483,6 +499,7 @@ final class TasksService: ObservableObject {
                 guard !Task.isCancelled, gen == generation else { return }
                 let rows = TasksLogic.mergeRead(read.rows, with: completed[listID] ?? [], complete: read.complete)
                 completed[listID] = TasksLogic.recentlyCompleted(rows)
+                if read.complete { incompleteCompleted.remove(listID) } else { incompleteCompleted.insert(listID) }
             } catch {
                 guard !Task.isCancelled, gen == generation else { return }
                 completed[listID] = [] // Ends the spinner; the notice says what happened.
