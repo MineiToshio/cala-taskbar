@@ -135,7 +135,7 @@ struct FeedbackView: View {
                     Text(tx("Something is wrong", "Algo falla")).tag(Telemetry.Kind.problem)
                     Text(tx("Suggestion", "Sugerencia")).tag(Telemetry.Kind.suggestion)
                     Text(tx("Other", "Otro")).tag(Telemetry.Kind.other)
-                }.pickerStyle(.segmented).labelsHidden()
+                }.pickerStyle(.segmented).labelsHidden().disabled(sending || sent)
             }
             if crash != nil {
                 VStack(alignment: .leading, spacing: 2) {
@@ -144,9 +144,10 @@ struct FeedbackView: View {
                         .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
             }
-            fields
+            fields.disabled(sending || sent)
             if crash == nil {
                 Toggle(tx("Include technical information (recommended)", "Incluir información técnica (recomendado)"), isOn: $includeDiagnostics).font(.system(size: 12.5))
+                    .disabled(sending || sent)
             }
             // A sheet instead of an inline disclosure: growing this auto-sized window left a gap at the top and
             // squeezed the text to two lines.
