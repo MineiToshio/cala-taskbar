@@ -176,7 +176,7 @@ struct CleanupBundle: Equatable {
         // before testing the pack in a private object directory.
         func git(_ action: String) throws -> Data {
             guard lseek(fd, 0, SEEK_SET) == 0 else { throw unavailable }
-            let result = WorktreeGit.runData(["-c", "core.hooksPath=/dev/null", "bundle", action, "/dev/fd/3"],
+            let result = WorktreeGit.runData(["bundle", action, "/dev/fd/3"],
                                              cwd: record.repo, timeout: 600, extraEnv: action == "unbundle" ? unpack : environment, files: [fd])
             guard result.status == 0 else { throw unavailable }
             return result.out
@@ -310,7 +310,7 @@ struct CleanupBundle: Equatable {
                 commands += "verify " + name + "\0" + oid + "\0"
             } else { commands += "create " + name + "\0" + oid + "\0" }
         }
-        let result = WorktreeGit.runData(["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "--stdin", "-z"],
+        let result = WorktreeGit.runData(["update-ref", "--no-deref", "--stdin", "-z"],
                                           cwd: repo, input: Data(commands.utf8))
         guard result.status == 0 else { throw Self.unavailable }
     }
