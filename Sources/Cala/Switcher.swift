@@ -17,6 +17,16 @@ final class SwitcherModel: ObservableObject {
     var icons: [pid_t: NSImage] = [:]
     var onPick: ((Int) -> Void)?
 
+    func deliver(_ list: [WinRef], backwards: Bool) {
+        all = list
+        if query.isEmpty {
+            windows = list
+            selected = list.count > 1 ? (backwards ? list.count - 1 : 1) : 0
+        } else {
+            refilter()
+        }
+    }
+
     func refilter(keeping id: CGWindowID? = nil) {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         windows = q.isEmpty ? all : all.filter {
@@ -365,14 +375,11 @@ final class WindowSwitcher: CalaModule, ObservableObject {
                 self.collecting = false
                 guard !list.isEmpty else { self.cancel(); return }
                 log("switcher: open with \(list.count) windows")
-                self.sm.query = ""; self.sm.searching = false
-                self.sm.all = list
-                self.sm.windows = list
-                self.sm.selected = list.count > 1 ? (backwards ? list.count - 1 : 1) : 0
-                self.move(self.pendingMove)
-                self.sm.images = ThumbCache.shared.cached(ids: list.map(\.id))
                 self.sm.appNames = Dictionary(list.map { $0.pid }.reduce(into: Set<pid_t>()) { $0.insert($1) }.compactMap { pid in
                     NSRunningApplication(processIdentifier: pid)?.localizedName.map { (pid, $0) } }, uniquingKeysWith: { a, _ in a })
+                self.sm.deliver(list, backwards: backwards)
+                self.move(self.pendingMove)
+                self.sm.images = ThumbCache.shared.cached(ids: list.map(\.id))
                 self.sm.icons = Dictionary(list.map { $0.pid }.reduce(into: Set<pid_t>()) { $0.insert($1) }.compactMap { pid in
                     NSRunningApplication(processIdentifier: pid)?.icon.map { (pid, $0) } }, uniquingKeysWith: { a, _ in a })
                 if self.pendingCommit { self.commit(); return }
@@ -471,7 +478,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private func resizeSoon() {
         let token = generation
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.active, self.generation == token else { return }
+            guard let self, self.active, !self.collecting, self.generation == token else { return }
             self.show()
         }
     }
