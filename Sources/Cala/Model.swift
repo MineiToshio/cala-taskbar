@@ -64,6 +64,10 @@ final class TaskbarModel: ObservableObject {
     private var powerRunID: UUID?
     /// Tray items on screen (bar or More), set by `TrayModule`. `refreshTray` reads only what these show.
     var shownTray = Set<String>()
+    var visibleTrayControls = Set<String>()
+    private static let wifiQueue = DispatchQueue(label: "local.cala.tray.wifi", qos: .utility)
+    private var wifiInFlight = false
+    private var wifiRefreshPending = false
 
     init(store: ConfigStore, run: ModuleCancellation) {
         self.store = store
@@ -129,6 +133,7 @@ final class TaskbarModel: ObservableObject {
         stopUsageFeed()
         stopPowerWatch()
         shownTray = []
+        visibleTrayControls = []
         photoLoading = false
         photoTried = .distantPast
     }
@@ -263,21 +268,14 @@ final class TaskbarModel: ObservableObject {
             let diskNow = DiskSpaceCache.shared.current()
             if disk != diskNow { disk = diskNow }
         }
-        if shown.contains(trayWifi) {
-            let wifi = SystemTray.wifiOn() ?? true
-            if wifiOn != wifi { wifiOn = wifi }
-            let connected = SystemTray.wifiConnected()
-            if wifiConnected != connected { wifiConnected = connected }
-            let signal = SystemTray.signal(SystemTray.rssi())
-            if wifiSignal != signal { wifiSignal = signal }
-        }
-        if shown.contains(trayVol) {
+        refreshWifi()
+        if visibleTrayControls.contains(trayVol) {
             let vol = SystemTray.volume() ?? volume
             if volume != vol { volume = vol }
             let mute = SystemTray.muted()
             if muted != mute { muted = mute }
         }
-        if shown.contains(trayBT) {
+        if visibleTrayControls.contains(trayBT) {
             let bluetooth = Bluetooth.on
             if btOn != bluetooth { btOn = bluetooth }
         }
@@ -301,6 +299,30 @@ final class TaskbarModel: ObservableObject {
         if shown.contains(trayKB) {
             let code = Keyboard.current()?.code ?? ""
             if kbCode != code { kbCode = code }
+        }
+    }
+
+    private func refreshWifi() {
+        guard let run = trayRunID, onConsole, visibleTrayControls.contains(trayWifi) else { return }
+        guard !wifiInFlight else { wifiRefreshPending = true; return }
+        wifiInFlight = true
+        Self.wifiQueue.async { [weak self] in
+            let wifi = SystemTray.wifiOn() ?? true
+            let connected = SystemTray.wifiConnected()
+            let signal = SystemTray.signal(SystemTray.rssi())
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.wifiInFlight = false
+                if self.trayRunID == run, self.onConsole, self.visibleTrayControls.contains(trayWifi) {
+                    if self.wifiOn != wifi { self.wifiOn = wifi }
+                    if self.wifiConnected != connected { self.wifiConnected = connected }
+                    if self.wifiSignal != signal { self.wifiSignal = signal }
+                }
+                if self.wifiRefreshPending {
+                    self.wifiRefreshPending = false
+                    self.refreshWifi()
+                }
+            }
         }
     }
 

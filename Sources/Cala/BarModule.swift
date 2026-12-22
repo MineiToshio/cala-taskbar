@@ -204,6 +204,7 @@ final class BarController {
         timer?.invalidate()
         timer = nil
         if model.onConsole { model.onConsole = false }
+        model.visibleTrayControls = []
         AppAttention.shared.stop()
         AppMenus.shared.stop()
         attentionEdge.stop()
@@ -438,7 +439,10 @@ final class BarController {
     }
 
     func layoutBar(_ b: Bar, animated: Bool) {
-        if !store.config.autoHide { b.hidden = false }
+        if b.hidden, !store.config.autoHide {
+            b.hidden = false
+            lastBadge = .distantPast
+        }
         let target = barFrame(b, hidden: b.hidden)
         let hidden = b.hidden
         if !hidden {
