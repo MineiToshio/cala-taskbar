@@ -23,6 +23,7 @@ private func runModel(_ model: any ForecastAdapter, rows: [ReplayObservation], a
 }
 
 func runFixtures(baselineFixture: String, version: String) throws {
+    try checkSummaryCohortOrder()
     let small = [sample(0, used: 0), sample(1.0/3, used: 0.2), sample(2.0/3, used: 0.6), sample(1, used: 1)]
     let intense = [sample(0, used: 0), sample(0.25, used: 37), sample(0.5, used: 74), sample(35.0/60, used: 86)]
     let cut = small.last!.observedAt

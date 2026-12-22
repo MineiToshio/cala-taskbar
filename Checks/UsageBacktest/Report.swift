@@ -15,9 +15,18 @@ private struct Cohort: Hashable, Comparable {
 
     var name: String { "\(source) / \(provider) / \(duration == short ? "5h" : "7d") / \(checkpoint)" }
     static func < (lhs: Self, rhs: Self) -> Bool {
-        (lhs.source, lhs.provider, lhs.duration, order(lhs.checkpoint)) < (rhs.source, rhs.provider, rhs.duration, order(rhs.checkpoint))
+        (lhs.source, lhs.provider, lhs.duration, order(lhs.checkpoint), lhs.checkpoint)
+            < (rhs.source, rhs.provider, rhs.duration, order(rhs.checkpoint), rhs.checkpoint)
     }
     private static func order(_ checkpoint: String) -> Int { Int(checkpoint.dropLast()) ?? 100 }
+}
+
+func checkSummaryCohortOrder() throws {
+    let compat = Cohort(.cala, .codex, short, "compat")
+    let phases = Cohort(.cala, .codex, short, "fases")
+    guard compat < phases, !(phases < compat) else {
+        throw BacktestError.invalid("Fixture failed: compat must sort before fases in the summary")
+    }
 }
 
 private func num(_ value: Double?, digits: Int = 2) -> String {
