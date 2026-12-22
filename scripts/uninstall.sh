@@ -69,6 +69,7 @@ for f in "$SUPPORT/Cala" "$SUPPORT/MacTaskbar"; do
   if [[ ! -L "$f" && -d "$backups" ]] &&
      { [[ -L "$backups" ]] || ! contents=$(/usr/bin/find "$backups" -mindepth 1 -maxdepth 1 -print -quit) || [[ -n "$contents" ]]; }; then
     /usr/bin/find "$f" -mindepth 1 -maxdepth 1 ! -name 'Worktree Backups' -exec /bin/rm -rf -- {} +
+    echo "Se conservaron las copias de worktrees en: $backups"
   else
     /bin/rm -rf -- "$f"
   fi

@@ -89,7 +89,9 @@ with tempfile.TemporaryDirectory(prefix="cala-uninstall-") as tmp:
                 exited = subprocess.Popen(["/usr/bin/true"])
                 assert exited.wait(timeout=5) == 0
                 command = ["/bin/sh", "-c", helper, "cala-uninstall", str(exited.pid), str(cala), str(legacy), "--"]
-            subprocess.run(command, env=env, check=True, timeout=10)
+            result = subprocess.run(command, env=env, check=True, timeout=10, capture_output=True, text=True)
+            if route == "shell":
+                assert (str(backups) in result.stdout) == (mode in ("kept", "legacy")), (mode, result.stdout)
             if mode in ("kept", "legacy"):
                 assert list(folder.iterdir()) == [backups], (route, mode)
                 assert {p.read_text() for p in backups.iterdir()} == set(to_keep), (route, mode)

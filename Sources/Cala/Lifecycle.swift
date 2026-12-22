@@ -283,13 +283,14 @@ enum Uninstaller {
         let loginRemoved = LoginItem.set(false)
         LoginItem.removeLegacyAgents()
         Watchdog.cleanExit()
+        // The settings file can outlive an incomplete cleanup: keep the user's own choice in it.
+        store.disableSaving()
         store.config.relaunchOnCrash = false
         Watchdog.sync(store)
         // 3. Settings, logs, caches and preferences.
         let menuBarRestored = !store.config.menuBarBackupSaved && store.config.menuBarIconBackupV2.isEmpty
         let removeSupport = dockRestored && loginRemoved && menuBarRestored
         if !removeSupport { log("uninstall: system cleanup incomplete, keeping Application Support") }
-        store.disableSaving()
         let app = AppLocation.bundleURL
         let support = AppPaths.supportDirectory
         let legacy = AppPaths.legacySupportDirectory
