@@ -857,3 +857,75 @@ func runFeatureChecks() async {
     do { try await checkFeatureReviewFindings() } catch { expect("df6e985 review checks ran (\(error))", false) }
     do { try await checkGFindings() } catch { expect("77dc3f0 review checks ran (\(error))", false) }
 }
+
+// MARK: MailService audit checks
+
+@MainActor
+func checkMailServicePagingLifecycle() async throws {
+    let rows = (UInt32(1)...40).map { ($0, true) }
+    do {
+        let world = FakeIMAPWorld(uids: rows)
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("MailService older flags fixture synced", false); return }
+        h.service.markAllRead(accountID: nil)
+        guard await h.settle(5, { world.serverUnread == 0 }) else { expect("MailService mark-all settled", false); return }
+        for validity: UInt32 in [7, 8] {
+            h.service.panelClosed()
+            world.mutate {
+                $0.validity = validity
+                $0.messages[4].unread = true
+            }
+            if validity == 8 { world.on("DONE", .drop) }
+            h.service.refresh()
+            let synced = await h.settle { h.service.unreadCount == 1 && h.service.messages.first?.uidValidity == validity }
+            h.service.loadOlder(accountID: nil)
+            let loaded = await h.settle { h.service.messages.count == 40 && h.service.olderLoading.isEmpty }
+            expect("MailService older page uses current flags in UIDVALIDITY \(validity)",
+                   synced && loaded && h.row(5)?.unread == true)
+        }
+    }
+    do {
+        let world = FakeIMAPWorld(uids: rows)
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("MailService page close fixture synced", false); return }
+        world.on("UID SEARCH UID", .hold)
+        h.service.loadOlder(accountID: nil)
+        let held = await waitFor { world.heldCount == 1 }
+        h.service.panelClosed()
+        world.release()
+        let settled = await h.settle { h.service.olderLoading.isEmpty }
+        expect("MailService drops a page answered after the panel closed", held && settled && h.service.messages.count == 25)
+        world.mutate { $0.messages.append(.init(uid: 41, unread: true, raw: FakeIMAPWorld.simpleRaw(41))) }
+        h.service.refresh()
+        let synced = await h.settle { h.shows(41) }
+        expect("MailService skips gap searches after the panel closed",
+               synced && h.service.messages.count == 25 && world.count("UID SEARCH UID") == 1)
+    }
+    do {
+        let world = FakeIMAPWorld(uids: [(9, false)])
+        world.mutate { $0.messages[0] = .init(uid: 9, unread: false, raw: fixtureAttachments, structure: fixtureAttachmentsStructure) }
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 1), let row = h.row(9) else { expect("MailService download stop fixture synced", false); return }
+        _ = try await h.service.content(of: row)
+        guard let part = h.service.attachments(for: row)?.first else { expect("MailService attachment listed", false); return }
+        h.service.fetchAttachment(part, of: row)
+        h.service.stop()
+        _ = await waitFor(0.25) { world.connectionCount > 1 }
+        expect("MailService attachment queued at stop does not reconnect", world.connectionCount == 1)
+    }
+    do {
+        let world = FakeIMAPWorld(uids: rows)
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("MailService page restart fixture synced", false); return }
+        h.service.loadOlder(accountID: nil)
+        h.service.stop()
+        let reconnected = await h.start(rows: 25)
+        h.service.loadOlder(accountID: nil)
+        let loaded = await h.settle(1) { h.service.messages.count == 40 && h.service.olderLoading.isEmpty }
+        expect("MailService can load a new page after stopping before the old page is queued", reconnected && loaded)
+    }
+}

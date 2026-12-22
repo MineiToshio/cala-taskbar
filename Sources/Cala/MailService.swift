@@ -694,11 +694,13 @@ final class MailService: ObservableObject {
     static var olderLimit = 500
     /// Accounts filling the gap between the window and the older pages right now.
     private var olderFilling: Set<String> = []
+    private var olderGeneration: [String: Int] = [:]
     /// The last gap range searched successfully per account (newest older UID, lowest window UID).
     private var gapSearched: [String: (above: UInt32, below: UInt32)] = [:]
     /// Overlay entries pruned recently, re-applied to older rows that arrive afterwards (a page fetched while the
     /// server was confirming).
-    private var prunedLog: [String: [MailOverlay.Effect]] = [:]
+    private var prunedLog: [String: [(number: Int, effect: MailOverlay.Effect)]] = [:]
+    private var lastPruned = 0
     /// Older UIDs found by the first UID SEARCH and not loaded yet, per account.
     private var olderCandidates: [String: [UInt32]] = [:]
     /// Attachment bytes downloaded this session (memory only), newest last, by attachmentKey.
@@ -938,10 +940,10 @@ final class MailService: ObservableObject {
         snapshots.removeAll()
         overlays.removeAll()
         deferredReads.removeAll()
-        older.removeAll()
-        olderCandidates.removeAll()
-        olderExhausted.removeAll()
-        for account in accounts { status[account.id] = .paused }
+        for account in accounts {
+            resetOlder(account.id)
+            status[account.id] = .paused
+        }
         publishInbox()
         if purgingCache { purgeCache() }
     }
@@ -1199,6 +1201,7 @@ final class MailService: ObservableObject {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
+                guard runs[id] === run else { continuation.resume(throwing: CancellationError()); return }
                 var timing = MailTiming.Op(id: timingID, kind: operation.kind, tapped: requestedAt)
                 timing.enqueued = MailTiming.now()
                 MailTiming.line("enqueue op=\(timingID) kind=\(operation.kind) acct=\(logName(id)) since_request_ms=\(MailTiming.ms(from: requestedAt, to: timing.enqueued)) queued=\(run.pending.count) connected=\(run.live)")
@@ -1484,13 +1487,24 @@ final class MailService: ObservableObject {
     /// The panel closed (or Mail stopped): downloaded bytes, running downloads and older pages are let go.
     func panelClosed() {
         releaseAttachments()
-        older.removeAll()
-        olderCandidates.removeAll()
-        olderExhausted.removeAll()
-        olderCapped.removeAll()
-        olderFailed.removeAll()
-        gapSearched.removeAll()
+        for account in accounts { resetOlder(account.id) }
         publishInbox()
+    }
+
+    private func resetOlder(_ id: String) {
+        invalidateOlderRequests(id)
+        older[id] = nil
+        olderCandidates[id] = nil
+        olderExhausted.remove(id)
+        olderCapped.remove(id)
+        gapSearched[id] = nil
+    }
+
+    private func invalidateOlderRequests(_ id: String) {
+        olderGeneration[id, default: 0] += 1
+        olderLoading.remove(id)
+        olderFilling.remove(id)
+        olderFailed.remove(id)
     }
 
     private func releaseAttachments() {
@@ -1568,18 +1582,21 @@ final class MailService: ObservableObject {
             olderFailed.remove(id)
             MailTiming.line("older-request acct=\(logName(id)) below=\(lowest)")
             let operation = Operation.loadOlder(account: id, below: lowest, above: 0, candidates: olderCandidates[id])
+            let generation = olderGeneration[id]
+            let prunedThrough = lastPruned
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.olderLoading.remove(id) }
+                guard let self, self.olderGeneration[id] == generation else { return }
+                defer { if self.olderGeneration[id] == generation { self.olderLoading.remove(id) } }
                 do {
                     let outcome = try await self.request(operation, run: run, id: id)
-                    guard case let .older(page, remaining) = outcome, self.snapshots[id]?.validity == snapshot.validity else { return }
-                    let capped = self.addOlder(page, for: id, paging: true)
+                    guard self.olderGeneration[id] == generation, case let .older(page, remaining) = outcome else { return }
+                    let capped = self.addOlder(page, for: id, prunedThrough: prunedThrough, paging: true)
                     self.olderCandidates[id] = remaining
                     if remaining.isEmpty || capped { self.olderExhausted.insert(id) }
                     if capped && !remaining.isEmpty { self.olderCapped.insert(id) }
                     self.publishInbox()
                 } catch {
+                    guard self.olderGeneration[id] == generation else { return }
                     MailTiming.line("older-failed acct=\(self.logName(id)) err=\(MailTiming.describe(error)) retry=on-reconnect")
                     // The list offers a retry, and the next connection retries by itself.
                     if !(error is CancellationError) { self.olderFailed.insert(id) }
@@ -1592,9 +1609,11 @@ final class MailService: ObservableObject {
     /// are left out. `paging`: a page the person scrolled to; it stops at `olderLimit` rows (returns true then). A gap
     /// fill (rows between the window and the older pages) is always added whole, so it never pushes scrolled rows out.
     @discardableResult
-    private func addOlder(_ page: [MailMessage], for id: String, paging: Bool = false) -> Bool {
+    private func addOlder(_ page: [MailMessage], for id: String, prunedThrough: Int, paging: Bool = false) -> Bool {
         var fresh = page
-        for effect in prunedLog[id] ?? [] { fresh = effect.applied(to: fresh) }
+        for entry in prunedLog[id] ?? [] where entry.number > prunedThrough {
+            fresh = entry.effect.applied(to: fresh)
+        }
         var rows = older[id] ?? []
         let have = Set(rows.map(\.uid))
         let lowest = snapshots[id]?.messages.map(\.uid).min() ?? UInt32.max
@@ -1628,7 +1647,8 @@ final class MailService: ObservableObject {
     /// the older pages instead of fetching far ahead of the person's actions).
     private func reconcileOlder(_ id: String, run: AccountRun, applied: [MailOverlay.Entry]) {
         if !applied.isEmpty {
-            prunedLog[id, default: []].append(contentsOf: applied.map(\.effect))
+            lastPruned += 1
+            prunedLog[id, default: []].append(contentsOf: applied.map { (lastPruned, $0.effect) })
             if prunedLog[id]!.count > 100 { prunedLog[id]!.removeFirst(prunedLog[id]!.count - 100) }
         }
         guard var rows = older[id], !rows.isEmpty, let snapshot = snapshots[id] else { return }
@@ -1646,16 +1666,17 @@ final class MailService: ObservableObject {
     private func fillOlderGap(_ id: String, run: AccountRun, above: UInt32, below: UInt32) {
         MailTiming.line("older-gap acct=\(logName(id)) above=\(above) below=\(below)")
         olderFilling.insert(id)
-        let validity = snapshots[id]?.validity
+        let generation = olderGeneration[id]
+        let prunedThrough = lastPruned
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.olderFilling.remove(id) }   // a failed fill adds nothing and is tried again after the next sync
+            guard let self, self.olderGeneration[id] == generation else { return }
+            defer { if self.olderGeneration[id] == generation { self.olderFilling.remove(id) } }
             var candidates: [UInt32]?
             var filled: [MailMessage] = []
             for pageNumber in 0..<2 {
                 guard let outcome = try? await self.request(.loadOlder(account: id, below: below, above: above, candidates: candidates),
                                                             run: run, id: id),
-                      case let .older(page, rest) = outcome, self.snapshots[id]?.validity == validity else {
+                      self.olderGeneration[id] == generation, case let .older(page, rest) = outcome else {
                     MailTiming.line("older-gap acct=\(self.logName(id)) failed=true retry=next-sync")
                     return
                 }
@@ -1676,7 +1697,7 @@ final class MailService: ObservableObject {
                 candidates = rest
             }
             // Only a complete fill is added, so no hole can stay between the window and the older pages.
-            self.addOlder(filled, for: id)
+            self.addOlder(filled, for: id, prunedThrough: prunedThrough)
             self.gapSearched[id] = (above, below)
             self.publishInbox()
         }
@@ -1686,10 +1707,11 @@ final class MailService: ObservableObject {
     private func refreshOlder() {
         for (id, rows) in older where !rows.isEmpty {
             guard let run = runs[id] else { continue }
-            let validity = snapshots[id]?.validity
+            let generation = olderGeneration[id]
             Task { @MainActor [weak self] in
-                guard let self, let outcome = try? await self.request(.olderFlags(account: id, rows), run: run, id: id),
-                      case let .flags(flags) = outcome, self.snapshots[id]?.validity == validity else { return }
+                guard let self, self.olderGeneration[id] == generation,
+                      let outcome = try? await self.request(.olderFlags(account: id, rows), run: run, id: id),
+                      self.olderGeneration[id] == generation, case let .flags(flags) = outcome else { return }
                 let asked = Set(rows.map(\.uid))
                 self.older[id] = (self.older[id] ?? []).compactMap { row in
                     // Rows added while the request waited (a page, a gap fill) were not asked about: they stay.
@@ -1850,7 +1872,7 @@ final class MailService: ObservableObject {
     }
 
     private func launch(_ id: String) {
-        guard runs[id] == nil else { return }
+        guard running, runs[id] == nil, accounts.contains(where: { $0.id == id && $0.enabled }) else { return }
         bodyCache?.allow(account: id)
         let run = AccountRun()
         runs[id] = run
@@ -1862,6 +1884,8 @@ final class MailService: ObservableObject {
 
     /// `removing`: the account is going away, so its notices go too and nothing new is said about it.
     private func endRun(_ id: String, removing: Bool = false) {
+        invalidateOlderRequests(id)
+        prunedLog[id] = nil
         for (messageID, read) in deferredReads where read.message.accountID == id { deferredReads[messageID] = nil }
         if removing { notices.removeAll { $0.accountID == id } }
         guard let run = runs.removeValue(forKey: id) else { overlays[id] = nil; return }
@@ -2041,14 +2065,12 @@ final class MailService: ObservableObject {
         }
         guard runs[id] === run, !Task.isCancelled else { return nil }
         let previous = snapshots[id]
-        if let previous, previous.validity != snapshot.validity {
+        let changedValidity = previous.map { $0.validity != snapshot.validity } ?? false
+        if changedValidity {
             // A new UIDVALIDITY epoch: old UIDs name other messages now. Pending actions on them fail as stale.
             MailTiming.line("validity-change acct=\(logName(id))")
-            older[id] = nil
-            olderCandidates[id] = nil
-            olderExhausted.remove(id)
-            olderCapped.remove(id)
-            gapSearched[id] = nil
+            resetOlder(id)
+            prunedLog[id] = nil
             for (messageID, read) in deferredReads where read.message.accountID == id && read.message.uidValidity != snapshot.validity {
                 dropDeferredRead(messageID)
             }
@@ -2067,7 +2089,7 @@ final class MailService: ObservableObject {
         }
         snapshots[id] = snapshot
         let applied = overlays[id]?.prune(appliedSync: sequence) ?? []
-        reconcileOlder(id, run: run, applied: applied)
+        reconcileOlder(id, run: run, applied: changedValidity ? [] : applied)
         if previous?.messages.count != snapshot.messages.count || previous?.unread != snapshot.unread {
             log("mail: \(logName(id)) synced messages=\(snapshot.messages.count) unread=\(snapshot.unread)")
         }
