@@ -13,9 +13,13 @@ extension CrashReporter {
     /// After a relaunch the .ips may take a few seconds to appear.
     static func checkAtLaunch(store: ConfigStore) {
         let attempts = Watchdog.previousRunEnded ? 30 : 1
-        func attempt(_ n: Int) {
+        func attempt(_ n: Int, scan: Scan) {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + (n == 0 ? 6 : 3)) {
-                guard let crash = pending() else { if n + 1 < attempts { attempt(n + 1) }; return }
+                var scan = scan
+                guard let crash = pending(scan: &scan) else {
+                    if n + 1 < attempts { attempt(n + 1, scan: scan) }
+                    return
+                }
                 markSeen(crash)
                 DispatchQueue.main.async {
                     let config = store.config
@@ -30,7 +34,7 @@ extension CrashReporter {
                 }
             }
         }
-        attempt(0)
+        attempt(0, scan: Scan())
     }
 
     private static func offer(_ crash: Crash) {

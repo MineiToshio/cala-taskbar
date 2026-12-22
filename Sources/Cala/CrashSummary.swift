@@ -23,6 +23,7 @@ struct CrashSummary {
     let appBuild: String?
     let osVersion: String?
     let frames: [Frame]
+    let capturedAt: Date?
 
     var eventFields: [String: Any] {
         let value = [codes, termination].compactMap { $0 }.joined(separator: " · ")
@@ -43,22 +44,31 @@ struct CrashSummary {
         return values
     }
 
-    static func read(_ file: URL, bundleIdentifier: String) -> CrashSummary? {
+    enum ReadResult {
+        case report(CrashSummary)
+        case otherApp
+        case unreadable
+    }
+
+    static func read(_ file: URL, bundleIdentifier: String) -> ReadResult {
         let limit = 4 * 1024 * 1024
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return .unreadable }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit else { return nil }
+        guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit else { return .unreadable }
         return parse(data, bundleIdentifier: bundleIdentifier)
     }
 
-    private static func parse(_ data: Data, bundleIdentifier: String) -> CrashSummary? {
-        // Verify the identity and extract the summary from the same file contents.
+    private static func parse(_ data: Data, bundleIdentifier: String) -> ReadResult {
         guard let newline = data.firstIndex(of: 10),
-              let body = try? JSONSerialization.jsonObject(with: data[data.index(after: newline)...]) as? [String: Any] else { return nil }
-        let header = (try? JSONSerialization.jsonObject(with: data[..<newline]) as? [String: Any]) ?? [:]
+              let body = try? JSONSerialization.jsonObject(with: data[data.index(after: newline)...]) as? [String: Any]
+        else { return .unreadable }
+        let header = try? JSONSerialization.jsonObject(with: data[..<newline]) as? [String: Any]
         let bundle = dict(body["bundleInfo"])
-        guard [body["procName"], body["bundleID"], header["bundleID"], bundle["CFBundleIdentifier"]]
-            .contains(where: { ($0 as? String) == bundleIdentifier }) else { return nil }
+        let ids = [body["bundleID"], header?["bundleID"], bundle["CFBundleIdentifier"]]
+            .compactMap { $0 as? String }.filter { !$0.isEmpty }
+        guard ids.contains(bundleIdentifier) || (body["procName"] as? String) == bundleIdentifier else {
+            return header != nil && !ids.isEmpty ? .otherApp : .unreadable
+        }
         let executablePath = Bundle.main.bundleIdentifier == bundleIdentifier ? Bundle.main.executableURL?.standardizedFileURL.path : nil
         let processPath = normalizedPath(body["procPath"])
         let executablePaths = [processPath, executablePath].compactMap { $0 }
@@ -87,15 +97,28 @@ struct CrashSummary {
         }
 
         let os = dict(body["osVersion"])
-        let version = numberVersion(header["app_version"]) ?? numberVersion(bundle["CFBundleShortVersionString"])
-        let build = numberVersion(header["build_version"]) ?? numberVersion(bundle["CFBundleVersion"])
-        let headerOS = (header["os_version"] as? String)?.split(separator: " ").first { $0.first?.isASCII == true && $0.first?.isNumber == true }
+        let version = numberVersion(header?["app_version"]) ?? numberVersion(bundle["CFBundleShortVersionString"])
+        let build = numberVersion(header?["build_version"]) ?? numberVersion(bundle["CFBundleVersion"])
+        let headerOS = (header?["os_version"] as? String)?.split(separator: " ").first { $0.first?.isASCII == true && $0.first?.isNumber == true }
         let osTrain = (os["train"] as? String)?.split(separator: " ").last
         let osVersion = numberVersion(osTrain.map(String.init)) ?? numberVersion(headerOS.map(String.init))
         let osBuild = bounded(os["build"], limit: 24, alphabet: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
         let osDisplay = osVersion.map { version in osBuild.map { "\(version) (\($0))" } ?? version }
-        return CrashSummary(type: type, codes: codes, termination: reason, appVersion: version, appBuild: build,
-                            osVersion: osDisplay, frames: frames)
+        let capturedAt = captureDate(body["captureTime"]) ?? captureDate(header?["timestamp"])
+        return .report(CrashSummary(type: type, codes: codes, termination: reason, appVersion: version, appBuild: build,
+                                    osVersion: osDisplay, frames: frames, capturedAt: capturedAt))
+    }
+
+    private static func captureDate(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        for pattern in ["yyyy-MM-dd HH:mm:ss.SSS Z", "yyyy-MM-dd HH:mm:ss Z"] {
+            formatter.dateFormat = pattern
+            if let date = formatter.date(from: text) { return date }
+        }
+        return nil
     }
 
     private static func dict(_ value: Any?) -> [String: Any] { value as? [String: Any] ?? [:] }

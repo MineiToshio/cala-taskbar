@@ -60,7 +60,8 @@ struct YTMArtist: Sendable {
 }
 struct YTMTrack: Sendable {
     let videoID: String?, title: String, artists: [YTMArtist], album: String?
-    let duration: TimeInterval?, artwork: URL?, rating: YTMRating?
+    let duration: TimeInterval?, artwork: URL?
+    var rating: YTMRating?
     let isPlayable: Bool
     var endpoint: Data? = nil
 }
@@ -144,6 +145,53 @@ struct YTMSnapshot: Sendable {
     var queueSelectedIndex: Int?
     var canShuffle = false
     var scope: String?
+}
+struct YTMPlayerReading: Sendable {
+    let pageScope: String
+    let snapshot: YTMSnapshot
+    let queue: YTMQueue?
+    let videoID: String?
+    let playlistID: String?
+    let sourceIndex: Int?
+    let setVideoID: String?
+    let idle: Bool
+
+    init(_ root: YTMJSON, revision: Int) throws {
+        guard let pageScope = root["scope"].string else { throw YTMError.changedSchema }
+        self.pageScope = pageScope
+        let scope = "\(revision):\(pageScope)"
+        let queue = YTMQueue(root["queue"], scope: scope)
+        self.queue = queue
+        let id = root["videoId"].string
+        let selected = root["selectedTrack"]
+        let duration = root["duration"].double.flatMap { $0 > 0 ? $0 : nil }
+        let track = root["title"].text.map { title in
+            let artist = (selected["longBylineText"].text ?? root["artist"].text)
+                .map { [YTMArtist(name: $0, browseID: nil, artwork: nil)] } ?? []
+            return YTMTrack(videoID: id, title: title, artists: artist, album: nil, duration: duration,
+                            artwork: selected["thumbnail"].artwork ?? YTMJSON.https(root["artwork"].string),
+                            rating: root["rating"].string.flatMap(YTMRating.init(rawValue:)), isPlayable: id != nil)
+        }
+        snapshot = YTMSnapshot(session: Self.session(root), track: track, playing: root["playing"].bool,
+                               isMuted: root["muted"].bool, position: root["position"].double,
+                               duration: duration, volume: root["volume"].double.map { min(1, max(0, $0)) },
+                               repeatMode: root["repeatMode"].string.flatMap(YTMRepeat.init(rawValue:)),
+                               queue: queue?.items, queueSelectedIndex: queue?.selectedIndex,
+                               canShuffle: root["canShuffle"].bool == true, scope: scope)
+        videoID = id
+        playlistID = root["playlistID"].string
+        sourceIndex = root["sourceIndex"].int
+        setVideoID = root["setVideoID"].string
+        idle = root["idle"].bool == true
+    }
+
+    static func session(_ root: YTMJSON) -> YTMSession {
+        switch root["session"].string {
+        case "signedIn": .signedIn
+        case "signedOut": .signedOut
+        default: .unknown
+        }
+    }
 }
 enum YTMPlayable: Sendable {
     case track(videoID: String)
@@ -527,7 +575,7 @@ private extension YTMJSON {
     var stringID: String? { self["browseId"].string }
 }
 
-struct YTMQueue {
+struct YTMQueue: Sendable {
     enum NextPlacement: Equatable {
         case start, insert(after: Int)
     }
@@ -602,7 +650,8 @@ struct YTMQueue {
         } + item["variants"].elements.compactMap(\.string)
         let track = YTMTrack(videoID: videoID, title: title, artists: artist, album: nil,
                              duration: YTMParser.duration(row["lengthText"].text), artwork: row["thumbnail"].artwork,
-                             rating: nil, isPlayable: videoID != nil && row["unplayable"].bool != true)
+                             rating: nil, isPlayable: videoID != nil && row["unplayable"].bool != true
+                                 && row["isPlayable"].bool != false && row["unplayableText"].raw == nil)
         return YTMQueueItem(id: id, index: index, track: track, isCurrent: current,
                             videoIDs: [videoID].compactMap { $0 } + variants)
     }

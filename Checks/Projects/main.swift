@@ -497,6 +497,48 @@ expect("A deleted or forbidden Vercel project leaves authorized project results 
        && authorizedDeployments?.compactMap(\.deploymentID) == ["dpl_refresh"]
        && authorizedDeployments?.first?.state == .failed)
 
+let checkFailure = ProjectFailure(kind: .ci, id: "fixture/cala", label: "fixture")
+func checkRead(_ checks: ProjectCheck, incomplete: Bool) -> ProjectsGitHub {
+    ProjectsGitHub(login: "fixture", reviews: [], own: [],
+                   repositories: [ProjectRepository(name: "cala", nameWithOwner: "fixture/cala",
+                                                    url: URL(string: "https://github.com/fixture/cala")!,
+                                                    pushedAt: Date(), branch: "main", checks: checks)],
+                   checkDetailsIncomplete: incomplete)
+}
+func alertCounts(_ reads: [([ProjectFailure], ProjectsGitHub)]) -> [Int] {
+    var baseline: [ProjectFailure]?
+    return reads.map { current, github in
+        defer { baseline = ProjectsCore.githubFailureBaseline(previous: baseline, current: current, github: github) }
+        return ProjectsCore.newlyFailed(previous: baseline, current: current).count
+    }
+}
+let checkAlerts = alertCounts([([checkFailure], checkRead(.failure, incomplete: false)), ([], checkRead(.failure, incomplete: true)),
+                               ([checkFailure], checkRead(.failure, incomplete: false)), ([], checkRead(.success, incomplete: false)),
+                               ([checkFailure], checkRead(.failure, incomplete: false))])
+expect("GitHub: a repository that recovers during an incomplete read can alert again",
+       alertCounts([([checkFailure], checkRead(.failure, incomplete: false)), ([], checkRead(.success, incomplete: true)),
+                    ([checkFailure], checkRead(.failure, incomplete: true))]) == [0, 0, 1])
+expect("GitHub: an incomplete read preserves the failure alert baseline", checkAlerts == [0, 0, 0, 0, 1])
+
+let throttledProjects = Set((0..<10).map { String(format: "prj_%02d", $0) })
+let retryAt = Date().addingTimeInterval(600)
+let throttled = await ProjectsCore.vercelProjectDeployments(recent: [], directory: throttledProjects) { id, _ in
+    if id >= "prj_08" { return [] }
+    throw ProjectsProblem.rateLimited(retryAt)
+}
+if case .partial(_, let failures) = throttled.outcome {
+    expect("Vercel: a throttled batch leaves later projects incomplete",
+           throttled.completeProjects.isEmpty && Set(failures.keys) == throttledProjects
+           && failures.values.allSatisfy { $0 == .rateLimited(retryAt) })
+} else {
+    expect("Vercel: a throttled scope reports partial data", false)
+}
+let defaultTeam = try VercelCore.account(Data(#"{"user":{"id":"fixture","defaultTeamId":"team_a"}}"#.utf8)).defaultTeamId
+expect("Vercel: only a listed default team replaces the unscoped read",
+       !ProjectsCore.includesPersonalVercelScope(defaultTeamID: defaultTeam, teamIDs: ["team_a"])
+       && ProjectsCore.includesPersonalVercelScope(defaultTeamID: defaultTeam, teamIDs: ["team_b"])
+       && ProjectsCore.includesPersonalVercelScope(defaultTeamID: nil, teamIDs: ["team_a"]))
+
 let allowed = ProjectsScope(id: "team_other", label: "other")
 let workingCala = recentDeployments[0]
 let failedCala = observations[0]
@@ -1670,6 +1712,17 @@ expect("Vercel list fallback: a Hobby staging branch alias shows before the deta
        wp3Hobby2.domains == ["site.com"] && wp3Hobby2.branchEntries.map(\.name) == ["staging.site.com"]
        && wp3HobbyGroups.map(\.environment) == [.production, .branch("staging")]
        && wp3HobbyGroups[1].primary?.name == "staging.site.com")
+let customGitBranch = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
+{"id":"prj_custom","name":"site","alias":[
+  {"domain":"my-git-tools.example.com","gitBranch":"staging"},
+  {"domain":"site-git-staging-me.vercel.app","gitBranch":"staging"}]}
+""".utf8))
+expect("Vercel list fallback: -git- in a custom branch name is kept",
+       customGitBranch.branchEntries.map(\.name) == ["my-git-tools.example.com"])
+expect("Vercel list fallback: a production environment's domain is eligible as primary",
+       VercelCore.primaryDomain([wp3("live.example.com", env: "env_p"), wp3("a.example.com", env: "env_empty")],
+                                project: "site", productionBranch: nil, environments: [wp3ProdEnv, wp3Envs[5]])?.name
+       == "live.example.com")
 let wp3Bare = try vercelDecoder.decode(VercelCore.Project.self, from: Data("""
 {"id":"prj_bare","name":"bare","alias":[{"domain":"bare.example.com","environment":"production"}]}
 """.utf8))
@@ -2008,6 +2061,25 @@ let v9Null = try ProjectsCore.vercelProjects(Data(#"{"projects":[{"id":"prj_1","
     .projects[0].iconLink(team: "team_a")
 expect("Icons: a /v9 read with avatar null does clear it",
        ProjectIconCore.merge(storedWithAvatar, update: [v9Null], completeTeams: [])["prj_1"]?.avatar == nil)
+let oldRepo = ["prj_1": iconLink("prj_1", team: "team_a", repo: "fixture/old", avatar: "keep")]
+let repoValues = ["", #","link":null"#, #","link":{"type":"gitlab"}"#,
+                  #","link":{"type":"github","org":"fixture","repo":"new"}"#]
+for (index, field) in repoValues.enumerated() {
+    let project = #"{"id":"prj_1"\#(field)}"#
+    let v9 = try ProjectsCore.vercelProjects(Data(#"{"projects":[\#(project)]}"#.utf8))
+        .projects[0].iconLink(team: "team_a")
+    let v10 = try JSONDecoder().decode(VercelCore.Project.self, from: Data(project.utf8)).iconLink(teamID: "team_a")
+    let expected: String? = index == 3 ? "fixture/new" : nil
+    expect("Icons: repository updates honour field presence in both lists (case \(index))",
+           v9.merged(over: oldRepo["prj_1"]).repoID == (index == 0 ? "fixture/old" : expected)
+           && v10.merged(over: oldRepo["prj_1"]).repoID == expected)
+}
+let storedLinkJSON = #"{"projectID":"prj_1","teamID":"team_a","name":"cala","repoID":"fixture/old","avatar":"keep","hasName":true,"hasAvatar":true}"#
+let legacyLink = try JSONDecoder().decode(ProjectIconCore.Link.self, from: Data(storedLinkJSON.utf8))
+let encodedLink = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyLink)) as? [String: Any]
+expect("Icons: existing saved links decode and keep the same fields",
+       legacyLink.repoID == "fixture/old" && encodedLink?["hasRepository"] == nil)
+
 let feederJSON = #"{"id":"prj_same","name":"cala","avatar":"\#(hexAvatar)","link":{"type":"github","org":"Fixture","repo":"Cala"}}"#
 let fromV10 = try JSONDecoder().decode(VercelCore.Page<VercelCore.Project>.self, from: Data("[\(feederJSON)]".utf8))
     .items[0].iconLink(teamID: "team_a")

@@ -78,6 +78,20 @@ enum MusicYouTubeCases {
     """#
 
     static let all: [(String, () throws -> Bool)] = [
+        ("YouTube Music direct and wrapped queue rows respect the same availability flags", {
+            let flags: [[String: Any]] = [["unplayable": true], ["isPlayable": false], ["unplayableText": ""], [:]]
+            for wrapped in [false, true] {
+                let rows = flags.map { flags -> [String: Any] in
+                    let track = flags.merging(["title": "Song", "videoId": "v"]) { current, _ in current }
+                    let renderer = ["playlistPanelVideoRenderer": track]
+                    return wrapped ? ["playlistPanelVideoWrapperRenderer": ["primaryRenderer": renderer]] : renderer
+                }
+                let queue = YTMQueue(YTMJSON(["signature": "fixture", "items": rows]), scope: "fixture")
+                guard queue?.items.map(\.track.isPlayable) == [false, false, false, true],
+                      queue?.items.compactMap(\.index) == [0, 1, 2, 3] else { return false }
+            }
+            return true
+        }),
         ("YouTube Music library finds the populated tab, skips creation and retains the classic cursor", {
             let rows = try YTMParser.library(YTMJSON(json: library))
             let lists = rows.items.compactMap { YTMParser.playlist($0) }
@@ -257,6 +271,18 @@ final class MusicYouTubeTests: XCTestCase {
         let (mainThread, count) = try parsed.get()
         XCTAssertFalse(mainThread)
         XCTAssertEqual(count, 1_000)
+
+        let queueRow = #"{"videoId":"v","title":"A title"}"#
+        let snapshot = #"{"scope":"fixture","queue":{"signature":"7","selected":499,"items":["#
+            + Array(repeating: queueRow, count: 500).joined(separator: ",") + "]}}"
+        let sampled = await YTMParseWorker.parse(snapshot) { root in
+            (Thread.isMainThread, try YTMPlayerReading(root, revision: 4))
+        }
+        let (queueOnMain, reading) = try sampled.get()
+        XCTAssertFalse(queueOnMain)
+        XCTAssertEqual(reading.snapshot.queue?.count, 500)
+        XCTAssertEqual(reading.snapshot.queue?.last?.id, "4:fixture:7:item:499")
+        XCTAssertEqual(reading.snapshot.queueSelectedIndex, 499)
 
         let cancelled = Task { @MainActor in
             await YTMParseWorker.parse(page) { _ in 1 }

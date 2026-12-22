@@ -39,6 +39,13 @@ enum VercelCore {
         let defaultTeamId: String?
     }
 
+    static func account(_ data: Data) throws -> Account {
+        struct Response: Decodable { let user: Account }
+        let decoder = JSONDecoder()
+        if let wrapped = try? decoder.decode(Response.self, from: data) { return wrapped.user }
+        return try decoder.decode(Account.self, from: data)
+    }
+
     struct Team: Decodable, Identifiable, Sendable {
         struct Billing: Decodable, Sendable { let plan: String? }
 
@@ -278,6 +285,11 @@ enum VercelCore {
         return value
     }
 
+    private static func isGeneratedAlias(_ name: String) -> Bool {
+        let name = normalizedDomain(name)
+        return isVercelApp(name) && name.contains("-git-")
+    }
+
     /// "www.x.com" → "x.com" and "x.com" → "www.x.com". nil when there is no such twin.
     static func wwwTwin(of name: String) -> String? {
         if name.hasPrefix("www.") {
@@ -329,12 +341,19 @@ enum VercelCore {
 
         // 3. Rank. A custom domain beats *.vercel.app even while it is unverified.
         let own = project.lowercased() + ".vercel.app"
+        var redirectSources: [String: Set<String>] = [:]
+        for line in lines {
+            if let redirect = line.redirect { redirectSources[redirect, default: []].insert(line.name) }
+        }
+        func hasRedirect(to target: String, fromOtherThan name: String) -> Bool {
+            guard let sources = redirectSources[target] else { return false }
+            return sources.count > 1 || !sources.contains(name)
+        }
         func key(_ line: DomainLine) -> [Int] {
             let vercel = isVercelApp(line.name)
             let bare = line.name.hasPrefix("www.") ? String(line.name.dropFirst(4)) : line.name
-            let target = lines.contains { other in
-                other != line && other.redirect != nil && (other.redirect == line.name || other.redirect == line.twin)
-            }
+            let target = hasRedirect(to: line.name, fromOtherThan: line.name)
+                || line.twin.map { hasRedirect(to: $0, fromOtherThan: line.name) } == true
             return [vercel ? 1 : 0,
                     line.verified == false ? 1 : 0,
                     line.redirectsAway ? 1 : 0,
@@ -358,9 +377,19 @@ enum VercelCore {
     }
 
     /// The production primary: what the list row and "Visit" open.
-    static func primaryDomain(_ entries: [DomainEntry], project: String, productionBranch: String?) -> DomainLine? {
-        domainLines(entries.filter { domainEnvironment($0, productionBranch: productionBranch) == .production },
-                    project: project)?.primary
+    static func primaryDomain(_ entries: [DomainEntry], project: String, productionBranch: String?,
+                              environments: [CustomEnvironment]? = nil) -> DomainLine? {
+        var seen = Set<String>()
+        let productionIDs = Set((environments ?? []).filter {
+            seen.insert($0.id).inserted && $0.type?.lowercased() == "production"
+        }.map(\.id))
+        return domainLines(entries.filter {
+            switch domainEnvironment($0, productionBranch: productionBranch) {
+            case .production: return true
+            case .custom(let id): return productionIDs.contains(id)
+            default: return false
+            }
+        }, project: project)?.primary
     }
 
     /// Production (always, with or without a domain), then staging-like environments and branches, then the other named
@@ -405,7 +434,7 @@ enum VercelCore {
             if environment.isPreview {
                 items = domainEntries(items + environment.domains)
                 if items.isEmpty {
-                    items = environment.aliases.map(normalizedDomain).filter { !$0.isEmpty && !$0.contains("-git-") }
+                    items = environment.aliases.map(normalizedDomain).filter { !$0.isEmpty && !isGeneratedAlias($0) }
                         .map { DomainEntry(name: $0, customEnvironmentId: environment.id) }
                 }
             }
@@ -686,7 +715,7 @@ enum VercelCore {
                 let branch = alias.gitBranch.flatMap { $0.isEmpty ? nil : $0 }
                 if branch == nil {
                     guard (alias.environment ?? alias.target)?.lowercased() == "production" else { return nil }
-                } else if branch != productionBranch && domain.lowercased().contains("-git-") {
+                } else if branch != productionBranch && VercelCore.isGeneratedAlias(domain) {
                     return nil
                 }
                 return DomainEntry(name: domain, redirect: alias.redirect, gitBranch: branch)

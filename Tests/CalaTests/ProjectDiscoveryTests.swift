@@ -266,6 +266,21 @@ final class ProjectDiscoveryTests: XCTestCase {
         XCTAssertTrue(gitCalls.isEmpty)
     }
 
+    func testConfiguredCheckoutReusesGitRootForOrdinaryChildren() throws {
+        let root = try repo("root")
+        let nested = try repo("root/nested")
+        _ = try fixture.directory("root/.git")
+        try fixture.write(Data("gitdir: fixture".utf8), at: "root/nested/.git")
+        for index in 0..<250 {
+            _ = try fixture.directory("root/child-\(index)")
+        }
+        inputs.diskFolders = [root]
+        inputs.userFolders = [root + "/child-0"]
+        let projects = Dictionary(uniqueKeysWithValues: discover().map { ($0.repoRoot, $0.origins) })
+        XCTAssertEqual(projects, [root: [.diskFolders, .userFolders], nested: [.diskFolders]])
+        XCTAssertEqual(gitCalls.count, 4)
+    }
+
     func testConfiguredProjectsArriveBeforeHistoryAndRolloutCacheTracksChanges() throws {
         let configured = try repo("configured"), first = try repo("first"), next = try repo("next")
         try fixture.write(Data("[projects.\"\(configured)\"]\ntrust_level = \"trusted\"\n".utf8),

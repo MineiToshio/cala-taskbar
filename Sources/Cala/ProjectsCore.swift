@@ -345,6 +345,11 @@ enum ProjectsProblem: Error, Equatable, Sendable {
         }
     }
 
+    func retryDeadline(now: Date) -> Date? {
+        guard case let .rateLimited(date) = self else { return nil }
+        return date ?? now.addingTimeInterval(120)
+    }
+
     var isTokenRejection: Bool {
         switch self {
         case .invalidToken, .expiredToken, .accessDenied, .vercelProjectToken, .sentryOrganizationToken, .sentryPermission: true
@@ -1023,6 +1028,11 @@ enum ProjectsCore {
         try JSONDecoder().decode(VercelTeams.self, from: data)
     }
 
+    static func includesPersonalVercelScope(defaultTeamID: String?, teamIDs: Set<String>) -> Bool {
+        guard let defaultTeamID else { return true }
+        return !teamIDs.contains(defaultTeamID)
+    }
+
     private struct VercelUser: Decodable {
         struct User: Decodable { let username: String }
         let user: User
@@ -1098,6 +1108,7 @@ enum ProjectsCore {
             }
             let id: String
             let link: Link?
+            let linkPresent: Bool
             let publishedID: String?
             /// Lossy: a missing, null or non-string value is nil and never fails the project.
             let name: String?
@@ -1111,6 +1122,7 @@ enum ProjectsCore {
             init(from decoder: Decoder) throws {
                 let container = try decoder.container(keyedBy: CodingKeys.self)
                 id = try container.decode(String.self, forKey: .id)
+                linkPresent = container.contains(.link)
                 link = try container.decodeIfPresent(Link.self, forKey: .link)
                 publishedID = (try? container.decode([String: Target?].self, forKey: .targets))?["production"]??.id
                 name = try? container.decodeIfPresent(String.self, forKey: .name)
@@ -1123,7 +1135,8 @@ enum ProjectsCore {
             /// /v9 is undocumented: a field it leaves out keeps the value the store already has.
             func iconLink(team: String?) -> ProjectIconCore.Link {
                 ProjectIconCore.link(projectID: id, teamID: ProjectIconCore.teamID(scope: team, accountID: accountId),
-                                     name: name, repoID: link?.repository, avatar: avatar, avatarPresent: avatarPresent)
+                                     name: name, repoID: link?.repository, avatar: avatar, avatarPresent: avatarPresent,
+                                     repositoryPresent: linkPresent)
             }
         }
         let projects: [Project]
@@ -1259,9 +1272,12 @@ enum ProjectsCore {
                 result.items += items
             } catch {
                 let problem = ProjectsProblem(error)
-                if result.problem == nil || problem.isTokenRejection { result.problem = problem }
+                if result.problem == nil || problem.isTokenRejection || problem.retryDeadline(now: Date()) != nil {
+                    result.problem = problem
+                }
                 failures += 1
-                if problem == .timeout || problem.invalidatesScope || failures >= 2 || Task.isCancelled { break }
+                if problem == .timeout || problem.invalidatesScope || problem.retryDeadline(now: Date()) != nil
+                    || failures >= 2 || Task.isCancelled { break }
             }
         }
         return result
@@ -1285,11 +1301,13 @@ enum ProjectsCore {
                         do {
                             let production = try await fetch(project, true)
                             var result = await supplement(project, latestDeploymentObservations(recentByProject[project, default: []] + production))
-                            if recentByProject[project] == nil {
+                            if recentByProject[project] == nil, result.problem?.retryDeadline(now: Date()) == nil {
                                 do { result.items.insert(contentsOf: try await fetch(project, false), at: 0) }
                                 catch {
                                     let problem = ProjectsProblem(error)
-                                    if result.problem == nil || problem.isTokenRejection { result.problem = problem }
+                                    if result.problem == nil || problem.isTokenRejection || problem.retryDeadline(now: Date()) != nil {
+                                        result.problem = problem
+                                    }
                                 }
                             }
                             return (project, production + result.items, result.problem, true)
@@ -1304,6 +1322,14 @@ enum ProjectsCore {
                     if productionRead { complete.insert(project) }
                     else if problem?.invalidatesScope == true { inaccessible.insert(project) }
                 }
+            }
+            let now = Date()
+            let latest = chunk.compactMap { id in failures[id]?.retryDeadline(now: now) }.max()
+            if let latest {
+                for project in projects.dropFirst(start + chunk.count) {
+                    failures[project] = .rateLimited(latest)
+                }
+                break
             }
         }
         let all = latestDeploymentObservations(recent.filter { !inaccessible.contains($0.projectID) } + results)
@@ -1729,6 +1755,19 @@ enum ProjectsCore {
         guard let previous else { return [] }
         var seen = Set(previous.map(\.notificationID))
         return current.filter { seen.insert($0.notificationID).inserted }
+    }
+
+    /// An incomplete read keeps only failures GitHub still reports: a recovered one can alert again.
+    static func githubFailureBaseline(previous: [ProjectFailure]?, current: [ProjectFailure],
+                                      github: ProjectsGitHub?) -> [ProjectFailure] {
+        guard let github, github.checkDetailsIncomplete, let previous else { return current }
+        let repositories = Set(github.repositories.filter { $0.checks == .failure }.map(\.id))
+        let pullRequests = Set(github.own.filter { $0.checks == .failure }.map(\.id))
+        var seen = Set(current.map(\.notificationID))
+        return current + previous.filter { failure in
+            (failure.kind == .ci ? repositories : pullRequests).contains(failure.id)
+                && seen.insert(failure.notificationID).inserted
+        }
     }
 
     static func trayTitle(_ count: Int, partial: Bool = false) -> (english: String, spanish: String) {

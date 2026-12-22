@@ -53,6 +53,12 @@ final class MusicService: ObservableObject {
         guard settings.embedded == true else { return }
         webPlayer.prepare()
     }
+    func recoverEmbeddedIfNeeded() {
+        guard MusicWebPolicy.shouldRecover(enabled: settings.embedded == true, prepared: webPlayer.isPrepared,
+                                           failed: webPlayer.navigationFailed, loading: webPlayer.isLoading) else { return }
+        webPlayer.recover()
+    }
+
     private weak var store: ConfigStore?
     private var settings = Settings(Config())
     private var cancellation: ModuleCancellation?
@@ -172,10 +178,8 @@ final class MusicService: ObservableObject {
             }
             nextPoll = 0
             externalPlayers.removeAll { !isRunning($0.endpoint) }
-            issues.removeAll { issue in
-                guard let app = issue.app else { return false }
-                return apps[app] != previous[app]
-            }
+            issues.removeAll { !$0.isCurrent(running: apps, previous: previous) }
+            if actionIssue?.isCurrent(running: apps, previous: previous) == false { actionIssue = nil }
         }
         publish()
     }
@@ -284,7 +288,7 @@ final class MusicService: ObservableObject {
                 if action == .reveal, case .success = result {
                     MusicAutomation.running(target.app, pid: target.pid)?.activate()
                 }
-                self.finish(id, app: target.app, failure: Self.failure(of: result))
+                self.finish(id, app: target.app, failure: self.isRunning(endpoint) ? Self.failure(of: result) : nil)
             }
         }
     }
@@ -336,10 +340,7 @@ final class MusicService: ObservableObject {
         let active = selection.active(in: players, idle: idle, preferred: settings.preferred)
         var currentIssues = issues
         if let failure = webPlayer.failure { currentIssues.append(MusicIssue(app: nil, failure: failure)) }
-        if let actionIssue {
-            currentIssues.removeAll { $0.id == actionIssue.id }
-            currentIssues.append(actionIssue)
-        }
+        currentIssues = MusicIssue.merging(currentIssues, action: actionIssue)
         let value = Snapshot(active: active, available: MusicSource.allCases.filter(available.contains), enabled: enabled,
                              overrideSource: selection.overrideSource, idleSource: idle,
                              canShowEmbedded: settings.embedded != false, embeddedSession: session, issues: currentIssues)

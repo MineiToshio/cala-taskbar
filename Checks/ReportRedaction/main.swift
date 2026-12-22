@@ -136,6 +136,26 @@ let ips = #"""
  "asi":{"nested":{"id":"\#(list)","title":"\#(nestedTitle)","credentials":{"token":"\#(escapedRefresh)"}}},
  "vmRegionInfo":"\#(email) \#(access) \#(refresh) \#(calendar)"}
 """#
+let delayedURL = directory.appendingPathComponent("Delayed", isDirectory: true)
+try FileManager.default.createDirectory(at: delayedURL, withIntermediateDirectories: true)
+let writingURL = delayedURL.appendingPathComponent("Cala-writing.ips")
+let datedIPS = ips.replacingOccurrences(of: #"{"procName":"Cala","#,
+    with: #"{"procName":"Cala","captureTime":"2026-12-01 18:33:20.0000 +0000","#)
+try Data(datedIPS.utf8.prefix(datedIPS.utf8.count - 1)).write(to: writingURL)
+var scan = CrashReporter.Scan()
+let seenBeforeWrite = date.addingTimeInterval(-60)
+expect(scan.newest(in: delayedURL, after: seenBeforeWrite, bundleIdentifier: "local.cala") == nil,
+       "an unfinished report is ignored for this retry")
+try Data(datedIPS.utf8).write(to: writingURL)
+let writtenAt = date.addingTimeInterval(8)
+try FileManager.default.setAttributes([.modificationDate: writtenAt], ofItemAtPath: writingURL.path)
+guard let delayed = scan.newest(in: delayedURL, after: seenBeforeWrite, bundleIdentifier: "local.cala") else {
+    fatalError("Expected the report after it finished writing")
+}
+let delayedReport = DiagnosticReport(settings: settings, displays: 2, crash: delayed, logURL: logURL)
+expect(delayed.date == writtenAt && delayed.summary.capturedAt == date
+       && (delayedReport.contexts["activity_before_crash"] as? [String: [[String: Any]]])?["entries"]?.count == 1,
+       "a delayed report leaves out launches after its captured time")
 let calabashURL = directory.appendingPathComponent("Calabash-fixture.ips")
 let calabash = ips.replacingOccurrences(of: "local.cala", with: "local.calabash")
     .replacingOccurrences(of: #""procName":"Cala""#, with: #""procName":"Calabash""#)
@@ -148,7 +168,7 @@ try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: i
 guard let crash = CrashReporter.newest(in: directory, after: seen, bundleIdentifier: "local.cala") else {
     fatalError("Expected a verified Cala crash")
 }
-expect(crash.date == date, "a newer Calabash .ips does not hide a Cala crash")
+expect(crash.date == date && crash.summary.capturedAt == nil, "a newer Calabash .ips does not hide a Cala crash")
 let dsn = "https://test-key@127.0.0.1/1"
 var transportBytes = Data()
 var completed = false

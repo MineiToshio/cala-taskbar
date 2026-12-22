@@ -17,6 +17,7 @@ final class MusicWebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Asked to show the player while a session exists, or right after a sign-in succeeds.
     var onOpenPlayer: (() -> Void)?
     var isPrepared: Bool { webView != nil }
+    var isLoading: Bool { webView?.isLoading == true }
 
     func prepare() {
         guard webView == nil else { return }

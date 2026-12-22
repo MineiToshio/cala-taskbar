@@ -59,7 +59,7 @@ func run() async {
 
     // 1. A fetched logo is stored on disk and comes back on the next launch without a fetch.
     let fetches = Counter()
-    let first = ProjectIconStore(directory: folder) { _ in fetches.add(); return ok }
+    let first = ProjectIconStore(directory: folder) { _ in fetches.add(); return .body(normalized.png) }
     first.start()
     await waitFor("first preload") { first.isPreloaded }
     first.update(links: [link], completeTeams: ["team_t"])
@@ -69,6 +69,19 @@ func run() async {
     expect("Store: one PNG and the index are on disk",
            pngs().count == 1 && FileManager.default.fileExists(atPath: folder.appendingPathComponent("index.json").path))
     first.stop()
+    expect("Store: stopping releases loaded links and images", first.linkIDs.isEmpty && first.mark(projectID: "prj_a") == nil)
+    first.start()
+    await waitFor("first restart") { first.mark(projectID: "prj_a") != nil }
+    expect("Store: restarting the same store reuses disk", fetches.count == 1)
+    first.stop()
+
+    let stopped = ProjectIconStore(directory: folder) { _ in fetches.add(); return ok }
+    stopped.start()
+    stopped.stop()
+    await stopped.drainDisk()
+    await Task.yield()
+    expect("Store: stopped preload leaves the cache empty",
+           !stopped.isPreloaded && stopped.linkIDs.isEmpty && stopped.mark(projectID: "prj_a") == nil)
 
     let second = ProjectIconStore(directory: folder) { _ in fetches.add(); return ok }
     second.start()
@@ -154,6 +167,66 @@ func run() async {
     expect("Store: an inline <mask> SVG decodes but is rejected as blank",
            maskedImage != nil && maskedImage.flatMap(ProjectIconStore.normalize) == nil)
     expect("Store: a plain SVG logo is kept", NSImage(data: Data(plain.utf8)).flatMap(ProjectIconStore.normalize) != nil)
+    let large = plain.replacingOccurrences(of: #"width="48" height="48""#,
+                                           with: #"width="120000" height="120000" viewBox="0 0 48 48""#)
+    expect("Store: an oversized SVG is rejected", NSImage(data: Data(large.utf8)).flatMap(ProjectIconStore.normalize) == nil)
+    let referenced = ##"<svg width="48" height="48" xmlns="http://www.w3.org/2000/svg"><defs><circle id="logo" cx="24" cy="24" r="20" fill="#0070f3"/></defs><use href="#logo"/></svg>"##
+    expect("Store: a small SVG with a reference is accepted", ProjectIconCore.hasBoundedSVGExpansion(Data(referenced.utf8)))
+    let repeatedID = ##"<svg width="48" height="48" xmlns="http://www.w3.org/2000/svg"><defs><circle id="logo" cx="24" cy="24" r="20" fill="#0070f3"/></defs><g id="logo"/><use href="#logo"/></svg>"##
+    expect("Store: a logo that repeats an id is kept", ProjectIconStore.normalize(Data(repeatedID.utf8)) != nil)
+    let looped = ##"<svg xmlns="http://www.w3.org/2000/svg"><g id="a"><use href="#b"/></g><g id="b"/><g id="b"><use href="#a"/></g></svg>"##
+    expect("Store: an SVG whose references loop is rejected", !ProjectIconCore.hasBoundedSVGExpansion(Data(looped.utf8)))
+    let nested = "<svg><g id=\"n0\"/>" + (1...6).map { level in
+        "<g id=\"n\(level)\">" + String(repeating: "<use href=\"#n\(level - 1)\"/>", count: 10) + "</g>"
+    }.joined() + "</svg>"
+    expect("Store: an SVG that expands past the budget is rejected", !ProjectIconCore.hasBoundedSVGExpansion(Data(nested.utf8)))
+    func maskChain(_ paint: (Int) -> String, style: String = "") -> Data {
+        Data(("<svg>\(style)<mask id=\"m0\"><rect/></mask>" + (1...6).map { level in
+            "<mask id=\"m\(level)\">" + String(repeating: "<rect \(paint(level - 1))/>", count: 10) + "</mask>"
+        }.joined() + "<rect \(paint(6))/></svg>").utf8)
+    }
+    let sheet = "<style>" + (0...6).map { ".c\($0){mask:url(#m\($0))}" }.joined() + "</style>"
+    expect("Store: masks count wherever they are applied, by attribute or style sheet",
+           !ProjectIconCore.hasBoundedSVGExpansion(maskChain { "mask=\"url(#m\($0))\"" })
+           && !ProjectIconCore.hasBoundedSVGExpansion(maskChain({ "class=\"c\($0)\"" }, style: sheet))
+           && ProjectIconCore.hasBoundedSVGExpansion(maskChain { _ in "mask=\"url(#m0)\"" }))
+    func embedding(_ data: Data) -> Data {
+        Data(##"<svg width="48" height="48" xmlns="http://www.w3.org/2000/svg"><image width="48" height="48" href="data:;base64,\##(data.base64EncodedString())"/></svg>"##.utf8)
+    }
+    expect("Store: an SVG logo with an embedded image is kept, and one with an unbounded image is rejected",
+           ProjectIconStore.normalize(embedding(normalized.png)) != nil
+           && ProjectIconStore.normalize(embedding(Data(looped.utf8))) == nil)
+    let manyShapes = "<svg>" + String(repeating: "<circle/>", count: 4096) + "</svg>"
+    expect("Store: an SVG beyond the element budget is rejected", !ProjectIconCore.hasBoundedSVGExpansion(Data(manyShapes.utf8)))
+    expect("Store: a normal PNG passes the input check", ProjectIconStore.normalize(normalized.png) != nil)
+
+    // 6. A full cache limits the fetch queue, including rejected and failed logos.
+    let bulkCount = Counter()
+    let bulk = ProjectIconStore(directory: root.appendingPathComponent("Bulk")) { url in
+        bulkCount.add()
+        let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "projectId" }?.value
+        if bulkCount.count > 401 { return .outcome(.transient) }
+        switch Int(id?.suffix(3) ?? "") ?? 0 {
+        case let n where n % 3 == 0: return ok
+        case let n where n % 3 == 1: return .outcome(.rejected)
+        default: return .outcome(.failed)
+        }
+    }
+    let manyLinks = (0...400).map {
+        ProjectIconCore.Link(projectID: String(format: "prj_%03d", $0), teamID: "team_t",
+                             name: nil, repoID: nil, avatar: "logo")
+    }
+    bulk.start()
+    await waitFor("bulk preload") { bulk.isPreloaded }
+    bulk.update(links: manyLinks, completeTeams: ["team_t"])
+    await waitFor("bulk fetches") { bulk.isIdle }
+    expect("Store: at most 400 linked avatars are fetched", bulkCount.count == 400)
+    bulk.update(links: Array(manyLinks.dropFirst()), completeTeams: ["team_t"])
+    await waitFor("replacement fetch") { bulk.isIdle }
+    expect("Store: one replacement is fetched when a slot is freed", bulkCount.count == 401)
+    bulk.stop()
+    await bulk.drainDisk()
+
 }
 
 await run()

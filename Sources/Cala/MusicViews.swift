@@ -28,6 +28,7 @@ struct MusicPane: View {
                 widget
             }
         }
+        .onAppear { service.recoverEmbeddedIfNeeded() }
         .onChange(of: service.snapshot.enabled) { _, enabled in
             if !enabled.contains(.youtubeMusicCala) { fullPlayer = false }
         }

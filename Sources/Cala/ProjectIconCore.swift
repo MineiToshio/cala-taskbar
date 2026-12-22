@@ -17,9 +17,14 @@ enum ProjectIconCore {
         /// The read carried `name` / `avatar`. A read that left a field out never erases a stored value.
         var hasName = true
         var hasAvatar = true
+        var hasRepository = true
+
+        private enum CodingKeys: String, CodingKey {
+            case projectID, teamID, name, repoID, avatar, hasName, hasAvatar
+        }
 
         init(projectID: String, teamID: String?, name: String?, repoID: String?, avatar: String?,
-             hasName: Bool = true, hasAvatar: Bool = true) {
+             hasName: Bool = true, hasAvatar: Bool = true, hasRepository: Bool = true) {
             self.projectID = projectID
             self.teamID = teamID
             self.name = name ?? projectID
@@ -27,6 +32,7 @@ enum ProjectIconCore {
             self.avatar = avatar
             self.hasName = hasName && name != nil
             self.hasAvatar = hasAvatar
+            self.hasRepository = hasRepository
         }
 
         /// This read's fields over a stored link: fields the read left out keep their stored value.
@@ -34,16 +40,17 @@ enum ProjectIconCore {
             guard let stored else { return self }
             return Link(projectID: projectID, teamID: teamID ?? stored.teamID,
                         name: hasName ? name : (stored.hasName ? stored.name : nil),
-                        repoID: repoID ?? stored.repoID, avatar: hasAvatar ? avatar : stored.avatar,
-                        hasName: hasName || stored.hasName, hasAvatar: hasAvatar || stored.hasAvatar)
+                        repoID: hasRepository ? repoID : stored.repoID, avatar: hasAvatar ? avatar : stored.avatar,
+                        hasName: hasName || stored.hasName, hasAvatar: hasAvatar || stored.hasAvatar,
+                        hasRepository: hasRepository || stored.hasRepository)
         }
     }
 
     /// The one way both list reads turn a project into a link.
     static func link(projectID: String, teamID: String?, name: String?, repoID: String?,
-                     avatar rawAvatar: String?, avatarPresent: Bool) -> Link {
+                     avatar rawAvatar: String?, avatarPresent: Bool, repositoryPresent: Bool = true) -> Link {
         Link(projectID: projectID, teamID: teamID, name: name, repoID: repoID, avatar: avatarKey(rawAvatar),
-             hasAvatar: avatarPresent)
+             hasAvatar: avatarPresent, hasRepository: repositoryPresent)
     }
 
     // MARK: Avatar value and URL
@@ -92,6 +99,157 @@ enum ProjectIconCore {
         let head = String(decoding: bytes.prefix(1024), as: UTF8.self)
         return (head.contains(#"viewBox="0 0 20 20""#) && head.contains(#"stroke-dasharray="2 2""#))
             || (head.contains(#"shape-rendering="crispEdges""#) && head.contains(#"<rect width="64" height="64""#))
+    }
+
+    /// The most an SVG may cost to draw. A bitmap costs one per 64×64 pixels.
+    static let svgBudget = 8192
+
+    static func hasBoundedSVGExpansion(_ data: Data, bitmapCost: (Data) -> Int? = { _ in nil }) -> Bool {
+        svgCost(data, bitmapCost: bitmapCost) != nil
+    }
+
+    /// The elements an SVG draws, counted again wherever `<use>`, a pattern or a mask repeats them, plus its embedded
+    /// images; nil past the budget. `bitmapCost` is nil for data that is no bitmap.
+    private static func svgCost(_ data: Data, bitmapCost: (Data) -> Int?) -> Int? {
+        let drawing = SVGDrawing()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = drawing
+        guard parser.parse() else { return nil }
+        // Embedded images wait until here: XMLParser can't start a second parse inside the first.
+        for (index, payload) in drawing.images {
+            guard let cost = bitmapCost(payload) ?? svgCost(payload, bitmapCost: bitmapCost) else { return nil }
+            drawing.add(min(cost, svgBudget), to: index)
+        }
+        return drawing.cost()
+    }
+
+    /// Names, ids and links compare without case, as the renderer does.
+    private final class SVGDrawing: NSObject, XMLParserDelegate {
+        private struct Element {
+            let name: String
+            var children: [Int] = []
+            /// Ids named by a `<use>` link, and by `url(…)` in any attribute.
+            var uses: [String] = []
+            var paints: Set<String> = []
+            /// What a style sheet can select it by.
+            var selectors: Set<String>
+            var cost = 1
+        }
+
+        private(set) var images: [(index: Int, data: Data)] = []
+        private var elements: [Element] = []
+        private var ids: [String: [Int]] = [:]
+        private var parents: [Int] = []
+        private var styles = ""
+
+        func add(_ cost: Int, to index: Int) { elements[index].cost += cost }
+
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes: [String: String]) {
+            let name = name.lowercased()
+            guard elements.isEmpty ? name == "svg" : !parents.isEmpty, elements.count < 4096, parents.count < 128 else {
+                return parser.abortParsing()
+            }
+            let index = elements.count
+            var element = Element(name: name, selectors: [name])
+            for (key, value) in attributes {
+                let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                switch key.lowercased().split(separator: ":").last {
+                case "id":
+                    ids[value.lowercased(), default: []].append(index)
+                    element.selectors.insert(value.lowercased())
+                case "class":
+                    element.selectors.formUnion(value.lowercased().split(whereSeparator: \.isWhitespace).map(String.init))
+                case "href" where name == "use":
+                    element.uses.append(Self.target(value))
+                case "href" where name == "image" && value.lowercased().hasPrefix("data:"):
+                    guard let payload = Self.payload(value) else { return parser.abortParsing() }
+                    images.append((index, payload))
+                default:
+                    element.paints.formUnion(Self.urlTargets(value))
+                }
+            }
+            elements.append(element)
+            if let parent = parents.last { elements[parent].children.append(index) }
+            parents.append(index)
+        }
+
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+            _ = parents.popLast()
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if let index = parents.last, elements[index].name == "style" { styles += string }
+        }
+
+        func parser(_ parser: XMLParser, foundCDATA data: Data) {
+            self.parser(parser, foundCharacters: String(decoding: data, as: UTF8.self))
+        }
+
+        private static func target(_ link: String) -> String {
+            (link.hasPrefix("#") ? String(link.dropFirst()) : link).lowercased()
+        }
+
+        private static func urlTargets(_ text: String) -> [String] {
+            text.lowercased().components(separatedBy: "url(").dropFirst().map { rest in
+                target(rest.prefix { $0 != ")" }.trimmingCharacters(in: CharacterSet(charactersIn: "'\"").union(.whitespacesAndNewlines)))
+            }
+        }
+
+        /// The bytes of a `data:` link.
+        private static func payload(_ link: String) -> Data? {
+            guard let comma = link.firstIndex(of: ",") else { return nil }
+            let raw = String(link[link.index(after: comma)...])
+            let text = raw.removingPercentEncoding ?? raw
+            guard link[..<comma].lowercased().contains("base64") else { return Data(text.utf8) }
+            let digits = text.filter { !$0.isWhitespace && $0 != "=" }
+            return Data(base64Encoded: digits + String(repeating: "=", count: (4 - digits.count % 4) % 4))
+        }
+
+        /// The ids each style-sheet selector paints with, by every name in the selector ("*" for all).
+        private func stylePaints(_ repeated: Set<String>) -> [String: Set<String>] {
+            var result: [String: Set<String>] = [:]
+            let sheet = styles.lowercased().replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
+            for rule in sheet.split(separator: "}") {
+                guard let brace = rule.lastIndex(of: "{") else { continue }
+                let targets = repeated.intersection(Self.urlTargets(String(rule[brace...])))
+                guard !targets.isEmpty else { continue }
+                for name in rule[..<brace].split(whereSeparator: { !$0.isLetter && !$0.isNumber && !"-_*".contains($0) }) {
+                    result[String(name), default: []].formUnion(targets)
+                }
+            }
+            return result
+        }
+
+        func cost() -> Int? {
+            guard !elements.isEmpty else { return nil }
+            let repeated = Set(ids.filter { $0.value.contains { ["pattern", "mask"].contains(elements[$0].name) } }.keys)
+            let styled = stylePaints(repeated)
+            var costs: [Int: Int] = [:]
+            var visiting: Set<Int> = []
+            func cost(_ index: Int, depth: Int) -> Int? {
+                guard depth < 128 else { return nil }
+                if let known = costs[index] { return known }
+                guard visiting.insert(index).inserted else { return nil }
+                defer { visiting.remove(index) }
+                let element = elements[index]
+                var paints = element.paints.intersection(repeated)
+                if !styled.isEmpty {
+                    for name in element.selectors.union(["*"]) { paints.formUnion(styled[name] ?? []) }
+                }
+                var total = element.cost
+                for child in element.children + (element.uses + paints).flatMap({ ids[$0] ?? [] }) {
+                    guard total <= svgBudget, let amount = cost(child, depth: depth + 1) else { return nil }
+                    total += amount
+                }
+                guard total <= svgBudget else { return nil }
+                costs[index] = total
+                return total
+            }
+            return cost(0, depth: 0)
+        }
     }
 
     // MARK: Link map

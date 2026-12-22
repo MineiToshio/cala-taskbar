@@ -1290,9 +1290,11 @@ private extension ProjectsPane {
         // domain. The list never starts a read.
         let detail = vercel.details[project.id]?.data
         let primary = (VercelCore.primaryDomain(VercelCore.projectDomainEntries(list: project, detail: nil),
-                                                project: project.name, productionBranch: project.productionBranch)
+                                                project: project.name, productionBranch: project.productionBranch,
+                                                environments: project.customEnvironments)
             ?? (detail?.domainError == nil ? detail.flatMap {
-                VercelCore.primaryDomain($0.domains, project: project.name, productionBranch: project.productionBranch)
+                VercelCore.primaryDomain($0.domains, project: project.name, productionBranch: project.productionBranch,
+                                         environments: $0.environments ?? project.customEnvironments)
             } : nil))?.name
         let framework = VercelCore.frameworkName(project.framework)
         let status = VercelCore.rowStatus(project)

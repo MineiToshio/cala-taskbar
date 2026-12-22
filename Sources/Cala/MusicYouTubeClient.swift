@@ -37,6 +37,11 @@ final class MusicYouTubeClient: YTMClient {
     private var artistEndpoints: [String: Data] = [:]
     private var confirmedRatings: [String: YTMRating] = [:]
     private var mutating = false
+    private var actionSampleRevision = 0
+
+    private final class SnapshotPoll {
+        var first = true
+    }
 
     init(player: MusicWebPlayer) { self.player = player }
 
@@ -83,6 +88,13 @@ final class MusicYouTubeClient: YTMClient {
 
     func tracks(playlistID: String, cursor: YTMCursor?) async throws -> YTMPage<YTMPlaylistItem> {
         let id = YTMParser.playlistID(playlistID)
+        let result = try await readTracks(id: id, cursor: cursor)
+        if cursor == nil { tracksByPlaylist.removeAll() }
+        for item in result.items { tracksByPlaylist[id, default: [:]][item.sourceIndex] = item }
+        return result
+    }
+
+    private func readTracks(id: String, cursor: YTMCursor?) async throws -> YTMPage<YTMPlaylistItem> {
         let context = try await contextFor(.browse)
         let scope = context.scope
         let target = YTMCollection.playlist(id)
@@ -97,7 +109,7 @@ final class MusicYouTubeClient: YTMClient {
                 for key in ["params", "videoId", "index"] { payload[key] = watch[key] }
             }
         }
-        let result = try await request(endpoint, payload, context: context, cursor: cursor,
+        return try await request(endpoint, payload, context: context, cursor: cursor,
                                        collection: target, account: account) { root in
             let rows = try usesPreview ? Self.previewRows(root) : YTMParser.tracks(root)
             let offset = cursor?.offset ?? 0
@@ -113,8 +125,6 @@ final class MusicYouTubeClient: YTMClient {
             }
             return Self.page(tracks, rows: rows, cursor: cursor, collection: target, scope: scope)
         }
-        for item in result.items { tracksByPlaylist[id, default: [:]][item.sourceIndex] = item }
-        return result
     }
 
     func search(_ query: String, kind: YTMSearchKind?, cursor: YTMCursor?) async throws -> YTMSearchResults {
@@ -146,6 +156,7 @@ final class MusicYouTubeClient: YTMClient {
             }
             return result
         }
+        if cursor == nil { trackEndpoints.removeAll() }
         for track in result.songs?.items ?? [] {
             if let id = track.videoID, let endpoint = track.endpoint { trackEndpoints[id] = endpoint }
         }
@@ -186,7 +197,7 @@ final class MusicYouTubeClient: YTMClient {
         guard let json = reply as? String else { throw YTMError.unavailable }
         let root = try YTMJSON(json: json)
         guard let scope = root["scope"].string else { throw YTMError.changedSchema }
-        return acceptContext(scope: scope, session: Self.session(root), view: view, revision: revision)
+        return acceptContext(scope: scope, session: YTMPlayerReading.session(root), view: view, revision: revision)
     }
 
     private func acceptContext(scope pageScope: String, session: YTMSession, view: WKWebView, revision: Int) -> Context {
@@ -211,14 +222,6 @@ final class MusicYouTubeClient: YTMClient {
         guard let url else { return false }
         return ["accounts.google.com", "consent.google.com", "consent.youtube.com"].contains(url.host ?? "")
             || (["www.youtube.com", "youtube.com"].contains(url.host ?? "") && url.path == "/signin")
-    }
-
-    private static func session(_ root: YTMJSON) -> YTMSession {
-        switch root["session"].string {
-        case "signedIn": .signedIn
-        case "signedOut": .signedOut
-        default: .unknown
-        }
     }
 
     private func requireCurrent(_ context: Context) throws {
@@ -386,15 +389,29 @@ final class MusicYouTubeClient: YTMClient {
 
     func snapshots() -> AsyncStream<YTMSnapshot> {
         // Unfolding ties the WebKit read and its timeout to the consuming view task's lifetime.
-        AsyncStream(unfolding: { [weak self] in
-            guard let self, !Task.isCancelled else { return nil }
-            let result = await self.sample()
-            do { try await Task.sleep(for: .milliseconds(700)) } catch { return nil }
-            return result
+        let poll = SnapshotPoll()
+        return AsyncStream(unfolding: { @MainActor [weak self] in
+            guard let self else { return nil }
+            while !Task.isCancelled {
+                if !poll.first {
+                    do { try await Task.sleep(for: .milliseconds(700)) } catch { return nil }
+                }
+                guard !Task.isCancelled else { return nil }
+                poll.first = false
+                let revision = self.actionSampleRevision
+                let result = await self.readSnapshot()
+                if self.actionSampleRevision == revision, !Task.isCancelled { return result }
+            }
+            return nil
         })
     }
 
     func sample() async -> YTMSnapshot {
+        actionSampleRevision &+= 1
+        return await readSnapshot()
+    }
+
+    private func readSnapshot() async -> YTMSnapshot {
         do { return try await reading().snapshot }
         catch YTMError.sessionExpired { return YTMSnapshot(session: .signedOut) }
         catch { return YTMSnapshot() }
@@ -405,36 +422,27 @@ final class MusicYouTubeClient: YTMClient {
         guard let view = player.webView, !view.isLoading else { throw YTMError.unavailable }
         if Self.needsSignIn(view.url) { invalidate(); throw YTMError.sessionExpired }
         let revision = player.revision
+        let previousScope = scope
         let result = try await player.javascript(MusicYouTubeScript.snapshot,
             arguments: ["expectedScope": expected.map(javascriptScope) ?? ""], in: view)
         guard let json = result as? String else { throw YTMError.unavailable }
-        let root = try YTMJSON(json: json)
-        guard let scope = root["scope"].string else { throw YTMError.changedSchema }
-        let context = acceptContext(scope: scope, session: Self.session(root), view: view, revision: revision)
-        if let expected { try requireCurrent(expected) }
-        let queue = YTMQueue(root["queue"], scope: context.scope)
-        let id = root["videoId"].string
-        let selected = root["selectedTrack"]
-        let duration = root["duration"].double.flatMap { $0 > 0 ? $0 : nil }
-        let track = root["title"].text.map { title in
-            let artist = (selected["longBylineText"].text ?? root["artist"].text)
-                .map { [YTMArtist(name: $0, browseID: nil, artwork: nil)] } ?? []
-            let reportedRating = root["rating"].string.flatMap(YTMRating.init(rawValue:))
-            let rating = id.flatMap { confirmedRatings[$0] } ?? reportedRating
-            if let id, confirmedRatings[id] == reportedRating { confirmedRatings[id] = nil }
-            return YTMTrack(videoID: id, title: title, artists: artist, album: nil, duration: duration,
-                            artwork: selected["thumbnail"].artwork ?? YTMJSON.https(root["artwork"].string),
-                            rating: rating, isPlayable: id != nil)
+        let parsed = try await YTMParseWorker.parse(json) { try YTMPlayerReading($0, revision: revision) }.get()
+        try Task.checkCancellation()
+        guard view === player.webView, revision == player.revision, !view.isLoading, !player.navigationFailed,
+              scope == previousScope || scope == parsed.snapshot.scope else { throw YTMError.unavailable }
+        if let expected {
+            try requireCurrent(expected)
+            guard parsed.snapshot.scope == expected.scope else { throw YTMError.unavailable }
         }
-        let snapshot = YTMSnapshot(session: context.session, track: track, playing: root["playing"].bool,
-                                  isMuted: root["muted"].bool, position: root["position"].double,
-                                  duration: duration, volume: root["volume"].double.map { min(1, max(0, $0)) },
-                                  repeatMode: root["repeatMode"].string.flatMap(YTMRepeat.init(rawValue:)),
-                                  queue: queue?.items, queueSelectedIndex: queue?.selectedIndex,
-                                  canShuffle: root["canShuffle"].bool == true, scope: context.scope)
-        return Reading(context: context, snapshot: snapshot, queue: queue, videoID: id,
-                       playlistID: root["playlistID"].string, sourceIndex: root["sourceIndex"].int,
-                       setVideoID: root["setVideoID"].string, idle: root["idle"].bool == true)
+        let context = acceptContext(scope: parsed.pageScope, session: parsed.snapshot.session, view: view, revision: revision)
+        var snapshot = parsed.snapshot
+        if let id = parsed.videoID, let track = snapshot.track, let rating = confirmedRatings[id] {
+            if rating == track.rating { confirmedRatings[id] = nil }
+            snapshot.track?.rating = rating
+        }
+        return Reading(context: context, snapshot: snapshot, queue: parsed.queue, videoID: parsed.videoID,
+                       playlistID: parsed.playlistID, sourceIndex: parsed.sourceIndex,
+                       setVideoID: parsed.setVideoID, idle: parsed.idle)
     }
 
     func withMutation<T>(_ work: () async throws -> T) async throws -> T {
@@ -479,8 +487,14 @@ final class MusicYouTubeClient: YTMClient {
             case .playlist(let id, let index):
                 try await startPlaylist(YTMParser.playlistID(id), index: index, in: context)
             case .album(let id, let index):
-                if tracksByPlaylist[id]?[index ?? 0] == nil { _ = try await tracks(playlistID: id, cursor: nil) }
-                let item = tracksByPlaylist[id]?[index ?? 0]
+                let sourceIndex = index ?? 0
+                let item: YTMPlaylistItem?
+                if let cached = tracksByPlaylist[id]?[sourceIndex] {
+                    item = cached
+                } else {
+                    let page = try await readTracks(id: YTMParser.playlistID(id), cursor: nil)
+                    item = page.items.first { $0.sourceIndex == sourceIndex }
+                }
                 guard let item, item.track.isPlayable else { throw YTMError.unavailable }
                 let watch = decode(item.track.endpoint)?["watchEndpoint"]
                 let playlistID = watch?["playlistId"].string ?? albumPlaylists[id]

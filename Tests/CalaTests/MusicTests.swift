@@ -188,6 +188,21 @@ private enum MusicCases {
                 && MusicControlReply.failure(for: "unavailable") == .unavailable
                 && MusicControlReply.failure(for: "ok") == nil
         }),
+        ("Opening the pane retries a failed prepared player once it can load", {
+            MusicWebPolicy.shouldRecover(enabled: true, prepared: true, failed: true, loading: false)
+                && !MusicWebPolicy.shouldRecover(enabled: false, prepared: true, failed: true, loading: false)
+                && !MusicWebPolicy.shouldRecover(enabled: true, prepared: false, failed: true, loading: false)
+                && !MusicWebPolicy.shouldRecover(enabled: true, prepared: true, failed: false, loading: false)
+                && !MusicWebPolicy.shouldRecover(enabled: true, prepared: true, failed: true, loading: true)
+        }),
+        ("A current browser scan wins over its control failure and a replaced process loses its failure", {
+            let old = MusicIssue(app: .chrome, failure: .noControl)
+            let scan = MusicIssue(app: .chrome, failure: .javascriptDisabled)
+            return MusicIssue.merging([scan], action: old) == [scan]
+                && MusicIssue.merging([], action: old) == [old]
+                && old.isCurrent(running: [.chrome: 20], previous: [.chrome: 20])
+                && !old.isCurrent(running: [.chrome: 21], previous: [.chrome: 20])
+        }),
         ("Only a successful read of the same app clears a stale Automation denial", {
             let chromeDenial = MusicIssue(app: .chrome, failure: .automationDenied)
             return chromeDenial.resolved(by: [.chrome, .brave])

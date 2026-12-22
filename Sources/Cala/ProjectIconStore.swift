@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
 
 /// Vercel project avatars, kept as one normalized 64×64 PNG per project under Caches/<bundle id>/ProjectIcons.
 ///
@@ -20,6 +21,7 @@ final class ProjectIconStore: ObservableObject {
 
     /// What one fetch produced. Internal so offline checks can stand in for the network.
     enum Fetched: Sendable {
+        case body(Data)
         case ok(png: Data, traits: ProjectIconCore.Traits)
         case outcome(ProjectIconCore.Outcome)
     }
@@ -47,6 +49,7 @@ final class ProjectIconStore: ObservableObject {
     private nonisolated static let maxEntries = 400
     private nonisolated static let maxBytes = 256 * 1024
     private nonisolated static let maxConcurrent = 2
+    private nonisolated static let maxPixels = 4096
     private nonisolated static let imageTypes: Set<String> = [
         "image/png", "image/svg+xml", "image/jpeg", "image/webp", "image/x-icon", "image/vnd.microsoft.icon", "image/gif"
     ]
@@ -54,6 +57,7 @@ final class ProjectIconStore: ObservableObject {
     private let fixedDirectory: URL?
     private let injectedFetch: Fetch?
     private var links: [String: ProjectIconCore.Link] = [:]
+    private var fetchLinks: [(ProjectIconCore.Link, URL)] = []
     private var linkIndex = ProjectIconCore.LinkIndex()
     private var entries: [String: Entry] = [:]
     private var icons: [String: Icon] = [:]
@@ -61,14 +65,14 @@ final class ProjectIconStore: ObservableObject {
     private var preloaded = false
     /// Links arrived or were cleared before the stored index was read: they are merged over the stored links.
     private var linksTouched = false
-    /// Links were cleared before the stored index was read: the stored links never come back. Never reset, so a
-    /// clear made while stopped also wins over a later start().
+    /// A clear made before preload wins over the stored links, even across a stop and restart.
     private var clearedBeforePreload = false
     /// Goes up whenever links are cleared or the store stops, so an older fetch cannot apply.
     private var generation = 0
     private var tasks: [String: Task<Void, Never>] = [:]
     /// After a transient error (offline, timeout): in memory only, so the next attempt waits instead of looping.
     private var pausedUntil: [String: Date] = [:]
+    private var cacheGeneration = 0
     private var preloadTask: Task<Void, Never>?
     private var session: URLSession?
     private let disk = DispatchQueue(label: "cala.project-icons.disk", qos: .utility)
@@ -112,11 +116,12 @@ final class ProjectIconStore: ObservableObject {
         guard preloadTask == nil else { return }
         let folder = directory
         let disk = disk
+        let cacheGeneration = cacheGeneration
         preloadTask = Task { [weak self] in
             let stored = await withCheckedContinuation { continuation in
                 disk.async { continuation.resume(returning: Self.readStore(folder)) }
             }
-            self?.finishPreload(stored)
+            self?.finishPreload(stored, generation: cacheGeneration)
         }
     }
 
@@ -127,6 +132,15 @@ final class ProjectIconStore: ObservableObject {
         tasks.removeAll()
         session?.invalidateAndCancel()
         session = nil
+        cacheGeneration += 1
+        preloadTask?.cancel()
+        preloadTask = nil
+        setLinks([:])
+        entries.removeAll()
+        icons.removeAll()
+        pausedUntil.removeAll()
+        preloaded = false
+        linksTouched = false
     }
 
     // MARK: Inputs (list reads)
@@ -171,6 +185,9 @@ final class ProjectIconStore: ObservableObject {
     private func setLinks(_ value: [String: ProjectIconCore.Link]) {
         links = value
         linkIndex = ProjectIconCore.LinkIndex(value)
+        fetchLinks = Array(value.values.sorted { $0.projectID < $1.projectID }.lazy.compactMap { link in
+            ProjectIconCore.avatarURL(link).map { (link, $0) }
+        }.prefix(Self.maxEntries))
     }
 
     /// Drops what no longer matches its link: a removed avatar loses its icon, a changed one is due again.
@@ -183,7 +200,9 @@ final class ProjectIconStore: ObservableObject {
         }
     }
 
-    private func finishPreload(_ stored: Index?) {
+    private func finishPreload(_ stored: Index?, generation: Int) {
+        guard generation == cacheGeneration else { return }
+        defer { clearedBeforePreload = false }
         preloadTask = nil
         preloaded = true
         if let stored {
@@ -203,7 +222,7 @@ final class ProjectIconStore: ObservableObject {
                     guard let disk else { return continuation.resume(returning: [:]) }
                     disk.async { continuation.resume(returning: Self.readImages(wanted, in: folder)) }
                 }
-                self?.finishImages(images, wanted: Set(wanted.map(\.0)))
+                self?.finishImages(images, wanted: wanted, generation: generation)
             }
         }
         if linksTouched { persist() }
@@ -211,8 +230,9 @@ final class ProjectIconStore: ObservableObject {
         scheduleFetches()
     }
 
-    private func finishImages(_ images: [String: Data], wanted: Set<String>) {
-        for id in wanted where icons[id] == nil {
+    private func finishImages(_ images: [String: Data], wanted: [(String, String)], generation: Int) {
+        guard generation == cacheGeneration else { return }
+        for (id, file) in wanted where icons[id] == nil && entries[id]?.file == file {
             if let data = images[id], let traits = entries[id]?.traits, let image = NSImage(data: data) {
                 icons[id] = Icon(image: image, traits: traits)
             } else if entries[id]?.file != nil {
@@ -228,7 +248,7 @@ final class ProjectIconStore: ObservableObject {
     // MARK: Fetching
 
     private func isDue(_ link: ProjectIconCore.Link, now: Date) -> Bool {
-        guard let avatar = link.avatar, ProjectIconCore.avatarURL(link) != nil else { return false }
+        guard let avatar = link.avatar else { return false }
         guard (pausedUntil[link.projectID] ?? .distantPast) <= now else { return false }
         guard let entry = entries[link.projectID], entry.avatar == avatar else { return true }
         if entry.rejected { return false }
@@ -248,17 +268,35 @@ final class ProjectIconStore: ObservableObject {
             return
         }
         let now = Date()
-        for link in links.values.sorted(by: { $0.projectID < $1.projectID }) {
+        for (link, url) in fetchLinks {
             guard tasks.count < Self.maxConcurrent else { return }
-            guard tasks[link.projectID] == nil, isDue(link, now: now), let avatar = link.avatar,
-                  let url = ProjectIconCore.avatarURL(link) else { continue }
+            guard tasks[link.projectID] == nil, isDue(link, now: now), let avatar = link.avatar else { continue }
             let id = link.projectID
             let generation = generation
             tasks[id] = Task { [weak self] in
-                let result = await fetch(url)
+                var result = await fetch(url)
+                if case .body(let data) = result {
+                    guard await self?.recordDecodeAttempt(id, avatar: avatar, generation: generation) == true else {
+                        self?.finish(id, avatar: avatar, generation: generation, result: .outcome(.transient))
+                        return
+                    }
+                    result = await Self.decode(data)
+                }
                 self?.finish(id, avatar: avatar, generation: generation, result: result)
             }
         }
+    }
+
+    private func recordDecodeAttempt(_ id: String, avatar: String, generation: Int) async -> Bool {
+        guard started, ProjectIconCore.shouldApply(fetched: (id, avatar, generation), current: links,
+                                                   generation: self.generation) else { return false }
+        let failures = (entries[id]?.failures ?? 0) + 1
+        entries[id] = Entry(avatar: avatar, failures: failures,
+                            retryAt: Date().addingTimeInterval(ProjectIconCore.retryDelay(failures: failures)))
+        persist()
+        await drainDisk()
+        return !Task.isCancelled && ProjectIconCore.shouldApply(fetched: (id, avatar, generation), current: links,
+                                                                 generation: self.generation)
     }
 
     private func finish(_ id: String, avatar: String, generation: Int, result: Fetched) {
@@ -277,7 +315,7 @@ final class ProjectIconStore: ObservableObject {
             let folder = directory
             disk.async { Self.write(png, named: file, in: folder) }
             revision += 1
-        case .outcome(.transient), .outcome(.ok):
+        case .body, .outcome(.transient), .outcome(.ok):
             pausedUntil[id] = Date().addingTimeInterval(300)
             return
         case .outcome(.rejected):
@@ -302,11 +340,43 @@ final class ProjectIconStore: ObservableObject {
         switch result {
         case .failed: return .outcome(.failed)
         case .transient: return .outcome(.transient)
-        case .body(let data):
-            guard !ProjectIconCore.isVercelPlaceholder(data), let image = NSImage(data: data),
-                  let normalized = normalize(image) else { return .outcome(.rejected) }
-            return .ok(png: normalized.png, traits: normalized.traits)
+        case .body(let data): return .body(data)
         }
+    }
+
+    private nonisolated static func decode(_ data: Data) async -> Fetched {
+        guard let normalized = normalize(data) else { return .outcome(.rejected) }
+        return .ok(png: normalized.png, traits: normalized.traits)
+    }
+
+    /// The longest side of a bitmap file's largest image, read without decoding it (`Int.max` when it can't be
+    /// read); nil when the data is no bitmap.
+    private nonisolated static func bitmapSide(_ data: Data) -> Int? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              let type = CGImageSourceGetType(source) as String?,
+              ["public.png", "public.jpeg", "com.compuserve.gif", "com.microsoft.ico", "org.webmproject.webp"].contains(type)
+        else { return nil }
+        var side = 0
+        for index in 0..<CGImageSourceGetCount(source) {
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, options) as? [String: Any],
+                  let width = properties[kCGImagePropertyPixelWidth as String] as? Int, width > 0,
+                  let height = properties[kCGImagePropertyPixelHeight as String] as? Int, height > 0 else { return .max }
+            side = max(side, width, height)
+        }
+        return side
+    }
+
+    nonisolated static func normalize(_ data: Data) -> (png: Data, traits: ProjectIconCore.Traits)? {
+        guard !ProjectIconCore.isVercelPlaceholder(data) else { return nil }
+        if let side = bitmapSide(data) {
+            guard side <= maxPixels else { return nil }
+        } else {
+            guard ProjectIconCore.hasBoundedSVGExpansion(data, bitmapCost: { embedded in
+                bitmapSide(embedded).map { $0 <= maxPixels ? $0 * $0 / (side * side) : .max }
+            }) else { return nil }
+        }
+        return NSImage(data: data).flatMap(normalize)
     }
 
     /// One request read in chunks: it stops as soon as the status, type or size is wrong. Follows only same-host
@@ -399,9 +469,10 @@ final class ProjectIconStore: ObservableObject {
         let bitmaps = image.representations.compactMap { $0 as? NSBitmapImageRep }
         let largest = bitmaps.max { $0.pixelsWide < $1.pixelsWide }
         let sourcePixels = largest?.pixelsWide ?? side
-        let width = Double(largest?.pixelsWide ?? Int(image.size.width))
-        let height = Double(largest?.pixelsHigh ?? Int(image.size.height))
-        guard width > 0, height > 0,
+        let width = largest.map { Double($0.pixelsWide) } ?? Double(image.size.width).rounded(.down)
+        let height = largest.map { Double($0.pixelsHigh) } ?? Double(image.size.height).rounded(.down)
+        guard width.isFinite, height.isFinite, width > 0, height > 0, width <= 100_000, height <= 100_000,
+              bitmaps.allSatisfy({ $0.pixelsWide <= maxPixels && $0.pixelsHigh <= maxPixels }),
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
                                          samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                          bytesPerRow: side * 4, bitsPerPixel: 32),
@@ -449,8 +520,9 @@ final class ProjectIconStore: ObservableObject {
     private func persist() {
         guard preloaded else { return }
         if entries.count > Self.maxEntries {
-            // Projects that still exist go first, then the rest by id.
-            let order = entries.keys.sorted { (links[$0] == nil ? 1 : 0, $0) < (links[$1] == nil ? 1 : 0, $1) }
+            let fetching = Set(fetchLinks.map { $0.0.projectID })
+            func priority(_ id: String) -> Int { fetching.contains(id) ? 0 : (links[id] != nil ? 1 : 2) }
+            let order = entries.keys.sorted { (priority($0), $0) < (priority($1), $1) }
             for id in order.dropFirst(Self.maxEntries) {
                 entries[id] = nil
                 icons[id] = nil
