@@ -1500,7 +1500,7 @@ private struct MailAccountSettingsRow: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
         .alert(tx("Remove account?", "¿Quitar la cuenta?"), isPresented: $confirmingRemoval) {
-            Button(tx("Remove", "Quitar"), role: .destructive) { service.removeAccount(account.id) }
+            Button(tx("Remove", "Quitar"), role: .destructive) { Task { await service.removeAccount(account.id) } }
             Button(tx("Cancel", "Cancelar"), role: .cancel) {}
         } message: {
             Text(tx("Cala will disconnect \(account.id).", "Cala desconectará \(account.id)."))

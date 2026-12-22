@@ -725,6 +725,7 @@ final class MailService: ObservableObject {
     /// connection.
     static var offlineGrace: Duration = .seconds(30)
     private var pendingSignIns: [String: MailIMAP] = [:]
+    private var changingCredentials: Set<String> = []
     private var wakeObserver: NSObjectProtocol?
     private var observesWake = false
     private var runID: UUID?
@@ -742,9 +743,9 @@ final class MailService: ObservableObject {
     private let accountsURL: URL?
     private let makeConnection: (MailProvider) -> MailIMAP
     private let readCredential: @Sendable (String) throws -> String?
-    private let writeCredential: (String?, String) throws -> Void
+    private let writeCredential: @Sendable (String?, String) throws -> Void
     /// What Settings reads before changing a password, to roll back if saving the account list fails.
-    private let readCurrentCredential: (String) throws -> String?
+    private let readCurrentCredential: @Sendable (String) throws -> String?
 
     private convenience init() {
         let store = MailCredentialStore.live()
@@ -773,8 +774,8 @@ final class MailService: ObservableObject {
 
     init(accountsURL: URL, makeConnection: @escaping (MailProvider) -> MailIMAP,
          readCredential: @escaping @Sendable (String) throws -> String?,
-         writeCredential: @escaping (String?, String) throws -> Void,
-         readCurrentCredential: ((String) throws -> String?)? = nil, keychainGate: MailKeychainGate? = nil,
+         writeCredential: @escaping @Sendable (String?, String) throws -> Void,
+         readCurrentCredential: (@Sendable (String) throws -> String?)? = nil, keychainGate: MailKeychainGate? = nil,
          bodyCache: MailBodyCache? = nil) {
         self.keychainGate = keychainGate
         self.bodyCache = bodyCache
@@ -1001,6 +1002,7 @@ final class MailService: ObservableObject {
         guard MailCredentialCheck.isEmail(id) else { throw MailFailure.invalidEmail }
         guard !MailCredentialStore.isReserved(id) else { throw MailFailure.reservedEmail }
         guard provider.looksLikeAppPassword(appPassword) else { throw MailFailure.invalidAppPassword }
+        guard !changingCredentials.contains(id) else { throw MailFailure.cancelled }
         let password = provider.passwordForLogin(provider.normalizeAppPassword(appPassword))
 
         let connection = makeConnection(provider)
@@ -1022,20 +1024,18 @@ final class MailService: ObservableObject {
         }
         guard pendingSignIns[id] === connection else { throw MailFailure.cancelled }
 
-        var updated = accounts
         let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let providerChanged: Bool
-        if let index = updated.firstIndex(where: { $0.id == id }) {
-            providerChanged = updated[index].provider != provider
-            updated[index].provider = provider
-            if !name.isEmpty { updated[index].label = name }
-        } else {
-            providerChanged = false
-            updated.append(MailAccount(id: id, label: name.isEmpty ? id : name,
-                                       colorIndex: updated.count % 6, enabled: true, provider: provider))
+        var providerChanged = false
+        try await changeCredential(for: id, to: password) { updated in
+            if let index = updated.firstIndex(where: { $0.id == id }) {
+                providerChanged = updated[index].provider != provider
+                updated[index].provider = provider
+                if !name.isEmpty { updated[index].label = name }
+            } else {
+                updated.append(MailAccount(id: id, label: name.isEmpty ? id : name,
+                                           colorIndex: updated.count % 6, enabled: true, provider: provider))
+            }
         }
-        try changeCredential(for: id, to: password, accounts: updated)
-        accounts = updated
         endRun(id)
         if providerChanged {
             snapshots[id] = nil
@@ -1043,7 +1043,7 @@ final class MailService: ObservableObject {
         }
         status[id] = .paused
         publishInbox()
-        if running, updated.contains(where: { $0.id == id && $0.enabled }) { launch(id) }
+        if running, accounts.contains(where: { $0.id == id && $0.enabled }) { launch(id) }
     }
 
     func updateAccount(_ account: MailAccount) {
@@ -1072,19 +1072,18 @@ final class MailService: ObservableObject {
         }
     }
 
-    func removeAccount(_ id: String) {
+    func removeAccount(_ id: String) async {
         let id = Self.normalize(id)
+        guard !changingCredentials.contains(id) else { return }
         pendingSignIns.removeValue(forKey: id)?.close()
         guard accounts.contains(where: { $0.id == id }) else { return }
-        let updated = accounts.filter { $0.id != id }
         do {
-            try changeCredential(for: id, to: nil, accounts: updated)
+            try await changeCredential(for: id, to: nil) { $0.removeAll { $0.id == id } }
         } catch {
             status[id] = MailFailure.from(error).status
             return
         }
         endRun(id, removing: true)
-        accounts = updated
         status[id] = nil
         snapshots[id] = nil
         forgetCachedBodies(of: id)
@@ -2493,15 +2492,23 @@ final class MailService: ObservableObject {
         if unreadCount != total { unreadCount = total }
     }
 
-    private func changeCredential(for id: String, to password: String?, accounts: [MailAccount]) throws {
-        let previous = try readCurrentCredential(id)
-        try writeCredential(password, id)
+    private func changeCredential(for id: String, to password: String?, update: (inout [MailAccount]) -> Void) async throws {
+        guard changingCredentials.insert(id).inserted else { throw MailFailure.cancelled }
+        defer { changingCredentials.remove(id) }
+        let previous = try await Task.detached { [readCurrentCredential, writeCredential] in
+            let previous = try readCurrentCredential(id)
+            try writeCredential(password, id)
+            return previous
+        }.value
+        var updated = accounts
+        update(&updated)
         do {
-            try save(accounts)
+            try save(updated)
         } catch {
-            try writeCredential(previous, id)
+            try await Task.detached { [writeCredential] in try writeCredential(previous, id) }.value
             throw error
         }
+        accounts = updated
     }
 
     private func save(_ accounts: [MailAccount]) throws {

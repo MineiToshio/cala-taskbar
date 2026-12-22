@@ -1105,11 +1105,11 @@ private func checkAccountLifecycle() async throws {
     ])
     var streams = [MailTranscript(handshake("", account: first, wirePassword: appPassword)), lost,
                    MailTranscript(handshake("", account: second, wirePassword: appPassword)), workspace, restored][...]
-    var credentialWrites: [String: Bool] = [:]
+    let credentials = FakeKeychain()
     let service = MailService(accountsURL: url, makeConnection: { provider in
         MailIMAP(socket: streams.popFirst() ?? MailTranscript([]), provider: provider)
     }, readCredential: { _ in appPassword }, writeCredential: { password, account in
-        credentialWrites[account] = password != nil
+        try credentials.set(password, account)
     })
     defer { service.stop() }
     let streamCount = streams.count
@@ -1157,16 +1157,16 @@ private func checkAccountLifecycle() async throws {
     } catch {
         expect("Disable cancels pending body and clears cached rows", restored.isClosed && service.messages.isEmpty && service.status[first] == .paused)
     }
-    service.removeAccount(second)
+    await service.removeAccount(second)
     let persisted = try JSONDecoder().decode([MailAccount].self, from: Data(contentsOf: url))
     expect("Remove closes the worker and deletes its credential and metadata",
-           workspace.isClosed && credentialWrites[first] == true && credentialWrites[second] == false && persisted == [account])
+           workspace.isClosed && credentials.items[first] == appPassword && credentials.items[second] == nil && persisted == [account])
     let unfinished = MailTranscript([Exchange(#"C1 LOGIN "unit@gmail.com" "AbcdEfghIjklMnop""#, "")])
     let signingIn = MailService(accountsURL: url, makeConnection: { MailIMAP(socket: unfinished, provider: $0) },
                                 readCredential: { _ in nil }, writeCredential: { _, _ in })
     let attempt = Task { try await signingIn.addAccount(email: first, label: "", appPassword: appPassword) }
     try await waitUntil { unfinished.isWaitingForReply }
-    signingIn.removeAccount(first)
+    await signingIn.removeAccount(first)
     do {
         try await attempt.value
         expect("Removed account cannot be re-added by old LOGIN", false)
@@ -1186,6 +1186,47 @@ private func checkAccountLifecycle() async throws {
     }
 }
 do { try await checkAccountLifecycle() } catch { expect("Account lifecycle transcript", false) }
+
+@MainActor
+private func checkMailServiceCredentialWait() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("mail-accounts.json")
+    let first = MailAccount(id: "first@gmail.com", label: "A", colorIndex: 0, enabled: true)
+    var second = MailAccount(id: "second@gmail.com", label: "B", colorIndex: 1, enabled: true)
+    try JSONEncoder().encode([first, second]).write(to: url)
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let credentials = FakeKeychain([first.id: "first", second.id: "second"])
+    let service = MailService(accountsURL: url, makeConnection: { _ in preconditionFailure("No login expected") },
+                              readCredential: { _ in nil }, writeCredential: { try credentials.set($0, $1) },
+                              readCurrentCredential: { id in
+        if id == first.id {
+            entered.signal()
+            guard release.wait(timeout: .now() + 2) == .success else { throw MailFailure.cancelled }
+        }
+        return try credentials.get(id)
+    })
+    let removal = Task { await service.removeAccount(first.id) }
+    defer { release.signal() }
+    try await waitUntil { entered.wait(timeout: .now()) == .success }
+    expect("MailService can handle edits while a credential read waits", service.accounts.contains(first)
+           && service.status[first.id] == .paused)
+    second.label = "Renamed"
+    service.updateAccount(second)
+    release.signal()
+    await removal.value
+    expect("MailService removal preserves edits made during the credential wait",
+           service.accounts == [second] && credentials.items[first.id] == nil)
+
+    try FileManager.default.removeItem(at: url)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    await service.removeAccount(second.id)
+    expect("MailService restores the credential if saving accounts fails",
+           service.accounts == [second] && credentials.items[second.id] == "second")
+}
+do { try await checkMailServiceCredentialWait() } catch { expect("MailService credential wait", false) }
 
 /// Regression: after an update, sync waited for the Keychain explanation window; while it sat unnoticed the flyout said
 /// "Inbox is empty" (status .paused, no rows). Waiting, paused and loading must never read as an empty inbox.
