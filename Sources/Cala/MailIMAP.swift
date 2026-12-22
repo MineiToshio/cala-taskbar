@@ -483,12 +483,20 @@ final class MailIMAP {
         }
         if let structure = info.bodyStructure { lastAttachments = MailAttachmentList.from(structure: structure) }
         if let structure = info.bodyStructure, let plan = MailPartPlan.plan(structure) {
-            if let parsed = try await partialContent(uid: message.uid, structure: structure, plan: plan) {
+            // A server may refuse the command itself (hundreds of parts make a very long line): read the whole message then.
+            var refused = false
+            var partial: MailContent?
+            do {
+                partial = try await partialContent(uid: message.uid, structure: structure, plan: plan)
+            } catch MailIMAPError.rejected {
+                refused = true
+            }
+            if let parsed = partial {
                 MailTiming.line("body-plan \(timingContext) mode=partial sections=\(plan.sections.count) part_bytes=\(plan.bytes) full_bytes=\(size)")
                 MailTiming.line("content-fetched \(timingContext) imap_and_parse_ms=\(MailTiming.ms(since: contentStart))")
                 return parsed
             }
-            MailTiming.line("body-plan \(timingContext) mode=full reason=assemble-or-blank full_bytes=\(size)")
+            MailTiming.line("body-plan \(timingContext) mode=full reason=\(refused ? "refused" : "assemble-or-blank") full_bytes=\(size)")
         } else {
             MailTiming.line("body-plan \(timingContext) mode=full reason=\(info.structureTokens == nil ? "no-structure" : "unsure") full_bytes=\(size)")
         }

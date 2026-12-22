@@ -167,6 +167,36 @@ func checkStructureLimits() async {
            sized("9000000000000000000") == nil && sized("-1") == nil && sized("0")?.size == 0 && sized("26214400")?.size == 26_214_400)
 }
 
+// MARK: Reader
+
+private func fastConnection(_ world: FakeIMAPWorld) async throws -> MailIMAP {
+    let imap = MailIMAP(socket: world.connect(), provider: .gmail, tuning: .fast)
+    try await imap.open(email: "unit@gmail.com", password: "pw")
+    return imap
+}
+
+func checkManyParts() async throws {
+    let count = 20_000
+    let one = #"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 1 1)"#
+    let world = FakeIMAPWorld()
+    world.mutate {
+        $0.messages = [.init(uid: 5, unread: true, raw: FakeIMAPWorld.simpleRaw(5),
+                             structure: "(" + String(repeating: one, count: count) + #" "MIXED" ("BOUNDARY" "b"))"#)]
+    }
+    let imap = try await fastConnection(world)
+    guard let row = try await imap.synchronize(accountID: "unit@gmail.com").messages.first else { expect("Many parts: listed", false); return }
+    world.on("UID FETCH 5 (UID BODY.PEEK[1.MIME]", .reply("§ BAD line too long"), times: 2)
+    // The work runs on several threads here, so this is the process's CPU time.
+    let start = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+    let content = try await imap.content(of: row)
+    let prefetched = try? await imap.prefetch([row]) { false }
+    let spent = Double(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - start) / 1e9
+    print(String(format: "many parts: cpu %.2f s", spent))
+    expect("Opening and prefetching a message of 20,000 parts takes linear time", spent < 6 && prefetched == nil)
+    expect("A refused command for the parts falls back to the whole message",
+           content.text == "Hola 5" && world.commands.contains("UID FETCH 5 (UID BODY.PEEK[])"))
+}
+
 // MARK: Entry point
 
 @MainActor
@@ -175,4 +205,5 @@ func runMailParserChecks() async {
     checkRepetitiveMail()
     checkMalformedText()
     await checkStructureLimits()
+    do { try await checkManyParts() } catch { expect("Many parts checks ran (\(error))", false) }
 }
