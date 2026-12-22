@@ -8,6 +8,7 @@ final class SettingsWindowController {
     static let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
     private(set) var window: NSWindow?
     private let navigation = SettingsNavigation()
+    private lazy var host = NSHostingView(rootView: SettingsView(store: ConfigStore.shared, navigation: navigation))
     private var pendingRoute: SettingsRoute?
     private var sheetObserver: NSObjectProtocol?
     private var closeObserver: NSObjectProtocol?
@@ -45,7 +46,7 @@ final class SettingsWindowController {
             }
         }
         if let window, window.contentView == nil {
-            window.contentView = NSHostingView(rootView: SettingsView(store: ConfigStore.shared, navigation: navigation))
+            window.contentView = host
             window.contentMinSize = Self.minimumSize
         }
         NSApp.activate(ignoringOtherApps: true)
