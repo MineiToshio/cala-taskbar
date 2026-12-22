@@ -132,6 +132,7 @@ struct FlyoutView: View {
             if fm.fromMore && fm.kind != trayMore && !readingMail {
                 Button {
                     fm.musicPlayerOpen = false
+                    if fm.kind == trayMail { fm.mailSelection = [] }
                     fm.fromMore = false
                     fm.kind = trayMore
                     fm.token += 1
