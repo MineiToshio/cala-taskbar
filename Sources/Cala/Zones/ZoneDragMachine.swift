@@ -120,6 +120,10 @@ struct ZoneDragMachine {
         phase == .pressed && generation == gen
     }
 
+    func dragPoint(generation gen: UInt64) -> CGPoint? {
+        phase == .dragging && generation == gen ? point : nil
+    }
+
     /// Ends an unfinished probe (including tab adoption or AppKit validation), even if mouse-up was missed.
     mutating func endPending(generation gen: UInt64) -> Bool {
         guard isPending(generation: gen) else { return false }

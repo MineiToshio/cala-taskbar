@@ -147,11 +147,10 @@ final class ZoneWindowMover: @unchecked Sendable {
                 drags[generation] = .awaitingAX(detached)
                 return
             }
-            guard let now else { return }
             let resolution = resolve(window, reportMissing: true) { gestureIsCurrent(generation) }
             guard gestureIsCurrent(generation) else { return }
             guard let target = Target(resolving: resolution, window: window, prepare: { drag in
-                restoreIfSnapped(drag, start: window.frame, now: now, cursorX: point.x) { gestureIsCurrent(generation) }
+                restoreIfSnapped(drag, start: window.frame, generation: generation, tap: tap)
             }) else {
                 tap.rejectDrag(generation: generation)
                 return
@@ -183,9 +182,9 @@ final class ZoneWindowMover: @unchecked Sendable {
                         defer { tap?.endSnapRelease(generation: generation) }
                         snap(drag, into: target, usable: usable) { snapReleaseIsCurrent(generation) }
                     case .appKit(let drag):
-                        tap?.endSnapRelease(generation: generation)
                         DispatchQueue.main.async { [self] in
-                            guard installationIsActive(generation) else { return }
+                            defer { tap?.endSnapRelease(generation: generation) }
+                            guard snapReleaseIsCurrent(generation) else { return }
                             snapAppKit(drag, into: target, usable: usable)
                         }
                     case .awaitingAX(let window):
@@ -203,7 +202,7 @@ final class ZoneWindowMover: @unchecked Sendable {
                 case .appKit(let drag):
                     if let size = drag.restoredSize {
                         DispatchQueue.main.async { [self] in
-                            guard installationIsActive(generation) else { return }
+                            guard gestureIsCurrent(generation) else { return }
                             finishAppKitRestore(drag, size: size, cursorX: cursorX)
                         }
                     }
@@ -401,16 +400,21 @@ final class ZoneWindowMover: @unchecked Sendable {
 
     /// A window still in the zone it was snapped to gets its original size back as soon as it is dragged,
     /// keeping the grab point under the cursor. If the app refuses mid-drag, `finishRestore` retries on mouse-up.
-    private func restoreIfSnapped(_ drag: Drag, start: CGRect, now: CGRect, cursorX: CGFloat,
-                                  canPlace: () -> Bool) -> Drag {
-        guard canPlace(),
-              let restored = records.restoreOnDrag(drag.key, current: now, cursorX: cursorX, initialFrameAX: start)
+    private func restoreIfSnapped(_ drag: Drag, start: CGRect, generation: UInt64, tap: ZoneDragTap) -> Drag {
+        func canPlace() -> Bool {
+            installationIsActive(generation) && tap.isDragging(generation: generation)
+        }
+        let frame = Self.bounds(of: drag.key.windowID)
+        let point = tap.dragPoint(generation: generation)
+        guard gestureIsCurrent(generation),
+              let restored = records.restoreOnDrag(drag.key, current: frame ?? start,
+                                                   cursorX: point?.x ?? start.minX, initialFrameAX: start)
         else { return drag }
         var drag = drag
         drag.original = restored
         guard drag.resizable else { return drag }
         drag.restoredSize = restored.size
-        guard canPlace() else { return drag }
+        guard frame != nil, point != nil, canPlace() else { return drag }
         Self.setSize(drag.window, restored.size)
         guard canPlace() else { return drag }
         Self.setPosition(drag.window, restored.origin)

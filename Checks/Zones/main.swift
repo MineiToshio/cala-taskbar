@@ -1540,6 +1540,26 @@ do {
                && !sample.shouldCancel(generation: 2, leftButtonDown: false))
 }
 
+do {
+    var machine = ZoneDragMachine()
+    let point = CGPoint(x: 200, y: 80)
+    let generation = machine.leftDown(at: .zero, shift: false, command: false)!
+    expect("Only a confirmed drag has a live drag point", machine.dragPoint(generation: generation) == nil)
+    _ = machine.confirmDrag(generation: generation)
+    _ = machine.leftDragged(to: point, shift: false, command: false)
+    expect("A confirmed drag returns the latest point", machine.dragPoint(generation: generation) == point)
+    var cancelled = machine
+    cancelled.cancel(resetButtons: false)
+    var replaced = machine
+    _ = replaced.leftDown(at: .zero, shift: false, command: false)
+    _ = replaced.confirmDrag(generation: replaced.generation)
+    _ = machine.leftUp(at: point, shift: false, command: false)
+    expect("Release, cancel and a newer drag invalidate the live drag point",
+           machine.dragPoint(generation: generation) == nil
+               && cancelled.dragPoint(generation: generation) == nil
+               && replaced.dragPoint(generation: generation) == nil)
+}
+
 // MARK: Layout strip
 
 do {

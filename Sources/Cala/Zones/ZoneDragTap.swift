@@ -315,7 +315,11 @@ final class ZoneDragTap: @unchecked Sendable {
     }
 
     func isDragging(generation: UInt64) -> Bool {
-        state.withLockUnchecked { $0.machine.generation == generation && $0.machine.phase == .dragging }
+        dragPoint(generation: generation) != nil
+    }
+
+    func dragPoint(generation: UInt64) -> CGPoint? {
+        state.withLockUnchecked { $0.machine.dragPoint(generation: generation) }
     }
 
     func isCurrentGeneration(_ generation: UInt64) -> Bool {
