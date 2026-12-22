@@ -32,6 +32,16 @@ struct ZoneTapHealth {
         var receivedOtherMouseEvents = false
     }
 
+    struct DragSample {
+        private var releasedGeneration: UInt64?
+
+        mutating func shouldCancel(generation: UInt64?, leftButtonDown: Bool) -> Bool {
+            let released = leftButtonDown ? nil : generation
+            defer { releasedGeneration = released }
+            return released != nil && released == releasedGeneration
+        }
+    }
+
     private static let attemptLimit = 3
     private static let attemptWindow: TimeInterval = 60
     private static let backoff: TimeInterval = 30

@@ -1524,6 +1524,22 @@ do {
     expect("A release outside zones mode is not pending", !machine.awaitingRelease)
 }
 
+do {
+    var sample = ZoneTapHealth.DragSample()
+    expect("A single released-button sample leaves the drag alone",
+           !sample.shouldCancel(generation: 1, leftButtonDown: false))
+    expect("A new generation starts a new released-button sample",
+           !sample.shouldCancel(generation: 2, leftButtonDown: false))
+    expect("A held button clears the previous released-button sample",
+           !sample.shouldCancel(generation: 2, leftButtonDown: true)
+               && !sample.shouldCancel(generation: 2, leftButtonDown: false))
+    expect("Two released-button samples of the same drag cancel it",
+           sample.shouldCancel(generation: 2, leftButtonDown: false))
+    expect("A sample with no drag clears the previous generation",
+           !sample.shouldCancel(generation: nil, leftButtonDown: false)
+               && !sample.shouldCancel(generation: 2, leftButtonDown: false))
+}
+
 // MARK: Layout strip
 
 do {

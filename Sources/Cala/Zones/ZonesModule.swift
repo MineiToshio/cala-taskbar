@@ -76,6 +76,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private var accessibilityObserver: NSObjectProtocol?
     private var configObserver: AnyCancellable?
     private var tapHealth = ZoneTapHealth()
+    private var dragSample = ZoneTapHealth.DragSample()
     private var lastTapAction: ZoneTapHealth.Action = .none
     private static var tilingChecked = false
 
@@ -184,7 +185,9 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         guard retryTimer == nil else { return }
         ensureTap()
         // Watches permissions, the port and event delivery.
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.ensureTap(checkDrag: true)
+        }
     }
 
     private func suspendInput() {
@@ -192,6 +195,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         retryTimer = nil
         tap?.uninstall()
         tapHealth = ZoneTapHealth()
+        dragSample = ZoneTapHealth.DragSample()
         lastTapAction = .none
         if dragTapPause != nil { dragTapPause = nil }
         if dragTapReady { dragTapReady = false }
@@ -199,7 +203,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         toast.close()
     }
 
-    private func ensureTap() {
+    private func ensureTap(checkDrag: Bool = false) {
         let onConsole = SessionActivity.shared.isOnConsole
         guard isRunning, onConsole, let tap else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -258,6 +262,14 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         if dragTapReady != ready {
             dragTapReady = ready
             if ready { log("zones: event tap active (mouse only, mask 0x\(String(ZoneDragTap.mask, radix: 16)))") }
+        }
+        if checkDrag {
+            let generation = tap.draggingGeneration
+            let leftButtonDown = generation != nil && CGEventSource.buttonState(.combinedSessionState, button: .left)
+            if dragSample.shouldCancel(generation: generation, leftButtonDown: leftButtonDown),
+               let generation, tap.cancelDrag(generation: generation) {
+                endSession()
+            }
         }
     }
 
