@@ -650,7 +650,8 @@ struct YTMQueue: Sendable {
         } + item["variants"].elements.compactMap(\.string)
         let track = YTMTrack(videoID: videoID, title: title, artists: artist, album: nil,
                              duration: YTMParser.duration(row["lengthText"].text), artwork: row["thumbnail"].artwork,
-                             rating: nil, isPlayable: videoID != nil && row["unplayable"].bool != true)
+                             rating: nil, isPlayable: videoID != nil && row["unplayable"].bool != true
+                                 && row["isPlayable"].bool != false && row["unplayableText"].raw == nil)
         return YTMQueueItem(id: id, index: index, track: track, isCurrent: current,
                             videoIDs: [videoID].compactMap { $0 } + variants)
     }

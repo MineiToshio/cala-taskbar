@@ -78,6 +78,20 @@ enum MusicYouTubeCases {
     """#
 
     static let all: [(String, () throws -> Bool)] = [
+        ("YouTube Music direct and wrapped queue rows respect the same availability flags", {
+            let flags: [[String: Any]] = [["unplayable": true], ["isPlayable": false], ["unplayableText": ""], [:]]
+            for wrapped in [false, true] {
+                let rows = flags.map { flags -> [String: Any] in
+                    let track = flags.merging(["title": "Song", "videoId": "v"]) { current, _ in current }
+                    let renderer = ["playlistPanelVideoRenderer": track]
+                    return wrapped ? ["playlistPanelVideoWrapperRenderer": ["primaryRenderer": renderer]] : renderer
+                }
+                let queue = YTMQueue(YTMJSON(["signature": "fixture", "items": rows]), scope: "fixture")
+                guard queue?.items.map(\.track.isPlayable) == [false, false, false, true],
+                      queue?.items.compactMap(\.index) == [0, 1, 2, 3] else { return false }
+            }
+            return true
+        }),
         ("YouTube Music library finds the populated tab, skips creation and retains the classic cursor", {
             let rows = try YTMParser.library(YTMJSON(json: library))
             let lists = rows.items.compactMap { YTMParser.playlist($0) }
