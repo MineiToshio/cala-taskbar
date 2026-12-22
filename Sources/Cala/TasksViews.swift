@@ -225,7 +225,10 @@ struct TasksPane: View {
             if creatingList { newListField }
             problems
             if editing == Self.newTaskID {
-                TaskComposer(parent: nil, listID: listID, dark: dark) { editing = nil }
+                TaskComposer(location: TaskDraftLocation(account: service.email ?? "", listID: listID, itemID: nil), dark: dark) {
+                    editing = nil
+                }
+                .id(listID)
             }
             if rows.isEmpty {
                 if service.loadingLists.contains(listID) && service.pending[listID] == nil {
@@ -242,7 +245,8 @@ struct TasksPane: View {
                                 case .task(let row, let count, let siblings):
                                     taskRow(row, subtasks: count, siblings: siblings, listID: listID).id(item.id)
                                 case .composer(let parent):
-                                    TaskComposer(parent: parent, listID: listID, dark: dark) { editing = nil }
+                                    TaskComposer(location: TaskDraftLocation(account: service.email ?? "", listID: listID, itemID: parent),
+                                                 dark: dark) { editing = nil }
                                         .padding(.leading, 26)
                                         .id(item.id)
                                 }
@@ -713,16 +717,15 @@ private struct TaskDetailsEditor: View {
 
 /// A new task or subtask. Return in the title adds it and leaves the field ready for the next one; Esc closes.
 private struct TaskComposer: View {
-    let parent: String?
-    let listID: String
+    let location: TaskDraftLocation
     let dark: Bool
     let close: () -> Void
     @ObservedObject private var service = TasksService.shared
-    @State private var title = ""
-    @State private var notes = ""
-    @State private var day: TaskDay?
+    @State private var draft = TaskComposerDraft()
     @State private var showNotes = false
     @FocusState private var focus: TaskField?
+
+    private var parent: String? { location.itemID }
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
@@ -730,13 +733,13 @@ private struct TaskComposer: View {
                 .foregroundStyle(FlyoutStyle.tertiary(dark: dark)).frame(width: 18, height: 18)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 8) {
-                TextField(parent == nil ? tx("New task", "Nueva tarea") : tx("New subtask", "Nueva subtarea"), text: $title)
+                TextField(parent == nil ? tx("New task", "Nueva tarea") : tx("New subtask", "Nueva subtarea"), text: $draft.title)
                     .textFieldStyle(.plain).font(.system(size: 13))
                     .focused($focus, equals: .title)
                     .onSubmit(save)
-                if showNotes { TaskDetailsEditor(text: $notes, focus: $focus) }
+                if showNotes { TaskDetailsEditor(text: $draft.notes, focus: $focus) }
                 HStack(spacing: 6) {
-                    TaskDateButton(day: day) { day = $0 }
+                    TaskDateButton(day: draft.day) { draft.day = $0 }
                     if !showNotes {
                         // A subtask's field is indented, so there the button keeps only its icon to fit.
                         TaskPill(icon: "text.alignleft", title: parent == nil ? tx("Details", "Detalles") : "") {
@@ -746,18 +749,21 @@ private struct TaskComposer: View {
                         .help(tx("Add details", "Añadir detalles"))
                     }
                     Spacer(minLength: 4)
-                    TaskPill(icon: "xmark", title: "", action: close)
+                    TaskPill(icon: "xmark", title: "", action: cancel)
                         .help(tx("Cancel (Esc)", "Cancelar (Esc)")).accessibilityLabel(tx("Cancel", "Cancelar"))
                     TaskPill(icon: "plus", title: tx("Add", "Añadir"), prominent: true, action: save)
-                        .opacity(TasksLogic.cleanTitle(title) == nil ? 0.45 : 1)
-                        .disabled(TasksLogic.cleanTitle(title) == nil)
+                        .opacity(TasksLogic.cleanTitle(draft.title) == nil ? 0.45 : 1)
+                        .disabled(TasksLogic.cleanTitle(draft.title) == nil)
                 }
             }
         }
         .padding(.vertical, 9).padding(.horizontal, 8)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
-        .onExitCommand(perform: close)
+        .onExitCommand(perform: cancel)
+        .onChange(of: service.composerDrafts[location]?.count) { _, _ in restore() }
+        .onDisappear { service.keepComposerDraft(draft, at: location, first: true) }
         .onAppear {
+            restore()
             focus = .title
             // Opened from a task being edited, that task's field still holds focus for a moment; take it after.
             Task { @MainActor in
@@ -768,10 +774,23 @@ private struct TaskComposer: View {
     }
 
     private func save() {
-        guard TasksLogic.cleanTitle(title) != nil else { return }
-        service.add(title: title, due: day, notes: notes, parent: parent, listID: listID)
-        title = ""; notes = ""; day = nil; showNotes = false
+        guard service.add(draft, at: location) else { return }
+        draft = TaskComposerDraft()
+        showNotes = false
+        restore()
         focus = .title
+    }
+
+    private func restore() {
+        if let next = service.takeComposerDraft(at: location, ifEmpty: draft) {
+            draft = next
+            showNotes = !next.notes.isEmpty
+        }
+    }
+
+    private func cancel() {
+        draft = TaskComposerDraft()
+        close()
     }
 }
 
@@ -798,6 +817,8 @@ private struct TaskRow: View {
     @State private var title = ""
     @State private var notes = ""
     @State private var base = TaskText(title: "", notes: "")
+    @State private var editLocation: TaskDraftLocation?
+    @State private var recovered = false
     @State private var settled = true
     @State private var pickDate = false
     @FocusState private var focus: TaskField?
@@ -895,7 +916,7 @@ private struct TaskRow: View {
             TextField(tx("Title", "Título"), text: $title)
                 .textFieldStyle(.plain).font(.system(size: 13, weight: .medium))
                 .focused($focus, equals: .title)
-                .onSubmit { editing = nil }
+                .onSubmit(finish)
             TaskDetailsEditor(text: $notes, focus: $focus)
             HStack(spacing: 6) {
                 TaskDateButton(day: task.dueDay, startOpen: pickDate) { service.setDue(task, $0, listID: listID) }
@@ -927,7 +948,7 @@ private struct TaskRow: View {
                 .tint(FlyoutStyle.secondary(dark: dark))
                 .help(tx("More", "Más"))
                 .accessibilityLabel(tx("More actions", "Más acciones"))
-                TaskPill(icon: "checkmark", title: tx("Done", "Listo"), prominent: true) { editing = nil }
+                TaskPill(icon: "checkmark", title: tx("Done", "Listo"), prominent: true, action: finish)
             }
         }
         .onExitCommand(perform: discard)
@@ -977,18 +998,29 @@ private struct TaskRow: View {
     private func open() {
         guard !task.isCompleted, !local else { return }
         base = TaskText(task)
-        title = base.title
-        notes = base.notes
+        let location = TaskDraftLocation(account: service.email ?? "", listID: listID, itemID: task.id)
+        editLocation = location
+        let saved = service.takeEditDraft(at: location)
+        let text = saved?.restored(over: base) ?? base
+        title = text.title
+        notes = text.notes
+        recovered = saved != nil
         settled = false
         editing = task.id
     }
 
     /// Saves once per edit: the title (an empty one keeps the old title) and the details.
-    private func commit() {
-        guard !settled else { return }
+    private func commit(explicit: Bool = false) {
+        guard !settled, let editLocation else { return }
         settled = true
-        let changes = TasksLogic.changedFields(base: base, draft: TaskText(title: title, notes: notes))
-        service.editText(task, changes: changes, listID: listID)
+        let draft = TaskEditDraft(base: base, text: TaskText(title: title, notes: notes))
+        if recovered && !explicit { service.keepEditDraft(draft, at: editLocation, first: true) }
+        else { service.editText(task, draft: draft, at: editLocation) }
+    }
+
+    private func finish() {
+        commit(explicit: true)
+        editing = nil
     }
 
     private func discard() {

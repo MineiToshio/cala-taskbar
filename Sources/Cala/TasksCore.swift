@@ -95,6 +95,26 @@ struct TaskDay: Hashable, Comparable, Codable {
     static func < (a: TaskDay, b: TaskDay) -> Bool { (a.year, a.month, a.day) < (b.year, b.month, b.day) }
 }
 
+struct TaskDraftLocation: Hashable {
+    let account: String
+    let listID: String
+    let itemID: String?
+
+    init(account: String, listID: String, itemID: String?) {
+        self.account = account.lowercased()
+        self.listID = listID
+        self.itemID = itemID
+    }
+}
+
+struct TaskComposerDraft: Equatable {
+    var title = ""
+    var notes = ""
+    var day: TaskDay?
+
+    var isEmpty: Bool { title.isEmpty && notes.isEmpty && day == nil }
+}
+
 struct TaskText: Equatable {
     var title: String
     var notes: String
@@ -106,6 +126,17 @@ struct TaskText: Equatable {
 
     init(_ task: GTask) {
         self.init(title: task.displayTitle, notes: task.trimmedNotes ?? "")
+    }
+}
+
+struct TaskEditDraft {
+    let base: TaskText
+    let text: TaskText
+
+    func restored(over current: TaskText) -> TaskText {
+        let changes = TasksLogic.changedFields(base: base, draft: text)
+        return TaskText(title: changes.title == nil ? current.title : text.title,
+                        notes: changes.notes == nil ? current.notes : text.notes)
     }
 }
 

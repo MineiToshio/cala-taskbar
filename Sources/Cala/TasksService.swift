@@ -36,6 +36,9 @@ final class TasksService: ObservableObject {
     @Published private(set) var syncProblem: TasksError?
     @Published private(set) var connectError: String?
 
+    @Published private(set) var composerDrafts: [TaskDraftLocation: [TaskComposerDraft]] = [:]
+    private var editDrafts: [TaskDraftLocation: [TaskEditDraft]] = [:]
+
     private var running = false
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
@@ -432,14 +435,42 @@ final class TasksService: ObservableObject {
 
     // MARK: Edits (optimistic; a failure puts the list back and says so)
 
-    func add(title: String, due: TaskDay?, notes: String? = nil, parent: String? = nil, listID: String) {
-        guard let title = TasksLogic.cleanTitle(title) else { return }
-        let notes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+    func keepComposerDraft(_ draft: TaskComposerDraft, at location: TaskDraftLocation, first: Bool = false) {
+        guard !draft.isEmpty else { return }
+        if first { composerDrafts[location, default: []].insert(draft, at: 0) }
+        else { composerDrafts[location, default: []].append(draft) }
+    }
+
+    func takeComposerDraft(at location: TaskDraftLocation, ifEmpty draft: TaskComposerDraft) -> TaskComposerDraft? {
+        guard draft.isEmpty, composerDrafts[location]?.isEmpty == false else { return nil }
+        let next = composerDrafts[location]?.removeFirst()
+        if composerDrafts[location]?.isEmpty == true { composerDrafts[location] = nil }
+        return next
+    }
+
+    func keepEditDraft(_ draft: TaskEditDraft, at location: TaskDraftLocation, first: Bool = false) {
+        guard !TasksLogic.changedFields(base: draft.base, draft: draft.text).isEmpty else { return }
+        if first { editDrafts[location, default: []].insert(draft, at: 0) }
+        else { editDrafts[location, default: []].append(draft) }
+    }
+
+    func takeEditDraft(at location: TaskDraftLocation) -> TaskEditDraft? {
+        guard editDrafts[location]?.isEmpty == false else { return nil }
+        let next = editDrafts[location]?.removeFirst()
+        if editDrafts[location]?.isEmpty == true { editDrafts[location] = nil }
+        return next
+    }
+
+    func add(_ draft: TaskComposerDraft, at location: TaskDraftLocation) -> Bool {
+        guard let title = TasksLogic.cleanTitle(draft.title), phase == .connected,
+              email?.lowercased() == location.account else { return false }
+        let listID = location.listID, parent = location.itemID, due = draft.day
+        let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         let queued = parent.flatMap { subtaskInserts[listID]?[$0]?.task }
         insertSequence += 1
         var temp = GTask(id: "local-" + UUID().uuidString, title: title, status: "needsAction", due: due?.rfc3339,
                          position: parent == nil ? "" : TasksLogic.temporarySubtaskPosition(insertSequence))
-        temp.notes = notes?.isEmpty == false ? notes : nil
+        temp.notes = notes.isEmpty ? nil : notes
         temp.parent = parent
         pending[listID, default: []].insert(temp, at: 0)
         let gen = generation
@@ -450,7 +481,7 @@ final class TasksService: ObservableObject {
                 endWrite(listID, generation: gen)
             }
             await queued?.value
-            guard gen == generation else { return }
+            guard gen == generation else { keepComposerDraft(draft, at: location); return }
             // Choose the last acknowledged subtask after the preceding insert has finished.
             let previous = parent.flatMap { id in
                 TasksLogic.ordered(pending[listID] ?? []).last {
@@ -463,12 +494,14 @@ final class TasksService: ObservableObject {
                 guard gen == generation, shownListIDs.contains(listID) else { return }
                 pending[listID] = TasksLogic.acknowledgeInsert(created, temporaryID: temp.id, in: pending[listID] ?? [])
             } catch {
+                keepComposerDraft(draft, at: location)
                 guard gen == generation else { return }
                 pending[listID]?.removeAll { $0.id == temp.id }
                 report(error, tx("Couldn’t add “\(title)”.", "No se pudo añadir «\(title)»."))
             }
         }
         if let parent { subtaskInserts[listID, default: [:]][parent] = (temp.id, insert) }
+        return true
     }
 
     func toggle(_ task: GTask, listID: String) {
@@ -512,12 +545,19 @@ final class TasksService: ObservableObject {
         }
     }
 
-    func editText(_ task: GTask, changes: TaskTextChanges, listID: String) {
+    func editText(_ task: GTask, draft text: TaskEditDraft, at location: TaskDraftLocation) {
+        let changes = TasksLogic.changedFields(base: text.base, draft: text.text)
         guard !changes.isEmpty else { return }
+        guard phase == .connected, email?.lowercased() == location.account else {
+            keepEditDraft(text, at: location, first: true)
+            return
+        }
+        let listID = location.listID
         var draft = task
         if let title = changes.title { draft.title = title }
         if let notes = changes.notes { draft.notes = notes.isEmpty ? nil : notes }
-        edit(task, draft: draft, listID: listID, request: TasksAPI.editText(list: listID, task: task.id, changes: changes)) {
+        edit(task, draft: draft, listID: listID, request: TasksAPI.editText(list: listID, task: task.id, changes: changes),
+             onFailure: { self.keepEditDraft(text, at: location) }) {
             if changes.title != nil { $0.title = $1.title }
             if changes.notes != nil { $0.notes = $1.notes }
         }
@@ -577,7 +617,7 @@ final class TasksService: ObservableObject {
     }
 
     private func edit(_ task: GTask, draft: GTask, listID: String, request: URLRequest,
-                      apply: @escaping (inout GTask, GTask) -> Void) {
+                      onFailure: (() -> Void)? = nil, apply: @escaping (inout GTask, GTask) -> Void) {
         guard !task.id.hasPrefix("local-") else { return }
         func current() -> GTask? {
             pending[listID]?.first(where: { $0.id == task.id }) ?? completed[listID]?.first(where: { $0.id == task.id })
@@ -599,6 +639,7 @@ final class TasksService: ObservableObject {
                 apply(&row, saved)
                 replace(task.id, in: listID, with: row)
             } catch {
+                onFailure?()
                 guard gen == generation else { return }
                 if edits[listID]?[task.id] == id, var row = current() {
                     apply(&row, previous)

@@ -264,6 +264,13 @@ let combined = json(TasksAPI.editText(list: "L", task: "T", changes: both))
 expect("a combined edit sends both fields in one patch", combined["title"] as? String == "New" && combined["notes"] is NSNull)
 expect("unchanged edit sends neither field", TasksLogic.changedFields(base: originalText, draft: originalText).isEmpty)
 
+let failedEdit = TaskEditDraft(base: originalText, text: TaskText(title: " New ", notes: ""))
+expect("recovering a failed edit keeps the typed text and current untouched fields",
+       failedEdit.restored(over: TaskText(title: "Remote title", notes: "Remote details"))
+       == TaskText(title: " New ", notes: "Remote details"))
+expect("details and day alone count as an active composer draft",
+       !TaskComposerDraft(notes: "notes").isEmpty && !TaskComposerDraft(day: today).isEmpty)
+
 let insert = TasksAPI.insert(list: "L", title: "Llamar", due: today)
 expect("insert", insert.httpMethod == "POST" && insert.url?.path == "/tasks/v1/lists/L/tasks"
        && json(insert)["title"] as? String == "Llamar" && json(insert)["due"] as? String == "2026-11-28T00:00:00.000Z"
