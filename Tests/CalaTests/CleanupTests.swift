@@ -1157,6 +1157,38 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(scan.rows.first { $0.id == codex }).preselectedForCleanup(now: .distantFuture))
     }
 
+    func testRemoteDefaultWithoutLocalBranchKeepsConventionalBranchesUnchecked() throws {
+        let sb = try WTSandbox()
+        try sb.git(["update-ref", "refs/remotes/origin/trunk", "HEAD"])
+        try sb.git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"])
+        try sb.write("local", "change")
+        try sb.commit("Local change")
+        try sb.git(["checkout", "-qb", "other"])
+        let base = sb.repo + "/.claude/worktrees/"
+        try sb.addWorktree(base + "local", from: "main")
+        try sb.addWorktree(base + "legacy", branch: "master")
+        try sb.addWorktree(base + "task", detach: true)
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let ctx = fixture.context(projects: [.init(repoRoot: sb.repo, origins: [.userFolders])])
+        func scan() -> [WorktreeRow] {
+            CleanupModel.scanRepos(ctx, engine: CleanupEngine(sources: [WorktreeMeasurementSource()]),
+                                   logURL: tempLog(sb), readOnly: true).rows
+        }
+        let first = scan()
+        let task = try XCTUnwrap(first.first { $0.id == base + "task" })
+        XCTAssertEqual(task.mainBranch, "trunk")
+        XCTAssertFalse(task.node.inMain)
+        XCTAssertFalse(task.preselectedForCleanup(now: .distantFuture))
+        try sb.git(["update-ref", "refs/remotes/origin/trunk", "main"])
+        let merged = scan()
+        XCTAssertEqual(merged.count, 3)
+        for row in merged {
+            XCTAssertTrue(row.node.inMain)
+            XCTAssertEqual(row.preselectedForCleanup(now: .distantFuture), row.id == base + "task")
+        }
+    }
+
     func testIgnoredEditsKeepMergedAgentCopyActiveWithoutDirtyingIt() throws {
         let sb = try WTSandbox()
         try sb.write(".git/info/exclude", "notes/\n")

@@ -223,7 +223,8 @@ struct WorktreeRow: Identifiable, Equatable {
 
     func preselectedForCleanup(now: Date = Date()) -> Bool {
         agentManaged && !checkingState && node.ownershipVerified && node.otherOwner == nil && node.filterReview == nil
-            && finishedForCleanup && node.inMain && node.branch != mainBranch && !node.ignoredActivityIncomplete
+            && finishedForCleanup && node.inMain && node.branch != mainBranch
+            && node.branch != "main" && node.branch != "master" && !node.ignoredActivityIncomplete
             && verdict == .cleanMerged && snapshotWarning == nil && !isActive(now: now)
     }
 
