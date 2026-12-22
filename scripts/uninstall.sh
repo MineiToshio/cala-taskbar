@@ -64,8 +64,15 @@ fi
 for agent in "$HOME/Library/LaunchAgents/local.cala.plist" "$HOME/Library/LaunchAgents/local.mactaskbar.plist"; do
   [[ -f "$agent" ]] && { launchctl bootout "gui/$(id -u)" "$agent" 2>/dev/null; rm -f "$agent"; }
 done
-rm -rf "$SUPPORT/Cala"
-[[ -L "$SUPPORT/MacTaskbar" ]] && rm -f "$SUPPORT/MacTaskbar"
+for f in "$SUPPORT/Cala" "$SUPPORT/MacTaskbar"; do
+  backups="$f/Worktree Backups"
+  if [[ ! -L "$f" && -d "$backups" ]] &&
+     { [[ -L "$backups" ]] || ! contents=$(/usr/bin/find "$backups" -mindepth 1 -maxdepth 1 -print -quit) || [[ -n "$contents" ]]; }; then
+    /usr/bin/find "$f" -mindepth 1 -maxdepth 1 ! -name 'Worktree Backups' -exec /bin/rm -rf -- {} +
+  else
+    /bin/rm -rf -- "$f"
+  fi
+done
 defaults delete "$ID" 2>/dev/null
 rm -rf "$HOME/Library/Caches/$ID" "$HOME/Library/HTTPStorages/$ID" "$HOME/Library/Saved Application State/$ID.savedState"
 for app in /Applications/Cala.app "$HOME/Applications/Cala.app"; do

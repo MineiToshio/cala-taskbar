@@ -31,6 +31,8 @@ defaults delete com.apple.dock autohide-delay && killall Dock
 System Settings > Desktop & Dock > Menu Bar > "Automatically hide and show" = Never (on some macOS versions the switch is under Control Center, as `scripts/uninstall.sh` prints).
 
 ## 5. Optional cleanup
+Both uninstallers keep a nonempty `Worktree Backups` folder in Application Support. Move it somewhere safe before manually deleting the folder below if you still need those backups.
+
 ```bash
 rm -rf "$HOME/Library/Application Support/Cala"      # config and debug log
 tccutil reset All local.cala                            # every permission Cala was given

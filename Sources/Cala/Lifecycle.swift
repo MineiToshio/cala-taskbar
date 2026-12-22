@@ -314,7 +314,15 @@ enum Uninstaller {
         let script = """
         while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done
         shift
-        for f in "$@"; do /bin/rm -rf "$f"; done
+        for f in "$@"; do
+            backups="$f/Worktree Backups"
+            if [ ! -L "$f" ] && [ -d "$backups" ] &&
+                { [ -L "$backups" ] || ! contents=$(/usr/bin/find "$backups" -mindepth 1 -maxdepth 1 -print -quit) || [ -n "$contents" ]; }; then
+                /usr/bin/find "$f" -mindepth 1 -maxdepth 1 ! -name 'Worktree Backups' -exec /bin/rm -rf -- {} +
+            else
+                /bin/rm -rf -- "$f"
+            fi
+        done
         """
         p.arguments = ["-c", script, "cala-uninstall", String(ProcessInfo.processInfo.processIdentifier)] + folders
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice

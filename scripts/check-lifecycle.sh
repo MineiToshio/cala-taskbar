@@ -56,4 +56,46 @@ killall() { print -r -- "restart $*"; }
         assert [op.split()[2] for op in operations if op.startswith(("write ", "delete "))] == writes, (name, operations)
         assert operations.count("restart Dock") == bool(writes), (name, operations)
 print("PASS standalone uninstall restores only owned Dock values")
+
+cleanup = uninstall.split("for agent in ", 1)[1].split("\ndone\n", 1)[1].split('\ndefaults delete "$ID"', 1)[0]
+lifecycle = Path("Sources/Cala/Lifecycle.swift").read_text().split("enum Uninstaller {", 1)[1]
+helper = lifecycle.split('let script = """', 1)[1].split('"""', 1)[0]
+with tempfile.TemporaryDirectory(prefix="cala-uninstall-") as tmp:
+    root = Path(tmp).resolve()
+    for route in ("shell", "app"):
+        for mode in ("kept", "absent", "empty", "legacy"):
+            home = root / f"{route}-{mode}"
+            support = home / "Library" / "Application Support"
+            cala = support / "Cala"
+            legacy = support / "MacTaskbar"
+            folder = legacy if mode == "legacy" else cala
+            assert all(path != root and path.is_relative_to(root) for path in (home, cala, legacy))
+            folder.mkdir(parents=True)
+            if mode != "legacy":
+                legacy.symlink_to(cala)
+            (folder / ".log").touch()
+            (folder / "settings").mkdir()
+            backups = folder / "Worktree Backups"
+            to_keep = ("draft.bundle", "draft.json", "draft.keep", "COMMIT_EDITMSG-task.txt")
+            if mode != "absent":
+                backups.mkdir()
+            if mode in ("kept", "legacy"):
+                for name in to_keep:
+                    (backups / name).write_text(name)
+            env = {**os.environ, "HOME": str(home), "SUPPORT": str(support)}
+            if route == "shell":
+                command = ["/bin/zsh", "-f", "-c", cleanup]
+            else:
+                exited = subprocess.Popen(["/usr/bin/true"])
+                assert exited.wait(timeout=5) == 0
+                command = ["/bin/sh", "-c", helper, "cala-uninstall", str(exited.pid), str(cala), str(legacy)]
+            subprocess.run(command, env=env, check=True, timeout=10)
+            if mode in ("kept", "legacy"):
+                assert list(folder.iterdir()) == [backups], (route, mode)
+                assert {p.read_text() for p in backups.iterdir()} == set(to_keep), (route, mode)
+            else:
+                assert not folder.exists(), (route, mode)
+            if mode != "legacy":
+                assert not legacy.is_symlink(), (route, mode)
+print("PASS both uninstall paths keep worktree copies and remove other support files")
 PY
