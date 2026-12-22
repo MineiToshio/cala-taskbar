@@ -182,7 +182,8 @@ final class CalendarService: ObservableObject {
     /// was already granted, so it never shows a permission prompt.
     func backgroundRefresh(config: Config) {
         guard config.calendarEnabled, config.calendarJoinEnabled,
-              EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return }
+              EKEventStore.authorizationStatus(for: .event) == .fullAccess ||
+              permission == .granted || !events.isEmpty || !calendars.isEmpty else { return }
         load(config: config, mayRequest: false)
     }
     func refresh() {
