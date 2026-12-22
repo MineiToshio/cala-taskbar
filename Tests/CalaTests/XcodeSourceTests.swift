@@ -22,6 +22,33 @@ final class XcodeSourceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
+    func testPartialBuildCleanupCountsUnlinksEvenForEmptyFiles() throws {
+        for size in [nil, 0, 8192] {
+            let fixture = try DeveloperCleanupFixture(), ctx = fixture.context()
+            let base = xcode + "/DerivedData/"
+            let last = try fixture.directory(base + "Second/Build")
+            var bytes: Int64 = 0
+            if let size {
+                let first = try fixture.directory(base + "First/Build")
+                let file = first.appendingPathComponent("output")
+                try Data(repeating: 1, count: size).write(to: file)
+                var info = stat()
+                XCTAssertEqual(lstat(file.path, &info), 0)
+                bytes = Int64(info.st_blocks) * 512
+            }
+            let row = try XCTUnwrap(source.discover(ctx).first)
+            let late = last.appendingPathComponent("late")
+            try Data([1]).write(to: late)
+            let result = source.perform(row, ctx)
+            XCTAssertFalse(result.done)
+            XCTAssertEqual(result.freedBytes, bytes)
+            XCTAssertEqual(result.partialDeletion, size == nil ? nil :
+                .init(deletedFolders: ["First/Build"], keptFolders: ["Second/Build"]))
+            XCTAssertEqual(try Data(contentsOf: late), Data([1]))
+            if size != nil { XCTAssertFalse(wtExists(fixture.home.path + "/" + base + "First/Build/output")) }
+        }
+    }
+
     func testArchivesAndDeviceSupportAreOmitted() throws {
         let fixture = try DeveloperCleanupFixture()
         _ = try fixture.directory(xcode + "/Archives")

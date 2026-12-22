@@ -301,16 +301,19 @@ enum CleanupFS {
     static func emptyContentsMeasured(roots: [String], keep: [String], context: CleanupContext,
                                       verifyVersions: Bool = false, stopBeforeRemoval: () -> String? = { nil },
                                       verifyRoot: (String) -> Bool = { _ in true })
-        -> (problems: [String], bytes: Int64) {
+        -> (problems: [String], bytes: Int64, unlinked: Set<String>, completed: Set<String>) {
         var bytes: Int64 = 0
+        var unlinked = Set<String>(), completed = Set<String>()
         let problems = empty(roots: roots, keep: keep, context: context, verifyVersions: verifyVersions,
-                             stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot) { bytes += $0 }
-        return (problems, bytes)
+                             stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot,
+                             didUnlink: { unlinked.insert($0) }, didEmpty: { completed.insert($0) }) { bytes += $0 }
+        return (problems, bytes, unlinked, completed)
     }
 
     private static func empty(roots: [String], keep: [String], context: CleanupContext,
                               verifyVersions: Bool, stopBeforeRemoval: () -> String?,
                               verifyRoot: (String) -> Bool,
+                              didUnlink: (String) -> Void, didEmpty: (String) -> Void,
                               record: @escaping (Int64) -> Void) -> [String] {
         guard !roots.isEmpty else { return [] }
         guard !context.isCancelled() else { return [cancelled] }
@@ -404,7 +407,8 @@ enum CleanupFS {
                 let prefix = path + "/"
                 let exclusions = Set(kept.filter { contains(rootKey, $0) })
                 let parents = CleanupRules.PathIndex(Array(exclusions))
-                if let issue = unlinkContents(fd, device: device, isCancelled: context.isCancelled,
+                var unlinked = false
+                let issue = unlinkContents(fd, device: device, isCancelled: context.isCancelled,
                     skip: { !exclusions.isEmpty && exclusions.contains(pathKey(prefix + $0)) },
                     retain: { !exclusions.isEmpty && parents.overlaps([prefix + $0]) },
                     lookup: { relative in
@@ -413,8 +417,12 @@ enum CleanupFS {
                 }, validate: { relative, info in
                     !verifyVersions || approved[prefix + relative]?.matches(info) == true
                 }, removed: { _, st in
+                    unlinked = true
                     if st.st_nlink == 1 || st.st_mode & S_IFMT == S_IFDIR { record(Int64(st.st_blocks) * 512) }
-                }) { problems.append(problem(path, issue)) }
+                })
+                if unlinked { didUnlink(root) }
+                if let issue { problems.append(problem(path, issue)) }
+                else { didEmpty(root) }
                 continue
             }
             let walk = Removal(
