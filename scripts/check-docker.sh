@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 core=Sources/Cala/DockerCore.swift
-if rg '^[[:space:]]*import ' "$core" | rg -qv '^import Foundation$'; then
+if /usr/bin/grep -E '^[[:space:]]*import ' "$core" | /usr/bin/grep -qv '^import Foundation$'; then
     print -u2 "FAIL $core must only import Foundation"
     exit 1
 fi
