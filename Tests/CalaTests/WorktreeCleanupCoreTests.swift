@@ -2740,7 +2740,7 @@ extension WorktreeCleanupCoreTests {
         let loose = sb.repo + "/.git/objects/" + blob.prefix(2) + "/" + blob.dropFirst(2)
         try FileManager.default.removeItem(atPath: String(loose))
         let issue = WorktreeCleanupCore.remove(node, repoRoot: sb.repo, confirmed: true, busyDirs: [])
-        XCTAssertTrue(try XCTUnwrap(issue).contains("objetos de la copia"))
+        XCTAssertTrue(try XCTUnwrap(issue).contains(tx("all backup objects", "todos los objetos de la copia")))
         XCTAssertEqual(WTCases.calaRefs(sb), [prior])
         XCTAssertEqual(WTCases.refValue(sb, prior), pending)
         XCTAssertEqual(WTCases.text(wt + "/draft"), "keep my changes")
