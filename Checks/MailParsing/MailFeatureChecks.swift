@@ -144,6 +144,16 @@ func checkAttachmentLists() {
 // MARK: (1) Attachments: file names and saving
 
 func checkAttachmentFiles() throws {
+    // Quick Look is refused for web pages, feeds and web locations under any letter case; ordinary documents keep it.
+    func quickLook(_ ext: String) -> Bool {
+        MailAttachment(section: "2", filename: "x." + ext, mime: "application/octet-stream", size: 4, encoding: nil).allowsQuickLook
+    }
+    for ext in ["xht", "xhtm", "shtm", "rss", "atom", "fileloc", "ftploc", "afploc"] {
+        expect("ATT no Quick Look for .\(ext) in any letter case",
+               !quickLook(ext) && !quickLook(ext.uppercased()) && !quickLook(ext.capitalized))
+    }
+    expect("ATT Quick Look stays for pdf, docx, gpx and ics", ["pdf", "docx", "gpx", "ics"].allSatisfy(quickLook))
+
     typealias F = MailAttachmentFiles
     func isSafe(_ name: String) -> Bool {
         !name.isEmpty && !name.contains("/") && !name.contains("\0") && !name.hasPrefix(".") && name != "." && name != ".."
