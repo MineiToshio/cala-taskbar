@@ -929,3 +929,46 @@ func checkMailServicePagingLifecycle() async throws {
         expect("MailService can load a new page after stopping before the old page is queued", reconnected && loaded)
     }
 }
+
+@MainActor
+func checkMailServiceAttachmentLists() async throws {
+    func attachmentWorld() -> FakeIMAPWorld {
+        let world = FakeIMAPWorld()
+        world.mutate { $0.messages = [.init(uid: 9, unread: false, raw: fixtureAttachments, structure: fixtureAttachmentsStructure)] }
+        return world
+    }
+    do {
+        let h = try MailHarness(world: attachmentWorld())
+        defer { h.finish() }
+        guard await h.start(rows: 1), let row = h.row(9) else { expect("MailService attachment removal fixture synced", false); return }
+        _ = try await h.service.content(of: row)
+        expect("MailService lists attachments before account removal", h.service.attachmentLists[row.id]?.isEmpty == false)
+        await h.service.removeAccount(row.accountID)
+        expect("MailService clears attachment lists when removing an account", h.service.attachmentLists.isEmpty)
+    }
+    for removing in [false, true] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = MailBodyCache(directory: directory)
+        let world = attachmentWorld()
+        let h = try MailHarness(world: world, cache: cache)
+        defer { h.finish() }
+        guard await h.start(rows: 1), let row = h.row(9), let key = MailBodyKey(row) else {
+            expect("MailService attachment structure fixture synced", false)
+            return
+        }
+        cache.rememberInMemory(MailContent(html: nil, text: "Cached body"), for: key)
+        world.on("UID FETCH 9 (UID BODYSTRUCTURE)", .hold)
+        _ = try await h.service.content(of: row)
+        let held = await waitFor { world.heldCount == 1 }
+        if removing {
+            await h.service.removeAccount(row.accountID)
+        } else {
+            h.service.panelClosed()
+        }
+        world.release()
+        let settled = removing ? world.connections.last?.isClosed == true : await h.settle()
+        expect("MailService drops an attachment list answered after \(removing ? "removal" : "panel close")",
+               held && settled && h.service.attachmentLists.isEmpty)
+    }
+}

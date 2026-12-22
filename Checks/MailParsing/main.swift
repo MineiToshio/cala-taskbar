@@ -1230,6 +1230,7 @@ do { try await checkMailServiceCredentialWait() } catch { expect("MailService cr
 do { try await checkMailServicePagingLifecycle() } catch { expect("MailService paging lifecycle", false) }
 do { try await checkMailServiceQueuedRead() } catch { expect("MailService queued read", false) }
 do { try await checkMailServicePartialMarkAll() } catch { expect("MailService partial mark-all", false) }
+do { try await checkMailServiceAttachmentLists() } catch { expect("MailService attachment lists", false) }
 
 /// Regression: after an update, sync waited for the Keychain explanation window; while it sat unnoticed the flyout said
 /// "Inbox is empty" (status .paused, no rows). Waiting, paused and loading must never read as an empty inbox.

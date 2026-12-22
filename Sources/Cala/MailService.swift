@@ -694,7 +694,7 @@ final class MailService: ObservableObject {
     static var olderLimit = 500
     /// Accounts filling the gap between the window and the older pages right now.
     private var olderFilling: Set<String> = []
-    private var olderGeneration: [String: Int] = [:]
+    private var inboxGeneration: [String: Int] = [:]
     /// The last gap range searched successfully per account (newest older UID, lowest window UID).
     private var gapSearched: [String: (above: UInt32, below: UInt32)] = [:]
     /// Overlay entries pruned recently, re-applied to older rows that arrive afterwards (a page fetched while the
@@ -934,6 +934,7 @@ final class MailService: ObservableObject {
         guard running else { return }
         running = false
         releaseAttachments()
+        attachmentLists.removeAll()
         let livePreview = MailAttachmentFiles.livePreviewFolder
         Task.detached(priority: .utility) { MailAttachmentFiles.sweepQuickLook(keeping: livePreview) }
         for id in Array(runs.keys) { endRun(id) }
@@ -1098,6 +1099,7 @@ final class MailService: ObservableObject {
         older[id] = nil
         olderCandidates[id] = nil
         olderExhausted.remove(id)
+        for key in attachmentLists.keys where key.hasPrefix(id + "#") { attachmentLists[key] = nil }
         for key in attachmentBytes.keys where key.hasPrefix(id + "#") {
             attachmentBytes[key] = nil
             attachmentStates[key] = nil
@@ -1137,6 +1139,7 @@ final class MailService: ObservableObject {
         guard accounts.contains(where: { $0.id == id && $0.enabled }), running else {
             throw MailFailure.unavailable
         }
+        let generation = inboxGeneration[id]
         let message = currentValidity(for: message)
         let key = bodyCache == nil ? nil : MailBodyKey(message)
         if let bodyCache, let key {
@@ -1145,11 +1148,13 @@ final class MailService: ObservableObject {
             if hit == nil { hit = await Task.detached(priority: .userInitiated) { bodyCache.content(for: key) }.value }
             if let hit {
                 MailTiming.line("cache-hit op=\(timingID) acct=\(logName(id)) source=\(hit.source.rawValue) lookup_ms=\(MailTiming.ms(since: lookup)) since_request_ms=\(MailTiming.ms(since: requestedAt))")
-                if let attachments = bodyCache.memoryAttachments(for: key) {
-                    attachmentLists[message.id] = attachments
-                } else {
-                    // Cached before attachment lists were kept: unknown, so ask for the structure (no body bytes).
-                    loadAttachmentList(message, content: hit.content, key: key)
+                if running, inboxGeneration[id] == generation, accounts.contains(where: { $0.id == id && $0.enabled }) {
+                    if let attachments = bodyCache.memoryAttachments(for: key) {
+                        attachmentLists[message.id] = attachments
+                    } else {
+                        // Cached before attachment lists were kept: unknown, so ask for the structure (no body bytes).
+                        loadAttachmentList(message, content: hit.content, key: key)
+                    }
                 }
                 flushDeferredRead(message.id)
                 return hit.content
@@ -1163,9 +1168,10 @@ final class MailService: ObservableObject {
         do {
             let outcome = try await request(.content(message), run: run, id: id, timingID: timingID, requestedAt: requestedAt)
             guard case let .content(content, attachments) = outcome else { throw MailFailure.staleMessage }
-            attachmentLists[message.id] = attachments
+            let accountActive = running && runs[id] === run && accounts.contains(where: { $0.id == id && $0.enabled })
+            if accountActive, inboxGeneration[id] == generation { attachmentLists[message.id] = attachments }
             // Never a blank body (a later open fetches it again), never for an account that went away meanwhile.
-            if let bodyCache, let key, !content.isBlank, running, accounts.contains(where: { $0.id == id && $0.enabled }) {
+            if let bodyCache, let key, !content.isBlank, accountActive {
                 bodyCache.rememberInMemory(content, attachments: attachments, for: key)
                 cacheQueue.async { bodyCache.store(content, attachments: attachments, for: key) }
                 MailTiming.line("cache-store op=\(timingID) acct=\(logName(id)) bytes=\(MailBodyCache.size(of: content))")
@@ -1183,11 +1189,13 @@ final class MailService: ObservableObject {
         guard let bodyCache, running, accounts.contains(where: { $0.id == id && $0.enabled }) else { return }
         if runs[id] == nil { launch(id) }
         guard let run = runs[id] else { return }
+        let generation = inboxGeneration[id]
         Task { @MainActor [weak self] in
-            guard let self, let outcome = try? await self.request(.structure(message), run: run, id: id),
+            guard let self, self.inboxGeneration[id] == generation,
+                  let outcome = try? await self.request(.structure(message), run: run, id: id),
                   case let .attachments(list) = outcome else { return }
-            self.attachmentLists[message.id] = list
-            guard self.running, self.accounts.contains(where: { $0.id == id && $0.enabled }) else { return }
+            guard self.running, self.runs[id] === run, self.accounts.contains(where: { $0.id == id && $0.enabled }) else { return }
+            if self.inboxGeneration[id] == generation { self.attachmentLists[message.id] = list }
             bodyCache.rememberInMemory(content, attachments: list, for: key)
             self.cacheQueue.async { bodyCache.store(content, attachments: list, for: key) }
         }
@@ -1487,12 +1495,13 @@ final class MailService: ObservableObject {
     /// The panel closed (or Mail stopped): downloaded bytes, running downloads and older pages are let go.
     func panelClosed() {
         releaseAttachments()
+        attachmentLists.removeAll()
         for account in accounts { resetOlder(account.id) }
         publishInbox()
     }
 
     private func resetOlder(_ id: String) {
-        invalidateOlderRequests(id)
+        invalidateInboxRequests(id)
         older[id] = nil
         olderCandidates[id] = nil
         olderExhausted.remove(id)
@@ -1500,8 +1509,8 @@ final class MailService: ObservableObject {
         gapSearched[id] = nil
     }
 
-    private func invalidateOlderRequests(_ id: String) {
-        olderGeneration[id, default: 0] += 1
+    private func invalidateInboxRequests(_ id: String) {
+        inboxGeneration[id, default: 0] += 1
         olderLoading.remove(id)
         olderFilling.remove(id)
         olderFailed.remove(id)
@@ -1582,21 +1591,21 @@ final class MailService: ObservableObject {
             olderFailed.remove(id)
             MailTiming.line("older-request acct=\(logName(id)) below=\(lowest)")
             let operation = Operation.loadOlder(account: id, below: lowest, above: 0, candidates: olderCandidates[id])
-            let generation = olderGeneration[id]
+            let generation = inboxGeneration[id]
             let prunedThrough = lastPruned
             Task { @MainActor [weak self] in
-                guard let self, self.olderGeneration[id] == generation else { return }
-                defer { if self.olderGeneration[id] == generation { self.olderLoading.remove(id) } }
+                guard let self, self.inboxGeneration[id] == generation else { return }
+                defer { if self.inboxGeneration[id] == generation { self.olderLoading.remove(id) } }
                 do {
                     let outcome = try await self.request(operation, run: run, id: id)
-                    guard self.olderGeneration[id] == generation, case let .older(page, remaining) = outcome else { return }
+                    guard self.inboxGeneration[id] == generation, case let .older(page, remaining) = outcome else { return }
                     let capped = self.addOlder(page, for: id, prunedThrough: prunedThrough, paging: true)
                     self.olderCandidates[id] = remaining
                     if remaining.isEmpty || capped { self.olderExhausted.insert(id) }
                     if capped && !remaining.isEmpty { self.olderCapped.insert(id) }
                     self.publishInbox()
                 } catch {
-                    guard self.olderGeneration[id] == generation else { return }
+                    guard self.inboxGeneration[id] == generation else { return }
                     MailTiming.line("older-failed acct=\(self.logName(id)) err=\(MailTiming.describe(error)) retry=on-reconnect")
                     // The list offers a retry, and the next connection retries by itself.
                     if !(error is CancellationError) { self.olderFailed.insert(id) }
@@ -1666,17 +1675,17 @@ final class MailService: ObservableObject {
     private func fillOlderGap(_ id: String, run: AccountRun, above: UInt32, below: UInt32) {
         MailTiming.line("older-gap acct=\(logName(id)) above=\(above) below=\(below)")
         olderFilling.insert(id)
-        let generation = olderGeneration[id]
+        let generation = inboxGeneration[id]
         let prunedThrough = lastPruned
         Task { @MainActor [weak self] in
-            guard let self, self.olderGeneration[id] == generation else { return }
-            defer { if self.olderGeneration[id] == generation { self.olderFilling.remove(id) } }
+            guard let self, self.inboxGeneration[id] == generation else { return }
+            defer { if self.inboxGeneration[id] == generation { self.olderFilling.remove(id) } }
             var candidates: [UInt32]?
             var filled: [MailMessage] = []
             for pageNumber in 0..<2 {
                 guard let outcome = try? await self.request(.loadOlder(account: id, below: below, above: above, candidates: candidates),
                                                             run: run, id: id),
-                      self.olderGeneration[id] == generation, case let .older(page, rest) = outcome else {
+                      self.inboxGeneration[id] == generation, case let .older(page, rest) = outcome else {
                     MailTiming.line("older-gap acct=\(self.logName(id)) failed=true retry=next-sync")
                     return
                 }
@@ -1707,11 +1716,11 @@ final class MailService: ObservableObject {
     private func refreshOlder(accountID: String? = nil) {
         for (id, rows) in older where !rows.isEmpty && (accountID == nil || accountID == id) {
             guard let run = runs[id] else { continue }
-            let generation = olderGeneration[id]
+            let generation = inboxGeneration[id]
             Task { @MainActor [weak self] in
-                guard let self, self.olderGeneration[id] == generation,
+                guard let self, self.inboxGeneration[id] == generation,
                       let outcome = try? await self.request(.olderFlags(account: id, rows), run: run, id: id),
-                      self.olderGeneration[id] == generation, case let .flags(flags) = outcome else { return }
+                      self.inboxGeneration[id] == generation, case let .flags(flags) = outcome else { return }
                 let asked = Set(rows.map(\.uid))
                 self.older[id] = (self.older[id] ?? []).compactMap { row in
                     // Rows added while the request waited (a page, a gap fill) were not asked about: they stay.
@@ -1893,7 +1902,7 @@ final class MailService: ObservableObject {
 
     /// `removing`: the account is going away, so its notices go too and nothing new is said about it.
     private func endRun(_ id: String, removing: Bool = false) {
-        invalidateOlderRequests(id)
+        invalidateInboxRequests(id)
         prunedLog[id] = nil
         for (messageID, read) in deferredReads where read.message.accountID == id { deferredReads[messageID] = nil }
         if removing { notices.removeAll { $0.accountID == id } }
