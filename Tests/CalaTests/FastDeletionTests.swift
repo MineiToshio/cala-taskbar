@@ -177,6 +177,27 @@ final class FastDeletionTests: XCTestCase {
         XCTAssertEqual(roots.map { wtExists($0 + "/file") }, [true, true, false])
     }
 
+    func testProcessCaughtStartingIsReadAgain() throws {
+        let fixture = try CleanupShardFixture()
+        defer { try? fixture.remove() }
+        let folder = try fixture.directory("folder")
+        let user = try child(in: folder), pid = user.processIdentifier
+        var readings = 0
+        let settling: (pid_t, inout [proc_fdinfo]) -> Int? = { pid, fds in
+            readings += 1
+            if readings < 3 { errno = EINVAL; return nil }
+            return WorktreeProcessUsage.descriptors(pid, &fds)
+        }
+        let usage = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [pid], listDescriptors: settling))
+        XCTAssertEqual(readings, 3)
+        XCTAssertFalse(usage.ownInspectionFailed)
+        XCTAssertEqual(usage.inaccessible, 0)
+        XCTAssertEqual(usage.users(in: folder).map(\.pid), [pid])
+        // One that stays unreadable still makes the capture unverifiable.
+        let stuck = try XCTUnwrap(WorktreeProcessUsage.capture(pids: [pid], listDescriptors: { _, _ in errno = EINVAL; return nil }))
+        XCTAssertTrue(stuck.ownInspectionFailed)
+    }
+
     func testEngineRechecksUsageBeforeEachOffer() throws {
         let fixture = try CleanupShardFixture()
         defer { try? fixture.remove() }
@@ -405,7 +426,8 @@ final class FastDeletionTests: XCTestCase {
         let results = engine.performMeasured(rows, context)
         let duration = now() - cacheStart
         print(String(format: "10k cache %.3fs, rm %.3fs, %.2fx", duration, baseline, duration / baseline))
-        XCTAssertTrue(try XCTUnwrap(results.first).result.done)
+        let result = try XCTUnwrap(results.first).result
+        XCTAssertTrue(result.done, result.problems.joined())
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: cache).isEmpty)
         XCTAssertLessThanOrEqual(duration, baseline * 1.5)
     }

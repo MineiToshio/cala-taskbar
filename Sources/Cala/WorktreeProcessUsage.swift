@@ -419,12 +419,15 @@ struct WorktreeProcessUsage {
             var fds = [proc_fdinfo](repeating: .init(), count: 64)
             var region = proc_regionwithpathinfo()
             let regionSize = Int32(MemoryLayout.size(ofValue: region))
-            while let index = lock.withLock({ () -> Int? in
+            var again: Int?, retryUntil: TimeInterval?
+            while let index = again ?? lock.withLock({ () -> Int? in
                 guard next < pids.count else { return nil }
                 defer { next += 1 }
                 return next
             }) {
                 if isCancelled() { return }
+                if again == nil { retryUntil = nil }
+                again = nil
                 let pid = pids[index]
                 if !includeSelf && pid == ownPID { continue }
                 var paths = Set<String>(), located = Set<FileID>(), unlocated = Set<FileID>()
@@ -503,10 +506,18 @@ struct WorktreeProcessUsage {
                 // listed might hold any of them open, so the whole capture is unverifiable. A process that
                 // exited during the walk holds no files any more. Apple's own daemons keep a few files in
                 // protected locations whose paths the kernel withholds; only those are tolerated.
+                let unreadable = failed
                 let unverified = failed || (hiddenFiles && !isPlatformBinary(pid))
                 failed = failed || hiddenFiles
                 let inaccessibleUID = failed ? identity?.uid ?? uid(pid) : nil
                 let ownFailure = unverified && (inaccessibleUID == nil || inaccessibleUID == geteuid()) && stillRunning(pid)
+                // The kernel cannot describe a process for an instant while it starts or exits. Read it again:
+                // one that stays unreadable still makes the capture unverifiable.
+                if ownFailure, unreadable {
+                    let now = ProcessInfo.processInfo.systemUptime, limit = retryUntil ?? now + 0.25
+                    retryUntil = limit
+                    if now < limit { again = index; usleep(2_000); continue }
+                }
                 lock.withLock {
                     if ownFailure { ownFailed = true }
                     // Observer names are diagnostic only. A renamed process cannot opt out.
@@ -570,7 +581,7 @@ struct WorktreeProcessUsage {
         var listener: String?
         for pid in pids {
             guard let count = descriptors(pid, &fds) else {
-                if !stillRunning(pid) { continue }
+                if errno == ESRCH || !stillRunning(pid) { continue }
                 guard uninspectableSystemUID(uid(pid)) else { return nil }
                 continue
             }
