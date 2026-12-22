@@ -111,8 +111,12 @@ struct TaskComposerDraft: Equatable {
     var title = ""
     var notes = ""
     var day: TaskDay?
+    /// Its add failed. The mark stays while the text is edited and goes with the draft on Esc or a new add.
+    var recovered = false
 
     var isEmpty: Bool { title.isEmpty && notes.isEmpty && day == nil }
+    /// Closing the panel discards text that was never submitted.
+    var keptOnClose: Bool { recovered && !isEmpty }
 }
 
 struct TaskText: Equatable {

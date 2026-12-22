@@ -493,6 +493,8 @@ final class TasksService: ObservableObject {
 
     func keepComposerDraft(_ draft: TaskComposerDraft, at location: TaskDraftLocation, first: Bool = false) {
         guard !draft.isEmpty else { return }
+        var draft = draft
+        draft.recovered = true
         if first { composerDrafts[location, default: []].insert(draft, at: 0) }
         else { composerDrafts[location, default: []].append(draft) }
     }
