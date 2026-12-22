@@ -224,6 +224,33 @@ func checkDeletedWindow() async throws {
            none.inbox.messages.isEmpty && none.inbox.unread == 0 && none.flagReads.count == 5)
 }
 
+// MARK: Links of a plain-text body
+
+func checkPlainTextLinks() {
+    func links(_ html: String) -> Int { html.components(separatedBy: "<a href=\"").count - 1 }
+    expect("Plain text: web and mail addresses become links, the rest is escaped",
+           MailPlainText.linkified("a<b & https://example.test/?a=1&b=2 or ann@example.test ftp://example.test/f")
+               == "a&lt;b &amp; <a href=\"https://example.test/?a=1&amp;b=2\">https://example.test/?a=1&amp;b=2</a> or "
+               + "<a href=\"mailto:ann@example.test\">ann@example.test</a> ftp://example.test/f")
+    let lines = (0..<2_500).map { "2026-12-22 10:11:12 INFO worker[\($0)] GET https://example.test/items/\($0)?a=1 done" }
+    let log = lines.joined(separator: "\n")
+    expectCheap("Plain text: every link of a 200 KB log", under: 10) { links(MailPlainText.linkified(log, seconds: 10)) == 2_500 }
+    for length in [5_000, 16_000] {
+        let long = "https://example.test/c?d=" + String(repeating: "ab-c/d=e_", count: length / 9)
+        let html = MailPlainText.linkified(String(repeating: "Hi, see this. ", count: 400) + long + " and https://example.test/b\n")
+        expect("Plain text: a link of \(length) characters stays whole and clickable", links(html) == 2 && html.contains(">\(long)</a>"))
+    }
+    let odd = [("one line", repeated("<=http:////ftp://", bytes: 1 << 20)), ("one run", repeated("http://", bytes: 1 << 20)),
+               ("long lines", repeated(repeated("mailto:_(https://", bytes: 3_400) + "\n", bytes: 1 << 20))]
+    for (label, text) in odd {
+        expectCheap("Plain text: 1 MB of broken addresses in \(label) stops in bounded time and keeps the text", under: 8) {
+            let html = MailPlainText.linkified(text, seconds: 1)
+            return html.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "&lt;", with: "<") == text
+        }
+    }
+}
+
 // MARK: Entry point
 
 @MainActor
@@ -231,6 +258,7 @@ func runMailParserChecks() async {
     checkSenderAddress()
     checkRepetitiveMail()
     checkMalformedText()
+    checkPlainTextLinks()
     await checkStructureLimits()
     do { try await checkDeletedWindow() } catch { expect("Deleted window checks ran (\(error))", false) }
     do { try await checkManyParts() } catch { expect("Many parts checks ran (\(error))", false) }

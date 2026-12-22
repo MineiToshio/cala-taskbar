@@ -16,6 +16,7 @@ Contents: [Source map](#source-map) · [Connection and sync](#connection-and-syn
 | `MailBodyStructure.swift` | Pure: BODYSTRUCTURE parser, `MailPartPlan`, `MailPartAssembler` |
 | `MailMIME.swift` | Pure Foundation: providers, MIME decoding, IMAP framing and tokens, `MailIMAPMailbox` (trash and archive selection). Must import only Foundation (`check-mail.sh` enforces it) |
 | `MailAttachment.swift` | Attachment list, decoding, file-name sanitizing, save, quarantine, Quick Look copies |
+| `MailPlainText.swift` | Pure: the links of a plain-text body, found in bounded pieces and a bounded time, off the main thread |
 | `MailWebBody.swift` | Message web view and its shared state |
 | `MailViews.swift` | Tray envelope, inbox panel, reader, selection bar, attachments row, Quick Look |
 | `MailKeychainAccess.swift` | Reads Keychain access lists (never passwords) to predict macOS windows |

@@ -81,41 +81,11 @@ private struct MailWebDocument {
             return html
         }
         let plainText = content.text.isEmpty ? tx("This message has no text.", "Este mensaje no tiene texto.") : content.text
-        let body = "<div class=\"cala-plain-message\">\(Self.linkified(plainText))</div>"
+        let body = "<div class=\"cala-plain-message\">\(MailPlainText.linkified(plainText))</div>"
         return """
         <!doctype html>
         <html><head>\(head)</head><body>\(body)</body></html>
         """
-    }
-
-    private static func linkified(_ text: String) -> String {
-        let source = text as NSString
-        let range = NSRange(location: 0, length: source.length)
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-        var result = ""
-        var previousEnd = 0
-        for match in detector?.matches(in: text, range: range) ?? [] {
-            guard let url = match.url, canOpen(url) else { continue }
-            result += escape(source.substring(with: NSRange(location: previousEnd, length: match.range.location - previousEnd)))
-            result += "<a href=\"\(escape(url.absoluteString))\">\(escape(source.substring(with: match.range)))</a>"
-            previousEnd = NSMaxRange(match.range)
-        }
-        result += escape(source.substring(from: previousEnd))
-        return result
-    }
-
-    private static func escape(_ value: String) -> String {
-        value.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-    }
-
-    static func canOpen(_ url: URL) -> Bool {
-        switch url.scheme?.lowercased() {
-        case "http", "https", "mailto": true
-        default: false
-        }
     }
 }
 
@@ -252,15 +222,28 @@ private struct MailWebPage: NSViewRepresentable {
         view.navigationDelegate = coordinator
         view.onLayout = { [weak coordinator] view in coordinator?.fitWidth(view) }
         let sourceStart = MailTiming.now()
-        let source = document.source
-        let sourceMS = MailTiming.ms(since: sourceStart)
+        if document.content.html == nil {
+            // Finding the links of a plain-text message can take seconds, so not on the main thread.
+            Task { @MainActor [document, weak view, weak coordinator] in
+                let source = await Task.detached(priority: .userInitiated) { document.source }.value
+                guard let view, let coordinator else { return }
+                Self.load(source, in: view, coordinator: coordinator, sourceMS: MailTiming.ms(since: sourceStart))
+            }
+        } else {
+            let source = document.source
+            Self.load(source, in: view, coordinator: coordinator, sourceMS: MailTiming.ms(since: sourceStart))
+        }
+        return view
+    }
+
+    @MainActor
+    private static func load(_ source: String, in view: PageView, coordinator: Coordinator, sourceMS: Int) {
         MailWebShared.whenCookiePolicyApplied { [weak view, weak coordinator] in
             guard let view, let coordinator, view.navigationDelegate != nil else { return }
             coordinator.loadStarted = MailTiming.now()
             coordinator.documentNavigation = view.loadHTMLString(source, baseURL: nil)
             MailTiming.line("webview-load op=\(coordinator.timingID) first_webview=\(coordinator.firstWebView) create_ms=\(MailTiming.ms(from: coordinator.handedAt, to: coordinator.loadStarted)) source_ms=\(sourceMS) html_chars=\(source.utf8.count)")
         }
-        return view
     }
 
     func updateNSView(_ view: PageView, context: Context) {
@@ -309,7 +292,7 @@ private struct MailWebPage: NSViewRepresentable {
                 initialLoad = false
                 return .allow
             }
-            if action.navigationType == .linkActivated, let url, MailWebDocument.canOpen(url) {
+            if action.navigationType == .linkActivated, let url, MailPlainText.canOpen(url) {
                 openLink(url)
             }
             return .cancel
