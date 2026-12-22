@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import CoreServices
 import SwiftUI
 
 if let path = ProcessInfo.processInfo.environment["CALA_FIXTURE_LOCK"] {
@@ -251,6 +252,22 @@ for format in ["http", "rpc"] {
     expect("A \(format) balance takes priority through 15 minutes inclusive",
            fallback(900) == nil && rolloutDisplay.remaining(now) == 80 && fallback(901)?.codexRolloutIdentified == false)
 }
+
+let eventPaths = ["/sessions/old/rollout-resumed.jsonl", "/sessions/other.txt"]
+let fileFlags = eventPaths.map { _ in FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile) }
+let scheduleRolloutScan = UsageService.changedCodexRollouts
+let currentCodexAPI = rolloutDisplay.reading
+expect("Fresh API results and disabled Codex suppress session scans",
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(900)) == []
+       && scheduleRolloutScan(eventPaths, fileFlags, false, nil, now) == [])
+expect("Expired API results rescan only changed rollouts, including resumed sessions",
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(901))?.map(\.path)
+       == [eventPaths[0]])
+expect("Directory changes and missed events request a full walk",
+       [kFSEventStreamEventFlagItemIsDir, kFSEventStreamEventFlagMustScanSubDirs,
+        kFSEventStreamEventFlagUserDropped, kFSEventStreamEventFlagKernelDropped].allSatisfy {
+           scheduleRolloutScan(["/sessions/old"], [FSEventStreamEventFlags($0)], true, nil, now) == nil
+       })
 
 func codexReading(_ slot: String, used: Double = 20, reset: Date, at date: Date = now, model: String? = nil,
                   minutes: Int = 10080) -> UsageReading {
