@@ -40,6 +40,9 @@ final class TasksService: ObservableObject {
 
     @Published private(set) var composerDrafts: [TaskDraftLocation: [TaskComposerDraft]] = [:]
     private var editDrafts: [TaskDraftLocation: [TaskEditDraft]] = [:]
+    /// The newest submission of each text field: an older one that fails later does not come back as a draft.
+    private var textEdits: [TaskDraftLocation: (title: UInt64, notes: UInt64)] = [:]
+    private var textEditSequence: UInt64 = 0
 
     private var running = false
     private var timer: Timer?
@@ -550,6 +553,9 @@ final class TasksService: ObservableObject {
                 keepComposerDraft(draft, at: location)
                 guard gen == generation else { return }
                 pending[listID]?.removeAll { $0.id == temp.id }
+                // Google may have added it before the answer was lost: reading the list shows it next to the draft.
+                listRevisions[listID]?.reloadNeeded = true
+                lastSync = nil
                 report(error, tx("Couldn’t add “\(title)”.", "No se pudo añadir «\(title)»."))
             }
         }
@@ -606,11 +612,20 @@ final class TasksService: ObservableObject {
             return
         }
         let listID = location.listID
+        textEditSequence += 1
+        let submission = textEditSequence
+        if changes.title != nil { textEdits[location, default: (0, 0)].title = submission }
+        if changes.notes != nil { textEdits[location, default: (0, 0)].notes = submission }
+        let superseded = editDrafts.removeValue(forKey: location) ?? []
+        for old in superseded { keepEditDraft(old.dropping(title: changes.title != nil, notes: changes.notes != nil), at: location) }
         var draft = task
         if let title = changes.title { draft.title = title }
         if let notes = changes.notes { draft.notes = notes.isEmpty ? nil : notes }
         edit(task, draft: draft, listID: listID, request: TasksAPI.editText(list: listID, task: task.id, changes: changes),
-             onFailure: { self.keepEditDraft(text, at: location) }) {
+             onFailure: {
+                 let newest = self.textEdits[location] ?? (0, 0)
+                 self.keepEditDraft(text.dropping(title: newest.title > submission, notes: newest.notes > submission), at: location)
+             }) {
             if changes.title != nil { $0.title = $1.title }
             if changes.notes != nil { $0.notes = $1.notes }
         }
@@ -771,9 +786,12 @@ final class TasksService: ObservableObject {
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         record(status: status, bytes: data.count)
+        let outcome = TasksHTTPOutcome.of(status: status, body: data)
+        // A write Google accepted is never a failure, even after Disconnect: its draft must not come back.
+        if outcome == .ok { return data }
         try Task.checkCancellation()
         guard gen == generation else { throw CancellationError() }
-        switch TasksHTTPOutcome.of(status: status, body: data) {
+        switch outcome {
         case .ok: return data
         case .unauthorized:
             if retried { throw TasksError.needsSignIn }

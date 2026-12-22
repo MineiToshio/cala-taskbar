@@ -272,6 +272,11 @@ let failedEdit = TaskEditDraft(base: originalText, text: TaskText(title: " New "
 expect("recovering a failed edit keeps the typed text and current untouched fields",
        failedEdit.restored(over: TaskText(title: "Remote title", notes: "Remote details"))
        == TaskText(title: " New ", notes: "Remote details"))
+let olderEdit = TaskEditDraft(base: TaskText(title: "A", notes: "x"), text: TaskText(title: "B", notes: "y"))
+expect("a newer title replaces the title of an older failed edit, not its details",
+       olderEdit.dropping(title: true, notes: false).restored(over: TaskText(title: "C", notes: "x")) == TaskText(title: "C", notes: "y"))
+expect("an older failed edit replaced in both fields leaves nothing to recover",
+       TasksLogic.changedFields(base: olderEdit.base, draft: olderEdit.dropping(title: true, notes: true).text).isEmpty)
 expect("details and day alone count as an active composer draft",
        !TaskComposerDraft(notes: "notes").isEmpty && !TaskComposerDraft(day: today).isEmpty)
 

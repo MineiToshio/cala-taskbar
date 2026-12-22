@@ -829,7 +829,8 @@ private struct TaskRow: View {
     @State private var notes = ""
     @State private var base = TaskText(title: "", notes: "")
     @State private var editLocation: TaskDraftLocation?
-    @State private var recovered = false
+    /// The text of a failed edit, back in the editor. Untouched, it is sent only with Return or Done.
+    @State private var recovered: TaskText?
     @State private var settled = true
     @State private var pickDate = false
     @FocusState private var focus: TaskField?
@@ -1015,7 +1016,7 @@ private struct TaskRow: View {
         let text = saved?.restored(over: base) ?? base
         title = text.title
         notes = text.notes
-        recovered = saved != nil
+        recovered = saved == nil ? nil : text
         settled = false
         editing = task.id
     }
@@ -1025,7 +1026,7 @@ private struct TaskRow: View {
         guard !settled, let editLocation else { return }
         settled = true
         let draft = TaskEditDraft(base: base, text: TaskText(title: title, notes: notes))
-        if recovered && !explicit { service.keepEditDraft(draft, at: editLocation, first: true) }
+        if draft.text == recovered && !explicit { service.keepEditDraft(draft, at: editLocation, first: true) }
         else { service.editText(task, draft: draft, at: editLocation) }
     }
 

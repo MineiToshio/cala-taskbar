@@ -138,6 +138,11 @@ struct TaskEditDraft {
         return TaskText(title: changes.title == nil ? current.title : text.title,
                         notes: changes.notes == nil ? current.notes : text.notes)
     }
+
+    /// Without the fields a newer edit of the same task replaced.
+    func dropping(title: Bool, notes: Bool) -> TaskEditDraft {
+        TaskEditDraft(base: base, text: TaskText(title: title ? base.title : text.title, notes: notes ? base.notes : text.notes))
+    }
 }
 
 struct TaskTextChanges: Equatable {
