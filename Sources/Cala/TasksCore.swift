@@ -51,6 +51,14 @@ struct TaskDay: Hashable, Comparable, Codable {
         self.year = year; self.month = month; self.day = day
     }
 
+    static func localCalendar(basedOn local: Calendar = .current) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = local.locale
+        calendar.timeZone = local.timeZone
+        calendar.firstWeekday = local.firstWeekday
+        return calendar
+    }
+
     /// The local day of `date`.
     init(date: Date, calendar: Calendar) {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
@@ -106,12 +114,10 @@ enum TasksLogic {
     }
 
     /// Pending tasks due today or earlier: the number on the tray icon.
-    static func attentionCount(_ tasks: [GTask], today: TaskDay, calendar: Calendar) -> Int {
-        tasks.filter { task in
-            guard !task.isCompleted, task.deleted != true else { return false }
-            let b = bucket(task.dueDay, today: today, calendar: calendar)
-            return b == .overdue || b == .today
-        }.count
+    static func attentionCount(_ tasks: [GTask], today: TaskDay) -> Int {
+        tasks.reduce(into: 0) { count, task in
+            if !task.isCompleted, task.deleted != true, let due = task.dueDay, due <= today { count += 1 }
+        }
     }
 
     /// Pending tasks in Google's order, each subtask right under its parent. A subtask whose parent is not in the

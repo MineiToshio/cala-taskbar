@@ -40,6 +40,18 @@ expect("adds days across a year", TaskDay(year: 2026, month: 12, day: 31).adding
        == TaskDay(year: 2027, month: 1, day: 1))
 expect("orders days", TaskDay(year: 2026, month: 1, day: 31) < TaskDay(year: 2026, month: 2, day: 1))
 
+for identifier in [Calendar.Identifier.buddhist, .japanese, .persian] {
+    for gregorian in [lima, tokyo] {
+        var local = Calendar(identifier: identifier)
+        local.timeZone = gregorian.timeZone
+        local.firstWeekday = 3
+        let calendar = TaskDay.localCalendar(basedOn: local)
+        let date = today.date(in: gregorian)!
+        expect("local date round trips with \(identifier)", TaskDay(date: date, calendar: calendar) == today
+               && today.date(in: calendar) == date && calendar.firstWeekday == local.firstWeekday)
+    }
+}
+
 expect("overdue", TasksLogic.bucket(TaskDay(year: 2026, month: 11, day: 27), today: today, calendar: lima) == .overdue)
 expect("today", TasksLogic.bucket(today, today: today, calendar: lima) == .today)
 expect("tomorrow", TasksLogic.bucket(TaskDay(year: 2026, month: 11, day: 29), today: today, calendar: lima) == .tomorrow)
@@ -88,7 +100,7 @@ let counted = [
     task("5", status: "completed", due: "2026-11-20T00:00:00.000Z"),
     task("6", due: "2026-11-01T00:00:00.000Z", deleted: true),
 ]
-expect("tray counts overdue and today, pending only", TasksLogic.attentionCount(counted, today: today, calendar: lima) == 2)
+expect("tray counts overdue and today, pending only", TasksLogic.attentionCount(counted, today: today) == 2)
 
 let done = TasksLogic.recentlyCompleted([
     task("old", status: "completed", completed: "2026-11-20T10:00:00.000Z"),

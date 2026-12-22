@@ -416,7 +416,7 @@ private struct TaskDueChip: View {
     @Environment(\.themeAccent) private var accent
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         let bucket = TasksLogic.bucket(task.dueDay, today: today, calendar: calendar)
         if let label = TasksText.dueLabel(task.dueDay, today: today, calendar: calendar, spanish: tx("en", "es") == "es") {
@@ -473,7 +473,7 @@ private struct TaskDateButton: View {
     @State private var open = false
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         let label = TasksText.dueLabel(day, today: today, calendar: calendar, spanish: tx("en", "es") == "es")
         TaskPill(icon: "calendar", title: label ?? tx("Date", "Fecha"), active: day != nil) { open.toggle() }
@@ -499,7 +499,7 @@ private struct TaskDatePicker: View {
     let pick: (TaskDay?) -> Void
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         let tomorrow = today.adding(days: 1, calendar: calendar) ?? today
         VStack(alignment: .leading, spacing: 10) {
@@ -531,13 +531,13 @@ private struct TaskMonthCalendar: View {
         self.selected = selected
         self.today = today
         self.pick = pick
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let base = (selected ?? today).date(in: calendar) ?? Date()
         _month = State(initialValue: calendar.date(from: calendar.dateComponents([.year, .month], from: base)) ?? base)
     }
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
         VStack(spacing: 6) {
             HStack {
@@ -580,7 +580,7 @@ private struct TaskMonthCalendar: View {
 
     private func arrow(_ icon: String, _ label: String, _ step: Int) -> some View {
         Button {
-            month = Calendar.current.date(byAdding: .month, value: step, to: month) ?? month
+            month = TaskDay.localCalendar().date(byAdding: .month, value: step, to: month) ?? month
         } label: {
             Image(systemName: icon).font(.system(size: 11, weight: .semibold))
                 .frame(width: 24, height: 24).contentShape(Rectangle())
@@ -599,16 +599,16 @@ private struct TaskMonthCalendar: View {
 
     /// Short weekday letters starting on the user's first weekday.
     private var weekdaySymbols: [String] {
-        var calendar = Calendar.current
+        var calendar = TaskDay.localCalendar()
         calendar.locale = Locale(identifier: tx("en", "es"))
         let symbols = calendar.veryShortStandaloneWeekdaySymbols
-        let first = Calendar.current.firstWeekday - 1
+        let first = TaskDay.localCalendar().firstWeekday - 1
         return Array(symbols[first...] + symbols[..<first])
     }
 
     /// The month's days, padded with nils so the first day sits under its weekday.
     private var cells: [TaskDay?] {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         guard let range = calendar.range(of: .day, in: .month, for: month) else { return [] }
         let weekday = calendar.component(.weekday, from: month)
         let lead = (weekday - calendar.firstWeekday + 7) % 7
@@ -618,7 +618,7 @@ private struct TaskMonthCalendar: View {
     }
 
     private func accessibleDate(_ day: TaskDay) -> String {
-        guard let date = day.date(in: .current) else { return String(day.day) }
+        guard let date = day.date(in: TaskDay.localCalendar()) else { return String(day.day) }
         let f = DateFormatter()
         f.locale = Locale(identifier: tx("en", "es"))
         f.dateStyle = .full
@@ -917,7 +917,7 @@ private struct TaskRow: View {
     /// The right-click menu of a pending task.
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         if canHaveSubtasks {
             menu.addItem(BlockItem(tx("Add Subtask", "Añadir subtarea")) {

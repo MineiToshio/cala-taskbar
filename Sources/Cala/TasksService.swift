@@ -78,9 +78,9 @@ final class TasksService: ObservableObject {
 
     /// Tasks due today or earlier across the shown lists.
     var attentionCount: Int {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
-        return shownListIDs.reduce(0) { $0 + TasksLogic.attentionCount(pending[$1] ?? [], today: today, calendar: calendar) }
+        return shownListIDs.reduce(0) { $0 + TasksLogic.attentionCount(pending[$1] ?? [], today: today) }
     }
 
     // MARK: Lifecycle (TrayModule)
