@@ -211,10 +211,21 @@ enum ServersLogic {
 
     /// A short command for the row: the script or subcommand without paths and flags (`next dev`, `vite`).
     static func shortCommand(name: String, arguments: [String]) -> String {
-        var args = arguments
-        guard !args.isEmpty else { return name }
+        guard let executable = arguments.first else { return name }
         // A rewritten title (`next-server (v15.1.0)`) arrives as one argument with spaces.
-        if args.count == 1, args[0].contains(" ") { return String(args[0].prefix(48)) }
+        if arguments.count == 1, executable.contains(" ") { return String(executable.prefix(48)) }
+        var args = [executable]
+        var rest = arguments.dropFirst().makeIterator()
+        let privateOptions = ["pass", "token", "secret", "key", "auth", "credential"]
+        while let arg = rest.next() {
+            if arg.hasPrefix("-"),
+               let option = arg.split(separator: "=", maxSplits: 1).first?.lowercased(),
+               privateOptions.contains(where: option.contains) {
+                if !arg.contains("=") { _ = rest.next() }
+            } else {
+                args.append(arg)
+            }
+        }
         let interpreters = ["node", "bun", "deno", "ruby", "php", "java"]
         let first = (args[0] as NSString).lastPathComponent
         if (interpreters.contains(first) || first.hasPrefix("python") || first.hasPrefix("node")), args.count > 1 {

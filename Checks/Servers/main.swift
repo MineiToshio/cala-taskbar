@@ -39,6 +39,12 @@ expect("short postgres keeps the data folder",
        ServersLogic.shortCommand(name: "postgres", arguments: ["/opt/x/bin/postgres", "-D", "/Users/me/.local/share/funko-pg", "-p", "4032"]),
        "postgres funko-pg")
 expect("short python -m", ServersLogic.shortCommand(name: "python3", arguments: ["python3", "-m", "http.server", "8000"]), "http.server")
+expect("short redis command keeps the executable",
+       ServersLogic.shortCommand(name: "redis-server", arguments: ["redis-server", "--requirepass", "PLACEHOLDER"]), "redis-server")
+expect("short node command keeps the script and subcommand",
+       ServersLogic.shortCommand(name: "node", arguments: ["node", "--token", "PLACEHOLDER", "server.js", "dev"]), "server dev")
+expect("short command omits private options with either syntax",
+       ServersLogic.shortCommand(name: "node", arguments: ["node", "server.js", "--api-key", "PLACEHOLDER", "--auth=VALUE", "dev"]), "server dev")
 
 // MARK: Project
 expect("git root wins", ServersLogic.project(of: "/Users/Shared/Proyectos/mono/apps/web", home: home, exists: exists)?.name, "mono")
