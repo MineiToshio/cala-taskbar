@@ -53,6 +53,8 @@ final class TasksService: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var refreshID: UUID?
     private var refreshingListsOnly = false
+    /// An edit overlapped a read: the next panel open syncs again. `lastSync` still says when the last sync was.
+    private var needsSync = false
     /// One token refresh at a time; concurrent callers await it.
     private var tokenTask: Task<String, Error>?
     /// The last revocation. A new sign-in waits for it: Google ends every access of the account it revokes.
@@ -343,7 +345,7 @@ final class TasksService: ObservableObject {
 
     func refresh(force: Bool, listsOnly: Bool = false) {
         guard (running || listsOnly), email != nil, phase == .connected, !disconnecting else { return }
-        if !listsOnly, !force, let lastSync, Date().timeIntervalSince(lastSync) < Self.panelRefreshAfter { return }
+        if !listsOnly, !force, !needsSync, let lastSync, Date().timeIntervalSince(lastSync) < Self.panelRefreshAfter { return }
         guard refreshTask == nil else { return }
         let gen = generation
         let id = UUID()
@@ -386,7 +388,7 @@ final class TasksService: ObservableObject {
                 }
                 guard gen == generation, !Task.isCancelled else { return }
                 // A list that failed to load keeps the warning and is retried on the next panel open.
-                if loaded { lastSync = Date(); syncProblem = nil }
+                if loaded { lastSync = Date(); needsSync = false; syncProblem = nil }
             } catch {
                 guard gen == generation, !Task.isCancelled else { return }
                 report(error, nil)
@@ -400,7 +402,7 @@ final class TasksService: ObservableObject {
         let revision = listRevisions[listID] ?? TaskListRevision()
         if revision.writes > 0 {
             listRevisions[listID]?.reloadNeeded = true
-            lastSync = nil
+            needsSync = true
             return nil
         }
         if let read = pendingReads[listID] { return read.task }
@@ -435,7 +437,7 @@ final class TasksService: ObservableObject {
         listRevisions[listID, default: TaskListRevision()].beginWrite()
         if reload || pendingReads[listID] != nil {
             listRevisions[listID]?.reloadNeeded = true
-            lastSync = nil
+            needsSync = true
         }
     }
 
@@ -557,7 +559,7 @@ final class TasksService: ObservableObject {
                 pending[listID]?.removeAll { $0.id == temp.id }
                 // Google may have added it before the answer was lost: reading the list shows it next to the draft.
                 listRevisions[listID]?.reloadNeeded = true
-                lastSync = nil
+                needsSync = true
                 report(error, tx("Couldn’t add “\(title)”.", "No se pudo añadir «\(title)»."))
             }
         }
