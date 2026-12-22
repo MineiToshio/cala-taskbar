@@ -98,6 +98,8 @@ final class ProjectsService: ObservableObject {
     private var deployments: [String: [ProjectDeployment]] = [:]
     private var sentry: [String: [ProjectSentry]] = [:]
     private var verifiedLogin: String?
+    private var vercelRetryAt: Date?
+    private var vercelAccount: VercelCore.Account?
     private var githubFailures: [ProjectFailure]?
     private var deployAlerts = ProjectsDeployAlertHistory()
     private var deploymentTimes = ProjectsDeploymentTimes()
@@ -144,6 +146,8 @@ final class ProjectsService: ObservableObject {
         pinned = []
         snoozes = [:]
         githubFailures = nil
+        vercelAccount = nil
+        vercelRetryAt = nil
         deployAlerts = ProjectsDeployAlertHistory()
         deploymentTimes = ProjectsDeploymentTimes()
         lastAttempt = .distantPast
@@ -158,9 +162,12 @@ final class ProjectsService: ObservableObject {
         refreshing = true
         lastAttempt = Date()
         let cachedGH = gh
+        let cachedVercelAccount = vercelAccount
+        let readsVercel = (vercelRetryAt ?? .distantPast) <= lastAttempt
         let (events, continuation) = AsyncStream.makeStream(of: ProjectsFetch.Event.self)
         let worker = Task.detached(priority: .utility) {
-            await ProjectsFetch.refresh(cachedGH: cachedGH, publish: { continuation.yield($0) })
+            await ProjectsFetch.refresh(cachedGH: cachedGH, readsVercel: readsVercel, vercelAccount: cachedVercelAccount,
+                                        publish: { continuation.yield($0) })
             continuation.finish()
         }
         refreshTask = Task {
@@ -173,6 +180,9 @@ final class ProjectsService: ObservableObject {
                         applyGitHub(result, path: path)
                     case .tokenState(let provider, let state):
                         publishTokenState(state, for: provider)
+                        continue
+                    case .vercelAccount(let account):
+                        vercelAccount = account
                         continue
                     case .vercel(let result):
                         applyVercel(result)
@@ -374,6 +384,8 @@ final class ProjectsService: ObservableObject {
         publishTokenState(token != nil ? .stored : .missing, for: provider, tokenChanged: true)
         switch provider {
         case .vercel:
+            vercelAccount = nil
+            vercelRetryAt = nil
             deployments.removeAll()
             pendingDeployAlerts.removeAll()
             deployAlerts = ProjectsDeployAlertHistory()
@@ -428,6 +440,16 @@ final class ProjectsService: ObservableObject {
     }
 
     private func applyVercel(_ result: ProjectsFetch.Remote<ProjectDeployment>) {
+        let problems: [ProjectsProblem]
+        switch result.status {
+        case .failed(let problem): problems = [problem]
+        case .partial(let failures): problems = Array(failures.values)
+        default: problems = []
+        }
+        let now = Date()
+        if let deadline = problems.compactMap({ $0.retryDeadline(now: now) }).max() {
+            vercelRetryAt = max(vercelRetryAt ?? deadline, deadline)
+        }
         if let data = result.data {
             ProjectIconStore.shared.update(links: data.iconLinks.values.flatMap { $0 },
                                            completeTeams: Self.iconTeams(data), knownTeams: Self.iconKnownTeams(data))
@@ -553,20 +575,24 @@ enum ProjectsFetch {
     enum Event: Sendable {
         case github(String?, ProjectsGitHubRead)
         case tokenState(ProjectsProvider, ProjectsTokenState)
+        case vercelAccount(VercelCore.Account)
         case vercel(Remote<ProjectDeployment>)
         case sentry(Remote<ProjectSentry>)
     }
 
-    static func refresh(cachedGH: String?, publish: @escaping @Sendable (Event) -> Void) async {
+    static func refresh(cachedGH: String?, readsVercel: Bool, vercelAccount: VercelCore.Account?,
+                        publish: @escaping @Sendable (Event) -> Void) async {
         let path = findGH(cached: cachedGH)
         let read = Task { github(path) }
         await withTaskCancellationHandler {
             await withTaskGroup(of: Event.self) { group in
                 group.addTask { .github(path, await read.value) }
-                group.addTask {
-                    .vercel(await remote(.vercel, tokenRead: { publish(.tokenState(.vercel, $0)) }) {
-                        try await vercel($0, github: read)
-                    })
+                if readsVercel {
+                    group.addTask {
+                        .vercel(await remote(.vercel, tokenRead: { publish(.tokenState(.vercel, $0)) }) {
+                            try await vercel($0, github: read, account: vercelAccount) { publish(.vercelAccount($0)) }
+                        })
+                    }
                 }
                 group.addTask { .sentry(await remote(.sentry, tokenRead: { publish(.tokenState(.sentry, $0)) }, fetch: sentry)) }
                 for await event in group where !Task.isCancelled { publish(event) }
@@ -772,16 +798,36 @@ enum ProjectsFetch {
     private static let vercelHost = ProjectsCore.vercelHost
     private static let vercelTeamsPath = ProjectsCore.vercelTeamsPath
 
-    private static func vercel(_ token: String, github: Task<ProjectsGitHubRead, Never>) async throws -> ProjectsScopes<ProjectDeployment> {
+    private static func vercelRequest(_ path: String, query: [URLQueryItem], token: String) async throws -> Data {
+        try await request(host: vercelHost, path: path, query: query, token: token) { data, response in
+            if response.statusCode == 429 { return ProjectsCore.vercelTokenProblem(response, data: data, now: Date()) }
+            return ProjectsProblem.httpStatus(response.statusCode)
+        }.0
+    }
+
+    private static func vercel(_ token: String, github: Task<ProjectsGitHubRead, Never>, account: VercelCore.Account?,
+                               accountRead: (VercelCore.Account) -> Void) async throws -> ProjectsScopes<ProjectDeployment> {
+        var account = account
+        if account == nil {
+            do {
+                let data = try await vercelRequest("/v2/user", query: [], token: token)
+                account = try VercelCore.account(data)
+                if let account { accountRead(account) }
+            } catch let problem as ProjectsProblem where problem.retryDeadline(now: Date()) != nil {
+                throw problem
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         let personal = ProjectsScope(id: "personal", label: nil)
-        var targets: [ProjectsScope: String] = [personal: personal.id]
+        var targets: [ProjectsScope: String] = [:]
         var until: Int64?
         var seen = Set<Int64>()
         repeat {
             var query = [URLQueryItem(name: "limit", value: "100")]
             if let until { query.append(URLQueryItem(name: "until", value: String(until))) }
-            let (data, _) = try await request(host: vercelHost, path: vercelTeamsPath, query: query, token: token)
+            let data = try await vercelRequest(vercelTeamsPath, query: query, token: token)
             let page = try ProjectsCore.vercelTeams(data)
             for team in page.teams {
                 targets[ProjectsScope(id: team.id, label: team.slug ?? team.id)] = team.id
@@ -789,6 +835,10 @@ enum ProjectsFetch {
             until = page.pagination?.next
         } while until.map({ seen.insert($0).inserted }) == true
 
+        let teamIDs = Set(targets.values)
+        if ProjectsCore.includesPersonalVercelScope(defaultTeamID: account?.defaultTeamId, teamIDs: teamIDs) {
+            targets[personal] = personal.id
+        }
         return await withTaskGroup(of: (ProjectsScope, ProjectsVercelScopeRead).self) { group in
             for (scope, id) in targets {
                 group.addTask {
@@ -798,7 +848,7 @@ enum ProjectsFetch {
                 }
             }
             var result = ProjectsScopes<ProjectDeployment>(outcomes: [:])
-            result.iconTeams = Set(targets.values.filter { $0 != personal.id })
+            result.iconTeams = teamIDs
             for await (scope, read) in group {
                 result.outcomes[scope] = read.outcome
                 result.completeProjects[scope.id] = read.completeProjects
@@ -830,7 +880,7 @@ enum ProjectsFetch {
             if let attempt = ProjectsCore.productionAttempt(items), attempt.state == .failed, attempt.finishedAt == nil,
                attempt.createdAt >= now.addingTimeInterval(-ProjectsCore.deploymentTimingWindow), let id = attempt.deploymentID {
                 do {
-                    let (data, _) = try await request(host: vercelHost, path: "/v13/deployments/\(id)", query: scope, token: token)
+                    let data = try await vercelRequest("/v13/deployments/\(id)", query: scope, token: token)
                     if let finished = try ProjectsCore.VercelDeploymentTiming.finish(data), finished >= attempt.createdAt {
                         var timed = attempt
                         timed.finishedAt = finished
@@ -839,6 +889,10 @@ enum ProjectsFetch {
                 } catch {
                     let problem = ProjectsProblem(error)
                     if problem.isTokenRejection { result.problem = problem }
+                    if problem.retryDeadline(now: now) != nil {
+                        result.problem = problem
+                        return result
+                    }
                     // The list already confirms the failure. Core marks uncertain timing if no cached completion exists.
                 }
             }
@@ -856,7 +910,9 @@ enum ProjectsFetch {
                 }
             }
             result.items += previews.items
-            result.problem = result.problem ?? previews.problem
+            if result.problem == nil || previews.problem?.retryDeadline(now: now) != nil {
+                result.problem = previews.problem
+            }
             return result
         }) { project, production in
             let query = scope + [URLQueryItem(name: "projectId", value: project)]
@@ -884,7 +940,7 @@ enum ProjectsFetch {
         repeat {
             var query = scope + [URLQueryItem(name: "limit", value: "100")]
             if let until { query.append(URLQueryItem(name: "until", value: String(until))) }
-            let (data, _) = try await request(host: vercelHost, path: "/v9/projects", query: query, token: token)
+            let data = try await vercelRequest("/v9/projects", query: query, token: token)
             let page = try ProjectsCore.vercelProjects(data)
             for project in page.projects { projects[project.id] = project }
             until = page.pagination?.next
@@ -894,7 +950,7 @@ enum ProjectsFetch {
 
     private static func vercelDeployments(limit: Int, scope: [URLQueryItem], scopeID: String?, token: String)
         async throws -> [ProjectDeployment] {
-        let (data, _) = try await request(host: vercelHost, path: "/v7/deployments",
+        let data = try await vercelRequest("/v7/deployments",
                                          query: scope + [URLQueryItem(name: "limit", value: String(limit))], token: token)
         let now = Date()
         return try ProjectsCore.vercel(data, scope: scopeID ?? "personal").map { observation in

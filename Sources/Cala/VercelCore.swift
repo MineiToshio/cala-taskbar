@@ -39,6 +39,13 @@ enum VercelCore {
         let defaultTeamId: String?
     }
 
+    static func account(_ data: Data) throws -> Account {
+        struct Response: Decodable { let user: Account }
+        let decoder = JSONDecoder()
+        if let wrapped = try? decoder.decode(Response.self, from: data) { return wrapped.user }
+        return try decoder.decode(Account.self, from: data)
+    }
+
     struct Team: Decodable, Identifiable, Sendable {
         struct Billing: Decodable, Sendable { let plan: String? }
 

@@ -218,7 +218,6 @@ final class VercelTabStore: ObservableObject {
 }
 
 extension ProjectsFetch {
-    private struct VercelUserResponse: Decodable { let user: VercelCore.Account }
 
     static func vercelBilling(teamID: String, now: Date) async throws -> VercelBilling.Summary {
         let (data, _) = try await request(host: "api.vercel.com", path: "/v1/billing/charges",
@@ -240,14 +239,8 @@ extension ProjectsFetch {
     static func vercelDirectory(previous: VercelCore.Directory?) async throws
         -> (VercelCore.Directory, ProjectsProblem?) {
         let token = try vercelTabToken()
-        let decoder = JSONDecoder()
         let accountData = try await vercelTabRequest("/v2/user", token: token)
-        let account: VercelCore.Account
-        if let wrapped = try? decoder.decode(VercelUserResponse.self, from: accountData) {
-            account = wrapped.user
-        } else {
-            account = try decoder.decode(VercelCore.Account.self, from: accountData)
-        }
+        let account = try VercelCore.account(accountData)
         let teams: [VercelCore.Team] = try await vercelPages("/v2/teams", cursorKey: "until", token: token)
         var teamIDs = Set<String>()
         var scopes: [VercelCore.Team] = teams.filter { teamIDs.insert($0.id).inserted }
@@ -267,7 +260,7 @@ extension ProjectsFetch {
             if let team {
                 do {
                     let data = try await vercelTabRequest("/v2/teams/\(team.id)", token: token)
-                    info = try decoder.decode(VercelCore.Team.self, from: data)
+                    info = try JSONDecoder().decode(VercelCore.Team.self, from: data)
                 } catch {
                     issue = try vercelScopeProblem(error)
                 }

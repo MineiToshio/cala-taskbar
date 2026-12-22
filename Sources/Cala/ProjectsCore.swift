@@ -345,6 +345,11 @@ enum ProjectsProblem: Error, Equatable, Sendable {
         }
     }
 
+    func retryDeadline(now: Date) -> Date? {
+        guard case let .rateLimited(date) = self else { return nil }
+        return date ?? now.addingTimeInterval(120)
+    }
+
     var isTokenRejection: Bool {
         switch self {
         case .invalidToken, .expiredToken, .accessDenied, .vercelProjectToken, .sentryOrganizationToken, .sentryPermission: true
@@ -1023,6 +1028,11 @@ enum ProjectsCore {
         try JSONDecoder().decode(VercelTeams.self, from: data)
     }
 
+    static func includesPersonalVercelScope(defaultTeamID: String?, teamIDs: Set<String>) -> Bool {
+        guard let defaultTeamID else { return true }
+        return !teamIDs.contains(defaultTeamID)
+    }
+
     private struct VercelUser: Decodable {
         struct User: Decodable { let username: String }
         let user: User
@@ -1262,9 +1272,12 @@ enum ProjectsCore {
                 result.items += items
             } catch {
                 let problem = ProjectsProblem(error)
-                if result.problem == nil || problem.isTokenRejection { result.problem = problem }
+                if result.problem == nil || problem.isTokenRejection || problem.retryDeadline(now: Date()) != nil {
+                    result.problem = problem
+                }
                 failures += 1
-                if problem == .timeout || problem.invalidatesScope || failures >= 2 || Task.isCancelled { break }
+                if problem == .timeout || problem.invalidatesScope || problem.retryDeadline(now: Date()) != nil
+                    || failures >= 2 || Task.isCancelled { break }
             }
         }
         return result
@@ -1288,11 +1301,13 @@ enum ProjectsCore {
                         do {
                             let production = try await fetch(project, true)
                             var result = await supplement(project, latestDeploymentObservations(recentByProject[project, default: []] + production))
-                            if recentByProject[project] == nil {
+                            if recentByProject[project] == nil, result.problem?.retryDeadline(now: Date()) == nil {
                                 do { result.items.insert(contentsOf: try await fetch(project, false), at: 0) }
                                 catch {
                                     let problem = ProjectsProblem(error)
-                                    if result.problem == nil || problem.isTokenRejection { result.problem = problem }
+                                    if result.problem == nil || problem.isTokenRejection || problem.retryDeadline(now: Date()) != nil {
+                                        result.problem = problem
+                                    }
                                 }
                             }
                             return (project, production + result.items, result.problem, true)
@@ -1307,6 +1322,14 @@ enum ProjectsCore {
                     if productionRead { complete.insert(project) }
                     else if problem?.invalidatesScope == true { inaccessible.insert(project) }
                 }
+            }
+            let now = Date()
+            let latest = chunk.compactMap { id in failures[id]?.retryDeadline(now: now) }.max()
+            if let latest {
+                for project in projects.dropFirst(start + chunk.count) {
+                    failures[project] = .rateLimited(latest)
+                }
+                break
             }
         }
         let all = latestDeploymentObservations(recent.filter { !inaccessible.contains($0.projectID) } + results)

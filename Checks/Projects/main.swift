@@ -497,6 +497,25 @@ expect("A deleted or forbidden Vercel project leaves authorized project results 
        && authorizedDeployments?.compactMap(\.deploymentID) == ["dpl_refresh"]
        && authorizedDeployments?.first?.state == .failed)
 
+let throttledProjects = Set((0..<10).map { String(format: "prj_%02d", $0) })
+let retryAt = Date().addingTimeInterval(600)
+let throttled = await ProjectsCore.vercelProjectDeployments(recent: [], directory: throttledProjects) { id, _ in
+    if id >= "prj_08" { return [] }
+    throw ProjectsProblem.rateLimited(retryAt)
+}
+if case .partial(_, let failures) = throttled.outcome {
+    expect("Vercel: a throttled batch leaves later projects incomplete",
+           throttled.completeProjects.isEmpty && Set(failures.keys) == throttledProjects
+           && failures.values.allSatisfy { $0 == .rateLimited(retryAt) })
+} else {
+    expect("Vercel: a throttled scope reports partial data", false)
+}
+let defaultTeam = try VercelCore.account(Data(#"{"user":{"id":"fixture","defaultTeamId":"team_a"}}"#.utf8)).defaultTeamId
+expect("Vercel: only a listed default team replaces the unscoped read",
+       !ProjectsCore.includesPersonalVercelScope(defaultTeamID: defaultTeam, teamIDs: ["team_a"])
+       && ProjectsCore.includesPersonalVercelScope(defaultTeamID: defaultTeam, teamIDs: ["team_b"])
+       && ProjectsCore.includesPersonalVercelScope(defaultTeamID: nil, teamIDs: ["team_a"]))
+
 let allowed = ProjectsScope(id: "team_other", label: "other")
 let workingCala = recentDeployments[0]
 let failedCala = observations[0]
