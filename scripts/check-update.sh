@@ -145,6 +145,38 @@ for mode in ("copy", "verify", "swap", "unrelated", "success", "fresh"):
     assert plist["CFBundleShortVersionString"] == ("2.0.0" if installed else "1.0.0"), mode
 print("PASS installer stages and verifies bundles before replacement, with rollback on failure")
 
+notarize = Path("scripts/notarize.sh").read_text().split("\nauth=()\n", 1)[1]
+notary_fixture = r'''
+set -euo pipefail
+file=$1
+xcrun() {
+  print -r -- "$1 $2" >> "$NOTARY_CALLS"
+  if [[ "$1 $2" == "notarytool submit" ]]; then
+    print -r -- "{\"status\":\"$NOTARY_RESULT\",\"id\":\"fixture-id\"}"
+  fi
+}
+auth=()
+'''
+notary_file = fixture / "fixture.dmg"
+notary_file.touch()
+notary_calls = fixture / "notary-calls"
+notary_env = {key: value for key, value in env.items()
+              if not key.startswith(("CALA_NOTARY_", "CALA_APPLE_", "CALA_TEAM_", "CALA_APP_PASSWORD"))}
+for verdict, code, calls in [("Accepted", 0, ["notarytool submit", "stapler staple", "stapler validate"]),
+                             ("Invalid", 1, ["notarytool submit"]), ("legacy", 2, [])]:
+    notary_calls.write_text("")
+    credentials = ({"CALA_APPLE_ID": "fixture", "CALA_TEAM_ID": "fixture", "CALA_APP_PASSWORD": "fixture"}
+                   if verdict == "legacy" else {"CALA_NOTARY_PROFILE": "fixture"})
+    result = subprocess.run(["/bin/zsh", "-f", "-c", notary_fixture + notarize, "notarize", str(notary_file)],
+                            env={**notary_env, **credentials, "NOTARY_RESULT": verdict, "NOTARY_CALLS": str(notary_calls)},
+                            capture_output=True, text=True)
+    assert result.returncode == code and notary_calls.read_text().splitlines() == calls, (verdict, result.stderr)
+    if verdict == "Invalid":
+        assert "fixture-id" in result.stderr
+    if verdict == "legacy":
+        assert "notarytool store-credentials" in result.stderr
+print("PASS notarization staples accepted submissions and requires supported credentials")
+
 # Resume with a saved feed, using only the publishing block and local command stubs.
 draft = fixture / "draft"
 draft.mkdir()

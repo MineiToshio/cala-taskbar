@@ -175,7 +175,6 @@ CALA_SKIP_NOTARIZE=1 ./scripts/release.sh
 | `CALA_SENTRY_DSN` | Destino de *Reportar un problema* | vacío (reportes apagados) |
 | `CALA_NOTARY_PROFILE` | Perfil de `notarytool store-credentials` | — |
 | `CALA_NOTARY_KEY`, `CALA_NOTARY_KEY_ID`, `CALA_NOTARY_ISSUER` | API key de App Store Connect, para CI | — |
-| `CALA_APPLE_ID`, `CALA_TEAM_ID`, `CALA_APP_PASSWORD` | Apple ID + contraseña de app | — |
 | `CALA_SKIP_NOTARIZE` | `1` = firma sin notarizar | — |
 | `CALA_CHECKS_SERIAL` | `1` = `release.sh` ejecuta los checks uno a uno | en paralelo |
 | `CALA_MODULE_CACHE` | Caché de módulos de Swift para los checks | `~/Library/Caches/cala/modules` |
