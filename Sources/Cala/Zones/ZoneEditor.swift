@@ -356,6 +356,7 @@ final class ZoneEditorSession {
     /// Editor-session undo: each entry is the draft before one change.
     private var undoStack: [ZonesState] = []
     private var redoStack: [ZonesState] = []
+    private var renaming = false
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
@@ -371,7 +372,14 @@ final class ZoneEditorSession {
     var layout: ZoneLayout? { layoutIndex.map { draft.layouts[$0] } }
     var layoutName: String {
         get { layout?.name ?? "" }
-        set { if let layoutIndex { draft.layouts[layoutIndex].rename(to: newValue) } }
+        set {
+            guard let layoutIndex, draft.layouts[layoutIndex].name != newValue else { return }
+            if !renaming {
+                record()
+                renaming = true
+            }
+            draft.layouts[layoutIndex].rename(to: newValue)
+        }
     }
     var hasChanges: Bool { draft != original }
     var monitorName: String { monitors.first { $0.key == displayKey }?.name ?? "" }
@@ -410,6 +418,7 @@ final class ZoneEditorSession {
 
     /// Shows a layout without changing which one the monitor uses.
     private func show(_ id: UUID?) {
+        endLayoutRename()
         layoutID = id
         selectedZone = nil
         extraSelection = []
@@ -433,6 +442,7 @@ final class ZoneEditorSession {
 
     /// Call before every change to the draft.
     private func record() {
+        endLayoutRename()
         undoStack.append(draft)
         if undoStack.count > 200 { undoStack.removeFirst() }
         redoStack.removeAll()
@@ -447,6 +457,7 @@ final class ZoneEditorSession {
     func redo() { step(from: &redoStack, to: &undoStack) }
 
     private func step(from source: inout [ZonesState], to target: inout [ZonesState]) {
+        endLayoutRename()
         guard let state = source.popLast() else { NSSound.beep(); return }
         target.append(draft)
         draft = state
@@ -530,11 +541,14 @@ final class ZoneEditorSession {
     }
 
     func confirmLayoutName() {
+        endLayoutRename()
         if let layoutIndex {
             let entered = draft.layouts[layoutIndex].name
             draft.layouts[layoutIndex].rename(to: entered)
         }
     }
+
+    func endLayoutRename() { renaming = false }
 
     func restoreOriginal(_ id: UUID) {
         guard let index = draft.layouts.firstIndex(where: { $0.id == id }) else { return }
