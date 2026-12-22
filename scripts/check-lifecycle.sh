@@ -124,4 +124,40 @@ with tempfile.TemporaryDirectory(prefix="cala-uninstall-web-") as tmp:
         subprocess.run(command, env=env, check=True, timeout=10)
         assert not any(path.exists() for path in web_data) and (other / "fixture").exists(), route
 print("PASS uninstall removes Cala web session data")
+
+# Stub only a failed move; successful moves use two local bundles and an occupied Trash.
+move_start = uninstall.index("\nfor app in ")
+if uninstall[:move_start].endswith("\nfailed=0"):
+    move_start -= len("\nfailed=0")
+trash_block = uninstall[move_start:].replace("/Applications/Cala.app ", '"$SHARED/Cala.app" ', 1)
+with tempfile.TemporaryDirectory(prefix="cala-uninstall-trash-") as tmp:
+    root = Path(tmp).resolve()
+    for fail in (False, True):
+        home = root / str(fail)
+        shared = home / "Shared"
+        local_app = home / "Applications" / "Cala.app"
+        shared_app = shared / "Cala.app"
+        trash = home / ".Trash"
+        assert all(path != root and path.is_relative_to(root) for path in [home, shared_app, local_app, trash])
+        for app, data in [(local_app, "local"), (shared_app, "shared"), (trash / "Cala.app", "prior")]:
+            app.mkdir(parents=True)
+            (app / "fixture").write_text(data)
+        stub = r'''
+mv() {
+    if [[ "$TEST_FAIL" == "True" && "$1" == "$SHARED/Cala.app" ]]; then
+        print -u2 -r -- "mv: $1: Permission denied"
+        return 1
+    fi
+    /bin/mv "$@"
+}
+'''
+        result = subprocess.run(["/bin/zsh", "-f", "-c", stub + trash_block], capture_output=True, text=True,
+                                env={**os.environ, "HOME": str(home), "SHARED": str(shared),
+                                     "ID": "local.cala", "TEST_FAIL": str(fail)})
+        assert result.returncode == int(fail) and ("Cala desinstalada" in result.stdout) != fail, result
+        assert not local_app.exists() and shared_app.exists() == fail
+        assert {p.read_text() for p in trash.glob("*/fixture")} == ({"prior", "local"} if fail else {"prior", "local", "shared"})
+        if fail:
+            assert str(shared_app) in result.stderr
+print("PASS standalone uninstall handles Trash name collisions and reports failed moves")
 PY

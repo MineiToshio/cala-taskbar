@@ -76,8 +76,25 @@ done
 defaults delete "$ID" 2>/dev/null
 rm -rf "$HOME/Library/Caches/$ID" "$HOME/Library/HTTPStorages/$ID" "$HOME/Library/HTTPStorages/$ID.binarycookies" \
        "$HOME/Library/WebKit/$ID" "$HOME/Library/Saved Application State/$ID.savedState"
+failed=0
 for app in /Applications/Cala.app "$HOME/Applications/Cala.app"; do
-  [[ -d "$app" ]] && mv "$app" "$HOME/.Trash/" && echo "Movida a la Papelera: $app"
+  [[ -d "$app" ]] || continue
+  dest="$HOME/.Trash/Cala.app"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    stamp=$(date +%Y%m%d-%H%M%S)
+    dest="$HOME/.Trash/Cala $stamp.app"
+    n=1
+    while [[ -e "$dest" || -L "$dest" ]]; do
+      dest="$HOME/.Trash/Cala $stamp-$n.app"
+      (( n += 1 ))
+    done
+  fi
+  if mv "$app" "$dest"; then
+    echo "Movida a la Papelera: $app"
+  else
+    failed=1
+  fi
 done
+(( failed == 0 )) || exit 1
 echo "Cala desinstalada. Para quitar también sus permisos:"
 echo "  tccutil reset All $ID"
