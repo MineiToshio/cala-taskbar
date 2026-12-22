@@ -655,6 +655,7 @@ final class MailService: ObservableObject {
         }
         let signal = MailQueueSignal()
         var inFlight: UUID?
+        var delayedMoveChecks: [Int: Operation] = [:]
         /// What interrupted the connection's wait since it last looked (see wake): "operation", "refresh".
         var wakeCauses: Set<String> = []
         /// Signed in and synced: actions sent now reach the server promptly.
@@ -2401,9 +2402,12 @@ final class MailService: ObservableObject {
         guard case let .verifyMany(messages, toTrash, copied, recheck, refused) = pending.operation, let effect = pending.effect else { return }
         if recheck {
             MailTiming.line("move-verified op=\(pending.timing.id) acct=\(logName(id)) moved=partial recheck=later")
+            run.delayedMoveChecks[effect] = pending.operation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: Self.recheckDelay)
-                guard let self, self.runs[id] === run, self.overlays[id]?.entries.contains(where: { $0.id == effect }) == true else { return }
+                guard let self, self.runs[id] === run,
+                      run.delayedMoveChecks.removeValue(forKey: effect) != nil,
+                      self.overlays[id]?.entries.contains(where: { $0.id == effect }) == true else { return }
                 var timing = MailTiming.Op(id: MailTiming.nextID(), kind: "verify-move-many", tapped: pending.timing.tapped)
                 timing.enqueued = MailTiming.now()
                 let again = PendingOperation(id: UUID(), operation: .verifyMany(messages, toTrash: toTrash, copied: copied, recheck: false,
@@ -2447,9 +2451,12 @@ final class MailService: ObservableObject {
         if recheck, let effect = pending.effect {
             // Timed out, so the server may still complete the move: keep the row hidden and look once more later.
             MailTiming.line("move-verified op=\(pending.timing.id) acct=\(logName(id)) moved=false recheck=later")
+            run.delayedMoveChecks[effect] = pending.operation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: Self.recheckDelay)
-                guard let self, self.runs[id] === run, self.overlays[id]?.entries.contains(where: { $0.id == effect }) == true else { return }
+                guard let self, self.runs[id] === run,
+                      run.delayedMoveChecks.removeValue(forKey: effect) != nil,
+                      self.overlays[id]?.entries.contains(where: { $0.id == effect }) == true else { return }
                 var timing = MailTiming.Op(id: MailTiming.nextID(), kind: "verify-move", tapped: pending.timing.tapped)
                 timing.enqueued = MailTiming.now()
                 let again = PendingOperation(id: UUID(),
@@ -2504,6 +2511,12 @@ final class MailService: ObservableObject {
             }
             pending.contentResult?.resume(throwing: error)
             return true
+        }
+        if !afterDisconnect {
+            for (effect, operation) in run.delayedMoveChecks.sorted(by: { $0.key < $1.key }) {
+                if overlays[id]?.remove(effect) != nil { unknown.append(operation) }
+            }
+            run.delayedMoveChecks.removeAll()
         }
         guard announce else { return }
         for operation in unknown { notify(id, operation.unconfirmed, kind: "unconfirmed") }

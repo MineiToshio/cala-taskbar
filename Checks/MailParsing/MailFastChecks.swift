@@ -1939,3 +1939,32 @@ func checkMailServicePartialMarkAll() async throws {
     expect("MailService partial mark-all refreshes badge and older flags without a manual refresh",
            settled && world.serverUnread == 1 && h.row(301)?.unread == true)
 }
+
+@MainActor
+func checkMailServiceInterruptedMoveRecheck() async throws {
+    let oldDelay = MailService.recheckDelay
+    MailService.recheckDelay = .seconds(2)
+    defer { MailService.recheckDelay = oldDelay }
+    for bulk in [false, true] {
+        let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 2), let row = h.row(2) else { expect("MailService move recheck fixture synced", false); return }
+        world.on("UID MOVE", .timeOut)
+        if bulk { h.service.trash(h.service.messages) } else { h.service.trash(row) }
+        let verify = bulk ? "UID FETCH 1:2 (UID FLAGS)" : "UID FETCH 2 (UID)"
+        guard await h.settle(5, { world.count(verify) == 1 }) else {
+            expect("MailService first move verification settled", false)
+            return
+        }
+        world.on("NOOP", .reply("* BYE [AUTHENTICATIONFAILED] login failed"))
+        h.service.refresh()
+        let failed = await waitFor { if case .authFailed = h.service.status[MailHarness.account] { return true }; return false }
+        h.service.refresh()
+        let settled = await h.settle { world.connectionCount == 3 }
+        let label = bulk ? "bulk" : "single"
+        expect("MailService restores an unconfirmed \(label) move when sign-in interrupts its recheck",
+               failed && settled && h.service.messages.count == 2 && h.service.unreadCount == 2
+                   && h.service.notices.count == 1 && world.count("UID MOVE") == 1 && world.count(verify) == 1)
+    }
+}
