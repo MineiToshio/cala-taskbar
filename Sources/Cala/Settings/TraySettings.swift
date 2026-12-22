@@ -315,6 +315,8 @@ struct CPUSettingsPane: View {
 struct DiskFolderSettings: View {
     @ObservedObject var store: ConfigStore
     @State private var folders = ""
+    /// The Settings window keeps this view while closed: an unsaved draft is still there when it reopens.
+    @State private var loaded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -329,7 +331,11 @@ struct DiskFolderSettings: View {
                     .disabled(folders == store.config.diskFolders.joined(separator: ", "))
             }
         }
-        .onAppear { folders = store.config.diskFolders.joined(separator: ", ") }
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            folders = store.config.diskFolders.joined(separator: ", ")
+        }
     }
 
     private func applyFolders() {

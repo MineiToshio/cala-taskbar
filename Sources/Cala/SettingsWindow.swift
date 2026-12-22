@@ -230,6 +230,8 @@ struct SettingsView: View {
     @ObservedObject var navigation: SettingsNavigation
     @FocusState private var focusedDetail: SettingsDetail?
     @State private var returnFocus: (detail: SettingsDetail, sequence: UInt64)?
+    /// The request already shown when the window closed: reopening keeps the scroll position instead of repeating it.
+    @State private var closedRequest: SettingsNavigation.Request?
     private let sidebarWidth: CGFloat = 228
 
     var body: some View {
@@ -245,7 +247,8 @@ struct SettingsView: View {
                     }
                     .id(navigation.selection.page)
                     .onAppear {
-                        if navigation.request.pane.sectionAnchor != nil { scroll(to: navigation.request, using: proxy) }
+                        if navigation.request.pane.sectionAnchor != nil, closedRequest != navigation.request { scroll(to: navigation.request, using: proxy) }
+                        closedRequest = nil
                         if navigation.path.isEmpty { restoreDetailFocus() }
                     }
                     .onChange(of: navigation.request) { _, request in scroll(to: request, using: proxy) }
@@ -263,6 +266,7 @@ struct SettingsView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: SettingsWindowController.minimumSize.width, minHeight: SettingsWindowController.minimumSize.height)
+        .onDisappear { closedRequest = navigation.request }
     }
 
     private func scroll(to request: SettingsNavigation.Request, using proxy: ScrollViewProxy) {
