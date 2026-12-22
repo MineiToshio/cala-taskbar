@@ -768,7 +768,7 @@ private struct TaskComposer: View {
         .onChange(of: service.composerDrafts[location]?.count) { _, _ in restore() }
         .onDisappear {
             appeared = false
-            service.keepComposerDraft(draft, at: location, first: true)
+            if draft.keptOnClose { service.keepComposerDraft(draft, at: location, first: true) }
             draft = TaskComposerDraft()
             showNotes = false
         }

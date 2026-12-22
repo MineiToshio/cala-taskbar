@@ -277,6 +277,12 @@ expect("a newer title replaces the title of an older failed edit, not its detail
        olderEdit.dropping(title: true, notes: false).restored(over: TaskText(title: "C", notes: "x")) == TaskText(title: "C", notes: "y"))
 expect("an older failed edit replaced in both fields leaves nothing to recover",
        TasksLogic.changedFields(base: olderEdit.base, draft: olderEdit.dropping(title: true, notes: true).text).isEmpty)
+expect("closing the panel discards a new task that was never submitted",
+       !TaskComposerDraft(title: "New", notes: "notes", day: today).keptOnClose)
+var failedAdd = TaskComposerDraft(title: "New", recovered: true)
+failedAdd.title = "New, edited"
+expect("closing the panel keeps the text of a failed add, also once edited", failedAdd.keptOnClose)
+expect("a cleared composer is an ordinary one", !TaskComposerDraft().recovered && !TaskComposerDraft(recovered: true).keptOnClose)
 expect("details and day alone count as an active composer draft",
        !TaskComposerDraft(notes: "notes").isEmpty && !TaskComposerDraft(day: today).isEmpty)
 
