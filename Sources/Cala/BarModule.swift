@@ -658,7 +658,12 @@ final class BarController {
         }
 
         tray?.tick()
-        if bars.contains(where: { !$0.hidden }), Date().timeIntervalSince(lastBadge) > 2,
+        // Also while the pointer is near a hidden bar's edge, so the bar slides in with current badges and indicators.
+        let barNeeded = bars.contains {
+            let f = $0.screen.frame
+            return !$0.hidden || (m.x >= f.minX && m.x < f.maxX && m.y >= f.minY && m.y < f.minY + 200)
+        }
+        if barNeeded, Date().timeIntervalSince(lastBadge) > 2,
            !windowsInFlight || !badgesInFlight {
             lastBadge = Date()
             if !windowsInFlight {
