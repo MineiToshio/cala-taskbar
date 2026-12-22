@@ -22,6 +22,7 @@ final class TaskbarModel: ObservableObject {
     @Published var deskHover = false
     @Published var updateHover = false
     private var dockBadges = DockBadgeState()
+    private var badgeApplications: [NSRunningApplication] = []
     @Published var usage: [UsageState] = []
     @Published var trayHover: String?
     @Published private(set) var trayVisible = false
@@ -75,7 +76,7 @@ final class TaskbarModel: ObservableObject {
             guard let self else { return }
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                 var badges = self.dockBadges
-                badges.appLaunched(id: self.key(app), apps: self.runningBadgeApps())
+                badges.appLaunched(id: self.key(app), apps: self.runningBadgeApps(self.runningBarApplications()))
                 self.setDockBadges(badges)
             }
             self.rebuild()
@@ -83,7 +84,7 @@ final class TaskbarModel: ObservableObject {
         nc.publisher(for: NSWorkspace.didTerminateApplicationNotification).receive(on: DispatchQueue.main).sink { [weak self] note in
             guard let self else { return }
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                let apps = self.runningBadgeApps()
+                let apps = self.runningBadgeApps(self.runningBarApplications())
                 var badges = self.dockBadges
                 badges.appTerminated(id: self.key(app), pid: app.processIdentifier, apps: apps)
                 self.setDockBadges(badges)
@@ -201,6 +202,7 @@ final class TaskbarModel: ObservableObject {
         if frontPID != pid { frontPID = pid }
         let me = ProcessInfo.processInfo.processIdentifier
         let running = runningBarApplications()
+        badgeApplications = running
         var byKey: [String: NSRunningApplication] = [:]
         for a in running { byKey[key(a)] = a }
 
@@ -302,8 +304,8 @@ final class TaskbarModel: ObservableObject {
         }
     }
 
-    private func runningBadgeApps() -> [DockBadgeState.App] {
-        var running = runningBarApplications().map {
+    private func runningBadgeApps(_ apps: [NSRunningApplication]) -> [DockBadgeState.App] {
+        var running = apps.filter { !$0.isTerminated }.map {
             DockBadgeState.App(id: key($0), pid: $0.processIdentifier, name: $0.localizedName,
                                path: $0.bundleURL?.standardizedFileURL.path)
         }
@@ -316,7 +318,7 @@ final class TaskbarModel: ObservableObject {
     }
 
     func beginBadgePoll() {
-        dockBadges.beginPoll(apps: runningBadgeApps())
+        dockBadges.beginPoll(apps: runningBadgeApps(badgeApplications))
     }
 
     func updateBadges(_ tiles: [DockBadgeState.Tile]) {
@@ -324,7 +326,7 @@ final class TaskbarModel: ObservableObject {
             DockBadgeState.App(id: $0.key, pid: nil, name: $0.name, path: $0.url?.standardizedFileURL.path)
         }
         var badges = dockBadges
-        badges.finishPoll(tiles: tiles, apps: runningBadgeApps() + pinned)
+        badges.finishPoll(tiles: tiles, apps: runningBadgeApps(badgeApplications) + pinned)
         setDockBadges(badges)
     }
 

@@ -180,6 +180,7 @@ final class BarController {
         guard isRunning, timer == nil else { return }
         LaunchFeedback.shared.model = model
         model.onConsole = true
+        lastBadge = .distantPast
         for bar in bars { bar.presentation.update(shown: !bar.hidden) }
         enableBackgroundCursor()
         lastTick = ProcessInfo.processInfo.systemUptime
@@ -593,6 +594,7 @@ final class BarController {
                     b.lastInside = now
                     if b.hidden {
                         b.hidden = false
+                        lastBadge = .distantPast
                         EdgeIntent.didShow(&b.edge, now: now)
                         layoutBar(b, animated: true)
                     }
@@ -652,7 +654,8 @@ final class BarController {
         }
 
         tray?.tick()
-        if Date().timeIntervalSince(lastBadge) > 2 {
+        if bars.contains(where: { !$0.hidden }), Date().timeIntervalSince(lastBadge) > 2,
+           !windowsInFlight || !badgesInFlight {
             lastBadge = Date()
             if !windowsInFlight {
                 windowsInFlight = true
