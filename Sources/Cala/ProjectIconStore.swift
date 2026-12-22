@@ -64,14 +64,14 @@ final class ProjectIconStore: ObservableObject {
     private var preloaded = false
     /// Links arrived or were cleared before the stored index was read: they are merged over the stored links.
     private var linksTouched = false
-    /// Links were cleared before the stored index was read: the stored links never come back. Never reset, so a
-    /// clear made while stopped also wins over a later start().
+    /// A clear made before preload wins over the stored links, even across a stop and restart.
     private var clearedBeforePreload = false
     /// Goes up whenever links are cleared or the store stops, so an older fetch cannot apply.
     private var generation = 0
     private var tasks: [String: Task<Void, Never>] = [:]
     /// After a transient error (offline, timeout): in memory only, so the next attempt waits instead of looping.
     private var pausedUntil: [String: Date] = [:]
+    private var cacheGeneration = 0
     private var preloadTask: Task<Void, Never>?
     private var session: URLSession?
     private let disk = DispatchQueue(label: "cala.project-icons.disk", qos: .utility)
@@ -115,11 +115,12 @@ final class ProjectIconStore: ObservableObject {
         guard preloadTask == nil else { return }
         let folder = directory
         let disk = disk
+        let cacheGeneration = cacheGeneration
         preloadTask = Task { [weak self] in
             let stored = await withCheckedContinuation { continuation in
                 disk.async { continuation.resume(returning: Self.readStore(folder)) }
             }
-            self?.finishPreload(stored)
+            self?.finishPreload(stored, generation: cacheGeneration)
         }
     }
 
@@ -130,6 +131,15 @@ final class ProjectIconStore: ObservableObject {
         tasks.removeAll()
         session?.invalidateAndCancel()
         session = nil
+        cacheGeneration += 1
+        preloadTask?.cancel()
+        preloadTask = nil
+        setLinks([:])
+        entries.removeAll()
+        icons.removeAll()
+        pausedUntil.removeAll()
+        preloaded = false
+        linksTouched = false
     }
 
     // MARK: Inputs (list reads)
@@ -189,7 +199,9 @@ final class ProjectIconStore: ObservableObject {
         }
     }
 
-    private func finishPreload(_ stored: Index?) {
+    private func finishPreload(_ stored: Index?, generation: Int) {
+        guard generation == cacheGeneration else { return }
+        defer { clearedBeforePreload = false }
         preloadTask = nil
         preloaded = true
         if let stored {
@@ -209,7 +221,7 @@ final class ProjectIconStore: ObservableObject {
                     guard let disk else { return continuation.resume(returning: [:]) }
                     disk.async { continuation.resume(returning: Self.readImages(wanted, in: folder)) }
                 }
-                self?.finishImages(images, wanted: Set(wanted.map(\.0)))
+                self?.finishImages(images, wanted: wanted, generation: generation)
             }
         }
         if linksTouched { persist() }
@@ -217,8 +229,9 @@ final class ProjectIconStore: ObservableObject {
         scheduleFetches()
     }
 
-    private func finishImages(_ images: [String: Data], wanted: Set<String>) {
-        for id in wanted where icons[id] == nil {
+    private func finishImages(_ images: [String: Data], wanted: [(String, String)], generation: Int) {
+        guard generation == cacheGeneration else { return }
+        for (id, file) in wanted where icons[id] == nil && entries[id]?.file == file {
             if let data = images[id], let traits = entries[id]?.traits, let image = NSImage(data: data) {
                 icons[id] = Icon(image: image, traits: traits)
             } else if entries[id]?.file != nil {

@@ -69,6 +69,19 @@ func run() async {
     expect("Store: one PNG and the index are on disk",
            pngs().count == 1 && FileManager.default.fileExists(atPath: folder.appendingPathComponent("index.json").path))
     first.stop()
+    expect("Store: stopping releases loaded links and images", first.linkIDs.isEmpty && first.mark(projectID: "prj_a") == nil)
+    first.start()
+    await waitFor("first restart") { first.mark(projectID: "prj_a") != nil }
+    expect("Store: restarting the same store reuses disk", fetches.count == 1)
+    first.stop()
+
+    let stopped = ProjectIconStore(directory: folder) { _ in fetches.add(); return ok }
+    stopped.start()
+    stopped.stop()
+    await stopped.drainDisk()
+    await Task.yield()
+    expect("Store: stopped preload leaves the cache empty",
+           !stopped.isPreloaded && stopped.linkIDs.isEmpty && stopped.mark(projectID: "prj_a") == nil)
 
     let second = ProjectIconStore(directory: folder) { _ in fetches.add(); return ok }
     second.start()
