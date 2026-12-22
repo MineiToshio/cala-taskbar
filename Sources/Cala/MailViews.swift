@@ -117,7 +117,7 @@ struct MailPane: View {
     @ObservedObject private var service = MailService.shared
     @State private var filter: String?
     /// Rows picked with their avatar, by message id.
-    @State private var selection: Set<String> = []
+    @Binding var selection: Set<String>
 
     private var enabledAccounts: [MailAccount] { service.accounts.filter(\.enabled) }
     private var selectedAccount: MailAccount? {
