@@ -527,7 +527,7 @@ final class MailIMAP {
     private func partialContent(uid: UInt32, structure: MailBodyPart, plan: MailPartPlan,
                                 timeout: Int = 300) async throws -> MailContent? {
         // A multipart's section asks only for its MIME header (its Content-ID); leaves come with their bodies.
-        let headerOnly = Set(plan.sections.filter { structure.part(at: $0)?.isMultipart == true })
+        let headerOnly = Set(structure.multiparts.map(\.section)).intersection(plan.sections)
         let items = plan.sections.map {
             headerOnly.contains($0) ? "BODY.PEEK[\($0).MIME]" : "BODY.PEEK[\($0).MIME] BODY.PEEK[\($0)]"
         }.joined(separator: " ")
@@ -575,7 +575,8 @@ final class MailIMAP {
             guard let uid = fetch.uid, let structure = fetch.bodyStructure else { continue }
             prefetchedAttachments[uid] = MailAttachmentList.from(structure: structure)
             guard let plan = MailPartPlan.plan(structure) else { continue }
-            let largest = structure.leaves.filter { plan.sections.contains($0.section) }.map(\.size).max() ?? 0
+            let planned = Set(plan.sections)
+            let largest = structure.leaves.filter { planned.contains($0.section) }.map(\.size).max() ?? 0
             plans[uid] = (structure, plan)
             sizes[uid] = (plan.bytes, largest)
         }

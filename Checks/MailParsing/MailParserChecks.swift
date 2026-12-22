@@ -155,6 +155,18 @@ func checkMalformedText() {
     }
 }
 
+// MARK: Message structure
+
+func checkStructureLimits() async {
+    let nested = await Task.detached {   // a concurrency thread has a small stack
+        [1_000, 100_000].map { parsedStructure(String(repeating: "(", count: $0) + String(repeating: ")", count: $0)) == nil }
+    }.value
+    expect("A structure nested 1,000 or 100,000 deep does not parse", nested == [true, true])
+    func sized(_ size: String) -> MailBodyPart? { parsedStructure("(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" \(size))") }
+    expect("Part sizes that cannot be real do not parse",
+           sized("9000000000000000000") == nil && sized("-1") == nil && sized("0")?.size == 0 && sized("26214400")?.size == 26_214_400)
+}
+
 // MARK: Entry point
 
 @MainActor
@@ -162,4 +174,5 @@ func runMailParserChecks() async {
     checkSenderAddress()
     checkRepetitiveMail()
     checkMalformedText()
+    await checkStructureLimits()
 }

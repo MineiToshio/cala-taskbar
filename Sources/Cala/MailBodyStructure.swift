@@ -21,6 +21,7 @@ struct MailBodyPart: Equatable {
     var mime: String { type + "/" + subtype }
     var isAttachment: Bool { disposition == "attachment" }
     var leaves: [MailBodyPart] { isMultipart ? children.flatMap(\.leaves) : [self] }
+    var multiparts: [MailBodyPart] { isMultipart ? [self] + children.flatMap(\.multiparts) : [] }
     var depth: Int { 1 + (children.map(\.depth).max() ?? 0) }
 
     /// The node numbered `section` in this tree (this node for its own section).
@@ -43,19 +44,20 @@ enum MailBodyStructure {
     /// Parses the tokens of one BODYSTRUCTURE value, starting at its opening parenthesis. nil when it doesn't parse.
     static func parse(_ tokens: [MailIMAPToken]) -> MailBodyPart? {
         var index = 0
-        guard let node = node(tokens, &index), index == tokens.count, case let .list(items) = node else { return nil }
+        guard let node = node(tokens, &index, depth: 0), index == tokens.count, case let .list(items) = node else { return nil }
         return part(items, section: nil, depth: 0)
     }
 
-    private static func node(_ tokens: [MailIMAPToken], _ index: inout Int) -> Node? {
-        guard index < tokens.count else { return nil }
+    /// Lists nested deeper than any readable structure (`part` stops at 30) don't parse.
+    private static func node(_ tokens: [MailIMAPToken], _ index: inout Int, depth: Int) -> Node? {
+        guard depth < 100, index < tokens.count else { return nil }
         let token = tokens[index]
         index += 1
         switch token {
         case .openList:
             var items: [Node] = []
             while index < tokens.count, tokens[index] != .closeList {
-                guard let child = node(tokens, &index) else { return nil }
+                guard let child = node(tokens, &index, depth: depth + 1) else { return nil }
                 items.append(child)
             }
             guard index < tokens.count else { return nil }
@@ -92,7 +94,7 @@ enum MailBodyStructure {
             return result
         }
         guard items.count >= 7, let type = items[0].string, let subtype = items[1].string,
-              let size = items[6].string.flatMap(Int.init) else { return nil }
+              let size = items[6].string.flatMap(Int.init), (0...(1 << 40)).contains(size) else { return nil }
         var result = MailBodyPart(section: section ?? "1", type: type.lowercased(), subtype: subtype.lowercased())
         result.parameters = parameters(items[2])
         result.contentID = items[3].string
