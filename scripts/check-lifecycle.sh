@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="cala-uninstall-") as tmp:
             else:
                 exited = subprocess.Popen(["/usr/bin/true"])
                 assert exited.wait(timeout=5) == 0
-                command = ["/bin/sh", "-c", helper, "cala-uninstall", str(exited.pid), str(cala), str(legacy)]
+                command = ["/bin/sh", "-c", helper, "cala-uninstall", str(exited.pid), str(cala), str(legacy), "--"]
             subprocess.run(command, env=env, check=True, timeout=10)
             if mode in ("kept", "legacy"):
                 assert list(folder.iterdir()) == [backups], (route, mode)
@@ -98,4 +98,30 @@ with tempfile.TemporaryDirectory(prefix="cala-uninstall-") as tmp:
             if mode != "legacy":
                 assert not legacy.is_symlink(), (route, mode)
 print("PASS both uninstall paths keep worktree copies and remove other support files")
+
+web_cleanup = uninstall.split('\ndefaults delete "$ID" 2>/dev/null\n', 1)[1].split("\nfor app in ", 1)[0]
+with tempfile.TemporaryDirectory(prefix="cala-uninstall-web-") as tmp:
+    root = Path(tmp).resolve()
+    for route in ("shell", "app"):
+        home = root / route
+        library = home / "Library"
+        web_data = [library / "HTTPStorages" / "local.cala",
+                    library / "HTTPStorages" / "local.cala.binarycookies",
+                    library / "WebKit" / "local.cala"]
+        other = library / "WebKit" / "local.other"
+        assert all(path != root and path.is_relative_to(root) for path in [home, other, *web_data])
+        for path in [web_data[0], web_data[2], other]:
+            path.mkdir(parents=True)
+            (path / "fixture").touch()
+        web_data[1].touch()
+        env = {**os.environ, "HOME": str(home), "ID": "local.cala"}
+        if route == "shell":
+            command = ["/bin/zsh", "-f", "-c", web_cleanup]
+        else:
+            exited = subprocess.Popen(["/usr/bin/true"])
+            assert exited.wait(timeout=5) == 0
+            command = ["/bin/sh", "-c", helper, "cala-uninstall", str(exited.pid), "--", *map(str, web_data)]
+        subprocess.run(command, env=env, check=True, timeout=10)
+        assert not any(path.exists() for path in web_data) and (other / "fixture").exists(), route
+print("PASS uninstall removes Cala web session data")
 PY

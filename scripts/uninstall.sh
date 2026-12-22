@@ -4,7 +4,7 @@
 set -uo pipefail
 ID=${CALA_BUNDLE_ID:-local.cala}
 SUPPORT="$HOME/Library/Application Support"
-[[ "$ID" =~ '^[A-Za-z0-9.-]+$' && ${#ID} -le 220 ]] || { print -u2 'Invalid CALA_BUNDLE_ID'; exit 64; }
+[[ "$ID" =~ '^[A-Za-z0-9.-]+$' && "$ID" != "." && "$ID" != ".." && ${#ID} -le 220 ]] || { print -u2 'Invalid CALA_BUNDLE_ID'; exit 64; }
 label="$ID.login-focus"
 if [[ -e "/Library/LaunchDaemons/$label.plist" || -L "/Library/LaunchDaemons/$label.plist" ||
       -e "/Library/PrivilegedHelperTools/$label" || -L "/Library/PrivilegedHelperTools/$label" ]]; then
@@ -74,7 +74,8 @@ for f in "$SUPPORT/Cala" "$SUPPORT/MacTaskbar"; do
   fi
 done
 defaults delete "$ID" 2>/dev/null
-rm -rf "$HOME/Library/Caches/$ID" "$HOME/Library/HTTPStorages/$ID" "$HOME/Library/Saved Application State/$ID.savedState"
+rm -rf "$HOME/Library/Caches/$ID" "$HOME/Library/HTTPStorages/$ID" "$HOME/Library/HTTPStorages/$ID.binarycookies" \
+       "$HOME/Library/WebKit/$ID" "$HOME/Library/Saved Application State/$ID.savedState"
 for app in /Applications/Cala.app "$HOME/Applications/Cala.app"; do
   [[ -d "$app" ]] && mv "$app" "$HOME/.Trash/" && echo "Movida a la Papelera: $app"
 done
