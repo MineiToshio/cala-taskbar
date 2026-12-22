@@ -555,6 +555,11 @@ func runChecks() throws {
     try expect("confirmation requires the shown listing and item", removal.matches("volume:data", shown: listing) &&
                !removal.matches("volume:data", shown: nextListing) && !removal.matches("volume:other", shown: listing))
 
+    let volumeRemoval = DockerConfirmation(key: "volume:shared", listing: listing, volume: shared)
+    try expect("a volume confirmation follows the original row across reloads",
+               volumeRemoval.matches("volume:shared", shown: listing, volume: same) &&
+               !volumeRemoval.matches("volume:shared", shown: listing, volume: replacement))
+
     var loads = DockerUsageLoad()
     let firstLoad = loads.begin()!
     try expect("disk totals load once per opening", loads.accepts(firstLoad) && loads.begin() == nil)
@@ -576,8 +581,17 @@ func runChecks() throws {
 #if DOCKER_CHECK
 func withTestSocket<T>(on endpoint: DockerEndpoint, response: [String], interval: TimeInterval = 0,
                        request: (Int32?) throws -> T) throws -> T {
+    func anonymousPair() throws -> T {
+        var pair = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw DockerSocketError.posix(errno) }
+        let client = pair[0], peer = pair[1]
+        defer { close(client) }
+        DispatchQueue.global().async { sendTestResponse(response, interval: interval, to: peer, readRequest: false) }
+        return try request(client)
+    }
     var address = sockaddr_un()
     let path = Array(endpoint.resolvedPath.utf8)
+    guard path.count < MemoryLayout.size(ofValue: address.sun_path) else { return try anonymousPair() }
     let length = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)! + path.count + 1
     address.sun_family = sa_family_t(AF_UNIX)
     address.sun_len = UInt8(length)
@@ -593,12 +607,7 @@ func withTestSocket<T>(on endpoint: DockerEndpoint, response: [String], interval
         let error = errno
         // Sandboxed checks can use an anonymous pair when they cannot bind a named socket.
         guard error == EPERM || error == EACCES else { throw NSError(domain: "test socket bind", code: Int(error)) }
-        var pair = [Int32](repeating: -1, count: 2)
-        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw DockerSocketError.posix(errno) }
-        let client = pair[0], peer = pair[1]
-        defer { close(client) }
-        DispatchQueue.global().async { sendTestResponse(response, interval: interval, to: peer, readRequest: false) }
-        return try request(client)
+        return try anonymousPair()
     }
     defer { unlink(endpoint.resolvedPath) }
     guard listen(listener, 1) == 0 else { throw NSError(domain: "test socket listen", code: Int(errno)) }
@@ -680,6 +689,21 @@ func runTransportChecks() throws {
     } catch DockerSocketError.posix(EAGAIN) {
         try expect("slow fragments hit the total request deadline", true)
     }
+
+    var closed = [Int32](repeating: -1, count: 2)
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &closed) == 0 else { throw DockerSocketError.posix(errno) }
+    defer { close(closed[0]) }
+    sendTestResponse(fragmented, interval: 0, to: closed[1], readRequest: false)
+    let buffered = try DockerSocket.readResponse(closed[0], io: DockerIO(), deadline: ProcessInfo.processInfo.systemUptime + 2)
+    try expect("a complete response survives peer close before the first read", buffered.body == bytes("abcd"))
+
+    let action = try withTestSocket(on: endpoint, response: fragmented, interval: 0.35) { fd in
+        if let fd {
+            return try DockerSocket.readResponse(fd, io: DockerIO(), deadline: DockerSocket.deadline(method: "POST", timeout: 1), idle: 1)
+        }
+        return try DockerSocket.request(endpoint, "/slow", method: "POST", timeout: 1)
+    }
+    try expect("a progressing action can span several idle intervals", action.body == bytes("abcd"))
 
     try fm.removeItem(atPath: alias)
     try fm.createSymbolicLink(atPath: alias, withDestinationPath: "replacement.sock")

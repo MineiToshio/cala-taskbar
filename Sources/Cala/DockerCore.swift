@@ -666,8 +666,12 @@ struct DockerConfirmation {
     let key: String
     let listing: DockerListing
 
-    func matches(_ key: String, shown: DockerListing?) -> Bool {
-        self.key == key && listing == shown
+    var volume: DockerVolume? = nil
+
+    func matches(_ key: String, shown: DockerListing?, volume: DockerVolume? = nil) -> Bool {
+        guard self.key == key, listing == shown else { return false }
+        if let volume { return self.volume?.matchesInspection(volume) == true }
+        return self.volume == nil
     }
 }
 

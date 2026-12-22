@@ -124,7 +124,9 @@ struct DockerPane: View {
         self.service = fixture
         _collapsed = State(initialValue: collapsed)
         _confirmation = .constant(fixture.listing.flatMap { listing in
-            confirmation.map { DockerConfirmation(key: $0, listing: listing) }
+            confirmation.map { key in
+                DockerConfirmation(key: key, listing: listing, volume: fixture.volumes?.first { "volume:" + $0.id == key })
+            }
         })
     }
     #endif
@@ -616,7 +618,7 @@ struct DockerPane: View {
         let shown = service.listing
         let subtitle = users.map { $0.isEmpty ? tx("Unused", "Sin uso") : tx("Used by \(names)", "En uso por \(names)") }
         return DockerHoverRow {
-            confirmable(key, shown: shown, title: tx("Remove \(volume.id)?", "¿Eliminar \(volume.id)?"),
+            confirmable(key, shown: shown, volume: volume, title: tx("Remove \(volume.id)?", "¿Eliminar \(volume.id)?"),
                         detail: tx("Data will be deleted forever.", "Los datos se borrarán para siempre."), remove: {
                 service.removeVolume(volume, shown: shown)
             }) {
@@ -629,7 +631,7 @@ struct DockerPane: View {
                 } actions: {
                     if users?.isEmpty == true {
                         actionsMenu(tx("Actions for \(volume.id)", "Acciones de \(volume.id)")) {
-                            Button { askToRemove(key, shown: shown) } label: {
+                            Button { askToRemove(key, shown: shown, volume: volume) } label: {
                                 Label(tx("Remove volume…", "Eliminar volumen…"), systemImage: "trash")
                             }
                         }
@@ -764,14 +766,14 @@ struct DockerPane: View {
         .buttonStyle(.plainPointer).flyoutSecondary().help(label).accessibilityLabel(label)
     }
 
-    private func askToRemove(_ key: String, shown: DockerListing?) {
+    private func askToRemove(_ key: String, shown: DockerListing?, volume: DockerVolume? = nil) {
         guard let shown, shown == service.listing, !service.switchingContext else { return }
-        confirmation = DockerConfirmation(key: key, listing: shown)
+        confirmation = DockerConfirmation(key: key, listing: shown, volume: volume)
     }
 
-    private func confirmable<Content: View>(_ key: String, shown: DockerListing?, title: String, detail: String? = nil,
+    private func confirmable<Content: View>(_ key: String, shown: DockerListing?, volume: DockerVolume? = nil, title: String, detail: String? = nil,
                                              remove: @escaping () -> Void, @ViewBuilder content: () -> Content) -> some View {
-        let confirming = !service.switchingContext && confirmation?.matches(key, shown: shown) == true
+        let confirming = !service.switchingContext && confirmation?.matches(key, shown: shown, volume: volume) == true
         return content()
             .frame(minHeight: 30)
             .opacity(confirming ? 0 : 1)
