@@ -662,7 +662,7 @@ final class BarController {
                         if ownWindowless { none.insert(ownPID) }
                         for pid in pids where pid != ownPID {
                             guard !run.isCancelled else { return }
-                            if WindowService.windows(for: pid, run: run).isEmpty { none.insert(pid) }
+                            if !WindowService.hasWindow(for: pid, run: run) { none.insert(pid) }
                         }
                     }
                     let windowless = none

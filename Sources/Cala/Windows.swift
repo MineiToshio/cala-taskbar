@@ -235,6 +235,14 @@ enum WindowService {
     }
 
     static func windows(for pid: pid_t, run: ModuleCancellation? = nil, preview: PreviewQuery? = nil) -> [WinRef] {
+        collectWindows(for: pid, run: run, preview: preview, firstOnly: false)
+    }
+
+    static func hasWindow(for pid: pid_t, run: ModuleCancellation) -> Bool {
+        !collectWindows(for: pid, run: run, preview: nil, firstOnly: true).isEmpty
+    }
+
+    private static func collectWindows(for pid: pid_t, run: ModuleCancellation?, preview: PreviewQuery?, firstOnly: Bool) -> [WinRef] {
         guard run?.isCancelled != true else { return [] }
         let entries = preview.map { _ in windowServerList(for: pid) }
         let app = AXUIElementCreateApplication(pid)
@@ -284,6 +292,7 @@ enum WindowService {
                 preview?.exclude(id, reason: .noSpace, info: infoByID[id], ax: w, minimized: min)
                 continue
             }
+            if firstOnly { return [WinRef(id: id, title: "", minimized: min ?? false, ax: w, pid: pid)] }
             let title = read(w, kAXTitleAttribute) as? String ?? ""
             ax.append(WinRef(id: id, title: title, minimized: min ?? false, ax: w, pid: pid))
         }
