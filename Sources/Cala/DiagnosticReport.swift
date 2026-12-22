@@ -26,7 +26,7 @@ struct DiagnosticReport {
         self.crash = crash?.summary
         var values = Self.context(settings, displays: displays)
         if let crash {
-            values["activity_before_crash"] = ["entries": Self.activity(before: crash.date, logURL: logURL)]
+            values["activity_before_crash"] = ["entries": Self.activity(before: crash.summary.capturedAt ?? crash.date, logURL: logURL)]
         } else {
             values["recent_activity"] = ["entries": ReportLog.entries(at: logURL, limit: 150).map(\.fields)]
         }
