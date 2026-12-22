@@ -200,11 +200,11 @@ enum DiskEstimate {
             let key = InodeKey(dev: st.st_dev, ino: UInt64(st.st_ino))
             let allocated = Int64(st.st_blocks) * 512
             if st.st_nlink > 1 {
-                var tally = links[key] ?? LinkTally(nlink: Int(st.st_nlink), paths: [], path: path, allocated: allocated)
                 guard let entry = DirectoryEntry(path) else { complete = false; return }
-                tally.paths.insert(entry)
-                tally.nlink = max(tally.nlink, Int(st.st_nlink))
-                links[key] = tally
+                let nlink = Int(st.st_nlink)
+                let tally = LinkTally(nlink: nlink, paths: [], path: path, allocated: allocated)
+                links[key, default: tally].paths.insert(entry)
+                links[key, default: tally].nlink = max(links[key]?.nlink ?? 0, nlink)
                 return
             }
             guard seen.insert(key).inserted else { return }

@@ -122,16 +122,24 @@ enum DockerRuntime: Equatable {
     static func detect(context: String, path: String, resolvedPath: String? = nil) -> Self {
         let resolved = resolvedPath ?? path
         let name = context.lowercased()
-        let parts = resolved.split(separator: "/")
-        if name == "desktop-linux" || [path, resolved].contains(where: { $0.hasSuffix("/.docker/run/docker.sock") }) { return .desktop }
-        if let i = parts.firstIndex(of: ".colima"), i + 2 < parts.count, parts.last == "docker.sock" {
-            return .colima(String(parts[i + 1]))
+        for socket in [resolved, path] {
+            if socket.hasSuffix("/.docker/run/docker.sock") { return .desktop }
+            let parts = socket.split(separator: "/")
+            if let i = parts.firstIndex(of: ".colima"), i + 2 < parts.count, parts.last == "docker.sock" {
+                return .colima(String(parts[i + 1]))
+            }
+            if socket.hasSuffix("/.orbstack/run/docker.sock") { return .orbstack }
+            if socket.hasSuffix("/.rd/docker.sock") { return .rancher }
+            if podmanSocketName(socket) != nil { break }
         }
-        if name.hasPrefix("colima-"), context.count > 7 { return .colima(String(context.dropFirst(7))) }
-        if name.hasPrefix("colima") { return .colima("default") }
-        if name == "orbstack" || [path, resolved].contains(where: { $0.hasSuffix("/.orbstack/run/docker.sock") }) { return .orbstack }
-        if name == "rancher-desktop" || [path, resolved].contains(where: { $0.hasSuffix("/.rd/docker.sock") }) { return .rancher }
         let socketNames = Set([path, resolved].compactMap(podmanSocketName))
+        if socketNames.isEmpty {
+            if name == "desktop-linux" { return .desktop }
+            if name.hasPrefix("colima-"), context.count > 7 { return .colima(String(context.dropFirst(7))) }
+            if name.hasPrefix("colima") { return .colima("default") }
+            if name == "orbstack" { return .orbstack }
+            if name == "rancher-desktop" { return .rancher }
+        }
         let genericContexts = ["podman-machine", "podman-rootful", "podman-rootless"]
         let contextName = name.hasPrefix("podman-") && !genericContexts.contains(name) && validMachineName(context) ? context : nil
         if name.hasPrefix("podman") || [path, resolved].contains(where: { $0.lowercased().contains("podman") }) {
@@ -498,6 +506,10 @@ struct DockerVolume: Decodable, Identifiable {
     var id: String { Name ?? "" }
     var size: Int64? { UsageData?.Size.flatMap { $0 >= 0 ? $0 : nil } }
 
+    func matchesInspection(_ volume: DockerVolume) -> Bool {
+        !id.isEmpty && id == volume.id && CreatedAt == volume.CreatedAt && Driver == volume.Driver
+    }
+
     func usedBy(_ containers: [DockerContainer]) -> [String] {
         containers.filter { $0.Mounts?.contains { $0.Type == "volume" && $0.Name == id } == true }
             .map(\.name).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -587,6 +599,15 @@ struct DockerEvent: Decodable {
     let Action: String?
     let Actor: ActorData?
     let time: TimeInterval?
+
+    var changesList: Bool {
+        guard let Action else { return true }
+        if Action.hasPrefix("exec_") { return false }
+        switch Action {
+        case "attach", "detach", "resize", "top", "copy", "export", "commit": return false
+        default: return true
+        }
+    }
 }
 
 struct DockerCrashes {
@@ -645,8 +666,12 @@ struct DockerConfirmation {
     let key: String
     let listing: DockerListing
 
-    func matches(_ key: String, shown: DockerListing?) -> Bool {
-        self.key == key && listing == shown
+    var volume: DockerVolume? = nil
+
+    func matches(_ key: String, shown: DockerListing?, volume: DockerVolume? = nil) -> Bool {
+        guard self.key == key, listing == shown else { return false }
+        if let volume { return self.volume?.matchesInspection(volume) == true }
+        return self.volume == nil
     }
 }
 

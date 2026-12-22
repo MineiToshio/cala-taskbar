@@ -824,14 +824,20 @@ struct SystemPane: View {
             let preferred = SystemMetric(rawValue: ConfigStore.shared.config.monitorBarMetric) ?? .cpu
             tab = SystemPanelModel.initialTab(m.snapshot(), preferred: preferred)
             m.sampleProcesses()
-            advisor.refresh(disk: DiskSpaceCache.shared.current())
+            refreshAdvisor()
         }
         .onReceive(Timer.publish(every: ProcessReading.samplingInterval, on: .main, in: .common).autoconnect()) { _ in
             m.tick()
             m.sampleProcesses()
-            advisor.refresh(disk: DiskSpaceCache.shared.current())
+            refreshAdvisor()
             if !advisor.visible && page == .restart { page = .main }
         }
+    }
+
+    private func refreshAdvisor() {
+        guard let model = ModuleRegistry.shared.bar.controller?.model else { return }
+        model.refreshDisk { [advisor] in advisor.refresh(disk: $0) }
+        advisor.refresh(disk: model.disk)
     }
 
     private func perform(_ action: SystemAction, from displayed: LoadSnapshot) {

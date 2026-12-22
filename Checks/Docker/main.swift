@@ -194,6 +194,14 @@ func runChecks() throws {
     try expect("Colima default", DockerRuntime.detect(context: "colima", path: "") == .colima("default"))
     try expect("OrbStack by name", DockerRuntime.detect(context: "orbstack", path: "") == .orbstack)
     try expect("OrbStack by path", DockerRuntime.detect(context: "other", path: home + "/.orbstack/run/docker.sock") == .orbstack)
+    let orb = home + "/.orbstack/run/docker.sock"
+    try expect("OrbStack socket takes precedence over Colima context", DockerRuntime.detect(context: "colima-dev", path: orb) == .orbstack)
+    try expect("resolved OrbStack socket takes precedence over Desktop alias",
+               DockerRuntime.detect(context: "desktop-linux", path: desktop, resolvedPath: orb) == .orbstack)
+    try expect("Colima socket takes precedence over OrbStack context", DockerRuntime.detect(context: "orbstack", path: colima) == .colima("food"))
+    try expect("resolved Podman socket takes precedence over a Desktop alias",
+               DockerRuntime.detect(context: "desktop-linux", path: desktop,
+                                    resolvedPath: "/tmp/podman/work-api.sock") == .podman("work"))
     try expect("Rancher Desktop by path", DockerRuntime.detect(context: "other", path: home + "/.rd/docker.sock") == .rancher)
     try expect("Rancher Desktop by name", DockerRuntime.detect(context: "rancher-desktop", path: "") == .rancher)
     try expect("Podman by explicit context name", DockerRuntime.detect(context: "podman-machine-default", path: "") ==
@@ -397,6 +405,14 @@ func runChecks() throws {
                 {"Name":"bind-only","Driver":"local"}],"Warnings":null}
     """#)
     let shared = volumes.Volumes![0]
+    let replacement = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"local","CreatedAt":"2025-06-16T14:00:00Z"}"#)
+    let same = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"local","CreatedAt":"2025-06-15T14:00:00Z"}"#)
+    let differentDriver = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"other","CreatedAt":"2025-06-15T14:00:00Z"}"#)
+    let undated = try decode(DockerVolume.self, #"{"Name":"shared","Driver":"local"}"#)
+    try expect("volume inspection rejects a replacement with the same name", !shared.matchesInspection(replacement))
+    try expect("volume inspection accepts matching creation time and driver", shared.matchesInspection(same))
+    try expect("volume inspection rejects a different driver", !shared.matchesInspection(differentDriver))
+    try expect("volume inspection accepts two missing dates", undated.matchesInspection(undated))
     try expect("volume metadata", shared.Driver == "local" && shared.CreatedAt != nil && shared.Labels?["com.docker.compose.volume"] == "data")
     try expect("volume use includes any container and filters mount type",
                shared.usedBy(containers) == ["garden-db-1", "garden-web-1"] && volumes.Volumes![1].usedBy(containers).isEmpty)
@@ -510,6 +526,14 @@ func runChecks() throws {
                DockerGlyphState.resolve(.running, running: 3, crashed: false) == .running(3) &&
                DockerGlyphState.resolve(.running, running: 3, crashed: true) == .crashed(3))
 
+    for action in ["exec_create: /bin/sh -c health", "exec_start: health", "exec_die", "attach", "detach",
+                   "resize", "top", "copy", "export", "commit"] {
+        try expect("\(action) leaves container list alone", try !event(action, 1).changesList)
+    }
+    for action in ["start", "die", "destroy", "rename", "pause", "unknown"] {
+        try expect("\(action) refreshes the container list", try event(action, 1).changesList)
+    }
+
     var debounce = DockerEventDebounce()
     let closely = { (left: Double, right: Double) in abs(left - right) < 0.0001 }
     try expect("first event delays refresh 300 ms", closely(debounce.delay(afterEventAt: 10), 0.3))
@@ -531,6 +555,11 @@ func runChecks() throws {
     try expect("confirmation requires the shown listing and item", removal.matches("volume:data", shown: listing) &&
                !removal.matches("volume:data", shown: nextListing) && !removal.matches("volume:other", shown: listing))
 
+    let volumeRemoval = DockerConfirmation(key: "volume:shared", listing: listing, volume: shared)
+    try expect("a volume confirmation follows the original row across reloads",
+               volumeRemoval.matches("volume:shared", shown: listing, volume: same) &&
+               !volumeRemoval.matches("volume:shared", shown: listing, volume: replacement))
+
     var loads = DockerUsageLoad()
     let firstLoad = loads.begin()!
     try expect("disk totals load once per opening", loads.accepts(firstLoad) && loads.begin() == nil)
@@ -550,9 +579,19 @@ func runChecks() throws {
 }
 
 #if DOCKER_CHECK
-func testStream(on endpoint: DockerEndpoint, response: String, beforeRead: (String) -> Void) throws -> [String] {
+func withTestSocket<T>(on endpoint: DockerEndpoint, response: [String], interval: TimeInterval = 0,
+                       request: (Int32?) throws -> T) throws -> T {
+    func anonymousPair() throws -> T {
+        var pair = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw DockerSocketError.posix(errno) }
+        let client = pair[0], peer = pair[1]
+        defer { close(client) }
+        DispatchQueue.global().async { sendTestResponse(response, interval: interval, to: peer, readRequest: false) }
+        return try request(client)
+    }
     var address = sockaddr_un()
     let path = Array(endpoint.resolvedPath.utf8)
+    guard path.count < MemoryLayout.size(ofValue: address.sun_path) else { return try anonymousPair() }
     let length = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)! + path.count + 1
     address.sun_family = sa_family_t(AF_UNIX)
     address.sun_len = UInt8(length)
@@ -560,38 +599,63 @@ func testStream(on endpoint: DockerEndpoint, response: String, beforeRead: (Stri
 
     let listener = socket(AF_UNIX, SOCK_STREAM, 0)
     guard listener >= 0 else { throw DockerSocketError.posix(errno) }
-    defer { close(listener); unlink(endpoint.resolvedPath) }
+    defer { close(listener) }
     let bound = withUnsafePointer(to: &address) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(length)) }
     }
-    guard bound == 0 else { throw NSError(domain: "test socket bind", code: Int(errno)) }
+    if bound != 0 {
+        let error = errno
+        // Sandboxed checks can use an anonymous pair when they cannot bind a named socket.
+        guard error == EPERM || error == EACCES else { throw NSError(domain: "test socket bind", code: Int(error)) }
+        return try anonymousPair()
+    }
+    defer { unlink(endpoint.resolvedPath) }
     guard listen(listener, 1) == 0 else { throw NSError(domain: "test socket listen", code: Int(errno)) }
     DispatchQueue.global().async {
         let fd = accept(listener, nil, nil)
         guard fd >= 0 else { return }
-        defer { close(fd) }
+        sendTestResponse(response, interval: interval, to: fd, readRequest: true)
+    }
+    return try request(nil)
+}
+
+func sendTestResponse(_ response: [String], interval: TimeInterval, to fd: Int32, readRequest: Bool) {
+    defer { close(fd) }
+    var noSignal: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+    if readRequest {
         var wait = timeval(tv_sec: 2, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait)))
         var request = [UInt8](repeating: 0, count: 4096)
         guard read(fd, &request, request.count) > 0 else { return }
-        _ = Data(response.utf8).withUnsafeBytes { bytes in
+    }
+    for (index, fragment) in response.enumerated() {
+        if index > 0, interval > 0 { Thread.sleep(forTimeInterval: interval) }
+        let written = Data(fragment.utf8).withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return 0 }
             return write(fd, base, bytes.count)
         }
+        if written != fragment.utf8.count { return }
     }
-    var order: [String] = []
-    try DockerSocket.events(endpoint, io: DockerIO(), onReady: {
-        order.append("headers")
-        beforeRead("headers")
-    }, onEvent: {
-        order.append($0.Action ?? "")
-    })
-    return order
+}
+
+func testStream(on endpoint: DockerEndpoint, response: String, beforeRead: @escaping (String) -> Void) throws -> [String] {
+    try withTestSocket(on: endpoint, response: [response]) { fd in
+        var order: [String] = []
+        let ready = {
+            order.append("headers")
+            beforeRead("headers")
+        }
+        let event: (DockerEvent) -> Void = { order.append($0.Action ?? "") }
+        if let fd { try DockerSocket.readEvents(fd, io: DockerIO(), onReady: ready, onEvent: event) }
+        else { try DockerSocket.events(endpoint, io: DockerIO(), onReady: ready, onEvent: event) }
+        return order
+    }
 }
 
 func runTransportChecks() throws {
     let fm = FileManager.default
-    let root = URL(fileURLWithPath: "/private/tmp/cala-docker-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
+    let root = fm.temporaryDirectory.appendingPathComponent("cala-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
 
@@ -610,6 +674,36 @@ func runTransportChecks() throws {
                            beforeRead: { _ in fatalError("failed subscription must not report readiness") })
         try expect("non-200 event stream rejected", false)
     } catch DockerHTTPError.status(404) { try expect("non-200 event stream rejected", true) }
+
+    let fragmented = ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", "a", "b", "c", "d"]
+    do {
+        _ = try withTestSocket(on: endpoint, response: fragmented, interval: 0.35) { fd in
+            if let fd {
+                var wait = timeval(tv_sec: 1, tv_usec: 0)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout.size(ofValue: wait)))
+                return try DockerSocket.readResponse(fd, io: DockerIO(), deadline: ProcessInfo.processInfo.systemUptime + 1)
+            }
+            return try DockerSocket.request(endpoint, "/slow", timeout: 1)
+        }
+        try expect("slow fragments hit the total request deadline", false)
+    } catch DockerSocketError.posix(EAGAIN) {
+        try expect("slow fragments hit the total request deadline", true)
+    }
+
+    var closed = [Int32](repeating: -1, count: 2)
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &closed) == 0 else { throw DockerSocketError.posix(errno) }
+    defer { close(closed[0]) }
+    sendTestResponse(fragmented, interval: 0, to: closed[1], readRequest: false)
+    let buffered = try DockerSocket.readResponse(closed[0], io: DockerIO(), deadline: ProcessInfo.processInfo.systemUptime + 2)
+    try expect("a complete response survives peer close before the first read", buffered.body == bytes("abcd"))
+
+    let action = try withTestSocket(on: endpoint, response: fragmented, interval: 0.35) { fd in
+        if let fd {
+            return try DockerSocket.readResponse(fd, io: DockerIO(), deadline: DockerSocket.deadline(method: "POST", timeout: 1), idle: 1)
+        }
+        return try DockerSocket.request(endpoint, "/slow", method: "POST", timeout: 1)
+    }
+    try expect("a progressing action can span several idle intervals", action.body == bytes("abcd"))
 
     try fm.removeItem(atPath: alias)
     try fm.createSymbolicLink(atPath: alias, withDestinationPath: "replacement.sock")

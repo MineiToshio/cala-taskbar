@@ -528,6 +528,58 @@ final class DiskSpaceCacheTests: XCTestCase {
         })
     }
 
+    func testAsyncReadingReturnsImmediatelyAndSharesInFlightMeasurement() {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let cache = DiskSpaceCache(reader: {
+            started.signal()
+            _ = release.wait(timeout: .now() + 4)
+            return DiskInfo(total: 100, available: 50, purgeable: 0)
+        })
+        let delivered = expectation(description: "both callers receive the same reading")
+        delivered.expectedFulfillmentCount = 2
+        var sequences: [Int] = []
+        let update: (DiskSpaceCache.Reading) -> Void = { reading in
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual(reading.info?.available, 50)
+            sequences.append(reading.sequence)
+            delivered.fulfill()
+        }
+        XCTAssertNil(cache.currentAsync(update))
+        XCTAssertEqual(started.wait(timeout: .now() + 4), .success)
+        XCTAssertNil(cache.currentAsync(update))
+        release.signal()
+        wait(for: [delivered], timeout: 4)
+        XCTAssertEqual(cache.reads, 1)
+        XCTAssertEqual(sequences, [1, 1])
+    }
+
+    func testRepeatedTicksShareOneCallbackAndInvalidationDropsTheOldReading() {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        var calls = 0
+        let cache = DiskSpaceCache(reader: {
+            calls += 1
+            if calls == 1 {
+                started.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+            return DiskInfo(total: 100, available: Int64(calls), purgeable: 0)
+        })
+        let subscriber = UUID()
+        let delivered = expectation(description: "only the latest tick receives the new reading")
+        XCTAssertNil(cache.currentAsync(subscriber: subscriber) { _ in XCTFail("superseded callback") })
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        cache.invalidate()
+        XCTAssertNil(cache.currentAsync(subscriber: subscriber) { reading in
+            XCTAssertEqual(reading.info?.available, 2)
+            delivered.fulfill()
+        })
+        release.signal()
+        wait(for: [delivered], timeout: 5)
+        XCTAssertEqual(cache.reads, 2)
+    }
+
     func testAReadingIsReusedForThirtySecondsThenRefreshed() {
         let cache = cache()
         XCTAssertEqual(cache.current()?.available, 50)
