@@ -388,7 +388,7 @@ final class UsageService: ObservableObject {
     private var timer: DispatchSourceTimer?
     private var codexWatcher: UsageWatcher?
     private var watchedCodexPath: String?
-    private var recentCodexRollouts: [URL] = []
+    private var recentCodexRollouts: [URL]?
     private var codexCreators: [URL: CodexCreator] = [:]
     private var claudeWatcher: UsageFileWatcher?
     private let environment = ProcessInfo.processInfo.environment
@@ -707,7 +707,7 @@ final class UsageService: ObservableObject {
                 if let old = quotaLogins.removeValue(forKey: p) { quotaHistory.deactivate(old, at: Date()) }
                 quotaLocalSince[p] = Date()
                 quotaContext[p] = nil
-                if p == .codex { cancelBackfill(); recentCodexRollouts.removeAll(); codexCreators.removeAll() }
+                if p == .codex { cancelBackfill(); recentCodexRollouts = nil; codexCreators.removeAll() }
                 let i = index(p), cooldown = states[index(p)].cooldownUntil
                 generations[p] = (generations[p] ?? 0) + 1
                 clearResetState(p)
@@ -1921,7 +1921,7 @@ final class UsageService: ObservableObject {
             self.quotaEpoch += 1
             self.quotaHistory.breakCoverage(at: date, allowsQuiet: true, flush: asleep)
             self.quotaFeed.send(.discontinuity(nil))
-            if asleep { self.cancelBackfill() }
+            if asleep { self.cancelBackfill(); self.recentCodexRollouts = nil }
             else {
                 self.lastQuotaWake = date
                 for provider in UsageProvider.allCases { self.quotaLocalSince[provider] = date }
@@ -2045,18 +2045,24 @@ final class UsageService: ObservableObject {
     }
     private func localCodexEvents(_ paths: [String], flags: [FSEventStreamEventFlags], root: String) {
         guard states[1].enabled, !asleep, root == UsageWatcher.resolvedPath(codexHome + "/sessions") else { return }
+        let now = Date()
+        // Events skipped during the API window can change all three newest files.
+        if Self.hasFreshCodexAPI(states[1].reading, now: now) { recentCodexRollouts = nil }
         let changed = Self.changedCodexRollouts(paths, flags: flags, enabled: states[1].enabled,
-                                               current: states[1].reading, now: Date())
+                                               current: states[1].reading, now: now, baseline: recentCodexRollouts)
         if changed?.isEmpty != true { readLocal(claude: false, changedCodex: changed) }
     }
 
     // nil requests a full scan; an empty list needs no scan.
     static func changedCodexRollouts(_ paths: [String], flags: [FSEventStreamEventFlags], enabled: Bool,
-                                     current: UsageReading?, now: Date) -> [URL]? {
+                                     current: UsageReading?, now: Date, baseline: [URL]?) -> [URL]? {
         guard enabled, !hasFreshCodexAPI(current, now: now) else { return [] }
         let rescan = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped
             | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagRootChanged)
-        guard paths.count == flags.count, !flags.contains(where: { $0 & rescan != 0 }) else { return nil }
+        guard let baseline, paths.count == flags.count, !flags.contains(where: { $0 & rescan != 0 }) else { return nil }
+        let removed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)
+        let known = Set(baseline.map(\.path))
+        if zip(paths, flags).contains(where: { known.contains($0.0) && $0.1 & removed != 0 }) { return nil }
         return paths.map { URL(fileURLWithPath: $0) }.filter(isCodexRollout)
     }
 
@@ -2080,7 +2086,7 @@ final class UsageService: ObservableObject {
     private func readLocal(codex: Bool = true, claude: Bool = true, changedCodex: [URL]? = nil) {
         guard let run, !run.isCancelled, !asleep else { return }
         let fm = FileManager.default
-        let root = URL(fileURLWithPath: codexHome + "/sessions")
+        let root = URL(fileURLWithPath: UsageWatcher.resolvedPath(codexHome + "/sessions"))
         var newest: [(URL, Date)] = []
         if codex && states[1].enabled && !Self.hasFreshCodexAPI(states[1].reading, now: Date()) {
             let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
@@ -2091,9 +2097,12 @@ final class UsageService: ObservableObject {
                 newest.sort { $0.1 > $1.1 }
                 if newest.count > 3 { newest.removeLast() }
             }
-            if let changedCodex {
+            var complete = true
+            if let changedCodex, let recentCodexRollouts {
                 // Re-create URLs so resource values from a previous walk are not reused.
-                for path in Set((changedCodex + recentCodexRollouts).map(\.path)) {
+                var seen = Set<String>()
+                for path in (recentCodexRollouts + changedCodex).map(\.path) where seen.insert(path).inserted {
+                    guard path.hasPrefix(root.path + "/"), !path.dropFirst(root.path.count).contains("/.") else { continue }
                     guard !run.isCancelled else { return }
                     consider(URL(fileURLWithPath: path))
                 }
@@ -2101,12 +2110,15 @@ final class UsageService: ObservableObject {
                 let deadline = Date().addingTimeInterval(2)
                 for case let url as URL in enumerator {
                     guard !run.isCancelled else { return }
-                    if Date() >= deadline { log("usage: local scan reached time budget"); break }
+                    if Date() >= deadline { complete = false; log("usage: local scan reached time budget"); break }
                     consider(url)
                 }
-            }
-            recentCodexRollouts = newest.map { $0.0 }
-            codexCreators = codexCreators.filter { recentCodexRollouts.contains($0.key) }
+            } else { complete = false }
+            let selected = newest.map { $0.0 }
+            recentCodexRollouts = complete ? selected : nil
+            codexCreators = codexCreators.filter { selected.contains($0.key) }
+        } else if codex {
+            recentCodexRollouts = nil
         }
         // The active login may have changed since the last periodic identity check.
         if !newest.isEmpty { updateQuotaLogin(.codex, signedIn: states[index(.codex)].signedIn) }

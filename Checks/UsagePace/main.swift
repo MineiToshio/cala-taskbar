@@ -287,15 +287,20 @@ let fileFlags = eventPaths.map { _ in FSEventStreamEventFlags(kFSEventStreamEven
 let scheduleRolloutScan = UsageService.changedCodexRollouts
 let currentCodexAPI = rolloutDisplay.reading
 expect("Fresh API results and disabled Codex suppress session scans",
-       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(900)) == []
-       && scheduleRolloutScan(eventPaths, fileFlags, false, nil, now) == [])
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(900), nil) == []
+       && scheduleRolloutScan(eventPaths, fileFlags, false, nil, now, nil) == [])
 expect("Expired API results rescan only changed rollouts, including resumed sessions",
-       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(901))?.map(\.path)
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(901), [])?.map(\.path)
        == [eventPaths[0]])
+expect("The first event after skipped API-window changes rebuilds the shortlist",
+       scheduleRolloutScan(eventPaths, fileFlags, true, currentCodexAPI, now.addingTimeInterval(901), nil) == nil)
+expect("Removing a shortlisted rollout brings the next file back into consideration",
+       scheduleRolloutScan([eventPaths[0]], [FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved)],
+                           true, nil, now, [URL(fileURLWithPath: eventPaths[0])]) == nil)
 expect("Directory changes and missed events request a full walk",
        [kFSEventStreamEventFlagItemIsDir, kFSEventStreamEventFlagMustScanSubDirs,
         kFSEventStreamEventFlagUserDropped, kFSEventStreamEventFlagKernelDropped].allSatisfy {
-           scheduleRolloutScan(["/sessions/old"], [FSEventStreamEventFlags($0)], true, nil, now) == nil
+           scheduleRolloutScan(["/sessions/old"], [FSEventStreamEventFlags($0)], true, nil, now, []) == nil
        })
 
 func codexReading(_ slot: String, used: Double = 20, reset: Date, at date: Date = now, model: String? = nil,
