@@ -323,6 +323,18 @@ enum CleanupFS {
         }
         guard let device = homeDevice(context.home) else { return [homeUnavailable] }
         var problems: [String] = []
+        // Share a recent process snapshot across small roots. Each root still checks its own access and identity.
+        var usageContext = context
+        if let capture = context.liveUsage {
+            var reading: (usage: WorktreeProcessUsage, taken: TimeInterval)?
+            usageContext.liveUsage = {
+                let now = ProcessInfo.processInfo.systemUptime
+                if let reading, now - reading.taken < 2 { return reading.usage }
+                guard let usage = capture(), !usage.ownInspectionFailed else { return nil }
+                reading = (usage, now)
+                return usage
+            }
+        }
         for root in roots {
             if context.isCancelled() { return problems + [cancelled] }
             guard let path = allowedPath(root, home: context.home), context.sameVolumeAsHome(path) else {
@@ -350,7 +362,7 @@ enum CleanupFS {
             }
             // The ownership walk has closed its descriptors. Opening the root before
             // checking use could make Cala's own descriptor look like an active writer.
-            guard let busy = context.busyPaths(for: path) else {
+            guard let busy = usageContext.busyPaths(for: path) else {
                 problems.append(problem(path, busyUnavailable))
                 continue
             }

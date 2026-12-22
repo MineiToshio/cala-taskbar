@@ -141,6 +141,42 @@ final class FastDeletionTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(process).isRunning)
     }
 
+    func testCacheRootsShareFreshUsageAndCheckEachFolder() throws {
+        for count in [1, 25] {
+            let fixture = try DeveloperCleanupFixture()
+            let roots = try (0..<count).map { try fixture.directory("cache/\($0)").path }
+            for root in roots { try Data().write(to: URL(fileURLWithPath: root + "/file")) }
+            let last = try XCTUnwrap(roots.last)
+            let usage = WTSandbox.usage(at: last)
+            var ctx = fixture.context(), captures = 0
+            ctx.liveUsage = { captures += 1; return usage }
+            let problems = CleanupFS.emptyContents(roots: roots, keep: [], context: ctx)
+            XCTAssertEqual(captures, 1)
+            XCTAssertEqual(problems.count, 1)
+            XCTAssertTrue(wtExists(last + "/file"))
+            XCTAssertFalse(roots.dropLast().contains { wtExists($0 + "/file") })
+        }
+    }
+
+    func testCacheDoesNotReuseAnIncompleteProcessSnapshot() throws {
+        let fixture = try DeveloperCleanupFixture()
+        let roots = try ["one", "two", "three"].map { try fixture.directory($0).path }
+        for root in roots { try Data().write(to: URL(fileURLWithPath: root + "/file")) }
+        var ctx = fixture.context(), captures = 0
+        ctx.liveUsage = {
+            captures += 1
+            if captures == 1 { return nil }
+            if captures == 2 {
+                return .init(owners: [:], watchers: [], inaccessible: 1, loginAccounts: [], ownInspectionFailed: true)
+            }
+            return WTSandbox.idleUsage
+        }
+        let problems = CleanupFS.emptyContents(roots: roots, keep: [], context: ctx)
+        XCTAssertEqual(captures, 3)
+        XCTAssertEqual(problems.count, 2)
+        XCTAssertEqual(roots.map { wtExists($0 + "/file") }, [true, true, false])
+    }
+
     func testEngineRechecksUsageBeforeEachOffer() throws {
         let fixture = try CleanupShardFixture()
         defer { try? fixture.remove() }
