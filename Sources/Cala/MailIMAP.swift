@@ -1143,8 +1143,8 @@ final class MailIMAP {
         guard !text.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 }) else {
             throw MailIMAPError.invalidResponse
         }
-        return "\"" + text.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        return "\"" + text.replacingOccurrences(of: "\\", with: "\\\\", options: .literal)
+            .replacingOccurrences(of: "\"", with: "\\\"", options: .literal) + "\""
     }
 
     private static func serverError(_ response: MailIMAPResponse) -> MailIMAPError {

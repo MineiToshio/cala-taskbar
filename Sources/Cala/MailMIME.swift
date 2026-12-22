@@ -960,11 +960,12 @@ enum MailMIME {
         return url.hasPrefix("mailto:")
     }
 
+    /// Literal: a mark followed by a combining character is one Character, which an ordinary search does not match.
     private static func escapeAttribute(_ value: String) -> String {
-        value.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
+        value.replacingOccurrences(of: "&", with: "&amp;", options: .literal)
+            .replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
+            .replacingOccurrences(of: "<", with: "&lt;", options: .literal)
+            .replacingOccurrences(of: ">", with: "&gt;", options: .literal)
     }
 
     private static let namedEntities: [String: String] = [

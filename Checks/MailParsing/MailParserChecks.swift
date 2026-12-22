@@ -70,6 +70,25 @@ func checkSenderAddress() {
     }
 }
 
+// MARK: Marks that carry a combining character
+
+func checkCombinedMarks() async throws {
+    for mark in ["\u{301}", "\u{338}", "\u{FE0F}"] {
+        let html = MailMIME.content(part("text/html; charset=utf-8",
+                                         wire("<p title='\"\(mark) a=1'>x</p><img alt='&quot;\(mark) b=1'><p title='>\(mark)'>"))).html ?? ""
+        expect("An attribute keeps its quotes and brackets escaped before U+\(String(mark.unicodeScalars.first!.value, radix: 16))",
+               html.contains("<p title=\"&quot;\(mark) a=1\">x</p>") && html.contains("<img alt=\"&quot;\(mark) b=1\">")
+                   && html.contains("<p title=\"&gt;\(mark)\">"))
+    }
+    expect("Plain text is escaped before a combining character",
+           MailPlainText.linkified("a<\u{338} \"\u{301} &\u{301}") == "a&lt;\u{338} &quot;\u{301} &amp;\u{301}")
+    let world = FakeIMAPWorld()
+    let imap = MailIMAP(socket: world.connect(), provider: .gmail, tuning: .fast)
+    try? await imap.open(email: "unit@gmail.com", password: "p\"\u{301}\\\u{301}w")
+    expect("A quoted IMAP string escapes quotes and backslashes before a combining character",
+           world.commands.contains("LOGIN \"unit@gmail.com\" \"p\\\"\u{301}\\\\\u{301}w\""))
+}
+
 // MARK: Large or repetitive input
 
 func checkRepetitiveMail() {
@@ -267,6 +286,7 @@ func runMailParserChecks() async {
     checkMalformedText()
     checkPlainTextLinks()
     await checkStructureLimits()
+    do { try await checkCombinedMarks() } catch { expect("Combined marks checks ran (\(error))", false) }
     do { try await checkDeletedWindow() } catch { expect("Deleted window checks ran (\(error))", false) }
     do { try await checkManyParts() } catch { expect("Many parts checks ran (\(error))", false) }
 }
