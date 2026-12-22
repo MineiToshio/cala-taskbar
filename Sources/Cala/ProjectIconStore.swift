@@ -56,6 +56,7 @@ final class ProjectIconStore: ObservableObject {
     private let fixedDirectory: URL?
     private let injectedFetch: Fetch?
     private var links: [String: ProjectIconCore.Link] = [:]
+    private var fetchLinks: [(ProjectIconCore.Link, URL)] = []
     private var linkIndex = ProjectIconCore.LinkIndex()
     private var entries: [String: Entry] = [:]
     private var icons: [String: Icon] = [:]
@@ -173,6 +174,9 @@ final class ProjectIconStore: ObservableObject {
     private func setLinks(_ value: [String: ProjectIconCore.Link]) {
         links = value
         linkIndex = ProjectIconCore.LinkIndex(value)
+        fetchLinks = Array(value.values.sorted { $0.projectID < $1.projectID }.lazy.compactMap { link in
+            ProjectIconCore.avatarURL(link).map { (link, $0) }
+        }.prefix(Self.maxEntries))
     }
 
     /// Drops what no longer matches its link: a removed avatar loses its icon, a changed one is due again.
@@ -230,7 +234,7 @@ final class ProjectIconStore: ObservableObject {
     // MARK: Fetching
 
     private func isDue(_ link: ProjectIconCore.Link, now: Date) -> Bool {
-        guard let avatar = link.avatar, ProjectIconCore.avatarURL(link) != nil else { return false }
+        guard let avatar = link.avatar else { return false }
         guard (pausedUntil[link.projectID] ?? .distantPast) <= now else { return false }
         guard let entry = entries[link.projectID], entry.avatar == avatar else { return true }
         if entry.rejected { return false }
@@ -250,10 +254,9 @@ final class ProjectIconStore: ObservableObject {
             return
         }
         let now = Date()
-        for link in links.values.sorted(by: { $0.projectID < $1.projectID }) {
+        for (link, url) in fetchLinks {
             guard tasks.count < Self.maxConcurrent else { return }
-            guard tasks[link.projectID] == nil, isDue(link, now: now), let avatar = link.avatar,
-                  let url = ProjectIconCore.avatarURL(link) else { continue }
+            guard tasks[link.projectID] == nil, isDue(link, now: now), let avatar = link.avatar else { continue }
             let id = link.projectID
             let generation = generation
             tasks[id] = Task { [weak self] in
@@ -491,8 +494,9 @@ final class ProjectIconStore: ObservableObject {
     private func persist() {
         guard preloaded else { return }
         if entries.count > Self.maxEntries {
-            // Projects that still exist go first, then the rest by id.
-            let order = entries.keys.sorted { (links[$0] == nil ? 1 : 0, $0) < (links[$1] == nil ? 1 : 0, $1) }
+            let fetching = Set(fetchLinks.map { $0.0.projectID })
+            func priority(_ id: String) -> Int { fetching.contains(id) ? 0 : (links[id] != nil ? 1 : 2) }
+            let order = entries.keys.sorted { (priority($0), $0) < (priority($1), $1) }
             for id in order.dropFirst(Self.maxEntries) {
                 entries[id] = nil
                 icons[id] = nil

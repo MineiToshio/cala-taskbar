@@ -163,6 +163,33 @@ func run() async {
     expect("Store: an SVG beyond the element budget is rejected", !ProjectIconCore.hasBoundedSVGExpansion(Data(manyShapes.utf8)))
     expect("Store: a normal PNG passes the input check", ProjectIconStore.normalize(normalized.png) != nil)
 
+    // 6. A full cache limits the fetch queue, including rejected and failed logos.
+    let bulkCount = Counter()
+    let bulk = ProjectIconStore(directory: root.appendingPathComponent("Bulk")) { url in
+        bulkCount.add()
+        let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "projectId" }?.value
+        if bulkCount.count > 401 { return .outcome(.transient) }
+        switch Int(id?.suffix(3) ?? "") ?? 0 {
+        case let n where n % 3 == 0: return ok
+        case let n where n % 3 == 1: return .outcome(.rejected)
+        default: return .outcome(.failed)
+        }
+    }
+    let manyLinks = (0...400).map {
+        ProjectIconCore.Link(projectID: String(format: "prj_%03d", $0), teamID: "team_t",
+                             name: nil, repoID: nil, avatar: "logo")
+    }
+    bulk.start()
+    await waitFor("bulk preload") { bulk.isPreloaded }
+    bulk.update(links: manyLinks, completeTeams: ["team_t"])
+    await waitFor("bulk fetches") { bulk.isIdle }
+    expect("Store: at most 400 linked avatars are fetched", bulkCount.count == 400)
+    bulk.update(links: Array(manyLinks.dropFirst()), completeTeams: ["team_t"])
+    await waitFor("replacement fetch") { bulk.isIdle }
+    expect("Store: one replacement is fetched when a slot is freed", bulkCount.count == 401)
+    bulk.stop()
+    await bulk.drainDisk()
+
 }
 
 await run()
