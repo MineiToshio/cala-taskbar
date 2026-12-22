@@ -4140,7 +4140,8 @@ struct CleanupView: View {
     }
 
     private var recovery: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let details = CleanupBackups.details(model.backups)
+        return VStack(alignment: .leading, spacing: 10) {
             Text(tx("Recover a worktree", "Recuperar un worktree")).font(.title2.weight(.semibold))
             if model.refreshingRecovery {
                 hint(CleanupWindowText.calculating)
@@ -4155,7 +4156,7 @@ struct CleanupView: View {
                         }
                         ForEach(model.backups) { backup in
                             HStack {
-                                recoveryRow(backup.name, action: tx("Recover saved work", "Recuperar trabajo guardado")) { model.restore(backup) }
+                                recoveryRow(backup.name, detail: details[backup.id], action: tx("Recover saved work", "Recuperar trabajo guardado")) { model.restore(backup) }
                                 if backup.kind == .work, backup.bundle != nil {
                                     Button(tx("Discard copy…", "Descartar copia…")) { pendingDiscard = backup }
                                         .disabled(model.working)
@@ -4174,7 +4175,8 @@ struct CleanupView: View {
         .padding(20)
         .frame(width: 550)
         .alert(item: $pendingDiscard) { backup in
-            Alert(title: Text(tx("Discard the private backup of \(backup.name)?", "¿Descartar la copia privada de \(backup.name)?")),
+            let name = backup.name + (details[backup.id].map { " (\($0))" } ?? "")
+            return Alert(title: Text(tx("Discard the private backup of \(name)?", "¿Descartar la copia privada de \(name)?")),
                   message: Text(tx("This permanently removes the private backup, including its drafts. If Git loses its copy, you won’t be able to recover it.",
                                    "Se eliminará de forma permanente la copia privada, incluidos sus borradores. Si Git pierde su copia, no podrás recuperarla.")),
                   primaryButton: .destructive(Text(tx("Discard copy", "Descartar copia"))) { model.discardBackup(backup) },
@@ -4182,11 +4184,14 @@ struct CleanupView: View {
         }
     }
 
-    private func recoveryRow(_ name: String, action: String, run: @escaping () -> Void) -> some View {
+    private func recoveryRow(_ name: String, detail: String? = nil, action: String, run: @escaping () -> Void) -> some View {
         HStack {
-            Text(name)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                if let detail { hint(detail) }
+            }
             Spacer()
-            Button(action, action: run).disabled(model.working)
+            Button(action, action: run).fixedSize().disabled(model.working)
         }
     }
 

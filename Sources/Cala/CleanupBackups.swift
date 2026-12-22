@@ -162,6 +162,21 @@ enum CleanupBackups {
             return $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
     }
 
+    /// Repository and date of the copies that share a name, by id, with the short commit when those match too.
+    static func details(_ backups: [CalaBackup]) -> [String: String] {
+        let repeated = Dictionary(grouping: backups, by: \.name).values.filter { $0.count > 1 }.joined()
+        let format = Date.FormatStyle.dateTime.day().month(.abbreviated).year().hour().minute().locale(Locale(identifier: tx("en", "es")))
+        let details = repeated.map { backup in
+            // A commit message found only in Git has no date.
+            let date = backup.date == .distantPast ? nil : backup.date.formatted(format)
+            return (backup, [(backup.repoRoot as NSString).lastPathComponent, date].compactMap { $0 }.joined(separator: " · "))
+        }
+        let shown = Dictionary(grouping: details) { $0.0.name + "\n" + $0.1 }
+        return Dictionary(uniqueKeysWithValues: details.map { backup, detail in
+            (backup.id, shown[backup.name + "\n" + detail]?.count == 1 ? detail : detail + " · " + backup.sha.prefix(8))
+        })
+    }
+
     private static func parseRef(_ ref: String, sha: String, repo: String) -> (String, CalaBackup.Kind)? {
         let namespace = "refs/cala-backups/", suffix = "-" + sha.prefix(8)
         guard [40, 64].contains(sha.count), sha.allSatisfy(\.isHexDigit),

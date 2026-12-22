@@ -34,6 +34,32 @@ final class CleanupBackupsTests: XCTestCase {
         XCTAssertEqual(CleanupBackups.list(repos: [sb.repo, sb.repo], trashLog: log), refs)
     }
 
+    func testOnlyRepeatedNamesShowWhereAndWhenTheyWereSaved() {
+        let previous = appLanguageOverride
+        appLanguageOverride = "es"
+        defer { appLanguageOverride = previous }
+        let march = Date(timeIntervalSince1970: 1_772_798_400), april = march.addingTimeInterval(30 * 86_400)
+        func copy(_ name: String, _ repo: String, _ sha: String, _ date: Date, kind: CalaBackup.Kind = .work) -> CalaBackup {
+            .init(repoRoot: "/fixture/" + repo, ref: "refs/cala-backups/work/" + name + "-" + sha, sha: sha + "ffff", name: name, kind: kind, date: date)
+        }
+        let unique = copy("unique", "web", "11111111", march)
+        let days = [copy("feature", "web", "22222222", march), copy("feature", "web", "33333333", april)]
+        let repos = [copy("login", "web", "44444444", march), copy("login", "api", "55555555", march)]
+        let twins = [copy("fix", "web", "66666666", march), copy("fix", "web", "77777777", march)]
+        let drafts = ["88888888", "99999999"].map { copy("COMMIT_EDITMSG · web", "web", $0, .distantPast, kind: .message) }
+        let details = CleanupBackups.details([unique] + days + repos + twins + drafts)
+        func shown(_ copies: [CalaBackup]) -> [String] { copies.map { details[$0.id] ?? "" } }
+
+        XCTAssertNil(details[unique.id])
+        XCTAssertEqual(Set(shown(days)).count, 2)
+        XCTAssertTrue(shown(days)[0].hasPrefix("web · 6 mar 2026"), shown(days)[0])
+        XCTAssertFalse(shown(days).contains { $0.contains("22222222") || $0.contains("33333333") })
+        XCTAssertEqual(shown(repos).map { $0.components(separatedBy: " · ")[0] }, ["web", "api"])
+        XCTAssertEqual(shown(repos).map { $0.components(separatedBy: " · ").count }, [2, 2])
+        XCTAssertEqual(shown(twins).map { $0.components(separatedBy: " · ").last }, ["66666666", "77777777"])
+        XCTAssertEqual(shown(drafts), ["web · 88888888", "web · 99999999"])
+    }
+
     func testRestoreBranchNeverOverwrites() throws {
         let sb = try WTSandbox()
         _ = try installRef("copy-work", in: sb)
