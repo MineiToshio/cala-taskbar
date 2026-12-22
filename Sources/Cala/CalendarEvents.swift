@@ -133,16 +133,22 @@ final class CalendarService: ObservableObject {
     private var requesting = false      // queue only
     private let revisionLock = NSLock()
     private var revision = 0            // under revisionLock, advanced on main
+    private var requestRun: UUID?      // under revisionLock
     private var config: Config?         // main only
     private var observers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private let workspaceNotifications: NotificationCenter
     private var refreshDeferred = false
     private var runID: UUID? // main only
     private let preview: Bool
     private let catalogOnly: Bool
 
     init(preview: Bool = false, catalogOnly: Bool = false, permission: CalendarPermission = .notRequested,
-         calendars: [CalendarChoice] = [], events: [UpcomingEvent] = [], makeStore: @escaping () -> EKEventStore = { EKEventStore() }) {
+         calendars: [CalendarChoice] = [], events: [UpcomingEvent] = [],
+         workspaceNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         makeStore: @escaping () -> EKEventStore = { EKEventStore() }) {
         self.makeStore = makeStore
+        self.workspaceNotifications = workspaceNotifications
         self.catalogOnly = catalogOnly
         self.preview = preview; self.permission = permission; self.calendars = calendars; self.events = events
     }
@@ -158,13 +164,24 @@ final class CalendarService: ObservableObject {
                 self.refresh()
             })
         }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspaceObservers.append(workspaceNotifications.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.runID == run else { return }
+                self.refresh()
+            })
+        }
     }
     func stop() {
         runID = nil
         refreshDeferred = false
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
-        revisionLock.withLock { revision += 1 }
+        workspaceObservers.forEach(workspaceNotifications.removeObserver)
+        workspaceObservers.removeAll()
+        revisionLock.withLock {
+            revision += 1
+            requestRun = nil
+        }
         config = nil
         permission = .notRequested
         events = []; calendars = []; loading = false; error = nil
@@ -179,76 +196,68 @@ final class CalendarService: ObservableObject {
     func open(config: Config) { load(config: config, mayRequest: true) }
     /// Settings can inspect authorization and load calendars without asking for access.
     func refreshWithoutRequest(config: Config) { load(config: config, mayRequest: false) }
-    /// Keeps events fresh for the bar's Join button without opening the flyout. It only reads when full access
-    /// was already granted, so it never shows a permission prompt.
+    /// Keeps events fresh for the bar's Join button without opening the flyout or asking for access.
     func backgroundRefresh(config: Config) {
-        guard config.calendarEnabled, config.calendarJoinEnabled,
-              EKEventStore.authorizationStatus(for: .event) == .fullAccess ||
-              permission == .granted || !events.isEmpty || !calendars.isEmpty else { return }
-        load(config: config, mayRequest: false)
+        guard config.calendarEnabled, config.calendarJoinEnabled else { return }
+        load(config: config, mayRequest: false, background: true)
     }
     func refresh() {
         guard let config else { return }
         load(config: config, mayRequest: false)
     }
-    private func load(config: Config, mayRequest: Bool) {
+    private func load(config: Config, mayRequest: Bool, background: Bool = false) {
         precondition(Thread.isMainThread)
         guard let runID else { return }
         self.config = config
         let token = revisionLock.withLock {
             revision += 1
+            requestRun = config.calendarEnabled ? runID : nil
             return revision
         }
-        if !mayRequest && MenuTracking.isTracking {
-            refreshDeferred = true
-            MenuTracking.noteSource("calendar.refreshDeferred")
-            return
-        }
-        refreshDeferred = false
+        let deferRead = !mayRequest && MenuTracking.isTracking
+        refreshDeferred = deferRead
+        if deferRead { MenuTracking.noteSource("calendar.refreshDeferred") }
         guard config.calendarEnabled else { events = []; calendars = []; loading = false; error = nil; return }
-        let initialPermission = CalendarPermission.from(EKEventStore.authorizationStatus(for: .event))
-        if permission != .requesting || initialPermission != .notRequested { permission = initialPermission }
-        if initialPermission != .granted { calendars = []; events = [] }
-        loading = true
+        if !deferRead, !loading, !background || permission == .granted { loading = true }
         queue.async { [weak self] in
             guard let self else { return }
-            guard mayRequest || self.isCurrent(token) else { return }
-            let store = self.eventStore ?? self.makeStore()
-            self.eventStore = store
+            guard self.isCurrent(token) || (mayRequest && self.canRequest(in: runID)) else { return }
             let status = EKEventStore.authorizationStatus(for: .event)
             if (status == .notDetermined || status == .writeOnly) && mayRequest && !self.requesting {
+                guard self.canRequest(in: runID) else { return }
+                let store = self.eventStore ?? self.makeStore()
+                guard self.canRequest(in: runID) else { return }
+                self.eventStore = store
                 self.requesting = true; self.requestError = nil
                 self.publish(.requesting, token: token)
-                DispatchQueue.main.async {
-                    // Admission is checked on main immediately before the system prompt.
-                    guard self.runID == runID, self.config?.calendarEnabled == true else {
-                        self.queue.async { if self.eventStore === store { self.requesting = false } }
-                        return
-                    }
-                    store.requestFullAccessToEvents { [weak self] granted, failure in
-                        guard let self else { return }
-                        self.queue.async {
-                            guard self.eventStore === store else { return }
-                            if granted { store.reset() }
-                            self.requesting = false; self.requestError = failure?.localizedDescription
-                            DispatchQueue.main.async { if self.runID == runID { self.refresh() } }
-                        }
+                store.requestFullAccessToEvents { [weak self] granted, failure in
+                    guard let self else { return }
+                    self.queue.async {
+                        guard self.eventStore === store else { return }
+                        if granted { store.reset() }
+                        self.requesting = false; self.requestError = failure?.localizedDescription
+                        DispatchQueue.main.async { if self.runID == runID { self.refresh() } }
                     }
                 }
                 return
             }
             guard status == .fullAccess else {
-                let permission: CalendarPermission = self.requesting ? .requesting :
+                let awaitingPrompt = self.requesting && (status == .notDetermined || status == .writeOnly)
+                let permission: CalendarPermission = awaitingPrompt ? .requesting :
                     CalendarPermission.from(status)
                 self.publish(permission, failure: self.requestError, token: token)
                 return
             }
+            guard !deferRead, self.isCurrent(token) else { return }
+            let store = self.eventStore ?? self.makeStore()
+            guard self.isCurrent(token) else { return }
+            self.eventStore = store
             let calendars = store.calendars(for: .event)
             let choices = calendars.map { CalendarChoice(id: $0.calendarIdentifier, title: $0.title,
                 sourceID: $0.source?.sourceIdentifier ?? "local", sourceTitle: $0.source?.title ?? calendarText("On My Mac", "En mi Mac"), tint: CalendarTint($0.cgColor)) }
                 .sorted { ($0.sourceTitle, $0.title, $0.id) < ($1.sourceTitle, $1.title, $1.id) }
             if self.catalogOnly {
-                self.publish(.granted, calendars: choices, token: token)
+                self.publishSnapshot(calendars: choices, token: token)
                 return
             }
             let selected = calendars.filter { !config.calendarExcludedIDs.contains($0.calendarIdentifier) }
@@ -256,7 +265,10 @@ final class CalendarService: ObservableObject {
             var snapshots: [UpcomingEvent] = []
             if !selected.isEmpty {
                 let predicate = store.predicateForEvents(withStart: Calendar.current.startOfDay(for: now), end: end, calendars: selected)
-                snapshots = store.events(matching: predicate).filter { $0.status != .canceled }.compactMap { event -> UpcomingEvent? in
+                let matches = store.events(matching: predicate)
+                guard self.isCurrent(token) else { return }
+                snapshots = matches.compactMap { event -> UpcomingEvent? in
+                    guard event.status != .canceled else { return nil }
                     guard let start = event.startDate, let end = event.endDate, let calendar = event.calendar, end > start else { return nil }
                     let identifier = event.eventIdentifier ?? event.calendarItemIdentifier
                     return UpcomingEvent(id: calendar.calendarIdentifier + ":" + identifier + ":" + String(start.timeIntervalSince1970),
@@ -266,22 +278,38 @@ final class CalendarService: ObservableObject {
                         joinURL: CalendarLogic.videoURL([event.url?.absoluteString, event.location, event.notes]))
                 }
             }
-            self.publish(.granted, calendars: choices, events: CalendarLogic.visible(snapshots, now: now, until: end), token: token)
+            self.publishSnapshot(calendars: choices, events: CalendarLogic.visible(snapshots, now: now, until: end), token: token)
         }
     }
     private func isCurrent(_ token: Int) -> Bool {
         revisionLock.withLock { token == revision }
     }
 
+    private func canRequest(in run: UUID) -> Bool {
+        revisionLock.withLock { requestRun == run }
+    }
+
+    private func publishSnapshot(calendars: [CalendarChoice], events: [UpcomingEvent] = [], token: Int) {
+        let permission = CalendarPermission.from(EKEventStore.authorizationStatus(for: .event))
+        if permission == .granted {
+            publish(.granted, calendars: calendars, events: events, token: token)
+        } else {
+            publish(permission, token: token)
+        }
+    }
+
     private func publish(_ permission: CalendarPermission, calendars: [CalendarChoice] = [], events: [UpcomingEvent] = [], failure: String? = nil, token: Int) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(token) else { return }
-            if MenuTracking.isTracking {
+            if MenuTracking.isTracking && (permission == .granted || permission == .requesting) {
                 self.refreshDeferred = true
                 return
             }
-            self.permission = permission; self.calendars = calendars; self.events = events
-            self.loading = permission == .requesting; self.error = failure
+            if self.permission != permission { self.permission = permission }
+            if !self.calendars.isEmpty || !calendars.isEmpty { self.calendars = calendars }
+            if !self.events.isEmpty || !events.isEmpty { self.events = events }
+            if self.loading != (permission == .requesting) { self.loading = permission == .requesting }
+            if self.error != failure { self.error = failure }
         }
     }
 }

@@ -8,7 +8,7 @@ struct Config {
 }
 
 enum MenuTracking {
-    static let isTracking = false
+    static var isTracking = false
     static let didEnd = Notification.Name("fixture.menuEnded")
     static func noteSource(_ source: String) {}
 }
@@ -40,7 +40,7 @@ struct Event {
     let calendar: EventCalendar? = EventCalendar()
     let eventIdentifier: String? = "meeting"
     let calendarItemIdentifier = "meeting"
-    let title: String? = "Fixture meeting"
+    let title: String?
     let isAllDay = false
     let location: String? = nil
     let notes: String? = nil
@@ -48,24 +48,50 @@ struct Event {
 }
 
 final class EKEventStore {
-    static var status = EKAuthorizationStatus.fullAccess
-    static func authorizationStatus(for entity: Entity) -> EKAuthorizationStatus { status }
     static let readStarted = DispatchSemaphore(value: 0)
     static let resumeRead = DispatchSemaphore(value: 0)
     private static let lock = NSLock()
     private static var readCount = 0
     private static var holdNextRead = false
+    private static var access = EKAuthorizationStatus.fullAccess
+    private static var meetingTitle = "Fixture meeting"
+    private static var expectsRequest = false
+    private static var requestCount = 0
+
+    static var status: EKAuthorizationStatus {
+        get { lock.withLock { access } }
+        set { lock.withLock { access = newValue } }
+    }
+    static func authorizationStatus(for entity: Entity) -> EKAuthorizationStatus {
+        precondition(!Thread.isMainThread)
+        return status
+    }
+    static func useMeeting(_ title: String) { lock.withLock { meetingTitle = title } }
 
     static var reads: Int { lock.withLock { readCount } }
+    static var requests: Int { lock.withLock { requestCount } }
     static func holdRead() { lock.withLock { holdNextRead = true } }
+    static func expectAccessRequest() { lock.withLock { expectsRequest = true } }
 
-    func reset() {}
+    init() { precondition(!Thread.isMainThread) }
+    func reset() { precondition(!Thread.isMainThread) }
     func requestFullAccessToEvents(_ reply: (Bool, Error?) -> Void) {
-        preconditionFailure("A background refresh must never request access")
+        precondition(!Thread.isMainThread)
+        Self.lock.withLock {
+            precondition(Self.expectsRequest, "A background refresh must never request access")
+            Self.expectsRequest = false
+            Self.requestCount += 1
+            Self.access = .fullAccess
+        }
+        reply(true, nil)
     }
-    func calendars(for entity: Entity) -> [EventCalendar] { [EventCalendar()] }
+    func calendars(for entity: Entity) -> [EventCalendar] {
+        precondition(!Thread.isMainThread)
+        return [EventCalendar()]
+    }
     func predicateForEvents(withStart start: Date, end: Date, calendars: [EventCalendar]) -> Int { calendars.count }
     func events(matching predicate: Int) -> [Event] {
+        precondition(!Thread.isMainThread)
         let held = Self.lock.withLock {
             Self.readCount += 1
             defer { Self.holdNextRead = false }
@@ -75,37 +101,50 @@ final class EKEventStore {
             Self.readStarted.signal()
             precondition(Self.resumeRead.wait(timeout: .now() + 5) == .success)
         }
-        return [Event()]
+        return [Event(title: Self.lock.withLock { Self.meetingTitle })]
     }
 }
 
 func calendarText(_ english: String, _ spanish: String) -> String { english }
 
-func waitForRefresh(_ service: CalendarService) {
+func waitUntil(_ message: String, _ condition: () -> Bool) {
     let deadline = Date().addingTimeInterval(5)
-    while service.loading && Date() < deadline {
+    while !condition() && Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
-    precondition(!service.loading, "Calendar refresh did not finish")
+    precondition(condition(), message)
 }
 
-let service = CalendarService()
+func waitForRefresh(_ service: CalendarService) {
+    waitUntil("Calendar refresh did not finish") { !service.loading }
+}
+
+let workspace = NotificationCenter()
+let service = CalendarService(workspaceNotifications: workspace)
 let config = Config()
 service.start()
 service.backgroundRefresh(config: config)
-waitForRefresh(service)
+waitUntil("First background refresh did not load meetings") { !service.events.isEmpty }
 precondition(CalendarLogic.joinCandidate(service.events, now: Date(), dismissed: []) != nil)
 
 EKEventStore.status = .denied
+MenuTracking.isTracking = true
 service.backgroundRefresh(config: config)
+waitUntil("A denied refresh must clear meetings even while a menu is open") { service.permission == .denied }
 precondition(service.events.isEmpty && service.calendars.isEmpty, "A denied tick must clear the previous snapshot")
-precondition(service.permission == .denied)
+waitForRefresh(service)
+MenuTracking.isTracking = false
+NotificationCenter.default.post(name: MenuTracking.didEnd, object: nil)
 waitForRefresh(service)
 
-let unopened = CalendarService(makeStore: { preconditionFailure("A denied idle tick must not create a store") })
+let unopened = CalendarService(workspaceNotifications: workspace, makeStore: {
+    preconditionFailure("A denied idle tick must not create a store")
+})
 unopened.start()
 unopened.backgroundRefresh(config: config)
+waitUntil("The idle refresh did not check authorization") { unopened.permission == .denied }
 precondition(!unopened.loading)
+unopened.stop()
 print("PASS calendar clears a denied snapshot and skips idle denied refreshes")
 
 func queueRefreshBurst() {
@@ -116,7 +155,13 @@ func queueRefreshBurst() {
 }
 
 EKEventStore.status = .fullAccess
+service.refreshWithoutRequest(config: config)
+waitForRefresh(service)
+let shownMeeting = service.events.first?.id
+precondition(shownMeeting != nil)
 queueRefreshBurst()
+precondition(service.loading)
+precondition(service.events.first?.id == shownMeeting, "In-flight refreshes should keep the granted snapshot visible")
 let beforeBurstDrains = EKEventStore.reads
 EKEventStore.resumeRead.signal()
 waitForRefresh(service)
@@ -128,6 +173,48 @@ let beforeRestart = EKEventStore.reads
 service.start()
 service.backgroundRefresh(config: config)
 EKEventStore.resumeRead.signal()
-waitForRefresh(service)
+waitUntil("The restarted tray did not reload meetings") { !service.events.isEmpty }
 precondition(EKEventStore.reads == beforeRestart + 1, "Only the new tray run should read events after stop")
 print("PASS calendar skips superseded and stopped refreshes")
+
+for (notification, title) in [(NSWorkspace.didWakeNotification, "After wake"),
+                              (NSWorkspace.sessionDidBecomeActiveNotification, "After returning to the session"),
+                              (.EKEventStoreChanged, "After a Calendar account update")] {
+    EKEventStore.holdRead()
+    EKEventStore.useMeeting(title)
+    let previous = service.events.first?.title
+    let center = notification == .EKEventStoreChanged ? NotificationCenter.default : workspace
+    center.post(name: notification, object: nil)
+    precondition(EKEventStore.readStarted.wait(timeout: .now() + 5) == .success)
+    precondition(service.events.first?.title == previous && service.permission == .granted)
+    EKEventStore.resumeRead.signal()
+    waitUntil("Calendar did not refresh after \(notification)") { service.events.first?.title == title }
+}
+EKEventStore.holdRead()
+service.backgroundRefresh(config: config)
+precondition(EKEventStore.readStarted.wait(timeout: .now() + 5) == .success)
+EKEventStore.status = .denied
+EKEventStore.resumeRead.signal()
+waitUntil("A read that started with access must honor revocation before publication") {
+    service.permission == .denied && service.events.isEmpty && service.calendars.isEmpty
+}
+service.stop()
+workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+precondition(service.events.isEmpty && !service.loading)
+print("PASS calendar preserves granted meetings and refreshes after wake, session return and account changes")
+
+service.start()
+EKEventStore.status = .fullAccess
+EKEventStore.holdRead()
+service.refreshWithoutRequest(config: config)
+precondition(EKEventStore.readStarted.wait(timeout: .now() + 5) == .success)
+EKEventStore.expectAccessRequest()
+EKEventStore.status = .notDetermined
+service.open(config: config)
+service.refresh()
+EKEventStore.resumeRead.signal()
+waitUntil("A superseding refresh erased the explicit permission request") {
+    EKEventStore.requests == 1 && service.permission == .granted && !service.events.isEmpty
+}
+service.stop()
+print("PASS calendar honors an explicit permission request queued before an automatic refresh")
