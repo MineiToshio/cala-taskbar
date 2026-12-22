@@ -37,6 +37,11 @@ final class MusicYouTubeClient: YTMClient {
     private var artistEndpoints: [String: Data] = [:]
     private var confirmedRatings: [String: YTMRating] = [:]
     private var mutating = false
+    private var actionSampleRevision = 0
+
+    private final class SnapshotPoll {
+        var first = true
+    }
 
     init(player: MusicWebPlayer) { self.player = player }
 
@@ -378,15 +383,29 @@ final class MusicYouTubeClient: YTMClient {
 
     func snapshots() -> AsyncStream<YTMSnapshot> {
         // Unfolding ties the WebKit read and its timeout to the consuming view task's lifetime.
-        AsyncStream(unfolding: { [weak self] in
-            guard let self, !Task.isCancelled else { return nil }
-            let result = await self.sample()
-            do { try await Task.sleep(for: .milliseconds(700)) } catch { return nil }
-            return result
+        let poll = SnapshotPoll()
+        return AsyncStream(unfolding: { @MainActor [weak self] in
+            guard let self else { return nil }
+            while !Task.isCancelled {
+                if !poll.first {
+                    do { try await Task.sleep(for: .milliseconds(700)) } catch { return nil }
+                }
+                guard !Task.isCancelled else { return nil }
+                poll.first = false
+                let revision = self.actionSampleRevision
+                let result = await self.readSnapshot()
+                if self.actionSampleRevision == revision, !Task.isCancelled { return result }
+            }
+            return nil
         })
     }
 
     func sample() async -> YTMSnapshot {
+        actionSampleRevision &+= 1
+        return await readSnapshot()
+    }
+
+    private func readSnapshot() async -> YTMSnapshot {
         do { return try await reading().snapshot }
         catch YTMError.sessionExpired { return YTMSnapshot(session: .signedOut) }
         catch { return YTMSnapshot() }
