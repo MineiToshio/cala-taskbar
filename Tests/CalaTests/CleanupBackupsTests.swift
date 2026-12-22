@@ -51,6 +51,7 @@ final class CleanupBackupsTests: XCTestCase {
         func shown(_ copies: [CalaBackup]) -> [String] { copies.map { details[$0.id] ?? "" } }
 
         XCTAssertNil(details[unique.id])
+        XCTAssertEqual(CleanupBackups.details([unique, unique]).count, 1)
         XCTAssertEqual(Set(shown(days)).count, 2)
         XCTAssertTrue(shown(days)[0].hasPrefix("web · 6 mar 2026"), shown(days)[0])
         XCTAssertFalse(shown(days).contains { $0.contains("22222222") || $0.contains("33333333") })
