@@ -1664,13 +1664,25 @@ func checkReviewFindings() async throws {
     do {
         let world = FakeIMAPWorld(uids: base)
         world.mutate { $0.constrained = false }
-        world.on("UID FETCH 1:3 (UID RFC822.SIZE BODYSTRUCTURE)", .timeOut, times: 99)
+        let prefetch = "UID FETCH 1:3 (UID RFC822.SIZE BODYSTRUCTURE)"
+        world.on(prefetch, .timeOut, times: 99)
         let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-cache-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: cacheDirectory) }
         let h = try MailHarness(world: world, cache: MailBodyCache(directory: cacheDirectory))
         defer { h.finish() }
         h.service.start()
-        _ = await waitFor { world.count("UID FETCH 1:3 (UID RFC822.SIZE BODYSTRUCTURE)") >= 1 }
+        let injected = await waitFor { world.log.contains { $0.command == prefetch && $0.status == "timeout" } }
+        expect("I3 prefetch timeout: the server injects the timeout", injected)
+        if injected {
+            let resumed = await waitFor {
+                let entries = world.log
+                guard let timeout = entries.firstIndex(where: { $0.command == prefetch && $0.status == "timeout" }) else { return false }
+                return world.isIdle && entries.dropFirst(timeout + 1).contains {
+                    $0.connection == entries[timeout].connection && $0.command == "IDLE"
+                }
+            }
+            expect("I3 prefetch timeout: the same connection returns to IDLE after the timeout", resumed)
+        }
         _ = await waitFor(3.5) { false }   // long enough for a quick reconnect and a 2 s backoff retry
         expect("I3 prefetch timeout: the list stays and no notice is shown", h.service.messages.count == 3 && h.service.notices.isEmpty)
         expect("I3 a timed-out prefetch keeps the connection (no reconnect)", world.connectionCount == 1)
