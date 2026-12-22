@@ -53,6 +53,7 @@ final class DiskSpaceCache: @unchecked Sendable {
     private var readCount = 0
     private var measuring = false
     private var generation = 0
+    private var callbacks: [(Reading) -> Void] = []
 
     /// A reading and the order it was started in: a later-started measurement has a higher `sequence`, so a
     /// publisher can drop a result that is older than one it already showed.
@@ -75,19 +76,23 @@ final class DiskSpaceCache: @unchecked Sendable {
         set { condition.withLock { deleting = newValue } }
     }
 
+    private func isFresh(at now: Date, maxAge: TimeInterval? = nil) -> Bool {
+        guard let cached else { return false }
+        let limit = maxAge ?? (deleting ? Self.activeAge : Self.idleAge)
+        // A failed reading is retried sooner than a good one, but never in a tight loop.
+        let allowed = cached.info == nil ? min(limit, Self.activeAge) : limit
+        return now.timeIntervalSince(cached.readAt) < allowed && now >= cached.readAt
+    }
+
     /// The last reading if it is young enough, otherwise a new one. While another caller is measuring, the
     /// previous (possibly older, possibly nil) value is returned at once. `maxAge` overrides the default.
     func current(maxAge: TimeInterval? = nil) -> DiskInfo? {
         condition.lock()
         let now = clock()
-        let limit = maxAge ?? (deleting ? Self.activeAge : Self.idleAge)
-        if let cached {
-            // A failed reading is retried sooner than a good one, but never in a tight loop.
-            let allowed = cached.info == nil ? min(limit, Self.activeAge) : limit
-            if now.timeIntervalSince(cached.readAt) < allowed, now >= cached.readAt {
-                condition.unlock()
-                return cached.info
-            }
+        if isFresh(at: now, maxAge: maxAge) {
+            let info = cached?.info
+            condition.unlock()
+            return info
         }
         if measuring {
             let stale = cached?.info
@@ -100,6 +105,45 @@ final class DiskSpaceCache: @unchecked Sendable {
         let sequence = lastSequence
         condition.unlock()
         return measure(startedAt: now, epoch: epoch, sequence: sequence).info
+    }
+
+    /// Returns the cached reading immediately. If it needs refreshing, calls back on main when it is ready.
+    func currentAsync(_ updated: @escaping (Reading) -> Void) -> Reading? {
+        condition.withLock {
+            let now = clock()
+            if !isFresh(at: now) {
+                callbacks.append(updated)
+                if !measuring { scheduleMeasurement(startedAt: now) }
+            }
+            return cached.map { Reading(info: $0.info, sequence: $0.sequence) }
+        }
+    }
+
+    /// Called with the condition held.
+    private func scheduleMeasurement(startedAt: Date) {
+        measuring = true
+        lastSequence += 1
+        let epoch = generation, sequence = lastSequence
+        DispatchQueue.global(qos: .utility).async {
+            _ = self.measure(startedAt: startedAt, epoch: epoch, sequence: sequence)
+        }
+    }
+
+    private func deliver() {
+        let delivery: (Reading, [(Reading) -> Void])? = condition.withLock {
+            guard !callbacks.isEmpty, !measuring else { return nil }
+            guard let cached else {
+                // An invalidation arrived after the reader finished but before main could publish it.
+                scheduleMeasurement(startedAt: clock())
+                return nil
+            }
+            let delivery = (Reading(info: cached.info, sequence: cached.sequence), callbacks)
+            callbacks.removeAll()
+            return delivery
+        }
+        if let (reading, callbacks) = delivery {
+            for update in callbacks { update(reading) }
+        }
     }
 
     /// A reading that started after this call. Waits for one in flight, then measures if that one is too old.
@@ -142,6 +186,10 @@ final class DiskSpaceCache: @unchecked Sendable {
         // A reading that began before an `invalidate()` may predate the change it was invalidated for.
         if epoch == generation { cached = (info, startedAt, sequence) }
         measuring = false
+        if !callbacks.isEmpty {
+            if epoch == generation { DispatchQueue.main.async { self.deliver() } }
+            else { scheduleMeasurement(startedAt: clock()) }
+        }
         condition.broadcast()
         condition.unlock()
         return Reading(info: info, sequence: sequence)

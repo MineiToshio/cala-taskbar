@@ -35,6 +35,7 @@ final class TaskbarModel: ObservableObject {
     @Published var launching: Set<String> = []
     @Published var batt: (pct: Int, charging: Bool, isCharging: Bool)?
     @Published var disk: DiskInfo?
+    private var diskSequence = 0
     @Published var wifiOn = true
     @Published var wifiConnected = true
     @Published var volume: Float = 0.5
@@ -240,6 +241,21 @@ final class TaskbarModel: ObservableObject {
                 url: a.bundleURL, pid: a.processIdentifier, pinned: pinned)
     }
 
+    func refreshDisk(onUpdate: ((DiskInfo?) -> Void)? = nil) {
+        let reading = DiskSpaceCache.shared.currentAsync { [weak self] reading in
+            guard let self else { return }
+            self.publishDisk(reading)
+            onUpdate?(self.disk)
+        }
+        if let reading { publishDisk(reading) }
+    }
+
+    private func publishDisk(_ reading: DiskSpaceCache.Reading) {
+        guard let info = reading.info, reading.sequence > diskSequence else { return }
+        diskSequence = reading.sequence
+        if disk != info { disk = info }
+    }
+
     /// Reads the live state of the shown tray items only: a hidden item costs nothing.
     func refreshTray() {
         guard let run = trayRunID else { return }
@@ -248,10 +264,7 @@ final class TaskbarModel: ObservableObject {
             let battery = SystemTray.battery()
             if batt?.pct != battery?.pct || batt?.charging != battery?.charging || batt?.isCharging != battery?.isCharging { batt = battery }
         }
-        if TrayServicePlan.readsDiskInfo(shown) {
-            let diskNow = DiskSpaceCache.shared.current()
-            if disk != diskNow { disk = diskNow }
-        }
+        if TrayServicePlan.readsDiskInfo(shown) { refreshDisk() }
         if shown.contains(trayWifi) {
             let wifi = SystemTray.wifiOn() ?? true
             if wifiOn != wifi { wifiOn = wifi }
