@@ -3921,9 +3921,13 @@ widgetSheet.addEventListener('keydown',event=>{
   if(event.key==='ArrowRight'){event.preventDefault();stepWidget(1);}
 });
 widgetSheet.addEventListener('click',event=>{ if(event.target===widgetSheet)widgetSheet.close(); });
-// Esc closes the sheet even when focus is inside its panel (the scene would otherwise only close the panel).
+// Let the scene dismiss its menu or cancel a Tasks edit before closing the sheet.
 widgetSheet.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&displays.widgets.nativeMenu.hidden){event.preventDefault();event.stopPropagation();widgetSheet.close();}
+  if(event.key!=='Escape')return;
+  const scene=displays.widgets;
+  if(!scene.nativeMenu.hidden)return;
+  if(scene.panelId==='tasks'&&scene.flyout.contains(event.target)&&(scene.sample.taskAdding||scene.sample.taskEditing!==null))return;
+  event.preventDefault();event.stopPropagation();widgetSheet.close();
 },true);
 widgetSheet.addEventListener('close',()=>{
   displays.widgets.closePanel();

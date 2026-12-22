@@ -68,6 +68,16 @@ run(async()=>{const b=await launch(engine);try{
     await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
     assert.equal(await p.evaluate(()=>document.activeElement.dataset.widget),id,'focus back on '+id);
   }
+  // Escape cancels the Tasks editor before dismissing the sheet.
+  await p.locator('#widget-grid [data-widget=tasks]').press('Enter');
+  const tasks=p.locator('#widget-display [data-panel=tasks]');
+  await tasks.locator('[data-action=task-add]').press('Enter');
+  await tasks.locator('input[name=task]').fill('Unsaved task');
+  await p.keyboard.press('Escape');
+  assert.equal(await p.locator('#widget-sheet').evaluate(sheet=>sheet.open),true);
+  assert.equal(await tasks.locator('.task-form').count(),0);
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open&&document.activeElement?.dataset.widget==='tasks');
   // Fix round #2, #3 and #9: in light mode the sheet's replica is light like the hero; Mail shows its panel; the big clock reads.
   await p.emulateMedia({colorScheme:'light'});
   for(const id of ['calendar','mail']){
