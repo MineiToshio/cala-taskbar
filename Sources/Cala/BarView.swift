@@ -302,16 +302,17 @@ struct JoinPill: View {
     }
 }
 
-private struct VisibleTimeline<Schedule: TimelineSchedule, Content: View>: View {
+/// Every second while shown. Out of view once a minute is enough: showing it again draws the current time at once.
+private struct VisibleTimeline<Content: View>: View {
     let shown: Bool
-    let schedule: Schedule
     @ViewBuilder let content: (Date) -> Content
 
     var body: some View {
+        // The entry's date can be older than now (just shown, after sleep) or a few milliseconds ahead of it.
         if shown {
-            TimelineView(schedule) { _ in content(.now) }
+            TimelineView(.periodic(from: .now, by: 1)) { content(max($0.date, .now)) }
         } else {
-            content(.now)
+            TimelineView(.everyMinute) { content(max($0.date, .now)) }
         }
     }
 }
@@ -321,7 +322,7 @@ struct ClockView: View {
     let shown: Bool
     let screenKey: String
     var body: some View {
-        VisibleTimeline(shown: shown, schedule: .everyMinute) { now in
+        VisibleTimeline(shown: shown) { now in
             VStack(alignment: .trailing, spacing: 0) {
                 Text(now, format: .dateTime.hour().minute())
                 Text(now, format: .dateTime.day().month().year())
@@ -548,7 +549,7 @@ struct UsageFace: View {
     /// In the More panel each service fills one slot, so it lines up with the icons above and below.
     var slot: CGFloat?
     var body: some View {
-        VisibleTimeline(shown: model.onConsole, schedule: .periodic(from: .now, by: 1)) { now in
+        VisibleTimeline(shown: model.onConsole) { now in
             HStack(spacing: slot == nil ? 10 : 0) {
                 ForEach(model.usage.filter(\.available)) { state in
                     let remaining = state.remaining(now)
@@ -572,7 +573,7 @@ struct UsageTrayView: View {
     let hovering: Bool
     let shown: Bool
     var body: some View {
-        VisibleTimeline(shown: shown, schedule: .periodic(from: .now, by: 1)) { now in
+        VisibleTimeline(shown: shown) { now in
             let states = model.usage.filter(\.available)
             if !states.isEmpty {
                 HStack(spacing: 10) {
