@@ -14,7 +14,7 @@ swift=(swift -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}")
 swiftc -O -D CALA_UPDATE_TEST -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-update" "$helper"
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/check" "$check"
 "$out/check" "$out/cala-update" "$out"
-python3 - "$helper" <<'PYCHECK'
+python3 -E - "$helper" <<'PYCHECK'
 from pathlib import Path
 import sys
 source = Path(sys.argv[1]).read_text()

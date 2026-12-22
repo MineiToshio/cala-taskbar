@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-python3 - <<'PY'
+python3 -E - <<'PY'
 import json
 import os
 import subprocess

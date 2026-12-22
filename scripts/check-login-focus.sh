@@ -10,7 +10,7 @@ if [[ $# == 0 ]]; then
     swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/check" \
         Helpers/cala-login-focus/RecentUsers.swift Sources/Cala/{LoginFocusHelper,LoginFocusXPC}.swift Checks/LoginFocus/main.swift
     "$out/check" "$out"
-    python3 Checks/LoginFocus/installer.py "$out"
+    python3 -E Checks/LoginFocus/installer.py "$out"
     exit
 fi
 
@@ -28,7 +28,7 @@ codesign --verify --deep --strict "$app"
 codesign --verify --all-architectures --strict "$program"
 [[ "$(signature_field "$program" Identifier)" == "$service" ]]
 [[ "$(signature_field "$program" TeamIdentifier)" == "$(signature_field "$app" TeamIdentifier)" ]]
-python3 - "$app/Contents/MacOS/Cala" "$program" <<'PY'
+python3 -E - "$app/Contents/MacOS/Cala" "$program" <<'PY'
 import hashlib
 from pathlib import Path
 import re
