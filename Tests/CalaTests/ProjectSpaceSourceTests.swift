@@ -145,6 +145,23 @@ final class ProjectSpaceSourceTests: XCTestCase {
         }
     }
 
+    func testBareRepositoryInProjectCacheBlocksBothInventoryPaths() throws {
+        let checkout = try project("project", folder: false)
+        let base = "project/node_modules/mirror/"
+        for file in ["HEAD", "objects/data"] { try fixture.write(Data([1]), at: base + file) }
+        let source = ProjectSpaceSource()
+        var ctx = fixture.context(projects: [checkout])
+        XCTAssertEqual(source.discover(ctx).count, 1)
+        ctx.deferChecks = true
+        let offer = try XCTUnwrap(source.discover(ctx).first)
+        for file in ["refs/heads/main", "packed-refs"] {
+            try fixture.write(Data([2]), at: base + file)
+            XCTAssertTrue(source.prepareForMeasurement(offer, ctx).paths.isEmpty)
+            XCTAssertTrue(source.discover(fixture.context(projects: [checkout])).isEmpty)
+            try FileManager.default.removeItem(atPath: fixture.home + "/" + base + file)
+        }
+    }
+
     func testDirtyMarkersRequireReviewAndUnsafeFoldersStayExcluded() throws {
         let dirty = try project("dirty")
         try fixture.write(Data("{ \"changed\": true }".utf8), at: "dirty/package.json")

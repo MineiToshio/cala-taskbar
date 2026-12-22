@@ -1718,7 +1718,8 @@ enum WorktreeCleanupCore {
             metadataCount = 0
             walk(path, shouldContinue: { complete && !isCancelled() }, inspect)
         }
-        guard complete, !isCancelled(), files.ignored.isSubset(of: ignored), WorktreeDirectoryID.read(path) == id else { return nil }
+        guard complete, !isCancelled(), files.ignored.isSubset(of: ignored),
+              !holdsBareRepository(ignored), WorktreeDirectoryID.read(path) == id else { return nil }
         var remaining = CleanupLimits.snapshotMaxBytes
         var omitted = Set<String>()
         for change in node.changes where !change.status.contains("D") && change.status != "!!" {
@@ -1756,7 +1757,7 @@ enum WorktreeCleanupCore {
             readPinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled, preview: files,
                                 entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 })
         }
-        guard let inventory, inventory.identity == id else { return }
+        guard let inventory, inventory.identity == id, !holdsBareRepository(inventory.previewLosses) else { return }
         if node.mayExceedSnapshotLimits || node.verificationProblem != nil || node.filterReview != nil {
             guard let raw = try? rawTree(node, store: false) else { return }
             node.omittedFiles = Set(raw.omitted.keys)
@@ -1791,7 +1792,7 @@ enum WorktreeCleanupCore {
               let admin = node.adminPath, let metadata = pinnedInventory(admin, isCancelled: isCancelled, entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
               let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled,
                                               entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
-              let ignored = ignoredLosses(node.path) else { return }
+              let ignored = ignoredLosses(node.path), !holdsBareRepository(ignored) else { return }
         // An ignore rule proves exclusion from Git, never that the contents can be recreated.
         // Reconcile byte-for-byte so that normalization or a collapsed Git entry cannot hide a file.
         let listed = WorktreeGit.readData(["ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd: node.path)
@@ -1811,6 +1812,26 @@ enum WorktreeCleanupCore {
         node.ignoredPaths = ignored
         node.adminInventory = metadata
         node.pinnedInventory = inventory
+    }
+
+    /// Bare repositories keep HEAD, objects and refs directly in the repository folder.
+    private static func holdsBareRepository(_ paths: Set<Data>) -> Bool {
+        let head = Data("HEAD".utf8), suffix = Data("/HEAD".utf8)
+        let roots = Set(paths.compactMap { path -> Data? in
+            guard path == head || path.suffix(suffix.count) == suffix else { return nil }
+            return path.dropLast(head.count)
+        })
+        guard !roots.isEmpty else { return false }
+        let objects = Data("objects".utf8), refs = Data("refs".utf8), packed = Data("packed-refs".utf8)
+        var stores = Set<Data>(), references = Set<Data>()
+        for path in paths {
+            for part in path.split(separator: 47).dropLast() where part == objects || part == refs {
+                let root = path.prefix(upTo: part.startIndex)
+                guard roots.contains(root) else { continue }
+                if part == objects { stores.insert(root) } else { references.insert(root) }
+            }
+        }
+        return stores.contains { references.contains($0) || paths.contains($0 + packed) }
     }
 
     private static func ignoredLosses(_ path: String) -> Set<Data>? {
@@ -2854,6 +2875,7 @@ enum WorktreeCleanupCore {
 
         var fileCount: Int { entries.values.lazy.filter { !$0.isDirectory }.count }
         var metadataCount: Int { entries.values.lazy.filter { $0.hasMetadata || $0.hardLinked }.count }
+        var holdsBareRepository: Bool { WorktreeCleanupCore.holdsBareRepository(files) }
         fileprivate var files: Set<Data> { Set(entries.compactMap { $0.value.isDirectory ? nil : $0.key }) }
     }
 
@@ -3508,7 +3530,7 @@ enum WorktreeCleanupCore {
                   !result.contains(where: { relative(path, to: $0.path) != nil }),
                   let identity = WorktreeDirectoryID.read(path) else { continue }
             let inventory = pinInventory ? pinnedInventory(path, isCancelled: isCancelled, entryOwner: entryOwner) : nil
-            guard !pinInventory || inventory != nil,
+            guard !pinInventory || inventory?.holdsBareRepository == false,
                   realDirectoryChain(wt: wt, rel: rel), WorktreeDirectoryID.read(path) == identity else { continue }
             let state = markers.sorted().map { marker in
                 marker + "\0" + fingerprint(wt + "/" + marker, hash: hashes[marker])

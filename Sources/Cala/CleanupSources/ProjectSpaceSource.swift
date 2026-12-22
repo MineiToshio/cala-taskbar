@@ -132,7 +132,7 @@ struct ProjectSpaceSource: CleanupSource {
               CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
               WorktreeDirectoryID.read(offered.path) == offered.identity,
               let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner, onForeignOwner: onForeignOwner),
-              WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
+              !inventory.holdsBareRepository, WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
         var pinned = offered
         pinned.pinnedInventory = inventory
         return pinned
