@@ -221,13 +221,24 @@ func checkAttachmentFiles() throws {
 // MARK: (1) Attachments over the wire (.fast)
 
 func checkAttachmentWire() async throws {
+    weak var releasedWorld: FakeIMAPWorld?
+    do {
+        let world = FakeIMAPWorld(uids: [(1, false)])
+        releasedWorld = world
+        try await checkAttachmentWire(in: world)
+    }
+    _ = FakeIMAPWorld().connect()   // Replace the world retained for transcript diagnostics.
+    expect("ATT wire: a finished fixture releases its world", releasedWorld == nil)
+}
+
+private func checkAttachmentWire(in world: FakeIMAPWorld) async throws {
     let account = "unit@gmail.com"
-    let world = FakeIMAPWorld(uids: [(1, false)])
     world.mutate {
         $0.messages.append(.init(uid: 9, unread: true, raw: fixtureAttachments, structure: fixtureAttachmentsStructure))
         $0.messages.append(.init(uid: 10, unread: true, raw: fixtureMixed, structure: fixtureMixedStructure))
     }
     let imap = MailIMAP(socket: world.connect(), provider: .gmail, tuning: .fast)
+    defer { imap.close() }
     try await imap.open(email: account, password: "pw")
     let inbox = try await imap.synchronize(accountID: account)
     guard let row = inbox.messages.first(where: { $0.uid == 9 }), let mixedRow = inbox.messages.first(where: { $0.uid == 10 }) else {
@@ -284,6 +295,7 @@ func checkAttachmentWire() async throws {
     do { _ = try await imap.attachmentData(of: row, part: declared) } catch { hugeError = error }
     expect("ATT wire: a literal larger than the download limit is refused",
            { if case MailIMAPError.messageTooLarge? = hugeError { return true }; return false }())
+    expect("ATT wire: the oversized reply rule is discarded after use", world.locked { world.rules.isEmpty })
     start = world.log.count
     let tooBig = MailAttachment(section: "2", filename: "x", mime: "application/zip", size: 80 * 1024 * 1024, encoding: "base64")
     var tooBigError: Error?
@@ -973,7 +985,7 @@ func checkMailServiceAttachmentLists() async throws {
             h.service.panelClosed()
         }
         world.release()
-        let settled = removing ? world.connections.last?.isClosed == true : await h.settle()
+        let settled = removing ? world.latestConnectionClosed : await h.settle()
         expect("MailService drops an attachment list answered after \(removing ? "removal" : "panel close")",
                held && settled && h.service.attachmentLists.isEmpty)
     }

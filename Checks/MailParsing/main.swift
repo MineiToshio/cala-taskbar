@@ -1263,7 +1263,7 @@ private func checkMailCredentialOrder() async throws {
             if remove { await service.removeAccount(id) }
             else { try await service.addAccount(email: id, label: "Last", appPassword: second) }
         }
-        try await waitUntil { started && (remove || (world.connectionCount == 3 && world.connections.last?.isClosed == true)) }
+        try await waitUntil { started && (remove || (world.connectionCount == 3 && world.latestConnectionClosed)) }
         var atQuit: [MailAccount]?
         let waiting = service.deferQuitIfSaving { atQuit = service.accounts }
         expect("Quit waits for the credential write", waiting && atQuit == nil)
