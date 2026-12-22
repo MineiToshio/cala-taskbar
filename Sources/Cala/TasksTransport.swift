@@ -24,10 +24,11 @@ enum TasksTransport {
         return status == 400 && (try? JSONDecoder().decode(GoogleTokenResponse.self, from: body))?.error == "invalid_token"
     }
 
+    /// True once none is left. URLCache removes them on disk a little later, so the next launch confirms it.
     static func removeLegacyResponses(database: URL, cache: URLCache) -> Bool {
         guard let urls = cachedTasksURLs(database: database) else { return false }
         for url in urls { cache.removeCachedResponse(for: URLRequest(url: url)) }
-        return true
+        return urls.isEmpty
     }
 
     // URLCache removes responses by request. Read the old request URLs without changing its database.
@@ -39,6 +40,7 @@ enum TasksTransport {
         let status = sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil)
         defer { sqlite3_close(db) }
         guard status == SQLITE_OK else { return nil }
+        sqlite3_busy_timeout(db, 2000)
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT request_key FROM cfurl_cache_response", -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }

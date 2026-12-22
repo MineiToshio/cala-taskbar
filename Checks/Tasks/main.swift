@@ -321,7 +321,8 @@ func checkLegacyCache() throws {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
     let path = directory.appendingPathComponent("Cache.db")
-    let cache = RecordingTasksCache(memoryCapacity: 0, diskCapacity: 0, directory: directory)
+    // Its own folder: a URLCache opens the Cache.db it finds.
+    let cache = RecordingTasksCache(memoryCapacity: 0, diskCapacity: 0, directory: directory.appendingPathComponent("cache"))
     expect("an absent legacy cache needs no migration", TasksTransport.removeLegacyResponses(database: path, cache: cache))
     var db: OpaquePointer?
     expect("open fixture database", sqlite3_open(path.path, &db) == SQLITE_OK)
@@ -334,11 +335,14 @@ func checkLegacyCache() throws {
           ('https://www.googleapis.com/other'),
           ('https://example.org/?next=https://tasks.googleapis.com/tasks');
         """
+    defer { sqlite3_close(db) }
     expect("write fixture requests", sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
-    expect("close fixture database", sqlite3_close(db) == SQLITE_OK)
-    expect("remove only cached requests to Tasks hosts", TasksTransport.removeLegacyResponses(database: path, cache: cache)
+    expect("remove only cached requests to Tasks hosts", !TasksTransport.removeLegacyResponses(database: path, cache: cache)
            && cache.removed.map(\.absoluteString) == ["https://tasks.googleapis.com/tasks/v1/lists/L/tasks?pageToken=P",
                                                        "https://oauth2.googleapis.com/token"])
+    let gone = "DELETE FROM cfurl_cache_response WHERE request_key LIKE 'https://tasks.googleapis.com/%' OR request_key LIKE '%/token'"
+    expect("remove fixture requests", sqlite3_exec(db, gone, nil, nil, nil) == SQLITE_OK)
+    expect("the migration ends when no Tasks request is left", TasksTransport.removeLegacyResponses(database: path, cache: cache))
 }
 
 try checkLegacyCache()
