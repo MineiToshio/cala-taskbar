@@ -85,7 +85,8 @@ const [url,engine,shots]=process.argv.slice(2);
     assert.equal(await settings.evaluate(el=>document.activeElement===el),true);
     assert.deepEqual(await panel.evaluate(scroll),position,`${width}px Weather scroll stays in place`);
     await page.keyboard.press('Escape');
-    await page.waitForFunction(()=>document.activeElement?.dataset.widget==='weather');
+    // Native focus restoration can precede the dialog's close handler, which cancels the timer.
+    await page.waitForFunction(()=>displays.widgets.flyout.hidden&&document.activeElement?.dataset.widget==='weather');
     await page.clock.fastForward(3_600_000);
     assert.equal(await hour.getAttribute('datetime'),new Date(next).toISOString(),'closed panel forecast stays untouched');
     console.log(`${width}px → actualización con el panel abierto, teclado y desplazamiento verificados`);
@@ -125,7 +126,29 @@ const [url,engine,shots]=process.argv.slice(2);
   }
   for(const [width,height] of [[320,640],[768,1024],[1024,768]]){
     await page.setViewportSize({width,height});await gotoHome(page,url+'?stress=1');
-    await page.locator('#language').selectOption('es');await page.evaluate(()=>{
+    await page.locator('#language').selectOption('es');
+    if(width===320){
+      await page.locator('#widget-grid [data-widget=system]').press('Enter');
+      const panel=page.locator('#widget-display .flyout');
+      const fits=control=>control.evaluate(button=>{
+        const flyout=button.closest('.flyout'),stage=button.closest('.display').getBoundingClientRect();
+        const rect=flyout.getBoundingClientRect(),target=button.getBoundingClientRect();
+        const style=getComputedStyle(button);
+        const outline=(parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset))*rect.width/flyout.offsetWidth;
+        return rect.left>=stage.left+7.5&&rect.right<=stage.right-7.5&&
+          button.matches(':focus-visible')&&target.left-outline>=stage.left&&target.right+outline<=stage.right;
+      });
+      const details=panel.locator('[data-value=system-details]');
+      await details.focus();
+      assert.ok(await fits(details),'320px System panel and Details focus fit the stage');
+      await details.press('Enter');
+      const back=panel.locator('[data-value=system]');
+      await back.focus();
+      assert.ok(await fits(back),'320px System Details panel and Back focus fit the stage');
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
+    }
+    await page.evaluate(()=>{
       document.documentElement.style.fontSize='200%';
       selectWidget('system');
     });

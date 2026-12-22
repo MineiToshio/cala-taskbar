@@ -1571,10 +1571,10 @@ class Display {
     panel.hidden = false;
     let fit = zoom;
     if (this.name === 'widgets') {
-      // The widget sheet shows the whole panel, footer rows included: a tall panel is scaled down slightly (floor 0.8) instead of cut.
+      // Shrink tall panels to 0.8 before scrolling, while respecting the available width.
       panel.style.maxHeight = 'none';
       const natural = panel.scrollHeight, room = this.root.clientHeight - 62;
-      fit = Math.max(.8,Math.min(zoom,room / natural));
+      fit = Math.min(zoom,Math.max(.8,room / natural));
       panel.style.maxHeight = natural * fit > room ? room / fit + 'px' : 'none';
       panel.style.transform = `scale(${fit})`;
     }
@@ -3815,7 +3815,7 @@ function widgetBenefit(id){
 }
 // Sample readings tick every 3 s so the grid reads as live data (frozen with reduced motion).
 const tickerValues={system:['21%','18%','26%','23%'],'claude-codex':[['63%','31%'],['62%','31%'],['61%','30%']],battery:['72%','72%','71%'],disk:['29%','29%','30%']};
-let tick=0;
+let tick=0,tileTimer=null,catalogVisible=false;
 function tileFace(id){
   if(id==='calendar')return `<span class="face-clock"><time data-tile-clock>${esc(time(new Date(Date.now())))}</time></span>`;
   return displays.widgets.faceBody(id);
@@ -3836,16 +3836,30 @@ function createWidgetList(){
   if(focusId)widgetGrid.querySelector(`[data-widget="${focusId}"]`)?.focus({preventScroll:true});
 }
 function refreshTiles(){
-  if(reduce.matches)return;
   tick++;
   for(const [id,values] of Object.entries(tickerValues)){
-    const face=widgetGrid.querySelector(`[data-widget="${id}"] .tile-face`);if(!face)continue;
+    const face=widgetGrid.querySelector(`[data-widget="${id}"]:not([hidden]) .tile-face`);if(!face)continue;
     const value=values[tick%values.length], readings=face.querySelectorAll('.face-reading');
     (Array.isArray(value)?value:[value]).forEach((text,i)=>{if(readings[i])readings[i].textContent=text;});
   }
-  const clock=widgetGrid.querySelector('[data-tile-clock]');if(clock)clock.textContent=time(new Date(Date.now()));
+  const clock=widgetGrid.querySelector('[data-widget=calendar]:not([hidden]) [data-tile-clock]');if(clock)clock.textContent=time(new Date(Date.now()));
 }
-setInterval(refreshTiles,3000);
+function syncTileTicker(){
+  if(catalogVisible&&document.visibilityState==='visible'&&!reduce.matches){
+    if(tileTimer!==null)return;
+    refreshTiles();
+    tileTimer=setInterval(refreshTiles,3000);
+  }else{
+    clearInterval(tileTimer);
+    tileTimer=null;
+  }
+}
+new IntersectionObserver(([entry])=>{
+  catalogVisible=entry.isIntersecting;
+  syncTileTicker();
+}).observe(widgetGrid);
+document.addEventListener('visibilitychange',syncTileTicker);
+reduce.addEventListener('change',syncTileTicker);
 function applyFilter(animate=true){
   for(const tab of widgetFilter.querySelectorAll('[data-filter]')){
     const on=tab.dataset.filter===widgetGroup;tab.setAttribute('aria-selected',String(on));tab.tabIndex=on?0:-1;
@@ -3921,9 +3935,13 @@ widgetSheet.addEventListener('keydown',event=>{
   if(event.key==='ArrowRight'){event.preventDefault();stepWidget(1);}
 });
 widgetSheet.addEventListener('click',event=>{ if(event.target===widgetSheet)widgetSheet.close(); });
-// Esc closes the sheet even when focus is inside its panel (the scene would otherwise only close the panel).
+// Let the scene dismiss its menu or cancel a Tasks edit before closing the sheet.
 widgetSheet.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&displays.widgets.nativeMenu.hidden){event.preventDefault();event.stopPropagation();widgetSheet.close();}
+  if(event.key!=='Escape')return;
+  const scene=displays.widgets;
+  if(!scene.nativeMenu.hidden)return;
+  if(scene.panelId==='tasks'&&scene.flyout.contains(event.target)&&(scene.sample.taskAdding||scene.sample.taskEditing!==null))return;
+  event.preventDefault();event.stopPropagation();widgetSheet.close();
 },true);
 widgetSheet.addEventListener('close',()=>{
   displays.widgets.closePanel();

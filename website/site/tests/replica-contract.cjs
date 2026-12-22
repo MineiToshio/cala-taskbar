@@ -11,7 +11,7 @@ const behaviors = {
   zoneSwap: [150, 'Zones/ZoneOverlay.swift', 'fadeIn: 0.15'],
   zoneDwell: [350, 'Zones/ZoneStripModel.swift', 'static let dwell = 0.35'],
   zoneToast: [1200, 'Zones/ZoneLayoutStrip.swift', 'scheduledTimer(withTimeInterval: 1.2,'],
-  zoneSnap: [40, 'Zones/ZoneWindowMover.swift', 'settleDelay: TimeInterval = 0.04'],
+  zoneSnap: [40, 'Zones/ZoneDragMachine.swift', 'retryIntervalNS: UInt64 = 40_000_000\n    static let settleDelay: DispatchTimeInterval = .nanoseconds(Int(retryIntervalNS))'],
   edgeDwell: [250, 'EdgeIntent.swift', 'var dwell = 0.25'],
   edgePush: [100, 'EdgeIntent.swift', 'var pushTime = 0.10'],
   edgeGap: [100, 'EdgeIntent.swift', 'var pushMaxGap = 0.10'],

@@ -7,6 +7,34 @@ const removed=['[data-move-downloads]','#move-disk-more','#feature-tray'];
 const settle=p=>p.waitForFunction(()=>{const y=scrollY;const same=window.__y===y;window.__y=y;return same&&Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<160;},null,{polling:150,timeout:5000});
 run(async()=>{const b=await launch(engine);try{
   const p=await b.newPage({locale:'en-US',viewport:{width:1440,height:900},hasTouch:true});const errors=watch(p);
+  // Sample readings only tick while the catalog and page are visible.
+  await p.clock.install();
+  await gotoHome(p,url);
+  await p.evaluate(()=>{
+    const reading=document.querySelector('#widget-grid [data-widget=system] .face-reading');
+    window.tileWrites=0;
+    new MutationObserver(records=>{window.tileWrites+=records.length;}).observe(reading,{childList:true});
+  });
+  await p.clock.runFor(6100);
+  assert.equal(await p.evaluate(()=>window.tileWrites),0,'offscreen sample stays still');
+  await p.locator('#widget-grid [data-widget=system]').scrollIntoViewIfNeeded();
+  await p.waitForFunction(()=>window.tileWrites>0,null,{polling:100});
+  await p.evaluate(()=>{
+    Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.tileWrites=0;
+  });
+  await p.clock.runFor(6100);
+  assert.equal(await p.evaluate(()=>window.tileWrites),0,'hidden page sample stays still');
+  await p.evaluate(()=>{
+    delete document.visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await p.waitForFunction(()=>window.tileWrites>0,null,{polling:100});
+  await p.locator('.widget-filter [data-filter=dev]').press('Enter');
+  await p.evaluate(()=>{window.tileWrites=0;});
+  await p.clock.runFor(6100);
+  assert.equal(await p.evaluate(()=>window.tileWrites),0,'filtered sample stays still');
   // Desktop stays compact; phones give the faces and labels two columns and expose every filter.
   const height=()=>p.evaluate(()=>{const g=document.querySelector('#widget-grid'),cols=getComputedStyle(g).gridTemplateColumns.split(' ').length,
       cells=[...g.children].reduce((n,t)=>n+(t.hasAttribute('data-featured')?2:1),0),rows=new Set([...g.children].map(t=>Math.round(t.getBoundingClientRect().top))).size,f=document.querySelector('.widget-filter');
@@ -68,6 +96,16 @@ run(async()=>{const b=await launch(engine);try{
     await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
     assert.equal(await p.evaluate(()=>document.activeElement.dataset.widget),id,'focus back on '+id);
   }
+  // Escape cancels the Tasks editor before dismissing the sheet.
+  await p.locator('#widget-grid [data-widget=tasks]').press('Enter');
+  const tasks=p.locator('#widget-display [data-panel=tasks]');
+  await tasks.locator('[data-action=task-add]').press('Enter');
+  await tasks.locator('input[name=task]').fill('Unsaved task');
+  await p.keyboard.press('Escape');
+  assert.equal(await p.locator('#widget-sheet').evaluate(sheet=>sheet.open),true);
+  assert.equal(await tasks.locator('.task-form').count(),0);
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open&&document.activeElement?.dataset.widget==='tasks');
   // Fix round #2, #3 and #9: in light mode the sheet's replica is light like the hero; Mail shows its panel; the big clock reads.
   await p.emulateMedia({colorScheme:'light'});
   for(const id of ['calendar','mail']){
