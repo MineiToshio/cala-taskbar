@@ -46,7 +46,7 @@ enum DockerFixtures {
         let images: [DockerImage] = [
             .init(Id: "node:22", RepoTags: ["node:22"], Size: 1_120_000_000, Created: now - 3 * 86_400, Containers: 1),
             .init(Id: "postgres:16", RepoTags: ["postgres:16"], Size: 435_000_000, Created: now - 7 * 86_400, Containers: 1),
-            .init(Id: "alpine:3.21", RepoTags: ["alpine:3.21"], Size: 8_200_000, Created: now - 14 * 86_400, Containers: 0),
+            .init(Id: "alpine:3.21", RepoTags: ["alpine:3.21", "alpine:latest", "registry.example.com/platform/base-images/alpine:3.21.3-2026-12-01"], Size: 8_200_000, Created: now - 14 * 86_400, Containers: 0),
             .init(Id: "dangling", RepoTags: ["<none>:<none>"], Size: 318_000_000, Created: now - 2 * 86_400, Containers: 0)
         ]
         let volumes = [
@@ -74,14 +74,15 @@ enum DockerFixtures {
             PaneSample(name: "04-volumes", tab: .volumes),
             PaneSample(name: "05-off", state: .stopped),
             PaneSample(name: "06-starting", state: .starting),
-            PaneSample(name: "07-empty", empty: true)
+            PaneSample(name: "07-empty", empty: true),
+            PaneSample(name: "12-image-tags-confirm", tab: .images, confirmation: "image:alpine:3.21")
         ]
         let tray: [(String, DockerGlyphState)] = [
             ("08-tray-running", .running(4)), ("09-tray-starting", .starting),
             ("10-tray-off", .off), ("11-tray-crashed", .crashed(4))
         ]
         let spanish = language == "es"
-        let selectedPanes = spanish ? panes.filter { ["01-containers", "03-images", "05-off"].contains($0.name) } : panes
+        let selectedPanes = spanish ? panes.filter { ["01-containers", "03-images", "05-off", "12-image-tags-confirm"].contains($0.name) } : panes
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for dark in spanish ? [true] : [false, true] {

@@ -545,8 +545,13 @@ struct DockerPane: View {
             ?? String(image.id.split(separator: ":", maxSplits: 1).last?.prefix(12) ?? "")
         let inUse = service.containers.map { image.inUse(by: $0) }
         let shown = service.listing
+        let tags = image.tags
+        let several = tags.count > 1
         return DockerHoverRow {
-            confirmable(key, shown: shown, title: tx("Remove \(removeName)?", "¿Eliminar \(removeName)?"), remove: {
+            confirmable(key, shown: shown, title: several
+                ? tx("Remove this image and its \(tags.count) tags?", "¿Eliminar esta imagen y sus \(tags.count) etiquetas?")
+                : tx("Remove \(removeName)?", "¿Eliminar \(removeName)?"),
+                        detail: several ? tags.joined(separator: "\n") : nil, titleLines: several ? 2 : nil, remove: {
                 service.removeImage(image, shown: shown)
             }) {
                 itemRow(key: key, icon: "shippingbox", title: title, tag: reference?.tag,
@@ -772,24 +777,25 @@ struct DockerPane: View {
     }
 
     private func confirmable<Content: View>(_ key: String, shown: DockerListing?, volume: DockerVolume? = nil, title: String, detail: String? = nil,
-                                             remove: @escaping () -> Void, @ViewBuilder content: () -> Content) -> some View {
+                                             titleLines: Int? = nil, remove: @escaping () -> Void, @ViewBuilder content: () -> Content) -> some View {
         let confirming = !service.switchingContext && confirmation?.matches(key, shown: shown, volume: volume) == true
-        return content()
-            .frame(minHeight: 30)
-            .opacity(confirming ? 0 : 1)
-            .allowsHitTesting(!confirming)
-            .disabled(confirming)
-            .accessibilityHidden(confirming)
-            .overlay {
-                if confirming { confirm(title, detail: detail, remove: remove) }
-            }
+        // A ZStack, so a confirmation taller than its row makes room for itself.
+        return ZStack {
+            content()
+                .frame(minHeight: 30)
+                .opacity(confirming ? 0 : 1)
+                .allowsHitTesting(!confirming)
+                .disabled(confirming)
+                .accessibilityHidden(confirming)
+            if confirming { confirm(title, detail: detail, titleLines: titleLines, remove: remove) }
+        }
     }
 
-    private func confirm(_ title: String, detail: String?, remove: @escaping () -> Void) -> some View {
+    private func confirm(_ title: String, detail: String?, titleLines: Int?, remove: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 12, weight: .medium))
-                    .lineLimit(detail == nil ? 2 : 1).truncationMode(.middle).help(title)
+                    .lineLimit(titleLines ?? (detail == nil ? 2 : 1)).truncationMode(.middle).help(title)
                 if let detail {
                     Text(detail).font(.system(size: 11)).flyoutSecondary().fixedSize(horizontal: false, vertical: true)
                 }

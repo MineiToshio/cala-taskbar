@@ -400,6 +400,35 @@ func runChecks() throws {
     try expect("untagged and null RepoTags", images[1].reference == nil && images[2].reference == nil)
     try expect("images are in use by running or stopped containers", images.map { $0.inUse(by: containers) } == [true, true, false])
 
+    let tagged = try decode(DockerImage.self, #"{"Id":"sha256:app","RepoTags":["app:latest","<none>:<none>","registry:5000/team/app:1.2"]}"#)
+    try expect("only real tags are listed", tagged.tags == ["app:latest", "registry:5000/team/app:1.2"]
+               && images[1].tags.isEmpty && images[2].tags.isEmpty)
+    func removal(owners: [String: String], used: Bool = false, failing: String? = nil) -> (deleted: [String], status: Int?) {
+        var deleted: [String] = []
+        do {
+            try tagged.removeTags { method, path in
+                if path == "/containers/json?all=1" { return Data((used ? #"[{"Id":"c","ImageID":"sha256:app","State":"exited"}]"# : "[]").utf8) }
+                if method == "DELETE" {
+                    if path == failing { throw DockerHTTPError.status(409) }
+                    deleted.append(path)
+                    return Data("[]".utf8)
+                }
+                guard let owner = owners[path] else { throw DockerHTTPError.status(404) }
+                return Data(#"{"Id":"\#(owner)"}"#.utf8)
+            }
+            return (deleted, nil)
+        } catch DockerHTTPError.status(let status) { return (deleted, status) } catch { return (deleted, -1) }
+    }
+    let latest = "/images/app%3Alatest", version = "/images/registry%3A5000/team/app%3A1.2"
+    let both = [latest + "/json": "sha256:app", version + "/json": "sha256:app"]
+    try expect("every tag is removed in turn, never forced", removal(owners: both) == ([latest, version], nil))
+    try expect("a tag that moved to another image is left alone",
+               removal(owners: both.merging([latest + "/json": "sha256:new"]) { $1 }) == ([version], nil))
+    try expect("a tag that is gone is skipped", removal(owners: [version + "/json": "sha256:app"]) == ([version], nil))
+    try expect("no tag left on this image is reported", removal(owners: [:]) == ([], 404))
+    try expect("the first error stops the rest", removal(owners: both, failing: latest) == ([], 409))
+    try expect("an image in use loses no tag", removal(owners: both, used: true) == ([], 409))
+
     let volumes = try decode(DockerVolumes.self, #"""
     {"Volumes":[{"Name":"shared","Driver":"local","CreatedAt":"2025-06-15T14:00:00Z","Labels":{"com.docker.compose.volume":"data"}},
                 {"Name":"bind-only","Driver":"local"}],"Warnings":null}

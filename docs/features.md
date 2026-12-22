@@ -233,7 +233,7 @@ Google Tasks in the tray. Connect in Settings → Integrations → Tasks: the br
 
 ## Docker
 
-Click the whale (with the running container count, and a note when a container crashed) to see local containers grouped by Compose project (start or stop a whole project), images and volumes in tabs, search containers, and open published ports in the browser. A container's menu opens its logs or a shell in Terminal (when the Docker CLI is installed), restarts it or removes it after a confirmation. The panel works with Docker Desktop, Colima, OrbStack, Podman and Rancher Desktop, can switch the engine on or off, and shows engine status, running count and RAM.
+Click the whale (with the running container count, and a note when a container crashed) to see local containers grouped by Compose project (start or stop a whole project), images and volumes in tabs, search containers, and open published ports in the browser. A container's menu opens its logs or a shell in Terminal (when the Docker CLI is installed), restarts it or removes it after a confirmation. Removing an image with several tags lists them all in the confirmation and removes them together; an image used by a container is not removed. The panel works with Docker Desktop, Colima, OrbStack, Podman and Rancher Desktop, can switch the engine on or off, and shows engine status, running count and RAM.
 
 ## Local servers
 The **Local servers** item (a server rack icon with a count) lists what is listening on a port on your Mac: Next.js, Vite, Django, Postgres, Redis and more. One row per server, titled with its project. Apps come first and databases after, under a small label when both are running; the newest is on top in each.
