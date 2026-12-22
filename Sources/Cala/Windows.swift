@@ -30,6 +30,24 @@ struct WinRef: Identifiable {
     let pid: pid_t
 }
 
+struct PendingMinimize {
+    private var tokens: [CGWindowID: UUID] = [:]
+
+    mutating func begin(_ id: CGWindowID) -> UUID {
+        let token = UUID()
+        tokens[id] = token
+        return token
+    }
+
+    mutating func clear(_ id: CGWindowID) { tokens[id] = nil }
+
+    mutating func take(_ token: UUID, for id: CGWindowID) -> Bool {
+        guard tokens[id] == token else { return false }
+        clear(id)
+        return true
+    }
+}
+
 private let logQueue = DispatchQueue(label: "Cala.log")
 
 func log(_ s: String) {
@@ -86,6 +104,7 @@ func axAttr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
 
 enum WindowService {
     private static let closeQueue = DispatchQueue(label: "local.cala.windows.close", qos: .userInitiated)
+    @MainActor private static var pendingMinimize = PendingMinimize()
     fileprivate enum PreviewExclusion: String {
         case transparent = "alpha-zero"
         case degenerate = "degenerate-surface"
@@ -334,6 +353,7 @@ enum WindowService {
     }
 
     static func raise(_ w: WinRef) {
+        clearPendingMinimize(w.id)
         guard let ax = w.ax else {
             if let app = NSRunningApplication(processIdentifier: w.pid) {
                 bringFront(app)
@@ -471,16 +491,31 @@ enum WindowService {
         }
     }
 
+    private static func clearPendingMinimize(_ id: CGWindowID) {
+        if Thread.isMainThread { MainActor.assumeIsolated { pendingMinimize.clear(id) } }
+        else { DispatchQueue.main.sync { pendingMinimize.clear(id) } }
+    }
+
+    static func restoreMinimized(_ w: WinRef) {
+        clearPendingMinimize(w.id)
+        if let ax = w.ax { AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+    }
+
     /// Takes a thumbnail first (macOS stops drawing video layers once minimizing starts), then minimizes.
     static func minimize(_ w: WinRef, run: ModuleCancellation) {
         guard !run.isCancelled, let ax = w.ax else { return }
-        Task { @MainActor in
+        let request: @MainActor () -> Void = {
             guard !run.isCancelled else { return }
-            let windows = await ThumbCache.shared.scWindows(ids: [w.id])
-            await ThumbCache.shared.capture(windows, shouldCapture: { _ in run.isCancelled ? .skip : .capture })
-            guard !run.isCancelled else { return }
-            AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            let token = pendingMinimize.begin(w.id)
+            Task { @MainActor in
+                let windows = await ThumbCache.shared.scWindows(ids: [w.id])
+                await ThumbCache.shared.capture(windows, shouldCapture: { _ in run.isCancelled ? .skip : .capture })
+                guard pendingMinimize.take(token, for: w.id), !run.isCancelled else { return }
+                AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            }
         }
+        if Thread.isMainThread { MainActor.assumeIsolated { request() } }
+        else { DispatchQueue.main.async { request() } }
     }
 
     static func snapshot(_ ids: [CGWindowID]) async {

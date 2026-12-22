@@ -449,7 +449,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
             guard let ax = w.ax else { return }
             let flipped = WinRef(id: w.id, title: w.title, minimized: !w.minimized, ax: ax, pid: w.pid)
             if w.minimized {
-                AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                WindowService.restoreMinimized(w)
             } else {
                 WindowService.minimize(w, run: run)
             }
