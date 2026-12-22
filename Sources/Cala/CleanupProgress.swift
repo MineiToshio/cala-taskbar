@@ -393,24 +393,27 @@ final class CleanupDeletionRun: @unchecked Sendable {
     }
 
     func complete(_ completion: Completion) {
-        let unrun: [(Item, String?)] = lock.withLock {
+        if let history {
+            // Queue the entire selection before the result becomes visible.
+            let unrun = lock.withLock {
+                latest.items.compactMap { item -> (Item, String?)? in
+                    switch latest.state(for: item) {
+                    case .pending: return (item, nil)
+                    case let .notExecuted(reason): return (item, reason)
+                    default: return nil
+                    }
+                }
+            }
+            let fallback = tx("Not run.", "No se ejecutó.")
+            for (item, reason) in unrun { history.skipItem(item.historyInfo, reason: reason ?? fallback) }
+            history.end(measuredFreedBytes: completion.result.measured ? completion.result.freed : nil,
+                        canceled: snapshot().cancellationRequested)
+        }
+        lock.withLock {
             latest.elapsed = Int(max(0, clock() - started))
             latest.completion = completion
             revision += 1
-            return latest.items.compactMap { item -> (Item, String?)? in
-                switch latest.state(for: item) {
-                case .pending: return (item, nil)
-                case let .notExecuted(reason): return (item, reason)
-                default: return nil
-                }
-            }
         }
-        // Items that never started still get a record, so the history accounts for the whole selection.
-        guard let history else { return }
-        let fallback = tx("Not run.", "No se ejecutó.")
-        for (item, reason) in unrun { history.skipItem(item.historyInfo, reason: reason ?? fallback) }
-        history.end(measuredFreedBytes: completion.result.measured ? completion.result.freed : nil,
-                    canceled: snapshot().cancellationRequested)
     }
 
     func snapshot() -> Snapshot {

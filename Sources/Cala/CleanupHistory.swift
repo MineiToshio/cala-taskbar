@@ -31,7 +31,7 @@ final class CleanupHistory: @unchecked Sendable {
     private let clock: () -> Date
     private let retention: TimeInterval
     private let maxBytes: Int
-    private let queue = DispatchQueue(label: "Cala.cleanup-history", qos: .utility)
+    private let queue: DispatchQueue
     private let stateLock = NSLock()
     private var failures = 0
     private var lastPruned: Date?
@@ -44,7 +44,9 @@ final class CleanupHistory: @unchecked Sendable {
     }()
 
     init(directory: URL, clock: @escaping () -> Date = Date.init,
-         retention: TimeInterval = CleanupHistory.defaultRetention, maxBytes: Int = CleanupHistory.defaultMaxBytes) {
+         retention: TimeInterval = CleanupHistory.defaultRetention, maxBytes: Int = CleanupHistory.defaultMaxBytes,
+         queue: DispatchQueue = DispatchQueue(label: "Cala.cleanup-history", qos: .utility)) {
+        self.queue = queue
         self.directory = directory
         self.clock = clock
         self.retention = retention
@@ -56,6 +58,13 @@ final class CleanupHistory: @unchecked Sendable {
 
     /// Waits for everything queued so far (tests, and nothing else).
     func flush() { queue.sync {} }
+
+    @discardableResult
+    func flush(timeout: DispatchTime) -> Bool {
+        let drained = DispatchSemaphore(value: 0)
+        queue.async { drained.signal() }
+        return drained.wait(timeout: timeout) == .success
+    }
 
     // MARK: Run lifecycle
 

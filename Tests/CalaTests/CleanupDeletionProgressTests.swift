@@ -6,6 +6,26 @@ final class CleanupDeletionProgressTests: XCTestCase {
     private let second = CleanupDeletionRun.Item(id: "second", name: "worktree", path: "/Users/test/private repo/worktree")
     private let third = CleanupDeletionRun.Item(id: "third", name: "other cache", path: "/Users/test/other")
 
+    func testCompletionWaitsForHistoryToBeQueued() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        weak var current: CleanupDeletionRun?
+        let history = CleanupHistory(directory: directory, clock: {
+            XCTAssertNil(current?.snapshot().completion)
+            return Date()
+        })
+        let log = history.beginRun(.init(appVersion: "1", appBuild: "1", account: "test", tab: "safe"))
+        let run = CleanupDeletionRun(items: [first], logger: { _ in }, history: log)
+        current = run
+        run.complete(.init(result: .init(freed: 0, browserIssues: [], skipped: 1),
+                           removedWorktrees: [], processedOfferIDs: []))
+        XCTAssertNotNil(run.snapshot().completion)
+        history.flush()
+        let lines = try String(contentsOf: history.url, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertTrue(try XCTUnwrap(lines.last).contains("\"end\""))
+    }
+
     func testTracksPhasesCountsAndAllOutcomes() {
         var time: TimeInterval = 100
         let run = CleanupDeletionRun(items: [first, second, third], clock: { time }, logger: { _ in })

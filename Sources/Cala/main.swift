@@ -41,7 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UpdateService.shared.stop()
         updates.stop()
         registry.shutdown()
-        UsageService.waitForFinalWrites(timeout: .now() + 1)
+        let deadline = DispatchTime.now() + 1
+        UsageService.waitForFinalWrites(timeout: deadline)
+        CleanupHistory.shared.flush(timeout: deadline)
         terminationSource?.cancel()
         terminationSource = nil
         Watchdog.cleanExit()
