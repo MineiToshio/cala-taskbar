@@ -991,13 +991,62 @@ func checkMailServiceReaderWindow() async throws {
     expect("MailService reader can keep a message displaced by new mail and still archive it",
            shifted && !h.shows(2) && !h.service.leftInbox(bottom) && h.service.canArchive(bottom, fromReader: true))
     expect("MailService reader closes for a message deleted inside the window", !h.shows(10) && h.service.leftInbox(interior))
+    h.service.markUnread(bottom)
+    let marked = await h.settle { world.count("UID STORE 2 ") == 1 && h.service.unreadCount == 1 }
+    expect("MailService updates the displaced reader's badge after a silent flag change",
+           marked && world.serverUnread == 1 && h.service.unread(for: bottom.accountID) == 1 && !h.shows(2))
     h.service.archive(bottom, fromReader: true)
+    h.service.trash(bottom)
     expect("MailService reader recognizes a local archive below the window", h.service.leftInbox(bottom))
     let archived = await h.settle { world.count("UID MOVE 2 ") == 1 }
-    expect("MailService reader archive reaches the server below the window", archived)
+    expect("MailService reader archive reaches the server below the window",
+           archived && world.count("UID MOVE") == 1 && h.service.unreadCount == 0 && world.serverUnread == 0)
     world.on("DONE", .drop)
     world.mutate { $0.validity = 8 }
     h.service.refresh()
     let changed = await h.settle { h.service.messages.first?.uidValidity == 8 }
     expect("MailService reader closes when UIDVALIDITY changes", changed && h.service.leftInbox(newest))
+}
+
+
+@MainActor
+func checkMailRowOwnership() async throws {
+    let world = FakeIMAPWorld(uids: [(1, true), (2, true), (3, false)])
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 3), let previous = h.row(1) else { expect("Row ownership fixture synced", false); return }
+    let old = h.service.messages
+    h.service.stop()
+    guard await h.start(rows: 3), let current = h.row(1), let next = h.row(2) else {
+        expect("Row ownership fixture restarted", false)
+        return
+    }
+    h.service.markRead(old)
+    h.service.trash(old)
+    h.service.archive(previous, fromReader: true)
+    h.service.markUnread(previous)
+    h.service.refresh()
+    let synced = await h.settle { world.count("NOOP") >= 3 }
+    expect("Previous inbox actions leave the restarted account alone even with identical UIDs",
+           synced && h.service.leftInbox(previous) && world.count("UID MOVE") == 0 && world.count("UID STORE") == 0
+               && h.service.messages.count == 3 && world.serverUnread == 2)
+    world.mutate { $0.list += #"* LIST (\Archive) "/" "Archive""# + "\r\n" }
+    try await h.service.addAccount(email: current.accountID, label: "Replacement",
+                                   appPassword: "AbcdEfghIjklMnop", provider: .yahoo)
+    guard await h.settle(5, { h.service.messages.count == 3 }), let one = h.row(1), let two = h.row(2) else {
+        expect("Row ownership fixture switched providers", false)
+        return
+    }
+    h.service.markRead(current)
+    h.service.archive([current, next])
+    h.service.trash(next)
+    h.service.refresh()
+    let switched = await h.settle { world.count("NOOP") >= 5 }
+    expect("A replacement provider ignores actions from the original provider",
+           switched && h.service.leftInbox(current) && world.count("UID MOVE") == 0 && world.count("UID STORE") == 0)
+    h.service.trash(one)
+    h.service.archive([one, two])
+    let moved = await h.settle { h.service.messages.count == 1 && world.count("UID MOVE") == 2 }
+    expect("Overlapping moves send each selected UID once",
+           moved && world.count("UID MOVE 1 ") == 1 && world.count("UID MOVE 2 ") == 1 && world.serverUnread == 0)
 }

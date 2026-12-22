@@ -1157,6 +1157,7 @@ private func checkAccountLifecycle() async throws {
     } catch {
         expect("Disable cancels pending body and clears cached rows", restored.isClosed && service.messages.isEmpty && service.status[first] == .paused)
     }
+    expect("Second credential exists before removal", credentials.items[second] == appPassword)
     await service.removeAccount(second)
     let persisted = try JSONDecoder().decode([MailAccount].self, from: Data(contentsOf: url))
     expect("Remove closes the worker and deletes its credential and metadata",
@@ -1226,6 +1227,57 @@ private func checkMailServiceCredentialWait() async throws {
     expect("MailService restores the credential if saving accounts fails",
            service.accounts == [second] && credentials.items[second.id] == "second")
 }
+@MainActor
+private func checkMailCredentialOrder() async throws {
+    let id = MailHarness.account
+    let first = "AbcdEfghIjklMnop", second = "QrstUvwxYzabcdef"
+    for remove in [false, true] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("mail-accounts.json")
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let credentials = FakeKeychain()
+        let world = FakeIMAPWorld()
+        let service = MailService(accountsURL: url, makeConnection: { MailIMAP(socket: world.connect(), provider: $0) },
+                                  readCredential: { try credentials.get($0) }, writeCredential: { password, account in
+            if password == first {
+                entered.signal()
+                guard release.wait(timeout: .now() + 10) == .success else { throw MailFailure.cancelled }
+            }
+            try credentials.set(password, account)
+        })
+        world.on("LOGIN", .reply("§ NO [AUTHENTICATIONFAILED] refused"))
+        do {
+            try await service.addAccount(email: id, label: "Bad", appPassword: "WrongAppPassword")
+            expect("Refused sign-in is reported", false)
+        } catch {
+            expect("Refused sign-in leaves the account untouched",
+                   error as? MailFailure == .authenticationFailed && credentials.items.isEmpty && service.accounts.isEmpty)
+        }
+        let save = Task { try await service.addAccount(email: id, label: "First", appPassword: first) }
+        try await waitUntil { entered.wait(timeout: .now()) == .success }
+        var started = false
+        let last = Task {
+            started = true
+            if remove { await service.removeAccount(id) }
+            else { try await service.addAccount(email: id, label: "Last", appPassword: second) }
+        }
+        try await waitUntil { started && (remove || (world.connectionCount == 3 && world.connections.last?.isClosed == true)) }
+        var atQuit: [MailAccount]?
+        let waiting = service.deferQuitIfSaving { atQuit = service.accounts }
+        expect("Quit waits for the credential write", waiting && atQuit == nil)
+        release.signal()
+        try await save.value
+        try await last.value
+        let persisted = try JSONDecoder().decode([MailAccount].self, from: Data(contentsOf: url))
+        let expected = remove ? [] : [MailAccount(id: id, label: "Last", colorIndex: 0, enabled: true)]
+        expect(remove ? "Removal during save finishes before quit" : "The last verified save finishes before quit",
+               credentials.items[id] == (remove ? nil : second) && service.accounts == expected
+                   && persisted == expected && atQuit == expected && !service.deferQuitIfSaving {})
+    }
+}
+do { try await checkMailCredentialOrder() } catch { expect("Mail credential order", false) }
 do { try await checkMailServiceCredentialWait() } catch { expect("MailService credential wait", false) }
 do { try await checkMailServicePagingLifecycle() } catch { expect("MailService paging lifecycle", false) }
 do { try await checkMailServiceQueuedRead() } catch { expect("MailService queued read", false) }
@@ -1233,6 +1285,7 @@ do { try await checkMailServicePartialMarkAll() } catch { expect("MailService pa
 do { try await checkMailServiceAttachmentLists() } catch { expect("MailService attachment lists", false) }
 do { try await checkMailServiceInterruptedMoveRecheck() } catch { expect("MailService move rechecks", false) }
 do { try await checkMailServiceStoppedRead() } catch { expect("MailService stopped read", false) }
+do { try await checkMailRowOwnership() } catch { expect("Mail row ownership", false) }
 do { try await checkMailServiceReaderWindow() } catch { expect("MailService reader window", false) }
 
 /// Regression: after an update, sync waited for the Keychain explanation window; while it sat unnoticed the flyout said

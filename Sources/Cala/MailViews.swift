@@ -148,13 +148,15 @@ struct MailPane: View {
             MailQuickLook.shared.panelClosed()
             service.panelClosed()
         }
-        .onChange(of: service.messages) { _, messages in
+        .onChange(of: service.messages) { previous, messages in
             if let reading, service.leftInbox(reading) {
                 self.reading = nil
             }
             if !selection.isEmpty {
                 let ids = Set(messages.map(\.id))
-                selection = selection.filter(ids.contains)
+                selection = Set(previous.filter {
+                    selection.contains($0.id) && ids.contains($0.id) && !service.leftInbox($0)
+                }.map(\.id))
             }
         }
         .onChange(of: filter) { _, _ in selection = [] }

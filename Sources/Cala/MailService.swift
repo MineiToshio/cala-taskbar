@@ -100,6 +100,8 @@ struct MailMessage: Identifiable, Equatable {
     let gmailThreadID: UInt64?
     let gmailMessageID: UInt64?
     var uidValidity: UInt32? = nil
+    /// A row belongs to the account that published it, even when a replacement uses the same address.
+    var accountSession: UUID? = nil
 }
 
 /// A dismissible message about an action the server did not carry out (the list already shows the row again).
@@ -284,7 +286,7 @@ struct MailCredentialStore: @unchecked Sendable {
             generations.state.lock()
             defer { generations.state.unlock() }
             // Settings wrote or removed this account while macOS was asking: its value wins, copy nothing.
-            guard generations.valueLocked(id) == generation else {
+            guard generations.valueLocked(id) == generation, !Task.isCancelled else {
                 log("mail: app password changed while copying; keeping the newer one")
                 return old
             }
@@ -670,6 +672,7 @@ final class MailService: ObservableObject {
     private(set) var accountsLoadFailed = false
     private var running = false
     private var runs: [String: AccountRun] = [:]
+    private var accountSessions: [String: UUID] = [:]
     private var snapshots: [String: MailInboxSnapshot] = [:] { didSet { loadedCache.removeAll() } }
     private var unreadByAccount: [String: Int] = [:]
     /// Pending actions drawn over each account's snapshot (see MailOverlay).
@@ -728,7 +731,9 @@ final class MailService: ObservableObject {
     /// connection.
     static var offlineGrace: Duration = .seconds(30)
     private var pendingSignIns: [String: MailIMAP] = [:]
-    private var changingCredentials: Set<String> = []
+    /// The first change owns the account until both the credential and the list have settled.
+    private var credentialChanges: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var onCredentialsSettled: (() -> Void)?
     private var wakeObserver: NSObjectProtocol?
     private var observesWake = false
     private var runID: UUID?
@@ -939,6 +944,7 @@ final class MailService: ObservableObject {
         let livePreview = MailAttachmentFiles.livePreviewFolder
         Task.detached(priority: .utility) { MailAttachmentFiles.sweepQuickLook(keeping: livePreview) }
         for id in Array(runs.keys) { endRun(id) }
+        accountSessions.removeAll()
         snapshots.removeAll()
         overlays.removeAll()
         deferredReads.removeAll()
@@ -1006,14 +1012,15 @@ final class MailService: ObservableObject {
         guard MailCredentialCheck.isEmail(id) else { throw MailFailure.invalidEmail }
         guard !MailCredentialStore.isReserved(id) else { throw MailFailure.reservedEmail }
         guard provider.looksLikeAppPassword(appPassword) else { throw MailFailure.invalidAppPassword }
-        guard !changingCredentials.contains(id) else { throw MailFailure.cancelled }
         let password = provider.passwordForLogin(provider.normalizeAppPassword(appPassword))
 
         let connection = makeConnection(provider)
         pendingSignIns.updateValue(connection, forKey: id)?.close()
         defer {
-            connection.close()
-            if pendingSignIns[id] === connection { pendingSignIns[id] = nil }
+            if pendingSignIns[id] === connection {
+                pendingSignIns[id] = nil
+                connection.close()
+            }
         }
         do {
             try await withTaskCancellationHandler {
@@ -1028,6 +1035,10 @@ final class MailService: ObservableObject {
         }
         guard pendingSignIns[id] === connection else { throw MailFailure.cancelled }
 
+        pendingSignIns[id] = nil
+        connection.close()
+        await beginCredentialChange(id)
+        defer { finishCredentialChange(id) }
         let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
         var providerChanged = false
         try await changeCredential(for: id, to: password) { updated in
@@ -1078,8 +1089,9 @@ final class MailService: ObservableObject {
 
     func removeAccount(_ id: String) async {
         let id = Self.normalize(id)
-        guard !changingCredentials.contains(id) else { return }
         pendingSignIns.removeValue(forKey: id)?.close()
+        await beginCredentialChange(id)
+        defer { finishCredentialChange(id) }
         guard accounts.contains(where: { $0.id == id }) else { return }
         do {
             try await changeCredential(for: id, to: nil) { $0.removeAll { $0.id == id } }
@@ -1097,9 +1109,12 @@ final class MailService: ObservableObject {
     /// Account removed, disabled or moved to another provider: its cached bodies and known rows go.
     private func forgetCachedBodies(of id: String) {
         known[id] = nil
-        older[id] = nil
-        olderCandidates[id] = nil
-        olderExhausted.remove(id)
+        accountSessions[id] = nil
+        resetOlder(id)
+        for key in downloads.keys where key.hasPrefix(id + "#") {
+            downloads.removeValue(forKey: key)?.cancel.cancel()
+            attachmentStates[key] = nil
+        }
         for key in attachmentLists.keys where key.hasPrefix(id + "#") { attachmentLists[key] = nil }
         for key in attachmentBytes.keys where key.hasPrefix(id + "#") {
             attachmentBytes[key] = nil
@@ -1126,7 +1141,7 @@ final class MailService: ObservableObject {
 
     /// The body of a message already in memory, so the reader can show it in the first frame.
     func cachedContent(for message: MailMessage) -> MailContent? {
-        guard let bodyCache, let key = MailBodyKey(currentValidity(for: message)) else { return nil }
+        guard isCurrent(message), let bodyCache, let key = MailBodyKey(currentValidity(for: message)) else { return nil }
         return bodyCache.memoryContent(for: key)
     }
 
@@ -1140,6 +1155,7 @@ final class MailService: ObservableObject {
         guard accounts.contains(where: { $0.id == id && $0.enabled }), running else {
             throw MailFailure.unavailable
         }
+        guard isCurrent(message) else { throw MailFailure.staleMessage }
         let generation = inboxGeneration[id]
         let message = currentValidity(for: message)
         let key = bodyCache == nil ? nil : MailBodyKey(message)
@@ -1147,6 +1163,7 @@ final class MailService: ObservableObject {
             let lookup = MailTiming.now()
             var hit = bodyCache.memoryContent(for: key).map { (content: $0, source: MailBodyCache.Source.memory) }
             if hit == nil { hit = await Task.detached(priority: .userInitiated) { bodyCache.content(for: key) }.value }
+            guard isCurrent(message) else { throw MailFailure.staleMessage }
             if let hit {
                 MailTiming.line("cache-hit op=\(timingID) acct=\(logName(id)) source=\(hit.source.rawValue) lookup_ms=\(MailTiming.ms(since: lookup)) since_request_ms=\(MailTiming.ms(since: requestedAt))")
                 if running, inboxGeneration[id] == generation, accounts.contains(where: { $0.id == id && $0.enabled }) {
@@ -1169,6 +1186,7 @@ final class MailService: ObservableObject {
         do {
             let outcome = try await request(.content(message), run: run, id: id, timingID: timingID, requestedAt: requestedAt)
             guard case let .content(content, attachments) = outcome else { throw MailFailure.staleMessage }
+            guard isCurrent(message) else { throw MailFailure.staleMessage }
             let accountActive = running && runs[id] === run && accounts.contains(where: { $0.id == id && $0.enabled })
             if accountActive, inboxGeneration[id] == generation { attachmentLists[message.id] = attachments }
             // Never a blank body (a later open fetches it again), never for an account that went away meanwhile.
@@ -1180,7 +1198,7 @@ final class MailService: ObservableObject {
             flushDeferredRead(message.id)
             return content
         } catch {
-            flushDeferredRead(message.id)
+            if isCurrent(message) { flushDeferredRead(message.id) }
             throw error
         }
     }
@@ -1228,7 +1246,7 @@ final class MailService: ObservableObject {
     /// The reader opened `message`: it shows as read at once, and the STORE \Seen is sent after the body arrives (or
     /// after two seconds), so it never sits in front of the body fetch.
     func open(_ message: MailMessage) {
-        guard message.unread else { return }
+        guard message.unread, !leftInbox(message) else { return }
         let message = currentValidity(for: message)
         let id = message.accountID
         guard running, accounts.contains(where: { $0.id == id && $0.enabled }), deferredReads[message.id] == nil else { return }
@@ -1237,6 +1255,7 @@ final class MailService: ObservableObject {
         publishInbox()
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2))
+            guard self?.deferredReads[message.id]?.effect == effect else { return }
             self?.flushDeferredRead(message.id)
         }
     }
@@ -1253,6 +1272,7 @@ final class MailService: ObservableObject {
     }
 
     func markRead(_ message: MailMessage) {
+        guard !leftInbox(message) else { return }
         let tapped = MailTiming.now()
         if deferredReads[message.id] != nil { flushDeferredRead(message.id); return }
         enqueue(.markRead(currentValidity(for: message)), for: message.accountID, tapped: tapped,
@@ -1260,6 +1280,7 @@ final class MailService: ObservableObject {
     }
 
     func markUnread(_ message: MailMessage) {
+        guard !leftInbox(message) else { return }
         let tapped = MailTiming.now()
         dropDeferredRead(message.id)
         enqueue(.markUnread(currentValidity(for: message)), for: message.accountID, tapped: tapped,
@@ -1277,12 +1298,19 @@ final class MailService: ObservableObject {
         }
     }
 
+    private func isCurrent(_ message: MailMessage) -> Bool {
+        let id = message.accountID
+        return message.accountSession != nil && accountSessions[id] == message.accountSession
+            && snapshots[id]?.validity == message.uidValidity
+    }
+
     /// An open message can fall below the synced window while it is still in the inbox.
     func leftInbox(_ message: MailMessage) -> Bool {
         let id = message.accountID
-        guard let snapshot = snapshots[id], snapshot.validity == message.uidValidity else { return true }
-        if messages.contains(where: { $0.id == message.id }) { return false }
-        guard let lowest = snapshot.messages.map(\.uid).min(), message.uid < lowest else { return true }
+        guard isCurrent(message), let snapshot = snapshots[id] else { return true }
+        if !loaded(id).ids.contains(message.id) {
+            guard let lowest = snapshot.messages.map(\.uid).min(), message.uid < lowest else { return true }
+        }
         return overlays[id]?.entries.contains { entry in
             guard entry.state != .held else { return false }
             switch entry.effect {
@@ -1296,8 +1324,8 @@ final class MailService: ObservableObject {
     func canArchive(_ message: MailMessage) -> Bool { canArchive(message, fromReader: false) }
 
     func canArchive(_ message: MailMessage, fromReader: Bool) -> Bool {
-        guard let snapshot = snapshots[message.accountID], snapshot.canArchive else { return false }
-        return fromReader ? !leftInbox(message) : loaded(message.accountID).ids.contains(message.id)
+        guard let snapshot = snapshots[message.accountID], snapshot.canArchive, !leftInbox(message) else { return false }
+        return fromReader || loaded(message.accountID).ids.contains(message.id)
     }
 
     func archive(_ message: MailMessage, fromReader: Bool = false) {
@@ -1309,6 +1337,7 @@ final class MailService: ObservableObject {
     }
 
     func trash(_ message: MailMessage) {
+        guard !leftInbox(message) else { return }
         let tapped = MailTiming.now()
         dropDeferredRead(message.id)
         enqueue(.trash(currentValidity(for: message)), for: message.accountID, tapped: tapped,
@@ -1333,7 +1362,7 @@ final class MailService: ObservableObject {
     private func bulk(_ messages: [MailMessage], kind: BulkKind) {
         let tapped = MailTiming.now()
         var seen: Set<String> = []
-        let unique = messages.filter { seen.insert($0.id).inserted }
+        let unique = messages.filter { !leftInbox($0) && seen.insert($0.id).inserted }
         for (account, group) in Dictionary(grouping: unique, by: \.accountID) {
             if group.count == 1, let message = group.first {
                 switch kind {
@@ -1367,23 +1396,27 @@ final class MailService: ObservableObject {
     /// The attachments of a message opened before (nil until its body was read). Memory only: no disk access, so
     /// views may call it while drawing.
     func attachments(for message: MailMessage) -> [MailAttachment]? {
+        guard isCurrent(message) else { return nil }
         if let list = attachmentLists[message.id] { return list }
         guard let bodyCache, let key = MailBodyKey(currentValidity(for: message)) else { return nil }
         return bodyCache.memoryAttachments(for: key)
     }
 
     func attachmentState(_ message: MailMessage, _ attachment: MailAttachment) -> MailAttachmentState {
-        attachmentStates[Self.attachmentKey(message, attachment)] ?? .idle
+        guard isCurrent(message) else { return .idle }
+        return attachmentStates[Self.attachmentKey(message, attachment)] ?? .idle
     }
 
     /// The downloaded bytes (memory only, this session; released when the panel closes).
     func attachmentData(_ message: MailMessage, _ attachment: MailAttachment) -> Data? {
-        attachmentBytes[Self.attachmentKey(message, attachment)]
+        guard isCurrent(message) else { return nil }
+        return attachmentBytes[Self.attachmentKey(message, attachment)]
     }
 
     /// Downloads one attachment on demand (one BODY.PEEK[section]), queued behind everything the person did: opens,
     /// actions and repairs go first. Progress and the result land in attachmentStates.
     func fetchAttachment(_ attachment: MailAttachment, of message: MailMessage) {
+        guard isCurrent(message) else { return }
         let key = Self.attachmentKey(message, attachment)
         if attachmentBytes[key] != nil { attachmentStates[key] = .ready; return }
         guard downloads[key] == nil else { return }
@@ -1402,6 +1435,7 @@ final class MailService: ObservableObject {
     }
 
     private func runDownload(_ download: Download, key: String) async {
+        guard downloads[key] === download else { return }
         let id = download.message.accountID
         let expected = max(1, download.part.size)
         // Called from the connection's context: hop to the main actor; only this download's state moves.
@@ -1481,6 +1515,7 @@ final class MailService: ObservableObject {
     /// Stops a download: a queued one is dropped; one on the wire ends within a read slice and its late reply is
     /// skipped (the connection stays).
     func cancelAttachment(_ attachment: MailAttachment, of message: MailMessage) {
+        guard isCurrent(message) else { return }
         let key = Self.attachmentKey(message, attachment)
         downloads.removeValue(forKey: key)?.cancel.cancel()
         attachmentStates[key] = .idle
@@ -1664,7 +1699,10 @@ final class MailService: ObservableObject {
         if let cached = loadedCache[id] { return cached }
         guard let snapshot = snapshots[id] else { return ([], []) }
         let lowest = snapshot.messages.map(\.uid).min() ?? UInt32.max
-        let rows = snapshot.messages + (older[id] ?? []).filter { $0.uid < lowest }
+        var rows = snapshot.messages + (older[id] ?? []).filter { $0.uid < lowest }
+        let session = accountSessions[id] ?? UUID()
+        accountSessions[id] = session
+        for index in rows.indices { rows[index].accountSession = session }
         let value = (rows, Set(rows.map(\.id)))
         loadedCache[id] = value
         return value
@@ -2203,12 +2241,13 @@ final class MailService: ObservableObject {
         connection.timingContext = "acct=\(name) signin"
         var keychainMS = 0
         do {
+            try await waitForCredentialChange(id)
             await beginCredentialRead(id)
-            let stored: String?
-            do { stored = try readCredential(id) } catch { await endCredentialRead(id); throw error }
+            let stored = Result { try readCredential(id) }
             await endCredentialRead(id)
+            try await waitForCredentialChange(id)
             keychainMS = MailTiming.ms(since: began)
-            guard let password = stored else { throw MailFailure.appPasswordRequired }
+            guard let password = try stored.get() else { throw MailFailure.appPasswordRequired }
             try await connection.open(email: id, password: password)
         } catch {
             MailTiming.line("signin-end acct=\(name) err=\(MailTiming.describe(error)) keychain_ms=\(keychainMS) total_ms=\(MailTiming.ms(since: began))")
@@ -2234,6 +2273,9 @@ final class MailService: ObservableObject {
             connection.timingContext = "acct=\(logName(id)) op=\(timing.id)"
             let result: Result<Operation.Outcome, MailFailure>
             do {
+                if case .loadOlder = pending.operation, connection.currentValidity != snapshots[id]?.validity {
+                    throw MailIMAPError.staleMessage
+                }
                 result = .success(try await pending.operation.perform(on: connection))
             } catch MailIMAPError.staleMessage {
                 result = .failure(.staleMessage)
@@ -2316,6 +2358,14 @@ final class MailService: ObservableObject {
             if pending.operation.isBulk {
                 refreshOlder(accountID: id)
                 return true
+            }
+            // A silent STORE outside the loaded rows has no row for the badge overlay to adjust.
+            if case .success = result, let message = pending.operation.message,
+               !loaded(id).ids.contains(message.id) {
+                switch pending.operation {
+                case .markRead, .markUnread: return true
+                default: break
+                }
             }
         }
         return false
@@ -2570,9 +2620,42 @@ final class MailService: ObservableObject {
         if unreadCount != total { unreadCount = total }
     }
 
+    /// A reconnect must use the provider and credential from the same account edit.
+    private func waitForCredentialChange(_ id: String) async throws {
+        if credentialChanges[id] != nil {
+            await beginCredentialChange(id)
+            finishCredentialChange(id)
+        }
+        try Task.checkCancellation()
+    }
+
+    private func beginCredentialChange(_ id: String) async {
+        if credentialChanges[id] == nil {
+            credentialChanges[id] = []
+        } else {
+            await withCheckedContinuation { credentialChanges[id]!.append($0) }
+        }
+    }
+
+    private func finishCredentialChange(_ id: String) {
+        if credentialChanges[id]?.isEmpty == false {
+            credentialChanges[id]!.removeFirst().resume()
+            return
+        }
+        credentialChanges[id] = nil
+        guard credentialChanges.isEmpty, let done = onCredentialsSettled else { return }
+        onCredentialsSettled = nil
+        done()
+    }
+
+    /// Keep the app alive through a save or rollback, including changes already waiting their turn.
+    func deferQuitIfSaving(_ done: @escaping () -> Void) -> Bool {
+        guard !credentialChanges.isEmpty else { return false }
+        if onCredentialsSettled == nil { onCredentialsSettled = done }
+        return true
+    }
+
     private func changeCredential(for id: String, to password: String?, update: (inout [MailAccount]) -> Void) async throws {
-        guard changingCredentials.insert(id).inserted else { throw MailFailure.cancelled }
-        defer { changingCredentials.remove(id) }
         let previous = try await Task.detached { [readCurrentCredential, writeCredential] in
             let previous = try readCurrentCredential(id)
             try writeCredential(password, id)
