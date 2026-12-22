@@ -86,6 +86,150 @@ final class DockerCleanupSourceTests: XCTestCase {
         }
     }
 
+    private let tags = ["image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"]
+    private let web = "sha256:" + String(repeating: "e", count: 64)
+    private let api = "sha256:" + String(repeating: "f", count: 64)
+    private let webTags = ["registry:5000/team/web:1.2", "web:latest"]
+    private let apiTags = ["api:1", "api:2", "api:latest"]
+
+    /// `unused` has one tag, `web` two and `api` three.
+    private func dockerWithTags() throws -> DeveloperCleanupFixture {
+        let fixture = try docker()
+        setImages(fixture, [(used, ["base:1"]), (unused, ["old:1"]), (web, webTags.reversed()), (api, apiTags)])
+        for command in [[unused], webTags, apiTags] { fixture.runner.outputs[["image", "rm", "--no-prune"] + command] = .success("") }
+        return fixture
+    }
+
+    private func setImages(_ fixture: DeveloperCleanupFixture, _ list: [(id: String, tags: [String])]) {
+        fixture.runner.outputs[images] = .success(list.flatMap { image in image.tags.map { _ in image.id + "\n" } }.joined())
+        fixture.runner.outputs[tags] = .success(list.flatMap { image in image.tags.map { image.id + " " + $0 + "\n" } }.joined())
+    }
+
+    private func removals(_ fixture: DeveloperCleanupFixture) -> [[String]] {
+        fixture.runner.calls.map(\.arguments).filter { $0.contains("rm") }.map { Array($0.dropFirst(3)) }
+    }
+
+    func testImageWithSeveralTagsIsRemovedByAllOfThemAndCountsOnce() throws {
+        let single = try docker(), fixture = try dockerWithTags(), ctx = fixture.context()
+        let plain = try XCTUnwrap(source.discover(single.context()).first { $0.id == "docker:images" })
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+        XCTAssertEqual(row.estimate, plain.estimate)
+        guard case let .commands(commands) = row.operation else { return XCTFail() }
+        XCTAssertEqual(commands.map(\.imageID), [nil, web, api])
+        XCTAssertEqual(CleanupConfirmation(offers: [row], worktrees: [], total: .init(freed: 0)).imageTags,
+                       [webTags, apiTags].map { $0.joined(separator: ", ") })
+        let result = source.perform(row, ctx)
+        XCTAssertTrue(result.done)
+        XCTAssertEqual(result.freedBytes, 0)
+        XCTAssertEqual(removals(fixture), [[unused], webTags, apiTags])
+        XCTAssertFalse(fixture.runner.calls.contains { $0.arguments.contains("--force") || $0.arguments.contains("-f") })
+    }
+
+    func testChangedTagListKeepsTheWholeImage() throws {
+        let base = (used, ["base:1"]), old = (unused, ["old:1"])
+        let changes: [[(id: String, tags: [String])]] = [
+            [base, old, (web, webTags + ["web:new"]), (api, apiTags)],
+            [base, old, (web, [webTags[1]]), (api, apiTags)],
+            // One tag, or all of them, now names another image.
+            [base, old, (web, [webTags[0], "web:old"]), (stoppedImage, [webTags[1]]), (api, apiTags)],
+            [base, old, (web, ["<none>:<none>"]), (stoppedImage, webTags), (api, apiTags)]
+        ]
+        for change in changes {
+            let fixture = try dockerWithTags(), ctx = fixture.context()
+            let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+            setImages(fixture, change)
+            let result = source.perform(row, ctx)
+            XCTAssertEqual(removals(fixture), [[unused], apiTags])
+            XCTAssertFalse(result.done)
+            // The new scan cannot keep the old mark.
+            let fresh = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+            XCTAssertFalse(fresh.staysWithin(row))
+        }
+    }
+
+    private var stoppedImage: String { "sha256:" + String(repeating: "9", count: 64) }
+
+    func testUnreadableTagsKeepTheCommandByID() throws {
+        let lists: [String?] = [nil, web + " web:latest\n", web + " web:latest\n" + web + " team/web:<none>\n",
+                                web + " web:latest\n" + web + " --force:latest\n", web + " web:latest\n" + web + " sha256:abc\n"]
+        for list in lists {
+            let fixture = try docker(), ctx = fixture.context()
+            fixture.runner.outputs[images] = .success(used + "\n" + web + "\n" + web + "\n")
+            if let list { fixture.runner.outputs[tags] = .success(list) }
+            let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+            XCTAssertEqual(row.operation, .commands([.init(executable: "/fake/bin/docker", arguments: ["image", "rm", "--no-prune", web],
+                timeout: 120, extraEnvironment: ["DOCKER_HOST": "unix://" + fixture.home.path + "/.docker/run/docker.sock"])]))
+            // Tags that become readable later were never shown.
+            fixture.runner.outputs[tags] = .success(web + " web:1\n" + web + " web:latest\n")
+            XCTAssertFalse(source.perform(row, ctx).done)
+            XCTAssertTrue(removals(fixture).isEmpty)
+        }
+    }
+
+    func testImageThatBecomesUsedOrChangesMidwayLosesNoTag() throws {
+        let late = String(repeating: "1", count: 64)
+        let changes: [(DeveloperCleanupFixture) -> Void] = [
+            { fixture in // Even a stopped container keeps the image.
+                fixture.runner.outputs[self.containers] = .success(self.stopped + " exited\n" + late + " exited\n")
+                fixture.runner.outputs[self.references + [late, self.stopped]] = .success(self.api + "\n" + self.used + "\n")
+            },
+            { self.setImages($0, [(self.used, ["base:1"]), (self.api, ["api:1", "api:2"]), (self.stoppedImage, ["api:latest"])]) },
+            { $0.runner.outputs[self.containers] = .failure() }
+        ]
+        for change in changes {
+            let fixture = try dockerWithTags()
+            var ctx = fixture.context()
+            let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+            // Runs right before each removal: the third one is `api`.
+            var removals = 0
+            ctx.deletionProgress = { _ in
+                removals += 1
+                guard removals == 2 else { return }
+                self.setImages(fixture, [(self.used, ["base:1"]), (self.api, self.apiTags)])
+                change(fixture)
+            }
+            let result = source.perform(row, ctx)
+            XCTAssertEqual(self.removals(fixture), [[unused], webTags])
+            XCTAssertFalse(result.done)
+            XCTAssertEqual(result.skippedItems, 1)
+            XCTAssertEqual(result.partialDeletion?.deletedFolders, ["2"])
+        }
+    }
+
+    func testImageRefusedByDockerDoesNotHoldBackTheTaggedOnes() throws {
+        let fixture = try dockerWithTags()
+        var ctx = fixture.context()
+        fixture.runner.outputs[["image", "rm", "--no-prune", unused]] = .failure()
+        fixture.runner.outputs[["image", "rm", "--no-prune"] + apiTags] = .failure()
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+        var removals = 0
+        ctx.deletionProgress = { _ in
+            removals += 1
+            // `api` lost a tag before Docker refused the rest: the image is still there, so it counts as kept.
+            if removals == 3 { self.setImages(fixture, [(self.used, ["base:1"]), (self.unused, ["old:1"]), (self.api, ["api:2"])]) }
+        }
+        let result = source.perform(row, ctx)
+        XCTAssertEqual(self.removals(fixture), [[unused], webTags, apiTags])
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.skippedItems, 2)
+        XCTAssertEqual(result.partialDeletion, .init(deletedFolders: ["1"], keptFolders: ["2"]))
+    }
+
+    func testForwardedDaemonAfterARefusalStopsTheTaggedImages() throws {
+        let fixture = try dockerWithTags()
+        var ctx = fixture.context(), local = source
+        var listener = "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
+        local.socketListener = { _ in listener }
+        fixture.runner.outputs[["image", "rm", "--no-prune", unused]] = .failure()
+        let row = try XCTUnwrap(local.discover(ctx).first { $0.id == "docker:images" })
+        ctx.deletionProgress = { _ in listener = "/usr/bin/ssh" }
+        let result = local.perform(row, ctx)
+        XCTAssertEqual(removals(fixture), [[unused]])
+        XCTAssertFalse(result.done)
+        XCTAssertFalse(result.deletionWasBlocked)
+        XCTAssertEqual(result.problems.count, 1)
+    }
+
     func testFailedSecondBatchReportsFirstBatchAsDeleted() throws {
         let fixture = try docker()
         let ctx = fixture.context()

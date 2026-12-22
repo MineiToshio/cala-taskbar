@@ -265,6 +265,28 @@ final class CleanupPresentationTests: XCTestCase {
         }
     }
 
+    func testConfirmationListsEveryTagOfImagesWithSeveral() {
+        func images(_ commands: [(tags: [String], id: String?)]) -> CleanupConfirmation {
+            let row = CleanupRow(id: "docker:images", source: .docker, title: "Images", detail: "", safety: .review,
+                                 recognized: true, autoMarkable: false, estimate: .init(bytes: 100, kind: .upTo),
+                                 operation: .commands(commands.map {
+                                     .init(executable: "/fake/docker", arguments: ["image", "rm", "--no-prune"] + $0.tags, timeout: 1, imageID: $0.id)
+                                 }))
+            return CleanupConfirmation(offers: [row], worktrees: [], total: .init(freed: 100))
+        }
+        inSpanish {
+            let single = images([(["sha256:a"], nil)])
+            XCTAssertNil(single.imageTagsNotice)
+            XCTAssertTrue(single.imageTags.isEmpty)
+            let one = images([(["sha256:a"], nil), (["app:1.2", "app:latest"], "sha256:b")])
+            XCTAssertEqual(one.imageTagsNotice, "1 imagen de Docker tiene varias etiquetas. Se borrarán todas:")
+            XCTAssertEqual(one.imageTags, ["app:1.2, app:latest"])
+            let two = images([(["app:1", "app:2"], "sha256:b"), (["db:1", "db:2", "db:3"], "sha256:c")])
+            XCTAssertEqual(two.imageTagsNotice, "2 imágenes de Docker tienen varias etiquetas. Se borrarán todas:")
+            XCTAssertEqual(two.imageTags, ["app:1, app:2", "db:1, db:2, db:3"])
+        }
+    }
+
     func testConfirmationNoticeCountsOnlyMarkedSharedRows() throws {
         try inSpanish {
             let scratch = try CleanupShardFixture()

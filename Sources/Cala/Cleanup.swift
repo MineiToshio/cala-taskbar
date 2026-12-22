@@ -990,6 +990,8 @@ struct CleanupConfirmation: Identifiable {
     let approvedBrowserIDs: Set<String>
     private let quitNames: [(name: String, processes: Int)]
     let sharedNotice: String?
+    /// The tags of each Docker image that has several, one image per line.
+    let imageTags: [String]
 
     init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = [],
          accountName: (uid_t) -> String? = CleanupSharedAccess.accountName) {
@@ -1010,6 +1012,10 @@ struct CleanupConfirmation: Identifiable {
                      "En carpetas compartidas (\(count)): si \(names) los está usando, dejarán de funcionarle.")
                 : tx("In shared folders (\(count)): if \(names) are using them, they will stop working for those accounts.",
                      "En carpetas compartidas (\(count)): si \(names) los están usando, dejarán de funcionarles.")
+        }
+        imageTags = offers.flatMap { row -> [String] in
+            guard case let .commands(commands) = row.operation else { return [] }
+            return commands.filter { $0.imageID != nil }.map { $0.arguments.dropFirst(3).joined(separator: ", ") }
         }
         let openBrowsers = offers.map { ($0.title, $0.openBrowserIDs(apps)) }.filter { !$0.1.isEmpty }
         approvedBrowserIDs = Set(openBrowsers.flatMap { $0.1 })
@@ -1037,6 +1043,15 @@ struct CleanupConfirmation: Identifiable {
             ? tx("1 has files without a backup that will be lost.", "1 tiene archivos sin copia que se perderán.")
             : tx("\(itemsWithLosses) have files without a backup that will be lost.",
                  "\(itemsWithLosses) tienen archivos sin copia que se perderán.")
+    }
+
+    var imageTagsNotice: String? {
+        guard !imageTags.isEmpty else { return nil }
+        return imageTags.count == 1
+            ? tx("1 Docker image has several tags. All of them will be deleted:",
+                 "1 imagen de Docker tiene varias etiquetas. Se borrarán todas:")
+            : tx("\(imageTags.count) Docker images have several tags. All of them will be deleted:",
+                 "\(imageTags.count) imágenes de Docker tienen varias etiquetas. Se borrarán todas:")
     }
 
     var processQuitNotice: String? {
@@ -4232,6 +4247,15 @@ struct CleanupConfirmationView: View {
                 if let notice = confirmation.lossNotice { Text(notice) }
                 if let notice = confirmation.processQuitNotice { Text(notice) }
                 if let notice = confirmation.sharedNotice { Text(notice) }
+                if let notice = confirmation.imageTagsNotice {
+                    Text(notice)
+                    // As tall as the list, up to a height that cuts a line, so it is clear that there is more.
+                    ScrollView { imageTags }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .scrollIndicatorsFlash(onAppear: true)
+                        .frame(maxHeight: 142)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             HStack(spacing: 8) {
                 Spacer()
@@ -4245,5 +4269,14 @@ struct CleanupConfirmationView: View {
         .font(.callout)
         .padding(20)
         .frame(width: 430)
+    }
+
+    private var imageTags: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(confirmation.imageTags.enumerated()), id: \.offset) { _, tags in
+                Text(tags).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
