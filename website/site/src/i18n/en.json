@@ -418,7 +418,7 @@
   "theme-system": "System",
   "title": "Cala · A taskbar for your Mac",
   "trayShared": "System can still read disk space when Disk is hidden. The clock and Join share calendar access. Settings → Integrations → GitHub can check GitHub even when Projects is hidden.",
-  "uninstallA": "Open Settings → Help and diagnostics → Uninstall Cala. Cala restores the Dock and menu bar, stops opening at login, clears its settings, removes its login helper if you enabled it and tries to move itself to the Trash. If uninstalling a shared copy succeeds, it removes the app for everyone using that copy. Review permissions in System Settings → Privacy & Security and alerts in Notifications. To remove saved credentials, disconnect Mail, Google Tasks, Vercel and Sentry in Cala before uninstalling. You can also revoke access with the provider.",
+  "uninstallA": "Open Settings → Help and diagnostics → Uninstall Cala. Cala restores the Dock and menu bar, stops opening at login, clears its settings, removes its login helper if you enabled it and tries to move itself to the Trash. It also deletes your YouTube Music sign-in in Cala and the passwords and sign-ins saved for Mail, Google Tasks, Vercel and Sentry. If it can’t delete one of those four, it tells you which. If uninstalling a shared copy succeeds, it removes the app for everyone using that copy. Review permissions in System Settings → Privacy & Security and alerts in Notifications. You can also revoke access with each provider.",
   "uninstallClaude": "If Cala can’t remove the optional command that sends quota readings from Claude Code to Cala on your Mac, it may stop the uninstall.",
   "uninstallQ": "How do I uninstall it?",
   "unlockLink": "Read the first-launch guide",
