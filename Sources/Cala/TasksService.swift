@@ -44,6 +44,7 @@ final class TasksService: ObservableObject {
     private var loopback: OAuthLoopback?
     private var refreshTask: Task<Void, Never>?
     private var refreshID: UUID?
+    private var refreshingListsOnly = false
     /// One token refresh at a time; concurrent callers await it.
     private var tokenTask: Task<String, Error>?
     private var generation = 0
@@ -96,6 +97,7 @@ final class TasksService: ObservableObject {
     func start() {
         guard !running else { return }
         running = true
+        if refreshingListsOnly { cancelReads() }
         timer = Timer.scheduledTimer(withTimeInterval: Self.backgroundInterval, repeats: true) { _ in
             MainActor.assumeIsolated { TasksService.shared.refresh(force: true) }
         }
@@ -127,7 +129,7 @@ final class TasksService: ObservableObject {
     }
 
     private func cancelReads() {
-        refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false
+        refreshTask?.cancel(); refreshTask = nil; refreshID = nil; syncing = false; refreshingListsOnly = false
         for read in pendingReads.values { read.task.cancel() }
         pendingReads = [:]
         loadingLists = []
@@ -184,8 +186,8 @@ final class TasksService: ObservableObject {
                 saveState()
                 log("tasks: signed in")
                 NSApp.activate(ignoringOtherApps: true)
+                refreshForSettings(force: true)
                 SettingsWindowController.shared.show(detail: .tasks)
-                refresh(force: true)
             } catch {
                 log("tasks: sign-in failed \(error as? TasksError ?? .signInFailed)")
                 phase = email == nil ? .disconnected : previous
@@ -254,41 +256,48 @@ final class TasksService: ObservableObject {
         saveState()
     }
 
-    func createList(_ title: String) {
-        guard let title = TasksLogic.cleanTitle(title) else { return }
+    func createList(_ title: String) async -> Bool {
+        guard phase == .connected, let title = TasksLogic.cleanTitle(title) else { return false }
         let gen = generation
-        Task {
-            do {
-                let list: GTaskList = try await call(TasksAPI.createList(title: title))
-                guard gen == generation else { return }
-                listVersion += 1
-                lists.append(list)
-                setShown(list.id, true)
-                selectedListID = list.id
-            } catch {
-                guard gen == generation else { return }
-                report(error, tx("Couldn’t create the list “\(title)”.", "No se pudo crear la lista «\(title)»."))
-            }
+        do {
+            let list: GTaskList = try await call(TasksAPI.createList(title: title))
+            guard gen == generation else { return false }
+            listVersion += 1
+            lists.removeAll { $0.id == list.id }
+            lists.append(list)
+            setShown(list.id, true)
+            selectedListID = list.id
+            notice = nil
+            return true
+        } catch {
+            guard gen == generation else { return false }
+            report(error, tx("Couldn’t create the list “\(title)”.", "No se pudo crear la lista «\(title)»."))
+            return false
         }
     }
 
     // MARK: Sync
 
-    func refresh(force: Bool) {
-        guard running, email != nil, phase == .connected else { return }
+    func refreshForSettings(force: Bool = false) {
+        refresh(force: force, listsOnly: !running)
+    }
+
+    func refresh(force: Bool, listsOnly: Bool = false) {
+        guard (running || listsOnly), email != nil, phase == .connected else { return }
         if !force, let lastSync, Date().timeIntervalSince(lastSync) < Self.panelRefreshAfter { return }
         guard refreshTask == nil else { return }
         let gen = generation
         let id = UUID()
         refreshID = id
+        refreshingListsOnly = listsOnly
         syncing = true
         refreshTask = Task {
             // Only this run clears the handle: a run cancelled by stop() must not clear the next one's.
             var reload = false
             defer {
                 if refreshID == id {
-                    refreshID = nil; refreshTask = nil; syncing = false
-                    if reload { refresh(force: true) }
+                    refreshID = nil; refreshTask = nil; syncing = false; refreshingListsOnly = false
+                    if reload { refresh(force: true, listsOnly: listsOnly) }
                 }
             }
             do {
@@ -310,6 +319,7 @@ final class TasksService: ObservableObject {
                     saveState()
                 }
                 for listID in pending.keys where !known.contains(listID) { pending[listID] = nil }
+                if listsOnly { syncProblem = nil; return }
                 let jobs = shownListIDs.map { pendingRead($0) }
                 var loaded = true
                 for job in jobs {

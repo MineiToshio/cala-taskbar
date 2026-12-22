@@ -57,6 +57,7 @@ struct TasksPane: View {
     @State private var expandedID: String?
     @State private var editing: String?
     @State private var newList = ""
+    @State private var submittingList = false
     @State private var creatingList = false
     @FocusState private var newListFocused: Bool
 
@@ -174,6 +175,7 @@ struct TasksPane: View {
                 Row(icon: "list.bullet", title: list.title) { service.setShown(list.id, true) }
             }
             newListField
+            problems
         }
     }
 
@@ -183,10 +185,31 @@ struct TasksPane: View {
             TextField(tx("New list (e.g. Work)", "Nueva lista (p. ej. Trabajo)"), text: $newList)
                 .textFieldStyle(.plain).font(.system(size: 12))
                 .focused($newListFocused)
-                .onSubmit { service.createList(newList); newList = ""; creatingList = false }
+                .onSubmit(createList)
                 .onExitCommand { newList = ""; creatingList = false }
         }
         .padding(7).flyoutSection()
+    }
+
+    private func createList() {
+        guard !submittingList, TasksLogic.cleanTitle(newList) != nil else { return }
+        let submitted = newList
+        submittingList = true
+        Task {
+            defer { submittingList = false }
+            if await service.createList(submitted), newList == submitted {
+                newList = ""
+                creatingList = false
+            }
+        }
+    }
+
+    @ViewBuilder private var problems: some View {
+        if let notice = service.notice {
+            noticeLine(notice) { service.notice = nil }
+        } else if let problem = service.syncProblem {
+            noticeLine(problem.message, dismiss: nil)
+        }
     }
 
     // MARK: Tasks
@@ -200,11 +223,7 @@ struct TasksPane: View {
         let measured = listContentHeight > 0 ? listContentHeight : CGFloat(rows.count) * 34
         return VStack(alignment: .leading, spacing: 8) {
             if creatingList { newListField }
-            if let notice = service.notice {
-                noticeLine(notice) { service.notice = nil }
-            } else if let problem = service.syncProblem {
-                noticeLine(problem.message, dismiss: nil)
-            }
+            problems
             if editing == Self.newTaskID {
                 TaskComposer(parent: nil, listID: listID, dark: dark) { editing = nil }
             }
@@ -983,6 +1002,7 @@ private struct TaskRow: View {
 struct TasksSettingsPane: View {
     @ObservedObject var service: TasksService
     @State private var newList = ""
+    @State private var submittingList = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -991,7 +1011,13 @@ struct TasksSettingsPane: View {
             if service.hasAccount && service.phase == .connected {
                 SectionTitle(text: tx("Lists shown in Cala", "Listas que muestra Cala"))
                 Card {
-                    if service.lists.isEmpty {
+                    if let problem = service.syncProblem {
+                        SettingRow(title: problem.message) { EmptyView() }
+                    }
+                    if let notice = service.notice {
+                        SettingRow(title: notice) { EmptyView() }
+                    }
+                    if service.lists.isEmpty && service.syncProblem == nil {
                         SettingRow(title: service.syncing ? tx("Loading lists…", "Cargando listas…")
                                                           : tx("No lists yet.", "Aún no hay listas.")) { EmptyView() }
                     }
@@ -1011,7 +1037,7 @@ struct TasksSettingsPane: View {
                             TextField(tx("Name", "Nombre"), text: $newList).frame(width: 160)
                                 .onSubmit(create)
                             Button(tx("Create", "Crear"), action: create)
-                                .disabled(TasksLogic.cleanTitle(newList) == nil)
+                                .disabled(submittingList || TasksLogic.cleanTitle(newList) == nil)
                         }
                     }
                 }
@@ -1020,13 +1046,17 @@ struct TasksSettingsPane: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onAppear { if service.phase == .connected { service.refresh(force: false) } }
+        .onAppear { service.refreshForSettings() }
     }
 
     private func create() {
-        guard TasksLogic.cleanTitle(newList) != nil else { return }
-        service.createList(newList)
-        newList = ""
+        guard !submittingList, TasksLogic.cleanTitle(newList) != nil else { return }
+        let submitted = newList
+        submittingList = true
+        Task {
+            defer { submittingList = false }
+            if await service.createList(submitted), newList == submitted { newList = "" }
+        }
     }
 
     @ViewBuilder private var accountRow: some View {
