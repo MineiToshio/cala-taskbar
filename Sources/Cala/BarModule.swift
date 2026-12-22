@@ -176,6 +176,7 @@ final class BarController {
 
     private func resumeInput() {
         guard isRunning, timer == nil else { return }
+        model.onConsole = true
         for bar in bars { bar.presentation.update(shown: !bar.hidden) }
         enableBackgroundCursor()
         lastTick = ProcessInfo.processInfo.systemUptime
@@ -198,6 +199,7 @@ final class BarController {
     private func suspendInput() {
         timer?.invalidate()
         timer = nil
+        if model.onConsole { model.onConsole = false }
         AppAttention.shared.stop()
         AppMenus.shared.stop()
         attentionEdge.stop()

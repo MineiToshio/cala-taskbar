@@ -24,6 +24,7 @@ final class TaskbarModel: ObservableObject {
     @Published var usage: [UsageState] = []
     @Published var trayHover: String?
     @Published private(set) var trayVisible = false
+    @Published var onConsole = false
     /// Running apps that currently have no windows (shown with a dot instead of the bar).
     @Published var windowless: Set<pid_t> = []
     /// Icon being dragged, the screen it is on and its ghost's center x (bar coordinates).

@@ -67,8 +67,8 @@ struct BarView: View {
                 if let version = updates.available?.version { UpdateButton(version: version, hovering: model.updateHover).reportFrame(updateID) }
                 if model.trayVisible {
                     JoinPill(model: model)
-                    TrayView(model: model, screenKey: screenKey)
-                    ClockView(model: model)
+                    TrayView(model: model, screenKey: screenKey, shown: presentation.shown)
+                    ClockView(model: model, shown: presentation.shown)
                 }
                 DeskStrip(hovering: model.deskHover).reportFrame(deskID)
             }
@@ -82,7 +82,7 @@ struct BarView: View {
                     .position(x: model.dragX, y: store.barHeight / 2)
             } else if model.trayVisible, model.dragScreen == screenKey,
                       let id = model.dragID, store.config.barTrayIDs.contains(id) {
-                TrayView(model: model, screenKey: screenKey, liftedID: id)
+                TrayView(model: model, screenKey: screenKey, liftedID: id, shown: presentation.shown)
                     .fixedSize(horizontal: true, vertical: false)
                     .scaleEffect(1.12)
                     .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
@@ -298,13 +298,28 @@ struct JoinPill: View {
     }
 }
 
+private struct VisibleTimeline<Schedule: TimelineSchedule, Content: View>: View {
+    let shown: Bool
+    let schedule: Schedule
+    @ViewBuilder let content: (Date) -> Content
+
+    var body: some View {
+        if shown {
+            TimelineView(schedule) { _ in content(.now) }
+        } else {
+            content(.now)
+        }
+    }
+}
+
 struct ClockView: View {
     @ObservedObject var model: TaskbarModel
+    let shown: Bool
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+        VisibleTimeline(shown: shown, schedule: .everyMinute) { now in
             VStack(alignment: .trailing, spacing: 0) {
-                Text(ctx.date, format: .dateTime.hour().minute())
-                Text(ctx.date, format: .dateTime.day().month().year())
+                Text(now, format: .dateTime.hour().minute())
+                Text(now, format: .dateTime.day().month().year())
             }
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
@@ -326,6 +341,7 @@ struct TrayView: View {
     @ObservedObject var model: TaskbarModel
     var screenKey = ""
     var liftedID: String? = nil
+    var shown = true
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var monitor = SystemMonitor.shared
     @ObservedObject private var advisor = RestartAdvisor.shared
@@ -388,7 +404,7 @@ struct TrayView: View {
     @ViewBuilder func item(_ id: String) -> some View {
         switch id {
         case trayUsage:
-            UsageTrayView(model: model, hovering: hovering(id))
+            UsageTrayView(model: model, hovering: hovering(id), shown: shown)
         case traySystem:
             let pending = advisor.visible ? RestartRules.summary(advisor.advice, lang: appLanguage)?.text : nil
             cell(nil, id: id, text: nil, custom: AnyView(TrayItemFace(id: id, model: model)))
@@ -526,10 +542,10 @@ struct UsageFace: View {
     /// In the More panel each service fills one slot, so it lines up with the icons above and below.
     var slot: CGFloat?
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        VisibleTimeline(shown: model.onConsole, schedule: .periodic(from: .now, by: 1)) { now in
             HStack(spacing: slot == nil ? 10 : 0) {
                 ForEach(model.usage.filter(\.available)) { state in
-                    let remaining = state.remaining(context.date)
+                    let remaining = state.remaining(now)
                     VStack(spacing: 3) {
                         ProviderMark(provider: state.provider).frame(width: 14, height: 14)
                         Text(remaining.map { "\($0)%" } ?? tx("n/a", "n/d"))
@@ -548,13 +564,14 @@ struct UsageTrayView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var model: TaskbarModel
     let hovering: Bool
+    let shown: Bool
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        VisibleTimeline(shown: shown, schedule: .periodic(from: .now, by: 1)) { now in
             let states = model.usage.filter(\.available)
             if !states.isEmpty {
                 HStack(spacing: 10) {
                     ForEach(states) { state in
-                        let remaining = state.remaining(context.date)
+                        let remaining = state.remaining(now)
                         VStack(spacing: 3) {
                             ProviderMark(provider: state.provider).frame(width: 14, height: 14)
                             Text(remaining.map { "\($0)%" } ?? tx("n/a", "n/d"))
@@ -569,7 +586,7 @@ struct UsageTrayView: View {
                 .contentShape(Rectangle())
                 .help(tx("Claude and Codex · remaining plan usage", "Claude y Codex · uso restante del plan"))
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(states.map { $0.provider.title + " " + ($0.remaining(context.date).map { tx("\($0)% left", "\($0)% restante") } ?? tx("unavailable", "no disponible")) }.joined(separator: ", "))
+                .accessibilityLabel(states.map { $0.provider.title + " " + ($0.remaining(now).map { tx("\($0)% left", "\($0)% restante") } ?? tx("unavailable", "no disponible")) }.joined(separator: ", "))
                 .accessibilityAddTraits(.isButton)
             }
         }
