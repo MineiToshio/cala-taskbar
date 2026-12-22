@@ -1635,6 +1635,31 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(paths(idle), [])
     }
 
+    func testCancelledCloneTaskSkipsProjectPaths() async throws {
+        let fixture = try CacheSourceFixture()
+        try fixture.directory("repo/.git")
+        let candidates = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return Cleanup.projectPaths(extra: [fixture.home], home: fixture.home)
+        }.value
+        XCTAssertTrue(candidates.isEmpty)
+    }
+
+    func testCloneCandidatesStopAtCancellation() throws {
+        let fixture = try CacheSourceFixture()
+        let root = try fixture.directory("projects")
+        for i in 0..<12 { try fixture.directory("projects/\(i)/.git") }
+        XCTAssertEqual(Cleanup.projectPaths(extra: [root], home: fixture.home).count, 12)
+        for limit in [1, 8] {
+            var checks = 0
+            XCTAssertTrue(Cleanup.projectPaths(extra: [root], home: fixture.home) {
+                checks += 1
+                return checks >= limit
+            }.isEmpty)
+            XCTAssertEqual(checks, limit)
+        }
+    }
+
     func testConfigurationPointsToProjectSearchInCleanupHeader() throws {
         appLanguageOverride = "en"
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

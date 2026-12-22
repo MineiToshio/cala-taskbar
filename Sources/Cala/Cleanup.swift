@@ -531,25 +531,36 @@ enum WorktreeRemoval {
 enum Cleanup {
     /// Folders where projects live: every project Claude Code or Codex has opened (exact paths from their own
     /// config files; only the paths are read) plus the extra folders from Settings → General → Disco.
-    static func projectPaths(extra: [String]) -> [String] {
-        let fm = FileManager.default, home = FileManager.default.homeDirectoryForCurrentUser.path
+    static func projectPaths(extra: [String], home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+                             isCancelled: () -> Bool = { Task.isCancelled }) -> [String] {
+        guard !isCancelled() else { return [] }
+        let fm = FileManager.default
         var out: [String] = []
         if let size = (try? fm.attributesOfItem(atPath: home + "/.claude.json")[.size] as? NSNumber)?.intValue, size < 40_000_000,
            let data = fm.contents(atPath: home + "/.claude.json"),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let projects = obj["projects"] as? [String: Any] {
             out += projects.keys
         }
+        guard !isCancelled() else { return [] }
         if let toml = try? String(contentsOfFile: home + "/.codex/config.toml", encoding: .utf8),
            let regex = try? NSRegularExpression(pattern: #"\[projects\."([^"]+)"\]"#) {
             let range = NSRange(toml.startIndex..., in: toml)
             for m in regex.matches(in: toml, range: range) { if let r = Range(m.range(at: 1), in: toml) { out.append(String(toml[r])) } }
         }
-        out += ProjectsCore.configuredCloneCandidates(extra)
-        var seen = Set<String>()
-        return out.filter { p in
-            var isDir: ObjCBool = false
-            return p.hasPrefix("/") && fm.fileExists(atPath: p + "/.git") && fm.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue && seen.insert(p).inserted
+        for root in extra {
+            guard !isCancelled() else { return [] }
+            out += ProjectsCore.configuredCloneCandidates([root])
         }
+        var seen = Set<String>(), result: [String] = []
+        for path in out {
+            guard !isCancelled() else { return [] }
+            var isDir: ObjCBool = false
+            if path.hasPrefix("/"), fm.fileExists(atPath: path + "/.git"),
+               fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue, seen.insert(path).inserted {
+                result.append(path)
+            }
+        }
+        return result
     }
 
     /// The last barrier holds our own traversal descriptors. Inspect other processes only.
