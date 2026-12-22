@@ -228,12 +228,13 @@ enum MailAttachmentList {
 
     // MARK: Minimal MIME reading for the raw fallback
 
+    /// `body` is a slice of `entity`, as each of `parts` is of its body: nested levels share the bytes of the message.
     private static func split(_ entity: Data) -> (header: Data, body: Data) {
-        if entity.starts(with: [13, 10]) { return (Data(), Data(entity.dropFirst(2))) }
-        if entity.starts(with: [10]) { return (Data(), Data(entity.dropFirst())) }
+        if entity.starts(with: [13, 10]) { return (Data(), entity.dropFirst(2)) }
+        if entity.starts(with: [10]) { return (Data(), entity.dropFirst()) }
         let candidates = [Data([13, 10, 13, 10]), Data([10, 10])].compactMap { entity.range(of: $0) }
         guard let separator = candidates.min(by: { $0.lowerBound < $1.lowerBound }) else { return (entity, Data()) }
-        return (Data(entity[..<separator.lowerBound]), Data(entity[separator.upperBound...]))
+        return (Data(entity[..<separator.lowerBound]), entity[separator.upperBound...])
     }
 
     private static func parts(_ body: Data, boundary: String) -> [Data] {
@@ -254,7 +255,7 @@ enum MailAttachmentList {
                         var end = lineStart
                         if end > start, body[end - 1] == 10 { end -= 1 }
                         if end > start, body[end - 1] == 13 { end -= 1 }
-                        result.append(Data(body[start..<end]))
+                        result.append(body[start..<end])
                     }
                     if closing { return result }
                     start = next
@@ -262,7 +263,7 @@ enum MailAttachmentList {
             }
             lineStart = next
         }
-        if let start, start < body.endIndex { result.append(Data(body[start...])) }
+        if let start, start < body.endIndex { result.append(body[start...]) }
         return result
     }
 
