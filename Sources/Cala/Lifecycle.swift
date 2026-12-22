@@ -141,13 +141,21 @@ enum AppLocation {
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let destination = folder.appendingPathComponent(bundleURL.lastPathComponent)
         let source = originalURL() ?? bundleURL
+        let staged = folder.appendingPathComponent(".cala-move-\(UUID().uuidString)")
+        var trashed: NSURL?
+        defer { try? fm.removeItem(at: staged) }
         do {
+            try fm.copyItem(at: bundleURL, to: staged)
             if fm.fileExists(atPath: destination.path) {
                 // An older copy: put it in the Trash rather than deleting it.
-                try fm.trashItem(at: destination, resultingItemURL: nil)
+                try fm.trashItem(at: destination, resultingItemURL: &trashed)
             }
-            try fm.copyItem(at: bundleURL, to: destination)
+            try fm.moveItem(at: staged, to: destination)
         } catch {
+            if let trashed = trashed as URL? {
+                do { try fm.moveItem(at: trashed, to: destination) }
+                catch { log("move: could not put back the previous copy: \(error)") }
+            }
             log("move: copy to \(folder.path) failed: \(error)")
             return tx("Could not copy Cala to \(folder.path). Drag it to Applications in Finder instead.",
                       "No se pudo copiar Cala a \(folder.path). Arrástrala a Aplicaciones en Finder.")
