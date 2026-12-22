@@ -66,7 +66,7 @@ struct BarView: View {
                 Spacer(minLength: 8)
                 if let version = updates.available?.version { UpdateButton(version: version, hovering: model.updateHover).reportFrame(updateID) }
                 if model.trayVisible {
-                    JoinPill(model: model)
+                    JoinPill(model: model, presentation: presentation)
                     TrayView(model: model, screenKey: screenKey, shown: presentation.shown)
                     ClockView(model: model, shown: presentation.shown)
                 }
@@ -251,6 +251,7 @@ struct StartButton: View {
 /// Clicks are routed by the app delegate (the bar is a non-activating panel), see `trayClick`.
 struct JoinPill: View {
     @ObservedObject var model: TaskbarModel
+    let presentation: BarPresentation
     @ObservedObject private var agenda = CalendarService.shared
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var dismissals = JoinDismissals.shared
@@ -292,6 +293,9 @@ struct JoinPill: View {
                 .padding(.horizontal, 6)
                 .frame(maxHeight: .infinity)
                 .reportFrame(trayJoin)
+                .onAppear { presentation.joinOccurrenceID = e.id }
+                .onChange(of: e.id) { _, id in presentation.joinOccurrenceID = id }
+                .onDisappear { presentation.joinOccurrenceID = nil }
                 .help(calendarText("Right-click to hide it for this meeting", "Clic derecho para ocultarlo en esta reunión"))
             }
         }

@@ -251,7 +251,8 @@ final class TrayModule: CalaModule {
                                                       placeable: TrayItems.all.map(\.id)) else { return }
         if id == trayJoin {
             controller.closeFlyout()
-            if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date()), let url = e.joinURL {
+            if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date(),
+                                                   preferredID: bar.presentation.joinOccurrenceID), let url = e.joinURL {
                 NSWorkspace.shared.open(url)
                 // Joined: the button has done its job and stops taking bar space for this meeting.
                 JoinDismissals.shared.dismiss(e.id)

@@ -31,6 +31,7 @@ final class BarPanel: NSPanel {
 
 final class BarPresentation: ObservableObject {
     @Published private(set) var shown = false
+    var joinOccurrenceID: String?
 
     func update(shown: Bool) {
         if self.shown != shown { self.shown = shown }
@@ -867,7 +868,7 @@ final class BarController {
         var settings: SettingsPane?
         let menu: NSMenu
         if id == trayJoin {
-            menu = joinMenu { settings = .calendar }
+            menu = joinMenu(bar: bar) { settings = .calendar }
         } else if TrayItems.info(id) != nil {
             menu = trayMenu(id, settings: { settings = .tray }, move: { destination = $0 })
         } else {
@@ -889,9 +890,9 @@ final class BarController {
         }
     }
 
-    private func joinMenu(settings: @escaping () -> Void) -> NSMenu {
+    private func joinMenu(bar: Bar, settings: @escaping () -> Void) -> NSMenu {
         let menu = NSMenu()
-        if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date()) {
+        if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date(), preferredID: bar.presentation.joinOccurrenceID) {
             menu.addItem(BlockItem(calendarText("Hide for this meeting", "Ocultar en esta reunión")) {
                 JoinDismissals.shared.dismiss(e.id)
             })
