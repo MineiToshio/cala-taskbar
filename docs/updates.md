@@ -235,7 +235,7 @@ Before the exchange, the installer writes `~/Library/Application Support/Cala/up
 | downloading | Downloading… \(p)% / Descargando… \(p)% | Cancel / Cancelar |
 | verifying / installing | Verifying… / Verificando… · Installing… / Instalando… | — |
 | pendingRestart | Installed. Cala restarts when you close \(x). / Instalada. Cala se reinicia cuando cierres \(x). (\(x) is the Zones editor, Settings, the welcome window, the update window or "the dialog"; two blockers have their own text: "Installed. Cala restarts when this session is active." and "Installed. Cala restarts when you finish dragging.") | Restart now / Reiniciar ahora |
-| rolledBack | Cala \(v) didn't start, so \(cur) was restored. / Cala \(v) no arrancó, así que se restauró la \(cur). | — |
+| rolledBack | Cala \(v) didn't start, so \(cur) was restored. / Cala \(v) no arrancó, así que se restauró la \(cur). | Check for updates / Buscar actualizaciones |
 | offline | Couldn't reach GitHub. Cala will try again later. / No se pudo conectar con GitHub. Cala lo intentará más tarde. | Try again / Reintentar |
 | feedUnavailable | Update information isn't available right now. / La información de actualizaciones no está disponible ahora. | Try again |
 | verificationFailed | The download didn't pass the security check, so nothing was installed. / La descarga no pasó la verificación de seguridad, así que no se instaló nada. | Try again |

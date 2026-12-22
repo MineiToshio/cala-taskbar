@@ -133,7 +133,7 @@ struct UpdateAction: View {
 
     var body: some View {
         switch state {
-        case .idle, .upToDate:
+        case .idle, .upToDate, .rolledBack:
             Button(tx("Check for updates", "Buscar actualizaciones"), action: service.checkNow)
         case .available, .skipped:
             Button(tx("Download and install", "Descargar e instalar"), action: service.install)

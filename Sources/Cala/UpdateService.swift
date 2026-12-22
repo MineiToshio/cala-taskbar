@@ -446,7 +446,10 @@ final class UpdateService: ObservableObject {
         case .verificationFailed:
             if !retryInstall { available = nil; offer = nil }
             state = lastResult
-        case .diskFull, .busy, .blockedByMacOS, .failed:
+        case .blockedByMacOS:
+            retryInstall = false
+            saved.installFailed = false
+        case .diskFull, .busy, .failed:
             if retryInstall { state = lastResult }
         default: break
         }
