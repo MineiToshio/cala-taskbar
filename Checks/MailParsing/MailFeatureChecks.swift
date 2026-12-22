@@ -783,20 +783,21 @@ func checkGFindings() async throws {
         defer { h.finish() }
         guard await h.start(rows: 25) else { expect("G-4 harness", false); return }
         var pages = 0
-        while h.service.messages.count < 25 + MailService.olderLimit && pages < 25 && h.service.canLoadOlder(accountID: nil) {
+        while h.service.messages.count < 525 && pages < 25 && h.service.canLoadOlder(accountID: nil) {
             let count = h.service.messages.count
             h.service.loadOlder(accountID: nil)
             _ = await h.settle { h.service.messages.count > count && h.service.olderLoading.isEmpty }
             pages += 1
         }
-        expect("G-4 older pages fill up to the 500-row cap", h.service.messages.count == 25 + MailService.olderLimit)
+        expect("G-4 older pages fill up to the 500-row cap", h.service.messages.count == 525)
+        expect("G-4 the account reports that it reached the cap", h.service.olderCapped == [MailHarness.account])
         let sent = world.log.count
         h.service.loadOlder(accountID: nil)
         _ = await waitFor(0.5) { false }
         _ = await h.settle()
         expect("G-4 at the 500-row cap, load older sends no further fetch and reports exhausted",
                !world.commands[sent...].contains { $0.hasPrefix("UID FETCH") || $0.hasPrefix("UID SEARCH UID") }
-                   && !h.service.canLoadOlder(accountID: nil) && h.service.messages.count == 25 + MailService.olderLimit)
+                   && !h.service.canLoadOlder(accountID: nil) && h.service.messages.count == 525)
     }
 
     // G-5: chunked downloads (parts over MailIMAP.attachmentChunk).
