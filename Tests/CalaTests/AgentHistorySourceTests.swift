@@ -724,11 +724,13 @@ final class AgentHistorySourceTests: XCTestCase {
 
     func testUnverifiableConversationUsageOnlyKeepsThatConversation() throws {
         let unavailable = try write(transcript(uuid()), message(50))
-        let movable = try write(transcript(uuid()), message(50))
+        let movable = try write(transcript(uuid()), message(50, extra: String(repeating: "a", count: 32_768)))
+        let expectedBytes = try allocated(movable)
+        XCTAssertNotEqual(expectedBytes, try allocated(unavailable))
         let selected = try row(.olderThan30Days, source.discover(context()))
         let result = source.perform(selected, context(resourceUsage: { $0 == unavailable ? nil : [] }))
         XCTAssertEqual(result.skippedItems, 1)
-        XCTAssertEqual(result.freedBytes, try allocated(unavailable))
+        XCTAssertEqual(result.freedBytes, expectedBytes)
         XCTAssertEqual(result.partialDeletion?.keptFolders, [tx("1 conversation", "1 conversación")])
         XCTAssertTrue(FileManager.default.fileExists(atPath: unavailable))
         XCTAssertFalse(FileManager.default.fileExists(atPath: movable))
