@@ -435,7 +435,8 @@ final class BarController {
         let covered = hidden && EdgeIntent.overlapsScreen(EdgeIntent.Rect(frame),
             others: NSScreen.screens.filter { $0.key != b.screen.key }.map { EdgeIntent.Rect($0.frame) })
         b.panel.alphaValue = covered ? 0 : 1
-        b.panel.ignoresMouseEvents = covered
+        // Assigning it, even false, makes AppKit stop passing clicks through clear pixels: leave the default alone.
+        if b.panel.ignoresMouseEvents != covered { b.panel.ignoresMouseEvents = covered }
     }
 
     func layoutBar(_ b: Bar, animated: Bool) {
