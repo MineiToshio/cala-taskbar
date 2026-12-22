@@ -51,6 +51,8 @@ struct ZoneDragMachine {
         phase == .dragging && ((activation.allowsRightClick && rightToggle) || (activation.allowsShift && shift))
     }
 
+    var awaitingRelease: Bool { snapReleaseGeneration == generation }
+
     init(generation: UInt64 = 0) { self.generation = generation }
 
     /// Returns the generation the worker must probe, or nil when the press is ignored.

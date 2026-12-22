@@ -1501,6 +1501,29 @@ do {
     }
 }
 
+do {
+    var machine = ZoneDragMachine()
+    func release(shift: Bool) -> UInt64 {
+        let generation = machine.leftDown(at: .zero, shift: shift, command: true)!
+        _ = machine.confirmDrag(generation: generation)
+        _ = machine.leftUp(at: .zero, shift: shift, command: true)
+        return generation
+    }
+    let generation = release(shift: true)
+    expect("A zones release remains pending after the drag becomes idle",
+           !machine.zonesMode && machine.awaitingRelease)
+    machine.endSnapRelease(generation: generation)
+    expect("Completing a zones release clears the pending release", !machine.awaitingRelease)
+    _ = release(shift: true)
+    machine.cancel(resetButtons: false)
+    expect("Cancelling clears the pending release", !machine.awaitingRelease)
+    _ = release(shift: true)
+    _ = machine.leftDown(at: .zero, shift: false, command: false)
+    expect("A new press clears the pending release", !machine.awaitingRelease)
+    _ = release(shift: false)
+    expect("A release outside zones mode is not pending", !machine.awaitingRelease)
+}
+
 // MARK: Layout strip
 
 do {

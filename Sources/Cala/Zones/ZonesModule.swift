@@ -337,7 +337,10 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private func sync(_ run: UUID) {
         guard isRunning, SessionActivity.shared.isOnConsole, runID == run, let tap else { return }
         let snapshot = tap.takeSnapshot()
-        guard snapshot.zonesMode else { endSession(); return }
+        guard snapshot.zonesMode else {
+            if !snapshot.awaitingRelease || session?.generation != snapshot.generation { endSession() }
+            return
+        }
         if session?.generation != snapshot.generation { startSession(snapshot.generation) }
         updateTarget(point: snapshot.point, command: snapshot.command)
     }
@@ -351,7 +354,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             let reason = release.zonesMode ? "mouse-up reached main before the overlay" : "activation inactive at mouse-up"
             log("zones: drag detected, zones not shown (\(reason))")
         }
-        if release.zonesMode {
+        if release.zonesMode, tap?.isCurrentSnapRelease(generation: release.generation) == true {
             if session?.generation != release.generation { session = makeSession(release.generation) }
             if stripSuspendsPicking(at: release.point) {
                 log("zones: released over the layout strip, the window stays")
@@ -363,7 +366,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
                 log("zones: released outside any zone, the window stays")
             }
         }
-        endSession()
+        if session?.generation == release.generation { endSession() }
         mover.finish(generation: release.generation, releasedAt: releasedAt, cursorX: release.point.x,
                      target: target, usable: usable)
     }
@@ -566,10 +569,12 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     /// recomputed from the pointer, so the gesture stays valid. Only bring the panels back to the front.
     private func spaceChanged(_ run: UUID) {
         guard isRunning, runID == run, let current = session else { return }
-        showOverlay(current)
-        if let snapshot = tap?.takeSnapshot(), snapshot.zonesMode {
+        guard let snapshot = tap?.takeSnapshot() else { endSession(); return }
+        if snapshot.zonesMode {
+            if current.generation == snapshot.generation { showOverlay(current) }
+            else { startSession(snapshot.generation) }
             updateTarget(point: snapshot.point, command: snapshot.command)
-        } else {
+        } else if !snapshot.awaitingRelease || current.generation != snapshot.generation {
             endSession()
         }
     }

@@ -16,6 +16,7 @@ final class ZoneDragTap: @unchecked Sendable {
     struct Snapshot {
         var generation: UInt64
         var zonesMode: Bool
+        var awaitingRelease: Bool
         var point: CGPoint
         var command: Bool
     }
@@ -330,6 +331,7 @@ final class ZoneDragTap: @unchecked Sendable {
         state.withLockUnchecked { s in
             s.syncPending = false
             return Snapshot(generation: s.machine.generation, zonesMode: s.machine.zonesMode,
+                            awaitingRelease: s.machine.awaitingRelease,
                             point: s.machine.point, command: s.machine.command)
         }
     }
