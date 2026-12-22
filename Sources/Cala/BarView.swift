@@ -68,7 +68,7 @@ struct BarView: View {
                 if model.trayVisible {
                     JoinPill(model: model, presentation: presentation)
                     TrayView(model: model, screenKey: screenKey, shown: presentation.shown)
-                    ClockView(model: model, shown: presentation.shown)
+                    ClockView(model: model, shown: presentation.shown, screenKey: screenKey)
                 }
                 DeskStrip(hovering: model.deskHover).reportFrame(deskID)
             }
@@ -319,6 +319,7 @@ private struct VisibleTimeline<Schedule: TimelineSchedule, Content: View>: View 
 struct ClockView: View {
     @ObservedObject var model: TaskbarModel
     let shown: Bool
+    let screenKey: String
     var body: some View {
         VisibleTimeline(shown: shown, schedule: .everyMinute) { now in
             VStack(alignment: .trailing, spacing: 0) {
@@ -334,7 +335,8 @@ struct ClockView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(tx("Shows your calendar", "Muestra tu calendario"))
             .accessibilityAction {
-                if let app = (NSApp.delegate as? AppDelegate)?.bar, let bar = app.bars.first { app.trayClick(trayClock, bar: bar) }
+                if let app = (NSApp.delegate as? AppDelegate)?.bar,
+                   let bar = app.bars.first(where: { $0.screen.key == screenKey }) { app.trayClick(trayClock, bar: bar) }
             }
             .reportFrame(trayClock)
         }
