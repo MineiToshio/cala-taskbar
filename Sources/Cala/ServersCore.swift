@@ -295,11 +295,17 @@ enum ServersLogic {
             let kind = kind(name: process.name, arguments: process.arguments)
             if !isIgnored(process, kind: kind, ownPID: ownPID) { candidates[process.pid] = (process, kind) }
         }
-        // The topmost listening ancestor owns each candidate.
+        // Workers share a port with their parent. Next also opens a separate port for next-server.
         func owner(_ pid: Int32) -> Int32 {
             var top = pid, current = byPID[pid]?.parent ?? 0, hops = 0
             while current > 1, hops < 8 {
-                if candidates[current] != nil { top = current }
+                if let (parent, kind) = candidates[current], let (child, childKind) = candidates[top] {
+                    let sharesPort = child.listeners.contains { listener in
+                        parent.listeners.contains { $0.port == listener.port }
+                    }
+                    guard sharesPort || (kind.label == "Next.js" && childKind == kind) else { break }
+                    top = current
+                }
                 current = byPID[current]?.parent ?? 0
                 hops += 1
             }
@@ -396,10 +402,13 @@ enum ServersLogic {
             let result: Bool
             if runtimes.contains(name) {
                 let args = arguments(pid)
+                let script = args.dropFirst().first
                 let title = args.first?.split(separator: " ", maxSplits: 1) ?? []
                 result = title.count == 2 && title[0] == "npm" && title[1].hasPrefix("run ")
+                    || (name == "node" && script == "--watch")
                     || args.first.map { runnerScripts.contains(clean($0)) } == true
-                    || args.dropFirst().first.map { !$0.hasPrefix("-") && runnerScripts.contains(clean($0)) } == true
+                    || script.map { !$0.hasPrefix("-") && (runnerScripts.contains(clean($0))
+                        || $0.hasSuffix("/tsx/dist/cli.mjs") || $0.hasSuffix("/tsx/dist/cli.cjs")) } == true
             } else {
                 result = runners.contains(name)
             }
@@ -411,7 +420,8 @@ enum ServersLogic {
             var visited: Set<Int32> = [pid]
             while let other = pending.popLast() {
                 guard visited.insert(other).inserted else { continue }
-                if listening.contains(other) || shells.contains(table[other]?.name.lowercased() ?? "") || isRunner(other) {
+                let name = table[other]?.name.lowercased() ?? ""
+                if listening.contains(other) || shells.contains(name) || runners.contains(name) {
                     return true
                 }
                 pending.append(contentsOf: children[other] ?? [])
@@ -423,7 +433,9 @@ enum ServersLogic {
         var hops = 0
         while current > 1, hops < 6, let entry = table[current] {
             guard let childStart = table[child]?.start, entry.start.precedesOrMatches(childStart),
+                  !listening.contains(current),
                   isRunner(current) || (shells.contains(entry.name.lowercased())
+                    && arguments(current).dropFirst().first == "-c"
                     && table[entry.parent]?.start.precedesOrMatches(entry.start) == true && isRunner(entry.parent)),
                   !hasOtherBranch(current, below: child) else { break }
             out.append(current)

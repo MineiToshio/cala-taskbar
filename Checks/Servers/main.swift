@@ -135,7 +135,7 @@ let shared = [proc(40, "node", args: ["node", "supervisor.js"]), proc(42, parent
               proc(43, parent: 40, "node", ports: [4000])]
 expect("shared node supervisor stays", stopTargets(lone, shared), [42])
 let pnpm = proc(40, "node", args: ["node", "/tools/pnpm.cjs", "-r", "dev"])
-let children = [proc(41, parent: 40, "bash"), proc(42, parent: 41, "node", ports: [3000]),
+let children = [proc(41, parent: 40, "bash", args: ["sh", "-c", "node web.js"]), proc(42, parent: 41, "node", ports: [3000]),
                 proc(43, parent: 40, "bash"), proc(44, parent: 43, "node", ports: [4000])]
 expect("recursive pnpm stays", stopTargets(lone, [pnpm] + children), [42, 41])
 expect("esbuild helper does not make runner shared",
@@ -148,6 +148,30 @@ expect("replaced main is skipped with its new ancestors",
        next.map { stopTargets($0, table, changed: [13: ServerParent(parent: 11, name: "node", start: later)]) }, [])
 expect("replaced worker is skipped",
        next.map { stopTargets($0, table, changed: [14: ServerParent(parent: 13, name: "node", start: later)]) }, [13, 12, 11])
+
+let supervisor = [proc(40, "node", args: ["node", "supervisor.js"], dir: "/Users/me/code/loose", ports: [9229]),
+                  proc(42, parent: 40, "node", args: ["node", "vite"], ports: [3000]),
+                  proc(43, parent: 40, "node", args: ["node", "vite"], ports: [4000])]
+let supervised = ServersLogic.servers(supervisor, ownPID: 99, home: home, exists: exists)
+expect("listeners under a supervisor keep separate targets",
+       supervised.first { $0.port == 3000 }.map { stopTargets($0, supervisor) }, [42])
+expect("a runner with another node job stays",
+       stopTargets(lone, [pnpm] + children.prefix(2) + [proc(46, parent: 40, "node", args: ["node", "api.js"])]), [42, 41])
+expect("an interactive shell under a package manager stays",
+       stopTargets(lone, [pnpm, proc(41, parent: 40, "zsh", args: ["-zsh"]), children[1]]), [42])
+let watcher = proc(41, parent: 40, "node", args: ["node", "/app/node_modules/tsx/dist/cli.mjs", "watch", "app.ts"])
+expect("tsx watch under npm stops with its server", stopTargets(lone, [agent[2], watcher, children[1]]), [42, 41, 40])
+let nodeWatch = proc(41, parent: 40, "node", args: ["node", "--watch", "app.js"])
+expect("node watch under npm stops with its server", stopTargets(lone, [agent[2], nodeWatch, children[1]]), [42, 41, 40])
+let watchCaller = proc(41, parent: 40, "node", args: ["node", "agent.js", "--watch"])
+expect("a script option does not make its caller a watcher", stopTargets(lone, [agent[2], watchCaller, children[1]]), [42])
+for name in ["tmux", "screen", "Code Helper", "claude", "codex", "turbo", "foreman", "concurrently"] {
+    expect("leave \(name) running", stopTargets(lone, [proc(40, name)] + children.prefix(2)), [42])
+}
+expect("launchd is never a target", stopTargets(lone, [proc(42, "node")]), [42])
+expect("missing main is skipped", stopTargets(lone, [pnpm]), [])
+expect("a newer parent is skipped", stopTargets(lone, [pnpm] + children.prefix(2),
+       changed: [40: ServerParent(parent: 1, name: "node", start: later)]), [42])
 
 // MARK: Text
 expect("memory MB", ServersLogic.memoryText(412 << 20), "412 MB")
