@@ -33,24 +33,24 @@ func checkSenderAddress() {
     func sender(_ header: String) -> (name: String, address: String) {
         MailMIME.from(MailMIME.headers(wire(header + "\r\n"))["from"] ?? "")
     }
-    for (label, value) in [("comment before a bare address", "(Bank <security@bank.example>) evil@evil.example"),
-                           ("comment after a bare address", "evil@evil.example (<security@bank.example>)"),
-                           ("comment after the brackets", #""Bank" <evil@evil.example> (<security@bank.example>)"#),
-                           ("open comment after the brackets", #""Bank" <evil@evil.example> (<security@bank.example>"#),
-                           ("comment inside the brackets", "Bank <(security@bank.example>) evil@evil.example>"),
-                           ("nested comment with an escape", #"(a (b\) <x@bank.example>) <y@bank.example>) <evil@evil.example>"#),
-                           ("quoted text before a bare address", #""Bank <security@bank.example>" evil@evil.example"#)] {
-        expect("Sender address: \(label)", sender("From: " + value).address == "evil@evil.example")
+    for (label, value) in [("comment before a bare address", "(Shop <news@shop.example>) bob@b.example"),
+                           ("comment after a bare address", "bob@b.example (<news@shop.example>)"),
+                           ("comment after the brackets", #""Shop" <bob@b.example> (<news@shop.example>)"#),
+                           ("open comment after the brackets", #""Shop" <bob@b.example> (<news@shop.example>"#),
+                           ("comment inside the brackets", "Shop <(news@shop.example>) bob@b.example>"),
+                           ("nested comment with an escape", #"(a (b\) <x@shop.example>) <y@shop.example>) <bob@b.example>"#),
+                           ("quoted text before a bare address", #""Shop <news@shop.example>" bob@b.example"#)] {
+        expect("Sender address: \(label)", sender("From: " + value).address == "bob@b.example")
     }
-    for value in ["Bank <security@bank.example>, evil@evil.example", "Bank <security@bank.example> evil@evil.example",
-                  "(Bank <security@bank.example> evil@evil.example", #""Bank <security@bank.example> evil@evil.example"#] {
+    for value in ["Shop <news@shop.example>, bob@b.example", "Shop <news@shop.example> bob@b.example",
+                  "(Shop <news@shop.example> bob@b.example", #""Shop <news@shop.example> bob@b.example"#] {
         let from = sender("From: " + value)
         expect("Sender with another address after the brackets is shown whole: \(value)", from.name == value && from.address == value)
     }
     for (label, separator) in [("U+2028", "\u{2028}"), ("U+0085", "\u{85}"), ("vertical tab", "\u{0B}"), ("form feed", "\u{0C}"),
                                ("bare CR", "\r")] {
-        let from = sender("Subject: Hi\(separator)From: Bank <security@bank.example>\r\nFrom: Evil <evil@evil.example>")
-        expect("Header lines end only at line breaks: \(label) stays in the Subject", from.name == "Evil" && from.address == "evil@evil.example")
+        let from = sender("Subject: Hi\(separator)From: Shop <news@shop.example>\r\nFrom: Bob <bob@b.example>")
+        expect("Header lines end only at line breaks: \(label) stays in the Subject", from.name == "Bob" && from.address == "bob@b.example")
     }
     let lines = MailMIME.headers(wire("A: 1\nB: 2\r\nC: 3\r\n\td\n"))
     expect("Header lines end at LF and CR LF, folded lines join", lines == ["a": "1", "b": "2", "c": "3 d"])
