@@ -6,17 +6,18 @@ import Foundation
 final class Journal: @unchecked Sendable {
     static let shared = Journal()
     private let lock = NSLock()
-    private var recorded: [String] = [], lines: [String] = [], onMain: [String] = []
+    private var recorded: [String] = [], lines: [String] = [], misplaced: [String] = []
     var events: [String] { lock.withLock { recorded } }
     var logs: [String] { lock.withLock { lines } }
-    var blockedMain: [String] { lock.withLock { onMain } }
+    /// Keychain calls that held the main thread or one of Swift's own.
+    var misplacedCalls: [String] { lock.withLock { misplaced } }
     func add(_ event: String) { lock.withLock { recorded.append(event) } }
     func addLog(_ line: String) { lock.withLock { lines.append(line) } }
     func addKeychainCall(_ event: String) {
-        let main = Thread.isMainThread
-        lock.withLock { recorded.append(event); if main { onMain.append(event) } }
+        let wrong = Thread.isMainThread || withUnsafeCurrentTask { $0 != nil }
+        lock.withLock { recorded.append(event); if wrong { misplaced.append(event) } }
     }
-    func reset() { lock.withLock { recorded = []; lines = []; onMain = [] } }
+    func reset() { lock.withLock { recorded = []; lines = []; misplaced = [] } }
 }
 
 struct Failure: LocalizedError { var errorDescription: String? { "person@example.com" } }

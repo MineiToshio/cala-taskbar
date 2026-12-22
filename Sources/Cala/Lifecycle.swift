@@ -329,13 +329,15 @@ enum Uninstaller {
     @MainActor private static func savedCredentials() -> [UninstallCredentials.Step] {
         let mail = MailService.shared.credentialRemovalForUninstall()
         var steps = [
-            UninstallCredentials.Step(service: tx("Mail", "Correo"), remove: mail),
+            UninstallCredentials.Step(service: tx("Mail", "Correo"), remove: { try await UninstallCredentials.blocking(mail) }),
             UninstallCredentials.Step(service: "Google Tasks",
                                       remove: { try await TasksService.shared.disconnectForUninstall() },
                                       afterwards: { await TasksService.shared.finishRevocation() })
         ]
         for provider in ProjectsProvider.allCases {
-            steps.append(.init(service: provider.name, remove: { try ProjectsTokenStore.shared.removeForUninstall(provider) }))
+            steps.append(.init(service: provider.name, remove: {
+                try await UninstallCredentials.blocking { try ProjectsTokenStore.shared.removeForUninstall(provider) }
+            }))
         }
         return steps
     }
