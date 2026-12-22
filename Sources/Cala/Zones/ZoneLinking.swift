@@ -61,7 +61,7 @@ enum ZoneLinking {
             let horizontal = edge == .left || edge == .right
             let isMax = edge == .right || edge == .bottom
             let minimum = horizontal ? minSize.w : minSize.h
-            let linked = linkedEdges(zones, index: index, edge: edge)
+            let linked = linkedEdges(result, index: index, edge: edge)
             var q = position(proposed, horizontal: horizontal, isMax: isMax)
             var lower = 0.0, upper = 1.0
             for item in linked {

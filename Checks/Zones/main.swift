@@ -472,6 +472,20 @@ let linkedDivider = ZoneLinking.resize(stackedL, index: 2, edges: [.left, .top],
 expect("A corner drag moves both linked dividers: three zones follow the vertical one, two the horizontal one",
        near(linkedDivider[0]!, rect(0, 0, 0.4, 1)) && near(linkedDivider[1]!, rect(0.4, 0, 0.6, 0.6))
        && near(linkedDivider[2]!, rect(0.4, 0.6, 0.6, 0.4)))
+for i in gridL.indices {
+    let startsLeft = gridL[i].x == 0
+    let startsTop = gridL[i].y == 0
+    let edges: ZoneSnapping.Edges = [startsLeft ? .right : .left, startsTop ? .bottom : .top]
+    for x in [0.4, 0.6] {
+        for y in [0.4, 0.6] {
+            let proposed = rect(startsLeft ? 0 : x, startsTop ? 0 : y,
+                                startsLeft ? x : 1 - x, startsTop ? y : 1 - y)
+            let changed = ZoneLinking.resize(gridL, index: i, edges: edges, proposed: proposed, minSize: (0.05, 0.05))
+            expect("Dragging grid corner \(i) to (\(x), \(y)) keeps the screen tiled",
+                   changed.count == 4 && ZoneTiling.tiles(gridL.indices.map { changed[$0] ?? gridL[$0] }))
+        }
+    }
+}
 expect("A screen-edge resize has no neighbours; an unlinked zone stays put",
        ZoneLinking.resize(thirdsL, index: 0, edges: .left, proposed: rect(0.1, 0, 1.0 / 3 - 0.1, 1), minSize: (0.05, 0.05)).keys.sorted() == [0])
 
