@@ -35,6 +35,8 @@ enum Watchdog {
     private static var lockURL: URL { dir.appendingPathComponent("running.lock") }
     private static var disabledURL: URL { dir.appendingPathComponent("no-relaunch") }
     private static func markerURL(_ pid: pid_t) -> URL { dir.appendingPathComponent("clean-exit-\(pid)") }
+    private static var watcher: Process?
+    private static var lifetime: FileHandle?
 
     /// True when the previous run did not end with a normal quit (it crashed, or was killed).
     private(set) static var previousRunEnded = false
@@ -44,8 +46,10 @@ enum Watchdog {
     # Cala watchdog: relaunches Cala if its process vanished without a clean-exit marker.
     PID="$1"; DIR="$2"; APP="$3"
     trap '' HUP
+    while read -r _; do :; done
     while kill -0 "$PID" 2>/dev/null; do sleep 1; done
     sleep 1
+    [ -d "$DIR" ] || exit 0
     MARK="$DIR/clean-exit-$PID"
     if [ -e "$MARK" ]; then rm -f "$MARK"; exit 0; fi
     [ -e "$DIR/no-relaunch" ] && exit 0
@@ -83,24 +87,52 @@ enum Watchdog {
             if let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, Date().timeIntervalSince(date) > 3600 { try? fm.removeItem(at: url) }
         }
         sync(store)
-        guard store.config.relaunchOnCrash else { return }
+    }
 
+    private static func startWatcher() {
+        guard watcher?.isRunning != true else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
         let scriptURL = dir.appendingPathComponent("watchdog.sh")
         do {
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
         } catch { log("watchdog: could not write the script"); return }
+        let pipe = Pipe()
+        let writer = pipe.fileHandleForWriting
+        guard fcntl(writer.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+            log("watchdog: could not prepare the pipe")
+            return
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [scriptURL.path, String(me), dir.path, Bundle.main.bundlePath]
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-        do { try p.run(); log("watchdog: watching pid \(me)") } catch { log("watchdog: could not start") }
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; p.standardInput = pipe
+        do {
+            try p.run()
+            watcher = p
+            lifetime = writer
+            log("watchdog: watching pid \(me)")
+        } catch { log("watchdog: could not start") }
     }
 
-    /// Applies the on/off setting to the watcher that is already running.
+    /// Applies the on/off setting immediately.
     static func sync(_ store: ConfigStore) {
-        if store.config.relaunchOnCrash { try? FileManager.default.removeItem(at: disabledURL) }
-        else { try? Data().write(to: disabledURL) }
+        if store.config.relaunchOnCrash {
+            try? FileManager.default.removeItem(at: disabledURL)
+            startWatcher()
+        } else {
+            try? Data().write(to: disabledURL)
+            stop()
+        }
+    }
+
+    static func stop() {
+        if let watcher, watcher.isRunning {
+            watcher.terminate()
+            watcher.waitUntilExit()
+        }
+        watcher = nil
+        lifetime = nil
     }
 
     /// Call from `applicationWillTerminate`: a normal quit, so the watcher must not relaunch.

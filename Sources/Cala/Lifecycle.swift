@@ -270,9 +270,9 @@ enum Uninstaller {
         // 2. Stop starting at login and stop the crash watchdog.
         LoginItem.set(false)
         LoginItem.migrateLegacy()
+        Watchdog.cleanExit()
         store.config.relaunchOnCrash = false
         Watchdog.sync(store)
-        Watchdog.cleanExit()
         // 3. Settings, logs, caches and preferences.
         store.disableSaving()
         let app = AppLocation.bundleURL
@@ -296,7 +296,12 @@ enum Uninstaller {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 1; for f in \"$@\"; do /bin/rm -rf \"$f\"; done", "cala-uninstall"] + folders
+        let script = """
+        while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done
+        shift
+        for f in "$@"; do /bin/rm -rf "$f"; done
+        """
+        p.arguments = ["-c", script, "cala-uninstall", String(ProcessInfo.processInfo.processIdentifier)] + folders
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         try? p.run()
         log("uninstall: done, quitting")
