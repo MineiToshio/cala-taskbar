@@ -133,6 +133,8 @@ final class BarController {
     private var windowsInFlight = false
     private var badgesInFlight = false
     private var failedResizeIDs = Set<CGWindowID>()
+    private let reserveQueue = DispatchQueue(label: "local.cala.windows.reserve", qos: .utility)
+    private var reserveInFlight = false
     /// Attention glow at the bottom edge while the bar is auto-hidden (see AttentionEdgeCue).
     private lazy var attentionEdge = AttentionEdgeCue { [weak self] in self?.attentionEdgeTargets() ?? [] }
 
@@ -789,27 +791,42 @@ final class BarController {
 
     /// With the bar always visible, keep the front window from sliding under it (main screen only).
     func reserveSpace() {
-        guard !store.config.autoHide, let pb = bars.first(where: { $0.primary }), !pb.hidden,
+        guard !reserveInFlight, !store.config.autoHide, let pb = bars.first(where: { $0.primary }), !pb.hidden,
               NSEvent.pressedMouseButtons == 0,
               let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              let w = WindowService.focusedWindow(pid: app.processIdentifier),
-              !WindowService.isFullScreen(w),
-              let f = WindowService.frame(w) else { return }
-        guard let first = NSScreen.screens.first else { return }
+              let first = NSScreen.screens.first else { return }
+        let pid = app.processIdentifier
         let primary = first.frame
-        guard f.minX >= primary.minX - 5, f.minX < primary.maxX else { return }
         let barTop = primary.height - store.barHeight
-        if f.maxY > barTop + 1 && f.minY < barTop - 120 {
-            var id: CGWindowID = 0
-            guard _AXUIElementGetWindow(w, &id) == .success, id != 0, !failedResizeIDs.contains(id) else { return }
-            let height = barTop - f.minY
-            failedResizeIDs.insert(id)
-            WindowService.setHeight(w, height, width: f.width)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                guard let self, self.isRunning else { return }
-                if let resized = WindowService.frame(w), abs(resized.height - height) <= 1 {
-                    self.failedResizeIDs.remove(id)
+        reserveInFlight = true
+        let queue = reserveQueue
+        queue.async { [weak self, run] in
+            let proposal: (AXUIElement, CGWindowID, CGRect)? = {
+                guard !run.isCancelled, let w = WindowService.focusedWindow(pid: pid), !WindowService.isFullScreen(w),
+                      let f = WindowService.frame(w), f.minX >= primary.minX - 5, f.minX < primary.maxX,
+                      f.maxY > barTop + 1, f.minY < barTop - 120 else { return nil }
+                var id: CGWindowID = 0
+                guard _AXUIElementGetWindow(w, &id) == .success, id != 0 else { return nil }
+                return (w, id, f)
+            }()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.reserveInFlight = false
+                guard let (w, id, f) = proposal, self.isRunning, self.model.onConsole,
+                      !self.store.config.autoHide, NSEvent.pressedMouseButtons == 0,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      NSScreen.screens.first?.frame == primary, primary.height - self.store.barHeight == barTop,
+                      self.failedResizeIDs.insert(id).inserted else { return }
+                let height = barTop - f.minY
+                queue.async {
+                    guard !run.isCancelled else { return }
+                    WindowService.setHeight(w, height, width: f.width)
+                    queue.asyncAfter(deadline: .now() + 0.15) {
+                        guard !run.isCancelled, let resized = WindowService.frame(w),
+                              abs(resized.height - height) <= 1 else { return }
+                        DispatchQueue.main.async { _ = self.failedResizeIDs.remove(id) }
+                    }
                 }
             }
         }

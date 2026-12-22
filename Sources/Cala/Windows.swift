@@ -621,6 +621,7 @@ final class ThumbCache {
 final class MinimizeWatcher {
     static let shared = MinimizeWatcher()
     private let registrationQueue = DispatchQueue(label: "local.cala.thumbnails.ax", qos: .utility)
+    private let clickQueue = DispatchQueue(label: "local.cala.thumbnails.click", qos: .userInitiated)
     private var observers: [pid_t: AXObserver] = [:]
     private var registering: [pid_t: UUID] = [:]
     private var unsupported = Set<pid_t>()
@@ -649,18 +650,25 @@ final class MinimizeWatcher {
             guard let self, self.run === run, AXIsProcessTrusted() else { return }
             let p = NSEvent.mouseLocation
             guard let h = NSScreen.screens.first?.frame.height else { return }
-            var el: AXUIElement?
-            let system = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(system, 0.25)
-            guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(h - p.y), &el) == .success, let el else { return }
-            AXUIElementSetMessagingTimeout(el, 0.25)
-            guard (WindowService.attr(el, kAXSubroleAttribute) as? String) == "AXMinimizeButton",
-                  let win = WindowService.attr(el, kAXWindowAttribute) else { return }
-            let window = win as! AXUIElement
-            AXUIElementSetMessagingTimeout(window, 0.25)
-            var id: CGWindowID = 0
-            guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { return }
-            self.capture(id)
+            self.clickQueue.async { [weak self] in
+                guard !run.isCancelled else { return }
+                var el: AXUIElement?
+                let system = AXUIElementCreateSystemWide()
+                AXUIElementSetMessagingTimeout(system, 0.25)
+                guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(h - p.y), &el) == .success, let el else { return }
+                AXUIElementSetMessagingTimeout(el, 0.25)
+                guard (WindowService.attr(el, kAXSubroleAttribute) as? String) == "AXMinimizeButton",
+                      let win = WindowService.attr(el, kAXWindowAttribute) else { return }
+                let window = win as! AXUIElement
+                AXUIElementSetMessagingTimeout(window, 0.25)
+                var id: CGWindowID = 0
+                guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { return }
+                let windowID = id
+                DispatchQueue.main.async {
+                    guard let self, self.run === run else { return }
+                    self.capture(windowID)
+                }
+            }
         }
         sync()
     }
