@@ -10,12 +10,13 @@ enum TasksTransport {
         return configuration
     }
 
+    /// Deletes the saved sign-in and returns its token for the caller to revoke. Throws only when it is still saved.
     static func removeCredentials(token: String?, read: () async throws -> String?,
-                                  revoke: (String) async throws -> Void, delete: () async throws -> Void) async throws {
-        let saved: String?
-        if let token { saved = token } else { saved = try await read() }
-        if let saved { try await revoke(saved) }
+                                  delete: () async throws -> Void) async throws -> String? {
+        var saved = token
+        if saved == nil { saved = try? await read() }
         try await delete()
+        return saved
     }
 
     static func revocationSucceeded(status: Int, body: Data) -> Bool {

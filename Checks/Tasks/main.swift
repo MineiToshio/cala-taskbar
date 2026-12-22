@@ -351,34 +351,34 @@ expect("revocation rejects other failures",
        && !TasksTransport.revocationSucceeded(status: 400, body: Data(#"{"error":"invalid_request"}"#.utf8)))
 
 enum CredentialFixtureError: Error { case refused }
-func disconnectCalls(token: String?, unreadable: Bool = false, offline: Bool = false, undeletable: Bool = false)
-    async -> (calls: [String], success: Bool) {
+func disconnectCalls(token: String?, unreadable: Bool = false, undeletable: Bool = false)
+    async -> (calls: [String], toRevoke: String?, removed: Bool) {
     var calls: [String] = []
     do {
-        try await TasksTransport.removeCredentials(token: token, read: {
+        let toRevoke = try await TasksTransport.removeCredentials(token: token, read: {
             calls.append("read")
             if unreadable { throw CredentialFixtureError.refused }
             return "saved"
-        }, revoke: {
-            calls.append("revoke \($0)")
-            if offline { throw CredentialFixtureError.refused }
         }, delete: {
             calls.append("delete")
             if undeletable { throw CredentialFixtureError.refused }
         })
-        return (calls, true)
-    } catch { return (calls, false) }
+        return (calls, toRevoke, true)
+    } catch { return (calls, nil, false) }
 }
 
 let warmDisconnect = await disconnectCalls(token: "loaded")
-expect("warm disconnect revokes before deleting", warmDisconnect.success && warmDisconnect.calls == ["revoke loaded", "delete"])
+expect("warm disconnect deletes, then revokes the loaded token",
+       warmDisconnect.removed && warmDisconnect.calls == ["delete"] && warmDisconnect.toRevoke == "loaded")
 let coldDisconnect = await disconnectCalls(token: nil)
-expect("cold disconnect reads the saved token first", coldDisconnect.success && coldDisconnect.calls == ["read", "revoke saved", "delete"])
+expect("cold disconnect reads the saved token before deleting it",
+       coldDisconnect.removed && coldDisconnect.calls == ["read", "delete"] && coldDisconnect.toRevoke == "saved")
 let failedRead = await disconnectCalls(token: nil, unreadable: true)
-expect("failed read keeps the account", !failedRead.success && failedRead.calls == ["read"])
-let failedRevoke = await disconnectCalls(token: nil, offline: true)
-expect("failed revocation leaves the token for retry", !failedRevoke.success && failedRevoke.calls == ["read", "revoke saved"])
-let failedDelete = await disconnectCalls(token: nil, undeletable: true)
-expect("failed removal can be retried", !failedDelete.success && failedDelete.calls == ["read", "revoke saved", "delete"])
+expect("a token that can't be read is still removed", failedRead.removed && failedRead.calls == ["read", "delete"]
+       && failedRead.toRevoke == nil)
+for token in [nil, "loaded"] {
+    let refused = await disconnectCalls(token: token, undeletable: true)
+    expect("a refused removal keeps the account", !refused.removed)
+}
 
 print("PASS tasks: \(checks) checks")

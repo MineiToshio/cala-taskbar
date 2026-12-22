@@ -52,6 +52,8 @@ final class TasksService: ObservableObject {
     private var refreshingListsOnly = false
     /// One token refresh at a time; concurrent callers await it.
     private var tokenTask: Task<String, Error>?
+    /// The last revocation. A new sign-in waits for it: Google ends every access of the account it revokes.
+    private var revocation: Task<Void, Never>?
     private var generation = 0
     private var edits: [String: [String: UUID]] = [:]
 
@@ -176,6 +178,7 @@ final class TasksService: ObservableObject {
         loopback = server
         Task {
             do {
+                await revocation?.value
                 let port = try await server.start(expectedState: state)
                 let redirect = "http://127.0.0.1:\(port)"
                 NSWorkspace.shared.open(GoogleOAuth.authURL(client: client, redirect: redirect, challenge: challenge,
@@ -187,11 +190,8 @@ final class TasksService: ObservableObject {
                 guard let address = tokens.id_token.flatMap(GoogleOAuth.email(fromIDToken:)) else { throw TasksError.signInFailed }
                 try await Self.keychainSet(newRefresh, account: address)
                 if let old = email, old.lowercased() != address.lowercased() {
-                    do {
-                        try await Self.removeCredentials(account: old, token: refreshToken)
-                    } catch {
-                        try? await Self.keychainSet(nil, account: address)
-                        throw error
+                    do { revoke(try await Self.removeCredentials(account: old, token: refreshToken)) } catch {
+                        log("tasks: could not remove the previous sign-in")
                     }
                     email = address
                     shownListIDs = []; selectedListID = nil; lists = []; pending = [:]
@@ -241,10 +241,10 @@ final class TasksService: ObservableObject {
             _ = await refreshingToken?.result
             defer { disconnecting = false }
             do {
-                try await Self.removeCredentials(account: account, token: token)
+                revoke(try await Self.removeCredentials(account: account, token: token))
             } catch {
                 accessToken = nil
-                connectError = (error as? TasksError ?? .offline).message
+                connectError = (error as? TasksError ?? .keychain).message
                 return
             }
             generation += 1
@@ -257,12 +257,22 @@ final class TasksService: ObservableObject {
         }
     }
 
-    private static func removeCredentials(account: String, token: String?) async throws {
+    private static func removeCredentials(account: String, token: String?) async throws -> String? {
         try await TasksTransport.removeCredentials(token: token, read: { try await keychainGet(account: account) },
-                                                   revoke: revoke, delete: { try await keychainSet(nil, account: account) })
+                                                   delete: { try await keychainSet(nil, account: account) })
     }
 
-    private static func revoke(_ token: String) async throws {
+    /// Runs after the account is gone from this Mac, so being offline never keeps it listed.
+    private func revoke(_ token: String?) {
+        guard let token else { return log("tasks: no saved token to revoke") }
+        revocation = Task {
+            do { try await Self.sendRevocation(token) } catch {
+                log("tasks: revocation failed \(error as? TasksError ?? .offline)")
+            }
+        }
+    }
+
+    private static func sendRevocation(_ token: String) async throws {
         var request = URLRequest(url: GoogleOAuth.revokeEndpoint)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
