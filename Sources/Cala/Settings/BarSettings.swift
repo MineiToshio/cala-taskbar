@@ -89,12 +89,6 @@ struct AlignOption: View {
     }
 }
 
-extension Config {
-    func alignment(for key: String, legacyKey: String) -> String {
-        alignments[key] ?? alignments[legacyKey] ?? "left"
-    }
-}
-
 struct ScreensPane: View {
     @ObservedObject var store: ConfigStore
     @State private var tick = 0
@@ -102,13 +96,11 @@ struct ScreensPane: View {
     var body: some View {
         let _ = tick
         let screens = NSScreen.screens
-        let keys = ZoneDisplays.keys(for: screens, suffixFirstDuplicate: true)
         VStack(alignment: .leading, spacing: 20) {
             if screens.isEmpty { Text(tx("No displays connected", "No hay pantallas conectadas")).foregroundStyle(.secondary) }
             ForEach(Array(screens.enumerated()), id: \.offset) { i, sc in
-                let legacyKey = sc.key
-                let key = ZoneDisplays.id(for: sc).flatMap { keys[$0] } ?? legacyKey
-                let cur = store.config.alignment(for: key, legacyKey: legacyKey)
+                let key = sc.key
+                let cur = store.config.alignments[key] ?? "left"
                 Card {
                     HStack(spacing: 12) {
                         Image(systemName: "display").font(.system(size: 18)).foregroundStyle(.secondary).frame(width: 28)

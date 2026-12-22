@@ -140,10 +140,7 @@ final class TrayModule: CalaModule {
                                          dismissing: MailKeychainNoticeController.shared.dismiss)
             }
         case .tasks: MainActor.assumeIsolated { TasksService.shared.start() }
-        case .calendar:
-            CalendarService.shared.start()
-            lastCalendar = Date()
-            CalendarService.shared.backgroundRefresh(config: store.config)
+        case .calendar: CalendarService.shared.start()
         }
     }
 
