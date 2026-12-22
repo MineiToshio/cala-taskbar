@@ -740,6 +740,24 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertTrue(wtExists(wt + "/.git"))
     }
 
+    func testCommentOnlyCommitDraft() throws {
+        let draft = "#123 Fix login\n# details\n"
+        for text in [draft, "\n# Please enter the commit message\n", "#1 Done\n"] {
+            let (sb, wt) = try fixture()
+            try sb.git(["commit", "--allow-empty", "-qm", "#1 Done"], in: wt)
+            let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
+            try sb.write("COMMIT_EDITMSG", text, in: admin)
+            let result = WorktreeRemoval.run(.init(deletions: [try row(sb)]), busy: { [] }, finishedOnly: true)
+            XCTAssertEqual(result.removed, [wt], result.problems.joined())
+            let oid = try sb.git(["for-each-ref", "--format=%(objectname)", "refs/cala-backups/admin/COMMIT_EDITMSG"])
+            if text == draft {
+                XCTAssertEqual(wtRun("/usr/bin/git", ["cat-file", "blob", oid], cwd: sb.repo).out, draft)
+            } else {
+                XCTAssertTrue(oid.isEmpty)
+            }
+        }
+    }
+
     func testVerboseCommitAndUnsavedDraft() throws {
         for draft in [false, true] {
             let (sb, wt) = try fixture()

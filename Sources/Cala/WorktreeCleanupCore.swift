@@ -2249,10 +2249,16 @@ enum WorktreeCleanupCore {
                 let marker = comment.status == 0 ? comment.out.trimmingCharacters(in: .newlines) : "#"
                 let scissors = Data((marker + " ------------------------ >8 ------------------------").utf8)
                 let text = data.split(separator: 10, omittingEmptySubsequences: false).prefix { $0 != scissors }
-                let stripped = WorktreeGit.readData(["stripspace", "--strip-comments"], cwd: repo,
-                                                     input: Data(text.joined(separator: [10])))
+                let message = Data(text.joined(separator: [10]))
+                let stripped = WorktreeGit.readData(["stripspace", "--strip-comments"], cwd: repo, input: message)
                 guard stripped.status == 0, stripped.err.isEmpty else { throw registrationFailure }
                 draft = stripped.out.isEmpty ? nil : stripped.out
+                // Git leaves a blank line above its instructions. A subject like "#123 Fix" starts on the first line.
+                if draft == nil, text.first?.contains(where: { ![9, 13, 32].contains($0) }) == true {
+                    let whole = WorktreeGit.readData(["stripspace"], cwd: repo, input: message)
+                    guard whole.status == 0, whole.err.isEmpty, !whole.out.isEmpty else { throw registrationFailure }
+                    draft = whole.out
+                }
                 continue
             }
             guard operationHead || path == "config.worktree" || path.hasPrefix("refs/") || path.hasPrefix("logs/") else {
