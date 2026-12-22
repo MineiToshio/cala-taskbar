@@ -50,8 +50,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             w.title = tx("Welcome to Cala", "Te damos la bienvenida a Cala")
             w.delegate = self
             window = w
+            PermissionCenter.shared.beginWatching()
         }
-        PermissionCenter.shared.beginWatching()
         NSApp.activate(ignoringOtherApps: true)
         window?.center()
         window?.makeKeyAndOrderFront(nil)

@@ -10,6 +10,7 @@ final class SettingsWindowController {
     private let navigation = SettingsNavigation()
     private var pendingRoute: SettingsRoute?
     private var sheetObserver: NSObjectProtocol?
+    private var closeObserver: NSObjectProtocol?
 
     func show(pane: SettingsPane? = nil) { show(route: pane.map(SettingsRoute.pane)) }
 
@@ -29,8 +30,7 @@ final class SettingsWindowController {
             // Background dragging interferes with SwiftUI sliders on macOS 26.
             w.isReleasedWhenClosed = false
             w.title = tx("Cala · Settings", "Cala · Configuración")
-            w.contentView = NSHostingView(rootView: SettingsView(store: ConfigStore.shared, navigation: navigation))
-            w.contentMinSize = Self.minimumSize
+            w.contentView = nil
             w.center()
             window = w
             sheetObserver = NotificationCenter.default.addObserver(forName: NSWindow.didEndSheetNotification,
@@ -39,6 +39,14 @@ final class SettingsWindowController {
                 self.pendingRoute = nil
                 self.navigation.select(route)
             }
+            closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                                   object: w, queue: .main) { [weak self] _ in
+                self?.window?.contentView = nil
+            }
+        }
+        if let window, window.contentView == nil {
+            window.contentView = NSHostingView(rootView: SettingsView(store: ConfigStore.shared, navigation: navigation))
+            window.contentMinSize = Self.minimumSize
         }
         NSApp.activate(ignoringOtherApps: true)
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
