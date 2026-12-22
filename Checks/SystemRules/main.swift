@@ -457,6 +457,14 @@ pausedClock.observe(true, at: 303)
 expect("M24 un hueco de tres minutos no prolonga un tramo crítico",
        beforePause == 2 && duringPause == 0 && afterPause == 0 && pausedClock.minutes(at: 303) == 3.0 / 60)
 
+var warningClock = CriticalDuration()
+warningClock.observe(true, at: 10)
+warningClock.observe(true, at: 1210)
+let resumedWarning = warningClock.minutes(at: 1210)
+warningClock.observe(true, at: 1213)
+expect("dos lecturas de presión separadas por un cambio de sesión inician un tramo nuevo",
+       resumedWarning == 0 && warningClock.minutes(at: 1213) == 3.0 / 60)
+
 var expiredApp = sustained
 expiredApp.observedAt = 103.9
 let beforeExpiry = SystemRules.message(expiredApp)

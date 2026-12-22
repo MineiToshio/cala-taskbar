@@ -58,8 +58,7 @@ final class RestartAdvisor: ObservableObject {
         let input = RestartInput(uptime: uptime, swapUsed: m.swapUsed, swapTotal: m.swapTotal, ram: m.memoryTotal, compressed: m.memoryCompressed,
                                  pressure: m.pressure, pressureMinutes: m.pressureMinutes,
                                  diskFreeFraction: disk?.freeFraction, pendingUpdate: pendingCache?.name, heaviestApp: heaviest)
-        let new = RestartRules.evaluate(input)
-        if new.reasons.map(\.id) != advice.reasons.map(\.id) || new.fine != advice.fine || new.reasons.map(\.title) != advice.reasons.map(\.title) { advice = new }
+        advice = RestartRules.evaluate(input)
     }
 
     func snooze(days: Int = 3) {

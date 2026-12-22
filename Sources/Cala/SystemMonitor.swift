@@ -51,7 +51,7 @@ final class SystemMonitor: ObservableObject {
     private var recentCPU: [(start: TimeInterval, end: TimeInterval, load: Double)] = []
     private var busySince: TimeInterval?
     private var hotSince: TimeInterval?
-    private var pressureSince: TimeInterval?
+    private var pressureDuration = CriticalDuration()
     private var criticalPressure = CriticalDuration()
     private var criticalThermal = CriticalDuration()
     private var metricHold = MetricHold()
@@ -94,7 +94,7 @@ final class SystemMonitor: ObservableObject {
         lastInventory = nil
         lastTicks = nil
         recentCPU.removeAll()
-        busySince = nil; hotSince = nil; pressureSince = nil
+        busySince = nil; hotSince = nil; pressureDuration = CriticalDuration()
         criticalPressure = CriticalDuration(); criticalThermal = CriticalDuration()
         metricHold = MetricHold()
     }
@@ -184,9 +184,9 @@ final class SystemMonitor: ObservableObject {
         var level: Int32 = 1, size = MemoryLayout<Int32>.size
         if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 {
             let state = MemoryPressure(rawValue: Int(level)) ?? .normal
-            let now = ProcessInfo.processInfo.systemUptime
-            pressureSince = state == .normal ? nil : pressureSince ?? now
-            criticalPressure.observe(state == .critical, at: samplingTime)
+            let now = samplingTime
+            pressureDuration.observe(state != .normal, at: now)
+            criticalPressure.observe(state == .critical, at: now)
             pressure = state
         }
         var swap = xsw_usage(), swapSize = MemoryLayout<xsw_usage>.size
@@ -199,7 +199,7 @@ final class SystemMonitor: ObservableObject {
 
     var busyMinutes: Double { minutes(since: busySince) }
     var hotMinutes: Double { minutes(since: hotSince) }
-    var pressureMinutes: Double { minutes(since: pressureSince) }
+    var pressureMinutes: Double { pressureDuration.minutes(at: samplingTime) }
 
     var smoothedCPU: Double {
         guard let end = recentCPU.last?.end, let start = recentCPU.first?.start else { return cpu }
