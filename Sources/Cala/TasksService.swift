@@ -28,6 +28,9 @@ final class TasksService: ObservableObject {
     @Published private(set) var pending: [String: [GTask]] = [:]
     /// Recently completed tasks by list id, loaded when the Completed section is opened.
     @Published private(set) var completed: [String: [GTask]] = [:]
+    /// Lists whose last read ended before Google's last page.
+    @Published private(set) var incompletePending: Set<String> = []
+    @Published private(set) var incompleteCompleted: Set<String> = []
     @Published private(set) var loadingLists: Set<String> = []
     @Published private(set) var syncing = false
     @Published private(set) var lastSync: Date?
@@ -168,6 +171,7 @@ final class TasksService: ObservableObject {
         for read in completedReads.values { read.cancel() }
         completedReads = [:]
         completed = [:]
+        incompleteCompleted = []
     }
 
     // MARK: Sign-in
@@ -206,7 +210,7 @@ final class TasksService: ObservableObject {
                         log("tasks: could not remove the previous sign-in")
                     }
                     email = address
-                    shownListIDs = []; selectedListID = nil; lists = []; pending = [:]
+                    shownListIDs = []; selectedListID = nil; lists = []; pending = [:]; incompletePending = []
                     notice = nil; syncProblem = nil; lastSync = nil
                 }
                 generation += 1
@@ -265,7 +269,7 @@ final class TasksService: ObservableObject {
             generation += 1
             edits = [:]; listRevisions = [:]; subtaskInserts = [:]; tokenTask = nil
             email = nil; refreshToken = nil; accessToken = nil
-            lists = []; shownListIDs = []; selectedListID = nil; pending = [:]
+            lists = []; shownListIDs = []; selectedListID = nil; pending = [:]; incompletePending = []
             notice = nil; syncProblem = nil; lastSync = nil
             phase = Self.client == nil ? .unavailable : .disconnected
             saveState()
@@ -320,6 +324,7 @@ final class TasksService: ObservableObject {
             loadingLists.remove(listID)
             completedReads.removeValue(forKey: listID)?.cancel()
             pending[listID] = nil; completed[listID] = nil
+            incompletePending.remove(listID); incompleteCompleted.remove(listID)
             if selectedListID == listID { selectedListID = shownListIDs.first }
             saveState()
         }
@@ -437,7 +442,8 @@ final class TasksService: ObservableObject {
                 guard !Task.isCancelled, pendingReads[listID]?.id == id else { return false }
                 guard (listRevisions[listID] ?? TaskListRevision()).canApply(revision.version) else { return false }
                 pending[listID] = TasksLogic.mergeRead(read.rows, with: pending[listID] ?? [], complete: read.complete)
-                if !read.complete { lastSync = nil }
+                if read.complete { incompletePending.remove(listID) }
+                else { incompletePending.insert(listID); lastSync = nil }
                 return read.complete
             } catch {
                 guard !Task.isCancelled, pendingReads[listID]?.id == id else { return false }
@@ -481,6 +487,7 @@ final class TasksService: ObservableObject {
                 guard !Task.isCancelled, gen == generation else { return }
                 let rows = TasksLogic.mergeRead(read.rows, with: completed[listID] ?? [], complete: read.complete)
                 completed[listID] = TasksLogic.recentlyCompleted(rows)
+                if read.complete { incompleteCompleted.remove(listID) } else { incompleteCompleted.insert(listID) }
             } catch {
                 guard !Task.isCancelled, gen == generation else { return }
                 completed[listID] = [] // Ends the spinner; the notice says what happened.

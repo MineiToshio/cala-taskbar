@@ -229,7 +229,7 @@ Google Tasks in the tray. Connect in Settings → Integrations → Tasks: the br
 - **Right-click** a pending task: Add Subtask, Date (Today, Tomorrow, Choose Date…, Remove Date), Edit, Open in Google Tasks, Delete Task.
 - **Reorder:** drag a task among tasks, or a subtask among the subtasks of the same task. A line shows where it lands, and the order syncs with Google Tasks.
 - **Completed:** the last two weeks, with completed subtasks under their task. A completed subtask whose task is still pending shows that task's name.
-- **Sync:** every 10 minutes, on wake and when the panel opens. Everything syncs with Google Tasks on Android, iPhone, Gmail and Google Calendar. Details for maintainers: [tasks.md](tasks.md).
+- **Sync:** every 10 minutes, on wake and when the panel opens. A list too long to read whole says that some tasks may be missing. Everything syncs with Google Tasks on Android, iPhone, Gmail and Google Calendar. Details for maintainers: [tasks.md](tasks.md).
 
 ## Docker
 
