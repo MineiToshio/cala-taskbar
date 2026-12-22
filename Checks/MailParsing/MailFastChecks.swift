@@ -1896,3 +1896,100 @@ func runFastMailChecks() async {
     do { try await checkFixFollowUps() } catch { expect("Fix follow-up checks ran (\(error))", false) }
     await runFeatureChecks()
 }
+
+// MARK: MailService audit checks
+
+@MainActor
+func checkMailServiceQueuedRead() async throws {
+    let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 2), let a = h.row(1), let b = h.row(2) else {
+        expect("MailService queued read fixture synced", false)
+        return
+    }
+    world.on("DONE", .drop)
+    world.on("LOGIN", .hold)
+    h.service.refresh()
+    guard await waitFor(5, { world.heldCount == 1 }) else { expect("MailService reconnect login held", false); return }
+    h.service.markRead(a)
+    h.service.markRead(b)
+    h.service.markUnread(h.service.messages)
+    h.service.markRead(a)
+    world.release()
+    let settled = await h.settle()
+    expect("MailService final queued read wins after a bulk unread",
+           settled && h.row(1)?.unread == false && h.row(2)?.unread == true && world.serverUnread == 1 && h.service.unreadCount == 1)
+}
+
+@MainActor
+func checkMailServicePartialMarkAll() async throws {
+    let world = FakeIMAPWorld(uids: (UInt32(1)...301).map { ($0, true) })
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 25) else { expect("MailService partial mark-all fixture synced", false); return }
+    h.service.loadOlder(accountID: nil)
+    guard await h.settle(5, { h.service.messages.count == 50 }) else {
+        expect("MailService partial mark-all fixture paged", false)
+        return
+    }
+    world.on("UID STORE 301 ", .reply("§ NO [OVERQUOTA] refused"))
+    h.service.markAllRead(accountID: nil)
+    let settled = await h.settle(5, { h.service.notices.count == 1 && h.service.unreadCount == 1 && h.row(276)?.unread == false })
+    expect("MailService partial mark-all refreshes badge and older flags without a manual refresh",
+           settled && world.serverUnread == 1 && h.row(301)?.unread == true)
+}
+
+@MainActor
+func checkMailServiceInterruptedMoveRecheck() async throws {
+    let oldDelay = MailService.recheckDelay
+    MailService.recheckDelay = .seconds(2)
+    defer { MailService.recheckDelay = oldDelay }
+    for bulk in [false, true] {
+        let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 2), let row = h.row(2) else { expect("MailService move recheck fixture synced", false); return }
+        world.on("UID MOVE", .timeOut)
+        if bulk { h.service.trash(h.service.messages) } else { h.service.trash(row) }
+        let verify = bulk ? "UID FETCH 1:2 (UID FLAGS)" : "UID FETCH 2 (UID)"
+        guard await h.settle(5, { world.count(verify) == 1 }) else {
+            expect("MailService first move verification settled", false)
+            return
+        }
+        world.on("NOOP", .reply("* BYE [AUTHENTICATIONFAILED] login failed"))
+        h.service.refresh()
+        let failed = await waitFor { if case .authFailed = h.service.status[MailHarness.account] { return true }; return false }
+        h.service.refresh()
+        let settled = await h.settle { world.connectionCount == 3 }
+        let label = bulk ? "bulk" : "single"
+        expect("MailService restores an unconfirmed \(label) move when sign-in interrupts its recheck",
+               failed && settled && h.service.messages.count == 2 && h.service.unreadCount == 2
+                   && h.service.notices.count == 1 && world.count("UID MOVE") == 1 && world.count(verify) == 1)
+    }
+}
+
+@MainActor
+func checkMailServiceStoppedRead() async throws {
+    for sent in [false, true] {
+        let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 2), let row = h.row(1) else { expect("MailService stopped read fixture synced", false); return }
+        if sent {
+            world.on("UID STORE", .applyThenDrop)
+            world.on("LOGIN", .hold)
+        }
+        h.service.markRead(row)
+        if sent {
+            let reconnecting = await waitFor { world.serverUnread == 1 && world.heldCount == 1 }
+            expect("MailService read reached the server before stop", reconnecting)
+        }
+        h.service.stop()
+        if sent {
+            expect("MailService does not claim an attempted read was dropped", h.service.notices.isEmpty)
+        } else {
+            expect("MailService still reports a read stopped before sending", world.count("UID STORE") == 0 && h.service.notices.count == 1)
+        }
+    }
+}

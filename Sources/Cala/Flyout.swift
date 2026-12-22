@@ -16,6 +16,7 @@ final class FlyoutModel: ObservableObject {
     @Published var mailReaderSize = CGSize(width: 672, height: 620)
     @Published var musicPlayerOpen = false
     @Published var mailMessage: MailMessage?
+    @Published var mailSelection: Set<String> = []
     @Published var dockerConfirmation: DockerConfirmation?
     /// The pane was opened from the "^" overflow panel, so it shows a back button.
     @Published var fromMore = false
@@ -131,6 +132,7 @@ struct FlyoutView: View {
             if fm.fromMore && fm.kind != trayMore && !readingMail {
                 Button {
                     fm.musicPlayerOpen = false
+                    if fm.kind == trayMail { fm.mailSelection = [] }
                     fm.fromMore = false
                     fm.kind = trayMore
                     fm.token += 1
@@ -152,7 +154,7 @@ struct FlyoutView: View {
                 DockerPane(availableHeight: paneBudget, confirmation: $fm.dockerConfirmation)
             case trayMail:
                 MailPane(availableHeight: fm.availableHeight - moreHeight,
-                         readerHeight: fm.mailReaderSize.height - 36, reading: $fm.mailMessage)
+                         readerHeight: fm.mailReaderSize.height - 36, reading: $fm.mailMessage, selection: $fm.mailSelection)
             case trayServers: ServersPane(availableHeight: paneBudget)
             case trayProjects:
                 ProjectsPane(availableHeight: paneBudget, fitAfterInteraction: fitAfterInteraction,
@@ -437,8 +439,13 @@ final class FlyoutController {
                 fm.vercelRoute = nil
                 return true
             }
-            guard fm.kind == trayMail, fm.mailMessage != nil else { return false }
-            fm.mailMessage = nil
+            guard fm.kind == trayMail else { return false }
+            if fm.mailMessage != nil {
+                fm.mailMessage = nil
+                return true
+            }
+            guard !fm.mailSelection.isEmpty else { return false }
+            fm.mailSelection = []
             return true
         }
         flyoutPanel.dismiss = { [weak self] in self?.hide() }
@@ -661,6 +668,7 @@ final class FlyoutController {
         pointerAfterMailReader = nil
         fm.musicPlayerOpen = false
         fm.mailMessage = nil
+        fm.mailSelection = []
         fm.dockerConfirmation = nil
         fm.vercelRoute = nil
         if kind == trayDisk { DiskService.shared.refresh(extra: ConfigStore.shared.config.diskFolders) }
@@ -765,6 +773,7 @@ final class FlyoutController {
         fm.kind = ""
         fm.musicPlayerOpen = false
         fm.mailMessage = nil
+        fm.mailSelection = []
         fm.dockerConfirmation = nil
         fm.vercelRoute = nil
         trayFrames = [:]

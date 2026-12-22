@@ -857,3 +857,196 @@ func runFeatureChecks() async {
     do { try await checkFeatureReviewFindings() } catch { expect("df6e985 review checks ran (\(error))", false) }
     do { try await checkGFindings() } catch { expect("77dc3f0 review checks ran (\(error))", false) }
 }
+
+// MARK: MailService audit checks
+
+@MainActor
+func checkMailServicePagingLifecycle() async throws {
+    let rows = (UInt32(1)...40).map { ($0, true) }
+    do {
+        let world = FakeIMAPWorld(uids: rows)
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("MailService older flags fixture synced", false); return }
+        h.service.markAllRead(accountID: nil)
+        guard await h.settle(5, { world.serverUnread == 0 }) else { expect("MailService mark-all settled", false); return }
+        for validity: UInt32 in [7, 8] {
+            h.service.panelClosed()
+            world.mutate {
+                $0.validity = validity
+                $0.messages[4].unread = true
+            }
+            if validity == 8 { world.on("DONE", .drop) }
+            h.service.refresh()
+            let synced = await h.settle { h.service.unreadCount == 1 && h.service.messages.first?.uidValidity == validity }
+            h.service.loadOlder(accountID: nil)
+            let loaded = await h.settle { h.service.messages.count == 40 && h.service.olderLoading.isEmpty }
+            expect("MailService older page uses current flags in UIDVALIDITY \(validity)",
+                   synced && loaded && h.row(5)?.unread == true)
+        }
+    }
+    do {
+        let world = FakeIMAPWorld(uids: rows)
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("MailService page close fixture synced", false); return }
+        world.on("UID SEARCH UID", .hold)
+        h.service.loadOlder(accountID: nil)
+        let held = await waitFor { world.heldCount == 1 }
+        h.service.panelClosed()
+        world.release()
+        let settled = await h.settle { h.service.olderLoading.isEmpty }
+        expect("MailService drops a page answered after the panel closed", held && settled && h.service.messages.count == 25)
+        world.mutate { $0.messages.append(.init(uid: 41, unread: true, raw: FakeIMAPWorld.simpleRaw(41))) }
+        h.service.refresh()
+        let synced = await h.settle { h.shows(41) }
+        expect("MailService skips gap searches after the panel closed",
+               synced && h.service.messages.count == 25 && world.count("UID SEARCH UID") == 1)
+    }
+    do {
+        let world = FakeIMAPWorld(uids: [(9, false)])
+        world.mutate { $0.messages[0] = .init(uid: 9, unread: false, raw: fixtureAttachments, structure: fixtureAttachmentsStructure) }
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 1), let row = h.row(9) else { expect("MailService download stop fixture synced", false); return }
+        _ = try await h.service.content(of: row)
+        guard let part = h.service.attachments(for: row)?.first else { expect("MailService attachment listed", false); return }
+        h.service.fetchAttachment(part, of: row)
+        h.service.stop()
+        _ = await waitFor(0.25) { world.connectionCount > 1 }
+        expect("MailService attachment queued at stop does not reconnect", world.connectionCount == 1)
+    }
+    do {
+        let world = FakeIMAPWorld(uids: rows)
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("MailService page restart fixture synced", false); return }
+        h.service.loadOlder(accountID: nil)
+        h.service.stop()
+        let reconnected = await h.start(rows: 25)
+        h.service.loadOlder(accountID: nil)
+        let loaded = await h.settle(1) { h.service.messages.count == 40 && h.service.olderLoading.isEmpty }
+        expect("MailService can load a new page after stopping before the old page is queued", reconnected && loaded)
+    }
+}
+
+@MainActor
+func checkMailServiceAttachmentLists() async throws {
+    func attachmentWorld() -> FakeIMAPWorld {
+        let world = FakeIMAPWorld()
+        world.mutate { $0.messages = [.init(uid: 9, unread: false, raw: fixtureAttachments, structure: fixtureAttachmentsStructure)] }
+        return world
+    }
+    do {
+        let h = try MailHarness(world: attachmentWorld())
+        defer { h.finish() }
+        guard await h.start(rows: 1), let row = h.row(9) else { expect("MailService attachment removal fixture synced", false); return }
+        _ = try await h.service.content(of: row)
+        expect("MailService lists attachments before account removal", h.service.attachmentLists[row.id]?.isEmpty == false)
+        await h.service.removeAccount(row.accountID)
+        expect("MailService clears attachment lists when removing an account", h.service.attachmentLists.isEmpty)
+    }
+    for removing in [false, true] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = MailBodyCache(directory: directory)
+        let world = attachmentWorld()
+        let h = try MailHarness(world: world, cache: cache)
+        defer { h.finish() }
+        guard await h.start(rows: 1), let row = h.row(9), let key = MailBodyKey(row) else {
+            expect("MailService attachment structure fixture synced", false)
+            return
+        }
+        cache.rememberInMemory(MailContent(html: nil, text: "Cached body"), for: key)
+        world.on("UID FETCH 9 (UID BODYSTRUCTURE)", .hold)
+        _ = try await h.service.content(of: row)
+        let held = await waitFor { world.heldCount == 1 }
+        if removing {
+            await h.service.removeAccount(row.accountID)
+        } else {
+            h.service.panelClosed()
+        }
+        world.release()
+        let settled = removing ? world.connections.last?.isClosed == true : await h.settle()
+        expect("MailService drops an attachment list answered after \(removing ? "removal" : "panel close")",
+               held && settled && h.service.attachmentLists.isEmpty)
+    }
+}
+
+@MainActor
+func checkMailServiceReaderWindow() async throws {
+    let world = manyRows(Array(1...26))
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 25), let bottom = h.row(2), let interior = h.row(10), let newest = h.row(26) else {
+        expect("MailService reader window fixture synced", false)
+        return
+    }
+    world.mutate {
+        $0.messages.removeAll { $0.uid == 10 }
+        for uid: UInt32 in 27...28 { $0.messages.append(.init(uid: uid, unread: false, raw: FakeIMAPWorld.simpleRaw(uid))) }
+    }
+    h.service.refresh()
+    let shifted = await h.settle { h.shows(28) }
+    expect("MailService reader can keep a message displaced by new mail and still archive it",
+           shifted && !h.shows(2) && !h.service.leftInbox(bottom) && h.service.canArchive(bottom, fromReader: true))
+    expect("MailService reader closes for a message deleted inside the window", !h.shows(10) && h.service.leftInbox(interior))
+    h.service.markUnread(bottom)
+    let marked = await h.settle { world.count("UID STORE 2 ") == 1 && h.service.unreadCount == 1 }
+    expect("MailService updates the displaced reader's badge after a silent flag change",
+           marked && world.serverUnread == 1 && h.service.unread(for: bottom.accountID) == 1 && !h.shows(2))
+    h.service.archive(bottom, fromReader: true)
+    h.service.trash(bottom)
+    expect("MailService reader recognizes a local archive below the window", h.service.leftInbox(bottom))
+    let archived = await h.settle { world.count("UID MOVE 2 ") == 1 }
+    expect("MailService reader archive reaches the server below the window",
+           archived && world.count("UID MOVE") == 1 && h.service.unreadCount == 0 && world.serverUnread == 0)
+    world.on("DONE", .drop)
+    world.mutate { $0.validity = 8 }
+    h.service.refresh()
+    let changed = await h.settle { h.service.messages.first?.uidValidity == 8 }
+    expect("MailService reader closes when UIDVALIDITY changes", changed && h.service.leftInbox(newest))
+}
+
+
+@MainActor
+func checkMailRowOwnership() async throws {
+    let world = FakeIMAPWorld(uids: [(1, true), (2, true), (3, false)])
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 3), let previous = h.row(1) else { expect("Row ownership fixture synced", false); return }
+    let old = h.service.messages
+    h.service.stop()
+    guard await h.start(rows: 3), let current = h.row(1), let next = h.row(2) else {
+        expect("Row ownership fixture restarted", false)
+        return
+    }
+    h.service.markRead(old)
+    h.service.trash(old)
+    h.service.archive(previous, fromReader: true)
+    h.service.markUnread(previous)
+    h.service.refresh()
+    let synced = await h.settle { world.count("NOOP") >= 3 }
+    expect("Previous inbox actions leave the restarted account alone even with identical UIDs",
+           synced && h.service.leftInbox(previous) && world.count("UID MOVE") == 0 && world.count("UID STORE") == 0
+               && h.service.messages.count == 3 && world.serverUnread == 2)
+    world.mutate { $0.list += #"* LIST (\Archive) "/" "Archive""# + "\r\n" }
+    try await h.service.addAccount(email: current.accountID, label: "Replacement",
+                                   appPassword: "AbcdEfghIjklMnop", provider: .yahoo)
+    guard await h.settle(5, { h.service.messages.count == 3 }), let one = h.row(1), let two = h.row(2) else {
+        expect("Row ownership fixture switched providers", false)
+        return
+    }
+    h.service.markRead(current)
+    h.service.archive([current, next])
+    h.service.trash(next)
+    h.service.refresh()
+    let switched = await h.settle { world.count("NOOP") >= 5 }
+    expect("A replacement provider ignores actions from the original provider",
+           switched && h.service.leftInbox(current) && world.count("UID MOVE") == 0 && world.count("UID STORE") == 0)
+    h.service.trash(one)
+    h.service.archive([one, two])
+    let moved = await h.settle { h.service.messages.count == 1 && world.count("UID MOVE") == 2 }
+    expect("Overlapping moves send each selected UID once",
+           moved && world.count("UID MOVE 1 ") == 1 && world.count("UID MOVE 2 ") == 1 && world.serverUnread == 0)
+}

@@ -36,6 +36,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SettingsWindowController.shared.show(); return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let saving = MailService.shared.deferQuitIfSaving { sender.reply(toApplicationShouldTerminate: true) }
+        return saving ? .terminateLater : .terminateNow
+    }
+
     func applicationWillTerminate(_ n: Notification) {
         if !receivedTerminationSignal { UpdateService.shared.recordVoluntaryQuit() }
         UpdateService.shared.stop()
@@ -71,9 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { NSApp.terminate(nil) }
             // If AppKit still refuses (a SwiftUI sheet can keep it busy), do the same cleanup and exit anyway.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                log("signal: quit was refused, exiting after cleanup")
-                self?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
-                exit(0)
+                let finish = {
+                    log("signal: quit was refused, exiting after cleanup")
+                    self?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+                    exit(0)
+                }
+                if !MailService.shared.deferQuitIfSaving(finish) { finish() }
             }
         }
         terminationSource = source

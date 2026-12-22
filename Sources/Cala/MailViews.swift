@@ -117,7 +117,7 @@ struct MailPane: View {
     @ObservedObject private var service = MailService.shared
     @State private var filter: String?
     /// Rows picked with their avatar, by message id.
-    @State private var selection: Set<String> = []
+    @Binding var selection: Set<String>
 
     private var enabledAccounts: [MailAccount] { service.accounts.filter(\.enabled) }
     private var selectedAccount: MailAccount? {
@@ -148,13 +148,15 @@ struct MailPane: View {
             MailQuickLook.shared.panelClosed()
             service.panelClosed()
         }
-        .onChange(of: service.messages) { _, messages in
-            if let reading, !messages.contains(where: { $0.id == reading.id }) {
+        .onChange(of: service.messages) { previous, messages in
+            if let reading, service.leftInbox(reading) {
                 self.reading = nil
             }
             if !selection.isEmpty {
                 let ids = Set(messages.map(\.id))
-                selection = selection.filter(ids.contains)
+                selection = Set(previous.filter {
+                    selection.contains($0.id) && ids.contains($0.id) && !service.leftInbox($0)
+                }.map(\.id))
             }
         }
         .onChange(of: filter) { _, _ in selection = [] }
@@ -928,9 +930,9 @@ private struct MailReader: View {
                 service.markUnread(message)
                 close()
             }
-            if service.canArchive(message) {
+            if service.canArchive(message, fromReader: true) {
                 MailToolbarButton(title: tx("Archive", "Archivar"), symbol: "archivebox") {
-                    service.archive(message)
+                    service.archive(message, fromReader: true)
                     close()
                 }
             }
@@ -1500,7 +1502,7 @@ private struct MailAccountSettingsRow: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
         .alert(tx("Remove account?", "¿Quitar la cuenta?"), isPresented: $confirmingRemoval) {
-            Button(tx("Remove", "Quitar"), role: .destructive) { service.removeAccount(account.id) }
+            Button(tx("Remove", "Quitar"), role: .destructive) { Task { await service.removeAccount(account.id) } }
             Button(tx("Cancel", "Cancelar"), role: .cancel) {}
         } message: {
             Text(tx("Cala will disconnect \(account.id).", "Cala desconectará \(account.id)."))
@@ -1735,6 +1737,7 @@ final class MailQuickLook: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDel
     /// The Mail panel closed: drop the copy unless the preview is still on screen.
     func panelClosed() {
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared()?.isVisible == true { return }
+        request += 1
         cleanUp()
     }
 
