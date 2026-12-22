@@ -299,11 +299,14 @@ final class PreviewController {
                 guard let self, self.captureGeneration == generation,
                       let w = self.pm.windows.first(where: { $0.id == id }), !w.minimized else { return .skip }
                 guard let ax = w.ax else { return self.onScreen(id) ? .capture : .skip }
-                let result = await Task.detached(priority: .userInitiated) {
+                let read: @Sendable () -> ThumbCache.CaptureDecision = {
                     let (value, error) = WindowService.attribute(ax, kAXMinimizedAttribute)
-                    if error == .cannotComplete { return ThumbCache.CaptureDecision.retryLater }
+                    if error == .cannotComplete { return .retryLater }
                     return (value as? Bool) == false ? .capture : .skip
-                }.value
+                }
+                // Cala's own windows answer on the calling thread, which must be the main one.
+                if w.pid == ProcessInfo.processInfo.processIdentifier { return read() }
+                let result = await Task.detached(priority: .userInitiated, operation: read).value
                 guard !Task.isCancelled, self.captureGeneration == generation else { return .skip }
                 return result
             }

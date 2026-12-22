@@ -448,30 +448,36 @@ enum WindowService {
         return current
     }
 
+    /// macOS serves Accessibility calls to Cala's own windows on the calling thread, and AppKit needs the main one.
+    static func closeQueue(for pid: pid_t) -> DispatchQueue {
+        pid == ProcessInfo.processInfo.processIdentifier ? .main : closeQueue
+    }
+
     static func close(_ w: WinRef, run: ModuleCancellation) {
-        closeQueue.async { closeOnQueue(w, run: run) }
+        closeQueue(for: w.pid).async { closeOnQueue(w, run: run) }
     }
 
     static func closeAll(pid: pid_t, run: ModuleCancellation) {
-        closeQueue.async {
+        closeQueue(for: pid).async {
             windows(for: pid, run: run).forEach { closeOnQueue($0, run: run) }
         }
     }
 
     private static func closeOnQueue(_ w: WinRef, run: ModuleCancellation) {
         guard !run.isCancelled else { return }
+        let queue = closeQueue(for: w.pid)
         var err: AXError = .cannotComplete
         if let ax = w.ax, let btn = attr(ax, kAXCloseButtonAttribute), !run.isCancelled {
             err = AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString)
         }
         log("close id=\(w.id) pid=\(w.pid) ax=\(w.ax != nil) press=\(err.rawValue)")
         // Some apps ignore the close button press: only send Cmd+W to the same, focused window.
-        closeQueue.asyncAfter(deadline: .now() + 0.5) {
+        queue.asyncAfter(deadline: .now() + 0.5) {
             guard !run.isCancelled, let target = closeTarget(w, run: run) else { return }
             DispatchQueue.main.async {
                 guard !run.isCancelled else { return }
                 raise(target)
-                closeQueue.asyncAfter(deadline: .now() + 0.15) {
+                queue.asyncAfter(deadline: .now() + 0.15) {
                     guard !run.isCancelled, closeTarget(w, run: run) != nil,
                           let focused = focusedWindow(pid: w.pid) else { return }
                     var id: CGWindowID = 0
