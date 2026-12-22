@@ -1350,6 +1350,7 @@ final class CleanupModel: ObservableObject {
     }
     let engine: CleanupEngine
     private var scanReuse = CleanupScanReuse()
+    var scanOverride: ((CleanupScanReuse.Trigger) -> Void)?
     private var dependencyProjectOrder: [String] = []
 
     // Keep the displayed inventory together until the replacement scan has verified it.
@@ -1928,6 +1929,7 @@ final class CleanupModel: ObservableObject {
         let token = ModuleCancellation()
         scanToken = token
         recoveredTrashPaths.removeAll()
+        if let scanOverride { scanOverride(trigger); return }
         let config = ConfigStore.shared.config
         let serverPaths = MainActor.assumeIsolated { ServersService.shared.servers?.compactMap(\.projectPath) ?? [] }
         let apps = Self.currentApps()
@@ -2717,6 +2719,7 @@ final class CleanupModel: ObservableObject {
         // One focus guard for the whole deletion, browser relaunches included.
         if finished == nil { CleanupFocusReturnWatcher.beginOperation() }
         discardConfirmation()
+        let interrupted = scanning || reviewing || enrichingWorktrees
         cancelScan()
         @Sendable func worktreeItem(_ row: WorktreeRow) -> CleanupDeletionRun.Item {
             .init(id: row.id, name: row.displayName, path: row.id, estimatedBytes: row.deleteBytes,
@@ -2758,7 +2761,10 @@ final class CleanupModel: ObservableObject {
                 DiskService.shared.invalidateMeasurements()
                 CleanupFocusReturnWatcher.resultShown()
             }
-            self.recheckRemoval(snapshot, plan: plan, offers: offers, context: removal.context, finished: rechecked)
+            self.recheckRemoval(snapshot, plan: plan, offers: offers, context: removal.context) { [weak self] in
+                if interrupted { self?.scan(.cleanup) }
+                rechecked?()
+            }
             finished?()
         }
         let engine = self.engine

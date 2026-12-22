@@ -146,6 +146,32 @@ final class CleanupRemovalRefreshTests: XCTestCase {
                                                 retained: .init(bytes: 10_240)))
     }
 
+    func testOnlyInterruptedOpenScanResumesAfterRecheck() throws {
+        for (scanning, close) in [(true, false), (true, true), (false, false)] {
+            let source = Source(id: .xcode, action: { row, _ in
+                .init(rowID: row.id, done: true, freedBytes: 8192)
+            }, recheck: { $0 })
+            let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+            var scans: [CleanupScanReuse.Trigger] = []
+            model.scanOverride = { scans.append($0) }
+            model.beginWindowSession()
+            if scanning { model.scan(.reopen) }
+            let ready = offer("ready", bytes: 8192)
+            var pending = offer("pending", source: .toolCaches, bytes: 4096)
+            pending.isMeasuring = true
+            model.rows = [ready, pending]
+            model.setSelected(ready.id, true)
+            XCTAssertNotNil(model.requestRemoval())
+            let refreshed = expectation(description: "rechecked")
+            model.performRemoval(freeBytes: { 500 }, rechecked: { refreshed.fulfill() }, finished: {})
+            if close { model.closeWindow() }
+            wait(for: [refreshed], timeout: 5)
+            XCTAssertEqual(scans.filter { $0 == .cleanup }.count, scanning && !close ? 1 : 0)
+            XCTAssertEqual(model.scanning, scanning && !close)
+            XCTAssertFalse(model.recheckingRemoval)
+        }
+    }
+
     func testCanceledRemovalClearsOnlyDeletedRowsAndReportsThePendingBytes() throws {
         let deleted = offer("deleted", bytes: 4096)
         let pending = offer("pending", bytes: 8192)
