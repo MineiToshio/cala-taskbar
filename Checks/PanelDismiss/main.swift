@@ -240,6 +240,10 @@ check(!keys.handle(.keyUp, keyEvent(48, [], down: false)).0, "reset clears a mis
 check(PanelPolicy.keepsPreviewVisible(overAppIcon: true, overPreview: false), "app icon keeps preview alive")
 check(PanelPolicy.keepsPreviewVisible(overAppIcon: false, overPreview: true), "preview keeps itself alive")
 check(!PanelPolicy.keepsPreviewVisible(overAppIcon: false, overPreview: false), "Start, clock, tray and empty space let the preview expire")
+for front: pid_t? in [1, 2, 3, nil] {
+    check(PanelPolicy.shouldRestorePeek(front: front, saved: 1, firstPeek: 2, lastPeek: 3), "restore with saved, peeked, or unknown front app")
+}
+check(!PanelPolicy.shouldRestorePeek(front: 4, saved: 1, firstPeek: 2, lastPeek: 3), "keep the newly selected front app")
 
 if failures > 0 { print("\(failures) panel policy check(s) failed"); exit(1) }
 print("panel policy checks passed")

@@ -136,6 +136,7 @@ final class PreviewController {
     // MARK: Peek: temporarily bring the real window to the front, restore on leave
     private var peekWork: DispatchWorkItem?
     private var restoreWork: DispatchWorkItem?
+    private var lastPeekedPID: pid_t?
     private var saved: (app: NSRunningApplication?, win: AXUIElement?, peekedPID: pid_t, peekedWin: AXUIElement?)?
 
     func peek(_ w: WinRef?, _ img: NSImage?) {
@@ -161,6 +162,7 @@ final class PreviewController {
             saved = (front, front.flatMap { WindowService.focusedWindow(pid: $0.processIdentifier) },
                      w.pid, WindowService.focusedWindow(pid: w.pid))
         }
+        lastPeekedPID = w.pid
         WindowService.raise(w)
     }
 
@@ -174,7 +176,13 @@ final class PreviewController {
 
     private func restore() {
         guard isRunning, let s = saved else { return }
-        saved = nil
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard PanelPolicy.shouldRestorePeek(front: front, saved: s.app?.processIdentifier,
+                                           firstPeek: s.peekedPID, lastPeek: lastPeekedPID) else {
+            commitPeek()
+            return
+        }
+        commitPeek()
         if let pw = s.peekedWin, s.app?.processIdentifier != s.peekedPID {
             AXUIElementPerformAction(pw, kAXRaiseAction as CFString)
         }
@@ -188,12 +196,6 @@ final class PreviewController {
     func finishPeekBeforeMenu() {
         peekWork?.cancel()
         restoreWork?.cancel()
-        guard let saved else { return }
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != saved.peekedPID,
-           front != saved.app {
-            commitPeek()
-            return
-        }
         restore()
     }
 
@@ -201,6 +203,7 @@ final class PreviewController {
     func commitPeek() {
         peekWork?.cancel(); restoreWork?.cancel()
         peekWork = nil; restoreWork = nil; saved = nil
+        lastPeekedPID = nil
     }
 
     func hidePeek() {
