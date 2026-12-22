@@ -985,10 +985,18 @@ private final class HistoryStore {
             let end = try handle.seekToEnd()
             let limit = min(end, UInt64(Self.transcriptTailLimit))
             var length = min(limit, 16 * 1024)
+            var newest = false
             while length > 0 && !ctx.isCancelled() {
                 try handle.seek(toOffset: end - length)
                 guard let data = try handle.read(upToCount: Int(length)), data.count == length else { return nil }
-                if let date = try timestamp(in: data, startIsBoundary: length == end, codex: codexID != nil) { return date }
+                if let date = try timestamp(in: data, startIsBoundary: length == end, codex: codexID != nil, newest: newest) {
+                    // A later Claude write can be bookkeeping or a message recorded out of order.
+                    let modified = Double(opened.st_mtimespec.tv_sec) + Double(opened.st_mtimespec.tv_nsec) / 1e9
+                    guard !newest, codexID == nil, modified - date.timeIntervalSince1970 > 86_400 else { return date }
+                    newest = true
+                    length = limit
+                    continue
+                }
                 if length == limit { break }
                 length = min(limit, length * 2)
             }
@@ -1009,7 +1017,8 @@ private final class HistoryStore {
         return true
     }
 
-    private func timestamp(in data: Data, startIsBoundary: Bool, codex: Bool) throws -> Date? {
+    private func timestamp(in data: Data, startIsBoundary: Bool, codex: Bool, newest: Bool = false) throws -> Date? {
+        var latest: Date?
         var end = data.endIndex
         while end > data.startIndex {
             let newline = data[..<end].lastIndex(of: 10)
@@ -1032,9 +1041,10 @@ private final class HistoryStore {
             guard let value = record["timestamp"] as? String, let date = TranscriptDates.parse(value) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            return date
+            if !newest { return date }
+            latest = max(latest ?? date, date)
         }
-        return nil
+        return latest
     }
 
     func run(_ command: ToolCommand) -> String? {
