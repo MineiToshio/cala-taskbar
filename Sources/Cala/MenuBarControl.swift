@@ -25,23 +25,29 @@ enum MenuBarControl {
     private static func hideFlag() -> Bool? { CFPreferencesCopyAppValue("_HIHideMenuBar" as CFString, global) as? Bool }
     private static func fullscreenFlag() -> Bool? { CFPreferencesCopyAppValue("AppleMenuBarVisibleInFullscreen" as CFString, global) as? Bool }
 
-    private static func write(option: Int?, hide: Bool?, fullscreen: Bool?) {
+    private static func synchronize() -> Bool {
+        let localSaved = CFPreferencesSynchronize(controlCenter, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        let globalSaved = CFPreferencesSynchronize(global, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        return localSaved && globalSaved
+    }
+
+    private static func write(option: Int?, hide: Bool?, fullscreen: Bool?) -> Bool {
         CFPreferencesSetValue("AutoHideMenuBarOption" as CFString, option.map { $0 as CFNumber }, controlCenter, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         CFPreferencesSetValue("_HIHideMenuBar" as CFString, hide.map { $0 as CFBoolean }, global, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         CFPreferencesSetValue("AppleMenuBarVisibleInFullscreen" as CFString, fullscreen.map { $0 as CFBoolean }, global, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        CFPreferencesSynchronize(controlCenter, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        CFPreferencesSynchronize(global, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        guard synchronize() else { log("menubar: could not save preferences"); return false }
         for name in ["AppleInterfaceMenuBarHidingChangedNotification", "AppleInterfaceFullScreenMenuBarVisibilityChangedNotification"] {
             DistributedNotificationCenter.default().postNotificationName(Notification.Name(name), object: nil, userInfo: nil, deliverImmediately: true)
         }
         log("menubar: option=\(option.map(String.init) ?? "nil") hide=\(hide.map(String.init) ?? "nil") fullscreen=\(fullscreen.map(String.init) ?? "nil")")
+        return true
     }
 
     /// True when the menu bar is set to hide itself everywhere.
     static var isHidden: Bool { option() == hiddenOption && hideFlag() == true && fullscreenFlag() != true }
 
     static func hide(_ store: ConfigStore) {
-        if !isHidden || !store.config.menuBarBackupSaved {
+        if !store.config.menuBarBackupSaved {
             var config = store.config
             config.menuBarBackupOption = option()
             config.menuBarBackupHide = hideFlag()
@@ -50,15 +56,18 @@ enum MenuBarControl {
             store.config = config
         }
         guard !isHidden else { return }
-        write(option: hiddenOption, hide: true, fullscreen: false)
+        guard store.save() else { log("menubar: config not saved, menu bar left as it is"); return }
+        _ = write(option: hiddenOption, hide: true, fullscreen: false)
     }
 
     /// Puts the menu bar back the way it was before `hide`.
     private static func restore(_ store: ConfigStore) {
         guard store.config.menuBarBackupSaved else { return }
         if isHidden {
-            write(option: store.config.menuBarBackupOption, hide: store.config.menuBarBackupHide,
-                  fullscreen: store.config.menuBarBackupFullscreen)
+            guard write(option: store.config.menuBarBackupOption, hide: store.config.menuBarBackupHide,
+                        fullscreen: store.config.menuBarBackupFullscreen) else { return }
+        } else {
+            guard synchronize() else { return }
         }
         store.config.menuBarBackupSaved = false
     }
@@ -127,12 +136,16 @@ enum MenuBarIcons {
         return icon.perHost ? v == String(icon.hiddenValue as! Int) : (v == "0")
     }
 
-    private static func write(_ icon: Icon, _ value: String?) {
+    private static func synchronize(_ icon: Icon) -> Bool {
+        CFPreferencesSynchronize(icon.domain as CFString, kCFPreferencesCurrentUser, host(icon))
+    }
+
+    private static func write(_ icon: Icon, _ value: String?) -> Bool {
         let object: CFPropertyList? = value.flatMap { v in
             icon.perHost ? Int(v).map { $0 as CFNumber } : (v == "1" || v == "0" ? ((v == "1") as CFBoolean) : nil)
         }
         CFPreferencesSetValue(icon.key as CFString, object, icon.domain as CFString, kCFPreferencesCurrentUser, host(icon))
-        CFPreferencesSynchronize(icon.domain as CFString, kCFPreferencesCurrentUser, host(icon))
+        return synchronize(icon)
     }
 
     private static func restart(_ processes: Set<String>) {
@@ -145,24 +158,28 @@ enum MenuBarIcons {
         }
     }
 
-    private static func hide(_ icon: Icon) {
-        let value: String = icon.perHost ? String(icon.hiddenValue as! Int) : "0"
-        write(icon, value)
-    }
-
     /// Makes the menu bar match the user's choice, remembering each icon's original value ("nil" = key absent).
     static func apply(_ store: ConfigStore) {
         guard ModuleRegistry.shared.isRunning(.tray) else { return }
         var restart_ = Set<String>()
         var backup = store.config.menuBarIconBackupV2
-        let known = Set(all.map(\.id))
-        let hidden = Set(store.config.menuBarHiddenIcons).intersection(known)
-        for icon in all {
+        let icons = all
+        let hidden = Set(store.config.menuBarHiddenIcons).intersection(icons.map(\.id))
+        let toHide = icons.filter { hidden.contains($0.id) && !isHiddenValue($0, current($0)) }
+        for icon in icons where hidden.contains(icon.id) && backup[icon.id] == nil {
+            backup[icon.id] = current(icon) ?? "nil"
+        }
+        if backup != store.config.menuBarIconBackupV2 { store.config.menuBarIconBackupV2 = backup }
+        let canHide = toHide.isEmpty || store.save()
+        if !canHide { log("menubar: config not saved, no icons hidden") }
+        for icon in icons {
             if hidden.contains(icon.id) {
-                if backup[icon.id] == nil { backup[icon.id] = current(icon) ?? "nil" }
-                if !isHiddenValue(icon, current(icon)) { hide(icon); restart_.insert(icon.process) }
+                if canHide, toHide.contains(where: { $0.id == icon.id }),
+                   write(icon, icon.perHost ? String(icon.hiddenValue as! Int) : "0") {
+                    restart_.insert(icon.process)
+                }
             } else if let original = backup[icon.id] {
-                write(icon, original == "nil" ? nil : original)
+                guard write(icon, original == "nil" ? nil : original) else { continue }
                 backup[icon.id] = nil
                 restart_.insert(icon.process)
             }
@@ -178,17 +195,22 @@ enum MenuBarIcons {
 
     /// Restore backed-up overrides and keep the user's selection for the next start.
     static func restoreForTrayStop(_ store: ConfigStore) {
-        guard !store.config.menuBarIconBackupV2.isEmpty else { return }
+        var backup = store.config.menuBarIconBackupV2
+        guard !backup.isEmpty else { return }
         var processes = Set<String>()
         for icon in all {
-            guard let saved = store.config.menuBarIconBackupV2[icon.id] else { continue }
+            guard let saved = backup[icon.id] else { continue }
             let original = saved == "nil" ? nil : saved
             let value = current(icon)
-            guard value != original, isHiddenValue(icon, value) else { continue }
-            write(icon, original)
-            processes.insert(icon.process)
+            if value != original, isHiddenValue(icon, value) {
+                guard write(icon, original) else { continue }
+                processes.insert(icon.process)
+            } else if value == original {
+                guard synchronize(icon) else { continue }
+            }
+            backup[icon.id] = nil
         }
-        store.config.menuBarIconBackupV2 = [:]
+        if backup != store.config.menuBarIconBackupV2 { store.config.menuBarIconBackupV2 = backup }
         if !processes.isEmpty { restart(processes) }
     }
 }
