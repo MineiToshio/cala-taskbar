@@ -194,6 +194,14 @@ func runChecks() throws {
     try expect("Colima default", DockerRuntime.detect(context: "colima", path: "") == .colima("default"))
     try expect("OrbStack by name", DockerRuntime.detect(context: "orbstack", path: "") == .orbstack)
     try expect("OrbStack by path", DockerRuntime.detect(context: "other", path: home + "/.orbstack/run/docker.sock") == .orbstack)
+    let orb = home + "/.orbstack/run/docker.sock"
+    try expect("OrbStack socket takes precedence over Colima context", DockerRuntime.detect(context: "colima-dev", path: orb) == .orbstack)
+    try expect("resolved OrbStack socket takes precedence over Desktop alias",
+               DockerRuntime.detect(context: "desktop-linux", path: desktop, resolvedPath: orb) == .orbstack)
+    try expect("Colima socket takes precedence over OrbStack context", DockerRuntime.detect(context: "orbstack", path: colima) == .colima("food"))
+    try expect("resolved Podman socket takes precedence over a Desktop alias",
+               DockerRuntime.detect(context: "desktop-linux", path: desktop,
+                                    resolvedPath: "/tmp/podman/work-api.sock") == .podman("work"))
     try expect("Rancher Desktop by path", DockerRuntime.detect(context: "other", path: home + "/.rd/docker.sock") == .rancher)
     try expect("Rancher Desktop by name", DockerRuntime.detect(context: "rancher-desktop", path: "") == .rancher)
     try expect("Podman by explicit context name", DockerRuntime.detect(context: "podman-machine-default", path: "") ==

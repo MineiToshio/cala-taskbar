@@ -122,16 +122,24 @@ enum DockerRuntime: Equatable {
     static func detect(context: String, path: String, resolvedPath: String? = nil) -> Self {
         let resolved = resolvedPath ?? path
         let name = context.lowercased()
-        let parts = resolved.split(separator: "/")
-        if name == "desktop-linux" || [path, resolved].contains(where: { $0.hasSuffix("/.docker/run/docker.sock") }) { return .desktop }
-        if let i = parts.firstIndex(of: ".colima"), i + 2 < parts.count, parts.last == "docker.sock" {
-            return .colima(String(parts[i + 1]))
+        for socket in [resolved, path] {
+            if socket.hasSuffix("/.docker/run/docker.sock") { return .desktop }
+            let parts = socket.split(separator: "/")
+            if let i = parts.firstIndex(of: ".colima"), i + 2 < parts.count, parts.last == "docker.sock" {
+                return .colima(String(parts[i + 1]))
+            }
+            if socket.hasSuffix("/.orbstack/run/docker.sock") { return .orbstack }
+            if socket.hasSuffix("/.rd/docker.sock") { return .rancher }
+            if podmanSocketName(socket) != nil { break }
         }
-        if name.hasPrefix("colima-"), context.count > 7 { return .colima(String(context.dropFirst(7))) }
-        if name.hasPrefix("colima") { return .colima("default") }
-        if name == "orbstack" || [path, resolved].contains(where: { $0.hasSuffix("/.orbstack/run/docker.sock") }) { return .orbstack }
-        if name == "rancher-desktop" || [path, resolved].contains(where: { $0.hasSuffix("/.rd/docker.sock") }) { return .rancher }
         let socketNames = Set([path, resolved].compactMap(podmanSocketName))
+        if socketNames.isEmpty {
+            if name == "desktop-linux" { return .desktop }
+            if name.hasPrefix("colima-"), context.count > 7 { return .colima(String(context.dropFirst(7))) }
+            if name.hasPrefix("colima") { return .colima("default") }
+            if name == "orbstack" { return .orbstack }
+            if name == "rancher-desktop" { return .rancher }
+        }
         let genericContexts = ["podman-machine", "podman-rootful", "podman-rootless"]
         let contextName = name.hasPrefix("podman-") && !genericContexts.contains(name) && validMachineName(context) ? context : nil
         if name.hasPrefix("podman") || [path, resolved].contains(where: { $0.lowercased().contains("podman") }) {
