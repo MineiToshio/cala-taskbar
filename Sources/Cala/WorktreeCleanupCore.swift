@@ -3284,6 +3284,14 @@ enum WorktreeCleanupCore {
         return result
     }
 
+    /// External ignore rules can change without changing any project file.
+    static func isIgnored(wt: String, path: String) -> Bool {
+        guard let rel = relative(path, to: wt) else { return false }
+        let input = Data((rel + "/\0").utf8)
+        let result = WorktreeGit.readData(["check-ignore", "-z", "--stdin"], cwd: wt, input: input)
+        return result.status == 0 && result.err.isEmpty && result.out == input
+    }
+
     /// Classifies folders for verified deletion, only in the main checkout.
     static func regenerableDirs(wt: String, only target: String? = nil, pinInventory: Bool = true, isCancelled: () -> Bool,
                                 entryOwner: (String, uid_t) -> uid_t = { _, uid in uid }) -> [WorktreeRegenerableDir] {

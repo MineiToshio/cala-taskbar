@@ -208,7 +208,8 @@ struct ProjectSpaceSource: CleanupSource {
             var didUnlink = false
             let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete, validate: {
                 guard let permission = offered.projectPermission else { return false }
-                return WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission
+                return WorktreeCleanupCore.isIgnored(wt: root, path: path)
+                    && WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission
                     && WorktreeDirectoryID.read(path) == offered.identity
             }, recordDeletedBytes: { freedBytes += $0 }, didUnlink: { didUnlink = true })
             if didUnlink { deleted.append(path) }

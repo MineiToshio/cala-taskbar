@@ -556,6 +556,25 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory + "-original/payload"))
     }
 
+    func testRechecksExternalIgnoreRuleBeforeDeletion() throws {
+        for changed in [false, true] {
+            let name = changed ? "changed" : "unchanged"
+            let checkout = try project(name, folder: false)
+            try fixture.write(Data(".next/\n".utf8), at: "excludes")
+            try git(["config", "core.excludesFile", fixture.home + "/excludes"], in: checkout.repoRoot)
+            try fixture.write(Data([1]), at: name + "/.next/work")
+            let ctx = fixture.context(projects: [checkout])
+            let engine = CleanupEngine(sources: [ProjectSpaceSource()])
+            var rows: [CleanupRow] = []
+            engine.discoverAll(ctx) { rows = $0 }
+            let row = try XCTUnwrap(rows.first)
+            if changed { try fixture.write(Data(), at: "excludes") }
+            let result = try XCTUnwrap(engine.perform([row], ctx).first)
+            XCTAssertEqual(result.done, !changed, result.problems.joined())
+            XCTAssertEqual(wtExists(checkout.repoRoot + "/.next/work"), changed)
+        }
+    }
+
     func testRechecksCleanLockAfterCheckingUse() throws {
         let checkout = try project("checkout")
         var armed = false
