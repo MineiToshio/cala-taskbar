@@ -309,7 +309,7 @@ enum MailAttachmentFiles {
                 scalars.append(scalar == "/" || scalar == "\\" || scalar == ":" ? "_" : scalar)
             }
         }
-        var cleaned = String(scalars.drop { $0 == "." || $0.properties.isWhitespace })
+        var cleaned = MailMIME.streamSafe(String(scalars.drop { $0 == "." || $0.properties.isWhitespace }))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "_" }) { cleaned = tx("Attachment", "Adjunto") }
         // Measured as the file system stores it (decomposed: "é" is two code points, three bytes).
@@ -327,6 +327,7 @@ enum MailAttachmentFiles {
             kept.append(character)
             used += size
         }
+        if kept.isEmpty { kept = tx("Attachment", "Adjunto") }   // its first character alone is over the limit
         return keepExtension ? kept + "." + ext : kept
     }
 

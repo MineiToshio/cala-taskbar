@@ -134,6 +134,34 @@ func checkRepetitiveMail() {
                && MailAttachmentFiles.sanitize(".\u{301}a.pdf") == "\u{301}a.pdf")
 }
 
+/// Runs of combining marks, whole and in the pieces the parser joins (tags, entities, encoded words, separators it drops).
+func checkMarkRuns() {
+    let marks = String(repeating: "\u{316}\u{301}", count: 14)
+    func many(_ unit: String) -> String { repeated(unit, bytes: 512 * 1024) }
+    func html(_ source: String) -> Data { part("text/html; charset=utf-8", wire(source)) }
+    for (label, source) in [("text", "<p>" + many(marks)), ("text across tags", many(marks + "<b>")), ("entities", many("&#790;&#769;")),
+                            ("a tag name", "<p\(many(marks))>"), ("an attribute", "<p title='\(many(marks))'>"),
+                            ("a style with spaces", "<p style='\(many(marks + " "))'>")] {
+        expectCheap("512 KB of combining marks in \(label) is read in linear time", under: 4) {
+            MailMIME.content(html("<p>hi</p>" + source)).text.hasPrefix("hi")
+        }
+    }
+    expectCheap("512 KB of combining marks in a cid: address is read in linear time", under: 4) {
+        MailMIME.content(relatedMail("hi<img src='cid:\(many("%CC%96%CC%81"))'>", image: "abc")).text == "hi"
+    }
+    expectCheap("512 KB of combining marks in a header is read in linear time", under: 4) {
+        let fields = MailMIME.headers(wire("Subject: \(many("=?utf-8?B?zJbMgcyWzIE=?= "))\r\nFrom: A <a\(many(marks + "(x)"))@a.example>\r\n"))
+        return !MailMIME.decodeHeader(fields["subject"] ?? "").isEmpty && MailMIME.from(fields["from"] ?? "").name == "A"
+    }
+    expectCheap("512 KB of combining marks in an attachment name is read in linear time", under: 4) {
+        MailAttachmentFiles.sanitize("a" + many(marks + "\u{200B}") + ".pdf") == tx("Attachment", "Adjunto") + ".pdf"
+    }
+    let accents = "a" + String(repeating: "\u{301}", count: 30)
+    expect("Text with up to 30 marks in a row is unchanged, a longer run gets an invisible joiner",
+           MailMIME.streamSafe(accents).unicodeScalars.elementsEqual(accents.unicodeScalars)
+               && MailMIME.streamSafe(accents + "\u{316}b").unicodeScalars.elementsEqual((accents + "\u{34F}\u{316}b").unicodeScalars))
+}
+
 // MARK: Slightly malformed text
 
 private func encoding(_ charset: CFStringEncodings) -> String.Encoding {
@@ -288,6 +316,7 @@ func checkPlainTextLinks() {
 func runMailParserChecks() async {
     checkSenderAddress()
     checkRepetitiveMail()
+    checkMarkRuns()
     checkMalformedText()
     checkPlainTextLinks()
     await checkStructureLimits()

@@ -189,6 +189,28 @@ enum MailMIME {
     private static let crlf = Data([13, 10])
     private static let lf = Data([10])
 
+    /// Searching or comparing text sorts each run of combining marks, in quadratic time. No writing system uses more than
+    /// a few in a row, so longer runs get the invisible joiner of Unicode's Stream-Safe Text Format (UAX #15) every 30.
+    /// Applied wherever text is decoded and wherever removing something from it can join two runs.
+    static func streamSafe(_ text: String) -> String {
+        var run = 0
+        func isOverLimit(_ scalar: UnicodeScalar) -> Bool {
+            run = scalar.value >= 0x300 && scalar.properties.canonicalCombiningClass != .notReordered ? run + 1 : 0
+            return run > 30
+        }
+        guard text.unicodeScalars.contains(where: isOverLimit) else { return text }
+        run = 0
+        var result = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if isOverLimit(scalar) {
+                result.append("\u{34F}")
+                run = 1
+            }
+            result.append(scalar)
+        }
+        return String(result)
+    }
+
     static func decodeHeader(_ header: String) -> String {
         let source = header.replacingOccurrences(of: #"\r?\n[ \t]+"#, with: " ", options: .regularExpression)
         let text = source as NSString
@@ -222,7 +244,7 @@ enum MailMIME {
             previousWasEncoded = bytes != nil
             end = NSMaxRange(word.range)
         }
-        return result + String(decoding: carried, as: UTF8.self) + text.substring(from: end)
+        return streamSafe(result + String(decoding: carried, as: UTF8.self) + text.substring(from: end))
     }
 
     /// Where a UTF-8 character that the end of `bytes` cuts short starts; nil when they end on a whole character.
@@ -242,8 +264,8 @@ enum MailMIME {
         let value = header.trimmingCharacters(in: .whitespacesAndNewlines)
         let open: String.Index, address: String
         switch senderAddress(value) {
-        case let .bracketed(start, text): (open, address) = (start, text)
-        case let .bare(text): return (text, text)
+        case let .bracketed(start, text): (open, address) = (start, streamSafe(text))
+        case let .bare(text): return (streamSafe(text), streamSafe(text))
         case .unreadable:
             guard let start = value.lastIndex(of: "<"), let close = value[start...].firstIndex(of: ">") else {
                 return (value, value)
@@ -454,7 +476,7 @@ enum MailMIME {
     }
 
     private static func contentID(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
+        streamSafe(value).trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
             .lowercased()
     }
@@ -468,8 +490,8 @@ enum MailMIME {
         for match in parameterPattern.matches(in: value, range: NSRange(location: 0, length: text.length)) {
             guard text.substring(with: match.range(at: 1)).lowercased() == name else { continue }
             if match.range(at: 2).location != NSNotFound {
-                return text.substring(with: match.range(at: 2))
-                    .replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)
+                return streamSafe(text.substring(with: match.range(at: 2))
+                    .replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression))
             }
             return text.substring(with: match.range(at: 3))
         }
@@ -586,6 +608,10 @@ enum MailMIME {
     }
 
     static func decodeCharset(_ bytes: Data, charset: String?, partial: Bool = false) -> String {
+        streamSafe(decoded(bytes, charset: charset, partial: partial))
+    }
+
+    private static func decoded(_ bytes: Data, charset: String?, partial: Bool) -> String {
         let charset = charset?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch charset {
         // As browsers do: mail labelled Latin-1 with bytes 0x80 to 0x9F is Windows-1252 (curly quotes, dashes, the euro).
@@ -950,7 +976,7 @@ enum MailMIME {
     }
 
     private static func normalizedURL(_ value: String) -> String {
-        String(value.unicodeScalars.filter { $0.value > 0x20 && $0.value != 0x7f }).lowercased()
+        streamSafe(String(value.unicodeScalars.filter { $0.value > 0x20 && $0.value != 0x7f })).lowercased()
     }
 
     private static func allowedURL(_ value: String, image: Bool) -> Bool {
@@ -981,7 +1007,7 @@ enum MailMIME {
     ]
 
     private static func decodeEntities(_ html: String) -> String {
-        guard html.contains("&") else { return html }
+        guard html.unicodeScalars.contains("&") else { return streamSafe(html) }
         let text = html as NSString
         var result = ""
         var end = 0
@@ -1004,7 +1030,7 @@ enum MailMIME {
             result += text.substring(with: NSRange(location: end, length: match.range.location - end)) + replacement
             end = NSMaxRange(match.range)
         }
-        return result + text.substring(from: end)
+        return streamSafe(result + text.substring(from: end))
     }
 }
 
