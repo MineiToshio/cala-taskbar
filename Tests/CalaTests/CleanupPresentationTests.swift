@@ -219,6 +219,74 @@ final class CleanupPresentationTests: XCTestCase {
         }
     }
 
+    func testRecentConversationsDetailKeepsTheLast24Hours() throws {
+        for (language, text) in [("en", "May include conversations from the last 7 days. The last 24 hours are always kept."),
+                                 ("es", "Puede incluir conversaciones de los últimos 7 días. Las últimas 24 horas siempre se conservan.")] {
+            inLanguage(language) {
+                for filter in AgentConversationFilter.allCases {
+                    let row = CleanupRow(id: "agentHistory:claude:" + filter.rawValue, source: .agentHistory, title: "Claude Code",
+                                         detail: "", safety: .review, recognized: true, autoMarkable: false,
+                                         conversationFilter: filter, estimate: .init(bytes: 100, kind: .exact),
+                                         operation: .removeItems(["/fixture/history"]))
+                    let recent = row.cleanupFacts.filter { $0.label == tx("Includes recent", "Incluye recientes") }.map(\.detail)
+                    XCTAssertEqual(recent, filter.isSafe ? [] : [text])
+                }
+            }
+        }
+    }
+
+    func testSameNamedProcessesAreCountedOnceAndListedInDetails() throws {
+        try inSpanish {
+            func process(_ pid: pid_t, _ name: String, _ executable: String = "/fixture/bin/tool") -> WorktreeProcessUsage.Owner {
+                .init(pid: pid, name: name, identity: .init(uid: geteuid(), seconds: 1, microseconds: 0, executable: executable))
+            }
+            let long = String(repeating: "n", count: 40)
+            var modules = dependency("sample", "node_modules", bytes: 100), build = dependency("sample", ".next", bytes: 100)
+            modules.processUsers = [process(8002, "node"), process(8001, "node"), process(8003, "vite")]
+            build.processUsers = [process(8001, "node"), process(8004, long), process(8005, long)]
+            var busy = try worktree("sample", "editing", bytes: 100, shared: false)
+            busy.processUsers = [process(8001, "node"), process(8006, "node")]
+            busy.processOwner = process(8006, "node")
+            let confirmation = CleanupConfirmation(offers: [modules, build], worktrees: [busy], total: .init(freed: 300))
+            XCTAssertEqual(confirmation.processQuitNotice,
+                           "Cala cerrará: \(String(repeating: "n", count: 29))… (2), node (3), vite (se puede perder lo no guardado).")
+
+            func uses(_ facts: [CleanupStatus]) -> [String?] { facts.filter { $0.kind == .process }.map(\.detail) }
+            func closing(_ name: String) -> String { "\(name) está usando esta carpeta. Cala lo cerrará al confirmar." }
+            XCTAssertEqual(uses(modules.cleanupFacts), ["node (pid 8001)", "node (pid 8002)", "vite (pid 8003)"].map(closing))
+            XCTAssertEqual(uses(busy.cleanupFacts()), ["node (pid 8006)", "node (pid 8001)"].map(closing))
+            XCTAssertEqual(Array(modules.cleanupFacts.dropFirst(3)).map(\.label), ["Se regenera"])
+
+            // Nothing is closed when one of them is protected.
+            modules.processUsers.insert(process(8007, "helper", "/System/helper"))
+            XCTAssertEqual(uses(modules.cleanupFacts),
+                           ["En uso por helper. Cala no puede cerrar el proceso de forma segura, así que se conservará este elemento."])
+            XCTAssertNil(CleanupConfirmation(offers: [modules], worktrees: [], total: .init(freed: 100)).processQuitNotice)
+        }
+    }
+
+    func testConfirmationListsEveryTagOfImagesWithSeveral() {
+        func images(_ commands: [(tags: [String], id: String?)]) -> CleanupConfirmation {
+            let row = CleanupRow(id: "docker:images", source: .docker, title: "Images", detail: "", safety: .review,
+                                 recognized: true, autoMarkable: false, estimate: .init(bytes: 100, kind: .upTo),
+                                 operation: .commands(commands.map {
+                                     .init(executable: "/fake/docker", arguments: ["image", "rm", "--no-prune"] + $0.tags, timeout: 1, imageID: $0.id)
+                                 }))
+            return CleanupConfirmation(offers: [row], worktrees: [], total: .init(freed: 100))
+        }
+        inSpanish {
+            let single = images([(["sha256:a"], nil)])
+            XCTAssertNil(single.imageTagsNotice)
+            XCTAssertTrue(single.imageTags.isEmpty)
+            let one = images([(["sha256:a"], nil), (["app:1.2", "app:latest"], "sha256:b")])
+            XCTAssertEqual(one.imageTagsNotice, "1 imagen de Docker tiene varias etiquetas. Se borrarán todas:")
+            XCTAssertEqual(one.imageTags, ["app:1.2, app:latest"])
+            let two = images([(["app:1", "app:2"], "sha256:b"), (["db:1", "db:2", "db:3"], "sha256:c")])
+            XCTAssertEqual(two.imageTagsNotice, "2 imágenes de Docker tienen varias etiquetas. Se borrarán todas:")
+            XCTAssertEqual(two.imageTags, ["app:1, app:2", "db:1, db:2, db:3"])
+        }
+    }
+
     func testConfirmationNoticeCountsOnlyMarkedSharedRows() throws {
         try inSpanish {
             let scratch = try CleanupShardFixture()
@@ -401,9 +469,11 @@ final class CleanupPresentationTests: XCTestCase {
         [root] + root.children.flatMap(descendants)
     }
 
-    private func inSpanish(_ body: () throws -> Void) rethrows {
+    private func inSpanish(_ body: () throws -> Void) rethrows { try inLanguage("es", body) }
+
+    private func inLanguage(_ language: String, _ body: () throws -> Void) rethrows {
         let previous = appLanguageOverride
-        appLanguageOverride = "es"
+        appLanguageOverride = language
         defer { appLanguageOverride = previous }
         try body()
     }

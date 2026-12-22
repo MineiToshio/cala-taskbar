@@ -62,6 +62,13 @@ struct CleanupStatus: Equatable {
               } ?? tx("An app is using this folder right now.", "Una app está usando esta carpeta ahora mismo."),
               kind: .process)
     }
+
+    /// The first process labels the row. The others follow only when Cala will quit them all.
+    static func observedUses(_ owner: WorktreeProcessUsage.Owner?, protected: Bool,
+                             quitting users: Set<WorktreeProcessUsage.Owner>) -> [Self] {
+        let others = protected ? [] : users.filter { $0.pid != owner?.pid }.sorted { $0.pid < $1.pid }
+        return [observedUse(owner, protected: protected)] + others.map { observedUse($0, protected: false) }
+    }
 }
 
 extension WorktreeProcessUsage.Owner {
@@ -89,7 +96,7 @@ extension WorktreeRow {
         if isInUse {
             let protected = processUsers.filter { !$0.canTerminate }.min { $0.pid < $1.pid }
             let owner = protected ?? processOwner
-            facts.append(.observedUse(owner, protected: protected != nil || owner?.canTerminate == false))
+            facts += CleanupStatus.observedUses(owner, protected: protected != nil || owner?.canTerminate == false, quitting: processUsers)
         }
         facts += cleanupVerificationFacts
 
@@ -298,7 +305,9 @@ extension CleanupRow {
         let uncertainUse = processUsers.contains(where: \.isUncertain)
         if !uncertainUse, let owner = activeUser {
             let protected = processUsers.filter { !$0.canTerminate }.min { $0.pid < $1.pid }
-            facts.append(.observedUse(protected ?? owner, protected: protected != nil))
+            // Conversation rows never close processes.
+            facts += CleanupStatus.observedUses(protected ?? owner, protected: protected != nil,
+                                                quitting: conversationItems == nil ? processUsers : [])
         }
         if usageInspectionFailed || uncertainUse {
             facts.append(.unverified(tx("File use could not be checked.", "No se pudo comprobar el uso de los archivos."),
@@ -343,8 +352,8 @@ extension CleanupRow {
             }
             if conversationFilter?.isSafe == false {
                 facts.append(.init(.caution, "clock.badge.exclamationmark", tx("Includes recent", "Incluye recientes"),
-                                   tx("Includes closed conversations from the last 24 hours.",
-                                      "Incluye conversaciones cerradas de las últimas 24 horas."), kind: .loss))
+                                   tx("May include conversations from the last 7 days. The last 24 hours are always kept.",
+                                      "Puede incluir conversaciones de los últimos 7 días. Las últimas 24 horas siempre se conservan."), kind: .loss))
             }
             if !isCodexHistory {
                 facts.append(.init(.neutral, "circle", tx("Closed", "Cerradas"),

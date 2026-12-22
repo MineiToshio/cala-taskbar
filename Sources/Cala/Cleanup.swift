@@ -988,8 +988,10 @@ struct CleanupConfirmation: Identifiable {
     let count: Int
     let itemsWithLosses: Int
     let approvedBrowserIDs: Set<String>
-    private let quitNames: [String]
+    private let quitNames: [(name: String, processes: Int)]
     let sharedNotice: String?
+    /// The tags of each Docker image that has several, one image per line.
+    let imageTags: [String]
 
     init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = [],
          accountName: (uid_t) -> String? = CleanupSharedAccess.accountName) {
@@ -1011,12 +1013,17 @@ struct CleanupConfirmation: Identifiable {
                 : tx("In shared folders (\(count)): if \(names) are using them, they will stop working for those accounts.",
                      "En carpetas compartidas (\(count)): si \(names) los están usando, dejarán de funcionarles.")
         }
+        imageTags = offers.flatMap { row -> [String] in
+            guard case let .commands(commands) = row.operation else { return [] }
+            return commands.filter { $0.imageID != nil }.map { $0.arguments.dropFirst(3).joined(separator: ", ") }
+        }
         let openBrowsers = offers.map { ($0.title, $0.openBrowserIDs(apps)) }.filter { !$0.1.isEmpty }
         approvedBrowserIDs = Set(openBrowsers.flatMap { $0.1 })
         // Conversation rows never close processes; their open conversations are kept instead.
         let users = worktrees.map(\.processUsers) + offers.filter { $0.conversationItems == nil }.map(\.processUsers)
-        let processNames = users.filter { $0.allSatisfy(\.canTerminate) }.flatMap { $0.map(\.cleanupName) }
-        quitNames = Set(openBrowsers.map { $0.0 } + processNames).sorted()
+        let processes = Dictionary(grouping: users.filter { $0.allSatisfy(\.canTerminate) }.joined(), by: \.cleanupName)
+            .mapValues { Set($0.map(\.pid)).count }
+        quitNames = Set(openBrowsers.map { $0.0 } + processes.keys).sorted().map { ($0, processes[$0] ?? 1) }
     }
 
     var title: String {
@@ -1038,11 +1045,21 @@ struct CleanupConfirmation: Identifiable {
                  "\(itemsWithLosses) tienen archivos sin copia que se perderán.")
     }
 
+    var imageTagsNotice: String? {
+        guard !imageTags.isEmpty else { return nil }
+        return imageTags.count == 1
+            ? tx("1 Docker image has several tags. All of them will be deleted:",
+                 "1 imagen de Docker tiene varias etiquetas. Se borrarán todas:")
+            : tx("\(imageTags.count) Docker images have several tags. All of them will be deleted:",
+                 "\(imageTags.count) imágenes de Docker tienen varias etiquetas. Se borrarán todas:")
+    }
+
     var processQuitNotice: String? {
         guard !quitNames.isEmpty else { return nil }
-        var names = quitNames.prefix(3).map { name in
+        var names = quitNames.prefix(3).map { name, processes in
             let singleLine = name.components(separatedBy: .controlCharacters).joined(separator: " ")
-            return singleLine.count > 30 ? String(singleLine.prefix(29)) + "…" : singleLine
+            let short = singleLine.count > 30 ? String(singleLine.prefix(29)) + "…" : singleLine
+            return processes > 1 ? "\(short) (\(processes))" : short
         }.joined(separator: ", ")
         let remaining = quitNames.count - 3
         if remaining > 0 { names += tx(" and \(remaining) more", " y \(remaining) más") }
@@ -4140,7 +4157,8 @@ struct CleanupView: View {
     }
 
     private var recovery: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let details = CleanupBackups.details(model.backups)
+        return VStack(alignment: .leading, spacing: 10) {
             Text(tx("Recover a worktree", "Recuperar un worktree")).font(.title2.weight(.semibold))
             if model.refreshingRecovery {
                 hint(CleanupWindowText.calculating)
@@ -4155,7 +4173,7 @@ struct CleanupView: View {
                         }
                         ForEach(model.backups) { backup in
                             HStack {
-                                recoveryRow(backup.name, action: tx("Recover saved work", "Recuperar trabajo guardado")) { model.restore(backup) }
+                                recoveryRow(backup.name, detail: details[backup.id], action: tx("Recover saved work", "Recuperar trabajo guardado")) { model.restore(backup) }
                                 if backup.kind == .work, backup.bundle != nil {
                                     Button(tx("Discard copy…", "Descartar copia…")) { pendingDiscard = backup }
                                         .disabled(model.working)
@@ -4174,7 +4192,8 @@ struct CleanupView: View {
         .padding(20)
         .frame(width: 550)
         .alert(item: $pendingDiscard) { backup in
-            Alert(title: Text(tx("Discard the private backup of \(backup.name)?", "¿Descartar la copia privada de \(backup.name)?")),
+            let name = backup.name + (details[backup.id].map { " (\($0))" } ?? "")
+            return Alert(title: Text(tx("Discard the private backup of \(name)?", "¿Descartar la copia privada de \(name)?")),
                   message: Text(tx("This permanently removes the private backup, including its drafts. If Git loses its copy, you won’t be able to recover it.",
                                    "Se eliminará de forma permanente la copia privada, incluidos sus borradores. Si Git pierde su copia, no podrás recuperarla.")),
                   primaryButton: .destructive(Text(tx("Discard copy", "Descartar copia"))) { model.discardBackup(backup) },
@@ -4182,11 +4201,14 @@ struct CleanupView: View {
         }
     }
 
-    private func recoveryRow(_ name: String, action: String, run: @escaping () -> Void) -> some View {
+    private func recoveryRow(_ name: String, detail: String? = nil, action: String, run: @escaping () -> Void) -> some View {
         HStack {
-            Text(name)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                if let detail { hint(detail) }
+            }
             Spacer()
-            Button(action, action: run).disabled(model.working)
+            Button(action, action: run).fixedSize().disabled(model.working)
         }
     }
 
@@ -4225,6 +4247,15 @@ struct CleanupConfirmationView: View {
                 if let notice = confirmation.lossNotice { Text(notice) }
                 if let notice = confirmation.processQuitNotice { Text(notice) }
                 if let notice = confirmation.sharedNotice { Text(notice) }
+                if let notice = confirmation.imageTagsNotice {
+                    Text(notice)
+                    // As tall as the list, up to a height that cuts a line, so it is clear that there is more.
+                    ScrollView { imageTags }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .scrollIndicatorsFlash(onAppear: true)
+                        .frame(maxHeight: 142)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             HStack(spacing: 8) {
                 Spacer()
@@ -4238,5 +4269,14 @@ struct CleanupConfirmationView: View {
         .font(.callout)
         .padding(20)
         .frame(width: 430)
+    }
+
+    private var imageTags: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(confirmation.imageTags.enumerated()), id: \.offset) { _, tags in
+                Text(tags).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

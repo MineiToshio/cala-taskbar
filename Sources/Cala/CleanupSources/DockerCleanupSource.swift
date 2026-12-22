@@ -48,16 +48,28 @@ struct DockerCleanupSource: CleanupSource {
         let allowed = Set(approved)
         let eligible = commands.filter { allowed.contains($0) }
         guard !eligible.isEmpty, let identity = row.identities[socket] else { return result }
+        func sameDaemon() -> Bool { localListener(socket, home: ctx.home) && CleanupFS.Identity.read(socket) == identity }
+        let query = Self.query(docker, session, command.extraEnvironment)
+        // Each image with several tags runs alone. Docker refuses some of the others, and that must not hold these back.
+        let batches = Self.batches(eligible.filter { $0.imageID == nil }) + eligible.filter { $0.imageID != nil }.map { [$0] }
         var removed = 0
         var problem: String?
-        for batch in Self.batches(eligible) {
-            guard localListener(socket, home: ctx.home),
-                  CleanupFS.Identity.read(socket) == identity else {
-                if removed == 0 {
+        for batch in batches where problem == nil || batch[0].imageID != nil {
+            if batch[0].imageID != nil, sameDaemon() {
+                // Docker drops one of several tags even when a container uses the image, so check it all again first.
+                guard let containers = Self.containers(query),
+                      let unused = Self.unusedImages(containers: containers.all, query: query) else {
+                    problem = problem ?? result.problems.first
+                    break
+                }
+                guard unused.contains(where: { $0.id == batch[0].imageID && $0.removal == batch[0].arguments }) else { continue }
+            }
+            guard sameDaemon() else {
+                if removed == 0, problem == nil {
                     result.deletionWasBlocked = true
                     return result
                 }
-                problem = result.problems.first
+                problem = problem ?? result.problems.first
                 break
             }
             var action = batch[0]
@@ -67,7 +79,8 @@ struct DockerCleanupSource: CleanupSource {
             let output = session.run(action)
             guard session.succeeded(output) else {
                 problem = session.problem(output, tool: "Docker")
-                break
+                if output.timedOut || batch[0].imageID != nil { break }
+                continue
             }
             removed += batch.count
         }
@@ -104,7 +117,7 @@ struct DockerCleanupSource: CleanupSource {
         let ids = Set(output.stdout.split(separator: "\n").map(String.init))
         let pattern = images ? "^sha256:[0-9a-f]{64}$" : "^[0-9a-f]{64}$"
         guard ids.allSatisfy({ $0.range(of: pattern, options: .regularExpression) != nil }) else { return nil }
-        return Set(approved.compactMap { $0.arguments.last }).subtracting(ids).count
+        return Set(approved.compactMap { $0.imageID ?? $0.arguments.last }).subtracting(ids).count
     }
 
     private static var unbounded: String {
@@ -175,18 +188,13 @@ struct DockerCleanupSource: CleanupSource {
 
         let usageByType = Self.parseDF(usage.stdout)
         guard !usageByType.isEmpty else { return [] }
-        func query(_ arguments: [String]) -> [String]? {
-            let output = local.run(.init(executable: docker, arguments: arguments, timeout: 20,
-                                         extraEnvironment: endpoint, stdoutLimit: 4 * 1024 * 1024))
-            guard local.succeeded(output), output.stderr.isEmpty,
-                  output.stdout.isEmpty || output.stdout.last == "\n" else { return nil }
-            return output.stdout.split(separator: "\n").map(String.init)
-        }
+        let query = Self.query(docker, local, endpoint)
         let containers = Self.containers(query)
         let images = containers.flatMap { Self.unusedImages(containers: $0.all, query: query) } ?? []
         let volumes = Self.unusedVolumes(query)
         guard CleanupFS.Identity.read(socket) == identity else { return [] }
-        func offer(_ key: String, _ type: String, _ title: String, _ actions: [[String]], warning: String? = nil) -> CleanupRow? {
+        func offer(_ key: String, _ type: String, _ title: String, _ actions: [[String]], imageIDs: [String?] = [],
+                   warning: String? = nil) -> CleanupRow? {
             guard let bytes = usageByType[type], bytes > 0, !actions.isEmpty else { return nil }
             let blocked = key == "volumes" || key == "buildCache"
             return CleanupRow(id: "docker:" + key, source: id, title: engine + " · " + title,
@@ -194,8 +202,10 @@ struct DockerCleanupSource: CleanupSource {
                                          "Docker estima este espacio dentro de su disco virtual."),
                               warning: blocked ? Self.unbounded : warning, safety: blocked ? .showOnly : .review,
                               recognized: true, autoMarkable: false, blockedReason: blocked ? Self.unbounded : nil, estimate: .init(bytes: bytes, kind: .upTo),
-                              operation: blocked ? .none : .commands(actions.map { .init(executable: docker, arguments: $0, timeout: 120,
-                                                                      extraEnvironment: endpoint) }),
+                              operation: blocked ? .none : .commands(actions.enumerated().map { index, arguments in
+                                  .init(executable: docker, arguments: arguments, timeout: 120, extraEnvironment: endpoint,
+                                        imageID: imageIDs.isEmpty ? nil : imageIDs[index])
+                              }),
                               identities: [socket: identity], dockerVolumeCreation: key == "volumes" ? volumes : [:])
         }
         return [
@@ -203,7 +213,8 @@ struct DockerCleanupSource: CleanupSource {
                   (containers?.stopped ?? []).map { ["rm", $0] },
                   warning: tx("Permanently deletes stopped containers and their local changes.",
                               "Se borran para siempre los contenedores detenidos y sus cambios locales.")),
-            offer("images", "Images", tx("Unused images", "Imágenes sin uso"), images.map { ["image", "rm", "--no-prune", $0] },
+            offer("images", "Images", tx("Unused images", "Imágenes sin uso"), images.map(\.removal),
+                  imageIDs: images.map { $0.tags.isEmpty ? nil : $0.id },
                   warning: tx("Permanently deletes unused images. You may need to rebuild local images.",
                               "Se borran para siempre las imágenes sin uso. Puede que tengas que volver a crear las imágenes locales.")),
             offer("buildCache", "Build Cache", tx("Build cache", "Caché de compilación"), [["builder", "prune", "-a", "-f"]]),
@@ -215,6 +226,25 @@ struct DockerCleanupSource: CleanupSource {
     }
 
     private typealias Query = ([String]) -> [String]?
+
+    private static func query(_ docker: String, _ session: CleanupDeveloperToolSession, _ endpoint: [String: String]) -> Query {
+        { arguments in
+            let output = session.run(.init(executable: docker, arguments: arguments, timeout: 20,
+                                           extraEnvironment: endpoint, stdoutLimit: 4 * 1024 * 1024))
+            guard session.succeeded(output), output.stderr.isEmpty,
+                  output.stdout.isEmpty || output.stdout.last == "\n" else { return nil }
+            return output.stdout.split(separator: "\n").map(String.init)
+        }
+    }
+
+    private struct UnusedImage {
+        let id: String
+        /// Every tag of an image that has several, sorted. Empty for the rest.
+        let tags: [String]
+
+        /// Docker refuses to delete an image with several tags by its ID, so those go by their tags. Never forced.
+        var removal: [String] { ["image", "rm", "--no-prune"] + (tags.isEmpty ? [id] : tags) }
+    }
 
     private static func batches<T>(_ items: [T]) -> [[T]] {
         stride(from: 0, to: items.count, by: 128).map { Array(items[$0..<min(items.count, $0 + 128)]) }
@@ -232,7 +262,7 @@ struct DockerCleanupSource: CleanupSource {
         return (all.sorted(), stopped.sorted())
     }
 
-    private static func unusedImages(containers: [String], query: Query) -> [String]? {
+    private static func unusedImages(containers: [String], query: Query) -> [UnusedImage]? {
         func valid(_ id: String) -> Bool { id.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil }
         guard let ids = query(["image", "ls", "--quiet", "--no-trunc"]), ids.allSatisfy(valid) else { return nil }
         var unused = Set(ids)
@@ -242,7 +272,24 @@ struct DockerCleanupSource: CleanupSource {
                   used.count == batch.count, used.allSatisfy(valid) else { return nil }
             unused.subtract(used)
         }
-        return unused.sorted()
+        // Docker lists an image once per tag.
+        let listed = Dictionary(ids.map { ($0, 1) }, uniquingKeysWith: +)
+        var tags: [String: Set<String>] = [:]
+        if unused.contains(where: { listed[$0, default: 0] > 1 }) {
+            for line in query(["image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"]) ?? [] {
+                let fields = line.components(separatedBy: " ")
+                if fields.count == 2 { tags[fields[0], default: []].insert(fields[1]) }
+            }
+        }
+        // Never a name Docker could read as an option or as an image ID.
+        let tag = "^(?!sha256:)[a-zA-Z0-9][a-zA-Z0-9._:/-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+        return unused.sorted().map { id in
+            let names = tags[id] ?? []
+            // Unless every reference is a readable tag, the ID stays and Docker decides.
+            guard names.count > 1, names.count == listed[id],
+                  names.allSatisfy({ $0.range(of: tag, options: .regularExpression) != nil }) else { return .init(id: id, tags: []) }
+            return .init(id: id, tags: names.sorted())
+        }
     }
 
     private static func unusedVolumes(_ query: Query) -> [String: String] {

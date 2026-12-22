@@ -32,6 +32,9 @@ struct ToolCommand: Equatable, Hashable {
     var timeout: TimeInterval
     var extraEnvironment: [String: String] = [:]
     var stdoutLimit = 256 * 1024
+    /// The Docker image that `arguments` names by its tags. Approving a command approves this image too:
+    /// the same tags on another image are a different command.
+    var imageID: String? = nil
 }
 
 /// Describes the requested action so it can be revalidated before execution.
