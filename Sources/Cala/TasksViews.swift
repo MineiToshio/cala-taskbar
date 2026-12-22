@@ -93,7 +93,7 @@ struct TasksPane: View {
         }
         .onAppear { service.panelOpened() }
         .onChange(of: service.currentListID) { _, _ in showCompleted = false; editing = nil; expandedID = nil }
-        .onDisappear { service.panelClosed(); editing = nil; expandedID = nil }
+        .onDisappear { service.panelClosed(); showCompleted = false; editing = nil; expandedID = nil }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
             NotificationCenter.default.post(name: .flyoutRefit, object: nil)
         }
@@ -615,6 +615,8 @@ private struct TaskMonthCalendar: View {
     private var monthTitle: String {
         let f = DateFormatter()
         f.locale = Locale(identifier: tx("en", "es"))
+        f.calendar = TaskDay.localCalendar()
+        f.timeZone = f.calendar.timeZone
         f.setLocalizedDateFormatFromTemplate("MMMMy")
         let text = f.string(from: month)
         return text.prefix(1).uppercased() + text.dropFirst()
@@ -644,6 +646,8 @@ private struct TaskMonthCalendar: View {
         guard let date = day.date(in: TaskDay.localCalendar()) else { return String(day.day) }
         let f = DateFormatter()
         f.locale = Locale(identifier: tx("en", "es"))
+        f.calendar = TaskDay.localCalendar()
+        f.timeZone = f.calendar.timeZone
         f.dateStyle = .full
         return f.string(from: date)
     }
@@ -723,6 +727,7 @@ private struct TaskComposer: View {
     @ObservedObject private var service = TasksService.shared
     @State private var draft = TaskComposerDraft()
     @State private var showNotes = false
+    @State private var appeared = false
     @FocusState private var focus: TaskField?
 
     private var parent: String? { location.itemID }
@@ -761,8 +766,14 @@ private struct TaskComposer: View {
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
         .onExitCommand(perform: cancel)
         .onChange(of: service.composerDrafts[location]?.count) { _, _ in restore() }
-        .onDisappear { service.keepComposerDraft(draft, at: location, first: true) }
+        .onDisappear {
+            appeared = false
+            service.keepComposerDraft(draft, at: location, first: true)
+            draft = TaskComposerDraft()
+            showNotes = false
+        }
         .onAppear {
+            appeared = true
             restore()
             focus = .title
             // Opened from a task being edited, that task's field still holds focus for a moment; take it after.
@@ -782,7 +793,7 @@ private struct TaskComposer: View {
     }
 
     private func restore() {
-        if let next = service.takeComposerDraft(at: location, ifEmpty: draft) {
+        if appeared, let next = service.takeComposerDraft(at: location, ifEmpty: draft) {
             draft = next
             showNotes = !next.notes.isEmpty
         }
@@ -857,7 +868,7 @@ private struct TaskRow: View {
         .onChange(of: editing) { old, new in
             if old == task.id && new != task.id { commit() }
         }
-        .onDisappear { if isOpen { commit() } }
+        .onDisappear { commit() }
         .accessibilityElement(children: .contain)
         .widgetContextMenu(enabled: !isOpen && !task.isCompleted && !local, contextMenu)
     }
@@ -1114,16 +1125,17 @@ struct TasksSettingsPane: View {
             }
         case .connected, .needsSignIn:
             SettingRow(title: service.email ?? "",
-                       caption: service.phase == .needsSignIn
-                           ? (service.connectError ?? tx("Google ended Cala’s access. Sign in again to keep syncing.",
-                                                         "Google cerró el acceso de Cala. Vuelve a iniciar sesión para seguir sincronizando."))
-                           : lastSyncCaption) {
+                       caption: service.connectError ?? (service.phase == .needsSignIn
+                           ? tx("Google ended Cala’s access. Sign in again to keep syncing.",
+                                                         "Google cerró el acceso de Cala. Vuelve a iniciar sesión para seguir sincronizando.")
+                           : lastSyncCaption)) {
                 HStack(spacing: 8) {
                     if service.phase == .needsSignIn {
                         Button(tx("Sign In Again…", "Volver a iniciar sesión…")) { service.connect() }
                     }
                     Button(tx("Disconnect", "Desconectar"), role: .destructive) { service.disconnect() }
                 }
+                .disabled(service.disconnecting)
             }
         }
     }

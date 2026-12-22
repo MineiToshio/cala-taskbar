@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 var checks = 0
 func expect(_ label: String, _ condition: @autoclosure () throws -> Bool) rethrows {
@@ -263,6 +264,9 @@ let both = TasksLogic.changedFields(base: TaskText(title: "Old", notes: "Details
 let combined = json(TasksAPI.editText(list: "L", task: "T", changes: both))
 expect("a combined edit sends both fields in one patch", combined["title"] as? String == "New" && combined["notes"] is NSNull)
 expect("unchanged edit sends neither field", TasksLogic.changedFields(base: originalText, draft: originalText).isEmpty)
+let multiline = TaskText(title: "A\nB", notes: "")
+expect("notes edit leaves an unchanged multiline title alone",
+       TasksLogic.changedFields(base: multiline, draft: TaskText(title: multiline.title, notes: "New notes")).title == nil)
 
 let failedEdit = TaskEditDraft(base: originalText, text: TaskText(title: " New ", notes: ""))
 expect("recovering a failed edit keeps the typed text and current untouched fields",
@@ -303,5 +307,78 @@ let transport = TasksTransport.configuration()
 expect("Tasks uses neither a URL cache nor cookie storage",
        transport.urlCache == nil && transport.httpCookieStorage == nil
        && transport.requestCachePolicy == .reloadIgnoringLocalCacheData)
+
+final class RecordingTasksCache: URLCache, @unchecked Sendable {
+    var removed: [URL] = []
+
+    override func removeCachedResponse(for request: URLRequest) {
+        if let url = request.url { removed.append(url) }
+    }
+}
+
+func checkLegacyCache() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let path = directory.appendingPathComponent("Cache.db")
+    let cache = RecordingTasksCache(memoryCapacity: 0, diskCapacity: 0, directory: directory)
+    expect("an absent legacy cache needs no migration", TasksTransport.removeLegacyResponses(database: path, cache: cache))
+    var db: OpaquePointer?
+    expect("open fixture database", sqlite3_open(path.path, &db) == SQLITE_OK)
+    let sql = """
+        CREATE TABLE cfurl_cache_response(request_key TEXT);
+        INSERT INTO cfurl_cache_response VALUES
+          ('https://tasks.googleapis.com/tasks/v1/lists/L/tasks?pageToken=P'),
+          ('https://oauth2.googleapis.com/token'),
+          ('https://tasks.googleapis.com.example.org/other'),
+          ('https://www.googleapis.com/other'),
+          ('https://example.org/?next=https://tasks.googleapis.com/tasks');
+        """
+    expect("write fixture requests", sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+    expect("close fixture database", sqlite3_close(db) == SQLITE_OK)
+    expect("remove only cached requests to Tasks hosts", TasksTransport.removeLegacyResponses(database: path, cache: cache)
+           && cache.removed.map(\.absoluteString) == ["https://tasks.googleapis.com/tasks/v1/lists/L/tasks?pageToken=P",
+                                                       "https://oauth2.googleapis.com/token"])
+}
+
+try checkLegacyCache()
+
+expect("revocation accepts success or an already invalid token",
+       TasksTransport.revocationSucceeded(status: 200, body: Data())
+       && TasksTransport.revocationSucceeded(status: 400, body: Data(#"{"error":"invalid_token"}"#.utf8)))
+expect("revocation rejects other failures",
+       !TasksTransport.revocationSucceeded(status: 503, body: Data())
+       && !TasksTransport.revocationSucceeded(status: 400, body: Data(#"{"error":"invalid_request"}"#.utf8)))
+
+enum CredentialFixtureError: Error { case refused }
+func disconnectCalls(token: String?, unreadable: Bool = false, offline: Bool = false, undeletable: Bool = false)
+    async -> (calls: [String], success: Bool) {
+    var calls: [String] = []
+    do {
+        try await TasksTransport.removeCredentials(token: token, read: {
+            calls.append("read")
+            if unreadable { throw CredentialFixtureError.refused }
+            return "saved"
+        }, revoke: {
+            calls.append("revoke \($0)")
+            if offline { throw CredentialFixtureError.refused }
+        }, delete: {
+            calls.append("delete")
+            if undeletable { throw CredentialFixtureError.refused }
+        })
+        return (calls, true)
+    } catch { return (calls, false) }
+}
+
+let warmDisconnect = await disconnectCalls(token: "loaded")
+expect("warm disconnect revokes before deleting", warmDisconnect.success && warmDisconnect.calls == ["revoke loaded", "delete"])
+let coldDisconnect = await disconnectCalls(token: nil)
+expect("cold disconnect reads the saved token first", coldDisconnect.success && coldDisconnect.calls == ["read", "revoke saved", "delete"])
+let failedRead = await disconnectCalls(token: nil, unreadable: true)
+expect("failed read keeps the account", !failedRead.success && failedRead.calls == ["read"])
+let failedRevoke = await disconnectCalls(token: nil, offline: true)
+expect("failed revocation leaves the token for retry", !failedRevoke.success && failedRevoke.calls == ["read", "revoke saved"])
+let failedDelete = await disconnectCalls(token: nil, undeletable: true)
+expect("failed removal can be retried", !failedDelete.success && failedDelete.calls == ["read", "revoke saved", "delete"])
 
 print("PASS tasks: \(checks) checks")

@@ -10,6 +10,19 @@ enum TasksTransport {
         return configuration
     }
 
+    static func removeCredentials(token: String?, read: () async throws -> String?,
+                                  revoke: (String) async throws -> Void, delete: () async throws -> Void) async throws {
+        let saved: String?
+        if let token { saved = token } else { saved = try await read() }
+        if let saved { try await revoke(saved) }
+        try await delete()
+    }
+
+    static func revocationSucceeded(status: Int, body: Data) -> Bool {
+        if status == 200 { return true }
+        return status == 400 && (try? JSONDecoder().decode(GoogleTokenResponse.self, from: body))?.error == "invalid_token"
+    }
+
     static func removeLegacyResponses(database: URL, cache: URLCache) -> Bool {
         guard let urls = cachedTasksURLs(database: database) else { return false }
         for url in urls { cache.removeCachedResponse(for: URLRequest(url: url)) }
@@ -18,14 +31,13 @@ enum TasksTransport {
 
     // URLCache removes responses by request. Read the old request URLs without changing its database.
     private static func cachedTasksURLs(database: URL) -> [URL]? {
+        do { _ = try FileManager.default.attributesOfItem(atPath: database.path) } catch let error as CocoaError {
+            return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile ? [] : nil
+        } catch { return nil }
         var db: OpaquePointer?
         let status = sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil)
         defer { sqlite3_close(db) }
-        guard status == SQLITE_OK else {
-            // In an installation that never had a shared cache, there is nothing to migrate.
-            if status == SQLITE_CANTOPEN, (try? database.checkResourceIsReachable()) == false { return [] }
-            return nil
-        }
+        guard status == SQLITE_OK else { return nil }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT request_key FROM cfurl_cache_response", -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }

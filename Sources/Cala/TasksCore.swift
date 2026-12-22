@@ -170,7 +170,7 @@ struct TaskListRevision {
 
 enum TasksLogic {
     static func changedFields(base: TaskText, draft: TaskText) -> TaskTextChanges {
-        let title = cleanTitle(draft.title)
+        let title = draft.title == base.title ? nil : cleanTitle(draft.title)
         let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         return TaskTextChanges(title: title == base.title ? nil : title, notes: notes == base.notes ? nil : notes)
     }
@@ -194,8 +194,9 @@ enum TasksLogic {
     }
 
     static func mergeRead(_ read: [GTask], with previous: [GTask], complete: Bool) -> [GTask] {
-        let received = Set(read.map(\.id))
-        return previous.filter { !received.contains($0.id) && (!complete || $0.id.hasPrefix("local-")) } + read
+        var received: Set<String> = []
+        let rows = read.filter { received.insert($0.id).inserted }
+        return previous.filter { !received.contains($0.id) && (!complete || $0.id.hasPrefix("local-")) } + rows
     }
 
     static func acknowledgeInsert(_ created: GTask, temporaryID: String, in tasks: [GTask]) -> [GTask] {

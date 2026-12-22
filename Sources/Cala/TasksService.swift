@@ -36,6 +36,7 @@ final class TasksService: ObservableObject {
     /// The last background sync failed (offline, Google error). Cleared by the next good sync.
     @Published private(set) var syncProblem: TasksError?
     @Published private(set) var connectError: String?
+    @Published private(set) var disconnecting = false
 
     @Published private(set) var composerDrafts: [TaskDraftLocation: [TaskComposerDraft]] = [:]
     private var editDrafts: [TaskDraftLocation: [TaskEditDraft]] = [:]
@@ -162,7 +163,7 @@ final class TasksService: ObservableObject {
     // MARK: Sign-in
 
     func connect() {
-        guard let client = Self.client, phase != .connecting else { return }
+        guard let client = Self.client, phase != .connecting, !disconnecting else { return }
         let previous = phase
         phase = .connecting
         connectError = nil
@@ -184,14 +185,21 @@ final class TasksService: ObservableObject {
                 guard let newRefresh = tokens.refresh_token, let access = tokens.access_token else { throw TasksError.signInFailed }
                 guard tokens.grantsTasks else { throw TasksError.missingScope }
                 guard let address = tokens.id_token.flatMap(GoogleOAuth.email(fromIDToken:)) else { throw TasksError.signInFailed }
-                if let old = email, old.lowercased() != address.lowercased() {
-                    try? await Self.keychainSet(nil, account: old)
-                    shownListIDs = []; selectedListID = nil; lists = []; pending = [:]
-                }
                 try await Self.keychainSet(newRefresh, account: address)
+                if let old = email, old.lowercased() != address.lowercased() {
+                    do {
+                        try await Self.removeCredentials(account: old, token: refreshToken)
+                    } catch {
+                        try? await Self.keychainSet(nil, account: address)
+                        throw error
+                    }
+                    email = address
+                    shownListIDs = []; selectedListID = nil; lists = []; pending = [:]
+                    notice = nil; syncProblem = nil; lastSync = nil
+                }
                 generation += 1
                 edits = [:]
-                tokenTask = nil
+                tokenTask?.cancel(); tokenTask = nil
                 cancelReads()
                 clearCompleted()
                 listRevisions = [:]
@@ -221,29 +229,49 @@ final class TasksService: ObservableObject {
     }
 
     func disconnect() {
-        let account = email, token = refreshToken
-        generation += 1
-        edits = [:]
+        guard let account = email, phase != .connecting, !disconnecting else { return }
+        let token = refreshToken
+        disconnecting = true
+        connectError = nil
         cancelReads()
         clearCompleted()
-        listRevisions = [:]
-        subtaskInserts = [:]
-        tokenTask?.cancel(); tokenTask = nil
-        email = nil; refreshToken = nil; accessToken = nil
-        lists = []; shownListIDs = []; selectedListID = nil; pending = [:]; completed = [:]
-        notice = nil; syncProblem = nil; lastSync = nil
-        phase = Self.client == nil ? .unavailable : .disconnected
-        saveState()
-        Task.detached {
-            if let account { try? await Self.keychainSet(nil, account: account) }
-            if let token {
-                var request = URLRequest(url: GoogleOAuth.revokeEndpoint)
-                request.httpMethod = "POST"
-                request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-                request.httpBody = GoogleOAuth.revokeBody(token: token)
-                _ = try? await Self.session.data(for: request)
+        tokenTask?.cancel()
+        let refreshingToken = tokenTask
+        Task {
+            _ = await refreshingToken?.result
+            defer { disconnecting = false }
+            do {
+                try await Self.removeCredentials(account: account, token: token)
+            } catch {
+                accessToken = nil
+                connectError = (error as? TasksError ?? .offline).message
+                return
             }
+            generation += 1
+            edits = [:]; listRevisions = [:]; subtaskInserts = [:]; tokenTask = nil
+            email = nil; refreshToken = nil; accessToken = nil
+            lists = []; shownListIDs = []; selectedListID = nil; pending = [:]
+            notice = nil; syncProblem = nil; lastSync = nil
+            phase = Self.client == nil ? .unavailable : .disconnected
+            saveState()
         }
+    }
+
+    private static func removeCredentials(account: String, token: String?) async throws {
+        try await TasksTransport.removeCredentials(token: token, read: { try await keychainGet(account: account) },
+                                                   revoke: revoke, delete: { try await keychainSet(nil, account: account) })
+    }
+
+    private static func revoke(_ token: String) async throws {
+        var request = URLRequest(url: GoogleOAuth.revokeEndpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = GoogleOAuth.revokeBody(token: token)
+        request.timeoutInterval = 20
+        let data: Data, response: URLResponse
+        do { (data, response) = try await session.data(for: request) } catch { throw TasksError.offline }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard TasksTransport.revocationSucceeded(status: status, body: data) else { throw TasksError.server(status) }
     }
 
     // MARK: Lists
@@ -275,7 +303,7 @@ final class TasksService: ObservableObject {
     }
 
     func createList(_ title: String) async -> Bool {
-        guard phase == .connected, let title = TasksLogic.cleanTitle(title) else { return false }
+        guard phase == .connected, !disconnecting, let title = TasksLogic.cleanTitle(title) else { return false }
         let gen = generation
         do {
             let list: GTaskList = try await call(TasksAPI.createList(title: title))
@@ -301,8 +329,8 @@ final class TasksService: ObservableObject {
     }
 
     func refresh(force: Bool, listsOnly: Bool = false) {
-        guard (running || listsOnly), email != nil, phase == .connected else { return }
-        if !force, let lastSync, Date().timeIntervalSince(lastSync) < Self.panelRefreshAfter { return }
+        guard (running || listsOnly), email != nil, phase == .connected, !disconnecting else { return }
+        if !listsOnly, !force, let lastSync, Date().timeIntervalSince(lastSync) < Self.panelRefreshAfter { return }
         guard refreshTask == nil else { return }
         let gen = generation
         let id = UUID()
@@ -355,7 +383,7 @@ final class TasksService: ObservableObject {
 
     @discardableResult
     private func pendingRead(_ listID: String) -> Task<Bool, Never>? {
-        guard running, phase == .connected, shownListIDs.contains(listID) else { return nil }
+        guard running, phase == .connected, !disconnecting, shownListIDs.contains(listID) else { return nil }
         let revision = listRevisions[listID] ?? TaskListRevision()
         if revision.writes > 0 {
             listRevisions[listID]?.reloadNeeded = true
@@ -412,7 +440,7 @@ final class TasksService: ObservableObject {
     }
 
     func loadCompleted(_ listID: String) {
-        guard running, phase == .connected, completedReads[listID] == nil else { return }
+        guard running, phase == .connected, !disconnecting, completedReads[listID] == nil else { return }
         let gen = generation
         completedReads[listID] = Task {
             defer { if !Task.isCancelled, gen == generation { completedReads[listID] = nil } }
@@ -477,7 +505,7 @@ final class TasksService: ObservableObject {
     }
 
     func add(_ draft: TaskComposerDraft, at location: TaskDraftLocation) -> Bool {
-        guard let title = TasksLogic.cleanTitle(draft.title), phase == .connected,
+        guard let title = TasksLogic.cleanTitle(draft.title), phase == .connected, !disconnecting,
               email?.lowercased() == location.account else { return false }
         let listID = location.listID, parent = location.itemID, due = draft.day
         let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -563,7 +591,7 @@ final class TasksService: ObservableObject {
     func editText(_ task: GTask, draft text: TaskEditDraft, at location: TaskDraftLocation) {
         let changes = TasksLogic.changedFields(base: text.base, draft: text.text)
         guard !changes.isEmpty else { return }
-        guard phase == .connected, email?.lowercased() == location.account else {
+        guard phase == .connected, !disconnecting, email?.lowercased() == location.account else {
             keepEditDraft(text, at: location, first: true)
             return
         }
@@ -643,8 +671,8 @@ final class TasksService: ObservableObject {
         replace(task.id, in: listID, with: next)
         let gen = generation
         let id = UUID()
+        beginWrite(listID, reload: edits[listID]?[task.id] != nil)
         edits[listID, default: [:]][task.id] = id
-        beginWrite(listID)
         Task {
             defer { endWrite(listID, generation: gen) }
             defer { if edits[listID]?[task.id] == id { edits[listID]?[task.id] = nil } }
@@ -707,10 +735,11 @@ final class TasksService: ObservableObject {
 
     private func authorized(_ request: URLRequest, retried: Bool = false) async throws -> Data {
         try Task.checkCancellation()
+        guard !disconnecting else { throw CancellationError() }
         let gen = generation
         let token = try await validAccessToken(forceRefresh: retried)
         try Task.checkCancellation()
-        guard gen == generation else { throw CancellationError() }
+        guard gen == generation, !disconnecting else { throw CancellationError() }
         var request = request
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 20
@@ -756,6 +785,7 @@ final class TasksService: ObservableObject {
         let task = Task { () throws -> String in
             if refreshToken == nil {
                 let saved = try await Self.keychainGet(account: account)
+                try Task.checkCancellation()
                 guard gen == generation else { throw TasksError.needsSignIn }
                 refreshToken = saved
             }
@@ -768,6 +798,7 @@ final class TasksService: ObservableObject {
             let data: Data, response: URLResponse
             do { (data, response) = try await Self.session.data(for: request) } catch { throw TasksError.offline }
             // Disconnected or another account meanwhile: keep nothing from this one.
+            try Task.checkCancellation()
             guard gen == generation else { throw TasksError.needsSignIn }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let tokens = try? JSONDecoder().decode(GoogleTokenResponse.self, from: data)

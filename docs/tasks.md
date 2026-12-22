@@ -35,7 +35,7 @@ Tasks API: 50,000 queries per day per project, for all users together, with no b
 4. The code goes to `oauth2.googleapis.com/token` with the verifier. The response must carry a refresh token, an access token, an ID token with an email, and **the Tasks scope**. Google's consent screen lets people untick the Tasks box. Without it the sign-in is refused with "tick the Google Tasks box".
 5. The refresh token is saved through the Mail Keychain helper (`cala-keychain`, service "Cala Mail", account `google-tasks:<email>`), so updates do not prompt (see [architecture.md](architecture.md#code-signing-and-permissions)). The email, the shown list ids and the selected list go to `tasks-google.json` in the support folder. The access token stays in memory.
 
-Access tokens refresh one minute before they expire. A 401 refreshes once and retries. `invalid_grant` (revoked, expired, password change) moves the account to **needs sign-in**. The account stays listed, and the tray shows "!". Disconnect deletes the Keychain item and revokes the token at `oauth2.googleapis.com/revoke`.
+Access tokens refresh one minute before they expire. A 401 refreshes once and retries. `invalid_grant` (revoked, expired, password change) moves the account to **needs sign-in**. The account stays listed, and the tray shows "!". Disconnect revokes the token at `oauth2.googleapis.com/revoke` and then clears the Keychain item. Cala keeps the account listed if either step fails.
 
 ## Sync and edits
 
