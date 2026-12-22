@@ -359,7 +359,7 @@ The check executables live outside the SwiftPM app target: each `scripts/check-*
 | `scripts/check-startup.sh` | Startup plist parsing, path protections, folder scans, executable signatures, grouping, live matching and measurements, and bilingual summaries (`Startup`) |
 | `scripts/check-edge-intent.sh` | Edge reveal, push and hide-delay rules and the bar-hide policy (`EdgeIntent`) |
 | `scripts/check-dock.sh` | The `no-bouncing` backup and restore rules, Dock visibility, relaunch handling and the attention cue; `DockRules.swift` must import only Foundation (`DockRules`) |
-| `scripts/check-menu-bar.sh` | Notch-aware menu-bar regions across displays (`MenuBar`; `MenuBarGeometry.swift` imports only CoreGraphics) |
+| `scripts/check-menu-bar.sh` | Notch-aware menu-bar regions across displays (`MenuBar`; `MenuBarGeometry.swift` imports only CoreGraphics), and which menu-bar mode is given back (`MenuBarControl`, with in-memory preferences) |
 | `scripts/check-app-menus.sh` | Read-only parsers for the recent projects of other apps: Zed's SQLite workspaces (newest first, several folders, remote and empty rows left out, WAL handling) and the rest of `AppMenuSources` (`AppMenus`) |
 | `scripts/check-modules.sh` | Foundation-only module plan, migration, ordering, permissions and welcome choices (`Modules`) |
 | `scripts/check-settings.sh` | 78 serialized keys (55 Settings, 7 elsewhere in the UI, 16 internal), plus tray moves including first slots and empty groups, and which tray services run for a placement (`TrayServicePlan`, Foundation only) (`SettingsTray`) |

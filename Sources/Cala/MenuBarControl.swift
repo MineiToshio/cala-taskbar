@@ -50,8 +50,17 @@ enum MenuBarControl {
     /// True when the menu bar is set to hide itself everywhere.
     static var isHidden: Bool { option() == hiddenOption && hideFlag() == true && fullscreenFlag() != true }
 
+    /// The saved backup still applies while each preference holds either Cala's value or the saved one (an incomplete
+    /// write leaves a mix). Anything else is a newer choice of the user's.
+    private static func backupApplies(_ config: Config) -> Bool {
+        guard config.menuBarBackupSaved else { return false }
+        let hide = hideFlag(), full = fullscreenFlag()
+        return (option() == hiddenOption || option() == config.menuBarBackupOption) &&
+            ((hide == true && full != true) || (hide == config.menuBarBackupHide && full == config.menuBarBackupFullscreen))
+    }
+
     static func hide(_ store: ConfigStore) {
-        if !store.config.menuBarBackupSaved {
+        if !backupApplies(store.config) {
             var config = store.config
             config.menuBarBackupOption = option()
             config.menuBarBackupHide = hideFlag()
