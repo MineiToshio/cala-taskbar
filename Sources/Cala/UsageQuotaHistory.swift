@@ -511,7 +511,7 @@ final class UsageQuotaHistory {
             guard !cancelled() else { return }
             self.load()
             guard !self.preserveUnreadableManifest else { return }
-            self.mergeImport(observations, for: key, now: now, cancelled: cancelled)
+            self.mergeImport(observations, for: key, complete: complete, now: now, cancelled: cancelled)
             guard !cancelled() else { return }
             if complete { self.pendingImports[key] = PendingImport(cancelled: cancelled, updated: updated) }
             self.scheduleFlush()
@@ -554,10 +554,7 @@ final class UsageQuotaHistory {
                 for record in (shards[week]?.gaps ?? []) + (newer?.gaps ?? []) {
                     let gap = record.gap
                     if record.imported && !importIsDurable(gap.series) {
-                        gaps.append(QuotaGap(series: gap.series, cycle: gap.cycle, start: gap.start, end: gap.end,
-                                             deltaHundredths: gap.deltaHundredths, source: gap.source,
-                                             attribution: .provisional, localized: gap.localized,
-                                             canLocalizeToHour: gap.canLocalizeToHour))
+                        gaps.append(provisionalGap(gap))
                     } else { gaps.append(gap) }
                 }
             }
@@ -680,7 +677,7 @@ final class UsageQuotaHistory {
         }
     }
 
-    private func mergeImport(_ observations: [QuotaObservation], for key: QuotaImportKey, now: Date,
+    private func mergeImport(_ observations: [QuotaObservation], for key: QuotaImportKey, complete: Bool, now: Date,
                              cancelled: () -> Bool) {
         let earliest = now.addingTimeInterval(-Self.retention)
         var partition: [Int: QuotaShard] = [:]
@@ -689,6 +686,7 @@ final class UsageQuotaHistory {
                 && $0.source == .rollout && $0.date >= earliest && validSeries($0.series)
                 && self.valid($0, for: $0.series, now: now)
         }
+        var firstBucket: [QuotaSeries: Date] = [:]
         for (series, values) in Dictionary(grouping: valid, by: \.series) {
             var cursor = QuotaCursor()
             let cutoff = tracks[series]?.cutoff ?? .distantFuture
@@ -699,8 +697,14 @@ final class UsageQuotaHistory {
             }) {
                 if cancelled() { return }
                 guard reading.date != previousDate else { continue }
+                if previousDate == nil { firstBucket[series] = QuotaObservation.bucketStart(reading.date, series: series) }
                 previousDate = reading.date
-                let change = cursor.ingest(reading, across: [])
+                var change = cursor.ingest(reading, across: [])
+                // A later pass can still find a conflicting identity in the same file.
+                if !complete {
+                    for i in change.cells.indices { change.cells[i].flags.insert(.provisional) }
+                    if let gap = change.gap { change.gap = provisionalGap(gap) }
+                }
                 apply(change, imported: true, to: &partition, earliest: earliest, before: cutoff)
                 if reading.date >= cutoff { break }
             }
@@ -709,8 +713,15 @@ final class UsageQuotaHistory {
         for week in Set(shards.keys).union(partition.keys) {
             var shard = shards[week] ?? QuotaShard()
             let before = shard.count
-            shard.rows = shard.rows.filter { !$0.value.imported || !matches($0.key.series, key) }
-            shard.gaps.removeAll { $0.imported && matches($0.gap.series, key) }
+            // A rescan may cover a shorter archive. Keep verified history strictly before its first bucket.
+            shard.rows = shard.rows.filter { row, value in
+                !value.imported || !matches(row.series, key)
+                    || (!value.bucket.flags.contains(.provisional) && row.start < (firstBucket[row.series] ?? .distantFuture))
+            }
+            shard.gaps.removeAll {
+                $0.imported && matches($0.gap.series, key)
+                    && ($0.gap.attribution != .verifiedArchive || $0.gap.end >= (firstBucket[$0.gap.series] ?? .distantFuture))
+            }
             if let imported = partition[week] {
                 shard.rows.merge(imported.rows) { live, _ in live }
                 shard.gaps.append(contentsOf: imported.gaps)
@@ -726,6 +737,12 @@ final class UsageQuotaHistory {
 
     private func matches(_ series: QuotaSeries, _ key: QuotaImportKey) -> Bool {
         series.provider == .codex && series.profile == key.profile && series.timeZoneID == key.timeZoneID
+    }
+
+    private func provisionalGap(_ gap: QuotaGap) -> QuotaGap {
+        QuotaGap(series: gap.series, cycle: gap.cycle, start: gap.start, end: gap.end,
+                 deltaHundredths: gap.deltaHundredths, source: gap.source,
+                 attribution: .provisional, localized: gap.localized, canLocalizeToHour: gap.canLocalizeToHour)
     }
 
     private func importIsDurable(_ series: QuotaSeries) -> Bool {
@@ -1349,12 +1366,15 @@ private extension UsageQuotaHistory {
             }
         }
         if saved.fileScopedImports != true || saved.importRevision != Self.importRevision {
-            // Prior imports cannot prove file-level identity, or predate the current importer. Rebuild them.
+            // Revision 3 already verified labeled rollouts. Only its provisional attribution needs rebuilding.
+            let keepVerified = saved.fileScopedImports == true && saved.importRevision == 3
             for week in Array(shards.keys) {
                 guard var shard = shards[week] else { continue }
                 let oldCount = shard.count
-                shard.rows = shard.rows.filter { !$0.value.imported }
-                shard.gaps.removeAll { $0.imported }
+                shard.rows = shard.rows.filter {
+                    !$0.value.imported || (keepVerified && importIsDurable($0.key.series) && !$0.value.bucket.flags.contains(.provisional))
+                }
+                shard.gaps.removeAll { $0.imported && (!keepVerified || !importIsDurable($0.gap.series) || $0.gap.attribution != .verifiedArchive) }
                 if shard.count != oldCount {
                     totalCount += shard.count - oldCount
                     shards[week] = shard

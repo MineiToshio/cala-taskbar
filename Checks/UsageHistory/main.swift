@@ -746,6 +746,45 @@ do {
 }
 
 do {
+    let partial = store("partial-conflict")
+    partial.replaceImport([observation(t, 10, source: .rollout, attribution: .verifiedArchive),
+                           observation(date(20), 15, source: .rollout, attribution: .verifiedArchive)],
+                          for: key, complete: false, now: now)
+    check(partial.flush() && gaps(partial).count == 1, "first-pass history is available")
+    partial.replaceImport([], for: key, complete: true, now: now)
+    check(partial.flush() && buckets(partial).isEmpty && gaps(partial).isEmpty,
+          "the final scan can withdraw all tentative readings from a conflicting file")
+}
+
+do {
+    let name = "revision-three"
+    let history = store(name)
+    let verified = [observation(t, 10, source: .rollout, attribution: .verifiedArchive),
+                    observation(date(20), 15, source: .rollout, attribution: .verifiedArchive)]
+    let provisional = observation(date(-90), 3, source: .rollout, attribution: .provisional)
+    history.replaceImport(verified + [provisional], for: key, complete: true, now: now)
+    history.ingest([observation(date(65), 20), observation(date(75), 22)], now: now)
+    check(history.flush() && history.importComplete(key), "seed the previous import")
+    let manifest = root.appendingPathComponent(name + "/manifest.json")
+    var header = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as! [String: Any]
+    header["importRevision"] = 3
+    try JSONSerialization.data(withJSONObject: header).write(to: manifest)
+    let upgrading = store(name)
+    check(!upgrading.importComplete(key) && buckets(upgrading).map(\.start) == [t, date(60)],
+          "the new import rechecks provisional rows and keeps verified and live history")
+    upgrading.replaceImport([], for: key, complete: false, now: now)
+    check(upgrading.flush(), "persist an interrupted rescan")
+    let resumed = store(name)
+    check(!resumed.importComplete(key) && buckets(resumed).map(\.deltaHundredths) == [500, 200]
+          && gaps(resumed).count == 1, "an incomplete archive cannot erase the verified prefix")
+    resumed.replaceImport(verified, for: key, complete: true, now: now)
+    check(resumed.flush(), "rebuild the previous import")
+    let migrated = store(name)
+    check(migrated.importComplete(key) && buckets(migrated).map(\.deltaHundredths) == [500, 200]
+          && gaps(migrated).count == 1, "replaying the archive duplicates neither debits nor gaps")
+}
+
+do {
     let history = store("seam")
     let live = [observation(date(65), 20), observation(date(75), 22)]
     let archive = [observation(t, 10, source: .rollout, attribution: .verifiedArchive),
