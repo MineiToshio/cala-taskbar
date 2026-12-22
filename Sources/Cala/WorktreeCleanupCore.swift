@@ -2298,14 +2298,25 @@ enum WorktreeCleanupCore {
         guard sawHeadLog || isUnborn(head), pinnedInventory(admin) == inventory else { throw registrationFailure }
         // Do not infer reachability from reflog subjects. Keep both sides of resets
         // and every local ref target that shared branches, remotes and tags do not reach.
-        let ids = candidates.sorted()
+        var ids = candidates.sorted()
         if !ids.isEmpty {
             let types = WorktreeGit.readText(["--no-replace-objects", "cat-file", "--batch-check=%(objecttype)"],
-                                        cwd: repo, input: Data((ids.joined(separator: "\n") + "\n").utf8))
-            guard types.status == 0, types.err.isEmpty, types.out == String(repeating: "commit\n", count: ids.count)
-            else {
-                throw WorktreeCleanupError(message: tx("Kept the worktree. A commit in the Git records or FETCH_HEAD is missing or unreadable.",
-                    "Se conservó el worktree. Falta un commit del registro de Git o de FETCH_HEAD, o no se pudo leer."))
+                                             cwd: repo, input: Data((ids.joined(separator: "\n") + "\n").utf8))
+            let kinds = types.out.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+            let unreadable = WorktreeCleanupError(message: tx("Kept the worktree. A commit in the Git records or FETCH_HEAD is missing or unreadable.",
+                "Se conservó el worktree. Falta un commit del registro de Git o de FETCH_HEAD, o no se pudo leer."))
+            guard types.status == 0, types.err.isEmpty, types.out.last == "\n", kinds.count == ids.count,
+                  kinds.allSatisfy({ $0 == "commit" || $0 == "tag" }) else { throw unreadable }
+            if kinds.contains("tag") {
+                // FETCH_HEAD and MERGE_HEAD can name an annotated tag already kept by a shared tag ref.
+                let tags = WorktreeGit.readText(["for-each-ref", "--format=%(objectname)", "refs/tags"], cwd: repo)
+                guard tags.status == 0, tags.err.isEmpty else { throw unreadable }
+                let named = Set(tags.out.split(separator: "\n").map(String.init))
+                ids = try zip(ids, kinds).compactMap { id, kind in
+                    if kind == "commit" { return id }
+                    guard named.contains(id) else { throw unreadable }
+                    return nil
+                }
             }
         }
         for i in stride(from: 0, to: ids.count, by: 256) {

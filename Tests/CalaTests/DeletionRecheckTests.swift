@@ -718,6 +718,19 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertFalse(item.preselectedForCleanup(now: .distantFuture))
     }
 
+    func testFetchedTagsRequireARefForTheAnnotatedObject() throws {
+        for kind in ["annotated", "removed", "lightweight"] {
+            let (sb, wt) = try fixture()
+            try sb.git(kind == "lightweight" ? ["tag", "v1"] : ["tag", "-a", "v1", "-m", "release"])
+            try sb.git(["fetch", "-q", sb.repo, "refs/tags/v1"], in: wt)
+            XCTAssertEqual(try sb.git(["cat-file", "-t", "FETCH_HEAD"], in: wt), kind == "lightweight" ? "commit" : "tag")
+            if kind == "removed" { try sb.git(["tag", "-d", "v1"]) }
+            let result = WorktreeRemoval.run(.init(deletions: [try row(sb)]), busy: { [] }, finishedOnly: true)
+            XCTAssertEqual(result.removed, kind == "removed" ? [] : [wt], result.problems.joined())
+            XCTAssertEqual(wtExists(wt + "/.git"), kind == "removed")
+        }
+    }
+
     func testUnreadableFetchHeadExplainsWhy() throws {
         let (sb, wt) = try fixture()
         let admin = try sb.git(["rev-parse", "--absolute-git-dir"], in: wt)
