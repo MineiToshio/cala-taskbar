@@ -176,6 +176,33 @@ expect("a newer parent is skipped", stopTargets(lone, [pnpm] + children.prefix(2
 // MARK: Text
 expect("memory MB", ServersLogic.memoryText(412 << 20), "412 MB")
 expect("memory GB", ServersLogic.memoryText(3 << 29), "1.5 GB")
+// MARK: Homebrew
+func launchRoot(_ parents: [Int32: (Int32, String)], started: ServerStart = start) -> Int32? {
+    ServersLogic.launchRoot(server(70, web: false, started: 0),
+                            table: parents.mapValues { ServerParent(parent: $0.0, name: $0.1, start: started) })
+}
+expect("a server run by launchd is its own job", launchRoot([70: (1, "redis-server")]), 70)
+expect("a server under its start script belongs to the script's job", launchRoot([70: (71, "mysqld"), 71: (1, "bash")]), 71)
+expect("a server in a terminal kept by a service is not its job",
+       launchRoot([70: (71, "redis-server"), 71: (72, "zsh"), 72: (1, "tmux")]), nil)
+expect("a server started by another service is not its job", launchRoot([70: (71, "redis-server"), 71: (1, "skhd")]), nil)
+expect("a reused process ID is not the server",
+       launchRoot([70: (1, "redis-server")], started: ServerStart(seconds: 9, microseconds: 0)), nil)
+let jobs: [String: Int32] = ["homebrew.mxcl.redis": 70, "com.example.db": 71]
+expect("finds the Homebrew service", ServersLogic.homebrewLabel(root: 70, jobs: jobs), "homebrew.mxcl.redis")
+expect("ignores other launchd jobs", ServersLogic.homebrewLabel(root: 71, jobs: jobs), nil)
+expect("looks for the service's plist", ServersLogic.homebrewPlists("homebrew.mxcl.postgresql@17", home: "/Users/me"),
+       ["/Users/me/Library/LaunchAgents/homebrew.mxcl.postgresql@17.plist",
+        "/opt/homebrew/opt/postgresql@17/homebrew.mxcl.postgresql@17.plist",
+        "/usr/local/opt/postgresql@17/homebrew.mxcl.postgresql@17.plist"])
+func restarts(_ job: [String: Any]) -> Bool {
+    ServersLogic.alwaysRestarts(plist: try! PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0))
+}
+expect("a kept service starts again", restarts(["KeepAlive": true]), true)
+expect("a service not kept stays stopped", restarts(["KeepAlive": false]) || restarts(["RunAtLoad": true]), false)
+expect("a service kept only after a crash stays stopped", restarts(["KeepAlive": ["SuccessfulExit": false]]), false)
+expect("an unreadable plist says nothing", ServersLogic.alwaysRestarts(plist: Data("x".utf8)), false)
+
 let now = Date(timeIntervalSince1970: 100_000)
 expect("uptime s", ServersLogic.uptimeText(since: now.addingTimeInterval(-45), now: now), "45 s")
 expect("uptime min", ServersLogic.uptimeText(since: now.addingTimeInterval(-720), now: now), "12 min")

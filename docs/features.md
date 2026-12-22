@@ -239,11 +239,11 @@ Click the whale (with the running container count, and a note when a container c
 The **Local servers** item (a server rack icon with a count) lists what is listening on a port on your Mac: Next.js, Vite, Django, Postgres, Redis and more. One row per server, titled with its project. Apps come first and databases after, under a small label when both are running; the newest is on top in each.
 - The title is the project, or the app's folder in a monorepo (`mission-control`, with the repo on the second line). The second line says what it is and how long it has been running. Hover for the command, folder, memory and every port. A Wi-Fi mark means other devices on your network can reach it.
 - Click the port to open `localhost` in the browser. For a database, the click copies its address (`postgresql://localhost:5432`).
-- The stop button sends a normal quit to the server and to the `npm run dev` above it, so the terminal returns to its prompt. If it does not stop within a few seconds, the row offers Force Quit. **Stop all** asks before stopping every server.
+- The stop button sends a normal quit to the server and to the `npm run dev` above it, so the terminal returns to its prompt. If it does not stop within a few seconds, the row offers Force Quit. **Stop all** asks before stopping every server. A server that a Homebrew service keeps running says that Homebrew starts it again; Stop does not turn the service off.
 - The ⋯ menu (on hover) and the right-click menu of a row open its folder in your code editor (Cursor, VS Code, Zed or Windsurf), Terminal or Finder.
 - The project is the folder's git repository, or its closest package folder. A database whose data lives elsewhere (`~/.local/share/shop-pg`) joins the project with that name (`shop`) in a folder where your other projects run. Databases with no project, like a Homebrew service, show what they are and go last.
 - macOS services, desktop app helpers, AI agents and Docker (which has its own panel) are left out.
-- It reads only your own processes with libproc: no admin password, no `lsof`. It scans every 10 seconds, and every 2 seconds while the panel is open. Hiding the item stops the scan.
+- It reads only your own processes with libproc: no admin password, no `lsof`. It scans every 10 seconds, and every 2 seconds while the panel is open. With the panel open it also asks launchd, once per server, whether Homebrew keeps it running. Hiding the item stops the scan.
 
 ## Projects
 

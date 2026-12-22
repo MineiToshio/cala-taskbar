@@ -446,6 +446,34 @@ enum ServersLogic {
         return out
     }
 
+    // MARK: Homebrew
+
+    /// The launchd job that runs `server`: the server itself, or the script that starts it (`mysqld_safe`).
+    static func launchRoot(_ server: LocalServer, table: [Int32: ServerParent]) -> Int32? {
+        guard let main = table[server.pid], main.start == server.memberStarts[server.pid] else { return nil }
+        if main.parent == 1 { return server.pid }
+        guard let parent = table[main.parent], parent.parent == 1, shells.contains(parent.name.lowercased()) else { return nil }
+        return main.parent
+    }
+
+    /// The Homebrew service, if any, that launchd runs as `root`. `jobs` are the running jobs' pids by label.
+    static func homebrewLabel(root: Int32, jobs: [String: Int32]) -> String? {
+        jobs.first { $0.value == root && $0.key.hasPrefix("homebrew.mxcl.") }?.key
+    }
+
+    /// Where the service's plist can be: installed at login, or run once from the formula (`brew services run`).
+    static func homebrewPlists(_ label: String, home: String) -> [String] {
+        let formula = label.dropFirst("homebrew.mxcl.".count)
+        return ["\(home)/Library/LaunchAgents/\(label).plist"]
+            + ["/opt/homebrew", "/usr/local"].map { "\($0)/opt/\(formula)/\(label).plist" }
+    }
+
+    /// launchd starts the job again after any exit. With conditions (only after a crash) a normal stop lasts.
+    static func alwaysRestarts(plist: Data) -> Bool {
+        let job = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any]
+        return job?["KeepAlive"] as? Bool == true
+    }
+
     // MARK: Text
 
     static func memoryText(_ bytes: UInt64) -> String {
