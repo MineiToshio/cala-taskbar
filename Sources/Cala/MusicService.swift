@@ -252,9 +252,13 @@ final class MusicService: ObservableObject {
         action.cancelEmbedded()
         acting = actionID != nil
         if actionIssue?.app == nil { actionIssue = nil }
-        webPlayer.signOut()
-        store.config.musicEmbeddedSignedIn = false
-        apply(Settings(store.config))
+        guard let signOut = webPlayer.signOut() else { return }
+        Task {
+            await signOut.value
+            // Not before: if Cala quits in between, the session may still be saved and the button must stay.
+            store.config.musicEmbeddedSignedIn = false
+            apply(Settings(store.config))
+        }
     }
 
     func playEmbedded() {
