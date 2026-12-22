@@ -61,7 +61,7 @@ enum ZoneLinking {
             let horizontal = edge == .left || edge == .right
             let isMax = edge == .right || edge == .bottom
             let minimum = horizontal ? minSize.w : minSize.h
-            let linked = linkedEdges(zones, index: index, edge: edge)
+            let linked = linkedEdges(result, index: index, edge: edge)
             var q = position(proposed, horizontal: horizontal, isMax: isMax)
             var lower = 0.0, upper = 1.0
             for item in linked {
@@ -105,16 +105,20 @@ enum ZoneLinking {
                 : abs(z.x - reference.x) <= tolerance && abs(z.w - reference.w) <= tolerance
         }.sorted { horizontal ? zones[$0].x < zones[$1].x : zones[$0].y < zones[$1].y }
         guard members.count > 1 else { return [:] }
-        let total = members.map { horizontal ? zones[$0].w : zones[$0].h }.reduce(0, +)
-        let share = total / Double(members.count)
-        var cursor = horizontal ? zones[members[0]].x : zones[members[0]].y
+        let first = zones[members[0]]
+        let start = horizontal ? first.x : first.y
+        var farEdge = start
+        let gaps = members.map { i in
+            let zone = zones[i]
+            let gap = max(0, (horizontal ? zone.x : zone.y) - farEdge)
+            farEdge = max(farEdge, horizontal ? zone.maxX : zone.maxY)
+            return gap
+        }
+        let share = (farEdge - start - gaps.reduce(0, +)) / Double(members.count)
+        var cursor = start
         var changed: [Int: ZoneRect] = [:]
-        for (rank, i) in members.enumerated() {
-            if rank > 0 {
-                let previous = zones[members[rank - 1]]
-                let gap = horizontal ? zones[i].x - previous.maxX : zones[i].y - previous.maxY
-                cursor += max(0, gap)
-            }
+        for (i, gap) in zip(members, gaps) {
+            cursor += gap
             var zone = zones[i]
             if horizontal { zone.x = cursor; zone.w = share } else { zone.y = cursor; zone.h = share }
             cursor += share
@@ -168,7 +172,37 @@ enum ZoneTiling {
             for j in zones.indices where j > i && ZoneLinking.overlaps(zones[i], zones[j]) { return false }
         }
         // Inside the screen and not overlapping, so they cover it exactly when their areas add up to it.
-        return abs(zones.map(\.area).reduce(0, +) - 1) <= 4 * slack
+        guard abs(zones.map(\.area).reduce(0, +) - 1) <= 4 * slack else { return false }
+        for i in zones.indices {
+            let border = borderEdges(zones[i])
+            for edge in [ZoneSnapping.Edges.left, .right, .top, .bottom] where !border.contains(edge) {
+                if !edgeIsShared(zones, index: i, edge: edge) { return false }
+            }
+        }
+        return true
+    }
+
+    /// An interior divider has a matching edge along its full span, possibly across several neighbours.
+    private static func edgeIsShared(_ zones: [ZoneRect], index: Int, edge: ZoneSnapping.Edges) -> Bool {
+        let horizontal = edge == .left || edge == .right
+        let isMax = edge == .right || edge == .bottom
+        func position(_ zone: ZoneRect, max: Bool) -> Double {
+            horizontal ? (max ? zone.maxX : zone.x) : (max ? zone.maxY : zone.y)
+        }
+        func span(_ zone: ZoneRect) -> (Double, Double) {
+            horizontal ? (zone.y, zone.maxY) : (zone.x, zone.maxX)
+        }
+        let divider = position(zones[index], max: isMax)
+        let (start, end) = span(zones[index])
+        let neighbours = zones.filter { abs(position($0, max: !isMax) - divider) <= slack }
+            .map(span).sorted { $0.0 < $1.0 }
+        var reached = start
+        for (low, high) in neighbours {
+            if low > reached + slack { break }
+            reached = max(reached, high)
+            if reached >= end - slack { return true }
+        }
+        return false
     }
 
     /// Edges of the zone that lie on the screen's border. In Linked mode they are not draggable (a hole would open).

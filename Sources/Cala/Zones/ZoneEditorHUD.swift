@@ -82,6 +82,9 @@ struct ZoneEditorHUD: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(nameFocused ? 0.08 : 0)))
             .frame(width: 240)   // fixed, so nothing beside it shifts as the name changes
             .focused($nameFocused)
+            .onChange(of: nameFocused) { _, focused in
+                if !focused { session.endLayoutRename() }
+            }
             .onSubmit {
                 session.confirmLayoutName()
                 nameFocused = false

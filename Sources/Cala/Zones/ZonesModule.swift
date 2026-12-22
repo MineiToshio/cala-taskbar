@@ -49,7 +49,8 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         var key: String
         var layouts: [UUID]
         var current: Int?
-        var expanded = false
+        var expansion: ZoneStripExpansion?
+        var expanded: Bool { expansion != nil }
         var dwell = ZoneStripDwell()
         var point = CGPoint.zero
     }
@@ -76,6 +77,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private var accessibilityObserver: NSObjectProtocol?
     private var configObserver: AnyCancellable?
     private var tapHealth = ZoneTapHealth()
+    private var dragSample = ZoneTapHealth.DragSample()
     private var lastTapAction: ZoneTapHealth.Action = .none
     private static var tilingChecked = false
 
@@ -184,7 +186,9 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         guard retryTimer == nil else { return }
         ensureTap()
         // Watches permissions, the port and event delivery.
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.ensureTap(checkDrag: true)
+        }
     }
 
     private func suspendInput() {
@@ -192,6 +196,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         retryTimer = nil
         tap?.uninstall()
         tapHealth = ZoneTapHealth()
+        dragSample = ZoneTapHealth.DragSample()
         lastTapAction = .none
         if dragTapPause != nil { dragTapPause = nil }
         if dragTapReady { dragTapReady = false }
@@ -199,7 +204,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         toast.close()
     }
 
-    private func ensureTap() {
+    private func ensureTap(checkDrag: Bool = false) {
         let onConsole = SessionActivity.shared.isOnConsole
         guard isRunning, onConsole, let tap else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -258,6 +263,14 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         if dragTapReady != ready {
             dragTapReady = ready
             if ready { log("zones: event tap active (mouse only, mask 0x\(String(ZoneDragTap.mask, radix: 16)))") }
+        }
+        if checkDrag {
+            let drag = tap.activeDrag
+            let leftButtonDown = drag != nil && CGEventSource.buttonState(.combinedSessionState, button: .left)
+            if dragSample.shouldCancel(drag, leftButtonDown: leftButtonDown),
+               let drag, tap.cancelDrag(generation: drag.generation) {
+                endSession()
+            }
         }
     }
 
@@ -337,7 +350,10 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     private func sync(_ run: UUID) {
         guard isRunning, SessionActivity.shared.isOnConsole, runID == run, let tap else { return }
         let snapshot = tap.takeSnapshot()
-        guard snapshot.zonesMode else { endSession(); return }
+        guard snapshot.zonesMode else {
+            if !snapshot.awaitingRelease || session?.generation != snapshot.generation { endSession() }
+            return
+        }
         if session?.generation != snapshot.generation { startSession(snapshot.generation) }
         updateTarget(point: snapshot.point, command: snapshot.command)
     }
@@ -351,7 +367,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             let reason = release.zonesMode ? "mouse-up reached main before the overlay" : "activation inactive at mouse-up"
             log("zones: drag detected, zones not shown (\(reason))")
         }
-        if release.zonesMode {
+        if release.zonesMode, tap?.isCurrentSnapRelease(generation: release.generation) == true {
             if session?.generation != release.generation { session = makeSession(release.generation) }
             if stripSuspendsPicking(at: release.point) {
                 log("zones: released over the layout strip, the window stays")
@@ -363,7 +379,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
                 log("zones: released outside any zone, the window stays")
             }
         }
-        endSession()
+        if session?.generation == release.generation { endSession() }
         mover.finish(generation: release.generation, releasedAt: releasedAt, cursorX: release.point.x,
                      target: target, usable: usable)
     }
@@ -469,11 +485,11 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         state.point = point
         let count = state.layouts.count
         let inside = ZoneStripGeometry.inside(point, expanded: state.expanded, usable: screen.usable,
-                                              count: count, current: state.current, pill: strip.pillSize)
+                                              count: count, current: state.expansion?.anchor, pill: strip.pillSize)
         if inside != state.expanded {
-            state.expanded = inside
+            state.expansion = inside ? ZoneStripExpansion(anchor: state.current) : nil
             state.dwell.reset()
-            strip.setExpanded(inside)
+            strip.setExpansion(state.expansion)
         }
         stripState = state
         if state.expanded {
@@ -509,7 +525,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
     private func stripSuspends(_ point: CGPoint, state: StripState, usable: CGRect) -> Bool {
         ZoneStripGeometry.suspendsPicking(point, expanded: state.expanded, usable: usable,
-                                          count: state.layouts.count, current: state.current)
+                                          count: state.layouts.count, current: state.expansion?.anchor)
     }
 
     /// For a release: whether the cursor (CG point) is inside the expanded strip.
@@ -521,10 +537,10 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
     /// Dwell progress for the item under the (possibly resting) pointer; switches the layout when it completes.
     private func stripTick() {
-        guard isRunning, var state = stripState, state.expanded, let session,
+        guard isRunning, var state = stripState, let expansion = state.expansion, let session,
               tap?.isInZonesMode(generation: session.generation) == true,
               let screen = session.screens.first(where: { $0.index == state.screenIndex }) else { return }
-        let geometry = ZoneStripGeometry.expanded(usable: screen.usable, count: state.layouts.count, current: state.current)
+        let geometry = expansion.geometry(usable: screen.usable, count: state.layouts.count)
         let item = ZoneStripGeometry.item(at: state.point, in: geometry)
         let output = state.dwell.update(item: item, now: CACurrentMediaTime(), current: state.current)
         stripState = state
@@ -566,10 +582,12 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
     /// recomputed from the pointer, so the gesture stays valid. Only bring the panels back to the front.
     private func spaceChanged(_ run: UUID) {
         guard isRunning, runID == run, let current = session else { return }
-        showOverlay(current)
-        if let snapshot = tap?.takeSnapshot(), snapshot.zonesMode {
+        guard let snapshot = tap?.takeSnapshot() else { endSession(); return }
+        if snapshot.zonesMode {
+            if current.generation == snapshot.generation { showOverlay(current) }
+            else { startSession(snapshot.generation) }
             updateTarget(point: snapshot.point, command: snapshot.command)
-        } else {
+        } else if !snapshot.awaitingRelease || current.generation != snapshot.generation {
             endSession()
         }
     }
@@ -584,6 +602,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             return
         }
         // Rebuild the overlay for the new arrangement and keep zones mode on.
+        closeStrip()
         session = rebuilt
         showOverlay(rebuilt)
         if let snapshot = tap?.takeSnapshot() { updateTarget(point: snapshot.point, command: snapshot.command) }
