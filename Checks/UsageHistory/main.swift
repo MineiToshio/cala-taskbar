@@ -605,6 +605,8 @@ do {
     try FileManager.default.createDirectory(at: early, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: late, withIntermediateDirectories: true)
     var a = Data()
+    let older = date(-7 * 24 * 60)
+    appendLine(try rollout(older, 90, anchor: reset.addingTimeInterval(-7 * 86_400)), to: &a)
     appendLine(try rollout(date(2), 2), to: &a)
     appendLine(try rollout(date(30), 6), to: &a)
     try a.write(to: early.appendingPathComponent("rollout-a.jsonl"))
@@ -615,7 +617,7 @@ do {
     let account = QuotaAccount(account: "account", subject: "person")
     let pass = scan(UsageCodexBackfill(sessionsRoot: sessions, now: now, calendar: calendarUTC(), account: account))
     check(pass.foreignSeen && pass.candidates.allSatisfy { $0.provenance == .unlabeledStrict }
-          && pass.candidates.map(\.reading.date).sorted() == [date(2), date(30)],
+          && pass.candidates.map(\.reading.date).sorted() == [older, date(2), date(30)],
           "with a foreign identity only unlabeled rows outside its span survive a clean scan")
     check(UsageCodexBackfill.attributed(pass.candidates, key: key, anchors: [], switchedAt: nil, now: date(31)).isEmpty,
           "strict unlabeled rows need a fresh same-cycle API sample")
@@ -631,6 +633,20 @@ do {
                                          limits: .init(maxLineBytes: 1024)))
     check(hidden.foreignSeen && hidden.incompleteFiles == 1 && hidden.candidates.isEmpty,
           "an incomplete file in a multi-account archive withholds unlabeled rows everywhere")
+}
+
+do {
+    let short = QuotaSeries(provider: .codex, profile: profile, plan: "plus", meter: session, timeZoneID: utc)
+    let weeklyRows = Array(repeating: observation(date(1), 20, source: .rollout, attribution: .provisional), count: 100_001)
+    let shortRow = observation(date(1), 30, short, reset: date(120), source: .rollout, attribution: .provisional)
+    for (index, rows) in [weeklyRows + [shortRow], [shortRow] + weeklyRows].enumerated() {
+        let name = "large-import-\(index)"
+        let history = store(name)
+        history.replaceImport(rows, for: key, complete: true, now: now)
+        check(history.flush(), "large import is written")
+        let reloaded = store(name)
+        check(!buckets(reloaded).isEmpty && !buckets(reloaded, short).isEmpty, "both meters survive a large import")
+    }
 }
 
 do {

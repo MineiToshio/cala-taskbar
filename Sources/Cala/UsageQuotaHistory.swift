@@ -301,7 +301,8 @@ final class UsageQuotaHistory {
     /// Bumped when the archive importer changes what it accepts; older imports are then rebuilt from the archive.
     /// 2: compressed rollouts, jitter-tolerant cycles, and no unlabeled history across several accounts.
     /// 3: rollouts are identified by their session_meta creator; fresh restarts and stale-snapshot blips are one account.
-    private static let importRevision = 3
+    /// 4: match strict rows to the live cycle and reduce all observations before applying storage limits.
+    private static let importRevision = 4
     private static let claudeSignOutBugStart = Date(timeIntervalSince1970: 1_797_379_200) // 2026-12-16 00:00 UTC
 
     private struct LoginRecord: Codable {
@@ -683,7 +684,7 @@ final class UsageQuotaHistory {
                              cancelled: () -> Bool) {
         let earliest = now.addingTimeInterval(-Self.retention)
         var partition: [Int: QuotaShard] = [:]
-        let valid = observations.prefix(100_000).compactMap { $0.normalized(now: now) }.filter {
+        let valid = observations.compactMap { $0.normalized(now: now) }.filter {
             $0.series.provider == .codex && $0.series.profile == key.profile && $0.series.timeZoneID == key.timeZoneID
                 && $0.source == .rollout && $0.date >= earliest && validSeries($0.series)
                 && self.valid($0, for: $0.series, now: now)
