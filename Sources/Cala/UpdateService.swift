@@ -301,7 +301,11 @@ final class UpdateService: ObservableObject {
             }
         }
         guard store.config.updateChecks else { return }
-        if Date() >= nextCheck { check(manual: false); return }
+        if Date() >= nextCheck {
+            guard sharedBlocks != nil else { return }
+            check(manual: false)
+            return
+        }
         guard store.config.updateAutoInstall, installPath == .ready, available != nil, !retryInstall,
               Date() >= nextAutoProbe, !autoProbeInFlight,
               BundleUpdateMonitor.blockers(sessionActive: sessionActive).isEmpty else { return }
