@@ -105,10 +105,61 @@ func checkRepetitiveMail() {
     }
 }
 
+// MARK: Slightly malformed text
+
+private func encoding(_ charset: CFStringEncodings) -> String.Encoding {
+    String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(charset.rawValue)))
+}
+
+func checkMalformedText() {
+    func body(_ base64: String) -> String { MailMIME.content(part("text/plain; charset=utf-8", wire(base64), encoding: "base64")).text }
+    for (label, text, wanted) in [("valid", "SGVsbG8gd29ybGQ=\r\n", "Hello world"),
+                                  ("no padding", "SGVsbG8gd29ybGQ\r\n", "Hello world"),
+                                  ("a footer after the padding", "SGVsbG8gd29ybGQ=\r\n-- \r\nlist footer\r\n", "Hello world"),
+                                  ("a footer and no padding needed", "SGVsbG8gd29ybGQh\r\n_______\r\nlist footer\r\n", "Hello world!"),
+                                  ("a footer of plain words", "SGVsbG8g\r\nd29ybGQh\r\nYou can leave this list\r\n", "Hello world!"),
+                                  ("one stray character", "SGVs*bG8gd29ybGQ=\r\n", "Hello world"),
+                                  ("no base64 at all", "-- \r\n(nothing)\r\n", "")] {
+        expect("Base64 body: \(label)", body(text) == wanted)
+    }
+    let html = MailMIME.content(part("text/html", wire("-- (nothing) --"), encoding: "base64"))
+    expect("Base64 HTML with nothing to decode stays blank", html.isBlank && html.html == nil)
+    expect("Encoded word without padding", MailMIME.decodeHeader("=?utf-8?B?SG9sYQ?= Ana") == "Hola Ana")
+
+    for (label, header, wanted) in [("Q words", "=?UTF-8?Q?Reuni=C3?= =?UTF-8?Q?=B3n?=", "Reunión"),
+                                    ("B words, three bytes in three words", "=?utf-8?B?4g==?= =?utf-8?B?gg==?=\r\n =?utf-8?B?rDU=?=", "€5"),
+                                    ("then ordinary text", "=?UTF-8?Q?a=C3?= b =?UTF-8?Q?=B3n?=", "a\u{FFFD} b \u{FFFD}n"),
+                                    ("then another charset", "=?UTF-8?Q?a=C3?= =?iso-8859-1?Q?=F3n?=", "a\u{FFFD}ón"),
+                                    ("then nothing", "=?UTF-8?Q?a=E2=82?=", "a\u{FFFD}")] {
+        expect("A character split between encoded words: \(label)", MailMIME.decodeHeader(header) == wanted)
+    }
+
+    for (charset, table, text) in [("shift_jis", CFStringEncodings.dosJapanese, "①株式会社 髙橋 ㈱"), ("euc-kr", .dosKorean, "안녕 똠방각하"),
+                                   ("gb2312", .dosChineseSimplif, "朱镕基你好 繁體"), ("big5", .dosChineseTrad, "你好 碁 銹"),
+                                   ("shift_jis", .dosJapanese, "こんにちは"), ("euc-kr", .dosKorean, "안녕하세요"),
+                                   ("gb2312", .dosChineseSimplif, "你好，世界"), ("big5", .dosChineseTrad, "你好，世界")] {
+        let bytes = text.data(using: encoding(table)) ?? Data()
+        expect("Text labelled \(charset): \(text)", !bytes.isEmpty && MailMIME.decodeCharset(bytes, charset: charset) == text)
+    }
+    let western = Data([0x93, 0x53, 0xED, 0x94, 0x20, 0x96, 0x20, 0x80, 0x35])
+    expect("Text labelled iso-8859-1 with Windows punctuation", MailMIME.decodeCharset(western, charset: "ISO-8859-1") == "“Sí” – €5")
+
+    for (charset, table, text) in [("gbk", CFStringEncodings.dosChineseSimplif, "你好这是测试"), ("big5", .dosChineseTrad, "你好這是測試"),
+                                   ("shift_jis", .dosJapanese, "こんにちは"), ("euc-kr", .dosKorean, "안녕하세요")] {
+        let line = (text.data(using: encoding(table)) ?? Data()) + wire("\r\n")
+        var long = Data()
+        while long.count < 16_384 { long += line }
+        expect("A \(charset) preview cut inside a character stays readable", (16_380..<16_384).allSatisfy {
+            MailMIME.snippet(long.prefix($0), headers: ["content-type": "text/plain; charset=\(charset)"]).hasPrefix(text + " " + text)
+        })
+    }
+}
+
 // MARK: Entry point
 
 @MainActor
 func runMailParserChecks() async {
     checkSenderAddress()
     checkRepetitiveMail()
+    checkMalformedText()
 }

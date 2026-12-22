@@ -195,22 +195,47 @@ enum MailMIME {
         var result = ""
         var end = 0
         var previousWasEncoded = false
+        // Some senders cut a UTF-8 character between two adjacent words: its first bytes wait here for the next word.
+        var carried = Data()
         for word in encodedWord.matches(in: source, range: NSRange(location: 0, length: text.length)) {
             let payload = text.substring(with: word.range(at: 3))
             let encoding = text.substring(with: word.range(at: 2)).lowercased()
-            let bytes = encoding == "b"
-                ? Data(base64Encoded: payload)
+            var bytes = encoding == "b"
+                ? Data(base64Encoded: payload) ?? MailAttachment.lenientBase64(Data(payload.utf8))
                 : quotedPrintable(Data(payload.replacingOccurrences(of: "_", with: " ").utf8))
             let gap = text.substring(with: NSRange(location: end, length: word.range.location - end))
-            if !previousWasEncoded || bytes == nil || !gap.allSatisfy(\.isWhitespace) {
-                result += gap
-            }
             let charset = text.substring(with: word.range(at: 1)).split(separator: "*").first.map(String.init)
+            let isUTF8 = ["utf-8", "utf8"].contains(charset?.lowercased())
+            let adjacent = previousWasEncoded && bytes != nil && gap.allSatisfy(\.isWhitespace)
+            if !adjacent || !isUTF8 {
+                result += String(decoding: carried, as: UTF8.self)
+                carried = Data()
+            }
+            if !adjacent { result += gap }
+            if isUTF8, let own = bytes {
+                let whole = carried + own
+                let cut = unfinishedCharacter(whole) ?? whole.endIndex
+                carried = Data(whole[cut...])
+                bytes = Data(whole[..<cut])
+            }
             result += bytes.map { decodeCharset($0, charset: charset) } ?? text.substring(with: word.range)
             previousWasEncoded = bytes != nil
             end = NSMaxRange(word.range)
         }
-        return result + text.substring(from: end)
+        return result + String(decoding: carried, as: UTF8.self) + text.substring(from: end)
+    }
+
+    /// Where a UTF-8 character that the end of `bytes` cuts short starts; nil when they end on a whole character.
+    private static func unfinishedCharacter(_ bytes: Data) -> Data.Index? {
+        guard let lead = bytes.suffix(3).lastIndex(where: { $0 & 0xC0 != 0x80 }) else { return nil }
+        let length: Int
+        switch bytes[lead] {
+        case 0xC2...0xDF: length = 2
+        case 0xE0...0xEF: length = 3
+        case 0xF0...0xF4: length = 4
+        default: length = 0
+        }
+        return bytes.endIndex - lead < length ? lead : nil
     }
 
     static func from(_ header: String) -> (name: String, address: String) {
@@ -490,10 +515,31 @@ enum MailMIME {
             } else if partial, compact.last == 61, compact.count % 4 == 3 {
                 compact.append(61)
             }
-            return Data(base64Encoded: compact)
+            return Data(base64Encoded: compact) ?? malformedBase64(bytes)
         default:
             return bytes
         }
+    }
+
+    /// Base64 the strict decoder refused: no final padding, or plain text after the data (a mailing-list footer). Reads
+    /// up to the first line that is text (two or more characters outside the alphabet); nil when nothing decodes.
+    private static func malformedBase64(_ bytes: Data) -> Data? {
+        var end = bytes.startIndex
+        for line in bytes.split(separator: 10, omittingEmptySubsequences: false) {
+            var content = line
+            while let last = content.last, [9, 13, 32].contains(last) { content.removeLast() }
+            var strays = 0
+            for byte in content {
+                switch byte {
+                case 65...90, 97...122, 48...57, 43, 47, 61: break
+                default: strays += 1
+                }
+            }
+            if strays > 1 { break }
+            end = line.endIndex
+        }
+        let decoded = MailAttachment.lenientBase64(Data(bytes[..<end]))
+        return decoded?.isEmpty == false ? decoded : nil
     }
 
     private static func quotedPrintable(_ bytes: Data, partial: Bool = false) -> Data {
@@ -537,41 +583,43 @@ enum MailMIME {
     static func decodeCharset(_ bytes: Data, charset: String?, partial: Bool = false) -> String {
         let charset = charset?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch charset {
-        case "iso-8859-1", "iso8859-1", "latin1", "latin-1":
-            return String(String.UnicodeScalarView(bytes.map { UnicodeScalar($0) }))
-        case "windows-1252", "windows1252", "cp1252":
+        // As browsers do: mail labelled Latin-1 with bytes 0x80 to 0x9F is Windows-1252 (curly quotes, dashes, the euro).
+        case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "windows-1252", "windows1252", "cp1252":
             return String(String.UnicodeScalarView(bytes.map { windowsScalar($0) }))
         case "utf-16", "utf16":
             if let text = String(data: bytes, encoding: .utf16) { return text }
         case "utf-8", "utf8", nil: break
         default:
             if let charset {
-                let id = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
-                if id != kCFStringEncodingInvalidId {
+                // GB18030 reads everything labelled gb2312; the strict table gets the characters it lacks wrong.
+                let labelled = charset == "gb2312" ? [] : [CFStringConvertIANACharSetNameToEncoding(charset as CFString)]
+                let vendor = (vendorCharsets[charset] ?? []).map { CFStringEncoding($0.rawValue) }
+                for id in labelled + vendor where id != kCFStringEncodingInvalidId {
                     let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(id))
                     if let text = String(data: bytes, encoding: encoding) { return text }
+                    // A preview may end inside a character of two to four bytes.
+                    for cut in 1...3 where partial && bytes.count > cut {
+                        if let text = String(data: bytes.dropLast(cut), encoding: encoding) { return text }
+                    }
                 }
             }
         }
 
         if let utf8 = String(data: bytes, encoding: .utf8) { return utf8 }
         if charset == "utf-8" || charset == "utf8" {
-            if partial, let lead = bytes.suffix(3).lastIndex(where: { $0 & 0xC0 != 0x80 }) {
-                let length: Int
-                switch bytes[lead] {
-                case 0xC2...0xDF: length = 2
-                case 0xE0...0xEF: length = 3
-                case 0xF0...0xF4: length = 4
-                default: length = 0
-                }
-                if bytes.endIndex - lead < length, let prefix = String(data: bytes[..<lead], encoding: .utf8) {
-                    return prefix
-                }
+            if partial, let cut = unfinishedCharacter(bytes), let prefix = String(data: bytes[..<cut], encoding: .utf8) {
+                return prefix
             }
             return String(decoding: bytes, as: UTF8.self)
         }
         return String(String.UnicodeScalarView(bytes.map { windowsScalar($0) }))
     }
+
+    /// The larger vendor table senders really use under these labels, tried when the standard one refuses the text.
+    private static let vendorCharsets: [String: [CFStringEncodings]] = [
+        "shift_jis": [.dosJapanese], "shift-jis": [.dosJapanese], "sjis": [.dosJapanese], "x-sjis": [.dosJapanese],
+        "euc-kr": [.dosKorean], "gb2312": [.GB_18030_2000], "big5": [.dosChineseTrad, .big5_HKSCS_1999]
+    ]
 
     private static let windowsControls: [UInt16] = [
         0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
