@@ -51,6 +51,14 @@ struct TaskDay: Hashable, Comparable, Codable {
         self.year = year; self.month = month; self.day = day
     }
 
+    static func localCalendar(basedOn local: Calendar = .current) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = local.locale
+        calendar.timeZone = local.timeZone
+        calendar.firstWeekday = local.firstWeekday
+        return calendar
+    }
+
     /// The local day of `date`.
     init(date: Date, calendar: Calendar) {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
@@ -87,13 +95,91 @@ struct TaskDay: Hashable, Comparable, Codable {
     static func < (a: TaskDay, b: TaskDay) -> Bool { (a.year, a.month, a.day) < (b.year, b.month, b.day) }
 }
 
+struct TaskDraftLocation: Hashable {
+    let account: String
+    let listID: String
+    let itemID: String?
+
+    init(account: String, listID: String, itemID: String?) {
+        self.account = account.lowercased()
+        self.listID = listID
+        self.itemID = itemID
+    }
+}
+
+struct TaskComposerDraft: Equatable {
+    var title = ""
+    var notes = ""
+    var day: TaskDay?
+
+    var isEmpty: Bool { title.isEmpty && notes.isEmpty && day == nil }
+}
+
+struct TaskText: Equatable {
+    var title: String
+    var notes: String
+
+    init(title: String, notes: String) {
+        self.title = title
+        self.notes = notes
+    }
+
+    init(_ task: GTask) {
+        self.init(title: task.displayTitle, notes: task.trimmedNotes ?? "")
+    }
+}
+
+struct TaskEditDraft {
+    let base: TaskText
+    let text: TaskText
+
+    func restored(over current: TaskText) -> TaskText {
+        let changes = TasksLogic.changedFields(base: base, draft: text)
+        return TaskText(title: changes.title == nil ? current.title : text.title,
+                        notes: changes.notes == nil ? current.notes : text.notes)
+    }
+
+    /// Without the fields a newer edit of the same task replaced.
+    func dropping(title: Bool, notes: Bool) -> TaskEditDraft {
+        TaskEditDraft(base: base, text: TaskText(title: title ? base.title : text.title, notes: notes ? base.notes : text.notes))
+    }
+}
+
+struct TaskTextChanges: Equatable {
+    var title: String?
+    var notes: String?
+
+    var isEmpty: Bool { title == nil && notes == nil }
+}
+
 enum TaskDueBucket: Equatable {
     case overdue, today, tomorrow, soon, later, none
+}
+
+struct TaskListRevision {
+    private(set) var version = 0
+    private(set) var writes = 0
+    var reloadNeeded = false
+
+    mutating func beginWrite() {
+        version += 1
+        writes += 1
+    }
+
+    mutating func endWrite() { writes -= 1 }
+
+    func canApply(_ snapshot: Int) -> Bool { snapshot == version && writes == 0 }
 }
 
 // MARK: - Logic
 
 enum TasksLogic {
+    static func changedFields(base: TaskText, draft: TaskText) -> TaskTextChanges {
+        let title = draft.title == base.title ? nil : cleanTitle(draft.title)
+        let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TaskTextChanges(title: title == base.title ? nil : title, notes: notes == base.notes ? nil : notes)
+    }
+
     static func bucket(_ due: TaskDay?, today: TaskDay, calendar: Calendar) -> TaskDueBucket {
         guard let due, let delta = due.days(from: today, calendar: calendar) else { return .none }
         switch delta {
@@ -106,12 +192,24 @@ enum TasksLogic {
     }
 
     /// Pending tasks due today or earlier: the number on the tray icon.
-    static func attentionCount(_ tasks: [GTask], today: TaskDay, calendar: Calendar) -> Int {
-        tasks.filter { task in
-            guard !task.isCompleted, task.deleted != true else { return false }
-            let b = bucket(task.dueDay, today: today, calendar: calendar)
-            return b == .overdue || b == .today
-        }.count
+    static func attentionCount(_ tasks: [GTask], today: TaskDay) -> Int {
+        tasks.reduce(into: 0) { count, task in
+            if !task.isCompleted, task.deleted != true, let due = task.dueDay, due <= today { count += 1 }
+        }
+    }
+
+    static func mergeRead(_ read: [GTask], with previous: [GTask], complete: Bool) -> [GTask] {
+        var received: Set<String> = []
+        let rows = read.filter { received.insert($0.id).inserted }
+        return previous.filter { !received.contains($0.id) && (!complete || $0.id.hasPrefix("local-")) } + rows
+    }
+
+    static func acknowledgeInsert(_ created: GTask, temporaryID: String, in tasks: [GTask]) -> [GTask] {
+        [created] + tasks.filter { $0.id != temporaryID && $0.id != created.id }
+    }
+
+    static func temporarySubtaskPosition(_ submission: UInt64) -> String {
+        String(format: "~%020llu", submission)
     }
 
     /// Pending tasks in Google's order, each subtask right under its parent. A subtask whose parent is not in the
@@ -400,12 +498,11 @@ enum TasksAPI {
         patch(list: list, task: task, ["due": due.map { $0.rfc3339 as Any } ?? NSNull()])
     }
 
-    static func rename(list: String, task: String, title: String) -> URLRequest {
-        patch(list: list, task: task, ["title": title])
-    }
-
-    static func setNotes(list: String, task: String, notes: String) -> URLRequest {
-        patch(list: list, task: task, ["notes": notes.isEmpty ? NSNull() : notes])
+    static func editText(list: String, task: String, changes: TaskTextChanges) -> URLRequest {
+        var fields: [String: Any] = [:]
+        if let title = changes.title { fields["title"] = title }
+        if let notes = changes.notes { fields["notes"] = notes.isEmpty ? NSNull() : notes }
+        return patch(list: list, task: task, fields)
     }
 
     static func delete(list: String, task: String) -> URLRequest {

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 var checks = 0
 func expect(_ label: String, _ condition: @autoclosure () throws -> Bool) rethrows {
@@ -40,6 +41,18 @@ expect("adds days across a year", TaskDay(year: 2026, month: 12, day: 31).adding
        == TaskDay(year: 2027, month: 1, day: 1))
 expect("orders days", TaskDay(year: 2026, month: 1, day: 31) < TaskDay(year: 2026, month: 2, day: 1))
 
+for identifier in [Calendar.Identifier.buddhist, .japanese, .persian] {
+    for gregorian in [lima, tokyo] {
+        var local = Calendar(identifier: identifier)
+        local.timeZone = gregorian.timeZone
+        local.firstWeekday = 3
+        let calendar = TaskDay.localCalendar(basedOn: local)
+        let date = today.date(in: gregorian)!
+        expect("local date round trips with \(identifier)", TaskDay(date: date, calendar: calendar) == today
+               && today.date(in: calendar) == date && calendar.firstWeekday == local.firstWeekday)
+    }
+}
+
 expect("overdue", TasksLogic.bucket(TaskDay(year: 2026, month: 11, day: 27), today: today, calendar: lima) == .overdue)
 expect("today", TasksLogic.bucket(today, today: today, calendar: lima) == .today)
 expect("tomorrow", TasksLogic.bucket(TaskDay(year: 2026, month: 11, day: 29), today: today, calendar: lima) == .tomorrow)
@@ -80,6 +93,35 @@ expect("ties keep a stable order", TasksLogic.ordered([task("y"), task("x")]).ma
 expect("a subtask whose parent is completed shows at the top level",
        TasksLogic.ordered([task("p", status: "completed"), task("c", parent: "p")]).map(\.depth) == [0])
 
+var revision = TaskListRevision()
+let beforeWrite = revision.version
+revision.beginWrite()
+expect("pending read started before delete or completion cannot apply during the write", !revision.canApply(beforeWrite))
+let duringWrite = revision.version
+expect("pending read taken during a write cannot apply yet", !revision.canApply(duringWrite))
+revision.endWrite()
+expect("older read cannot resurrect a deleted or completed task", !revision.canApply(beforeWrite))
+expect("reconciliation can publish after the last write", revision.canApply(revision.version))
+let created = task("google")
+expect("insert acknowledgement coalesces the server row and placeholder",
+       TasksLogic.acknowledgeInsert(created, temporaryID: "local-temp", in: [task("local-temp"), task("google"), task("other")])
+       == [created, task("other")])
+let updated = task("a", "New title")
+expect("a partial read updates received rows and keeps the others",
+       TasksLogic.mergeRead([updated], with: [task("a"), task("b"), task("local-temp")], complete: false)
+       == [task("b"), task("local-temp"), updated])
+expect("a complete read keeps only received and temporary rows",
+       TasksLogic.mergeRead([updated], with: [task("a"), task("b"), task("local-temp")], complete: true)
+       == [task("local-temp"), updated])
+let optimistic = [
+    task("parent"),
+    task("local-a", parent: "parent", position: TasksLogic.temporarySubtaskPosition(10)),
+    task("real", parent: "parent", position: "123"),
+    task("local-z", parent: "parent", position: TasksLogic.temporarySubtaskPosition(9)),
+]
+expect("temporary subtasks follow real siblings in submission order",
+       TasksLogic.ordered(optimistic).map(\.task.id) == ["parent", "real", "local-z", "local-a"])
+
 let counted = [
     task("1", due: "2026-11-27T00:00:00.000Z"),
     task("2", due: "2026-11-28T00:00:00.000Z"),
@@ -88,7 +130,7 @@ let counted = [
     task("5", status: "completed", due: "2026-11-20T00:00:00.000Z"),
     task("6", due: "2026-11-01T00:00:00.000Z", deleted: true),
 ]
-expect("tray counts overdue and today, pending only", TasksLogic.attentionCount(counted, today: today, calendar: lima) == 2)
+expect("tray counts overdue and today, pending only", TasksLogic.attentionCount(counted, today: today) == 2)
 
 let done = TasksLogic.recentlyCompleted([
     task("old", status: "completed", completed: "2026-11-20T10:00:00.000Z"),
@@ -211,6 +253,33 @@ expect("a plus in a page token is escaped", doneReq.url!.absoluteString.contains
 func json(_ r: URLRequest) -> [String: Any] {
     (try? JSONSerialization.jsonObject(with: r.httpBody ?? Data())) as? [String: Any] ?? [:]
 }
+let originalText = TaskText(title: "Old", notes: "")
+let titleEdit = TasksLogic.changedFields(base: originalText, draft: TaskText(title: "New", notes: ""))
+let titlePatch = TasksAPI.editText(list: "L", task: "T", changes: titleEdit)
+expect("a title edit leaves remotely changed notes alone", titlePatch.httpMethod == "PATCH"
+       && json(titlePatch)["title"] as? String == "New" && json(titlePatch)["notes"] == nil)
+let notesEdit = TasksLogic.changedFields(base: originalText, draft: TaskText(title: "Old", notes: "Details"))
+expect("a notes edit leaves the title alone", notesEdit == TaskTextChanges(title: nil, notes: "Details"))
+let both = TasksLogic.changedFields(base: TaskText(title: "Old", notes: "Details"), draft: TaskText(title: "New", notes: " "))
+let combined = json(TasksAPI.editText(list: "L", task: "T", changes: both))
+expect("a combined edit sends both fields in one patch", combined["title"] as? String == "New" && combined["notes"] is NSNull)
+expect("unchanged edit sends neither field", TasksLogic.changedFields(base: originalText, draft: originalText).isEmpty)
+let multiline = TaskText(title: "A\nB", notes: "")
+expect("notes edit leaves an unchanged multiline title alone",
+       TasksLogic.changedFields(base: multiline, draft: TaskText(title: multiline.title, notes: "New notes")).title == nil)
+
+let failedEdit = TaskEditDraft(base: originalText, text: TaskText(title: " New ", notes: ""))
+expect("recovering a failed edit keeps the typed text and current untouched fields",
+       failedEdit.restored(over: TaskText(title: "Remote title", notes: "Remote details"))
+       == TaskText(title: " New ", notes: "Remote details"))
+let olderEdit = TaskEditDraft(base: TaskText(title: "A", notes: "x"), text: TaskText(title: "B", notes: "y"))
+expect("a newer title replaces the title of an older failed edit, not its details",
+       olderEdit.dropping(title: true, notes: false).restored(over: TaskText(title: "C", notes: "x")) == TaskText(title: "C", notes: "y"))
+expect("an older failed edit replaced in both fields leaves nothing to recover",
+       TasksLogic.changedFields(base: olderEdit.base, draft: olderEdit.dropping(title: true, notes: true).text).isEmpty)
+expect("details and day alone count as an active composer draft",
+       !TaskComposerDraft(notes: "notes").isEmpty && !TaskComposerDraft(day: today).isEmpty)
+
 let insert = TasksAPI.insert(list: "L", title: "Llamar", due: today)
 expect("insert", insert.httpMethod == "POST" && insert.url?.path == "/tasks/v1/lists/L/tasks"
        && json(insert)["title"] as? String == "Llamar" && json(insert)["due"] as? String == "2026-11-28T00:00:00.000Z"
@@ -238,5 +307,87 @@ expect("404", TasksHTTPOutcome.of(status: 404, body: Data()) == .notFound)
 expect("403 without the Tasks permission", TasksHTTPOutcome.of(status: 403, body: Data(#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#.utf8)) == .missingScope)
 expect("token grants tasks", GoogleTokenResponse(scope: "openid https://www.googleapis.com/auth/tasks email").grantsTasks)
 expect("token without tasks", !GoogleTokenResponse(scope: "openid email").grantsTasks && !GoogleTokenResponse().grantsTasks)
+
+let transport = TasksTransport.configuration()
+expect("Tasks uses neither a URL cache nor cookie storage",
+       transport.urlCache == nil && transport.httpCookieStorage == nil
+       && transport.requestCachePolicy == .reloadIgnoringLocalCacheData)
+
+final class RecordingTasksCache: URLCache, @unchecked Sendable {
+    var removed: [URL] = []
+
+    override func removeCachedResponse(for request: URLRequest) {
+        if let url = request.url { removed.append(url) }
+    }
+}
+
+func checkLegacyCache() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let path = directory.appendingPathComponent("Cache.db")
+    // Its own folder: a URLCache opens the Cache.db it finds.
+    let cache = RecordingTasksCache(memoryCapacity: 0, diskCapacity: 0, directory: directory.appendingPathComponent("cache"))
+    expect("an absent legacy cache needs no migration", TasksTransport.removeLegacyResponses(database: path, cache: cache))
+    var db: OpaquePointer?
+    expect("open fixture database", sqlite3_open(path.path, &db) == SQLITE_OK)
+    let sql = """
+        CREATE TABLE cfurl_cache_response(request_key TEXT);
+        INSERT INTO cfurl_cache_response VALUES
+          ('https://tasks.googleapis.com/tasks/v1/lists/L/tasks?pageToken=P'),
+          ('https://oauth2.googleapis.com/token'),
+          ('https://tasks.googleapis.com.example.org/other'),
+          ('https://www.googleapis.com/other'),
+          ('https://example.org/?next=https://tasks.googleapis.com/tasks');
+        """
+    defer { sqlite3_close(db) }
+    expect("write fixture requests", sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+    expect("remove only cached requests to Tasks hosts", !TasksTransport.removeLegacyResponses(database: path, cache: cache)
+           && cache.removed.map(\.absoluteString) == ["https://tasks.googleapis.com/tasks/v1/lists/L/tasks?pageToken=P",
+                                                       "https://oauth2.googleapis.com/token"])
+    let gone = "DELETE FROM cfurl_cache_response WHERE request_key LIKE 'https://tasks.googleapis.com/%' OR request_key LIKE '%/token'"
+    expect("remove fixture requests", sqlite3_exec(db, gone, nil, nil, nil) == SQLITE_OK)
+    expect("the migration ends when no Tasks request is left", TasksTransport.removeLegacyResponses(database: path, cache: cache))
+}
+
+try checkLegacyCache()
+
+expect("revocation accepts success or an already invalid token",
+       TasksTransport.revocationSucceeded(status: 200, body: Data())
+       && TasksTransport.revocationSucceeded(status: 400, body: Data(#"{"error":"invalid_token"}"#.utf8)))
+expect("revocation rejects other failures",
+       !TasksTransport.revocationSucceeded(status: 503, body: Data())
+       && !TasksTransport.revocationSucceeded(status: 400, body: Data(#"{"error":"invalid_request"}"#.utf8)))
+
+enum CredentialFixtureError: Error { case refused }
+func disconnectCalls(token: String?, unreadable: Bool = false, undeletable: Bool = false)
+    async -> (calls: [String], toRevoke: String?, removed: Bool) {
+    var calls: [String] = []
+    do {
+        let toRevoke = try await TasksTransport.removeCredentials(token: token, read: {
+            calls.append("read")
+            if unreadable { throw CredentialFixtureError.refused }
+            return "saved"
+        }, delete: {
+            calls.append("delete")
+            if undeletable { throw CredentialFixtureError.refused }
+        })
+        return (calls, toRevoke, true)
+    } catch { return (calls, nil, false) }
+}
+
+let warmDisconnect = await disconnectCalls(token: "loaded")
+expect("warm disconnect deletes, then revokes the loaded token",
+       warmDisconnect.removed && warmDisconnect.calls == ["delete"] && warmDisconnect.toRevoke == "loaded")
+let coldDisconnect = await disconnectCalls(token: nil)
+expect("cold disconnect reads the saved token before deleting it",
+       coldDisconnect.removed && coldDisconnect.calls == ["read", "delete"] && coldDisconnect.toRevoke == "saved")
+let failedRead = await disconnectCalls(token: nil, unreadable: true)
+expect("a token that can't be read is still removed", failedRead.removed && failedRead.calls == ["read", "delete"]
+       && failedRead.toRevoke == nil)
+for token in [nil, "loaded"] {
+    let refused = await disconnectCalls(token: token, undeletable: true)
+    expect("a refused removal keeps the account", !refused.removed)
+}
 
 print("PASS tasks: \(checks) checks")

@@ -57,6 +57,7 @@ struct TasksPane: View {
     @State private var expandedID: String?
     @State private var editing: String?
     @State private var newList = ""
+    @State private var submittingList = false
     @State private var creatingList = false
     @FocusState private var newListFocused: Bool
 
@@ -92,7 +93,7 @@ struct TasksPane: View {
         }
         .onAppear { service.panelOpened() }
         .onChange(of: service.currentListID) { _, _ in showCompleted = false; editing = nil; expandedID = nil }
-        .onDisappear { service.panelClosed(); editing = nil; expandedID = nil }
+        .onDisappear { service.panelClosed(); showCompleted = false; editing = nil; expandedID = nil }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
             NotificationCenter.default.post(name: .flyoutRefit, object: nil)
         }
@@ -174,6 +175,7 @@ struct TasksPane: View {
                 Row(icon: "list.bullet", title: list.title) { service.setShown(list.id, true) }
             }
             newListField
+            problems
         }
     }
 
@@ -183,10 +185,31 @@ struct TasksPane: View {
             TextField(tx("New list (e.g. Work)", "Nueva lista (p. ej. Trabajo)"), text: $newList)
                 .textFieldStyle(.plain).font(.system(size: 12))
                 .focused($newListFocused)
-                .onSubmit { service.createList(newList); newList = ""; creatingList = false }
+                .onSubmit(createList)
                 .onExitCommand { newList = ""; creatingList = false }
         }
         .padding(7).flyoutSection()
+    }
+
+    private func createList() {
+        guard !submittingList, TasksLogic.cleanTitle(newList) != nil else { return }
+        let submitted = newList
+        submittingList = true
+        Task {
+            defer { submittingList = false }
+            if await service.createList(submitted), newList == submitted {
+                newList = ""
+                creatingList = false
+            }
+        }
+    }
+
+    @ViewBuilder private var problems: some View {
+        if let notice = service.notice {
+            noticeLine(notice) { service.notice = nil }
+        } else if let problem = service.syncProblem {
+            noticeLine(problem.message, dismiss: nil)
+        }
     }
 
     // MARK: Tasks
@@ -200,13 +223,12 @@ struct TasksPane: View {
         let measured = listContentHeight > 0 ? listContentHeight : CGFloat(rows.count) * 34
         return VStack(alignment: .leading, spacing: 8) {
             if creatingList { newListField }
-            if let notice = service.notice {
-                noticeLine(notice) { service.notice = nil }
-            } else if let problem = service.syncProblem {
-                noticeLine(problem.message, dismiss: nil)
-            }
+            problems
             if editing == Self.newTaskID {
-                TaskComposer(parent: nil, listID: listID, dark: dark) { editing = nil }
+                TaskComposer(location: TaskDraftLocation(account: service.email ?? "", listID: listID, itemID: nil), dark: dark) {
+                    editing = nil
+                }
+                .id(listID)
             }
             if rows.isEmpty {
                 if service.loadingLists.contains(listID) && service.pending[listID] == nil {
@@ -223,7 +245,8 @@ struct TasksPane: View {
                                 case .task(let row, let count, let siblings):
                                     taskRow(row, subtasks: count, siblings: siblings, listID: listID).id(item.id)
                                 case .composer(let parent):
-                                    TaskComposer(parent: parent, listID: listID, dark: dark) { editing = nil }
+                                    TaskComposer(location: TaskDraftLocation(account: service.email ?? "", listID: listID, itemID: parent),
+                                                 dark: dark) { editing = nil }
                                         .padding(.leading, 26)
                                         .id(item.id)
                                 }
@@ -416,7 +439,7 @@ private struct TaskDueChip: View {
     @Environment(\.themeAccent) private var accent
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         let bucket = TasksLogic.bucket(task.dueDay, today: today, calendar: calendar)
         if let label = TasksText.dueLabel(task.dueDay, today: today, calendar: calendar, spanish: tx("en", "es") == "es") {
@@ -473,7 +496,7 @@ private struct TaskDateButton: View {
     @State private var open = false
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         let label = TasksText.dueLabel(day, today: today, calendar: calendar, spanish: tx("en", "es") == "es")
         TaskPill(icon: "calendar", title: label ?? tx("Date", "Fecha"), active: day != nil) { open.toggle() }
@@ -499,7 +522,7 @@ private struct TaskDatePicker: View {
     let pick: (TaskDay?) -> Void
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         let tomorrow = today.adding(days: 1, calendar: calendar) ?? today
         VStack(alignment: .leading, spacing: 10) {
@@ -531,13 +554,13 @@ private struct TaskMonthCalendar: View {
         self.selected = selected
         self.today = today
         self.pick = pick
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let base = (selected ?? today).date(in: calendar) ?? Date()
         _month = State(initialValue: calendar.date(from: calendar.dateComponents([.year, .month], from: base)) ?? base)
     }
 
     var body: some View {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
         VStack(spacing: 6) {
             HStack {
@@ -580,7 +603,7 @@ private struct TaskMonthCalendar: View {
 
     private func arrow(_ icon: String, _ label: String, _ step: Int) -> some View {
         Button {
-            month = Calendar.current.date(byAdding: .month, value: step, to: month) ?? month
+            month = TaskDay.localCalendar().date(byAdding: .month, value: step, to: month) ?? month
         } label: {
             Image(systemName: icon).font(.system(size: 11, weight: .semibold))
                 .frame(width: 24, height: 24).contentShape(Rectangle())
@@ -592,6 +615,8 @@ private struct TaskMonthCalendar: View {
     private var monthTitle: String {
         let f = DateFormatter()
         f.locale = Locale(identifier: tx("en", "es"))
+        f.calendar = TaskDay.localCalendar()
+        f.timeZone = f.calendar.timeZone
         f.setLocalizedDateFormatFromTemplate("MMMMy")
         let text = f.string(from: month)
         return text.prefix(1).uppercased() + text.dropFirst()
@@ -599,16 +624,16 @@ private struct TaskMonthCalendar: View {
 
     /// Short weekday letters starting on the user's first weekday.
     private var weekdaySymbols: [String] {
-        var calendar = Calendar.current
+        var calendar = TaskDay.localCalendar()
         calendar.locale = Locale(identifier: tx("en", "es"))
         let symbols = calendar.veryShortStandaloneWeekdaySymbols
-        let first = Calendar.current.firstWeekday - 1
+        let first = TaskDay.localCalendar().firstWeekday - 1
         return Array(symbols[first...] + symbols[..<first])
     }
 
     /// The month's days, padded with nils so the first day sits under its weekday.
     private var cells: [TaskDay?] {
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         guard let range = calendar.range(of: .day, in: .month, for: month) else { return [] }
         let weekday = calendar.component(.weekday, from: month)
         let lead = (weekday - calendar.firstWeekday + 7) % 7
@@ -618,9 +643,11 @@ private struct TaskMonthCalendar: View {
     }
 
     private func accessibleDate(_ day: TaskDay) -> String {
-        guard let date = day.date(in: .current) else { return String(day.day) }
+        guard let date = day.date(in: TaskDay.localCalendar()) else { return String(day.day) }
         let f = DateFormatter()
         f.locale = Locale(identifier: tx("en", "es"))
+        f.calendar = TaskDay.localCalendar()
+        f.timeZone = f.calendar.timeZone
         f.dateStyle = .full
         return f.string(from: date)
     }
@@ -694,16 +721,16 @@ private struct TaskDetailsEditor: View {
 
 /// A new task or subtask. Return in the title adds it and leaves the field ready for the next one; Esc closes.
 private struct TaskComposer: View {
-    let parent: String?
-    let listID: String
+    let location: TaskDraftLocation
     let dark: Bool
     let close: () -> Void
     @ObservedObject private var service = TasksService.shared
-    @State private var title = ""
-    @State private var notes = ""
-    @State private var day: TaskDay?
+    @State private var draft = TaskComposerDraft()
     @State private var showNotes = false
+    @State private var appeared = false
     @FocusState private var focus: TaskField?
+
+    private var parent: String? { location.itemID }
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
@@ -711,13 +738,13 @@ private struct TaskComposer: View {
                 .foregroundStyle(FlyoutStyle.tertiary(dark: dark)).frame(width: 18, height: 18)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 8) {
-                TextField(parent == nil ? tx("New task", "Nueva tarea") : tx("New subtask", "Nueva subtarea"), text: $title)
+                TextField(parent == nil ? tx("New task", "Nueva tarea") : tx("New subtask", "Nueva subtarea"), text: $draft.title)
                     .textFieldStyle(.plain).font(.system(size: 13))
                     .focused($focus, equals: .title)
                     .onSubmit(save)
-                if showNotes { TaskDetailsEditor(text: $notes, focus: $focus) }
+                if showNotes { TaskDetailsEditor(text: $draft.notes, focus: $focus) }
                 HStack(spacing: 6) {
-                    TaskDateButton(day: day) { day = $0 }
+                    TaskDateButton(day: draft.day) { draft.day = $0 }
                     if !showNotes {
                         // A subtask's field is indented, so there the button keeps only its icon to fit.
                         TaskPill(icon: "text.alignleft", title: parent == nil ? tx("Details", "Detalles") : "") {
@@ -727,18 +754,27 @@ private struct TaskComposer: View {
                         .help(tx("Add details", "Añadir detalles"))
                     }
                     Spacer(minLength: 4)
-                    TaskPill(icon: "xmark", title: "", action: close)
+                    TaskPill(icon: "xmark", title: "", action: cancel)
                         .help(tx("Cancel (Esc)", "Cancelar (Esc)")).accessibilityLabel(tx("Cancel", "Cancelar"))
                     TaskPill(icon: "plus", title: tx("Add", "Añadir"), prominent: true, action: save)
-                        .opacity(TasksLogic.cleanTitle(title) == nil ? 0.45 : 1)
-                        .disabled(TasksLogic.cleanTitle(title) == nil)
+                        .opacity(TasksLogic.cleanTitle(draft.title) == nil ? 0.45 : 1)
+                        .disabled(TasksLogic.cleanTitle(draft.title) == nil)
                 }
             }
         }
         .padding(.vertical, 9).padding(.horizontal, 8)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
-        .onExitCommand(perform: close)
+        .onExitCommand(perform: cancel)
+        .onChange(of: service.composerDrafts[location]?.count) { _, _ in restore() }
+        .onDisappear {
+            appeared = false
+            service.keepComposerDraft(draft, at: location, first: true)
+            draft = TaskComposerDraft()
+            showNotes = false
+        }
         .onAppear {
+            appeared = true
+            restore()
             focus = .title
             // Opened from a task being edited, that task's field still holds focus for a moment; take it after.
             Task { @MainActor in
@@ -749,10 +785,23 @@ private struct TaskComposer: View {
     }
 
     private func save() {
-        guard TasksLogic.cleanTitle(title) != nil else { return }
-        service.add(title: title, due: day, notes: notes, parent: parent, listID: listID)
-        title = ""; notes = ""; day = nil; showNotes = false
+        guard service.add(draft, at: location) else { return }
+        draft = TaskComposerDraft()
+        showNotes = false
+        restore()
         focus = .title
+    }
+
+    private func restore() {
+        if appeared, let next = service.takeComposerDraft(at: location, ifEmpty: draft) {
+            draft = next
+            showNotes = !next.notes.isEmpty
+        }
+    }
+
+    private func cancel() {
+        draft = TaskComposerDraft()
+        close()
     }
 }
 
@@ -778,6 +827,10 @@ private struct TaskRow: View {
     @State private var hover = false
     @State private var title = ""
     @State private var notes = ""
+    @State private var base = TaskText(title: "", notes: "")
+    @State private var editLocation: TaskDraftLocation?
+    /// The text of a failed edit, back in the editor. Untouched, it is sent only with Return or Done.
+    @State private var recovered: TaskText?
     @State private var settled = true
     @State private var pickDate = false
     @FocusState private var focus: TaskField?
@@ -816,7 +869,7 @@ private struct TaskRow: View {
         .onChange(of: editing) { old, new in
             if old == task.id && new != task.id { commit() }
         }
-        .onDisappear { if isOpen { commit() } }
+        .onDisappear { commit() }
         .accessibilityElement(children: .contain)
         .widgetContextMenu(enabled: !isOpen && !task.isCompleted && !local, contextMenu)
     }
@@ -875,7 +928,7 @@ private struct TaskRow: View {
             TextField(tx("Title", "Título"), text: $title)
                 .textFieldStyle(.plain).font(.system(size: 13, weight: .medium))
                 .focused($focus, equals: .title)
-                .onSubmit { editing = nil }
+                .onSubmit(finish)
             TaskDetailsEditor(text: $notes, focus: $focus)
             HStack(spacing: 6) {
                 TaskDateButton(day: task.dueDay, startOpen: pickDate) { service.setDue(task, $0, listID: listID) }
@@ -907,7 +960,7 @@ private struct TaskRow: View {
                 .tint(FlyoutStyle.secondary(dark: dark))
                 .help(tx("More", "Más"))
                 .accessibilityLabel(tx("More actions", "Más acciones"))
-                TaskPill(icon: "checkmark", title: tx("Done", "Listo"), prominent: true) { editing = nil }
+                TaskPill(icon: "checkmark", title: tx("Done", "Listo"), prominent: true, action: finish)
             }
         }
         .onExitCommand(perform: discard)
@@ -917,7 +970,7 @@ private struct TaskRow: View {
     /// The right-click menu of a pending task.
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
-        let calendar = Calendar.current
+        let calendar = TaskDay.localCalendar()
         let today = TaskDay(date: Date(), calendar: calendar)
         if canHaveSubtasks {
             menu.addItem(BlockItem(tx("Add Subtask", "Añadir subtarea")) {
@@ -956,18 +1009,30 @@ private struct TaskRow: View {
 
     private func open() {
         guard !task.isCompleted, !local else { return }
-        title = task.displayTitle
-        notes = task.trimmedNotes ?? ""
+        base = TaskText(task)
+        let location = TaskDraftLocation(account: service.email ?? "", listID: listID, itemID: task.id)
+        editLocation = location
+        let saved = service.takeEditDraft(at: location)
+        let text = saved?.restored(over: base) ?? base
+        title = text.title
+        notes = text.notes
+        recovered = saved == nil ? nil : text
         settled = false
         editing = task.id
     }
 
     /// Saves once per edit: the title (an empty one keeps the old title) and the details.
-    private func commit() {
-        guard !settled else { return }
+    private func commit(explicit: Bool = false) {
+        guard !settled, let editLocation else { return }
         settled = true
-        service.rename(task, to: title, listID: listID)
-        service.setNotes(task, notes, listID: listID)
+        let draft = TaskEditDraft(base: base, text: TaskText(title: title, notes: notes))
+        if draft.text == recovered && !explicit { service.keepEditDraft(draft, at: editLocation, first: true) }
+        else { service.editText(task, draft: draft, at: editLocation) }
+    }
+
+    private func finish() {
+        commit(explicit: true)
+        editing = nil
     }
 
     private func discard() {
@@ -981,6 +1046,7 @@ private struct TaskRow: View {
 struct TasksSettingsPane: View {
     @ObservedObject var service: TasksService
     @State private var newList = ""
+    @State private var submittingList = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -989,7 +1055,13 @@ struct TasksSettingsPane: View {
             if service.hasAccount && service.phase == .connected {
                 SectionTitle(text: tx("Lists shown in Cala", "Listas que muestra Cala"))
                 Card {
-                    if service.lists.isEmpty {
+                    if let problem = service.syncProblem {
+                        SettingRow(title: problem.message) { EmptyView() }
+                    }
+                    if let notice = service.notice {
+                        SettingRow(title: notice) { EmptyView() }
+                    }
+                    if service.lists.isEmpty && service.syncProblem == nil {
                         SettingRow(title: service.syncing ? tx("Loading lists…", "Cargando listas…")
                                                           : tx("No lists yet.", "Aún no hay listas.")) { EmptyView() }
                     }
@@ -1009,7 +1081,7 @@ struct TasksSettingsPane: View {
                             TextField(tx("Name", "Nombre"), text: $newList).frame(width: 160)
                                 .onSubmit(create)
                             Button(tx("Create", "Crear"), action: create)
-                                .disabled(TasksLogic.cleanTitle(newList) == nil)
+                                .disabled(submittingList || TasksLogic.cleanTitle(newList) == nil)
                         }
                     }
                 }
@@ -1018,13 +1090,17 @@ struct TasksSettingsPane: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onAppear { if service.phase == .connected { service.refresh(force: false) } }
+        .onAppear { service.refreshForSettings() }
     }
 
     private func create() {
-        guard TasksLogic.cleanTitle(newList) != nil else { return }
-        service.createList(newList)
-        newList = ""
+        guard !submittingList, TasksLogic.cleanTitle(newList) != nil else { return }
+        let submitted = newList
+        submittingList = true
+        Task {
+            defer { submittingList = false }
+            if await service.createList(submitted), newList == submitted { newList = "" }
+        }
     }
 
     @ViewBuilder private var accountRow: some View {
@@ -1050,16 +1126,17 @@ struct TasksSettingsPane: View {
             }
         case .connected, .needsSignIn:
             SettingRow(title: service.email ?? "",
-                       caption: service.phase == .needsSignIn
-                           ? (service.connectError ?? tx("Google ended Cala’s access. Sign in again to keep syncing.",
-                                                         "Google cerró el acceso de Cala. Vuelve a iniciar sesión para seguir sincronizando."))
-                           : lastSyncCaption) {
+                       caption: service.connectError ?? (service.phase == .needsSignIn
+                           ? tx("Google ended Cala’s access. Sign in again to keep syncing.",
+                                                         "Google cerró el acceso de Cala. Vuelve a iniciar sesión para seguir sincronizando.")
+                           : lastSyncCaption)) {
                 HStack(spacing: 8) {
                     if service.phase == .needsSignIn {
                         Button(tx("Sign In Again…", "Volver a iniciar sesión…")) { service.connect() }
                     }
                     Button(tx("Disconnect", "Desconectar"), role: .destructive) { service.disconnect() }
                 }
+                .disabled(service.disconnecting)
             }
         }
     }
