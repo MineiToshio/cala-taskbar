@@ -939,7 +939,7 @@ final class UsagePace {
     }
 
     private static func alertContext(_ state: UsageState, _ window: UsageWindow, now: Date) -> AlertContext? {
-        guard state.available, state.reading?.codexRolloutIdentified != false, (0..<100).contains(window.used),
+        guard state.available, state.reading?.codexRolloutIdentified != false, (0...100).contains(window.used),
               let reset = UsageJSON.boundedDate(window.resetsAt), reset > now,
               let observation = state.observation(for: window), !observation.inactive,
               !isStale(observation.observedAt, meter: observation.meter, now: now),

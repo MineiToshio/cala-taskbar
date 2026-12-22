@@ -329,6 +329,12 @@ func thresholdAlerts(_ reading: UsageReading) -> [UsagePace.AlertContext] {
     return state.orderedWindows.compactMap { UsagePace.thresholdAlert(state, $0, threshold: 20, now: now) }
 }
 
+expect("A fresh exhausted window triggers the threshold alert",
+       thresholdAlerts(codexReading("primary", used: 100, reset: weeklyReset)).count == 1)
+expect("A stale or reset exhausted window does not trigger the threshold alert",
+       thresholdAlerts(codexReading("primary", used: 100, reset: weeklyReset, at: now.addingTimeInterval(-day))).isEmpty
+       && thresholdAlerts(codexReading("primary", used: 100, reset: now)).isEmpty)
+
 let minute = Int(weeklyReset.timeIntervalSince1970 / 60)
 let minuteReset = Date(timeIntervalSince1970: Double(minute) * 60)
 func estimatedAlert(_ offset: TimeInterval) -> UsagePace.AlertContext? {
