@@ -1051,7 +1051,15 @@ struct TasksSettingsPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             SectionTitle(text: tx("Account", "Cuenta"))
-            Card { accountRow }
+            Card {
+                accountRow
+                if service.accessRemains {
+                    RowDivider()
+                    SettingRow(title: tx("Google may still keep Cala’s access", "Google podría conservar el acceso de Cala"),
+                               caption: tx("The account is no longer on this Mac. You can remove Cala’s access from your Google Account.",
+                                           "La cuenta ya no está en este Mac. Puedes quitar el acceso de Cala desde tu cuenta de Google.")) { EmptyView() }
+                }
+            }
             if service.hasAccount && service.phase == .connected {
                 SectionTitle(text: tx("Lists shown in Cala", "Listas que muestra Cala"))
                 Card {
@@ -1091,6 +1099,7 @@ struct TasksSettingsPane: View {
             }
         }
         .onAppear { service.refreshForSettings() }
+        .onDisappear { service.accessNoticeSeen() }
     }
 
     private func create() {

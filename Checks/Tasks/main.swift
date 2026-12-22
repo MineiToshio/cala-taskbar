@@ -396,4 +396,11 @@ for token in [nil, "loaded"] {
     expect("a refused removal keeps the account", !refused.removed)
 }
 
+let ended = await TasksTransport.endAccess(token: "saved") { _ in }
+expect("a revoked access needs no notice", ended)
+let offline = await TasksTransport.endAccess(token: "saved") { _ in throw CredentialFixtureError.refused }
+expect("a failed revocation leaves the access to remove at Google", !offline)
+let unreadable = await TasksTransport.endAccess(token: nil) { _ in }
+expect("an unreadable token leaves the access to remove at Google", !unreadable)
+
 print("PASS tasks: \(checks) checks")

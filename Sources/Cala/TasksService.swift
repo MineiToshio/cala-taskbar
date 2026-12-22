@@ -37,6 +37,8 @@ final class TasksService: ObservableObject {
     @Published private(set) var syncProblem: TasksError?
     @Published private(set) var connectError: String?
     @Published private(set) var disconnecting = false
+    /// An account left this Mac but its access could not be ended at Google. Settings shows it once.
+    @Published private(set) var accessRemains = false
 
     @Published private(set) var composerDrafts: [TaskDraftLocation: [TaskComposerDraft]] = [:]
     private var editDrafts: [TaskDraftLocation: [TaskEditDraft]] = [:]
@@ -175,6 +177,7 @@ final class TasksService: ObservableObject {
         let previous = phase
         phase = .connecting
         connectError = nil
+        accessRemains = false
         let verifier = Self.randomURLSafe(64)
         let challenge = GoogleOAuth.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
         let state = Self.randomURLSafe(24)
@@ -217,6 +220,7 @@ final class TasksService: ObservableObject {
                 accessToken = (access, Date().addingTimeInterval((tokens.expires_in ?? 3600) - 60))
                 email = address
                 connectError = nil
+                accessRemains = false
                 phase = .connected
                 saveState()
                 log("tasks: signed in")
@@ -275,13 +279,19 @@ final class TasksService: ObservableObject {
 
     /// Runs after the account is gone from this Mac, so being offline never keeps it listed.
     private func revoke(_ token: String?) {
-        guard let token else { return log("tasks: no saved token to revoke") }
+        if token == nil { log("tasks: no saved token to revoke") }
         revocation = Task {
-            do { try await Self.sendRevocation(token) } catch {
-                log("tasks: revocation failed \(error as? TasksError ?? .offline)")
+            let ended = await TasksTransport.endAccess(token: token) { token in
+                do { try await Self.sendRevocation(token) } catch {
+                    log("tasks: revocation failed \(error as? TasksError ?? .offline)")
+                    throw error
+                }
             }
+            accessRemains = !ended
         }
     }
+
+    func accessNoticeSeen() { accessRemains = false }
 
     private static func sendRevocation(_ token: String) async throws {
         var request = URLRequest(url: GoogleOAuth.revokeEndpoint)
