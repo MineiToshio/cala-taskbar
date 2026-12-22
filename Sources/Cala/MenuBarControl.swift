@@ -35,12 +35,16 @@ enum MenuBarControl {
         CFPreferencesSetValue("AutoHideMenuBarOption" as CFString, option.map { $0 as CFNumber }, controlCenter, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         CFPreferencesSetValue("_HIHideMenuBar" as CFString, hide.map { $0 as CFBoolean }, global, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         CFPreferencesSetValue("AppleMenuBarVisibleInFullscreen" as CFString, fullscreen.map { $0 as CFBoolean }, global, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        guard synchronize() else { log("menubar: could not save preferences"); return false }
+        let saved = synchronize()
         for name in ["AppleInterfaceMenuBarHidingChangedNotification", "AppleInterfaceFullScreenMenuBarVisibilityChangedNotification"] {
             DistributedNotificationCenter.default().postNotificationName(Notification.Name(name), object: nil, userInfo: nil, deliverImmediately: true)
         }
-        log("menubar: option=\(option.map(String.init) ?? "nil") hide=\(hide.map(String.init) ?? "nil") fullscreen=\(fullscreen.map(String.init) ?? "nil")")
-        return true
+        if saved {
+            log("menubar: option=\(option.map(String.init) ?? "nil") hide=\(hide.map(String.init) ?? "nil") fullscreen=\(fullscreen.map(String.init) ?? "nil")")
+        } else {
+            log("menubar: could not save preferences")
+        }
+        return saved
     }
 
     /// True when the menu bar is set to hide itself everywhere.
@@ -170,19 +174,19 @@ enum MenuBarIcons {
             backup[icon.id] = current(icon) ?? "nil"
         }
         if backup != store.config.menuBarIconBackupV2 { store.config.menuBarIconBackupV2 = backup }
-        let canHide = toHide.isEmpty || store.save()
-        if !canHide { log("menubar: config not saved, no icons hidden") }
-        for icon in icons {
-            if hidden.contains(icon.id) {
-                if canHide, toHide.contains(where: { $0.id == icon.id }),
-                   write(icon, icon.perHost ? String(icon.hiddenValue as! Int) : "0") {
+        if !toHide.isEmpty {
+            if store.save() {
+                for icon in toHide where write(icon, icon.perHost ? String(icon.hiddenValue as! Int) : "0") {
                     restart_.insert(icon.process)
                 }
-            } else if let original = backup[icon.id] {
-                guard write(icon, original == "nil" ? nil : original) else { continue }
-                backup[icon.id] = nil
-                restart_.insert(icon.process)
+            } else {
+                log("menubar: config not saved, no icons hidden")
             }
+        }
+        for icon in icons where !hidden.contains(icon.id) {
+            guard let original = backup[icon.id], write(icon, original == "nil" ? nil : original) else { continue }
+            backup[icon.id] = nil
+            restart_.insert(icon.process)
         }
         if backup != store.config.menuBarIconBackupV2 { store.config.menuBarIconBackupV2 = backup }
         if !restart_.isEmpty { restart(restart_); log("menubar: icons hidden=\(hidden.sorted())") }
@@ -195,22 +199,22 @@ enum MenuBarIcons {
 
     /// Restore backed-up overrides and keep the user's selection for the next start.
     static func restoreForTrayStop(_ store: ConfigStore) {
-        var backup = store.config.menuBarIconBackupV2
-        guard !backup.isEmpty else { return }
+        let saved = store.config.menuBarIconBackupV2
+        guard !saved.isEmpty else { return }
+        var remaining: [String: String] = [:]
         var processes = Set<String>()
         for icon in all {
-            guard let saved = backup[icon.id] else { continue }
-            let original = saved == "nil" ? nil : saved
+            guard let record = saved[icon.id] else { continue }
+            let original = record == "nil" ? nil : record
             let value = current(icon)
             if value != original, isHiddenValue(icon, value) {
-                guard write(icon, original) else { continue }
-                processes.insert(icon.process)
-            } else if value == original {
-                guard synchronize(icon) else { continue }
+                if write(icon, original) { processes.insert(icon.process) }
+                else { remaining[icon.id] = record }
+            } else if value == original, !synchronize(icon) {
+                remaining[icon.id] = record
             }
-            backup[icon.id] = nil
         }
-        if backup != store.config.menuBarIconBackupV2 { store.config.menuBarIconBackupV2 = backup }
+        if remaining != saved { store.config.menuBarIconBackupV2 = remaining }
         if !processes.isEmpty { restart(processes) }
     }
 }
