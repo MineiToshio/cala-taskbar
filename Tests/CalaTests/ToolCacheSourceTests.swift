@@ -258,6 +258,7 @@ final class ToolCacheSourceTests: XCTestCase {
         XCTAssertFalse(CleanupItem.offer(row).visible(in: .safe))
         XCTAssertTrue(CleanupItem.offer(row).visible(in: .all))
         let model = CleanupModel(scanContext: ctx)
+        model.filter = .all
         model.rows = [row]
         model.setSelected(row.id, true)
         let details = try XCTUnwrap(model.requestRemoval())

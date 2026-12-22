@@ -655,6 +655,33 @@ extension CleanupRow {
         return isSelectable || needsDependencyInventory || (source == .projects && isMeasuring)
     }
 
+    func staysWithin(_ old: CleanupRow) -> Bool {
+        guard source == old.source, safety == old.safety, warning == old.warning,
+              sharedAccess.users == old.sharedAccess.users, processUsers.isSubset(of: old.processUsers),
+              !isUnverified || old.isUnverified, conversationFilter == old.conversationFilter,
+              Set(CleanupRules.operationRoots(self)).isSubset(of: Set(CleanupRules.operationRoots(old))),
+              identities.allSatisfy({ old.identities[$0.key] == $0.value }),
+              dockerVolumeCreation.allSatisfy({ old.dockerVolumeCreation[$0.key] == $0.value }) else { return false }
+        switch (operation, old.operation) {
+        case let (.emptyContents(_, keep), .emptyContents(_, previous)) where keep == previous: break
+        case (.removeItems, .removeItems): break
+        case let (.commands(now), .commands(before)) where Set(now).isSubset(of: Set(before)): break
+        default: guard operation == old.operation else { return false }
+        }
+        if let items = conversationItems {
+            guard let previous = old.conversationItems else { return false }
+            let byID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            guard items.allSatisfy({ byID[$0.id] == $0 }) else { return false }
+        } else if old.conversationItems != nil { return false }
+        return dependencyFolders.allSatisfy { folder in
+            old.dependencyFolders.contains {
+                guard $0.path == folder.path, $0.identity == folder.identity, $0.verifiedLock == folder.verifiedLock else { return false }
+                guard let before = $0.pinnedInventory, let after = folder.pinnedInventory else { return $0 == folder }
+                return before.covers(after)
+            }
+        }
+    }
+
     var confirmationName: String {
         if isCodexHistory { return "Codex" }
         if isClaudeHistory { return "Claude Code" }
@@ -1297,7 +1324,7 @@ final class CleanupModel: ObservableObject {
     }
     private var approvedRemoval: Removal?
     private var sharedChoices: [String: CleanupItem] = [:]
-    private var invalidatedSharedMarks = Set<String>()
+    private var invalidatedMarks = Set<String>()
     private var sourceChoices: [String: (row: CleanupRow, checked: Bool)] = [:]
     private var individualChoices: [String: WorktreeRow] = [:] { didSet { cachedPlan = nil } }
     private var worktreeChoices: [String: (identity: WorktreeDirectoryID, warning: String?, loginUsers: Set<uid_t>, checked: Bool)] = [:]
@@ -1603,6 +1630,7 @@ final class CleanupModel: ObservableObject {
     }
 
     func canSelect(_ item: CleanupItem) -> Bool {
+        guard item.visible(in: filter) else { return false }
         if !item.sharedAccess.users.isEmpty && (filter != .all || item.pending) { return false }
         switch item {
         case .offer(let row): return canSelect(row)
@@ -1627,7 +1655,7 @@ final class CleanupModel: ObservableObject {
     }
 
     private func groupItems(_ node: CleanupNode) -> [CleanupItem] {
-        node.selectableItems ?? CleanupNode.bulkItems(node.items)
+        (node.selectableItems ?? CleanupNode.bulkItems(node.items)).filter { $0.visible(in: filter) }
     }
 
     func canToggle(_ node: CleanupNode) -> Bool {
@@ -1725,8 +1753,12 @@ final class CleanupModel: ObservableObject {
             guard hasSharedAccess, current.map({ old.matchesSharedSelection($0) }) != true else { return nil }
             return old.id
         })
+        invalidateMarks(invalid)
+    }
+
+    private func invalidateMarks(_ invalid: Set<String>) {
         guard !invalid.isEmpty else { return }
-        invalidatedSharedMarks.formUnion(invalid)
+        invalidatedMarks.formUnion(invalid)
         for id in invalid {
             sharedChoices.removeValue(forKey: id)
             individualChoices.removeValue(forKey: id)
@@ -1743,8 +1775,9 @@ final class CleanupModel: ObservableObject {
         for old in items {
             let item = currentItem(old)
             if on {
+                guard item.visible(in: filter) else { continue }
                 if !item.sharedAccess.users.isEmpty && (!individually || !hasSharedApproval(item)) { continue }
-                invalidatedSharedMarks.remove(item.id)
+                invalidatedMarks.remove(item.id)
             } else {
                 sharedChoices.removeValue(forKey: item.id)
                 updated.remove(item.id)
@@ -2129,7 +2162,7 @@ final class CleanupModel: ObservableObject {
         let suppressed = uncheckedGroups.isEmpty ? [] : Set(sections.flatMap { $0.suppressingDefaults(in: uncheckedGroups) })
         var marks = pendingMarks
         let updatedActions = Dictionary(worktrees.compactMap { row -> (String, WorktreeAction)? in
-            guard row.canSelectForCleanup, !invalidatedSharedMarks.contains(row.id),
+            guard row.canSelectForCleanup, !invalidatedMarks.contains(row.id),
                   hasSharedApproval(.worktree(row)) else { return nil }
             guard !row.checkingState, !row.measuringSize, let identity = row.node.identity else { return nil }
             if let mark = marks.removeValue(forKey: row.id), case .worktree(let approved) = mark,
@@ -2152,7 +2185,7 @@ final class CleanupModel: ObservableObject {
         if updatedActions != actions { actions = updatedActions }
         let updated = Set(windowOffers.map(currentOffer).compactMap { row -> String? in
             guard !row.isMeasuring, row.conversationFilter == nil || row.conversationFilter == conversationFilter,
-                  !invalidatedSharedMarks.contains(row.id), hasSharedApproval(.offer(row)) else { return nil }
+                  !invalidatedMarks.contains(row.id), hasSharedApproval(.offer(row)) else { return nil }
             if let mark = marks.removeValue(forKey: row.id), case .offer(let approved) = mark {
                 if approved.warning == row.warning, approved.operation == row.operation, approved.paths == row.paths,
                    approved.identities == row.identities, approved.safety == row.safety,
@@ -2571,6 +2604,15 @@ final class CleanupModel: ObservableObject {
         var offers = selectedRows
         var plan = worktreePlan
         let allowTermination = filter == .all
+        if !allowTermination {
+            let marked = offers.map(CleanupItem.offer) + plan.deletions.map(CleanupItem.worktree)
+            let invalid = Set(marked.filter { !$0.visible(in: .safe) }.map(\.id))
+            if !invalid.isEmpty {
+                invalidateMarks(invalid)
+                reportCancelledMark()
+                return nil
+            }
+        }
         guard allowTermination || (!offers.contains { !$0.sharedAccess.users.isEmpty || ($0.conversationItems == nil && !$0.processUsers.isEmpty) }
             && !plan.deletions.contains { !$0.sharedAccess.users.isEmpty || $0.isInUse }) else { return nil }
         guard offers.isEmpty || scanContext != nil else { return nil }
@@ -2898,10 +2940,16 @@ final class CleanupModel: ObservableObject {
                 guard let self, self.removalRefresh === token else { return }
                 let newRows = Dictionary(refreshed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let checkedIDs = Set(candidates.map(\.id))
+                var invalid = Set<String>()
                 if !checkedIDs.isEmpty, refreshedContext != nil {
                     self.rows = self.rows.map { old in
-                        if let new = newRows[old.id] { return new }
                         guard checkedIDs.contains(old.id) else { return old }
+                        if self.selected.contains(old.id) {
+                            if let new = newRows[old.id], new.staysWithin(old) {
+                                self.sourceChoices[old.id] = (new, true)
+                            } else { invalid.insert(old.id) }
+                        }
+                        if let new = newRows[old.id] { return new }
                         var unavailable = old
                         unavailable.operation = .none
                         unavailable.estimate = nil
@@ -2912,6 +2960,15 @@ final class CleanupModel: ObservableObject {
                 if let copies {
                     let newCopies = Dictionary(copies.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                     let hiddenPaths = Set(copies.hidden.values.flatMap { $0.keys })
+                    for old in self.worktrees where repos.contains(old.repoRoot) && self.actions[old.id] == .delete {
+                        guard let row = newCopies[old.id], row.node.identity == old.node.identity,
+                              row.node.head == old.node.head, row.warning == old.warning,
+                              row.sharedAccess.users == old.sharedAccess.users, row.processUsers.isSubset(of: old.processUsers),
+                              !row.usageUnknown, old.matchesPreviewLosses(row) else {
+                            invalid.insert(old.id)
+                            continue
+                        }
+                    }
                     self.worktrees = self.worktrees.filter { !hiddenPaths.contains($0.id) }.map { old in
                         guard var current = newCopies[old.id] else { return old }
                         if current.usageUnknown { current.sharedAccess = old.sharedAccess }
@@ -2920,6 +2977,10 @@ final class CleanupModel: ObservableObject {
                     for repo in repos { self.hiddenWorktrees[repo] = copies.hidden[repo] }
                     self.backups = (self.backups.filter { !repos.contains($0.repoRoot) } + copies.backups)
                         .sorted { $0.date > $1.date }
+                }
+                if !invalid.isEmpty {
+                    self.invalidateMarks(invalid)
+                    self.reportCancelledMark()
                 }
                 self.publishDisk(disk)
                 self.refreshSelectionSize(force: true)
@@ -2950,7 +3011,7 @@ extension CleanupModel {
             return part
         }
         cachedSections[filter] = result
-        cachedVisibleIDs[filter] = Set(result.flatMap(\.items).map(\.id))
+        cachedVisibleIDs[filter] = Set(result.flatMap(\.items).filter { $0.visible(in: filter) }.map(\.id))
         cachedCheckAll[filter] = result.flatMap(groupItems)
         return result
     }

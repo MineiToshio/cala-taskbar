@@ -18,6 +18,7 @@ final class CleanupTests: XCTestCase {
         node.lastActivity = Date(timeIntervalSinceNow: -172_800)
         let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: node, deleteBytes: 1024)
         let model = CleanupModel()
+        model.filter = .all
         model.worktrees = [copy]
         model.setAction(copy.id, .delete)
         model.selected.insert("__trash")
@@ -44,6 +45,7 @@ final class CleanupTests: XCTestCase {
         let sb = try WTSandbox(), path = sb.base + "/done"
         try sb.addWorktree(path, branch: "done")
         let model = CleanupModel()
+        model.filter = .all
         let row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 4096)
         model.worktrees = [row]
         model.setAction(row.id, .delete)
@@ -123,6 +125,7 @@ final class CleanupTests: XCTestCase {
 
     func testPendingJointTotalIsProvisionalAndUpperBoundsStaySeparate() {
         let model = CleanupModel()
+        model.filter = .all
         model.rows = [
             .init(id: "xcode:one", source: .xcode, title: "A", detail: "", measureRoots: ["/fixture/a"],
                   safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: 200_000_000, kind: .exact),
@@ -306,6 +309,7 @@ final class CleanupTests: XCTestCase {
         try sb.addWorktree(path, branch: "finished")
         let copy = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), deleteBytes: 1024)
         let model = CleanupModel()
+        model.filter = .all
         model.beginWindowSession()
         model.worktrees = [copy]
         model.setAction(copy.id, .delete)
@@ -549,6 +553,7 @@ final class CleanupTests: XCTestCase {
     // Busy: every reported path (working folders and open files), once each; sockets and pipes are not paths.
     func testCleanupTotalsSeparateExactAndReportedEstimates() {
         let model = CleanupModel()
+        model.filter = .all
         let permanent = CleanupRow(id: "docker:cache", source: .docker, title: "Docker", detail: "",
             safety: .review, recognized: true, autoMarkable: false,
             estimate: .init(bytes: 500_000_000, kind: .reported), operation: .commands([]))
@@ -1483,6 +1488,7 @@ final class CleanupTests: XCTestCase {
         let path = sb.base + "/copy"
         try sb.addWorktree(path, branch: "first")
         let model = CleanupModel()
+        model.filter = .all
         let first = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, path), agentManaged: true, deleteBytes: 1024)
         model.worktrees = [first]
         model.setAction(path, .delete)
