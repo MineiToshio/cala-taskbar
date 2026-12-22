@@ -1827,10 +1827,15 @@ final class UsageService: ObservableObject {
                 cache.restoreClaudeReading(into: &states[0], login: login, now: now)
             }
         }
-        if provider == .codex, let reading = state.reading, let login,
-           reading.date < (login.switchedAt ?? .distantPast) || (reading.codexProfile != nil && reading.codexProfile != login.profile.rawValue) {
-            states[index(provider)].reading = nil
-            states[index(provider)].windowObservations.removeAll()
+        if provider == .codex, let reading = state.reading {
+            if let login {
+                if reading.date < (login.switchedAt ?? .distantPast)
+                    || (reading.codexProfile != nil && reading.codexProfile != login.profile.rawValue) {
+                    states[index(provider)].clearReading()
+                }
+            } else if signedIn && quotaHistory.codexAccountDiffers(account?.account, directory: directory) {
+                states[index(provider)].clearReading()
+            }
         }
         if provider == .codex && account == nil && states[index(provider)].reading?.codexRolloutIdentified == true {
             states[index(provider)].reading?.codexRolloutIdentified = false
