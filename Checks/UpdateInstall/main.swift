@@ -98,7 +98,7 @@ final class Fixture {
         dir = root.appendingPathComponent(UUID().uuidString)
         target = dir.appendingPathComponent("Cala.app")
         let cache = dir.appendingPathComponent("cache")
-        image = cache.appendingPathComponent("local.cala/Updates/1.1.0-2/download.dmg")
+        image = cache.appendingPathComponent("local.cala/Updates/1.1.0-2/" + UUID().uuidString + ".dmg")
         tools.cacheDirectory = cache
         try mkdir(image.deletingLastPathComponent())
         try mkdir(dir)
@@ -324,7 +324,7 @@ func suite() throws {
     try fm.createSymbolicLink(at: releaseDir, withDestinationURL: cache.dir)
     let outside = cache.dir.appendingPathComponent(file.savedURL.lastPathComponent)
     try mkdir(outside)
-    try file.receive(movedCache.appendingPathComponent("download.dmg"), size: base.dmg.size)
+    try file.receive(movedCache.appendingPathComponent(cache.image.lastPathComponent), size: base.dmg.size)
     file.discard()
     check(fm.fileExists(atPath: outside.path) && !fm.fileExists(atPath: file.pinnedURL.path), "pinned download and unlink")
     do { _ = try DownloadFile(base: baseDir, manifest: base, saved: nil); check(false, "symlink cache rejected") }
@@ -339,13 +339,31 @@ func suite() throws {
     let link = updates.appendingPathComponent("1.0.2-3")
     try mkdir(oldCache)
     try mkdir(emptyCache)
-    try imageBytes.write(to: oldCache.appendingPathComponent("old.dmg"))
+    for folder in [oldCache, emptyCache] { try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+    try imageBytes.write(to: oldCache.appendingPathComponent(UUID().uuidString + ".dmg"))
+    let mixed = updates.appendingPathComponent("1.0.3-4")
+    try fm.createDirectory(at: mixed, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let otherFile = mixed.appendingPathComponent("old.dmg")
+    let otherLink = mixed.appendingPathComponent(UUID().uuidString + ".dmg")
+    try imageBytes.write(to: otherFile)
+    try fm.createSymbolicLink(at: otherLink, withDestinationURL: retained.target)
     try fm.createSymbolicLink(at: link, withDestinationURL: retained.dir)
     DownloadFile.removeSuperseded(in: cacheBase, keeping: base)
     let reused = try DownloadFile(base: cacheBase, manifest: base, saved: retained.image)
     check(current.cached && reused.cached && reused.savedURL == current.savedURL, "current retry image survives cache cleanup")
     check(!fm.fileExists(atPath: oldCache.path) && !fm.fileExists(atPath: emptyCache.path), "superseded cache folders removed")
     check(fm.fileExists(atPath: link.path) && fm.fileExists(atPath: retained.target.path), "cache cleanup ignores symlinks")
+
+    check(try Data(contentsOf: otherFile) == imageBytes && fm.fileExists(atPath: otherLink.path),
+          "only managed images in a release folder are removed")
+    let redirected = retained.dir.appendingPathComponent("redirected")
+    try mkdir(redirected)
+    try fm.createSymbolicLink(at: redirected.appendingPathComponent("local.cala"),
+                              withDestinationURL: cacheBase.appendingPathComponent("local.cala"))
+    let untouched = mixed.appendingPathComponent(UUID().uuidString + ".dmg")
+    try imageBytes.write(to: untouched)
+    DownloadFile.removeSuperseded(in: redirected, keeping: base)
+    check(try Data(contentsOf: untouched) == imageBytes, "cache cleanup rejects an intermediate link")
 
     let live = try Fixture()
     let support = live.tools.supportDirectory()
@@ -466,10 +484,19 @@ func suite() throws {
     let preparedSupport = prepared.tools.supportDirectory()
     let pendingPreparation = UpdateJournal(from: "1.0.0+99999", to: "1.1.0+2",
         previous: prepared.dir.appendingPathComponent(".cala-update.prepared/previous/Cala.app").path, transaction: UUID())
+    let abandoned = try pendingPreparation.stage(for: prepared.target)
+    try fm.createDirectory(at: abandoned, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let unrelated = abandoned.appendingPathComponent("block-not-a-reserve")
+    try imageBytes.write(to: unrelated)
+    let reserve = abandoned.appendingPathComponent("block-" + UUID().uuidString)
+    try Data().write(to: reserve)
     try pendingPreparation.write(in: preparedSupport)
     guard case .installed = prepared.run() else { check(false, "abandoned preparation can retry the same build"); return }
     check(try UpdateJournal.sharedBlocksUnderLock(target: prepared.target).isEmpty
           && prepared.tools.blocked().isEmpty, "abandoned preparation creates no block")
+
+    check(try Data(contentsOf: unrelated) == imageBytes && !fm.fileExists(atPath: reserve.path),
+          "preparation recovery removes only the helper reservation")
 
     let relocated = try Fixture()
     let movedSupport = relocated.tools.supportDirectory()
@@ -561,6 +588,11 @@ func suite() throws {
     check(verification(stale.run(localFile: wrongFile)), "stale cache path rejected")
     check(try snapshot(stale.target) == oldBytes, "stale cache path cannot delete installed files")
 
+    let unmanaged = stale.image.deletingLastPathComponent().appendingPathComponent("other.dmg")
+    try Data("other".utf8).write(to: unmanaged)
+    check(verification(stale.run(localFile: unmanaged)) && fm.fileExists(atPath: unmanaged.path),
+          "a cache filename not created by the downloader is left alone")
+
     let inputLink = try Fixture()
     try fm.removeItem(at: inputLink.image)
     try fm.createSymbolicLink(at: inputLink.image, withDestinationURL: old.appendingPathComponent(resource))
@@ -574,6 +606,20 @@ func suite() throws {
     }
     try race.cleanFailure("target inode changed", unchanged: false) { $0 == .busy }
     check(try snapshot(target) == oldBytes && snapshot(elsewhere) == oldBytes, "replacement not overwritten")
+
+    let replacedStage = try Fixture()
+    var replacement: URL?
+    replacedStage.tools.beforeSwap = {
+        let pending = try UpdateJournal.read(in: replacedStage.tools.supportDirectory())!
+        let staged = URL(fileURLWithPath: pending.previous)
+        try fm.moveItem(at: staged, to: staged.deletingLastPathComponent().appendingPathComponent("moved"))
+        try mkdir(staged)
+        replacement = staged.appendingPathComponent("other")
+        try imageBytes.write(to: replacement!)
+        throw InstallResult.deferred
+    }
+    check(replacedStage.run() == .deferred, "cancel after stage replacement")
+    check(try Data(contentsOf: replacement!) == imageBytes, "cancelling preserves a replacement stage entry")
 
     let lateRace = try Fixture()
     let path = lateRace.target, moved = lateRace.dir.appendingPathComponent("moved")

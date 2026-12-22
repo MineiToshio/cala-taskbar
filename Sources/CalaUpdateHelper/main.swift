@@ -153,15 +153,20 @@ private struct Watch {
                                       "reserve shared blocked build")
         close(sharedFD)
         defer { unlinkat(stageFD, sharedReserve, 0) }
-        let stageRoot = try pinned(stageFD)
-        func clean() throws {
-            for child in try FileManager.default.contentsOfDirectory(atPath: stageRoot.path) {
-                try FileManager.default.removeItem(at: stageRoot.appendingPathComponent(child))
+        func clean(_ staged: Int32) throws {
+            guard matchesEntry(staged, in: previousFD) else { throw Failure("Unexpected staged bundle") }
+            try FileManager.default.removeItem(at: pinned(previousFD).appendingPathComponent("Cala.app"))
+            unlinkat(stageFD, sharedReserve, 0)
+            var previousInfo = stat(), namedPrevious = stat()
+            if fstat(previousFD, &previousInfo) == 0,
+               fstatat(stageFD, "previous", &namedPrevious, AT_SYMLINK_NOFOLLOW) == 0,
+               previousInfo.st_dev == namedPrevious.st_dev, previousInfo.st_ino == namedPrevious.st_ino {
+                unlinkat(stageFD, "previous", AT_REMOVEDIR)
             }
             var entry = stat()
             if fstatat(parentFD, stage.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) == 0,
                entry.st_dev == stageInfo.st_dev, entry.st_ino == stageInfo.st_ino {
-                guard unlinkat(parentFD, stage.lastPathComponent, AT_REMOVEDIR) == 0 else { throw posixFailure("remove stage") }
+                guard unlinkat(parentFD, stage.lastPathComponent, AT_REMOVEDIR) == 0 || errno == ENOTEMPTY else { throw posixFailure("remove stage") }
             }
         }
         if arm {
@@ -176,7 +181,10 @@ private struct Watch {
         }
         guard matchesEntry(new, in: parentFD), matchesEntry(old, in: previousFD) else {
             // An interrupted preparation may still have A installed. Only reopen the pinned A.
-            if matchesEntry(old, in: parentFD) { try validateOld(in: parentFD); try reopen() }
+            if matchesEntry(old, in: parentFD), FileManager.default.fileExists(atPath: pendingURL.path) {
+                try validateOld(in: parentFD)
+                try reopen()
+            }
             return
         }
         func accepted() -> Bool {
@@ -188,7 +196,7 @@ private struct Watch {
             return body == "healthy " + executableID || body == "quit " + executableID
         }
         func finishAccepted() throws {
-            try clean()
+            try clean(old)
             try FileManager.default.removeItem(at: pendingURL)
             unlink(marker.path)
         }
@@ -253,7 +261,7 @@ private struct Watch {
             sharedRecorded = saveSharedBlock()
         }
         if recorded {
-            try clean()
+            try clean(new)
             unlink(marker.path)
             if unlink(rollback.path) != 0 && errno != ENOENT { throw posixFailure("remove rollback marker") }
             try FileManager.default.removeItem(at: pendingURL)

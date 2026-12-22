@@ -734,6 +734,7 @@ final class UpdateService: ObservableObject {
             }
             return
         }
+        guard pending.target.path == site.target.path || (AppLocation.isInstalled && site.target.lastPathComponent == "Cala.app") else { return }
         if pending.producedRunning(site.running.identity, target: site.target) {
             pending.scheduleHealth(in: support, runningBundle: site.target, delay: max(0, 20 - Date().timeIntervalSince(launched)),
                                    work: work) {
