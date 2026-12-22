@@ -288,7 +288,10 @@ final class CleanupTests: XCTestCase {
             return 42
         }
         let model = CleanupModel(selectionEstimator: estimator)
+        var reads = 0
+        model.readRunningApps = { reads += 1; return [] }
         model.beginWindowSession()
+        XCTAssertEqual(reads, 1)
         model.rows = ["/fixture/one", "/fixture/two"].map { path in
             .init(id: "xcode:" + path, source: .xcode, title: "", detail: "", measureRoots: [path],
                   safety: .safe, recognized: true, autoMarkable: true, estimate: .init(bytes: 200_000_000, kind: .exact),
@@ -299,6 +302,9 @@ final class CleanupTests: XCTestCase {
         model.closeWindow()
         model.scan(.manual)
         wait(for: [cancelled], timeout: 3)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        XCTAssertEqual(reads, 1)
         XCTAssertFalse(model.scanning)
         XCTAssertFalse(model.reviewing)
         XCTAssertEqual(model.selectionBytes, 0)

@@ -1551,6 +1551,8 @@ final class CleanupModel: ObservableObject {
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 
+    var readRunningApps: () -> [RunningAppInfo] = CleanupModel.currentApps
+
     static func currentApps() -> [RunningAppInfo] {
         NSWorkspace.shared.runningApplications.map {
             .init(bundleID: $0.bundleIdentifier, name: $0.localizedName, executableName: $0.executableURL?.lastPathComponent)
@@ -1564,7 +1566,8 @@ final class CleanupModel: ObservableObject {
     }
 
     private func refreshRunning() {
-        let apps = Self.currentApps()
+        guard isWindowOpen else { return }
+        let apps = readRunningApps()
         guard Set(apps) != Set(runningApps) else { return }
         let selectionChanged = rows.contains { $0.appBlockReason(apps) != $0.appBlockReason(runningApps) }
         runningApps = apps
@@ -2150,6 +2153,7 @@ final class CleanupModel: ObservableObject {
     func beginWindowSession() -> Bool {
         guard !isWindowOpen else { return false }
         isWindowOpen = true
+        refreshRunning()
         if deletionRun != nil { showRemoval = true }
         refreshSelectionSize()
         return true
