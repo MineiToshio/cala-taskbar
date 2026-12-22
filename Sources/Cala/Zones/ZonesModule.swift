@@ -49,7 +49,8 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         var key: String
         var layouts: [UUID]
         var current: Int?
-        var expanded = false
+        var expansion: ZoneStripExpansion?
+        var expanded: Bool { expansion != nil }
         var dwell = ZoneStripDwell()
         var point = CGPoint.zero
     }
@@ -484,11 +485,11 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
         state.point = point
         let count = state.layouts.count
         let inside = ZoneStripGeometry.inside(point, expanded: state.expanded, usable: screen.usable,
-                                              count: count, current: state.current, pill: strip.pillSize)
+                                              count: count, current: state.expansion?.anchor, pill: strip.pillSize)
         if inside != state.expanded {
-            state.expanded = inside
+            state.expansion = inside ? ZoneStripExpansion(anchor: state.current) : nil
             state.dwell.reset()
-            strip.setExpanded(inside)
+            strip.setExpansion(state.expansion)
         }
         stripState = state
         if state.expanded {
@@ -524,7 +525,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
     private func stripSuspends(_ point: CGPoint, state: StripState, usable: CGRect) -> Bool {
         ZoneStripGeometry.suspendsPicking(point, expanded: state.expanded, usable: usable,
-                                          count: state.layouts.count, current: state.current)
+                                          count: state.layouts.count, current: state.expansion?.anchor)
     }
 
     /// For a release: whether the cursor (CG point) is inside the expanded strip.
@@ -536,10 +537,10 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
 
     /// Dwell progress for the item under the (possibly resting) pointer; switches the layout when it completes.
     private func stripTick() {
-        guard isRunning, var state = stripState, state.expanded, let session,
+        guard isRunning, var state = stripState, let expansion = state.expansion, let session,
               tap?.isInZonesMode(generation: session.generation) == true,
               let screen = session.screens.first(where: { $0.index == state.screenIndex }) else { return }
-        let geometry = ZoneStripGeometry.expanded(usable: screen.usable, count: state.layouts.count, current: state.current)
+        let geometry = expansion.geometry(usable: screen.usable, count: state.layouts.count)
         let item = ZoneStripGeometry.item(at: state.point, in: geometry)
         let output = state.dwell.update(item: item, now: CACurrentMediaTime(), current: state.current)
         stripState = state
@@ -601,6 +602,7 @@ final class ZonesModule: CalaModule, ZonesStatusMenuProvider, ObservableObject {
             return
         }
         // Rebuild the overlay for the new arrangement and keep zones mode on.
+        closeStrip()
         session = rebuilt
         showOverlay(rebuilt)
         if let snapshot = tap?.takeSnapshot() { updateTarget(point: snapshot.point, command: snapshot.command) }

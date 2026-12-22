@@ -1659,6 +1659,25 @@ do {
     _ = d.update(item: 6, now: 0, current: 0)
     d.reset()
     expect("Dwell: leaving the strip (reset) cancels the dwell", d.hovered == nil && d.update(item: nil, now: 1, current: 0) == .idle)
+
+    for count in [10, 14] {
+        var current = 0
+        let expansion = ZoneStripExpansion(anchor: current)
+        let initial = expansion.geometry(usable: usable, count: count)
+        let target = initial.items[6]
+        let point = CGPoint(x: target.frame.midX, y: target.frame.midY)
+        var dwell = ZoneStripDwell()
+        var switches: [Int] = []
+        for tick in 0...180 {
+            let geometry = expansion.geometry(usable: usable, count: count)
+            let item = ZoneStripGeometry.item(at: point, in: geometry)
+            if case .switchTo(let index) = dwell.update(item: item, now: Double(tick) / 60, current: current) {
+                switches.append(index)
+                current = index
+            }
+        }
+        expect("A resting pointer switches to the pointed layout once with \(count) layouts", switches == [target.index])
+    }
 }
 
 // MARK: Store and displays

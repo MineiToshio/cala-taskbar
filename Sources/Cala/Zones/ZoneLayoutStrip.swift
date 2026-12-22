@@ -13,7 +13,7 @@ final class ZoneLayoutStrip {
     private var panel: NSPanel?
     private var view: ZoneStripView?
     private var usable = CGRect.zero
-    private(set) var isExpanded = false
+    private var expansion: ZoneStripExpansion?
 
     var isVisible: Bool { panel != nil }
 
@@ -27,7 +27,6 @@ final class ZoneLayoutStrip {
         precondition(Thread.isMainThread)
         close()
         self.usable = usable
-        isExpanded = false
         let panel = NSPanel(contentRect: ZoneStripGeometry.collapsed(usable: usable, pill: ZoneStripGeometry.grip).panel,
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -53,9 +52,8 @@ final class ZoneLayoutStrip {
         }
     }
 
-    func setExpanded(_ expanded: Bool) {
-        guard isExpanded != expanded else { return }
-        isExpanded = expanded
+    func setExpansion(_ expansion: ZoneStripExpansion?) {
+        self.expansion = expansion
         view?.hover = nil
         layout()
     }
@@ -77,8 +75,7 @@ final class ZoneLayoutStrip {
 
     /// The expanded body, for placing the name toast under it.
     var expandedBody: CGRect? {
-        guard let view else { return nil }
-        return ZoneStripGeometry.expanded(usable: usable, count: view.entries.count, current: view.current).body
+        view?.expanded?.body
     }
 
     /// Offscreen render for `--snapshot`: the pill or the expanded strip over a neutral backdrop, at 2x.
@@ -122,12 +119,13 @@ final class ZoneLayoutStrip {
         panel.close()
         self.panel = nil
         view = nil
+        expansion = nil
     }
 
     private func layout() {
         guard let panel, let view else { return }
-        if isExpanded {
-            let geometry = ZoneStripGeometry.expanded(usable: usable, count: view.entries.count, current: view.current)
+        if let expansion {
+            let geometry = expansion.geometry(usable: usable, count: view.entries.count)
             view.expanded = geometry
             panel.setFrame(geometry.panel, display: false)
         } else {
