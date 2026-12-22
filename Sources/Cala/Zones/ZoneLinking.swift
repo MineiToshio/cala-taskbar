@@ -105,16 +105,20 @@ enum ZoneLinking {
                 : abs(z.x - reference.x) <= tolerance && abs(z.w - reference.w) <= tolerance
         }.sorted { horizontal ? zones[$0].x < zones[$1].x : zones[$0].y < zones[$1].y }
         guard members.count > 1 else { return [:] }
-        let total = members.map { horizontal ? zones[$0].w : zones[$0].h }.reduce(0, +)
-        let share = total / Double(members.count)
-        var cursor = horizontal ? zones[members[0]].x : zones[members[0]].y
+        let first = zones[members[0]]
+        let start = horizontal ? first.x : first.y
+        var farEdge = start
+        let gaps = members.map { i in
+            let zone = zones[i]
+            let gap = max(0, (horizontal ? zone.x : zone.y) - farEdge)
+            farEdge = max(farEdge, horizontal ? zone.maxX : zone.maxY)
+            return gap
+        }
+        let share = (farEdge - start - gaps.reduce(0, +)) / Double(members.count)
+        var cursor = start
         var changed: [Int: ZoneRect] = [:]
-        for (rank, i) in members.enumerated() {
-            if rank > 0 {
-                let previous = zones[members[rank - 1]]
-                let gap = horizontal ? zones[i].x - previous.maxX : zones[i].y - previous.maxY
-                cursor += max(0, gap)
-            }
+        for (i, gap) in zip(members, gaps) {
+            cursor += gap
             var zone = zones[i]
             if horizontal { zone.x = cursor; zone.w = share } else { zone.y = cursor; zone.h = share }
             cursor += share

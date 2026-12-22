@@ -763,14 +763,15 @@ final class ZoneEditorSession {
 
     /// Equal widths for the selected zone's row (horizontally) or heights for its column.
     func equalizeZones(horizontally: Bool) {
-        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect) else { return }
-        setRects(ZoneLinking.equalized(zones, index: index, horizontal: horizontally))
+        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect),
+              let changes = equalizedRects(zones, index: index, horizontally: horizontally) else { return }
+        setRects(changes)
     }
 
     /// Whether the selected zone has row (or column) mates to share sizes with (and, Linked, the result tiles).
     func canEqualize(horizontally: Bool) -> Bool {
-        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect) else { return false }
-        let changes = ZoneLinking.equalized(zones, index: index, horizontal: horizontally)
+        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect),
+              let changes = equalizedRects(zones, index: index, horizontally: horizontally) else { return false }
         let zone = zones[index]
         let mates = zones.filter { other in
             horizontally ? abs(other.y - zone.y) <= ZoneLinking.tolerance && abs(other.h - zone.h) <= ZoneLinking.tolerance
@@ -780,6 +781,12 @@ final class ZoneEditorSession {
         var result = zones
         for (i, r) in changes { result[i] = r }
         return ZoneTiling.tiles(result)
+    }
+
+    private func equalizedRects(_ zones: [ZoneRect], index: Int, horizontally: Bool) -> [Int: ZoneRect]? {
+        let changes = ZoneLinking.equalized(zones, index: index, horizontal: horizontally)
+        let minimum = horizontally ? minimumSize.w : minimumSize.h
+        return changes.values.allSatisfy { (horizontally ? $0.w : $0.h) >= minimum - 1e-9 } ? changes : nil
     }
 
     /// Arrow keys: 8 pt, or a twelfth of the screen with Shift. Free mode only (Linked zones move by dividers).

@@ -496,6 +496,20 @@ expect("Equal widths shares the row evenly and keeps its outer edges; a lone zon
        && ZoneLinking.equalized(centreWide, index: 0, horizontal: false).isEmpty
        && near(ZoneLinking.equalized([rect(0, 0, 0.2, 1), rect(0.3, 0, 0.6, 1)], index: 1, horizontal: true)[1]!,
                rect(0.5, 0, 0.4, 1)))
+let duplicatedColumn = rect(0.5, 0, 0.5, 1)
+let duplicatedRow = rect(0, 0.5, 1, 0.5)
+let equalDuplicatesX = ZoneLinking.equalized([duplicatedColumn, duplicatedColumn], index: 0, horizontal: true)
+let equalDuplicatesY = ZoneLinking.equalized([duplicatedRow, duplicatedRow], index: 0, horizontal: false)
+expect("Equalizing duplicated zones on the right or bottom preserves the outer edges",
+       near(equalDuplicatesX[0] ?? duplicatedColumn, rect(0.5, 0, 0.25, 1))
+       && near(equalDuplicatesX[1] ?? duplicatedColumn, rect(0.75, 0, 0.25, 1))
+       && near(equalDuplicatesY[0] ?? duplicatedRow, rect(0, 0.5, 1, 0.25))
+       && near(equalDuplicatesY[1] ?? duplicatedRow, rect(0, 0.75, 1, 0.25)))
+let nestedRow = [rect(0, 0, 0.5, 1), rect(0.1, 0, 0.1, 1), rect(0.7, 0, 0.3, 1)]
+let equalNested = ZoneLinking.equalized(nestedRow, index: 0, horizontal: true)
+expect("Equalizing a row with nested zones preserves its actual gap",
+       near(equalNested[2] ?? nestedRow[2], rect(1 - 0.8 / 3, 0, 0.8 / 3, 1))
+       && near(equalNested[1] ?? nestedRow[1], rect(0.8 / 3, 0, 0.8 / 3, 1)))
 expect("Centre actions put the zone's centre on the screen's centre line",
        near(ZoneLinking.centered(rect(0.1, 0.2, 0.3, 0.4), horizontally: true), rect(0.35, 0.2, 0.3, 0.4))
        && near(ZoneLinking.centered(rect(0.1, 0.2, 0.3, 0.4), horizontally: false), rect(0.1, 0.3, 0.3, 0.4)))
