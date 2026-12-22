@@ -49,18 +49,16 @@ struct DockerCleanupSource: CleanupSource {
         let eligible = commands.filter { allowed.contains($0) }
         guard !eligible.isEmpty, let identity = row.identities[socket] else { return result }
         var removed = 0
-        func partial(_ reason: String? = nil) -> CleanupRunResult {
-            let skipped = approved.count - removed
-            return .init(rowID: row.id, done: false, problems: reason.map { [$0] } ?? [],
-                         freedBytes: 0, skippedItems: skipped,
-                         partialDeletion: .init(deletedFolders: [String(removed)], keptFolders: [reason ?? String(skipped)]))
-        }
+        var problem: String?
         for batch in Self.batches(eligible) {
             guard localListener(socket, home: ctx.home),
                   CleanupFS.Identity.read(socket) == identity else {
-                if removed > 0 { return partial(result.problems.first) }
-                result.deletionWasBlocked = true
-                return result
+                if removed == 0 {
+                    result.deletionWasBlocked = true
+                    return result
+                }
+                problem = result.problems.first
+                break
             }
             var action = batch[0]
             // Only combine targets from this row's identical, non-forced rm commands.
@@ -68,16 +66,45 @@ struct DockerCleanupSource: CleanupSource {
             ctx.deletionProgress?(.phase(.deleting))
             let output = session.run(action)
             guard session.succeeded(output) else {
-                let reason = session.problem(output, tool: "Docker")
-                if removed > 0 { return partial(reason) }
-                result.problems = [reason]
-                return result
+                problem = session.problem(output, tool: "Docker")
+                break
             }
             removed += batch.count
         }
+        // A single rm can succeed for only some of its targets.
+        var reconciled = false
+        if removed < approved.count, localListener(socket, home: ctx.home),
+           CleanupFS.Identity.read(socket) == identity,
+           let count = removedCount(approved, session),
+           CleanupFS.Identity.read(socket) == identity, localListener(socket, home: ctx.home) {
+            removed = count
+            reconciled = true
+        }
         // Reclaimed space inside the VM does not measure space freed on the Mac.
-        guard removed == approved.count else { return partial() }
-        return .init(rowID: row.id, done: true, freedBytes: 0)
+        if removed == approved.count { return .init(rowID: row.id, done: true, freedBytes: 0) }
+        if let problem { result.problems = [problem] }
+        guard removed > 0 else { return result }
+        let skipped = approved.count - removed
+        let kept = reconciled ? String(skipped) : problem ?? String(skipped)
+        return .init(rowID: row.id, done: false, problems: problem.map { [$0] } ?? [],
+                     freedBytes: 0, skippedItems: skipped,
+                     partialDeletion: .init(deletedFolders: [String(removed)], keptFolders: [kept]))
+    }
+
+    private func removedCount(_ approved: [ToolCommand], _ session: CleanupDeveloperToolSession) -> Int? {
+        guard var list = approved.first else { return nil }
+        let images = list.arguments.first == "image"
+        list.arguments = images ? ["image", "ls", "--quiet", "--no-trunc"]
+            : ["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"]
+        list.timeout = 20
+        list.stdoutLimit = 4 * 1024 * 1024
+        let output = session.run(list)
+        guard session.succeeded(output), output.stdoutComplete, output.stderr.isEmpty,
+              output.stdout.isEmpty || output.stdout.last == "\n" else { return nil }
+        let ids = Set(output.stdout.split(separator: "\n").map(String.init))
+        let pattern = images ? "^sha256:[0-9a-f]{64}$" : "^[0-9a-f]{64}$"
+        guard ids.allSatisfy({ $0.range(of: pattern, options: .regularExpression) != nil }) else { return nil }
+        return Set(approved.compactMap { $0.arguments.last }).subtracting(ids).count
     }
 
     private static var unbounded: String {

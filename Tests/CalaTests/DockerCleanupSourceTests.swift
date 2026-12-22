@@ -49,6 +49,43 @@ final class DockerCleanupSourceTests: XCTestCase {
         }
     }
 
+    func testFailedBatchCountsOnlyConfirmedRemovals() throws {
+        let list = ["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"]
+        for remaining in [nil, "invalid\n", stopped + "\n" + running + "\n", running + "\n", ""] {
+            let fixture = try docker(), ctx = fixture.context()
+            fixture.runner.outputs[containers] = .success(stopped + " exited\n" + running + " exited\n")
+            let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:containers" })
+            if let remaining { fixture.runner.outputs[list] = .success(remaining) }
+            let result = source.perform(row, ctx)
+            XCTAssertEqual(result.done, remaining == "")
+            XCTAssertEqual(result.partialDeletion, remaining == running + "\n"
+                ? .init(deletedFolders: ["1"], keptFolders: ["1"]) : nil)
+            XCTAssertEqual(fixture.runner.calls.last?.arguments, list)
+        }
+    }
+
+    func testFailedImageBatchRechecksTheSameDaemon() throws {
+        for changed in [false, true] {
+            let fixture = try docker()
+            var ctx = fixture.context(), local = source
+            var listener = "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
+            local.socketListener = { _ in listener }
+            let other = "sha256:" + String(repeating: "e", count: 64)
+            fixture.runner.outputs[images] = .success(unused + "\n" + unused + "\n" + other + "\n")
+            let row = try XCTUnwrap(local.discover(ctx).first { $0.id == "docker:images" })
+            ctx.deletionProgress = { _ in
+                fixture.runner.outputs[self.images] = .success(self.unused + "\n" + self.unused + "\n")
+                if changed { listener = "/usr/bin/ssh" }
+            }
+            let result = local.perform(row, ctx)
+            XCTAssertFalse(result.done)
+            XCTAssertEqual(result.partialDeletion, changed ? nil : .init(deletedFolders: ["1"], keptFolders: ["1"]))
+            XCTAssertEqual(fixture.runner.calls.filter { $0.arguments == images }.count, changed ? 2 : 3)
+            XCTAssertEqual(fixture.runner.calls.filter { $0.arguments.contains("rm") }.map(\.arguments),
+                           [["image", "rm", "--no-prune", unused, other]])
+        }
+    }
+
     func testFailedSecondBatchReportsFirstBatchAsDeleted() throws {
         let fixture = try docker()
         let ctx = fixture.context()
