@@ -4,8 +4,8 @@ import Foundation
 /// Identity of one cached message body. A body is only reused for the same account, mailbox, UIDVALIDITY epoch and UID,
 /// read by the same sanitizer/format version.
 struct MailBodyKey: Hashable {
-    /// Bump whenever MailMIME.content's output (sanitizer, inline images) or the stored format changes.
-    static let formatVersion = 2
+    /// Bump only when files already saved can no longer be shown or read: a bump leaves saved mail unavailable offline.
+    static let formatVersion = 1
 
     let account: String
     let mailbox: String

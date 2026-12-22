@@ -18,7 +18,7 @@ struct MailAttachment: Codable, Equatable, Hashable, Identifiable {
     var id: String { section }
 
     /// Decoded size estimate for display (base64 carries 3 bytes in 4).
-    var approximateBytes: Int { encoding == "base64" ? size * 3 / 4 : size }
+    var approximateBytes: Int { encoding == "base64" ? size / 4 * 3 + size % 4 * 3 / 4 : size }
 
     /// The part's bytes as the server sent them, with the transfer encoding undone. Base64 is read leniently (anything
     /// outside the alphabet is ignored and missing padding is added); nil only when nothing decodable remains.

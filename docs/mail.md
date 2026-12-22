@@ -201,7 +201,7 @@ Stores parsed `MailContent` (`html`, `text`, plus the attachment list), never ra
 | Tray turned off (`TrayModule` calls `stop()` then `purgeCache()`; `stop(purgingCache: true)` does the same) | Everything, 3 s later (`purgeAll`); a quick `start()` or turning the Tray on again cancels it (`cancelPendingPurge`). Hiding only the Mail item keeps the cache |
 | Quit, update relaunch (`isShuttingDown`) | Nothing: the cache survives |
 
-**When to bump `MailBodyKey.formatVersion`:** whenever `MailMIME.content`'s output changes (sanitizer rules, inline-image handling, anything that alters what a cached body would show) or the stored JSON format changes incompatibly. Old `.v<n>.json` files are not read; they age out through the 30-day and size trimming. Adding an optional field does not need a bump: `attachments` is optional in the file, and an entry without it triggers a `structure` fetch (`UID FETCH (UID BODYSTRUCTURE)`) to fill the list.
+**When to bump `MailBodyKey.formatVersion`:** only when bodies already saved can no longer be shown, or the stored JSON format changes incompatibly. A bump makes every saved message unavailable offline until it is downloaded again, so it needs the owner's approval; a parser correction does not need one, and a body saved before it keeps its old reading until it leaves the cache. After a bump, old `.v<n>.json` files are not read; they age out through the 30-day and size trimming. Adding an optional field does not need a bump: `attachments` is optional in the file, and an entry without it triggers a `structure` fetch (`UID FETCH (UID BODYSTRUCTURE)`) to fill the list.
 
 ### Partial fetch (`MailPartPlan`, `MailPartAssembler`)
 
