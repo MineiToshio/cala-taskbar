@@ -54,7 +54,7 @@ final class DiskSpaceCache: @unchecked Sendable {
     private var readCount = 0
     private var measuring = false
     private var generation = 0
-    private var callbacks: [(Reading) -> Void] = []
+    private var callbacks: [UUID: (Reading) -> Void] = [:]
 
     /// A reading and the order it was started in: a later-started measurement has a higher `sequence`, so a
     /// publisher can drop a result that is older than one it already showed.
@@ -109,11 +109,11 @@ final class DiskSpaceCache: @unchecked Sendable {
     }
 
     /// Returns the cached reading immediately. If it needs refreshing, calls back on main when it is ready.
-    func currentAsync(_ updated: @escaping (Reading) -> Void) -> Reading? {
+    func currentAsync(subscriber: UUID = UUID(), _ updated: @escaping (Reading) -> Void) -> Reading? {
         condition.withLock {
             let now = clock()
             if !isFresh(at: now) {
-                callbacks.append(updated)
+                callbacks[subscriber] = updated
                 if !measuring { scheduleMeasurement(startedAt: now) }
             }
             return cached.map { Reading(info: $0.info, sequence: $0.sequence) }
@@ -138,7 +138,7 @@ final class DiskSpaceCache: @unchecked Sendable {
                 scheduleMeasurement(startedAt: clock())
                 return nil
             }
-            let delivery = (Reading(info: cached.info, sequence: cached.sequence), callbacks)
+            let delivery = (Reading(info: cached.info, sequence: cached.sequence), Array(callbacks.values))
             callbacks.removeAll()
             return delivery
         }
@@ -210,6 +210,7 @@ struct DiskFolder: Identifiable, Equatable {
     var bytes: Int64?
     /// Some files could not be read (permissions), so the real size is at least `bytes`.
     var partial = false
+    var network = false
     /// Sub-paths skipped while measuring (they are listed as their own rows).
     var excluding: [String] = []
     var id: String { path }
@@ -227,6 +228,16 @@ final class DiskService: ObservableObject {
     private var lastScan = Date.distantPast
     private var lastExtra: [String] = []
     private var scan: ModuleCancellation?
+
+    static func remainder(used: Int64, folders: [DiskFolder]) -> Int64? {
+        guard !folders.isEmpty else { return nil }
+        var remaining = used
+        for folder in folders where !folder.network {
+            guard let bytes = folder.bytes else { return nil }
+            remaining = max(0, remaining - bytes)
+        }
+        return remaining
+    }
 
     static func extraPath(_ path: String, home: String) -> String? {
         let trimmed = path.trimmingCharacters(in: .whitespaces)
@@ -284,16 +295,18 @@ final class DiskService: ObservableObject {
             (h + "/.bun", "Bun", "shippingbox.fill"),
             ("/opt/homebrew", "Homebrew", "mug.fill"),
         ]
-        var seen = Set<String>()
+        let mounts = Self.mounts()
+        var seen: Set<String> = [h]
         var out: [DiskFolder] = []
-        func add(_ path: String, _ name: String, _ symbol: String, checkDirectory: Bool = true) {
-            let p = checkDirectory ? (path as NSString).standardizingPath : path
+        func add(_ path: String, _ name: String, _ symbol: String) {
+            let network = isNetworkPath(path, mounts: mounts)
+            let p = network ? path : (path as NSString).standardizingPath
             guard !seen.contains(p) else { return }
-            if checkDirectory {
+            if !network {
                 var isDir: ObjCBool = false
                 guard FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue else { return }
             }
-            seen.insert(p); out.append(DiskFolder(path: p, name: name, symbol: symbol, bytes: nil))
+            seen.insert(p); out.append(DiskFolder(path: p, name: name, symbol: symbol, bytes: nil, network: network))
         }
         for (p, n, s) in builtin { add(p, n, s) }
         add("/Users/Shared", tx("Shared (/Users/Shared)", "Compartido (/Users/Shared)"), "person.2.fill")
@@ -303,10 +316,9 @@ final class DiskService: ObservableObject {
         for u in others.sorted() where u != "Shared" && u != me && !u.hasPrefix(".") && u != "Guest" {
             add("/Users/" + u, tx("Account: ", "Sesión: ") + u, "person.fill")
         }
-        let mounts = extra.isEmpty ? [] : Self.mounts()
         for e in extra {
             if let p = extraPath(e, home: h) {
-                add(p, (p as NSString).lastPathComponent, "folder.badge.gearshape", checkDirectory: !isNetworkPath(p, mounts: mounts))
+                add(p, (p as NSString).lastPathComponent, "folder.badge.gearshape")
             }
         }
         // Everything else in the user's own folder (Documents, Downloads, Desktop, Movies...), so the list adds up.
@@ -317,20 +329,52 @@ final class DiskService: ObservableObject {
         return out
     }
 
+    /// Each scan charges a linked file to its first row in the list, regardless of scan order.
+    final class HardLinks: @unchecked Sendable {
+        private let lock = NSLock()
+        private struct FileID: Hashable {
+            let device: dev_t
+            let inode: ino_t
+        }
+        private var owners: [FileID: Int] = [:]
+        private var deductions: [Int: Int64] = [:]
+        @MainActor var measured: [Int: Int64] = [:]
+
+        func count(_ url: URL, bytes: Int64, row: Int) -> Bool {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { return true }
+            let id = FileID(device: info.st_dev, inode: info.st_ino)
+            return lock.withLock {
+                if let previous = owners[id] {
+                    guard row < previous else { return false }
+                    deductions[previous, default: 0] += bytes
+                }
+                owners[id] = row
+                return true
+            }
+        }
+
+        func adjustments() -> [Int: Int64] { lock.withLock { deductions } }
+    }
+
     /// Allocated size on disk of everything under `path`, and whether some of it could not be read.
-    static func size(of path: String, excluding: [String] = [], cancel: ModuleCancellation? = nil) -> (bytes: Int64, partial: Bool) {
+    static func size(of path: String, excluding: [String] = [], cancel: ModuleCancellation? = nil,
+                     links: HardLinks = HardLinks(), row: Int = 0) -> (bytes: Int64, partial: Bool) {
         guard cancel?.isCancelled != true else { return (0, true) }
         let skip = Set(excluding)
-        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .isDirectoryKey]
+        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .isDirectoryKey, .linkCountKey]
         var partial = false
-        guard let e = FileManager.default.enumerator(at: URL(fileURLWithPath: path), includingPropertiesForKeys: Array(keys),
+        guard let e = FileManager.default.enumerator(at: URL(fileURLWithPath: path, isDirectory: true), includingPropertiesForKeys: Array(keys),
                                                      options: [], errorHandler: { _, _ in partial = true; return true }) else { return (0, true) }
         var total: Int64 = 0
         for case let u as URL in e {
             if cancel?.isCancelled == true { return (total, true) }
             if !skip.isEmpty, skip.contains(u.path) { e.skipDescendants(); continue }
             guard let v = try? u.resourceValues(forKeys: keys), v.isDirectory != true else { continue }
-            total += Int64(v.totalFileAllocatedSize ?? 0)
+            let bytes = Int64(v.totalFileAllocatedSize ?? 0)
+            if bytes > 0, (v.linkCount ?? 1) > 1,
+               !links.count(u, bytes: bytes, row: row) { continue }
+            total += bytes
         }
         return (total, partial)
     }
@@ -360,35 +404,42 @@ final class DiskService: ObservableObject {
         scan?.cancel()
         let scan = ModuleCancellation()
         self.scan = scan
-        let old = Dictionary(folders.map { ($0.path, $0.bytes) }, uniquingKeysWith: { a, _ in a })
+        let old = Dictionary(folders.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
         var list = Self.candidates(extra: extra)
-        for i in list.indices { list[i].bytes = old[list[i].path] ?? nil }   // keep the last known size while re-measuring
+        for i in list.indices {
+            guard let previous = old[list[i].path], previous.excluding == list[i].excluding,
+                  previous.network == list[i].network else { continue }
+            list[i].bytes = previous.bytes
+            list[i].partial = previous.partial
+        }
         folders = list
         scanning = true
         let paths = list.map(\.path)
         let skips = Dictionary(list.map { ($0.path, $0.excluding) }, uniquingKeysWith: { a, _ in a })
         let started = Date()
-        DispatchQueue.global(qos: .utility).async {
-            let group = DispatchGroup()
-            for p in paths {
-                group.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    let r = Self.size(of: p, excluding: skips[p] ?? [], cancel: scan)
-                    DispatchQueue.main.async {
-                        if self.scan === scan, let i = self.folders.firstIndex(where: { $0.path == p }) {
-                            self.folders[i].bytes = r.bytes; self.folders[i].partial = r.partial
-                        }
+        let group = DispatchGroup()
+        let links = HardLinks()
+        for (row, p) in paths.enumerated() {
+            DispatchQueue.global(qos: .utility).async(group: group) {
+                let r = Self.size(of: p, excluding: skips[p] ?? [], cancel: scan, links: links, row: row)
+                DispatchQueue.main.async {
+                    guard self.scan === scan else { return }
+                    links.measured[row] = r.bytes
+                    self.folders[row].bytes = r.bytes
+                    self.folders[row].partial = r.partial
+                    for (index, deduction) in links.adjustments() {
+                        guard let bytes = links.measured[index] else { continue }
+                        let adjusted = max(0, bytes - deduction)
+                        if self.folders[index].bytes != adjusted { self.folders[index].bytes = adjusted }
                     }
-                    group.leave()
                 }
             }
-            group.wait()
-            DispatchQueue.main.async {
-                guard self.scan === scan else { return }
-                self.scan = nil
-                self.scanning = false
-                log("disk: measured \(paths.count) folders in \(Int(Date().timeIntervalSince(started))) s")
-            }
+        }
+        group.notify(queue: .main) {
+            guard self.scan === scan else { return }
+            self.scan = nil
+            self.scanning = false
+            log("disk: measured \(paths.count) folders in \(Int(Date().timeIntervalSince(started))) s")
         }
     }
 }
@@ -430,9 +481,8 @@ struct DiskPane: View {
     /// What the measured folders do not explain: macOS itself, system data, the Trash and anything not listed.
     /// Shown last so that the rows add up to the used space.
     private var remainder: DiskFolder? {
-        guard let d = model.disk, !service.folders.isEmpty, service.folders.allSatisfy({ $0.bytes != nil }) else { return nil }
-        let measured = service.folders.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
-        return DiskFolder(path: "", name: tx("System and others (not measured)", "Sistema y otros (no medido)"), symbol: "gearshape.2.fill", bytes: max(0, d.usedBytes - measured))
+        guard let d = model.disk, let bytes = DiskService.remainder(used: d.usedBytes, folders: service.folders) else { return nil }
+        return DiskFolder(path: "", name: tx("System and others (not measured)", "Sistema y otros (no medido)"), symbol: "gearshape.2.fill", bytes: bytes)
     }
 
     var body: some View {

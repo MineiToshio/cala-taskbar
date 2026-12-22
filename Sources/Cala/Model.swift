@@ -36,6 +36,7 @@ final class TaskbarModel: ObservableObject {
     @Published var batt: (pct: Int, charging: Bool, isCharging: Bool)?
     @Published var disk: DiskInfo?
     private var diskSequence = 0
+    private let diskSubscriber = UUID(), advisorSubscriber = UUID()
     @Published var wifiOn = true
     @Published var wifiConnected = true
     @Published var volume: Float = 0.5
@@ -242,8 +243,10 @@ final class TaskbarModel: ObservableObject {
     }
 
     func refreshDisk(onUpdate: ((DiskInfo?) -> Void)? = nil) {
-        let reading = DiskSpaceCache.shared.currentAsync { [weak self] reading in
-            guard let self else { return }
+        guard let run = trayRunID else { return }
+        let subscriber = onUpdate == nil ? diskSubscriber : advisorSubscriber
+        let reading = DiskSpaceCache.shared.currentAsync(subscriber: subscriber) { [weak self] reading in
+            guard let self, self.trayRunID == run, TrayServicePlan.readsDiskInfo(self.shownTray) else { return }
             self.publishDisk(reading)
             onUpdate?(self.disk)
         }

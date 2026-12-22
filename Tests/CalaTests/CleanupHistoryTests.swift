@@ -554,6 +554,32 @@ final class DiskSpaceCacheTests: XCTestCase {
         XCTAssertEqual(sequences, [1, 1])
     }
 
+    func testRepeatedTicksShareOneCallbackAndInvalidationDropsTheOldReading() {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        var calls = 0
+        let cache = DiskSpaceCache(reader: {
+            calls += 1
+            if calls == 1 {
+                started.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+            return DiskInfo(total: 100, available: Int64(calls), purgeable: 0)
+        })
+        let subscriber = UUID()
+        let delivered = expectation(description: "only the latest tick receives the new reading")
+        XCTAssertNil(cache.currentAsync(subscriber: subscriber) { _ in XCTFail("superseded callback") })
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        cache.invalidate()
+        XCTAssertNil(cache.currentAsync(subscriber: subscriber) { reading in
+            XCTAssertEqual(reading.info?.available, 2)
+            delivered.fulfill()
+        })
+        release.signal()
+        wait(for: [delivered], timeout: 5)
+        XCTAssertEqual(cache.reads, 2)
+    }
+
     func testAReadingIsReusedForThirtySecondsThenRefreshed() {
         let cache = cache()
         XCTAssertEqual(cache.current()?.available, 50)
