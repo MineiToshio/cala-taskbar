@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 python3 -E - <<'PY'
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -63,6 +64,21 @@ assert "let dockRestored = DockControl.restoreForUninstall(store)" in lifecycle
 assert "let removeSupport = dockRestored && loginRemoved && menuBarRestored" in lifecycle
 assert "let folders = (removeSupport ? [support, legacy] : [])" in lifecycle
 print("PASS app uninstall requires Dock restoration before removing Application Support")
+
+# Only the confirmed uninstall may delete the saved sign-ins: nothing else in the app can reach that code.
+sources = {path: path.read_text() for path in Path("Sources").rglob("*.swift")}
+def users(name):
+    return sorted(path.name for path, text in sources.items() for _ in range(len(re.findall(rf"\b{name}\b", text))))
+assert users(r"Uninstaller\.\w+") == ["SupportSettings.swift"], users(r"Uninstaller\.\w+")
+assert "role: .destructive) { Uninstaller.confirmAndRun(store: store) }" in Path("Sources/Cala/Settings/SupportSettings.swift").read_text()
+for name, owner in [("credentialRemovalForUninstall", "MailService.swift"), ("disconnectForUninstall", "TasksService.swift"),
+                    ("removeForUninstall", "ProjectsKeychain.swift"), (r"UninstallCredentials\.remove", None)]:
+    assert users(name) == sorted(filter(None, ["Lifecycle.swift", owner])), (name, users(name))
+    assert len(re.findall(rf"\b{name}\b", lifecycle)) == 1, name
+confirm, rest = lifecycle.split("private static func run(store: ConfigStore) {", 1)
+asked = confirm.split("guard alert.runModal() == .alertSecondButtonReturn else { return }", 1)
+assert len(asked) == 2 and "run(store: store)" not in asked[0] and "run(store: store)" not in rest
+print("PASS updates, quitting and turning modules off cannot delete saved sign-ins")
 helper = lifecycle.split('let script = """', 1)[1].split('"""', 1)[0]
 with tempfile.TemporaryDirectory(prefix="cala-uninstall-") as tmp:
     root = Path(tmp).resolve()
@@ -161,6 +177,7 @@ mv() {
                                 env={**os.environ, "HOME": str(home), "SHARED": str(shared),
                                      "ID": "local.cala", "TEST_FAIL": str(fail)})
         assert result.returncode == int(fail) and ("Cala desinstalada" in result.stdout) != fail, result
+        assert ("Keychain Access" in result.stdout) != fail, result
         assert not local_app.exists() and shared_app.exists() == fail
         assert {p.read_text() for p in trash.glob("*/fixture")} == ({"prior", "local"} if fail else {"prior", "local", "shared"})
         if fail:
@@ -227,3 +244,11 @@ with tempfile.TemporaryDirectory(prefix="cala-install-relaunch-") as tmp:
         assert config.read_text() == original
 print("PASS installer retries relaunch and gives the Dock back if both attempts fail")
 PY
+
+# The app's own Uninstaller, compiled against stand-ins for the system, the accounts and the Keychain.
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+{ print 'import Foundation'; /usr/bin/sed -n '/^enum Uninstaller {$/,/^}$/p' Sources/Cala/Lifecycle.swift } > "$out/Uninstaller.swift"
+swiftc -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-uninstall" \
+    "$out/Uninstaller.swift" Sources/Cala/UninstallCredentials.swift Checks/Uninstall/{Fakes,main}.swift
+"$out/cala-uninstall" "$out/home"

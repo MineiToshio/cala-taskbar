@@ -177,9 +177,9 @@ La entrada antigua (cuenta = tu correo, sin `v2:`) se queda, porque macOS no dej
 
 ## Desinstalar
 
-*Configuración → Ayuda y diagnóstico → Opciones avanzadas → **Desinstalar Cala → Desinstalar…*** devuelve el Dock y la barra de menús a como estaban, quita el inicio de sesión, borra los ajustes de Cala y intenta mover la app a la Papelera. Quitar la copia compartida afecta a todas las cuentas.
+*Configuración → Ayuda y diagnóstico → Opciones avanzadas → **Desinstalar Cala → Desinstalar…*** devuelve el Dock y la barra de menús a como estaban, quita el inicio de sesión, borra los ajustes de Cala y las contraseñas y accesos guardados de Correo, Google Tasks, Vercel y Sentry, e intenta mover la app a la Papelera. Si no puede borrar alguno, Cala te dice cuál. Quitar la copia compartida afecta a todas las cuentas.
 
-Los permisos quedan listados en *Ajustes del Sistema → Privacidad y seguridad*; puedes quitarlos allí. Sin abrir la app: [`scripts/uninstall.sh`](scripts/uninstall.sh).
+Los permisos quedan listados en *Ajustes del Sistema → Privacidad y seguridad*; puedes quitarlos allí. Sin abrir la app: [`scripts/uninstall.sh`](scripts/uninstall.sh). El script no puede borrar las contraseñas y accesos guardados: busca “Cala” en Acceso a Llaveros.
 
 ## Privacidad
 

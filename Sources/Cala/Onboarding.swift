@@ -167,7 +167,7 @@ struct OnboardingView: View {
                         tx("Drag a window, right-click or hold Shift, and drop it into a zone of your layout.", "Arrastra una ventana, haz clic derecho o mantén Mayús, y suéltala en una zona de tu distribución."))
                 RowDivider()
                 feature("lock.shield", tx("Private by design", "Privada por diseño"),
-                        tx("Nothing leaves your Mac unless you send a report yourself.", "Nada sale de tu Mac salvo que tú envíes un informe."))
+                        tx("Cala only goes online to check for updates and for the services you use, like Mail or Claude usage.", "Cala solo se conecta para buscar actualizaciones y para los servicios que usas, como Correo o el uso de Claude."))
             }
             if !AppLocation.isInstalled {
                 Card {

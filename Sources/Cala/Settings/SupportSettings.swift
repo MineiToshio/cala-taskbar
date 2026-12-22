@@ -96,8 +96,8 @@ struct AdvancedPane: View {
             } message: { Text(tx("Cala’s active modules will stop until you open the app again.", "Los módulos activos de Cala se detendrán hasta que vuelvas a abrir la app.")) }
             Card {
                 SettingRow(title: tx("Uninstall Cala", "Desinstalar Cala"),
-                           caption: tx("Puts the Dock and menu bar back, stops opening at login, deletes Cala's settings and moves the app to the Trash.",
-                                       "Devuelve el Dock y la barra de menús, deja de abrirse al iniciar sesión, borra los ajustes de Cala y mueve la app a la Papelera.")) {
+                           caption: tx("Puts the Dock and menu bar back, stops opening at login, deletes Cala's settings and the passwords and sign-ins saved for Mail, Google Tasks, Vercel and Sentry, and moves the app to the Trash.",
+                                       "Devuelve el Dock y la barra de menús, deja de abrirse al iniciar sesión, borra los ajustes de Cala y las contraseñas y accesos guardados de Correo, Google Tasks, Vercel y Sentry, y mueve la app a la Papelera.")) {
                     Button(tx("Uninstall…", "Desinstalar…"), role: .destructive) { Uninstaller.confirmAndRun(store: store) }
                 }
             }

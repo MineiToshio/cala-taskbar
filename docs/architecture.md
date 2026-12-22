@@ -34,6 +34,7 @@ Other top-level folders: `Checks/` (standalone check executables) and `scripts/`
 | `SessionActivity.swift`, `SessionEventTap.swift` | Whether this login session owns the console, and the event-tap wrapper that only exists while it does (see [Sessions, event taps and input](#sessions-event-taps-and-input)) |
 | `Watchdog.swift` | `CalaSessionLock` (one instance per login session) and `Watchdog`: detached script that reopens Cala after a crash; clean-exit marker, loop guard, `running.lock` |
 | `Lifecycle.swift` | `LoginItem` (login item migration and registration), `AppLocation`, `Relaunch` (safe relaunch, quit for update) and `Uninstaller` |
+| `UninstallCredentials.swift` | Deletes the saved Mail, Tasks, Vercel and Sentry sign-ins during a confirmed uninstall, side by side and for at most 10 s |
 | `BundleUpdateMonitor.swift`, `UpdatePolicy.swift` | Installed bundle polling (another account's update) and the pure update / login-item decisions |
 | `StatusItem.swift` | Menu-bar status item (Settings…, Zones editor…, layout per monitor, Quit) shown when the Bar is off or Zones is on |
 | `Permissions.swift` | `PermissionKind` (accessibility, screenRecording, calendar, location, bluetooth, automation, notifications) with what each is for and its System Settings pane, and `PermissionCenter` (live status, polled once a second only while a window shows permissions) |

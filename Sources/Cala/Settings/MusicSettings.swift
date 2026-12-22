@@ -33,6 +33,12 @@ struct MusicSettingsPane: View {
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding([.horizontal, .bottom], 16)
             }
+            if MusicService.isSignedIn(store.config) {
+                RowDivider()
+                SettingRow(title: tx("Sign out of YouTube Music", "Cerrar sesión en YouTube Music")) {
+                    Button(tx("Sign out", "Cerrar sesión")) { MusicService.shared.signOutEmbedded(store: store) }
+                }
+            }
             RowDivider()
             SettingRow(title: MusicSource.youtubeMusic.title, caption: tx("Browser tab fallback", "Pestaña alternativa")) {
                 Toggle(MusicSource.youtubeMusic.title, isOn: $store.config.musicYouTubeEnabled).labelsHidden()

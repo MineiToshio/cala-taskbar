@@ -60,6 +60,7 @@ final class TasksService: ObservableObject {
     private var tokenTask: Task<String, Error>?
     /// The last revocation. A new sign-in waits for it: Google ends every access of the account it revokes.
     private var revocation: Task<Void, Never>?
+    private var disconnection: Task<Void, Never>?
     private var generation = 0
     private var edits: [String: [String: UUID]] = [:]
 
@@ -248,7 +249,7 @@ final class TasksService: ObservableObject {
         clearCompleted()
         tokenTask?.cancel()
         let refreshingToken = tokenTask
-        Task {
+        disconnection = Task {
             _ = await refreshingToken?.result
             defer { disconnecting = false }
             do {
@@ -267,6 +268,17 @@ final class TasksService: ObservableObject {
             saveState()
         }
     }
+
+    /// Uninstall: the same as Disconnect, waiting for it. Throws when the sign-in may still be saved.
+    func disconnectForUninstall() async throws {
+        cancelConnect()
+        await connectTask?.value
+        disconnect()
+        await disconnection?.value
+        guard email == nil, phase != .connecting else { throw TasksError.keychain }
+    }
+
+    func finishRevocation() async { await revocation?.value }
 
     private static func removeCredentials(account: String, token: String?) async throws -> String? {
         try await TasksTransport.removeCredentials(token: token, read: { try await keychainGet(account: account) },

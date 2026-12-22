@@ -99,3 +99,4 @@ done
 (( failed == 0 )) || exit 1
 echo "Cala desinstalada. Para quitar también sus permisos:"
 echo "  tccutil reset All $ID"
+echo "Las contraseñas y accesos que guardaste siguen en el Llavero: búscalos como “Cala” en Acceso a Llaveros. / Passwords and sign-ins you saved stay in the Keychain: search for “Cala” in Keychain Access."

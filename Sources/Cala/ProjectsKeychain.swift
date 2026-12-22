@@ -303,6 +303,13 @@ final class ProjectsTokenStore: @unchecked Sendable {
         }
     }
 
+    /// Uninstall: removes the token and throws when an entry may stay, also one macOS doesn't let Cala delete.
+    func removeForUninstall(_ provider: ProjectsProvider) throws {
+        try save(nil, for: provider)
+        let left = ProjectsKeychain.probe(provider, ignored: [], legacyRetired: false)
+        guard left.entries?.isEmpty == true, left.legacy == .missing else { throw ProjectsProblem.keychain }
+    }
+
     private static func value(_ entry: ProjectsTokenCache<ProjectsProvider>.Entry) throws -> String? {
         switch entry {
         case .token(let token): return token

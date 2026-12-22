@@ -177,9 +177,9 @@ The old entry (account = your email, without `v2:`) is left in place, because ma
 
 ## Uninstall
 
-*Settings → Help and diagnostics → Advanced options → **Uninstall Cala → Uninstall…*** puts the Dock and menu bar back as they were, removes the login item, deletes Cala's settings and tries to move the app to the Trash. Removing the shared copy affects all accounts.
+*Settings → Help and diagnostics → Advanced options → **Uninstall Cala → Uninstall…*** puts the Dock and menu bar back as they were, removes the login item, deletes Cala's settings and the passwords and sign-ins saved for Mail, Google Tasks, Vercel and Sentry, and tries to move the app to the Trash. If one of them can't be deleted, Cala tells you which. Removing the shared copy affects all accounts.
 
-Permissions stay listed in *System Settings → Privacy & Security*; you can remove them there. Without opening the app: [`scripts/uninstall.sh`](scripts/uninstall.sh).
+Permissions stay listed in *System Settings → Privacy & Security*; you can remove them there. Without opening the app: [`scripts/uninstall.sh`](scripts/uninstall.sh). The script can't delete saved passwords and sign-ins: search for “Cala” in Keychain Access.
 
 ## Privacy
 
