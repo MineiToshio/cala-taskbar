@@ -1571,10 +1571,10 @@ class Display {
     panel.hidden = false;
     let fit = zoom;
     if (this.name === 'widgets') {
-      // The widget sheet shows the whole panel, footer rows included: a tall panel is scaled down slightly (floor 0.8) instead of cut.
+      // Shrink tall panels to 0.8 before scrolling, while respecting the available width.
       panel.style.maxHeight = 'none';
       const natural = panel.scrollHeight, room = this.root.clientHeight - 62;
-      fit = Math.max(.8,Math.min(zoom,room / natural));
+      fit = Math.min(zoom,Math.max(.8,room / natural));
       panel.style.maxHeight = natural * fit > room ? room / fit + 'px' : 'none';
       panel.style.transform = `scale(${fit})`;
     }
