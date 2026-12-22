@@ -380,6 +380,7 @@ final class UsageService: ObservableObject {
     // Keep resource teardown independent of credential subprocesses and file reads on the service queue.
     private let resourceQueue = DispatchQueue(label: "local.cala.usage.resources", qos: .utility)
     private let fileDescriptors = DispatchGroup()
+    private static let finalWrites = DispatchGroup()
     private var states = UsageProvider.allCases.map { UsageState(provider: $0) }
     private var config = Config()
     private var subscription: AnyCancellable?
@@ -505,6 +506,11 @@ final class UsageService: ObservableObject {
         }
     }
 
+    static func waitForFinalWrites(timeout: DispatchTime) {
+        _ = finalWrites.wait(timeout: timeout)
+        UsagePace.waitForFinalWrite(timeout: timeout)
+    }
+
     func stop() {
         guard let run = mainRun else { return }
         mainRun = nil
@@ -513,7 +519,9 @@ final class UsageService: ObservableObject {
         quotaWakeObservers.removeAll()
         let stoppedAt = Date()
         // Order the final flush after this run's service work and before a subsequent start.
+        Self.finalWrites.enter()
         queue.async {
+            defer { Self.finalWrites.leave() }
             self.quotaHistory.breakCoverage(at: stoppedAt, allowsQuiet: true, flush: true)
             // Hidden item or tray off: an unwritable history folder no longer keeps a 60 s retry alive.
             self.quotaHistory.cancelScheduledFlush()
