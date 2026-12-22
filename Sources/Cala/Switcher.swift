@@ -80,7 +80,7 @@ enum SwitcherLayout {
     static func layout(count n: Int, screen: CGSize) -> (cols: Int, width: CGFloat) {
         let count = max(n, 1)
         let availW = screen.width * 0.92 - 28, availH = screen.height * 0.85 - 28 - footer
-        var best: (cols: Int, width: CGFloat) = (1, 120)
+        var best: (cols: Int, width: CGFloat) = (1, 0)
         for cols in 1...min(count, 6) {
             let rows = (count + cols - 1) / cols
             let byW = (availW - CGFloat(cols - 1) * gap) / CGFloat(cols) - 16
@@ -88,7 +88,7 @@ enum SwitcherLayout {
             let w = min(maxCardWidth, byW, byH / aspect)
             if w > best.width || (w == best.width && cols > best.cols) { best = (cols, w) }
         }
-        return best
+        return best.width > 0 ? best : (1, 120)
     }
 }
 
