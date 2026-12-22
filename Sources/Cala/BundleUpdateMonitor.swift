@@ -66,8 +66,18 @@ final class BundleUpdateMonitor: NSObject {
             scheduleRetry(after: retryNotBefore - now)
             return
         }
-        guard let disk = diskVersion(),
-              UpdatePolicy.decide(running: runningVersion, disk: disk, blockers: []) == .relaunch else {
+        let disk = diskVersion()
+        let withdrawn: Bool
+        if let disk, let runningVersion, disk < runningVersion,
+           let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+            let marker = bundleURL.deletingLastPathComponent().appendingPathComponent(UpdateJournal.blockPrefix + version + "+" + build)
+            withdrawn = FileManager.default.fileExists(atPath: marker.path)
+        } else {
+            withdrawn = false
+        }
+        guard let disk, UpdatePolicy.decide(running: runningVersion, disk: disk, blockers: [],
+                                            runningWithdrawn: withdrawn) == .relaunch else {
             lastBlocker = nil
             candidate = nil
             return
@@ -84,7 +94,7 @@ final class BundleUpdateMonitor: NSObject {
 
         let blockers = Self.blockers(sessionActive: SessionActivity.shared.isOnConsole)
 
-        switch UpdatePolicy.decide(running: runningVersion, disk: disk, blockers: blockers) {
+        switch UpdatePolicy.decide(running: runningVersion, disk: disk, blockers: blockers, runningWithdrawn: withdrawn) {
         case .none:
             return
         case .deferred(let reason):

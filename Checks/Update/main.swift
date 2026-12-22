@@ -17,6 +17,13 @@ check("marketing version outranks developer build", UpdatePolicy.decide(running:
 check("build tie breaker", UpdatePolicy.decide(running: running, disk: version("1.0.0", "1000"), blockers: []), .relaunch)
 check("same build", UpdatePolicy.decide(running: next, disk: next, blockers: []), .none)
 check("older marketing version", UpdatePolicy.decide(running: next, disk: running, blockers: []), .none)
+check("withdrawn build relaunches into the restored copy",
+      UpdatePolicy.decide(running: next, disk: running, blockers: [], runningWithdrawn: true), .relaunch)
+check("withdrawn build still waits for the active session",
+      UpdatePolicy.decide(running: next, disk: running, blockers: [.inactiveSession], runningWithdrawn: true),
+      .deferred(.inactiveSession))
+check("withdrawn build does not relaunch into the same build",
+      UpdatePolicy.decide(running: next, disk: next, blockers: [], runningWithdrawn: true), .none)
 check("invalid disk build", UpdatePolicy.decide(running: running, disk: version("1.1.0", "x"), blockers: []), .none)
 check("incomplete bundle", UpdatePolicy.decide(running: running, disk: nil, blockers: []), .none)
 let blockers: [UpdatePolicy.Blocker] = [.inactiveSession, .drag, .zonesEditor, .settings, .onboarding, .modal, .updater]

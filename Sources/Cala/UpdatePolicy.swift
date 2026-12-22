@@ -23,8 +23,8 @@ enum UpdatePolicy {
         return AppVersion(version: version, build: build)
     }
 
-    static func decide(running: AppVersion?, disk: AppVersion?, blockers: [Blocker]) -> Decision {
-        guard let running, let disk, running < disk else { return .none }
+    static func decide(running: AppVersion?, disk: AppVersion?, blockers: [Blocker], runningWithdrawn: Bool = false) -> Decision {
+        guard let running, let disk, running < disk || (runningWithdrawn && disk < running) else { return .none }
         return blockers.first.map(Decision.deferred) ?? .relaunch
     }
 
