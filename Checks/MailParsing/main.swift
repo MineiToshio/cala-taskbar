@@ -1498,6 +1498,36 @@ private func checkMigrationLockWait() {
            && gate.isMigrated(waiting))
 }
 
+private func checkMigrationStaleMiss() {
+    let suite = "cala-mail-migration-miss-\(UUID().uuidString)"
+    guard let defaults = MigrationDefaults(suiteName: suite) else { expect("Stale miss defaults", false); return }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let gate = MailKeychainGate(identity: "helper-A", defaults: defaults)
+    let saved = "saved@example.test", copied = "copied@example.test", removed = "removed@example.test"
+    let keychain = FakeKeychain([saved: "OLD-A", copied: "OLD-B", removed: "OLD-C"])
+    var afterMiss: (() -> Void)?   // runs once, after the first read has found no own item
+    let store = MailCredentialStore(get: { account in
+        let value = try keychain.get(account)
+        let action = afterMiss
+        afterMiss = nil
+        action?()
+        return value
+    }, set: keychain.set, gate: gate)
+
+    afterMiss = { try? store.write("NEW-A", saved) }
+    expect("Migration race: a password saved just after its item was found missing is used, and the account stays moved",
+           (try? store.read(saved)) == "NEW-A" && gate.isMigrated(saved) && keychain.reads[saved] == nil)
+    afterMiss = { _ = try? store.read(copied) }
+    expect("Migration race: a copy finished by another read is used, without asking for the explanation",
+           (try? store.read(copied)) == "OLD-B" && gate.isMigrated(copied))
+    gate.markMigrated(removed)
+    defaults.observeNextRead { try? store.write(nil, removed) }
+    var hasNoPassword = false
+    if case .success(nil) = Result(catching: { try store.read(removed) }) { hasNoPassword = true }
+    expect("Migration race: an account removed meanwhile has no password and asks for no explanation",
+           hasNoPassword && keychain.reads[removed] == nil)
+}
+
 private func checkCredentialMigration() {
     typealias Store = MailCredentialStore
     typealias Gate = MailKeychainGate
@@ -1626,6 +1656,7 @@ private func checkCredentialMigration() {
            keychain.items[Store.ownAccount(removed)] == nil && !gate.isMigrated(removed))
 
     checkMigrationLockWait()
+    checkMigrationStaleMiss()
 
     let fresh = "new@example.test"
     try? store.write("brand-new", fresh)
