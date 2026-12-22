@@ -307,6 +307,7 @@ func suite() throws {
     check(try UpdateJournal.read(in: noHelper.tools.supportDirectory()) == nil, "unarmed journal cancelled")
 
     let deferred = try Fixture()
+    deferred.tools.arm = UpdateWatch.start
     deferred.tools.beforeSwap = {
         check(try UpdateJournal.read(in: deferred.tools.supportDirectory())?.from == "1.0.0+99999",
               "pending identifies locked disk bundle")
@@ -639,6 +640,7 @@ func suite() throws {
     }
     for code in [EPERM, EACCES] {
         let f = try Fixture()
+        f.tools.arm = UpdateWatch.start
         f.tools.swap = { _, _ in errno = code; return -1 }
         try f.cleanFailure("macOS denial") { $0 == .blockedByMacOS }
     }

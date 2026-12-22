@@ -321,6 +321,11 @@ final class UpdateInstaller {
                 do { try fm.removeItem(at: work) } catch { log("update: temporary cleanup: \(error)") }
             }
             if !committed {
+                if let entries = try? fm.contentsOfDirectory(atPath: root.path) {
+                    for entry in entries where entry.hasPrefix("block-") {
+                        unlinkat(stage.fileDescriptor, entry, 0)
+                    }
+                }
                 for child in children {
                     let entry = root.appendingPathComponent(child)
                     do { try fm.removeItem(at: entry) }
@@ -410,10 +415,18 @@ final class UpdateInstaller {
         verifiedHelperDigest = try UpdateSignature.hash(trustedHelper, limit: Int64.max).1
         try journal.write(in: support)
         defer {
-            if !committed { try? UpdateJournal.remove("update-pending.json", in: support) }
+            if !committed {
+                try? UpdateJournal.remove("update-pending.json", in: support)
+                if let watcher {
+                    let deadline = ProcessInfo.processInfo.systemUptime + 2
+                    while watcher.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    if watcher.isRunning { watcher.terminate() }
+                }
+            }
         }
         watcher = try tools.arm(helper, lock, support, target)
-        defer { if !committed, let watcher, watcher.isRunning { watcher.terminate() } }
         for file in [verified, mount] {
             do { try tools.cleanup(file) } catch { log("update: cleanup: \(error)") }
         }
