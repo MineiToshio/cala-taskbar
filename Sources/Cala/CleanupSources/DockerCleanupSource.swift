@@ -48,9 +48,17 @@ struct DockerCleanupSource: CleanupSource {
         let allowed = Set(approved)
         let eligible = commands.filter { allowed.contains($0) }
         guard !eligible.isEmpty, let identity = row.identities[socket] else { return result }
+        var removed = 0
+        func partial(_ reason: String? = nil) -> CleanupRunResult {
+            let skipped = approved.count - removed
+            return .init(rowID: row.id, done: false, problems: reason.map { [$0] } ?? [],
+                         freedBytes: 0, skippedItems: skipped,
+                         partialDeletion: .init(deletedFolders: [String(removed)], keptFolders: [reason ?? String(skipped)]))
+        }
         for batch in Self.batches(eligible) {
             guard localListener(socket, home: ctx.home),
                   CleanupFS.Identity.read(socket) == identity else {
+                if removed > 0 { return partial(result.problems.first) }
                 result.deletionWasBlocked = true
                 return result
             }
@@ -60,19 +68,16 @@ struct DockerCleanupSource: CleanupSource {
             ctx.deletionProgress?(.phase(.deleting))
             let output = session.run(action)
             guard session.succeeded(output) else {
-                result.problems = [session.problem(output, tool: "Docker")]
+                let reason = session.problem(output, tool: "Docker")
+                if removed > 0 { return partial(reason) }
+                result.problems = [reason]
                 return result
             }
+            removed += batch.count
         }
         // Reclaimed space inside the VM does not measure space freed on the Mac.
-        result.freedBytes = 0
-        result.done = eligible.count == approved.count
-        if result.done { result.problems = [] }
-        else {
-            result.deletionWasBlocked = true
-            result.skippedItems = approved.count - eligible.count
-        }
-        return result
+        guard removed == approved.count else { return partial() }
+        return .init(rowID: row.id, done: true, freedBytes: 0)
     }
 
     private static var unbounded: String {

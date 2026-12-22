@@ -26,6 +26,45 @@ final class DockerCleanupSourceTests: XCTestCase {
         {"Type":"Build Cache","Size":"700MB","Reclaimable":"600.5MB (85%)"}
         """
 
+    func testRemovalReportsOnlyContainersStillStopped() throws {
+        for count in 0...2 {
+            let fixture = try docker(), ids = [stopped, running]
+            let ctx = fixture.context()
+            fixture.runner.outputs[containers] = .success(ids.map { $0 + " exited\n" }.joined())
+            let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:containers" })
+            fixture.runner.outputs[containers] = .success(ids.prefix(count).map { $0 + " exited\n" }.joined()
+                + ids.dropFirst(count).map { $0 + " running\n" }.joined())
+            let command = ["rm"] + ids.prefix(count)
+            fixture.runner.outputs[command] = .success("")
+            let result = source.perform(row, ctx)
+            XCTAssertEqual(fixture.runner.calls.map(\.arguments).filter { $0.first == "rm" }, count == 0 ? [] : [command])
+            XCTAssertEqual(result.done, count == 2)
+            XCTAssertEqual(result.partialDeletion, count == 1 ? .init(deletedFolders: ["1"], keptFolders: ["1"]) : nil)
+            if count > 0 {
+                XCTAssertTrue(result.problems.isEmpty)
+                XCTAssertFalse(result.deletionWasBlocked)
+                XCTAssertEqual(result.freedBytes, 0)
+            }
+            if count == 1 { XCTAssertEqual(result.skippedItems, 1) }
+        }
+    }
+
+    func testFailedSecondBatchReportsFirstBatchAsDeleted() throws {
+        let fixture = try docker()
+        let ctx = fixture.context()
+        let ids = (0...128).map { String(format: "%064x", $0) }
+        fixture.runner.outputs[containers] = .success(ids.map { $0 + " exited\n" }.joined())
+        fixture.runner.outputs[["rm"] + ids.prefix(128)] = .success("")
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:containers" })
+        let result = source.perform(row, ctx)
+        XCTAssertEqual(fixture.runner.calls.filter { $0.arguments.first == "rm" }.count, 2)
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.freedBytes, 0)
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(result.partialDeletion?.deletedFolders, ["128"])
+        XCTAssertEqual(result.partialDeletion?.keptFolders, [try XCTUnwrap(result.problems.first)])
+    }
+
     func testForwardedUnixSocketDoesNotContactDaemon() throws {
         let fixture = try docker()
         fixture.runner.outputs[inspect] = .success("\"unix://" + fixture.home.path + "/forwarded.sock\"")
