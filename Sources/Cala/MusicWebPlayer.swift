@@ -6,6 +6,10 @@ import WebKit
 @MainActor
 final class MusicWebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var webView: WKWebView?
+    /// Cala's own web data, apart from every browser's. Injected by the tests.
+    private let dataStore: WKWebsiteDataStore
+    private var signingOut = false
+    private var prepareAfterSignOut = false
     private var login: MusicLoginPanel?
     private var navigation: WKNavigation?
     private(set) var navigationFailed = false
@@ -19,10 +23,17 @@ final class MusicWebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate {
     var isPrepared: Bool { webView != nil }
     var isLoading: Bool { webView?.isLoading == true }
 
+    init(dataStore: WKWebsiteDataStore? = nil) {
+        self.dataStore = dataStore ?? .default()
+        super.init()
+    }
+
     func prepare() {
         guard webView == nil else { return }
+        // A page loaded now would still use the session being deleted.
+        if signingOut { prepareAfterSignOut = true; return }
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = dataStore
         config.mediaTypesRequiringUserActionForPlayback = []
         let view = WKWebView(frame: .zero, configuration: config)
         view.customUserAgent = Self.safariUserAgent()
@@ -72,7 +83,26 @@ final class MusicWebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate {
         state = nil
         failure = nil
         navigationFailed = false
+        prepareAfterSignOut = false
         revision += 1
+    }
+
+    /// Stops the player, deletes Cala's web data and, if the player was loaded, loads it again signed out.
+    @discardableResult
+    func signOut() -> Task<Void, Never>? {
+        guard !signingOut else { return nil }
+        let view = webView
+        release()
+        // A pending reply can keep the old page for a few seconds: empty it so it stops playing and saving data.
+        view?.navigationDelegate = nil
+        view?.loadHTMLString("", baseURL: nil)
+        signingOut = true
+        prepareAfterSignOut = view != nil
+        return Task {
+            await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+            signingOut = false
+            if prepareAfterSignOut { prepare() }
+        }
     }
 
     @discardableResult

@@ -245,6 +245,18 @@ final class MusicService: ObservableObject {
         publish()
     }
 
+    /// Cala's own YouTube Music session, also while Music is hidden or the player is off.
+    static func isSignedIn(_ config: Config) -> Bool { config.musicEmbeddedSignedIn }
+
+    func signOutEmbedded(store: ConfigStore) {
+        action.cancelEmbedded()
+        acting = actionID != nil
+        if actionIssue?.app == nil { actionIssue = nil }
+        webPlayer.signOut()
+        store.config.musicEmbeddedSignedIn = false
+        apply(Settings(store.config))
+    }
+
     func playEmbedded() {
         guard settings.embedded == true else { return }
         if snapshot.embeddedSession == .signedIn {
