@@ -221,18 +221,24 @@ enum Relaunch {
 
 /// Removes everything Cala added to this Mac and then moves the app to the Trash.
 enum Uninstaller {
+    /// The saved sign-ins are being deleted: a second click must not start another uninstall.
+    private static var running = false
+
     static func confirmAndRun(store: ConfigStore) {
+        guard !running else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = tx("Uninstall Cala?", "¿Desinstalar Cala?")
         alert.informativeText = tx("""
-        Cala will put back the Dock and menu bar as they were, stop opening at login, remove its settings and logs \
-        (and its Claude Code statusLine entry, if you turned it on) and move itself to the Trash.
+        Cala will put back the Dock and menu bar as they were, stop opening at login, remove its settings, its logs \
+        and the passwords and sign-ins saved for Mail, Google Tasks, Vercel and Sentry (and its Claude Code statusLine \
+        entry, if you turned it on) and move itself to the Trash.
 
         Permissions you granted stay listed in System Settings → Privacy & Security until you remove them there.
         """, """
         Cala devolverá el Dock y la barra de menús a como estaban, dejará de abrirse al iniciar sesión, borrará sus \
-        ajustes y registros (y su entrada statusLine de Claude Code, si la activaste) y se moverá a la Papelera.
+        ajustes, sus registros y las contraseñas y accesos guardados de Correo, Google Tasks, Vercel y Sentry (y su \
+        entrada statusLine de Claude Code, si la activaste) y se moverá a la Papelera.
 
         Los permisos que diste siguen en Ajustes del Sistema → Privacidad y seguridad hasta que los quites allí.
         """)
@@ -257,14 +263,6 @@ enum Uninstaller {
                 }
             }
         }
-    }
-
-    private static func warn(_ title: String, _ text: String) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = title
-        alert.informativeText = text
-        alert.runModal()
     }
 
     private static func run(store: ConfigStore) {
@@ -299,6 +297,50 @@ enum Uninstaller {
                     "Cala sigue instalada. Quita Cala en Ajustes del Sistema → General → Ítems de inicio y vuelve a intentarlo."))
             return
         }
+        // 3. The saved sign-ins, while the files that list their accounts still exist.
+        running = true
+        Task { @MainActor in
+            let kept = await UninstallCredentials.remove(savedCredentials())
+            // On the run loop, not the main queue: quitting may have to wait for work on that queue.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
+                running = false
+                if !kept.isEmpty {
+                    let names = ListFormatter()
+                    names.locale = Locale(identifier: tx("en", "es"))
+                    let services = names.string(from: kept) ?? kept.joined(separator: ", ")
+                    warn(tx("Some saved sign-ins are still on this Mac", "Algunos accesos guardados siguen en este Mac"),
+                         tx("Cala couldn’t delete what it saved for \(services). To delete it yourself, open Keychain Access and search for “Cala”. Cala will now finish uninstalling.",
+                            "Cala no pudo borrar lo que guardó para \(services). Para borrarlo tú, abre Acceso a Llaveros y busca “Cala”. Ahora Cala terminará de desinstalarse."))
+                }
+                removeFiles(store: store, dockRestored: dockRestored, loginRemoved: loginRemoved)
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+    }
+
+    private static func warn(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
+
+    @MainActor private static func savedCredentials() -> [UninstallCredentials.Step] {
+        let mail = MailService.shared.credentialRemovalForUninstall()
+        var steps = [
+            UninstallCredentials.Step(service: tx("Mail", "Correo"), remove: mail),
+            UninstallCredentials.Step(service: "Google Tasks",
+                                      remove: { try await TasksService.shared.disconnectForUninstall() },
+                                      afterwards: { await TasksService.shared.finishRevocation() })
+        ]
+        for provider in ProjectsProvider.allCases {
+            steps.append(.init(service: provider.name, remove: { try ProjectsTokenStore.shared.removeForUninstall(provider) }))
+        }
+        return steps
+    }
+
+    private static func removeFiles(store: ConfigStore, dockRestored: Bool, loginRemoved: Bool) {
         let fm = FileManager.default
         LoginItem.removeLegacyAgents()
         Watchdog.cleanExit()
@@ -306,7 +348,7 @@ enum Uninstaller {
         store.disableSaving()
         store.config.relaunchOnCrash = false
         Watchdog.sync(store)
-        // 3. Settings, logs, caches and preferences.
+        // 4. Settings, logs, caches and preferences.
         let menuBarRestored = !store.config.menuBarBackupSaved && store.config.menuBarIconBackupV2.isEmpty
         let removeSupport = dockRestored && loginRemoved && menuBarRestored
         if !removeSupport { log("uninstall: system cleanup incomplete, keeping Application Support") }
@@ -324,7 +366,7 @@ enum Uninstaller {
             webData = ["HTTPStorages/\(id)", "HTTPStorages/\(id).binarycookies", "WebKit/\(id)"]
                 .map { library.appendingPathComponent($0).standardizedFileURL.path }
         }
-        // 4. The app goes to the Trash (recoverable; a running app can be moved). The support folder is removed by a
+        // 5. The app goes to the Trash (recoverable; a running app can be moved). The support folder is removed by a
         // helper once Cala has quit, because the log and the watchdog live there.
         do { try fm.trashItem(at: app, resultingItemURL: nil) } catch { log("uninstall: could not trash the app: \(error)") }
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].standardizedFileURL.path

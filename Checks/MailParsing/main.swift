@@ -1186,6 +1186,51 @@ private func checkAccountLifecycle() async throws {
         expect("Unreadable account file preserved", damaged.accountsLoadFailed && saved == corrupt)
     }
 }
+
+/// Uninstall: every password goes through the credential writer, one failure does not stop the rest, and the account
+/// file is left for the uninstaller.
+@MainActor
+private func checkUninstallCredentialRemoval() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("mail-accounts.json")
+    let ids = ["first@gmail.com", "second@gmail.com", "third@gmail.com"]
+    let accounts = ids.map { MailAccount(id: $0, label: $0, colorIndex: 0, enabled: $0 != ids[2]) }
+    let data = try JSONEncoder().encode(accounts)
+    try data.write(to: url)
+    let suite = "cala-check-uninstall-\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else { throw MailFailure.accountsFile }
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    /// The accounts whose password was deleted, and whether the removal reported that all were.
+    func remove(refusing refused: String? = nil, oldEntry: String? = nil) throws -> (deleted: [String], all: Bool) {
+        let store = FakeKeychain(Dictionary(uniqueKeysWithValues: ids.map { (MailCredentialStore.ownAccount($0), "secret") }))
+        let gate = MailKeychainGate(identity: "helper", defaults: defaults, inspect: { id in
+            id == oldEntry ? MailItemAccess(exists: true, aclTrustsHelper: false, partitionTrustsHelper: false) : .missing
+        })
+        let writer = MailCredentialStore(get: { try store.get($0) }, set: { password, id in
+            if let refused, id == MailCredentialStore.ownAccount(refused) { throw MailFailure.keychain }
+            try store.set(password, id)
+        }, gate: gate)
+        let service = MailService(accountsURL: url, makeConnection: { _ in preconditionFailure("No login expected") },
+                                  readCredential: { _ in preconditionFailure("No password is read") },
+                                  writeCredential: { try writer.write($0, $1) }, keychainGate: gate)
+        let removal = service.credentialRemovalForUninstall()
+        let all = (try? removal()) != nil
+        return (ids.filter { store.items[MailCredentialStore.ownAccount($0)] == nil }, all)
+    }
+    let complete = try remove()
+    expect("Uninstall deletes every account's password, also a paused one", complete.deleted == ids && complete.all)
+    let refused = try remove(refusing: ids[0])
+    expect("One refused password is reported and the rest still go", refused.deleted == [ids[1], ids[2]] && !refused.all)
+    let old = try remove(oldEntry: ids[1])
+    expect("An entry Cala cannot delete is reported", old.deleted == ids && !old.all)
+    expect("Uninstall removal leaves the account file", try Data(contentsOf: url) == data)
+    try wire("incomplete").write(to: url)
+    expect("An unreadable account file is reported", try !remove().all)
+}
+do { try checkUninstallCredentialRemoval() } catch { expect("Uninstall credential removal", false) }
 do { try await checkAccountLifecycle() } catch { expect("Account lifecycle transcript", false) }
 
 @MainActor

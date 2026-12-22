@@ -1106,6 +1106,23 @@ final class MailService: ObservableObject {
         publishInbox()
     }
 
+    /// Uninstall: stops Mail, so nothing reads or copies a password again, and returns the removal of every account's
+    /// password. It tries them all and throws when one may still be saved: a delete failed, the account list could not
+    /// be read, or macOS keeps an entry from before the Keychain helper, which Cala cannot delete.
+    func credentialRemovalForUninstall() -> @Sendable () throws -> Void {
+        stop()
+        let ids = accounts.map(\.id)
+        let unreadable = accountsLoadFailed
+        return { [writeCredential, keychainGate] in
+            var failure: Error? = unreadable ? MailFailure.accountsFile : nil
+            for id in ids {
+                do { try writeCredential(nil, id) } catch { failure = error }
+                if keychainGate?.inspect?(id)?.exists == true { failure = failure ?? MailFailure.keychain }
+            }
+            if let failure { throw failure }
+        }
+    }
+
     /// Account removed, disabled or moved to another provider: its cached bodies and known rows go.
     private func forgetCachedBodies(of id: String) {
         known[id] = nil
