@@ -353,9 +353,9 @@ final class ZoneEditorSession {
     var save: () -> Void = {}
     var discard: () -> Void = {}
 
-    /// Editor-session undo: each entry is the draft and the layout on the canvas before one change.
-    private var undoStack: [(ZonesState, UUID?)] = []
-    private var redoStack: [(ZonesState, UUID?)] = []
+    /// Editor-session undo: each entry is the draft before one change.
+    private var undoStack: [ZonesState] = []
+    private var redoStack: [ZonesState] = []
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
@@ -397,10 +397,11 @@ final class ZoneEditorSession {
     var isOff: Bool { draft.activeByDisplay[displayKey] == ZonesState.off }
 
     func place(on key: String, usable: CGRect, aspect: Double, selectLayout: Bool) {
+        let changedDisplay = key != displayKey
         displayKey = key
         self.usable = usable
         self.aspect = aspect
-        if selectLayout {
+        if selectLayout || changedDisplay {
             show(draft.layout(forDisplay: key)?.id ?? draft.defaultLayout)
         } else {
             resetGesture()
@@ -432,25 +433,25 @@ final class ZoneEditorSession {
 
     /// Call before every change to the draft.
     private func record() {
-        undoStack.append((draft, layoutID))
+        undoStack.append(draft)
         if undoStack.count > 200 { undoStack.removeFirst() }
         redoStack.removeAll()
     }
 
     /// Drops the step just recorded when the change turned out to change nothing (a blocked move, a zone already centred).
     private func dropIfUnchanged() {
-        if let last = undoStack.last, last.0 == draft { undoStack.removeLast() }
+        if undoStack.last == draft { undoStack.removeLast() }
     }
 
     func undo() { step(from: &undoStack, to: &redoStack) }
     func redo() { step(from: &redoStack, to: &undoStack) }
 
-    private func step(from source: inout [(ZonesState, UUID?)], to target: inout [(ZonesState, UUID?)]) {
-        guard let (state, shown) = source.popLast() else { NSSound.beep(); return }
-        target.append((draft, layoutID))
+    private func step(from source: inout [ZonesState], to target: inout [ZonesState]) {
+        guard let state = source.popLast() else { NSSound.beep(); return }
+        target.append(draft)
         draft = state
         let keep = selectedZone
-        show(draft.layouts.contains { $0.id == shown } ? shown : draft.layout(forDisplay: displayKey)?.id ?? draft.defaultLayout)
+        show(draft.layout(forDisplay: displayKey)?.id ?? draft.defaultLayout)
         if layout?.zones.contains(where: { $0.id == keep }) == true { selectedZone = keep }
         focusCanvas()
     }
