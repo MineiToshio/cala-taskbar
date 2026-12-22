@@ -50,6 +50,14 @@ struct Event {
 final class EKEventStore {
     static var status = EKAuthorizationStatus.fullAccess
     static func authorizationStatus(for entity: Entity) -> EKAuthorizationStatus { status }
+    static let readStarted = DispatchSemaphore(value: 0)
+    static let resumeRead = DispatchSemaphore(value: 0)
+    private static let lock = NSLock()
+    private static var readCount = 0
+    private static var holdNextRead = false
+
+    static var reads: Int { lock.withLock { readCount } }
+    static func holdRead() { lock.withLock { holdNextRead = true } }
 
     func reset() {}
     func requestFullAccessToEvents(_ reply: (Bool, Error?) -> Void) {
@@ -57,7 +65,18 @@ final class EKEventStore {
     }
     func calendars(for entity: Entity) -> [EventCalendar] { [EventCalendar()] }
     func predicateForEvents(withStart start: Date, end: Date, calendars: [EventCalendar]) -> Int { calendars.count }
-    func events(matching predicate: Int) -> [Event] { [Event()] }
+    func events(matching predicate: Int) -> [Event] {
+        let held = Self.lock.withLock {
+            Self.readCount += 1
+            defer { Self.holdNextRead = false }
+            return Self.holdNextRead
+        }
+        if held {
+            Self.readStarted.signal()
+            precondition(Self.resumeRead.wait(timeout: .now() + 5) == .success)
+        }
+        return [Event()]
+    }
 }
 
 func calendarText(_ english: String, _ spanish: String) -> String { english }
@@ -88,3 +107,27 @@ unopened.start()
 unopened.backgroundRefresh(config: config)
 precondition(!unopened.loading)
 print("PASS calendar clears a denied snapshot and skips idle denied refreshes")
+
+func queueRefreshBurst() {
+    EKEventStore.holdRead()
+    service.refreshWithoutRequest(config: config)
+    precondition(EKEventStore.readStarted.wait(timeout: .now() + 5) == .success)
+    for _ in 0..<10 { service.refresh() }
+}
+
+EKEventStore.status = .fullAccess
+queueRefreshBurst()
+let beforeBurstDrains = EKEventStore.reads
+EKEventStore.resumeRead.signal()
+waitForRefresh(service)
+precondition(EKEventStore.reads == beforeBurstDrains + 1, "Only the newest queued refresh should read events")
+
+queueRefreshBurst()
+service.stop()
+let beforeRestart = EKEventStore.reads
+service.start()
+service.backgroundRefresh(config: config)
+EKEventStore.resumeRead.signal()
+waitForRefresh(service)
+precondition(EKEventStore.reads == beforeRestart + 1, "Only the new tray run should read events after stop")
+print("PASS calendar skips superseded and stopped refreshes")

@@ -131,7 +131,8 @@ final class CalendarService: ObservableObject {
     private var requestError: String? // queue only
     private let makeStore: () -> EKEventStore
     private var requesting = false      // queue only
-    private var revision = 0            // main only
+    private let revisionLock = NSLock()
+    private var revision = 0            // under revisionLock, advanced on main
     private var config: Config?         // main only
     private var observers: [NSObjectProtocol] = []
     private var refreshDeferred = false
@@ -163,7 +164,7 @@ final class CalendarService: ObservableObject {
         refreshDeferred = false
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
-        revision += 1
+        revisionLock.withLock { revision += 1 }
         config = nil
         permission = .notRequested
         events = []; calendars = []; loading = false; error = nil
@@ -194,14 +195,16 @@ final class CalendarService: ObservableObject {
         precondition(Thread.isMainThread)
         guard let runID else { return }
         self.config = config
-        revision += 1
+        let token = revisionLock.withLock {
+            revision += 1
+            return revision
+        }
         if !mayRequest && MenuTracking.isTracking {
             refreshDeferred = true
             MenuTracking.noteSource("calendar.refreshDeferred")
             return
         }
         refreshDeferred = false
-        let token = revision
         guard config.calendarEnabled else { events = []; calendars = []; loading = false; error = nil; return }
         let initialPermission = CalendarPermission.from(EKEventStore.authorizationStatus(for: .event))
         if permission != .requesting || initialPermission != .notRequested { permission = initialPermission }
@@ -209,6 +212,7 @@ final class CalendarService: ObservableObject {
         loading = true
         queue.async { [weak self] in
             guard let self else { return }
+            guard mayRequest || self.isCurrent(token) else { return }
             let store = self.eventStore ?? self.makeStore()
             self.eventStore = store
             let status = EKEventStore.authorizationStatus(for: .event)
@@ -265,9 +269,13 @@ final class CalendarService: ObservableObject {
             self.publish(.granted, calendars: choices, events: CalendarLogic.visible(snapshots, now: now, until: end), token: token)
         }
     }
+    private func isCurrent(_ token: Int) -> Bool {
+        revisionLock.withLock { token == revision }
+    }
+
     private func publish(_ permission: CalendarPermission, calendars: [CalendarChoice] = [], events: [UpcomingEvent] = [], failure: String? = nil, token: Int) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, token == self.revision else { return }
+            guard let self, self.isCurrent(token) else { return }
             if MenuTracking.isTracking {
                 self.refreshDeferred = true
                 return
