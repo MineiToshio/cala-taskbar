@@ -743,20 +743,24 @@ final class BarController {
         // Default action: minimize every visible window of every regular app (thumbnails first).
         let me = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        var found: [WinRef] = []
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier != me && !app.isHidden {
-            found += WindowService.windows(for: app.processIdentifier).filter { !$0.minimized && $0.ax != nil }
-        }
-        let candidates = found
-        let ids = candidates.map(\.id)
-        desktopTask = Task { @MainActor [weak self] in
-            await WindowService.snapshot(ids)
+        let pids = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.processIdentifier != me && !$0.isHidden
+        }.map(\.processIdentifier)
+        desktopTask = Task { @MainActor [weak self, run] in
+            let candidates = await Task.detached(priority: .userInitiated) {
+                pids.flatMap { WindowService.windows(for: $0, run: run) }.filter { !$0.minimized && $0.ax != nil }
+            }.value
             guard !Task.isCancelled, let self, self.isRunning else { return }
             defer { self.desktopInProgress = false; self.desktopTask = nil }
-            var done: [WinRef] = []
-            for w in candidates {
-                if let ax = w.ax, AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success { done.append(w) }
-            }
+            await WindowService.snapshot(candidates.map(\.id))
+            guard !Task.isCancelled else { return }
+            let done = await Task.detached(priority: .userInitiated) {
+                candidates.filter { w in
+                    guard !run.isCancelled, let ax = w.ax else { return false }
+                    return AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
+                }
+            }.value
+            guard !Task.isCancelled else { return }
             if !done.isEmpty {
                 if self.desktopMinimized.isEmpty { self.desktopFront = front }
                 let recorded = Set(self.desktopMinimized.map(\.id))
@@ -766,12 +770,15 @@ final class BarController {
             }
             // Nothing left to minimize: the desktop is already clear, so bring back what the last click minimized.
             let wins = self.desktopMinimized
-            self.desktopMinimized = []
-            for w in wins {
-                guard let ax = w.ax else { continue }
-                let result = AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                if result != .success, result != .invalidUIElement { self.desktopMinimized.append(w) }
-            }
+            let remaining = await Task.detached(priority: .userInitiated) {
+                wins.filter { w in
+                    guard !run.isCancelled, let ax = w.ax else { return false }
+                    let result = AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    return result != .success && result != .invalidUIElement
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            self.desktopMinimized = remaining
             if let pid = self.desktopFront, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
                 bringFront(app)
             }
@@ -942,7 +949,7 @@ final class BarController {
         } else if let pid = item.pid {
             menu.addItem(.separator())
             menu.addItem(BlockItem(calendarText("Close all windows", "Cerrar todas las ventanas")) { [run] in
-                WindowService.windows(for: pid, run: run).forEach { WindowService.close($0, run: run) }
+                WindowService.closeAll(pid: pid, run: run)
             })
             if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
                !["com.apple.finder", "com.apple.dock"].contains(app.bundleIdentifier?.lowercased() ?? "") {

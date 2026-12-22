@@ -1,5 +1,14 @@
 import Foundation
 
+struct WindowReadBudget {
+    private var timeouts = 0
+    var exhausted: Bool { timeouts >= 2 }
+
+    mutating func record(timedOut: Bool) {
+        if timedOut { timeouts += 1 }
+    }
+}
+
 struct DockBadgeState {
     struct App {
         let id: String

@@ -214,5 +214,12 @@ let emptyTile = BadgeTile(name: "WhatsApp", path: whatsappPath, label: "")
 check(badgeLabels([whatsappTile, secondTile, emptyTile], apps: [whatsapp(12)]) == [whatsappID: "2"],
       "duplicate paths use the last nonempty label in Dock order")
 
+var budget = WindowReadBudget()
+budget.record(timedOut: true)
+budget.record(timedOut: false)
+check(!budget.exhausted, "one timeout leaves room for more windows")
+budget.record(timedOut: true)
+check(budget.exhausted, "two timeouts end the enumeration")
+
 if failures > 0 { print("\(failures) dock rules check(s) failed"); exit(1) }
 print("dock rules checks passed")

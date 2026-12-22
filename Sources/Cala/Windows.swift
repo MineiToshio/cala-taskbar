@@ -85,6 +85,7 @@ func axAttr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
 }
 
 enum WindowService {
+    private static let closeQueue = DispatchQueue(label: "local.cala.windows.close", qos: .userInitiated)
     fileprivate enum PreviewExclusion: String {
         case transparent = "alpha-zero"
         case degenerate = "degenerate-surface"
@@ -249,15 +250,25 @@ enum WindowService {
         let own = pid == ProcessInfo.processInfo.processIdentifier ? Set(TaskbarModel.ownWindows().map { CGWindowID($0.windowNumber) }) : nil
         var ax: [WinRef] = []
         var excluded = Set<CGWindowID>()
+        var budget = WindowReadBudget()
+        func read(_ w: AXUIElement, _ name: String) -> CFTypeRef? {
+            guard !budget.exhausted else { return nil }
+            let result = attribute(w, name)
+            budget.record(timedOut: result.error == .cannotComplete)
+            return result.value
+        }
         for w in arr {
             guard run?.isCancelled != true else { return [] }
+            if budget.exhausted { break }
             var id: CGWindowID = 0
-            guard _AXUIElementGetWindow(w, &id) == .success, id != 0 else { continue }
+            let result = _AXUIElementGetWindow(w, &id)
+            budget.record(timedOut: result == .cannotComplete)
+            guard result == .success, id != 0 else { continue }
             if let own, !own.contains(id) {
                 preview?.exclude(id, reason: .calaPanel, info: infoByID[id], ax: w)
                 continue
             }
-            let sub = attr(w, kAXSubroleAttribute) as? String
+            let sub = read(w, kAXSubroleAttribute) as? String
             if sub == "AXUnknown" || sub == "AXSystemDialog" {
                 if let preview {
                     excluded.insert(id)
@@ -265,14 +276,15 @@ enum WindowService {
                 }
                 continue
             }
-            let min = attr(w, kAXMinimizedAttribute) as? Bool
+            let min = read(w, kAXMinimizedAttribute) as? Bool
+            if budget.exhausted { break }
             // Mask 7 includes all Spaces, so windows on another Space still count.
             if min == false, !hidden,
                CFArrayGetCount(CGSCopySpacesForWindows(windowServerConnectionID(), 7, [NSNumber(value: id)] as CFArray)) == 0 {
                 preview?.exclude(id, reason: .noSpace, info: infoByID[id], ax: w, minimized: min)
                 continue
             }
-            let title = attr(w, kAXTitleAttribute) as? String ?? ""
+            let title = read(w, kAXTitleAttribute) as? String ?? ""
             ax.append(WinRef(id: id, title: title, minimized: min ?? false, ax: w, pid: pid))
         }
         guard !ax.isEmpty else {
@@ -408,6 +420,16 @@ enum WindowService {
     }
 
     static func close(_ w: WinRef, run: ModuleCancellation) {
+        closeQueue.async { closeOnQueue(w, run: run) }
+    }
+
+    static func closeAll(pid: pid_t, run: ModuleCancellation) {
+        closeQueue.async {
+            windows(for: pid, run: run).forEach { closeOnQueue($0, run: run) }
+        }
+    }
+
+    private static func closeOnQueue(_ w: WinRef, run: ModuleCancellation) {
         guard !run.isCancelled else { return }
         var err: AXError = .cannotComplete
         if let ax = w.ax, let btn = attr(ax, kAXCloseButtonAttribute), !run.isCancelled {
@@ -415,21 +437,26 @@ enum WindowService {
         }
         log("close id=\(w.id) pid=\(w.pid) ax=\(w.ax != nil) press=\(err.rawValue)")
         // Some apps ignore the close button press: only send Cmd+W to the same, focused window.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        closeQueue.asyncAfter(deadline: .now() + 0.5) {
             guard !run.isCancelled, let target = closeTarget(w, run: run) else { return }
-            raise(target)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                guard !run.isCancelled, closeTarget(w, run: run) != nil,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
-                      let focused = focusedWindow(pid: w.pid) else { return }
-                var id: CGWindowID = 0
-                guard _AXUIElementGetWindow(focused, &id) == .success, id == w.id else { return }
-                log("close fallback Cmd+W id=\(w.id)")
-                let src = CGEventSource(stateID: .hidSystemState)
-                for down in [true, false] {
-                    let e = CGEvent(keyboardEventSource: src, virtualKey: 13, keyDown: down)
-                    e?.flags = .maskCommand
-                    e?.postToPid(w.pid)
+            DispatchQueue.main.async {
+                guard !run.isCancelled else { return }
+                raise(target)
+                closeQueue.asyncAfter(deadline: .now() + 0.15) {
+                    guard !run.isCancelled, closeTarget(w, run: run) != nil,
+                          let focused = focusedWindow(pid: w.pid) else { return }
+                    var id: CGWindowID = 0
+                    guard _AXUIElementGetWindow(focused, &id) == .success, id == w.id else { return }
+                    DispatchQueue.main.async {
+                        guard !run.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid else { return }
+                        log("close fallback Cmd+W id=\(w.id)")
+                        let src = CGEventSource(stateID: .hidSystemState)
+                        for down in [true, false] {
+                            let e = CGEvent(keyboardEventSource: src, virtualKey: 13, keyDown: down)
+                            e?.flags = .maskCommand
+                            e?.postToPid(w.pid)
+                        }
+                    }
                 }
             }
         }

@@ -439,7 +439,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         let w = sm.windows[sm.selected]
         switch a {
         case .close:
-            DispatchQueue.global(qos: .userInitiated).async { WindowService.close(w, run: run) }
+            WindowService.close(w, run: run)
             remove { $0.id == w.id }
         case .quit:
             NSRunningApplication(processIdentifier: w.pid)?.terminate()
