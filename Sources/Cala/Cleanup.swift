@@ -395,7 +395,10 @@ enum WorktreeRemoval {
     }
 
     /// Where Cala remembers the copies it moved to the Trash.
-    static var trashLogURL: URL { AppPaths.supportDirectory.appendingPathComponent("trashed-worktrees.json") }
+    static var trashLogURL: URL {
+        let directory = AppPaths.isRunningTests ? AppPaths.logDirectory : AppPaths.supportDirectory
+        return directory.appendingPathComponent("trashed-worktrees.json")
+    }
 
     static func run(_ plan: WorktreePlan, busyDirs: [String]?) -> Outcome {
         run(plan, usage: { _ in busyDirs })
@@ -1881,7 +1884,7 @@ final class CleanupModel: ObservableObject {
         } : nil
         let discoverProjects = {
             ProjectDiscovery.discover(inputs, isCancelled: { token.isCancelled },
-                                      rolloutCacheURL: progressive ? AppPaths.supportDirectory.appendingPathComponent("codex-rollout-cwds.json") : nil,
+                                      rolloutCacheURL: progressive && !benchmark ? AppPaths.supportDirectory.appendingPathComponent("codex-rollout-cwds.json") : nil,
                                       indexedRollouts: codexIndex.map { index in
                 { AgentHistorySource.projectDirectories(index.wait() ?? [:]) }
             },
@@ -1904,7 +1907,9 @@ final class CleanupModel: ObservableObject {
                      refreshProjects: { ProjectDiscovery.discover(inputs, isCancelled: { false }) },
                      loadProjects: loadProjects)
         if progressive {
-            context.previewCache = CleanupPreviewCache(directory: AppPaths.supportDirectory.appendingPathComponent("cleanup-scan", isDirectory: true))
+            if !benchmark {
+                context.previewCache = CleanupPreviewCache(directory: AppPaths.supportDirectory.appendingPathComponent("cleanup-scan", isDirectory: true))
+            }
             context.codexThreadIndex = codexIndex
             if !historyIndexOnly {
                 context.scanUsage = usageLookup ?? CleanupLookup { WorktreeProcessUsage.capture(ignoreManagedGit: true, isCancelled: { token.isCancelled }) }

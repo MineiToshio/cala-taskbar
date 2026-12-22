@@ -536,8 +536,11 @@ final class CleanupHistoryTests: XCTestCase {
 
     func testTestsNeverUseTheRealLogFolder() {
         XCTAssertTrue(AppPaths.isRunningTests)
-        XCTAssertNotEqual(AppPaths.logDirectory.standardizedFileURL, AppPaths.supportDirectory.standardizedFileURL)
-        XCTAssertNotEqual(CleanupHistory.shared.directory.standardizedFileURL, AppPaths.supportDirectory.standardizedFileURL)
+        XCTAssertEqual(WorktreeRemoval.trashLogURL.deletingLastPathComponent().standardizedFileURL, AppPaths.logDirectory.standardizedFileURL)
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Cala", isDirectory: true)
+        XCTAssertNotEqual(AppPaths.logDirectory.standardizedFileURL, support.standardizedFileURL)
+        XCTAssertNotEqual(CleanupHistory.shared.directory.standardizedFileURL, support.standardizedFileURL)
+        XCTAssertEqual(CleanupHistory.shared.directory.standardizedFileURL, AppPaths.logDirectory.standardizedFileURL)
         XCTAssertTrue(AppPaths.logDirectory.path.hasPrefix(FileManager.default.temporaryDirectory.path))
     }
 }
