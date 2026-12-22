@@ -258,6 +258,18 @@ final class MusicYouTubeTests: XCTestCase {
         XCTAssertFalse(mainThread)
         XCTAssertEqual(count, 1_000)
 
+        let queueRow = #"{"videoId":"v","title":"A title"}"#
+        let snapshot = #"{"scope":"fixture","queue":{"signature":"7","selected":499,"items":["#
+            + Array(repeating: queueRow, count: 500).joined(separator: ",") + "]}}"
+        let sampled = await YTMParseWorker.parse(snapshot) { root in
+            (Thread.isMainThread, try YTMPlayerReading(root, revision: 4))
+        }
+        let (queueOnMain, reading) = try sampled.get()
+        XCTAssertFalse(queueOnMain)
+        XCTAssertEqual(reading.snapshot.queue?.count, 500)
+        XCTAssertEqual(reading.snapshot.queue?.last?.id, "4:fixture:7:item:499")
+        XCTAssertEqual(reading.snapshot.queueSelectedIndex, 499)
+
         let cancelled = Task { @MainActor in
             await YTMParseWorker.parse(page) { _ in 1 }
         }
