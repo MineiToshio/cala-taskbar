@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import Darwin
 
 
 /// Free space of the user's data volume. "Available" includes purgeable space (caches macOS frees on demand),
@@ -235,13 +236,36 @@ final class DiskService: ObservableObject {
         } else {
             expanded = (trimmed as NSString).expandingTildeInPath
         }
-        let normalized = (expanded as NSString).standardizingPath
+        guard !expanded.isEmpty else { return nil }
+        let normalized = expanded.hasPrefix("/")
+            ? URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL.path
+            : (expanded as NSString).standardizingPath
         return normalized.isEmpty || normalized == home ? nil : normalized
     }
 
     static func exclusions(for path: String, among paths: [String]) -> [String] {
         let prefix = path == "/" ? path : path + "/"
         return paths.filter { $0 != path && $0.hasPrefix(prefix) }
+    }
+
+    static func isNetworkPath(_ path: String, mounts: [(path: String, local: Bool)]) -> Bool {
+        let mount = mounts.filter {
+            path == $0.path || path.hasPrefix($0.path == "/" ? "/" : $0.path + "/")
+        }.max { $0.path.count < $1.path.count }
+        return mount?.local == false
+    }
+
+    private static func mounts() -> [(path: String, local: Bool)] {
+        var buffer: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&buffer, MNT_NOWAIT)
+        defer { free(buffer) }
+        guard count > 0, let buffer else { return [] }
+        return UnsafeBufferPointer(start: buffer, count: Int(count)).compactMap { record in
+            let path = withUnsafeBytes(of: record.f_mntonname) {
+                String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
+            }
+            return path.map { ($0, record.f_flags & UInt32(MNT_LOCAL) != 0) }
+        }
     }
 
     static func candidates(extra: [String]) -> [DiskFolder] {
@@ -262,10 +286,13 @@ final class DiskService: ObservableObject {
         ]
         var seen = Set<String>()
         var out: [DiskFolder] = []
-        func add(_ path: String, _ name: String, _ symbol: String) {
-            let p = (path as NSString).standardizingPath
-            var isDir: ObjCBool = false
-            guard !seen.contains(p), FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue else { return }
+        func add(_ path: String, _ name: String, _ symbol: String, checkDirectory: Bool = true) {
+            let p = checkDirectory ? (path as NSString).standardizingPath : path
+            guard !seen.contains(p) else { return }
+            if checkDirectory {
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue else { return }
+            }
             seen.insert(p); out.append(DiskFolder(path: p, name: name, symbol: symbol, bytes: nil))
         }
         for (p, n, s) in builtin { add(p, n, s) }
@@ -276,8 +303,11 @@ final class DiskService: ObservableObject {
         for u in others.sorted() where u != "Shared" && u != me && !u.hasPrefix(".") && u != "Guest" {
             add("/Users/" + u, tx("Account: ", "Sesión: ") + u, "person.fill")
         }
+        let mounts = extra.isEmpty ? [] : Self.mounts()
         for e in extra {
-            if let p = extraPath(e, home: h) { add(p, (p as NSString).lastPathComponent, "folder.badge.gearshape") }
+            if let p = extraPath(e, home: h) {
+                add(p, (p as NSString).lastPathComponent, "folder.badge.gearshape", checkDirectory: !isNetworkPath(p, mounts: mounts))
+            }
         }
         // Everything else in the user's own folder (Documents, Downloads, Desktop, Movies...), so the list adds up.
         // Reading those folders makes macOS ask for permission once each.

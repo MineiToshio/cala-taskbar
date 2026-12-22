@@ -19,4 +19,13 @@ final class DiskServiceTests: XCTestCase {
         XCTAssertEqual(DiskService.extraPath("~/Projects/", home: home), home + "/Projects")
         XCTAssertEqual(DiskService.extraPath("/", home: home), "/")
     }
+
+    func testNetworkPathUsesTheMostSpecificMount() {
+        let mounts = [(path: "/", local: true), (path: "/Volumes/Work", local: false),
+                      (path: "/Volumes/Work/Local", local: true)]
+        XCTAssertTrue(DiskService.isNetworkPath("/Volumes/Work", mounts: mounts))
+        XCTAssertTrue(DiskService.isNetworkPath("/Volumes/Work/Project", mounts: mounts))
+        XCTAssertFalse(DiskService.isNetworkPath("/Volumes/Work2", mounts: mounts))
+        XCTAssertFalse(DiskService.isNetworkPath("/Volumes/Work/Local/Project", mounts: mounts))
+    }
 }
