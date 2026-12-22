@@ -1098,6 +1098,7 @@ enum ProjectsCore {
             }
             let id: String
             let link: Link?
+            let linkPresent: Bool
             let publishedID: String?
             /// Lossy: a missing, null or non-string value is nil and never fails the project.
             let name: String?
@@ -1111,6 +1112,7 @@ enum ProjectsCore {
             init(from decoder: Decoder) throws {
                 let container = try decoder.container(keyedBy: CodingKeys.self)
                 id = try container.decode(String.self, forKey: .id)
+                linkPresent = container.contains(.link)
                 link = try container.decodeIfPresent(Link.self, forKey: .link)
                 publishedID = (try? container.decode([String: Target?].self, forKey: .targets))?["production"]??.id
                 name = try? container.decodeIfPresent(String.self, forKey: .name)
@@ -1123,7 +1125,8 @@ enum ProjectsCore {
             /// /v9 is undocumented: a field it leaves out keeps the value the store already has.
             func iconLink(team: String?) -> ProjectIconCore.Link {
                 ProjectIconCore.link(projectID: id, teamID: ProjectIconCore.teamID(scope: team, accountID: accountId),
-                                     name: name, repoID: link?.repository, avatar: avatar, avatarPresent: avatarPresent)
+                                     name: name, repoID: link?.repository, avatar: avatar, avatarPresent: avatarPresent,
+                                     repositoryPresent: linkPresent)
             }
         }
         let projects: [Project]

@@ -2008,6 +2008,25 @@ let v9Null = try ProjectsCore.vercelProjects(Data(#"{"projects":[{"id":"prj_1","
     .projects[0].iconLink(team: "team_a")
 expect("Icons: a /v9 read with avatar null does clear it",
        ProjectIconCore.merge(storedWithAvatar, update: [v9Null], completeTeams: [])["prj_1"]?.avatar == nil)
+let oldRepo = ["prj_1": iconLink("prj_1", team: "team_a", repo: "fixture/old", avatar: "keep")]
+let repoValues = ["", #","link":null"#, #","link":{"type":"gitlab"}"#,
+                  #","link":{"type":"github","org":"fixture","repo":"new"}"#]
+for (index, field) in repoValues.enumerated() {
+    let project = #"{"id":"prj_1"\#(field)}"#
+    let v9 = try ProjectsCore.vercelProjects(Data(#"{"projects":[\#(project)]}"#.utf8))
+        .projects[0].iconLink(team: "team_a")
+    let v10 = try JSONDecoder().decode(VercelCore.Project.self, from: Data(project.utf8)).iconLink(teamID: "team_a")
+    let expected: String? = index == 3 ? "fixture/new" : nil
+    expect("Icons: repository updates honour field presence in both lists (case \(index))",
+           v9.merged(over: oldRepo["prj_1"]).repoID == (index == 0 ? "fixture/old" : expected)
+           && v10.merged(over: oldRepo["prj_1"]).repoID == expected)
+}
+let storedLinkJSON = #"{"projectID":"prj_1","teamID":"team_a","name":"cala","repoID":"fixture/old","avatar":"keep","hasName":true,"hasAvatar":true}"#
+let legacyLink = try JSONDecoder().decode(ProjectIconCore.Link.self, from: Data(storedLinkJSON.utf8))
+let encodedLink = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyLink)) as? [String: Any]
+expect("Icons: existing saved links decode and keep the same fields",
+       legacyLink.repoID == "fixture/old" && encodedLink?["hasRepository"] == nil)
+
 let feederJSON = #"{"id":"prj_same","name":"cala","avatar":"\#(hexAvatar)","link":{"type":"github","org":"Fixture","repo":"Cala"}}"#
 let fromV10 = try JSONDecoder().decode(VercelCore.Page<VercelCore.Project>.self, from: Data("[\(feederJSON)]".utf8))
     .items[0].iconLink(teamID: "team_a")

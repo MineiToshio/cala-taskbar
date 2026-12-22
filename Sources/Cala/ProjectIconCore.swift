@@ -17,9 +17,14 @@ enum ProjectIconCore {
         /// The read carried `name` / `avatar`. A read that left a field out never erases a stored value.
         var hasName = true
         var hasAvatar = true
+        var hasRepository = true
+
+        private enum CodingKeys: String, CodingKey {
+            case projectID, teamID, name, repoID, avatar, hasName, hasAvatar
+        }
 
         init(projectID: String, teamID: String?, name: String?, repoID: String?, avatar: String?,
-             hasName: Bool = true, hasAvatar: Bool = true) {
+             hasName: Bool = true, hasAvatar: Bool = true, hasRepository: Bool = true) {
             self.projectID = projectID
             self.teamID = teamID
             self.name = name ?? projectID
@@ -27,6 +32,7 @@ enum ProjectIconCore {
             self.avatar = avatar
             self.hasName = hasName && name != nil
             self.hasAvatar = hasAvatar
+            self.hasRepository = hasRepository
         }
 
         /// This read's fields over a stored link: fields the read left out keep their stored value.
@@ -34,16 +40,17 @@ enum ProjectIconCore {
             guard let stored else { return self }
             return Link(projectID: projectID, teamID: teamID ?? stored.teamID,
                         name: hasName ? name : (stored.hasName ? stored.name : nil),
-                        repoID: repoID ?? stored.repoID, avatar: hasAvatar ? avatar : stored.avatar,
-                        hasName: hasName || stored.hasName, hasAvatar: hasAvatar || stored.hasAvatar)
+                        repoID: hasRepository ? repoID : stored.repoID, avatar: hasAvatar ? avatar : stored.avatar,
+                        hasName: hasName || stored.hasName, hasAvatar: hasAvatar || stored.hasAvatar,
+                        hasRepository: hasRepository || stored.hasRepository)
         }
     }
 
     /// The one way both list reads turn a project into a link.
     static func link(projectID: String, teamID: String?, name: String?, repoID: String?,
-                     avatar rawAvatar: String?, avatarPresent: Bool) -> Link {
+                     avatar rawAvatar: String?, avatarPresent: Bool, repositoryPresent: Bool = true) -> Link {
         Link(projectID: projectID, teamID: teamID, name: name, repoID: repoID, avatar: avatarKey(rawAvatar),
-             hasAvatar: avatarPresent)
+             hasAvatar: avatarPresent, hasRepository: repositoryPresent)
     }
 
     // MARK: Avatar value and URL
