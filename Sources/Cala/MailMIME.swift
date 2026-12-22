@@ -167,7 +167,9 @@ enum MailAvatar {
     /// Empty when nothing usable remains (the view then draws a person symbol).
     static func initials(name: String, address: String) -> String {
         func lead(_ word: Substring) -> Character? { word.first { $0.isLetter || $0.isNumber } }
-        let plain = name.replacingOccurrences(of: #"\([^)]*\)"#, with: " ", options: .regularExpression)
+        // Only up to the last ")": there every "(" has a closing one, so the pattern stays linear.
+        let end = name.unicodeScalars.lastIndex(of: ")").map(name.unicodeScalars.index(after:)) ?? name.startIndex
+        let plain = name[..<end].replacingOccurrences(of: #"\([^)]*\)"#, with: " ", options: .regularExpression) + name[end...]
         let words = plain.split(whereSeparator: \.isWhitespace).filter { lead($0) != nil }
         if let first = words.first.flatMap(lead) {
             let last = words.count > 1 ? words.last.flatMap(lead) : nil
@@ -842,31 +844,35 @@ enum MailMIME {
 
     private struct InlineImages {
         private static let cssCID = try! NSRegularExpression(
-            pattern: #"(?i)\burl\(\s*(?:"(cid:[^"]*)"|'(cid:[^']*)'|(cid:[^\s)]*))\s*\)"#
+            pattern: #"(?i)\burl\(\s*(?:"(cid:[^"]*)"|'(cid:[^']*)'|(cid:[^\s()]*))\s*\)"#
         )
         let parts: [String: InlineImage]
         private var budget = 10 * 1024 * 1024
         private var urls: [String: String] = [:]
+        /// Images already refused. The budget only shrinks, so a refusal is final and the image is not decoded again.
+        private var refused: Set<String> = []
 
         init(parts: [String: InlineImage]) { self.parts = parts }
 
         mutating func resolve(_ cidURL: String) -> String? {
             let cid = cidURL.dropFirst(4)
             let id = contentID(cid.removingPercentEncoding ?? String(cid))
-            let url: String
-            if let cached = urls[id] {
-                url = cached
-            } else {
-                guard let image = parts[id], image.bytes.count <= 2 * budget,
-                      imageType.firstMatch(in: image.mime, range: NSRange(image.mime.startIndex..., in: image.mime)) != nil,
-                      let bytes = decodeTransfer(image.bytes, encoding: image.encoding), !bytes.isEmpty,
-                      bytes.count <= budget * 3 / 4 else { return nil }
-                url = "data:\(image.mime);base64," + bytes.base64EncodedString()
+            guard !refused.contains(id) else { return nil }
+            guard let url = urls[id] ?? dataURL(id), url.utf8.count <= budget else {
+                refused.insert(id)
+                return nil
             }
-            guard url.utf8.count <= budget else { return nil }
             budget -= url.utf8.count
             urls[id] = url
             return url
+        }
+
+        private func dataURL(_ id: String) -> String? {
+            guard let image = parts[id], image.bytes.count <= 2 * budget,
+                  imageType.firstMatch(in: image.mime, range: NSRange(image.mime.startIndex..., in: image.mime)) != nil,
+                  let bytes = decodeTransfer(image.bytes, encoding: image.encoding), !bytes.isEmpty,
+                  bytes.count <= budget * 3 / 4 else { return nil }
+            return "data:\(image.mime);base64," + bytes.base64EncodedString()
         }
 
         mutating func sanitizeCSS(_ css: String) -> String? {
@@ -923,8 +929,9 @@ enum MailMIME {
     private static func decodeEntities(_ html: String) -> String {
         guard html.contains("&") else { return html }
         let text = html as NSString
-        let result = NSMutableString(string: html)
-        for match in entity.matches(in: html, range: NSRange(location: 0, length: text.length)).reversed() {
+        var result = ""
+        var end = 0
+        for match in entity.matches(in: html, range: NSRange(location: 0, length: text.length)) {
             let name = text.substring(with: match.range(at: 1))
             let replacement: String?
             if name.hasPrefix("#") {
@@ -939,9 +946,11 @@ enum MailMIME {
                     name.first?.isUppercase == true && $0.count == 1 ? $0.uppercased() : $0
                 }
             }
-            if let replacement { result.replaceCharacters(in: match.range, with: replacement) }
+            guard let replacement else { continue }
+            result += text.substring(with: NSRange(location: end, length: match.range.location - end)) + replacement
+            end = NSMaxRange(match.range)
         }
-        return result as String
+        return result + text.substring(from: end)
     }
 }
 
