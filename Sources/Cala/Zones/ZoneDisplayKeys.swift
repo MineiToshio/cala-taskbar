@@ -8,7 +8,7 @@ enum ZoneDisplayKeys {
         var key: String
     }
 
-    static func keys(for displays: [Display]) -> [CGDirectDisplayID: String] {
+    static func keys(for displays: [Display], suffixFirstDuplicate: Bool = false) -> [CGDirectDisplayID: String] {
         // Hardware with identical UUIDs is distinguished by arrangement. Suffixes are stable
         // while that arrangement is unchanged. The display ID resolves identical origins.
         let sorted = displays.sorted {
@@ -18,10 +18,12 @@ enum ZoneDisplayKeys {
         }
         var counts: [String: Int] = [:]
         var keys: [CGDirectDisplayID: String] = [:]
+        let totals = suffixFirstDuplicate ? Dictionary(grouping: displays, by: \.key).mapValues(\.count) : [:]
         for display in sorted {
             let count = counts[display.key, default: 0] + 1
             counts[display.key] = count
-            keys[display.id] = count == 1 ? display.key : "\(display.key)#\(count)"
+            let useRawKey = count == 1 && (totals[display.key] ?? 1) == 1
+            keys[display.id] = useRawKey ? display.key : "\(display.key)#\(count)"
         }
         return keys
     }

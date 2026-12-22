@@ -46,7 +46,10 @@ struct UpcomingEventsView: View {
                 Spacer()
                 Text(calendarText("Next \(days) \(days == 1 ? "day" : "days")", days == 1 ? "Próximo día" : "Próximos \(days) días")).font(.system(size: 10)).flyoutSecondary()
             }
-            if agenda.permission != .granted {
+            if agenda.loading && agenda.permission == .notRequested {
+                Text(calendarText("Loading events…", "Cargando eventos…"))
+                    .font(.system(size: 12)).flyoutSecondary().padding(.vertical, 12)
+            } else if agenda.permission != .granted {
                 CalendarPermissionView(agenda: agenda, allow: allow)
             } else {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -169,7 +172,8 @@ struct CalendarSettingsPane: View {
                 SettingRow(title: tx("Show upcoming events", "Mostrar próximos eventos"), caption: tx("Read events from the accounts configured on this Mac.", "Lee los eventos de las cuentas configuradas en este Mac.")) {
                     Toggle(tx("Show upcoming events", "Mostrar próximos eventos"), isOn: $store.config.calendarEnabled).labelsHidden().toggleStyle(FlyoutSwitchStyle())
                 }
-                if store.config.calendarEnabled && agenda.permission != .granted {
+                if store.config.calendarEnabled && agenda.permission != .granted &&
+                    !(agenda.loading && agenda.permission == .notRequested) {
                     RowDivider()
                     VStack(alignment: .leading, spacing: 6) {
                         Text(tx("Allow access to see your events", "Permite el acceso para ver tus eventos"))

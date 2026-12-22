@@ -47,6 +47,7 @@ final class TaskbarModel: ObservableObject {
     @Published var userPhoto: NSImage?
     private var photoLoading = false
     private var photoTried = Date.distantPast
+    private var profileListWarmupStarted = false
     @Published var hasBright = false
     @Published var kbCode = ""
     var frames: [String: CGRect] = [:]
@@ -137,6 +138,7 @@ final class TaskbarModel: ObservableObject {
         visibleTrayControls = []
         photoLoading = false
         photoTried = .distantPast
+        profileListWarmupStarted = false
     }
 
     func teardown() {
@@ -291,9 +293,11 @@ final class TaskbarModel: ObservableObject {
         // Retried every 30 s until it loads; a transient lookup failure no longer leaves the bar without a photo.
         if shown.contains(trayUser), userPhoto == nil, !photoLoading, Date().timeIntervalSince(photoTried) > 30 {
             photoLoading = true; photoTried = Date()
+            let warmProfiles = !profileListWarmupStarted
+            profileListWarmupStarted = true
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let i = Users.cachedPhoto(NSUserName())
-                _ = Users.list() // Warm the profile list so the panel opens at its final size.
+                if warmProfiles, Users.cached == nil { _ = Users.list() }
                 DispatchQueue.main.async {
                     guard let self, self.trayRunID == run else { return }
                     self.photoLoading = false

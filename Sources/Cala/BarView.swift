@@ -27,11 +27,12 @@ struct BarView: View {
     @ObservedObject private var updates = UpdateService.shared
     @ObservedObject private var attention = AppAttention.shared
     var screenKey = ""
+    var legacyScreenKey = ""
     var onFrames: ([String: CGRect]) -> Void
 
     @Environment(\.colorScheme) private var systemScheme
     var theme: BarTheme { BarTheme.named(store.config.theme) }
-    var centered: Bool { store.config.alignments[screenKey] == "center" }
+    var centered: Bool { store.config.alignment(for: screenKey, legacyKey: legacyScreenKey) == "center" }
 
     var icons: some View {
         HStack(spacing: 2) {
@@ -337,7 +338,7 @@ struct ClockView: View {
             .accessibilityHint(tx("Shows your calendar", "Muestra tu calendario"))
             .accessibilityAction {
                 if let app = (NSApp.delegate as? AppDelegate)?.bar,
-                   let bar = app.bars.first(where: { $0.screen.key == screenKey }) { app.trayClick(trayClock, bar: bar) }
+                   let bar = app.bars.first(where: { $0.screenKey == screenKey }) { app.trayClick(trayClock, bar: bar) }
             }
             .reportFrame(trayClock)
         }
@@ -439,7 +440,7 @@ struct TrayView: View {
         .accessibilityLabel(accessibilityTitle ?? (id == trayMore ? tx("More", "Más") : (TrayItems.info(id)?.title ?? "")))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
-            if let app = (NSApp.delegate as? AppDelegate)?.bar, let bar = app.bars.first(where: { $0.screen.key == screenKey }) ?? app.bars.first {
+            if let app = (NSApp.delegate as? AppDelegate)?.bar, let bar = app.bars.first(where: { $0.screenKey == screenKey }) ?? app.bars.first {
                 app.trayClick(id, bar: bar)
             }
         }
