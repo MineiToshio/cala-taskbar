@@ -269,8 +269,15 @@ struct MailCredentialStore: @unchecked Sendable {
         case .fail:
             throw failure ?? MailFailure.keychain
         case .forgetAndExplain:
+            // Settings or another read can save the item between the two checks above: look again before forgetting it.
+            if let saved = try get(Self.ownAccount(id)) { return saved }
+            let changed = generations.state.withLock {
+                guard generations.valueLocked(id) == generation else { return true }
+                gate.clearMigrated(id)
+                return false
+            }
+            if changed { return try get(Self.ownAccount(id)) }
             log("mail: the helper's own Keychain item is gone; explaining before reading the old one")
-            gate.clearMigrated(id)
             throw MailFailure.keychainNeedsNotice
         case .readOldOnly:
             log("mail: the helper's own Keychain item could not be read (\(MailFailure.from(failure ?? MailFailure.keychain).logCode)); using the old one")
