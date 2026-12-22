@@ -599,6 +599,15 @@ struct DockerEvent: Decodable {
     let Action: String?
     let Actor: ActorData?
     let time: TimeInterval?
+
+    var changesList: Bool {
+        guard let Action else { return true }
+        if Action.hasPrefix("exec_") { return false }
+        switch Action {
+        case "attach", "detach", "resize", "top", "copy", "export", "commit": return false
+        default: return true
+        }
+    }
 }
 
 struct DockerCrashes {

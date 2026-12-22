@@ -378,6 +378,7 @@ final class DockerService: ObservableObject {
     private var usageLoad = DockerUsageLoad()
     private var statsTask: Task<Void, Never>?
     private var refreshWork: DispatchWorkItem?
+    private var refreshRetry: DispatchWorkItem?
     private var usageWork: DispatchWorkItem?
     private var errorWork: [String: DispatchWorkItem] = [:]
     private var crashHistory = DockerCrashes()
@@ -574,7 +575,7 @@ final class DockerService: ObservableObject {
             if watcher == nil { watch() }
             if probeAfter { probe(coalesce: false) }
         } else if panelVisible {
-            if containers == nil || failedLoads.contains(.containers) { refreshContainers() }
+            refreshContainers()
             startPanelReads()
         }
     }
@@ -605,6 +606,8 @@ final class DockerService: ObservableObject {
         eventIO = nil
         refreshWork?.cancel()
         refreshWork = nil
+        refreshRetry?.cancel()
+        refreshRetry = nil
         refreshDebounce.reset()
     }
 
@@ -745,7 +748,7 @@ final class DockerService: ObservableObject {
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     private func received(_ event: DockerEvent, io: DockerIO) {
-        guard eventIO === io else { return }
+        guard eventIO === io, event.changesList else { return }
         let delay = refreshDebounce.delay(afterEventAt: uptime)
         crashHistory.receive(event, now: uptime)
         if crashed != crashHistory.ids { crashed = crashHistory.ids }
@@ -778,12 +781,14 @@ final class DockerService: ObservableObject {
         }
     }
 
-    private func refreshContainers() {
+    private func refreshContainers(retrying: Bool = false) {
         guard state == .running, listing != nil, let endpoint else { return }
         if refreshing { refreshAgain = true; return }
+        refreshRetry?.cancel()
+        refreshRetry = nil
         refreshing = true
         let io = connection
-        Task {
+        Task { [self] in
             let list = try? await decode([DockerContainer].self, "/containers/json?all=1", at: endpoint, io: io)
             guard lifetime != nil, connection === io else { return }
             refreshing = false
@@ -795,6 +800,10 @@ final class DockerService: ObservableObject {
             if refreshAgain {
                 refreshAgain = false
                 refreshContainers()
+            } else if list == nil, state == .running, !retrying {
+                let work = DispatchWorkItem { [weak self] in self?.refreshContainers(retrying: true) }
+                refreshRetry = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
             }
         }
     }

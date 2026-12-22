@@ -526,6 +526,14 @@ func runChecks() throws {
                DockerGlyphState.resolve(.running, running: 3, crashed: false) == .running(3) &&
                DockerGlyphState.resolve(.running, running: 3, crashed: true) == .crashed(3))
 
+    for action in ["exec_create: /bin/sh -c health", "exec_start: health", "exec_die", "attach", "detach",
+                   "resize", "top", "copy", "export", "commit"] {
+        try expect("\(action) leaves container list alone", try !event(action, 1).changesList)
+    }
+    for action in ["start", "die", "destroy", "rename", "pause", "unknown"] {
+        try expect("\(action) refreshes the container list", try event(action, 1).changesList)
+    }
+
     var debounce = DockerEventDebounce()
     let closely = { (left: Double, right: Double) in abs(left - right) < 0.0001 }
     try expect("first event delays refresh 300 ms", closely(debounce.delay(afterEventAt: 10), 0.3))
