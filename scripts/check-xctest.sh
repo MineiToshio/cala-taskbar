@@ -43,9 +43,11 @@ sandbox=${sandbox:A}
 trap 'rm -rf "$sandbox"' EXIT
 mkdir "$sandbox/home" "$sandbox/tmp"
 log="$sandbox/test.log"
+# The errors in the log or, after a crash or a failed link, which may name none, its last lines.
+show_cause() { /usr/bin/grep -E 'error:' "$log" | head -n 25 | /usr/bin/grep . >&2 || tail -n 25 "$log" >&2; }
 
 if ! xcrun swift build "${package[@]}" --build-tests > "$log" 2>&1; then
-    /usr/bin/grep -E 'error:' "$log" | head -n 20 >&2 || tail -n 20 "$log" >&2
+    show_cause
     fail 'swift test cannot run: the tests do not build.'
 fi
 
@@ -58,7 +60,7 @@ env -u CALA_CLEANUP_TIMING HOME="$sandbox/home" CFFIXED_USER_HOME="$sandbox/home
 summary=$(/usr/bin/grep -E 'Executed [0-9]+ tests?, with ' "$log" | tail -n 1 |
     /usr/bin/sed -E 's/^[[:space:]]*//; s/ \([0-9]+ unexpected\).*//') || true
 if (( code != 0 )) || [[ "$summary" != 'Executed '[1-9]*' 0 failures' ]]; then
-    /usr/bin/grep -E 'error:' "$log" | head -n 25 >&2 || tail -n 25 "$log" >&2
+    show_cause
     [[ -z "$summary" ]] || print -u2 -r -- "$summary"
     fail "swift test failed (exit $code)."
 fi
