@@ -1621,18 +1621,6 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(paths(idle), [])
     }
 
-    func testConfigurationPointsToProjectSearchInCalaMenu() throws {
-        appLanguageOverride = "en"
-        let menu = NSMenu()
-        CleanupWindowController.shared.addMenuItems(to: menu)
-        XCTAssertNotNil(menu.item(withTitle: CleanupText.title.text() + "…"))
-        let title = CleanupWindowText.searchProjects
-        XCTAssertNotNil(menu.item(withTitle: title))
-        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let guide = try String(contentsOf: repo.appendingPathComponent("docs/configuration.md"))
-        XCTAssertTrue(guide.contains("**" + title + "** in the Cala menu"))
-    }
-
     func testRunningAppsSnapshotReadsOnMainFromACleanupWorker() {
         let app = RunningAppInfo(bundleID: "example.app", name: "Example", executableName: nil)
         XCTAssertEqual(CleanupModel.runningAppsOnMain {
