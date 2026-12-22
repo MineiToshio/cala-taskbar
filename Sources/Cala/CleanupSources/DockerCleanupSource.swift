@@ -59,7 +59,7 @@ struct DockerCleanupSource: CleanupSource {
                 // Docker drops one of several tags even when a container uses the image, so check it all again first.
                 guard let containers = Self.containers(query),
                       let unused = Self.unusedImages(containers: containers.all, query: query) else {
-                    problem = problem ?? result.problems.first
+                    problem = problem ?? session.problem(.init(status: 1, stdout: "", stderr: "", timedOut: false, launchFailed: false), tool: "Docker")
                     break
                 }
                 guard unused.contains(where: { $0.id == batch[0].imageID && $0.removal == batch[0].arguments }) else { continue }
@@ -107,7 +107,8 @@ struct DockerCleanupSource: CleanupSource {
     private func removedCount(_ approved: [ToolCommand], _ session: CleanupDeveloperToolSession) -> Int? {
         guard var list = approved.first else { return nil }
         let images = list.arguments.first == "image"
-        list.arguments = images ? ["image", "ls", "--quiet", "--no-trunc"]
+        // Without --all, Docker hides an image that is still there but has lost its tags.
+        list.arguments = images ? ["image", "ls", "--all", "--quiet", "--no-trunc"]
             : ["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"]
         list.timeout = 20
         list.stdoutLimit = 4 * 1024 * 1024
