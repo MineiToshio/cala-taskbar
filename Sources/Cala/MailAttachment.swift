@@ -309,7 +309,7 @@ enum MailAttachmentFiles {
                 scalars.append(scalar == "/" || scalar == "\\" || scalar == ":" ? "_" : scalar)
             }
         }
-        var cleaned = String(String(scalars).trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "." })
+        var cleaned = String(scalars.drop { $0 == "." || $0.properties.isWhitespace })
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "_" }) { cleaned = tx("Attachment", "Adjunto") }
         // Measured as the file system stores it (decomposed: "é" is two code points, three bytes).

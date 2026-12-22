@@ -129,6 +129,9 @@ func checkRepetitiveMail() {
     expectCheap("An attachment name with 400,000 leading dots", under: 2) {
         MailAttachmentFiles.sanitize(String(repeating: ".", count: 400_000) + "a.pdf") == "a.pdf"
     }
+    expect("An attachment name never starts with a dot, whatever separates or follows the dots",
+           [". .a.pdf", " .. . .a.pdf", ".\u{A0}.a.pdf", ".\u{200B}.a.pdf"].allSatisfy { MailAttachmentFiles.sanitize($0) == "a.pdf" }
+               && MailAttachmentFiles.sanitize(".\u{301}a.pdf") == "\u{301}a.pdf")
 }
 
 // MARK: Slightly malformed text
