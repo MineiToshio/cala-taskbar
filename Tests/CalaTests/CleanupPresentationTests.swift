@@ -219,6 +219,22 @@ final class CleanupPresentationTests: XCTestCase {
         }
     }
 
+    func testRecentConversationsDetailKeepsTheLast24Hours() throws {
+        for (language, text) in [("en", "May include conversations from the last 7 days. The last 24 hours are always kept."),
+                                 ("es", "Puede incluir conversaciones de los últimos 7 días. Las últimas 24 horas siempre se conservan.")] {
+            inLanguage(language) {
+                for filter in AgentConversationFilter.allCases {
+                    let row = CleanupRow(id: "agentHistory:claude:" + filter.rawValue, source: .agentHistory, title: "Claude Code",
+                                         detail: "", safety: .review, recognized: true, autoMarkable: false,
+                                         conversationFilter: filter, estimate: .init(bytes: 100, kind: .exact),
+                                         operation: .removeItems(["/fixture/history"]))
+                    let recent = row.cleanupFacts.filter { $0.label == tx("Includes recent", "Incluye recientes") }.map(\.detail)
+                    XCTAssertEqual(recent, filter.isSafe ? [] : [text])
+                }
+            }
+        }
+    }
+
     func testConfirmationNoticeCountsOnlyMarkedSharedRows() throws {
         try inSpanish {
             let scratch = try CleanupShardFixture()
@@ -401,9 +417,11 @@ final class CleanupPresentationTests: XCTestCase {
         [root] + root.children.flatMap(descendants)
     }
 
-    private func inSpanish(_ body: () throws -> Void) rethrows {
+    private func inSpanish(_ body: () throws -> Void) rethrows { try inLanguage("es", body) }
+
+    private func inLanguage(_ language: String, _ body: () throws -> Void) rethrows {
         let previous = appLanguageOverride
-        appLanguageOverride = "es"
+        appLanguageOverride = language
         defer { appLanguageOverride = previous }
         try body()
     }

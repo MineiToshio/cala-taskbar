@@ -343,8 +343,8 @@ extension CleanupRow {
             }
             if conversationFilter?.isSafe == false {
                 facts.append(.init(.caution, "clock.badge.exclamationmark", tx("Includes recent", "Incluye recientes"),
-                                   tx("Includes closed conversations from the last 24 hours.",
-                                      "Incluye conversaciones cerradas de las últimas 24 horas."), kind: .loss))
+                                   tx("May include conversations from the last 7 days. The last 24 hours are always kept.",
+                                      "Puede incluir conversaciones de los últimos 7 días. Las últimas 24 horas siempre se conservan."), kind: .loss))
             }
             if !isCodexHistory {
                 facts.append(.init(.neutral, "circle", tx("Closed", "Cerradas"),
