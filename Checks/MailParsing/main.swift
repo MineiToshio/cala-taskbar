@@ -1228,6 +1228,7 @@ private func checkMailServiceCredentialWait() async throws {
 }
 do { try await checkMailServiceCredentialWait() } catch { expect("MailService credential wait", false) }
 do { try await checkMailServicePagingLifecycle() } catch { expect("MailService paging lifecycle", false) }
+do { try await checkMailServiceQueuedRead() } catch { expect("MailService queued read", false) }
 
 /// Regression: after an update, sync waited for the Keychain explanation window; while it sat unnoticed the flyout said
 /// "Inbox is empty" (status .paused, no rows). Waiting, paused and loading must never read as an empty inbox.

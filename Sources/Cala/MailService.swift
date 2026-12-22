@@ -1765,11 +1765,20 @@ final class MailService: ObservableObject {
         guard running, accounts.contains(where: { $0.id == id && $0.enabled }) else { discardExisting(); return }
         if runs[id] == nil { launch(id) }
         guard let run = runs[id] else { discardExisting(); return }
-        // A read already waiting (not sent yet) covers this one. One on the wire does not: a later unread may follow it.
-        if case let .markRead(message) = operation, run.pending.contains(where: {
-            guard $0.id != run.inFlight, case let .markRead(queued) = $0.operation else { return false }
-            return queued.id == message.id
-        }) { discardExisting(); return }
+        // Only the last queued flag change for this message can cover another mark-read.
+        if case let .markRead(message) = operation,
+           let last = run.pending.last(where: { pending in
+               guard pending.id != run.inFlight else { return false }
+               switch pending.operation {
+               case let .markRead(queued), let .markUnread(queued): return queued.id == message.id
+               case let .flagMany(queued, _): return queued.contains { $0.id == message.id }
+               case let .markAllRead(through, validity): return message.uid <= through && message.uidValidity == validity
+               default: return false
+               }
+           }), case .markRead = last.operation {
+            discardExisting()
+            return
+        }
         // A read and an unread of the same message that was not sent yet cancel out: only the newest is sent.
         if let message = operation.message, case .markRead = operation {
             dropQueued(in: run, id: id) { if case let .markUnread(queued) = $0 { return queued.id == message.id }; return false }

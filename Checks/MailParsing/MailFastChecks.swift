@@ -1896,3 +1896,28 @@ func runFastMailChecks() async {
     do { try await checkFixFollowUps() } catch { expect("Fix follow-up checks ran (\(error))", false) }
     await runFeatureChecks()
 }
+
+// MARK: MailService audit checks
+
+@MainActor
+func checkMailServiceQueuedRead() async throws {
+    let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+    let h = try MailHarness(world: world)
+    defer { h.finish() }
+    guard await h.start(rows: 2), let a = h.row(1), let b = h.row(2) else {
+        expect("MailService queued read fixture synced", false)
+        return
+    }
+    world.on("DONE", .drop)
+    world.on("LOGIN", .hold)
+    h.service.refresh()
+    guard await waitFor(5, { world.heldCount == 1 }) else { expect("MailService reconnect login held", false); return }
+    h.service.markRead(a)
+    h.service.markRead(b)
+    h.service.markUnread(h.service.messages)
+    h.service.markRead(a)
+    world.release()
+    let settled = await h.settle()
+    expect("MailService final queued read wins after a bulk unread",
+           settled && h.row(1)?.unread == false && h.row(2)?.unread == true && world.serverUnread == 1 && h.service.unreadCount == 1)
+}
