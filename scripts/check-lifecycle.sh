@@ -59,6 +59,10 @@ print("PASS standalone uninstall restores only owned Dock values")
 
 cleanup = uninstall.split("for agent in ", 1)[1].split("\ndone\n", 1)[1].split('\ndefaults delete "$ID"', 1)[0]
 lifecycle = Path("Sources/Cala/Lifecycle.swift").read_text().split("enum Uninstaller {", 1)[1]
+assert "let dockRestored = DockControl.restoreForUninstall(store)" in lifecycle
+assert "let removeSupport = dockRestored && loginRemoved && menuBarRestored" in lifecycle
+assert "let folders = (removeSupport ? [support, legacy] : [])" in lifecycle
+print("PASS app uninstall requires Dock restoration before removing Application Support")
 helper = lifecycle.split('let script = """', 1)[1].split('"""', 1)[0]
 with tempfile.TemporaryDirectory(prefix="cala-uninstall-") as tmp:
     root = Path(tmp).resolve()
