@@ -1621,16 +1621,13 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(paths(idle), [])
     }
 
-    func testConfigurationPointsToProjectSearchInCalaMenu() throws {
+    func testConfigurationPointsToProjectSearchInCleanupHeader() throws {
         appLanguageOverride = "en"
-        let menu = NSMenu()
-        CleanupWindowController.shared.addMenuItems(to: menu)
-        XCTAssertNotNil(menu.item(withTitle: CleanupText.title.text() + "…"))
-        let title = CleanupWindowText.searchProjects
-        XCTAssertNotNil(menu.item(withTitle: title))
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let guide = try String(contentsOf: repo.appendingPathComponent("docs/configuration.md"))
-        XCTAssertTrue(guide.contains("**" + title + "** in the Cala menu"))
+        XCTAssertTrue(guide.contains("in the " + CleanupText.title.text() + " window."))
+        XCTAssertTrue(guide.contains("**" + CleanupWindowText.searchProjects + "** in that window's header"))
+        XCTAssertTrue(guide.contains("the Disk tray panel opens it with **" + CleanupText.reviewAndFreeSpace.text() + "**"))
     }
 
     func testRunningAppsSnapshotReadsOnMainFromACleanupWorker() {
