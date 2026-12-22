@@ -197,7 +197,7 @@ struct WorktreeRow: Identifiable, Equatable {
     func matchesPreviewLosses(_ checked: WorktreeRow) -> Bool {
         checked.node.ignoredPaths == node.ignoredPaths && checked.ignoredLossSummary == ignoredLossSummary
             && checked.node.untrackedPaths == node.untrackedPaths
-            && checked.node.omittedFiles == node.omittedFiles
+            && checked.node.omittedFiles.isSubset(of: node.omittedFiles)
             && checked.node.pinnedInventory?.metadataCount == (node.pinnedInventory?.metadataCount ?? node.previewMetadataCount)
     }
 
