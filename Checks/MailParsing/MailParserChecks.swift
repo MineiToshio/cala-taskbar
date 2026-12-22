@@ -254,6 +254,30 @@ func checkManyParts() async throws {
            content.text == "Hola 5" && world.commands.contains("UID FETCH 5 (UID BODY.PEEK[])"))
 }
 
+func checkManyImages() async throws {
+    let count = 400
+    var raw = "From: Ann <ann@a.example>\r\nSubject: S\r\nContent-Type: multipart/related; boundary=b\r\n\r\n--b\r\n"
+        + "Content-Type: text/html\r\n\r\n<p>hi" + (1...count).map { "<img src=cid:i\($0)>" }.joined() + "\r\n"
+    var structure = #"(("TEXT" "HTML" NIL NIL NIL "7BIT" 9 1)"#
+    for index in 1...count {
+        raw += "--b\r\nContent-Type: image/png\r\nContent-ID: <i\(index)>\r\n\r\npicture \(index)\r\n"
+        structure += #"("IMAGE" "PNG" NIL "<i\#(index)>" NIL "7BIT" 11)"#
+    }
+    let world = FakeIMAPWorld()
+    world.mutate { $0.messages = [.init(uid: 5, unread: true, raw: wire(raw + "--b--\r\n"), structure: structure + #" "RELATED" ("BOUNDARY" "b"))"#)] }
+    let imap = try await fastConnection(world)
+    guard let row = try await imap.synchronize(accountID: "unit@gmail.com").messages.first else { expect("Many images: listed", false); return }
+    let content = try await imap.content(of: row)
+    let requests = world.commands.filter { $0.hasPrefix("UID FETCH 5 (UID BODY.PEEK[") }
+    expect("A message with 400 inline images is requested in commands every server accepts, and shows them all",
+           requests.count == 2 && requests.allSatisfy { $0.utf8.count < 7_990 } && content == MailMIME.content(wire(raw + "--b--\r\n"))
+               && content.html?.components(separatedBy: "data:image/png;base64,").count == count + 1)
+    var asked = 0
+    let stopped = try? await imap.prefetch([row]) { asked += 1; return asked > 1 }
+    expect("Prefetch gives way between the commands of one message", stopped == nil
+               && world.commands.filter { $0.hasPrefix("UID FETCH 5 (UID BODY.PEEK[") }.count == requests.count + 1)
+}
+
 // MARK: Rows flagged \Deleted by another client
 
 func checkDeletedWindow() async throws {
@@ -322,5 +346,6 @@ func runMailParserChecks() async {
     await checkStructureLimits()
     do { try await checkCombinedMarks() } catch { expect("Combined marks checks ran (\(error))", false) }
     do { try await checkDeletedWindow() } catch { expect("Deleted window checks ran (\(error))", false) }
+    do { try await checkManyImages() } catch { expect("Many images checks ran (\(error))", false) }
     do { try await checkManyParts() } catch { expect("Many parts checks ran (\(error))", false) }
 }

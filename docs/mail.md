@@ -210,6 +210,8 @@ With `partialBodies`, opening a message takes two round trips:
 1. `UID FETCH <uid> (UID RFC822.SIZE BODYSTRUCTURE)`. The attachment list comes from this structure.
 2. `UID FETCH <uid> (UID BODY.PEEK[s.MIME] BODY.PEEK[s] ...)` for the readable leaves only: non-attachment `text/plain` and `text/html`, plus the images of a `multipart/related` that carry a Content-ID. A multipart that a `related` `start` may point to is fetched as `BODY.PEEK[s.MIME]` only (for its Content-ID).
 
+A message with hundreds of parts takes several such commands, each under 8,000 bytes.
+
 `MailPartAssembler` rebuilds a MIME message from BODYSTRUCTURE's skeleton, a fresh boundary and the fetched parts with their own headers; every other leaf becomes an empty attachment. `MailMIME.content` then parses it exactly as it parses a whole message. This keeps one parser for both paths.
 
 **Fallbacks to the whole message** (`UID FETCH <uid> (UID BODY.PEEK[])`, 25 MB cap, otherwise `messageTooLarge`): single-part messages; a `message/*` part anywhere; an attachment-disposition multipart; depth 25 or more; a multipart with no boundary; no or unparsable BODYSTRUCTURE; planned bytes over 20 MB; a missing part in the reply; a part containing the generated boundary; a rebuild that parses blank; a server that refuses the command for the parts. Each is logged: `body-plan mode=full reason=...`. A body fetch fails only after 20 s with no byte at all (`bodyStallMS`), however long the whole reply takes.
