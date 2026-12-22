@@ -56,7 +56,8 @@ struct MailAttachment: Codable, Equatable, Hashable, Identifiable {
         let blockedTypes: Set<String> = ["text/html", "application/xhtml+xml", "image/svg+xml", "message/rfc822",
                                          "message/global", "application/x-webloc", "text/xml", "application/xml"]
         let blockedExtensions: Set<String> = ["html", "htm", "xhtml", "shtml", "svg", "svgz", "webloc", "url", "inetloc",
-                                              "eml", "emlx", "mht", "mhtml", "webarchive", "xml", "xsl"]
+                                              "eml", "emlx", "mht", "mhtml", "webarchive", "xml", "xsl",
+                                              "xht", "xhtm", "shtm", "rss", "atom", "fileloc", "ftploc", "afploc"]
         return !blockedTypes.contains(mime) && !blockedExtensions.contains(ext)
     }
 
