@@ -35,9 +35,10 @@ run_checks() (
     check=${checks[i]}
     log="$logs/${check:t}.log"
     if [[ "${CALA_CHECKS_SERIAL:-}" == 1 ]]; then
-      "$check" > "$log" 2>&1 && { echo "PASS ${check:t}"; continue; }
+      "$check" > "$log" 2>&1 && { echo "PASS ${check:t}"; grep '^XCTest:' "$log" || true; continue; }
     elif wait "${pids[i]}"; then
       echo "PASS ${check:t}"
+      grep '^XCTest:' "$log" || true
       continue
     fi
     print -u2 "FAIL ${check:t}"
