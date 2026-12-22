@@ -286,7 +286,10 @@ enum TrashService {
                 end timeout
                 """)
             let n = r.value.map { Int($0.int32Value) }
-            DispatchQueue.main.async { done(r.errorNumber == nil ? n : nil, r.errorNumber == notAuthorized) }
+            // Through the run loop: the confirmation it can open must not hold the main queue while it is up.
+            DispatchQueue.main.async {
+                RunLoop.main.perform(inModes: [.common]) { done(r.errorNumber == nil ? n : nil, r.errorNumber == notAuthorized) }
+            }
         }
     }
 
