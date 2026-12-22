@@ -226,6 +226,8 @@ enum Relaunch {
 enum Uninstaller {
     /// The saved sign-ins are being deleted: a second click must not start another uninstall.
     private static var running = false
+    /// What macOS already refused to put back in an earlier try.
+    private static var refused: Set<String> = []
 
     static func confirmAndRun(store: ConfigStore) {
         guard !running else { return }
@@ -281,25 +283,25 @@ enum Uninstaller {
         }
         // 1. Give back what Cala changed in the system. If macOS refuses, stop while Cala can still try again.
         let dockRestored = DockControl.restoreForUninstall(store)
-        guard dockRestored else {
-            log("uninstall: stopped, the Dock was not restored")
-            warn(tx("Cala couldn’t put the Dock back", "Cala no pudo devolver el Dock a como estaba"),
-                 tx("Cala is still installed. Wait a moment and try again.",
-                    "Cala sigue instalada. Espera un momento y vuelve a intentarlo."))
-            return
-        }
+        guard dockRestored || goesOn(without: "the Dock", store,
+            tx("Cala couldn’t put the Dock back", "Cala no pudo devolver el Dock a como estaba"),
+            retry: tx("Cala is still installed. Wait a moment and try again.",
+                      "Cala sigue instalada. Espera un momento y vuelve a intentarlo."),
+            anyway: tx("If you continue, Cala’s settings stay on this Mac and the Dock may stay hidden. To show it, turn off “Automatically hide and show the Dock” in System Settings → Desktop & Dock.",
+                       "Si continúas, los ajustes de Cala se quedan en este Mac y el Dock puede seguir oculto. Para mostrarlo, desactiva “Ocultar y mostrar el Dock automáticamente” en Ajustes del Sistema → Escritorio y Dock."))
+        else { return }
         MenuBarControl.setHidden(false, store)
         if !ModuleRegistry.shared.isRunning(.bar) { MenuBarControl.onBarStop(store) }
         MenuBarIcons.restoreForTrayStop(store)
         // 2. Stop starting at login and stop the crash watchdog.
         let loginRemoved = LoginItem.set(false)
-        guard loginRemoved else {
-            log("uninstall: stopped, the login item was not removed")
-            warn(tx("Cala couldn’t stop opening at login", "Cala no pudo dejar de abrirse al iniciar sesión"),
-                 tx("Cala is still installed. Remove Cala in System Settings → General → Login Items and try again.",
-                    "Cala sigue instalada. Quita Cala en Ajustes del Sistema → General → Ítems de inicio y vuelve a intentarlo."))
-            return
-        }
+        guard loginRemoved || goesOn(without: "the login item", store,
+            tx("Cala couldn’t stop opening at login", "Cala no pudo dejar de abrirse al iniciar sesión"),
+            retry: tx("Cala is still installed. Remove Cala in System Settings → General → Login Items and try again.",
+                      "Cala sigue instalada. Quita Cala en Ajustes del Sistema → General → Ítems de inicio y vuelve a intentarlo."),
+            anyway: tx("If you continue, Cala’s settings stay on this Mac and Cala may stay listed in System Settings → General → Login Items. You can remove it there.",
+                       "Si continúas, los ajustes de Cala se quedan en este Mac y Cala puede seguir en la lista de Ajustes del Sistema → General → Ítems de inicio. Puedes quitarla allí."))
+        else { return }
         // 3. The saved sign-ins, while the files that list their accounts still exist.
         running = true
         Task { @MainActor in
@@ -321,24 +323,42 @@ enum Uninstaller {
         }
     }
 
-    private static func warn(_ title: String, _ text: String) {
+    /// The first time macOS refuses, the uninstall stops while Cala can still try again. If it keeps refusing, the person
+    /// may go on without it: otherwise nobody in that state could ever uninstall Cala.
+    private static func goesOn(without what: String, _ store: ConfigStore, _ title: String, retry: String, anyway: String) -> Bool {
+        let firstTime = refused.insert(what).inserted
+        let goesOn = warn(title, firstTime ? retry : anyway, offersToGoOn: !firstTime)
+        log("uninstall: \(goesOn ? "going on" : "stopped"), macOS did not restore \(what)")
+        // Cala stays: bring back the usage checks that removing the Claude command stopped.
+        if !goesOn, ModuleRegistry.shared.tray.isServiceRunning(.usage) { UsageService.shared.start(store: store, visible: true) }
+        return goesOn
+    }
+
+    @discardableResult
+    private static func warn(_ title: String, _ text: String, offersToGoOn: Bool = false) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = text
-        alert.runModal()
+        if offersToGoOn {
+            alert.addButton(withTitle: tx("Cancel", "Cancelar"))
+            alert.addButton(withTitle: tx("Uninstall anyway", "Desinstalar de todos modos")).hasDestructiveAction = true
+        }
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     @MainActor private static func savedCredentials() -> [UninstallCredentials.Step] {
         let mail = MailService.shared.credentialRemovalForUninstall()
         var steps = [
-            UninstallCredentials.Step(service: tx("Mail", "Correo"), remove: mail),
+            UninstallCredentials.Step(service: tx("Mail", "Correo"), remove: { try await UninstallCredentials.blocking(mail) }),
             UninstallCredentials.Step(service: "Google Tasks",
                                       remove: { try await TasksService.shared.disconnectForUninstall() },
                                       afterwards: { await TasksService.shared.finishRevocation() })
         ]
         for provider in ProjectsProvider.allCases {
-            steps.append(.init(service: provider.name, remove: { try ProjectsTokenStore.shared.removeForUninstall(provider) }))
+            steps.append(.init(service: provider.name, remove: {
+                try await UninstallCredentials.blocking { try ProjectsTokenStore.shared.removeForUninstall(provider) }
+            }))
         }
         return steps
     }

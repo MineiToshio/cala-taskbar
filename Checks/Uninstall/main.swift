@@ -38,7 +38,7 @@ expect("after everything that can still stop the uninstall",
 expect("before the account files, settings and app go",
        files.allSatisfy { events.firstIndex(of: $0)! > deletions.last! })
 expect("the Google access is revoked before quitting", events.firstIndex(of: "revoked")! < events.firstIndex(of: "quit")!)
-expect("the Keychain is never used on the main thread", Journal.shared.blockedMain.isEmpty)
+expect("the Keychain never holds the main thread or one of Swift's", Journal.shared.misplacedCalls.isEmpty)
 expect("no warning when all went", Script.alerts.count == 1)
 print("PASS a confirmed uninstall deletes the saved sign-ins before the files that list them")
 
@@ -46,10 +46,22 @@ for (step, words) in [("statusLine", "Claude"), ("dock", "Dock"), ("login", "log
     uninstall(answers: [.alertSecondButtonReturn], failing: [step], quits: false)
     expect("\(step) failure deletes nothing", services.union(files).isDisjoint(with: events))
     expect("\(step) failure is explained", Script.alerts.count == 2 && Script.alerts[1].messageText.contains(words)
-           && Script.alerts[1].informativeText.hasPrefix("Cala is still installed."))
+           && Script.alerts[1].informativeText.hasPrefix("Cala is still installed.") && Script.alerts[1].buttons.isEmpty)
+    expect("\(step) failure leaves the usage checks running", (events.last == "usage") == (step != "statusLine"))
 }
 uninstall(answers: [.alertSecondButtonReturn], quits: true)
 print("PASS a failed system restore stops the uninstall with a warning, and it can be retried")
+
+for step in ["dock", "login"] {
+    uninstall(answers: [.alertSecondButtonReturn, .alertFirstButtonReturn], failing: [step], quits: false)
+    expect("Cancel after \(step) failed again deletes nothing", services.union(files).isDisjoint(with: events))
+    expect("the second \(step) failure offers to go on", Script.alerts.last?.buttons == ["Cancel", "Uninstall anyway"]
+           && Script.alerts.last?.informativeText.contains("Cala’s settings stay on this Mac") == true)
+    uninstall(answers: [.alertSecondButtonReturn, .alertSecondButtonReturn], failing: [step], quits: true)
+    expect("going on without \(step) removes the rest", services.union(files).isSubset(of: events))
+    expect("what can still restore \(step) stays", Journal.shared.logs.contains { $0.contains("keeping Application Support") })
+}
+print("PASS a system restore that keeps failing does not keep anyone from uninstalling")
 
 for (language, names) in [("en", "Mail and Sentry"), ("es", "Correo y Sentry")] {
     Script.language = language
@@ -63,16 +75,18 @@ for (language, names) in [("en", "Mail and Sentry"), ("es", "Correo y Sentry")] 
 print("PASS a sign-in that cannot be deleted is named and does not stop the uninstall")
 
 let stuck = DispatchSemaphore(value: 0)
-let keychainWindow: @Sendable () -> Void = { stuck.wait() }
+let windows = ProcessInfo.processInfo.activeProcessorCount * 2
 var kept: [String]?
 let began = Date()
 Task {
-    kept = await UninstallCredentials.remove([
-        .init(service: "stuck", remove: { keychainWindow() }),
+    kept = await UninstallCredentials.remove((0..<windows).map { _ in
+        .init(service: "stuck", remove: { try await UninstallCredentials.blocking { stuck.wait() } })
+    } + [
         .init(service: "deleted", remove: {}, afterwards: { try? await Task.sleep(for: .seconds(60)) })
     ], limit: .milliseconds(300))
 }
 while kept == nil, Date().timeIntervalSince(began) < 10 { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
-expect("a macOS window left open or a slow network does not hold the uninstall", kept == ["stuck"] && Date().timeIntervalSince(began) < 5)
-stuck.signal()
+expect("macOS windows left open or a slow network do not hold the uninstall",
+       kept == Array(repeating: "stuck", count: windows) && Date().timeIntervalSince(began) < 5)
+for _ in 0..<windows { stuck.signal() }
 print("PASS deleting the saved sign-ins has a total time limit")

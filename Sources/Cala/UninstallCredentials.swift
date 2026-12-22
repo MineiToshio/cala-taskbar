@@ -11,6 +11,14 @@ enum UninstallCredentials {
         var afterwards: @Sendable () async -> Void = {}
     }
 
+    /// A Keychain call holds its thread while macOS shows a window. Swift has only one thread per core for its tasks: with
+    /// every one of them held, the time limit could not end the wait either.
+    static func blocking(_ work: @escaping @Sendable () throws -> Void) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(with: Result(catching: work)) }
+        }
+    }
+
     /// Runs the steps side by side, so one that fails or waits for a macOS window does not stop the others, and gives
     /// up waiting after `limit`. Returns the services whose sign-in may still be saved.
     static func remove(_ steps: [Step], limit: Duration = .seconds(10)) async -> [String] {

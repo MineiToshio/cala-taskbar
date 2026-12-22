@@ -451,7 +451,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
             remove { $0.id == w.id }
         case .quit:
             if let app = NSRunningApplication(processIdentifier: w.pid) {
-                guard AppQuit.isAllowed(bundleID: app.bundleIdentifier, isRegular: app.activationPolicy == .regular) else { return }
+                guard AppQuit.isAllowed(bundleID: app.bundleIdentifier) else { return }
                 app.terminate()
             }
             remove { $0.pid == w.pid }
