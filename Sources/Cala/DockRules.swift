@@ -1,5 +1,19 @@
 import Foundation
 
+enum AppSlot {
+    static func id(key: String, pid: pid_t, seen: inout Set<String>, reserved: Set<String>) -> String {
+        if seen.insert(key).inserted { return key }
+        var id = "\(key)#\(pid)"
+        while reserved.contains(id) || !seen.insert(id).inserted { id += "#" }
+        return id
+    }
+
+    static func order(_ keys: [String]) -> [String] {
+        var seen = Set<String>()
+        return keys.filter { seen.insert($0).inserted }
+    }
+}
+
 struct WindowReadBudget {
     private var timeouts = 0
     var exhausted: Bool { timeouts >= 2 }

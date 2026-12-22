@@ -185,7 +185,7 @@ final class BarController {
         installMonitors()
         syncMoveMonitors()
         AppAttention.shared.start()
-        AppMenus.shared.start { [weak self] in self?.model.items.map(\.id) ?? [] }
+        AppMenus.shared.start { [weak self] in self?.model.items.map(\.key) ?? [] }
         syncAttentionEdge()
         timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in self?.tick() }
     }

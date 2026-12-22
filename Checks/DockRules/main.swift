@@ -221,5 +221,11 @@ check(!budget.exhausted, "one timeout leaves room for more windows")
 budget.record(timedOut: true)
 check(budget.exhausted, "two timeouts end the enumeration")
 
+var slots = Set<String>()
+check(AppSlot.id(key: "app", pid: 1, seen: &slots, reserved: ["app"]) == "app", "first app keeps its key")
+check(AppSlot.id(key: "app", pid: 2, seen: &slots, reserved: ["app"]) == "app#2", "second app has its own slot")
+check(AppSlot.id(key: "app", pid: 3, seen: &slots, reserved: ["app", "app#3"]) != "app#3", "reserved keys keep their slots")
+check(AppSlot.order(["app", "app", "other"]) == ["app", "other"], "saved order contains one key per app")
+
 if failures > 0 { print("\(failures) dock rules check(s) failed"); exit(1) }
 print("dock rules checks passed")

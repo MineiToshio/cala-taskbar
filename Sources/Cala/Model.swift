@@ -4,6 +4,7 @@ import IOKit.ps
 
 struct AppItem: Identifiable, Equatable {
     let id: String
+    let key: String
     let name: String
     let icon: NSImage
     let url: URL?
@@ -207,36 +208,43 @@ final class TaskbarModel: ObservableObject {
         var used = Set<String>()
         for bid in store.config.pinned {
             if let r = byKey[bid] {
-                out.append(item(r, pinned: true)); used.insert(bid)
+                out.append(item(r, id: bid, pinned: true)); used.insert(bid)
             } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
                 let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
-                out.append(AppItem(id: bid, name: name, icon: NSWorkspace.shared.icon(forFile: url.path),
+                out.append(AppItem(id: bid, key: bid, name: name, icon: NSWorkspace.shared.icon(forFile: url.path),
                                    url: url, pid: nil, pinned: true))
             }
         }
         let rest = running.filter { !used.contains(key($0)) }
             .sorted { ($0.launchDate ?? .distantPast) < ($1.launchDate ?? .distantPast) }
-        for a in rest { out.append(item(a, pinned: false)) }
+        let ownKey = Bundle.main.bundleIdentifier ?? "local.cala"
+        let reserved = Set(running.map(key)).union(store.config.pinned).union([ownKey])
+        var seen = Set(out.map(\.id))
+        for a in rest {
+            let id = AppSlot.id(key: key(a), pid: a.processIdentifier, seen: &seen, reserved: reserved)
+            out.append(item(a, id: id, pinned: false))
+        }
         // While one of Cala's own windows is open, show Cala on the bar so it is never forgotten behind other windows.
         let ownCount = Self.ownWindows().count
         if ownCount != lastOwnCount { lastOwnCount = ownCount; log("bar: Cala windows open = \(ownCount)") }
         if ownCount > 0 {
-            out.append(AppItem(id: Bundle.main.bundleIdentifier ?? "local.cala", name: "Cala", icon: NSApp.applicationIconImage,
+            let id = AppSlot.id(key: ownKey, pid: me, seen: &seen, reserved: reserved)
+            out.append(AppItem(id: id, key: ownKey, name: "Cala", icon: NSApp.applicationIconImage,
                                url: Bundle.main.bundleURL, pid: me, pinned: false))
         }
         let order = store.config.order
         if !order.isEmpty {
             let idx = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
             out = out.enumerated().sorted {
-                let a = idx[$0.element.id] ?? Int.max, b = idx[$1.element.id] ?? Int.max
+                let a = idx[$0.element.key] ?? Int.max, b = idx[$1.element.key] ?? Int.max
                 return a != b ? a < b : $0.offset < $1.offset
             }.map(\.element)
         }
         if out != items { items = out }
     }
 
-    private func item(_ a: NSRunningApplication, pinned: Bool) -> AppItem {
-        AppItem(id: key(a), name: a.localizedName ?? "App",
+    private func item(_ a: NSRunningApplication, id: String, pinned: Bool) -> AppItem {
+        AppItem(id: id, key: key(a), name: a.localizedName ?? "App",
                 icon: a.icon ?? NSImage(named: NSImage.applicationIconName) ?? NSImage(),
                 url: a.bundleURL, pid: a.processIdentifier, pinned: pinned)
     }
@@ -302,7 +310,7 @@ final class TaskbarModel: ObservableObject {
         // The bar also shows Cala itself while one of its windows is open.
         let me = ProcessInfo.processInfo.processIdentifier
         if let own = items.first(where: { $0.pid == me }) {
-            running.append(.init(id: own.id, pid: me, name: own.name, path: own.url?.standardizedFileURL.path))
+            running.append(.init(id: own.key, pid: me, name: own.name, path: own.url?.standardizedFileURL.path))
         }
         return running
     }
@@ -313,7 +321,7 @@ final class TaskbarModel: ObservableObject {
 
     func updateBadges(_ tiles: [DockBadgeState.Tile]) {
         let pinned = items.filter { $0.pid == nil }.map {
-            DockBadgeState.App(id: $0.id, pid: nil, name: $0.name, path: $0.url?.standardizedFileURL.path)
+            DockBadgeState.App(id: $0.key, pid: nil, name: $0.name, path: $0.url?.standardizedFileURL.path)
         }
         var badges = dockBadges
         badges.finishPoll(tiles: tiles, apps: runningBadgeApps() + pinned)
@@ -327,7 +335,7 @@ final class TaskbarModel: ObservableObject {
 
     func badge(for item: AppItem) -> String? {
         guard item.pid != nil else { return nil }
-        return dockBadges.label(for: item.id)
+        return dockBadges.label(for: item.key)
     }
 
     /// Returns true when the click opens something (launch or reopen) rather than raising/minimizing a window.
@@ -345,17 +353,19 @@ final class TaskbarModel: ObservableObject {
 
     /// Moves an icon to the position of another one (drag reorder).
     func move(_ id: String, to target: String) {
-        var ids = items.map(\.id)
-        guard id != target, let from = ids.firstIndex(of: id), let to = ids.firstIndex(of: target) else { return }
-        ids.insert(ids.remove(at: from), at: to)
+        var keys = AppSlot.order(items.map(\.key))
+        guard let sourceKey = items.first(where: { $0.id == id })?.key,
+              let targetKey = items.first(where: { $0.id == target })?.key, sourceKey != targetKey,
+              let from = keys.firstIndex(of: sourceKey), let to = keys.firstIndex(of: targetKey) else { return }
+        keys.insert(keys.remove(at: from), at: to)
         var c = store.config
-        c.order = ids
+        c.order = keys
         store.config = c
     }
 
     func togglePin(_ item: AppItem) {
         var c = store.config
-        if let i = c.pinned.firstIndex(of: item.id) { c.pinned.remove(at: i) } else { c.pinned.append(item.id) }
+        if let i = c.pinned.firstIndex(of: item.key) { c.pinned.remove(at: i) } else { c.pinned.append(item.key) }
         store.config = c
     }
 }

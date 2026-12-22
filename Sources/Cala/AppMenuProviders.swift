@@ -148,7 +148,7 @@ final class AppMenus {
     /// Cached items for an icon; never touches the disk or another process.
     func data(for item: AppItem) -> AppMenuData {
         lock.withLock {
-            let file = files[item.id]?.data ?? AppMenuData()
+            let file = files[item.key]?.data ?? AppMenuData()
             let running = item.pid.flatMap { live[$0] } ?? AppMenuData()
             var out = AppMenuData()
             // A provider's own recents are more complete than the app's "Open Recent" menu.
@@ -184,7 +184,7 @@ final class AppMenus {
         }
         // Read again after the menu, so the next one shows what changed meanwhile.
         DispatchQueue.main.async { [weak self] in
-            self?.refreshFiles(opened: item.id)
+            self?.refreshFiles(opened: item.key)
             if let pid = item.pid, let app = NSRunningApplication(processIdentifier: pid) { self?.prefetch(app, delay: 0.5) }
         }
     }
