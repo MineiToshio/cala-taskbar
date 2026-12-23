@@ -90,7 +90,9 @@ Las contraseñas de Correo solo las toca `Cala.app/Contents/Helpers/cala-keychai
 
 ## Opcional: firma Developer ID y notarización (de pago)
 
-### Por qué y cuánto cuesta
+Cala es gratuita y no está previsto usar esta vía. La sección solo documenta lo que admiten los scripts.
+
+### Qué hace falta y cuánto cuesta
 
 Si Gatekeeper bloquea una descarga al abrir Cala por primera vez, sigue los pasos del README para tu versión de macOS. Para confirmar la firma y la notarización de una versión, comprueba el DMG publicado.
 
@@ -99,7 +101,7 @@ Si Gatekeeper bloquea una descarga al abrir Cala por primera vez, sigue los paso
 | Apple Developer Program (necesario para el certificado Developer ID) | **99 USD al año** (o su equivalente en tu moneda) |
 | Notarización | Gratis, incluida en la membresía, sin límite práctico |
 | Certificado Developer ID | Incluido. Dura 5 años |
-| Xcode / herramientas | Gratis. Este pipeline solo usa las Command Line Tools |
+| Xcode / herramientas | Gratis. Para compilar bastan las Command Line Tools; `release.sh` necesita además Xcode, porque ejecuta `check-xctest.sh` |
 | Alojar el DMG (GitHub Releases, tu web) | Gratis en GitHub Releases |
 
 Si dejas de pagar la membresía, las versiones ya publicadas siguen abriendo (la firma lleva sello de tiempo y la notarización queda registrada), pero no puedes firmar versiones nuevas.

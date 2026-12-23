@@ -56,7 +56,7 @@ The widget panels are executable references in [panels.js](src/panels.js), [scen
 Run from the repository root with Python 3, Node, Git and Playwright. The `CALA_PLAYWRIGHT_MODULE` value is the Playwright **package directory**. Use the installed equivalent if the owner’s path in NOTES differs. Install the browser via that same package if needed. `CALA_CHROMIUM_ARGS` is a JSON array. The flags below reproduce the documented runs. `CALA_CHROMIUM_EXECUTABLE` optionally overrides the browser for `verify-tokens.cjs`.
 
 ```sh
-export CALA_PLAYWRIGHT_MODULE=/Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright
+export CALA_PLAYWRIGHT_MODULE="$HOME"/.npm/_npx/<hash>/node_modules/playwright
 export CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]'
 node "$CALA_PLAYWRIGHT_MODULE/cli.js" install chromium --only-shell  # if needed
 

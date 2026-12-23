@@ -8,7 +8,7 @@ Built from scratch in Swift/AppKit/SwiftUI. No paid or third-party dependencies,
 
 ## Why it exists
 
-The original goal was a Windows-like experience on a Mac. The Dock plus DockDoor (a paid-style previews tool) was unreliable: previews failed to show, especially for minimized windows. Cala replaces both.
+The original goal was a Windows-like experience on a Mac. The Dock plus DockDoor (a window previews tool) was unreliable: previews failed to show, especially for minimized windows. Cala replaces both.
 
 ## Documents
 
@@ -44,4 +44,4 @@ cd cala-taskbar          # wherever you cloned the repository
 # restart only: quit Cala normally, then open /Applications/Cala.app
 ```
 
-The welcome asks what you want to use (Bar, Zones or both). Afterwards, open **Settings…** from the bar's right-click menu, or from the Cala icon in the menu bar when the Bar is off or Zones is on. General controls the modules and login, Taskbar controls Dock hiding, and Permissions shows what to grant (see [setup.md](setup.md)).
+The welcome asks what you want to use (Bar, Zones or both). Afterwards, open **Settings…** from the bar's right-click menu, or from the Cala icon in the menu bar (always there when the Bar is off; with the Bar on, when Zones is on and its icon is enabled in Settings → Zones). General controls the modules and login, Taskbar controls Dock hiding, and Permissions shows what to grant (see [setup.md](setup.md)).

@@ -176,13 +176,13 @@ Responde a los tres informes de la v10: red team, auditoría y WebKit. Todo se r
 Desde la raíz, con `python3 -m http.server 49435 --bind 127.0.0.1 --directory website/design` para las pruebas de navegador. Los scripts están en `/private/tmp/claude-501/-Users-sergio--claude-spares-spare-BH0A7t/fa4cc666-cb4c-4cec-a109-2243553c2d66/scratchpad/v10-tools/`.
 
 ```sh
-CALA_PLAYWRIGHT_MODULE=/Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]' node website/design/verify-tokens.cjs
+CALA_PLAYWRIGHT_MODULE="$HOME"/.npm/_npx/<hash>/node_modules/playwright CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]' node website/design/verify-tokens.cjs
 ```
 
 Para las pruebas Playwright y negativas:
 
 ```sh
-export CALA_PLAYWRIGHT_MODULE=/Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright
+export CALA_PLAYWRIGHT_MODULE="$HOME"/.npm/_npx/<hash>/node_modules/playwright
 export CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]'
 cala_v10='/private/tmp/claude-501/-Users-sergio--claude-spares-spare-BH0A7t/fa4cc666-cb4c-4cec-a109-2243553c2d66/scratchpad'
 for suite in hero-frames windows edges tour tour-pace scroll features features-fit widgets matrix; do
@@ -246,19 +246,19 @@ La [v8 revisada](archive/v8-index.html) quedó archivada íntegra antes de la it
 Ejecutar desde la raíz del repositorio con Node y Playwright. Comando usado en esta máquina:
 
 ```sh
-CALA_PLAYWRIGHT_MODULE=/Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]' node website/design/verify-tokens.cjs
+CALA_PLAYWRIGHT_MODULE="$HOME"/.npm/_npx/<hash>/node_modules/playwright CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]' node website/design/verify-tokens.cjs
 ```
 
 La exportación v9 actualiza el contrato de CSS y JSON para los 48 px, los nueve temas y los paneles nativos. El verificador compara los valores declarados, los tipos, las animaciones y el efecto de aplicar la exportación. Comprueba tamaño, material, radio y apariencia calculados. Si falta Chromium para el módulo indicado, instalarlo con el CLI del mismo paquete antes de repetir:
 
 ```sh
-node /Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright/cli.js install chromium --only-shell
+node "$HOME"/.npm/_npx/<hash>/node_modules/playwright/cli.js install chromium --only-shell
 ```
 
 La prueba de navegador sirve `website/design` con `python3 -m http.server 49433 --bind 127.0.0.1 --directory website/design`. Los comandos de navegador usan las variables del verificador de tokens. La ruta del scratchpad en esta revisión es `/private/tmp/claude-501/-Users-sergio--claude-spares-spare-BH0A7t/fa4cc666-cb4c-4cec-a109-2243553c2d66/scratchpad`.
 
 ```sh
-export CALA_PLAYWRIGHT_MODULE=/Users/sergio/.npm/_npx/9833c18b2d85bc59/node_modules/playwright
+export CALA_PLAYWRIGHT_MODULE="$HOME"/.npm/_npx/<hash>/node_modules/playwright
 export CALA_CHROMIUM_ARGS='["--single-process","--no-zygote"]'
 cala_v9_scratch='/private/tmp/claude-501/-Users-sergio--claude-spares-spare-BH0A7t/fa4cc666-cb4c-4cec-a109-2243553c2d66/scratchpad'
 python3 "$cala_v9_scratch/v9-tools/verify-i18n.py"

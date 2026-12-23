@@ -491,8 +491,8 @@ En Mac esto no hace falta
 4. **¿Fase 1b (consumo por ítem) con libproc, interfaz privada?** Cala ya depende de ella en System y Servidores.
    - **Recomiendo sí, como opcional y degradable** a «Sin medir».
    - Si el owner solo acepta APIs públicas, la fase 1b se pospone y la ventana se queda en configuración y firma.
-5. **¿Pasar a Developer ID?** Cuesta USD 99 al año ([Apple](https://developer.apple.com/programs/whats-included/)). Permitiría notarizar, probar `SMAppService.daemon` con garantías y habilitar Network Extension o solicitar Endpoint Security.
-   - **Recomiendo no hacerlo por esta propuesta**: el MVP no lo necesita y lo que desbloquea ya lo hacen LuLu y BlockBlock.
+5. **Developer ID: descartado por decisión del owner.** Es de pago y Cala se mantiene 100 % gratis.
+   - El MVP no lo necesita.
 6. **¿Aceptar claves no documentadas de IOKit e IORegistry para D6 y D7?** **Recomiendo sí**, solo lectura y con «No disponible» si faltan.
 7. **¿Textos curados por desarrollador conocido?** **Recomiendo una tabla pequeña** con los 10 a 15 más comunes y el texto genérico para el resto.
 8. **Nombre y tono.** **Recomiendo evitar «Optimizar» y «Limpiar»**: usar «Al iniciar y en segundo plano» y «Qué arranca en tu Mac».
