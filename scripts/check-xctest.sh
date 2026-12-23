@@ -52,8 +52,12 @@ if ! xcrun swift build "${package[@]}" --build-tests > "$log" 2>&1; then
 fi
 
 # The tests get their own HOME and temporary folder. The opt-in measurement of the real home stays off.
+# Foundation spells a HOME under /private/var or /private/tmp as /var or /tmp. Those are symbolic links, and Cleanup
+# does not follow one to reach the home. Through the Data volume the same folder has no link in its path.
+home=/System/Volumes/Data$sandbox/home
+[[ -d $home ]] || fail "swift test cannot run: $home does not exist."
 code=0
-env -u CALA_CLEANUP_TIMING HOME="$sandbox/home" CFFIXED_USER_HOME="$sandbox/home" TMPDIR="$sandbox/tmp/" \
+env -u CALA_CLEANUP_TIMING HOME="$home" CFFIXED_USER_HOME="$home" TMPDIR="$sandbox/tmp/" \
     xcrun swift test "${package[@]}" --skip-build "${skips[@]}" > "$log" 2>&1 || code=$?
 
 # The last "Executed" line is the total of the whole run.
