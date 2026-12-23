@@ -353,9 +353,10 @@ final class ZoneEditorSession {
     var save: () -> Void = {}
     var discard: () -> Void = {}
 
-    /// Editor-session undo: each entry is the draft and the layout on the canvas before one change.
-    private var undoStack: [(ZonesState, UUID?)] = []
-    private var redoStack: [(ZonesState, UUID?)] = []
+    /// Editor-session undo: each entry is the draft before one change.
+    private var undoStack: [ZonesState] = []
+    private var redoStack: [ZonesState] = []
+    private var renaming = false
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
@@ -371,7 +372,14 @@ final class ZoneEditorSession {
     var layout: ZoneLayout? { layoutIndex.map { draft.layouts[$0] } }
     var layoutName: String {
         get { layout?.name ?? "" }
-        set { if let layoutIndex { draft.layouts[layoutIndex].rename(to: newValue) } }
+        set {
+            guard let layoutIndex, draft.layouts[layoutIndex].name != newValue else { return }
+            if !renaming {
+                record()
+                renaming = true
+            }
+            draft.layouts[layoutIndex].rename(to: newValue)
+        }
     }
     var hasChanges: Bool { draft != original }
     var monitorName: String { monitors.first { $0.key == displayKey }?.name ?? "" }
@@ -397,10 +405,11 @@ final class ZoneEditorSession {
     var isOff: Bool { draft.activeByDisplay[displayKey] == ZonesState.off }
 
     func place(on key: String, usable: CGRect, aspect: Double, selectLayout: Bool) {
+        let changedDisplay = key != displayKey
         displayKey = key
         self.usable = usable
         self.aspect = aspect
-        if selectLayout {
+        if selectLayout || changedDisplay {
             show(draft.layout(forDisplay: key)?.id ?? draft.defaultLayout)
         } else {
             resetGesture()
@@ -409,6 +418,7 @@ final class ZoneEditorSession {
 
     /// Shows a layout without changing which one the monitor uses.
     private func show(_ id: UUID?) {
+        endLayoutRename()
         layoutID = id
         selectedZone = nil
         extraSelection = []
@@ -432,25 +442,27 @@ final class ZoneEditorSession {
 
     /// Call before every change to the draft.
     private func record() {
-        undoStack.append((draft, layoutID))
+        endLayoutRename()
+        undoStack.append(draft)
         if undoStack.count > 200 { undoStack.removeFirst() }
         redoStack.removeAll()
     }
 
     /// Drops the step just recorded when the change turned out to change nothing (a blocked move, a zone already centred).
     private func dropIfUnchanged() {
-        if let last = undoStack.last, last.0 == draft { undoStack.removeLast() }
+        if undoStack.last == draft { undoStack.removeLast() }
     }
 
     func undo() { step(from: &undoStack, to: &redoStack) }
     func redo() { step(from: &redoStack, to: &undoStack) }
 
-    private func step(from source: inout [(ZonesState, UUID?)], to target: inout [(ZonesState, UUID?)]) {
-        guard let (state, shown) = source.popLast() else { NSSound.beep(); return }
-        target.append((draft, layoutID))
+    private func step(from source: inout [ZonesState], to target: inout [ZonesState]) {
+        endLayoutRename()
+        guard let state = source.popLast() else { NSSound.beep(); return }
+        target.append(draft)
         draft = state
         let keep = selectedZone
-        show(draft.layouts.contains { $0.id == shown } ? shown : draft.layout(forDisplay: displayKey)?.id ?? draft.defaultLayout)
+        show(draft.layout(forDisplay: displayKey)?.id ?? draft.defaultLayout)
         if layout?.zones.contains(where: { $0.id == keep }) == true { selectedZone = keep }
         focusCanvas()
     }
@@ -529,11 +541,14 @@ final class ZoneEditorSession {
     }
 
     func confirmLayoutName() {
+        endLayoutRename()
         if let layoutIndex {
             let entered = draft.layouts[layoutIndex].name
             draft.layouts[layoutIndex].rename(to: entered)
         }
     }
+
+    func endLayoutRename() { renaming = false }
 
     func restoreOriginal(_ id: UUID) {
         guard let index = draft.layouts.firstIndex(where: { $0.id == id }) else { return }
@@ -626,6 +641,16 @@ final class ZoneEditorSession {
     func selectOnly(_ id: UUID?) {
         selectedZone = id
         extraSelection = []
+    }
+
+    func makePrimary(_ id: UUID) {
+        let selection = self.selection
+        if selection.contains(id) {
+            extraSelection = selection.subtracting([id])
+            selectedZone = id
+        } else {
+            selectOnly(id)
+        }
     }
 
     /// ⇧-click adds a zone to the selection or takes it out.
@@ -753,14 +778,15 @@ final class ZoneEditorSession {
 
     /// Equal widths for the selected zone's row (horizontally) or heights for its column.
     func equalizeZones(horizontally: Bool) {
-        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect) else { return }
-        setRects(ZoneLinking.equalized(zones, index: index, horizontal: horizontally))
+        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect),
+              let changes = equalizedRects(zones, index: index, horizontally: horizontally) else { return }
+        setRects(changes)
     }
 
     /// Whether the selected zone has row (or column) mates to share sizes with (and, Linked, the result tiles).
     func canEqualize(horizontally: Bool) -> Bool {
-        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect) else { return false }
-        let changes = ZoneLinking.equalized(zones, index: index, horizontal: horizontally)
+        guard let index = selectedIndex, let zones = layout?.zones.map(\.rect),
+              let changes = equalizedRects(zones, index: index, horizontally: horizontally) else { return false }
         let zone = zones[index]
         let mates = zones.filter { other in
             horizontally ? abs(other.y - zone.y) <= ZoneLinking.tolerance && abs(other.h - zone.h) <= ZoneLinking.tolerance
@@ -770,6 +796,12 @@ final class ZoneEditorSession {
         var result = zones
         for (i, r) in changes { result[i] = r }
         return ZoneTiling.tiles(result)
+    }
+
+    private func equalizedRects(_ zones: [ZoneRect], index: Int, horizontally: Bool) -> [Int: ZoneRect]? {
+        let changes = ZoneLinking.equalized(zones, index: index, horizontal: horizontally)
+        let minimum = horizontally ? minimumSize.w : minimumSize.h
+        return changes.values.allSatisfy { (horizontally ? $0.w : $0.h) >= minimum - 1e-9 } ? changes : nil
     }
 
     /// Arrow keys: 8 pt, or a twelfth of the screen with Shift. Free mode only (Linked zones move by dividers).

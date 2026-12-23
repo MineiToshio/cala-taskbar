@@ -472,6 +472,20 @@ let linkedDivider = ZoneLinking.resize(stackedL, index: 2, edges: [.left, .top],
 expect("A corner drag moves both linked dividers: three zones follow the vertical one, two the horizontal one",
        near(linkedDivider[0]!, rect(0, 0, 0.4, 1)) && near(linkedDivider[1]!, rect(0.4, 0, 0.6, 0.6))
        && near(linkedDivider[2]!, rect(0.4, 0.6, 0.6, 0.4)))
+for i in gridL.indices {
+    let startsLeft = gridL[i].x == 0
+    let startsTop = gridL[i].y == 0
+    let edges: ZoneSnapping.Edges = [startsLeft ? .right : .left, startsTop ? .bottom : .top]
+    for x in [0.4, 0.6] {
+        for y in [0.4, 0.6] {
+            let proposed = rect(startsLeft ? 0 : x, startsTop ? 0 : y,
+                                startsLeft ? x : 1 - x, startsTop ? y : 1 - y)
+            let changed = ZoneLinking.resize(gridL, index: i, edges: edges, proposed: proposed, minSize: (0.05, 0.05))
+            expect("Dragging grid corner \(i) to (\(x), \(y)) keeps the screen tiled",
+                   changed.count == 4 && ZoneTiling.tiles(gridL.indices.map { changed[$0] ?? gridL[$0] }))
+        }
+    }
+}
 expect("A screen-edge resize has no neighbours; an unlinked zone stays put",
        ZoneLinking.resize(thirdsL, index: 0, edges: .left, proposed: rect(0.1, 0, 1.0 / 3 - 0.1, 1), minSize: (0.05, 0.05)).keys.sorted() == [0])
 
@@ -482,6 +496,20 @@ expect("Equal widths shares the row evenly and keeps its outer edges; a lone zon
        && ZoneLinking.equalized(centreWide, index: 0, horizontal: false).isEmpty
        && near(ZoneLinking.equalized([rect(0, 0, 0.2, 1), rect(0.3, 0, 0.6, 1)], index: 1, horizontal: true)[1]!,
                rect(0.5, 0, 0.4, 1)))
+let duplicatedColumn = rect(0.5, 0, 0.5, 1)
+let duplicatedRow = rect(0, 0.5, 1, 0.5)
+let equalDuplicatesX = ZoneLinking.equalized([duplicatedColumn, duplicatedColumn], index: 0, horizontal: true)
+let equalDuplicatesY = ZoneLinking.equalized([duplicatedRow, duplicatedRow], index: 0, horizontal: false)
+expect("Equalizing duplicated zones on the right or bottom preserves the outer edges",
+       near(equalDuplicatesX[0] ?? duplicatedColumn, rect(0.5, 0, 0.25, 1))
+       && near(equalDuplicatesX[1] ?? duplicatedColumn, rect(0.75, 0, 0.25, 1))
+       && near(equalDuplicatesY[0] ?? duplicatedRow, rect(0, 0.5, 1, 0.25))
+       && near(equalDuplicatesY[1] ?? duplicatedRow, rect(0, 0.75, 1, 0.25)))
+let nestedRow = [rect(0, 0, 0.5, 1), rect(0.1, 0, 0.1, 1), rect(0.7, 0, 0.3, 1)]
+let equalNested = ZoneLinking.equalized(nestedRow, index: 0, horizontal: true)
+expect("Equalizing a row with nested zones preserves its actual gap",
+       near(equalNested[2] ?? nestedRow[2], rect(1 - 0.8 / 3, 0, 0.8 / 3, 1))
+       && near(equalNested[1] ?? nestedRow[1], rect(0.8 / 3, 0, 0.8 / 3, 1)))
 expect("Centre actions put the zone's centre on the screen's centre line",
        near(ZoneLinking.centered(rect(0.1, 0.2, 0.3, 0.4), horizontally: true), rect(0.35, 0.2, 0.3, 0.4))
        && near(ZoneLinking.centered(rect(0.1, 0.2, 0.3, 0.4), horizontally: false), rect(0.1, 0.3, 0.3, 0.4)))
@@ -524,6 +552,10 @@ expect("Every built-in tiles; overlaps, holes and an empty layout do not",
        ZoneTemplates.ids.allSatisfy { ZoneTiling.tiles(ZoneTemplates.zones($0)) }
        && !ZoneTiling.tiles([rect(0, 0, 0.6, 1), rect(0.5, 0, 0.5, 1)]) && !ZoneTiling.tiles([rect(0, 0, 0.5, 1)])
        && !ZoneTiling.tiles([]) && ZoneTiling.tiles([rect(0, 0, 0.3333331, 1), rect(0.3333336, 0, 0.6666664, 1)]))
+expect("Tiles refuses gaps wider than the divider tolerance even when the area is close",
+       !ZoneTiling.tiles([rect(0, 0, 0.499, 1), rect(0.5, 0, 0.5, 1)])
+       && !ZoneTiling.tiles([rect(0, 0, 0.49, 0.1), rect(0.5, 0, 0.5, 0.1), rect(0, 0.1, 1, 0.9)])
+       && ZoneTiling.tiles([rect(0, 0, 0.4997, 1), rect(0.5, 0, 0.5, 1)]))
 expect("Mode is inferred from geometry: built-ins Linked, overlapping or blank Free; a stored mode wins",
        ZoneTemplates.seedState().layouts.allSatisfy { $0.mode == .linked }
        && ZoneLayout(name: "Overlap", zones: [Zone(rect: rect(0, 0, 0.7, 1)), Zone(rect: rect(0.3, 0, 0.7, 1))]).mode == .free
@@ -1501,6 +1533,73 @@ do {
     }
 }
 
+do {
+    var machine = ZoneDragMachine()
+    func release(shift: Bool) -> UInt64 {
+        let generation = machine.leftDown(at: .zero, shift: shift, command: true)!
+        _ = machine.confirmDrag(generation: generation)
+        _ = machine.leftUp(at: .zero, shift: shift, command: true)
+        return generation
+    }
+    let generation = release(shift: true)
+    expect("A zones release remains pending after the drag becomes idle",
+           !machine.zonesMode && machine.awaitingRelease)
+    machine.endSnapRelease(generation: generation)
+    expect("Completing a zones release clears the pending release", !machine.awaitingRelease)
+    _ = release(shift: true)
+    machine.cancel(resetButtons: false)
+    expect("Cancelling clears the pending release", !machine.awaitingRelease)
+    _ = release(shift: true)
+    _ = machine.leftDown(at: .zero, shift: false, command: false)
+    expect("A new press clears the pending release", !machine.awaitingRelease)
+    _ = release(shift: false)
+    expect("A release outside zones mode is not pending", !machine.awaitingRelease)
+}
+
+do {
+    var sample = ZoneTapHealth.DragSample()
+    func drag(_ generation: UInt64, x: CGFloat = 0) -> ZoneTapHealth.ActiveDrag {
+        .init(generation: generation, point: CGPoint(x: x, y: 0))
+    }
+    expect("A single released-button sample leaves the drag alone",
+           !sample.shouldCancel(drag(1), leftButtonDown: false))
+    expect("A new generation starts a new released-button sample",
+           !sample.shouldCancel(drag(2), leftButtonDown: false))
+    expect("A held button clears the previous released-button sample",
+           !sample.shouldCancel(drag(2), leftButtonDown: true)
+               && !sample.shouldCancel(drag(2), leftButtonDown: false))
+    expect("Two released-button samples of the same drag cancel it",
+           sample.shouldCancel(drag(2), leftButtonDown: false))
+    expect("A sample with no drag clears the previous generation",
+           !sample.shouldCancel(nil, leftButtonDown: false)
+               && !sample.shouldCancel(drag(2), leftButtonDown: false))
+    _ = sample.shouldCancel(nil, leftButtonDown: false)
+    expect("A drag that keeps moving is never cancelled, even if the button reads as released",
+           (0..<20).allSatisfy { !sample.shouldCancel(drag(3, x: CGFloat($0)), leftButtonDown: false) })
+    expect("A held button never cancels a resting drag",
+           (0..<20).allSatisfy { _ in !sample.shouldCancel(drag(3), leftButtonDown: true) })
+}
+
+do {
+    var machine = ZoneDragMachine()
+    let point = CGPoint(x: 200, y: 80)
+    let generation = machine.leftDown(at: .zero, shift: false, command: false)!
+    expect("Only a confirmed drag has a live drag point", machine.dragPoint(generation: generation) == nil)
+    _ = machine.confirmDrag(generation: generation)
+    _ = machine.leftDragged(to: point, shift: false, command: false)
+    expect("A confirmed drag returns the latest point", machine.dragPoint(generation: generation) == point)
+    var cancelled = machine
+    cancelled.cancel(resetButtons: false)
+    var replaced = machine
+    _ = replaced.leftDown(at: .zero, shift: false, command: false)
+    _ = replaced.confirmDrag(generation: replaced.generation)
+    _ = machine.leftUp(at: point, shift: false, command: false)
+    expect("Release, cancel and a newer drag invalidate the live drag point",
+           machine.dragPoint(generation: generation) == nil
+               && cancelled.dragPoint(generation: generation) == nil
+               && replaced.dragPoint(generation: generation) == nil)
+}
+
 // MARK: Layout strip
 
 do {
@@ -1582,6 +1681,25 @@ do {
     _ = d.update(item: 6, now: 0, current: 0)
     d.reset()
     expect("Dwell: leaving the strip (reset) cancels the dwell", d.hovered == nil && d.update(item: nil, now: 1, current: 0) == .idle)
+
+    for count in [10, 14] {
+        var current = 0
+        let expansion = ZoneStripExpansion(anchor: current)
+        let initial = expansion.geometry(usable: usable, count: count)
+        let target = initial.items[6]
+        let point = CGPoint(x: target.frame.midX, y: target.frame.midY)
+        var dwell = ZoneStripDwell()
+        var switches: [Int] = []
+        for tick in 0...180 {
+            let geometry = expansion.geometry(usable: usable, count: count)
+            let item = ZoneStripGeometry.item(at: point, in: geometry)
+            if case .switchTo(let index) = dwell.update(item: item, now: Double(tick) / 60, current: current) {
+                switches.append(index)
+                current = index
+            }
+        }
+        expect("A resting pointer switches to the pointed layout once with \(count) layouts", switches == [target.index])
+    }
 }
 
 // MARK: Store and displays

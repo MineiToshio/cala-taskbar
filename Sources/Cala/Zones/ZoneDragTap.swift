@@ -16,6 +16,7 @@ final class ZoneDragTap: @unchecked Sendable {
     struct Snapshot {
         var generation: UInt64
         var zonesMode: Bool
+        var awaitingRelease: Bool
         var point: CGPoint
         var command: Bool
     }
@@ -241,6 +242,20 @@ final class ZoneDragTap: @unchecked Sendable {
         state.withLockUnchecked { $0.machine.cancel(resetButtons: resetButtons) }
     }
 
+    var activeDrag: ZoneTapHealth.ActiveDrag? {
+        state.withLockUnchecked { s in
+            s.machine.dragPoint(generation: s.machine.generation).map { .init(generation: s.machine.generation, point: $0) }
+        }
+    }
+
+    func cancelDrag(generation: UInt64) -> Bool {
+        state.withLockUnchecked { s in
+            guard s.machine.phase == .dragging, s.machine.generation == generation else { return false }
+            s.machine.cancel(resetButtons: false)
+            return true
+        }
+    }
+
     /// Promotes the press to a window drag if it is still the current one. Called by the worker.
     func confirmDrag(generation: UInt64) -> Bool {
         let result = state.withLockUnchecked { s -> (sync: Bool, selection: String?)? in
@@ -302,7 +317,11 @@ final class ZoneDragTap: @unchecked Sendable {
     }
 
     func isDragging(generation: UInt64) -> Bool {
-        state.withLockUnchecked { $0.machine.generation == generation && $0.machine.phase == .dragging }
+        dragPoint(generation: generation) != nil
+    }
+
+    func dragPoint(generation: UInt64) -> CGPoint? {
+        state.withLockUnchecked { $0.machine.dragPoint(generation: generation) }
     }
 
     func isCurrentGeneration(_ generation: UInt64) -> Bool {
@@ -330,6 +349,7 @@ final class ZoneDragTap: @unchecked Sendable {
         state.withLockUnchecked { s in
             s.syncPending = false
             return Snapshot(generation: s.machine.generation, zonesMode: s.machine.zonesMode,
+                            awaitingRelease: s.machine.awaitingRelease,
                             point: s.machine.point, command: s.machine.command)
         }
     }
@@ -362,14 +382,18 @@ final class ZoneDragTap: @unchecked Sendable {
             if sync { onSync() }
         case .leftMouseDown:
             let flags = event.flags, p = event.location
-            let gen = state.withLockUnchecked { s -> UInt64? in
-                guard s.firstGeneration == installation, s.port != nil else { return nil }
+            let (gen, sync) = state.withLockUnchecked { s -> (UInt64?, Bool) in
+                guard s.firstGeneration == installation, s.port != nil else { return (nil, false) }
                 s.activity.leftDowns &+= 1
                 s.checkPending = false
                 s.probeStatus = .noCandidate
                 s.probeSelection = nil
-                return s.machine.leftDown(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
+                let sync = s.machine.zonesMode && !s.syncPending
+                if sync { s.syncPending = true }
+                let gen = s.machine.leftDown(at: p, shift: flags.contains(.maskShift), command: flags.contains(.maskCommand))
+                return (gen, sync)
             }
+            if sync { onSync() }
             if let gen {
                 let receiver = event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
                 let pointed = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)

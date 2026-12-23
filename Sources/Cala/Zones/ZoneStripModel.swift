@@ -103,6 +103,15 @@ enum ZoneStripGeometry {
     }
 }
 
+/// The visible row stays anchored to the layout that was active when the strip expanded.
+struct ZoneStripExpansion {
+    let anchor: Int?
+
+    func geometry(usable: CGRect, count: Int) -> ZoneStripGeometry.Expanded {
+        ZoneStripGeometry.expanded(usable: usable, count: count, current: anchor)
+    }
+}
+
 /// Hover-to-switch on the strip: an item must be hovered for `dwell` seconds to switch to it. Moving between
 /// items takes effect after `hysteresis` (no flicker on shared edges; nothing fires meanwhile). The current
 /// layout never fires, and after a switch the same item does not fire again until the cursor leaves it.

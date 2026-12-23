@@ -51,6 +51,8 @@ struct ZoneDragMachine {
         phase == .dragging && ((activation.allowsRightClick && rightToggle) || (activation.allowsShift && shift))
     }
 
+    var awaitingRelease: Bool { snapReleaseGeneration == generation }
+
     init(generation: UInt64 = 0) { self.generation = generation }
 
     /// Returns the generation the worker must probe, or nil when the press is ignored.
@@ -116,6 +118,10 @@ struct ZoneDragMachine {
 
     func isPending(generation gen: UInt64) -> Bool {
         phase == .pressed && generation == gen
+    }
+
+    func dragPoint(generation gen: UInt64) -> CGPoint? {
+        phase == .dragging && generation == gen ? point : nil
     }
 
     /// Ends an unfinished probe (including tab adoption or AppKit validation), even if mouse-up was missed.
