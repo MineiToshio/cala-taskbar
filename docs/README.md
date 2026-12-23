@@ -31,8 +31,10 @@ Everything under `docs/` (all files are English except where noted).
 | [revert.md](revert.md) | How to go back to the normal Dock and remove everything |
 | [troubleshooting.md](troubleshooting.md) | Known limits and fixes for common problems |
 | [roadmap.md](roadmap.md) | What is done, what Zones left out, pending ideas and the file manager project |
+| [proposals/audit-2026-12.md](proposals/audit-2026-12.md) | Record of the December 2026 code audit (Spanish): findings, what was fixed and what stayed |
+| [proposals/mac-optimizer-research.md](proposals/mac-optimizer-research.md) | Research and proposal (Spanish) behind the review of programs that start on their own; a dated proposal, not a description of the current app |
 
-`images/` holds the screenshots the root READMEs use (`bar.jpg`, `permissions.jpg`, `system-panel.jpg`, `welcome.jpg`).
+`images/` holds the screenshots the root READMEs use (`bar.jpg`, `permissions.jpg`, `system-panel.jpg`) and an older `welcome.jpg` that no README shows.
 
 ## Quick start
 

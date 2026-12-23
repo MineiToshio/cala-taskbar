@@ -135,7 +135,7 @@ What the list shows is the last server snapshot plus the person's pending action
 - the server refuses (`NO`, `BAD`; log `op-refused`, then `optimistic-revert reason=<code>`);
 - there is no network at tap time, or `networkChanged(false)` finds the action queued (immediate);
 - no connection could be opened, or the 30 s grace passed with no live connection ([above](#connection-and-sync));
-- the account stops (removed, turned off, Mail stopped): "Mail stopped before your last changes reached the server" (`failOperations`);
+- the account stops (turned off, Mail stopped): "Mail stopped before your last changes reached the server"; a move already on the wire, or still being checked, gets the "check the inbox" notice instead. Removing an account drops its notices and says nothing new (`endRun`, `failOperations`);
 - a verified move turns out not to have happened.
 
 Notices (`MailNotice`) live in `MailService.notices`, at most 3 (the oldest go), until dismissed; texts are in English and Spanish through `tx`. The debug log records only `notice kind=...`, never the text.
@@ -256,7 +256,7 @@ The list shows the synced window (25 newest per account) plus older pages loaded
 
 ## Credentials
 
-Passwords are read in one place: `signIn` calls `MailCredentialStore.read`, which asks `MailKeychain` to run `Contents/Helpers/cala-keychain` (see [architecture.md](architecture.md#code-signing-and-permissions) for the protocol, exit codes, migration of old items and the notice window). Writes go through `changeCredential` (add or change account, Settings) to the helper's own `v2:<email>` item; `readCurrentCredential` reads only that item, for rollback. `MailKeychainAccess` inspects access lists to predict macOS windows and never reads a password.
+Passwords are read in one place: `signIn` calls `MailCredentialStore.read`, which asks `MailKeychain` to run `Contents/Helpers/cala-keychain` (see [architecture.md](architecture.md#code-signing-and-permissions) for the protocol, exit codes, migration of old items and the notice window). Writes go through `changeCredential` (add or change account, Settings) to the helper's own `v2:<email>` item; `readCurrentCredential` reads only that item, for rollback. A confirmed uninstall deletes each account's item too, and reports a failure if one from an older build is still there (`credentialRemovalForUninstall`). `MailKeychainAccess` inspects access lists to predict macOS windows and never reads a password.
 
 Consequence for measuring: the helper refuses any caller that is not the running `Cala.app` bundle's main executable (exit 77), so a standalone harness or a copy of the sources cannot sign in to a real account. Logged-in measurements must be taken inside the installed app (see [Observability](#observability)), and the checks use a scripted IMAP server with injected credentials (`readCredential:`). Do not launch `build/Cala.app` next to the installed one to measure: see `AGENTS.md`.
 
@@ -272,8 +272,8 @@ Every line is written to `~/Library/Application Support/Cala/debug.log` (rotated
 | Protocol | `cmd` (verb, `ms`, `bytes`), `body-plan` (`mode`, `part_bytes`, `full_bytes`), `content-fetched`, `mime-parse`, `late-answer`, `read-cap` |
 | Sync | `sync-start` (`reason`, `mode`), `sync-done` (`total_ms`, `bytes`, `fetched_headers`, `incomplete`, `deleted_hidden`), `sync-yield`, `sync-preempted`, `sync-extended-previews`, `sync-part-previews`, `validity-change` |
 | Cache and prefetch | `cache-hit` (`source=memory\|disk`, `lookup_ms`), `cache-miss`, `cache-store`, `prefetch-start`, `prefetch-done` (`stop`), `prefetch-failed`, `prefetch-skip` |
-| Link | `signin-start`, `signin-end` (`keychain_ms`, `imap_ms`), `idle-exit` (`outcome`, `idle_ms`, `done_ack_ms`), `link-dead`, `link-check`, `link-state`, `link-viability`, `link-better-path`, `connection-lost`, `retry-wait`, `reconnect`, `reconnect-immediate`, `network-lost`, `network-back` |
-| Attachments, older pages | `attachment-done`, `attachment-failed`, `attachment-cancelled`, `attachment-saved`, `attachment-short`, `older-request`, `older-page`, `older-gap`, `older-failed`, `older-retry` |
+| Link | `signin-start`, `signin-end` (`keychain_ms`, `imap_ms`), `idle-exit` (`outcome`, `idle_ms`, `done_ack_ms`), `link-dead`, `link-check`, `link-state`, `link-viability`, `link-better-path`, `idle-unsupported`, `connection-lost`, `retry-wait`, `reconnect`, `reconnect-immediate`, `network-lost`, `network-back` |
+| Attachments, older pages | `attachment-done`, `attachment-failed`, `attachment-cancelled`, `attachment-saved`, `attachment-short`, `attachment-chunk`, `older-request`, `older-flags`, `older-page`, `older-gap`, `older-failed`, `older-retry` |
 
 **Measuring before and after.** Use the real app, one account, the same messages:
 
@@ -314,7 +314,7 @@ Not measured: a cold open of a message that was not prefetched (every open in th
 
 ### Checks
 
-`./scripts/check-mail.sh` compiles `MailMIME.swift` (it fails if that file imports anything but Foundation) together with the Mail sources that do not need AppKit views, `AppPaths` and `CalendarText`, plus `Checks/MailParsing/` (`main.swift`, `MailFastChecks.swift`, `MailFeatureChecks.swift`, `MailParserChecks.swift`), and runs the result. It prints `PASS`/`FAIL` per check and a total (663 PASS at the time of writing). `scripts/release.sh` runs every `scripts/check-*.sh`. `MAIL_DEBUG=1` prints the last 30 commands of the scripted server when a check fails.
+`./scripts/check-mail.sh` compiles `MailMIME.swift` (it fails if that file imports anything but Foundation) together with the Mail sources that do not need AppKit views, `AppPaths` and `CalendarText`, plus `Checks/MailParsing/` (`main.swift`, `MailFastChecks.swift`, `MailFeatureChecks.swift`, `MailParserChecks.swift`), and runs the result. It prints `PASS`/`FAIL` per check and a total. `scripts/release.sh` runs every `scripts/check-*.sh`. `MAIL_DEBUG=1` prints the last 30 commands of the scripted server when a check fails.
 
 | Group | What it pins |
 |---|---|

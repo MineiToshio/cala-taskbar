@@ -27,6 +27,11 @@ defaults delete com.apple.dock autohide-delay && killall Dock
 
 **Always-visible Dock:** System Settings > Desktop & Dock > turn off "Automatically hide and show the Dock".
 
+While it hides the Dock, Cala also sets `no-bouncing`, so an app asking for attention does not open it. If you never set that yourself, remove it too:
+```bash
+defaults delete com.apple.dock no-bouncing && killall Dock
+```
+
 ## 4. Menu bar
 System Settings > Desktop & Dock > Menu Bar > "Automatically hide and show" = Never (on some macOS versions the switch is under Control Center, as `scripts/uninstall.sh` prints).
 
@@ -36,7 +41,13 @@ Both uninstallers keep a nonempty `Worktree Backups` folder in Application Suppo
 ```bash
 rm -rf "$HOME/Library/Application Support/Cala"      # config and debug log
 tccutil reset All local.cala                            # every permission Cala was given
+defaults delete local.cala                              # remaining preferences, such as update state
+rm -rf "$HOME/Library/Caches/local.cala" "$HOME/Library/HTTPStorages/local.cala" \
+  "$HOME/Library/HTTPStorages/local.cala.binarycookies" "$HOME/Library/WebKit/local.cala" \
+  "$HOME/Library/Saved Application State/local.cala.savedState"   # caches and web sign-ins
 ```
+Passwords and sign-ins saved for Mail, Google Tasks, Vercel and Sentry stay in the Keychain after a manual removal: search for “Cala” in Keychain Access and delete them.
+
 If you enabled the Claude Code statusLine (Settings → Integrations → Claude & Codex), switch it off first: that removes only Cala's entry. The first backup of your Claude `settings.json` stays next to it as `settings.json.mactaskbar.bak`; delete it and `claude-statusline.sh` / `claude-usage.json` (inside the Application Support folder above) if you no longer want them.
 The project folder (including `build/Cala.app`) can then be deleted.
 
@@ -44,6 +55,6 @@ The project folder (including `build/Cala.app`) can then be deleted.
 If you previously removed DockDoor through Homebrew, install it again with `brew install --cask dockdoor`.
 
 ## What the Dock switch does
-Settings → Taskbar → **Hide the macOS Dock** turns on Dock auto-hide with a very long delay and restarts the Dock. Turning it off restores the exact previous values, kept in `config.json` (`dockBackup*`). If "Restore the Dock when quitting Cala" is on (default), quitting the bar also restores the Dock, and launching it again hides it again.
+Settings → Taskbar → **Hide the macOS Dock** turns on Dock auto-hide with a very long delay, sets `no-bouncing` and restarts the Dock. Turning it off restores the exact previous values, kept in `config.json` (`dockBackup*`). If "Restore the Dock when quitting Cala" is on (default), quitting the bar also restores the Dock, and launching it again hides it again.
 
-Normal Quit and SIGTERM run the Dock restore handler when that setting is enabled. A crash, force-quit or SIGKILL cannot run cleanup; if the Dock stays hidden, use the manual commands above.
+Normal Quit and SIGTERM run the Dock restore handler when that setting is enabled. A crash, force-quit or SIGKILL cannot run cleanup. With **Reopen Cala if it quits on its own** on, Cala comes back and manages the Dock again; if it stays closed and the Dock stays hidden, use the manual commands above.

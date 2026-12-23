@@ -1,12 +1,13 @@
 # Tasks (Google Tasks)
 
-The Tasks tray item shows the pending tasks of the Google Tasks lists the user picks, and adds, completes, dates, renames and deletes them. It talks to the [Google Tasks API](https://developers.google.com/workspace/tasks/reference/rest) directly from the Mac. There is no Cala server. For what the user sees, read [features.md](features.md#tasks).
+The Tasks tray item shows the pending tasks of the Google Tasks lists the user picks, and adds, completes, dates, renames and deletes them. It can also create a list. It talks to the [Google Tasks API](https://developers.google.com/workspace/tasks/reference/rest) directly from the Mac. There is no Cala server. For what the user sees, read [features.md](features.md#tasks).
 
 ## Files
 
 | File | Contents |
 |---|---|
 | `TasksCore.swift` | Foundation only, checked by `scripts/check-tasks.sh`: API models, `TaskDay` (date-only due days), buckets and labels, ordering with subtasks, the tray count, the OAuth URL and form bodies, the loopback redirect parser, request builders and HTTP outcome rules |
+| `TasksTransport.swift` | Network settings, removal and revocation of the saved sign-in, and the cleanup of responses older versions cached; checked by the same script |
 | `TasksService.swift` | `TasksService` (main actor): sign-in, the token in the Keychain, the state file, sync, optimistic edits. `OAuthLoopback`: the one-shot local server for the redirect |
 | `TasksViews.swift` | Tray glyph, panel, task rows, and Settings → Integrations → Tasks |
 
@@ -35,7 +36,9 @@ Tasks API: 50,000 queries per day per project, for all users together, with no b
 4. The code goes to `oauth2.googleapis.com/token` with the verifier. The response must carry a refresh token, an access token, an ID token with an email, and **the Tasks scope**. Google's consent screen lets people untick the Tasks box. Without it the sign-in is refused with "tick the Google Tasks box".
 5. The refresh token is saved through the Mail Keychain helper (`cala-keychain`, service "Cala Mail", account `google-tasks:<email>`), so updates do not prompt (see [architecture.md](architecture.md#code-signing-and-permissions)). The email, the shown list ids and the selected list go to `tasks-google.json` in the support folder. The access token stays in memory.
 
-Access tokens refresh one minute before they expire. A 401 refreshes once and retries. `invalid_grant` (revoked, expired, password change) moves the account to **needs sign-in**. The account stays listed, and the tray shows "!". Disconnect clears the Keychain item and then revokes the token at `oauth2.googleapis.com/revoke`. If the Keychain refuses, the account stays listed with the error. Without a connection the account is still removed from this Mac. When the access could not be ended at Google, Tasks settings says once that it can be removed from the Google Account; there is no notice when it worked.
+Access tokens refresh one minute before they expire. A 401 refreshes once and retries. `invalid_grant` (revoked, expired, password change) moves the account to **needs sign-in**. The account stays listed, and the tray shows "!". Disconnect clears the Keychain item and then revokes the token at `oauth2.googleapis.com/revoke`. If the Keychain refuses, the account stays listed with the error. Without a connection the account is still removed from this Mac. When the access could not be ended at Google, Tasks settings says once that it can be removed from the Google Account; there is no notice when it worked. Signing in with a different account removes and revokes the previous sign-in. A confirmed uninstall disconnects too (`disconnectForUninstall`).
+
+Requests use an ephemeral `URLSession` with no cache and no cookies (`TasksTransport.configuration`). Once per install, Cala also deletes the Google Tasks and token responses that older versions left in its shared URL cache (`removeLegacyResponses`; done when the `tasksURLCacheMigrated` key in UserDefaults is set).
 
 ## Sync and edits
 
@@ -55,4 +58,4 @@ Access tokens refresh one minute before they expire. A 401 refreshes once and re
 
 ## Checks
 
-`scripts/check-tasks.sh` covers due days across time zones and month ends, buckets and labels in both languages, ordering with subtasks and orphans, the tray count, JSON decoding, the OAuth URL (scopes, PKCE, no secret in the URL), form bodies, the ID token email, the loopback parser (state, paths, methods), request URLs and bodies, and HTTP outcomes. Not covered: the real network, the browser and the Keychain helper. Those need the installed app and a test account.
+`scripts/check-tasks.sh` covers due days across time zones and month ends, buckets and labels in both languages, ordering with subtasks and orphans, the tray count, JSON decoding, the OAuth URL (scopes, PKCE, no secret in the URL), form bodies, the ID token email, the loopback parser (state, paths, methods), request URLs and bodies, HTTP outcomes, and the transport rules (no cache or cookies, removal of cached responses, revocation, removal of the sign-in). Not covered: the real network, the browser and the Keychain helper. Those need the installed app and a test account.
