@@ -286,9 +286,10 @@ enum TrashService {
                 end timeout
                 """)
             let n = r.value.map { Int($0.int32Value) }
-            // Through the run loop: the confirmation it can open must not hold the main queue while it is up.
+            // Through the run loop: the confirmation it can open must not hold the main queue while it is up. Default
+            // mode only, so it waits for an alert or menu that is already open instead of opening on top of it.
             DispatchQueue.main.async {
-                RunLoop.main.perform(inModes: [.common]) { done(r.errorNumber == nil ? n : nil, r.errorNumber == notAuthorized) }
+                RunLoop.main.perform(inModes: [.default]) { done(r.errorNumber == nil ? n : nil, r.errorNumber == notAuthorized) }
             }
         }
     }
