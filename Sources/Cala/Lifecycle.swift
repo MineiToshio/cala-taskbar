@@ -275,6 +275,8 @@ enum Uninstaller {
     }
 
     private static func run(store: ConfigStore) {
+        // Two confirmations can get here when the second click came while the login helper was being removed.
+        guard !running else { return }
         log("uninstall: start")
         do {
             try UsageService.shared.removeStatusLineNow(config: store.config)

@@ -62,6 +62,22 @@ expect("both arrive once it closes", events.sorted() == ["alert", "alert", "tras
 expect("one alert at a time", !Script.stacked)
 print("PASS nothing opens an alert on top of another")
 
+// The Trash grows while an open alert holds back a count that was already read.
+Journal.shared.reset()
+Script.answers = [.alertSecondButtonReturn]
+Script.upFor = 1.5
+var counted: Int?
+Script.whileUp = {
+    TrashService.count { n, _ in counted = n }
+    TrashService.queue.sync {}
+    Script.trashItems = 5
+}
+CrashReporter.offerForCheck(.init())
+wait { counted != nil }
+expect("a Trash count held back by an alert is read again", counted == 5)
+Script.upFor = 0.3
+print("PASS a Trash count held back by an alert is read again")
+
 uninstall(answers: [.alertFirstButtonReturn], quits: false)
 expect("Cancel touches nothing", events == ["alert"])
 uninstall(answers: [.alertSecondButtonReturn, .alertFirstButtonReturn], failing: ["loginHelper"], helper: true, quits: false)
@@ -71,6 +87,19 @@ print("PASS cancelling an uninstall deletes no saved sign-in")
 // What run(store:) warns about after the login helper step must not hold the main queue either.
 uninstall(answers: [.alertSecondButtonReturn], failing: ["statusLine"], helper: true, quits: false)
 expect("the warning after removing the helper", events == ["alert", "loginHelper", "statusLine", "alert"])
+
+// A second click while the helper is being removed, confirmed too.
+Journal.shared.reset()
+Script.answers = [.alertSecondButtonReturn, .alertSecondButtonReturn]
+Script.failing = []
+Script.helperInstalled = true
+Uninstaller.confirmAndRun(store: ConfigStore())
+Script.whileUp = {}
+Uninstaller.confirmAndRun(store: ConfigStore())
+wait { events.contains("quit") }
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+expect("two confirmations uninstall once", events.filter { $0 == "statusLine" }.count == 1 && events.filter { $0 == "quit" }.count == 1)
+print("PASS a second click does not start another uninstall")
 
 uninstall(answers: [.alertSecondButtonReturn], quits: true)
 let deletions = events.indices.filter { services.contains(events[$0]) }

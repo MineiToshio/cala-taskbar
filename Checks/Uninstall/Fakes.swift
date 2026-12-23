@@ -37,6 +37,8 @@ enum Script {
     nonisolated(unsafe) static var stacked = false
     /// Runs while the next alert is up, which then stays up long enough for what it starts to arrive.
     nonisolated(unsafe) static var whileUp: (() -> Void)?
+    nonisolated(unsafe) static var upFor = 0.3
+    nonisolated(unsafe) static var trashItems: Int32 = 2
     /// AppKit's modal mode is one of the common modes, so the main queue can run in it.
     static let modal = RunLoop.Mode("NSModalPanelRunLoopMode")
     static func step(_ name: String) throws {
@@ -80,7 +82,7 @@ extension NSAlert {
         let other = Script.whileUp
         Script.whileUp = nil
         other?()
-        let shown = Date(timeIntervalSinceNow: other == nil ? 0 : 0.3), limit = Date(timeIntervalSinceNow: 1)
+        let shown = Date(timeIntervalSinceNow: other == nil ? 0 : Script.upFor), limit = Date(timeIntervalSinceNow: 1)
         while Date() < shown || (!flowed && Date() < limit) { _ = RunLoop.main.run(mode: Script.modal, before: limit) }
         if !flowed { Script.held.append(messageText) }
     }
@@ -91,7 +93,7 @@ final class FeedbackWindowController {
     nonisolated(unsafe) static let shared = FeedbackWindowController()
     func show(crash: CrashReporter.Crash) { Journal.shared.add("report") }
 }
-struct FakeDescriptor { let int32Value: Int32 = 2 }
+struct FakeDescriptor { let int32Value = Script.trashItems }
 enum TrashService {
     static let queue = DispatchQueue(label: "check.trash")
     static let notAuthorized = -1743
