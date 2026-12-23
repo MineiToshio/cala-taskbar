@@ -3944,6 +3944,8 @@ widgetSheet.addEventListener('keydown',event=>{
   event.preventDefault();event.stopPropagation();widgetSheet.close();
 },true);
 widgetSheet.addEventListener('close',()=>{
+  // The event arrives late: a sheet already reopened keeps its new panel.
+  if(widgetSheet.open)return;
   displays.widgets.closePanel();
   if(location.hash.startsWith('#widgets?'))history.replaceState({calaHash:'widgets'},'','#widgets');
   (sheetOpener?.isConnected?sheetOpener:widgetGrid.querySelector(`[data-widget="${currentWidget}"]`))?.focus({preventScroll:true});
