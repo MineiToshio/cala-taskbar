@@ -46,12 +46,17 @@ extension AppDelegate {
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { kill(getpid(), SIGTERM) }
         }
         if mode.hasPrefix("modal") {
-            DispatchQueue.main.async {
-                let window = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 1, height: 1), styleMask: .borderless,
-                                      backing: .buffered, defer: true)
-                window.alphaValue = 0
-                NSApp.runModal(for: window)
+            let show: @Sendable () -> Void = {
+                MainActor.assumeIsolated {
+                    let window = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 1, height: 1), styleMask: .borderless,
+                                          backing: .buffered, defer: true)
+                    window.alphaValue = 0
+                    NSApp.runModal(for: window)
+                }
             }
+            // "loop": opened from the run loop, as Cala's alerts are; otherwise from a main-queue block.
+            if mode.contains("loop") { RunLoop.main.perform(inModes: [.default], block: show) }
+            else { DispatchQueue.main.async(execute: show) }
         }
     }
 }

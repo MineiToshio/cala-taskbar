@@ -1,7 +1,8 @@
 import Foundation
 
-// Stands in for everything the uninstaller touches. scripts/check-lifecycle.sh compiles the app's own `Uninstaller`
-// against these types, without AppKit or the Keychain: each one hides the real type of the same name.
+// Stands in for everything the uninstaller touches. scripts/check-lifecycle.sh compiles the app's own `Uninstaller`,
+// crash-report offer and Trash count against these types, without AppKit or the Keychain: each one hides the real type
+// of the same name.
 
 final class Journal: @unchecked Sendable {
     static let shared = Journal()
@@ -29,6 +30,15 @@ enum Script {
     nonisolated(unsafe) static var alerts: [NSAlert] = []
     nonisolated(unsafe) static var helperInstalled = false
     nonisolated(unsafe) static var language = "en"
+    /// Titles of the alerts during which work queued on the main queue did not run.
+    nonisolated(unsafe) static var held: [String] = []
+    nonisolated(unsafe) static var open = 0
+    /// An alert opened while another was still up.
+    nonisolated(unsafe) static var stacked = false
+    /// Runs while the next alert is up, which then stays up long enough for what it starts to arrive.
+    nonisolated(unsafe) static var whileUp: (() -> Void)?
+    /// AppKit's modal mode is one of the common modes, so the main queue can run in it.
+    static let modal = RunLoop.Mode("NSModalPanelRunLoopMode")
     static func step(_ name: String) throws {
         Journal.shared.add(name)
         if failing.contains(name) { throw Failure() }
@@ -43,7 +53,7 @@ func log(_ line: String) { Journal.shared.addLog(line) }
 func tx(_ en: String, _ es: String) -> String { Script.language == "es" ? es : en }
 
 final class NSAlert {
-    enum Style { case warning }
+    enum Style { case warning, informational }
     enum Response { case alertFirstButtonReturn, alertSecondButtonReturn }
     final class Button { var hasDestructiveAction = false }
     var alertStyle = Style.warning
@@ -53,8 +63,39 @@ final class NSAlert {
     @discardableResult func runModal() -> Response {
         Script.alerts.append(self)
         Journal.shared.add("alert")
+        stayUp()
         return Script.answers.isEmpty ? .alertFirstButtonReturn : Script.answers.removeFirst()
     }
+}
+
+extension NSAlert {
+    /// Like a real one: a nested run loop in the modal mode. A main-queue block already being run cannot be re-entered,
+    /// so an alert opened from one holds everything queued there.
+    fileprivate func stayUp() {
+        Script.open += 1
+        defer { Script.open -= 1 }
+        if Script.open > 1 { Script.stacked = true }
+        var flowed = false
+        DispatchQueue.main.async { flowed = true }
+        let other = Script.whileUp
+        Script.whileUp = nil
+        other?()
+        let shown = Date(timeIntervalSinceNow: other == nil ? 0 : 0.3), limit = Date(timeIntervalSinceNow: 1)
+        while Date() < shown || (!flowed && Date() < limit) { _ = RunLoop.main.run(mode: Script.modal, before: limit) }
+        if !flowed { Script.held.append(messageText) }
+    }
+}
+
+enum CrashReporter { struct Crash {} }
+final class FeedbackWindowController {
+    nonisolated(unsafe) static let shared = FeedbackWindowController()
+    func show(crash: CrashReporter.Crash) { Journal.shared.add("report") }
+}
+struct FakeDescriptor { let int32Value: Int32 = 2 }
+enum TrashService {
+    static let queue = DispatchQueue(label: "check.trash")
+    static let notAuthorized = -1743
+    static func run(_ source: String) -> (value: FakeDescriptor?, errorNumber: Int?) { (FakeDescriptor(), nil) }
 }
 
 final class FakeApp {

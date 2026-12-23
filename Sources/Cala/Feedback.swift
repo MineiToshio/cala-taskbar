@@ -38,14 +38,18 @@ extension CrashReporter {
     }
 
     private static func offer(_ crash: Crash) {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = tx("Cala closed unexpectedly last time", "Cala se cerró inesperadamente la última vez")
-        alert.informativeText = tx("Want to help fix it by sending a report? You will see exactly what is sent first and can cancel. It does not include your files, windows or passwords.", "¿Quieres ayudar a arreglarlo enviando un informe? Antes verás exactamente qué se envía y podrás cancelar. No incluye tus archivos, ventanas ni contraseñas.")
-        alert.addButton(withTitle: tx("Review and send…", "Ver y enviar…"))
-        alert.addButton(withTitle: tx("Don't send", "No enviar"))
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn { FeedbackWindowController.shared.show(crash: crash) }
+        // From the run loop: the alert must not hold the main queue while it is up. Default mode only, so it waits for
+        // an alert or menu that is already open instead of opening on top of it.
+        RunLoop.main.perform(inModes: [.default]) {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = tx("Cala closed unexpectedly last time", "Cala se cerró inesperadamente la última vez")
+            alert.informativeText = tx("Want to help fix it by sending a report? You will see exactly what is sent first and can cancel. It does not include your files, windows or passwords.", "¿Quieres ayudar a arreglarlo enviando un informe? Antes verás exactamente qué se envía y podrás cancelar. No incluye tus archivos, ventanas ni contraseñas.")
+            alert.addButton(withTitle: tx("Review and send…", "Ver y enviar…"))
+            alert.addButton(withTitle: tx("Don't send", "No enviar"))
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn { FeedbackWindowController.shared.show(crash: crash) }
+        }
     }
 }
 

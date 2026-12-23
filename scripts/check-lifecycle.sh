@@ -245,10 +245,19 @@ with tempfile.TemporaryDirectory(prefix="cala-install-relaunch-") as tmp:
 print("PASS installer retries relaunch and gives the Dock back if both attempts fail")
 PY
 
-# The app's own Uninstaller, compiled against stand-ins for the system, the accounts and the Keychain.
+# The app's own Uninstaller, crash-report offer and Trash count, compiled against stand-ins for the system, the accounts
+# and the Keychain.
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-{ print 'import Foundation'; /usr/bin/sed -n '/^enum Uninstaller {$/,/^}$/p' Sources/Cala/Lifecycle.swift } > "$out/Uninstaller.swift"
+{
+    print 'import Foundation'
+    /usr/bin/sed -n '/^enum Uninstaller {$/,/^}$/p' Sources/Cala/Lifecycle.swift
+    print 'extension CrashReporter {'
+    /usr/bin/sed -n '/^    private static func offer(_ crash: Crash) {$/,/^    }$/p' Sources/Cala/Feedback.swift
+    print '    static func offerForCheck(_ crash: Crash) { offer(crash) }\n}\nextension TrashService {'
+    /usr/bin/sed -n '/^    static func count(_ done: @escaping (Int?, Bool) -> Void) {$/,/^    }$/p' Sources/Cala/Overflow.swift
+    print '}'
+} > "$out/Uninstaller.swift"
 swiftc -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-uninstall" \
     "$out/Uninstaller.swift" Sources/Cala/UninstallCredentials.swift Checks/Uninstall/{Fakes,main}.swift
 "$out/cala-uninstall" "$out/home"
@@ -288,4 +297,5 @@ quits save-stuck-signal "quit unsaved"
 quits save-ends-update "update saved"
 quits save-ends-signal "quit saved"
 quits modal-signal "quit saved"
+quits modal-loop-signal "quit saved"
 print "PASS quitting waits for an account being saved, never without a limit"
