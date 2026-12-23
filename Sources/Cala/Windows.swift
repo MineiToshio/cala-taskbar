@@ -382,9 +382,11 @@ enum WindowService {
         return CGRect(dictionaryRepresentation: b)
     }
 
-    static func owner(of id: CGWindowID) -> pid_t? {
-        let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first
-        return (info?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+    /// The app a window belongs to, or nil for the menu bar and every window at its level or above.
+    static func ownerBelowMenuBar(of id: CGWindowID) -> pid_t? {
+        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
+              let layer = info[kCGWindowLayer as String] as? Int, layer < Int(CGWindowLevelForKey(.mainMenuWindow)) else { return nil }
+        return (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
     }
 
     /// True when at least a third of the window (and its title bar strip) sits on some screen.
@@ -751,9 +753,10 @@ final class MinimizeWatcher {
 
     /// The window whose minimize button is at `point` (top-left origin) inside the window `clicked`. Runs off the main
     /// thread, so it asks the owner app and never Cala: macOS serves Accessibility calls to Cala's own windows on the
-    /// calling thread, and SwiftUI updating there can keep its lock and freeze the main thread for good.
+    /// calling thread, and SwiftUI updating there can keep its lock and freeze the main thread for good. The menu bar is
+    /// left out too: macOS sends a question about an icon it hosts there on to the icon's app, which can be Cala.
     static func minimizeButtonWindow(at point: CGPoint, in clicked: CGWindowID) -> CGWindowID? {
-        guard let pid = WindowService.owner(of: clicked), pid != getpid() else { return nil }
+        guard let pid = WindowService.ownerBelowMenuBar(of: clicked), pid != getpid() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
         var el: AXUIElement?

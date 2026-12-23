@@ -18,8 +18,8 @@ final class MinimizeClickTests: XCTestCase {
         let id = CGWindowID(window.windowNumber)
         // The window server lists a new window a moment later.
         let listed = Date(timeIntervalSinceNow: 5)
-        while WindowService.owner(of: id) == nil, Date() < listed { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
-        XCTAssertEqual(WindowService.owner(of: id), getpid())
+        while WindowService.ownerBelowMenuBar(of: id) == nil, Date() < listed { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        XCTAssertEqual(WindowService.ownerBelowMenuBar(of: id), getpid())
 
         let selector = #selector(NSApplication.accessibilityHitTest(_:))
         let method = try XCTUnwrap(class_getInstanceMethod(NSApplication.self, selector))
@@ -46,5 +46,27 @@ final class MinimizeClickTests: XCTestCase {
 
         ask { XCTAssertNil(MinimizeWatcher.minimizeButtonWindow(at: CGPoint(x: 200, y: 200), in: id)) }
         XCTAssertEqual(threads.withLock { $0 }, [])
+    }
+
+    /// The menu bar hosts the icons of other apps, Cala's included, and passes questions about them on to those apps.
+    @MainActor func testMenuBarWindowsAreNeverAsked() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 300, height: 200),
+                              styleMask: [.titled, .miniaturizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+        defer { window.close() }
+        let id = CGWindowID(window.windowNumber)
+        func owner(at level: NSWindow.Level, expected: pid_t?) -> pid_t? {
+            window.level = level
+            let applied = Date(timeIntervalSinceNow: 5)
+            while WindowService.ownerBelowMenuBar(of: id) != expected, Date() < applied { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+            return WindowService.ownerBelowMenuBar(of: id)
+        }
+        XCTAssertEqual(owner(at: .floating, expected: getpid()), getpid())
+        XCTAssertNil(owner(at: .mainMenu, expected: nil))
+        XCTAssertEqual(owner(at: .normal, expected: getpid()), getpid())
+        XCTAssertNil(owner(at: .statusBar, expected: nil))
     }
 }
