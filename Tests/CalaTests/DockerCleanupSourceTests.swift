@@ -11,6 +11,7 @@ final class DockerCleanupSourceTests: XCTestCase {
     private let df = ["system", "df", "--format", "{{json .}}"]
     private let containers = ["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}} {{.State}}"]
     private let images = ["image", "ls", "--quiet", "--no-trunc"]
+    private let everyImage = ["image", "ls", "--all", "--quiet", "--no-trunc"]
     private let references = ["container", "inspect", "--format", "{{.Image}}"]
     private let volumes = ["volume", "ls", "--quiet", "--filter", "dangling=true"]
     private let creation = ["volume", "inspect", "--format", "{{.Name}} {{.CreatedAt}}"]
@@ -74,13 +75,14 @@ final class DockerCleanupSourceTests: XCTestCase {
             fixture.runner.outputs[images] = .success(unused + "\n" + unused + "\n" + other + "\n")
             let row = try XCTUnwrap(local.discover(ctx).first { $0.id == "docker:images" })
             ctx.deletionProgress = { _ in
-                fixture.runner.outputs[self.images] = .success(self.unused + "\n" + self.unused + "\n")
+                fixture.runner.outputs[self.everyImage] = .success(self.unused + "\n" + self.unused + "\n")
                 if changed { listener = "/usr/bin/ssh" }
             }
             let result = local.perform(row, ctx)
             XCTAssertFalse(result.done)
             XCTAssertEqual(result.partialDeletion, changed ? nil : .init(deletedFolders: ["1"], keptFolders: ["1"]))
-            XCTAssertEqual(fixture.runner.calls.filter { $0.arguments == images }.count, changed ? 2 : 3)
+            XCTAssertEqual(fixture.runner.calls.filter { $0.arguments == images }.count, 2)
+            XCTAssertEqual(fixture.runner.calls.filter { $0.arguments == everyImage }.count, changed ? 0 : 1)
             XCTAssertEqual(fixture.runner.calls.filter { $0.arguments.contains("rm") }.map(\.arguments),
                            [["image", "rm", "--no-prune", unused, other]])
         }
@@ -102,6 +104,7 @@ final class DockerCleanupSourceTests: XCTestCase {
 
     private func setImages(_ fixture: DeveloperCleanupFixture, _ list: [(id: String, tags: [String])]) {
         fixture.runner.outputs[images] = .success(list.flatMap { image in image.tags.map { _ in image.id + "\n" } }.joined())
+        fixture.runner.outputs[everyImage] = fixture.runner.outputs[images]
         fixture.runner.outputs[tags] = .success(list.flatMap { image in image.tags.map { image.id + " " + $0 + "\n" } }.joined())
     }
 
@@ -145,6 +148,26 @@ final class DockerCleanupSourceTests: XCTestCase {
             let fresh = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
             XCTAssertFalse(fresh.staysWithin(row))
         }
+    }
+
+    func testKeptImageThatDockerNoLongerListsIsNotReportedAsDeleted() throws {
+        let fixture = try dockerWithTags()
+        var ctx = fixture.context()
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+        // Both tags of `web` moved to a new image. Docker lists the old one only with --all.
+        setImages(fixture, [(used, ["base:1"]), (unused, ["old:1"]), (stoppedImage, webTags), (api, apiTags)])
+        var removing = 0
+        ctx.deletionProgress = { _ in
+            removing += 1
+            guard removing == 2 else { return }
+            self.setImages(fixture, [(self.used, ["base:1"]), (self.stoppedImage, self.webTags)])
+            fixture.runner.outputs[self.everyImage] = .success([self.used, self.stoppedImage, self.web].map { $0 + "\n" }.joined())
+        }
+        let result = source.perform(row, ctx)
+        XCTAssertEqual(removals(fixture), [[unused], apiTags])
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.skippedItems, 1)
+        XCTAssertEqual(result.partialDeletion, .init(deletedFolders: ["2"], keptFolders: ["1"]))
     }
 
     private var stoppedImage: String { "sha256:" + String(repeating: "9", count: 64) }
@@ -193,6 +216,26 @@ final class DockerCleanupSourceTests: XCTestCase {
             XCTAssertFalse(result.done)
             XCTAssertEqual(result.skippedItems, 1)
             XCTAssertEqual(result.partialDeletion?.deletedFolders, ["2"])
+        }
+    }
+
+    func testStoppingOrFailingHalfwayKeepsTheRestAndSaysWhy() throws {
+        for cancelled in [true, false] {
+            let fixture = try dockerWithTags()
+            var ctx = fixture.context(), stop = false, removing = 0
+            ctx.isCancelled = { stop }
+            let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+            ctx.deletionProgress = { _ in
+                removing += 1
+                guard removing == 2 else { return }
+                if cancelled { stop = true } else { fixture.runner.outputs[self.containers] = .failure() }
+            }
+            let result = source.perform(row, ctx)
+            // The runner is not called again once cancelled.
+            XCTAssertEqual(removals(fixture), cancelled ? [[unused]] : [[unused], webTags])
+            XCTAssertFalse(result.done)
+            XCTAssertEqual(result.problems, [cancelled ? tx("Docker: the operation was canceled.", "Docker: se canceló la operación.")
+                : tx("Docker: could not complete the operation.", "Docker: no se pudo completar la operación.")])
         }
     }
 

@@ -172,9 +172,9 @@ enum CleanupBackups {
             return (backup, [(backup.repoRoot as NSString).lastPathComponent, date].compactMap { $0 }.joined(separator: " · "))
         }
         let shown = Dictionary(grouping: details) { $0.0.name + "\n" + $0.1 }
-        return Dictionary(uniqueKeysWithValues: details.map { backup, detail in
+        return Dictionary(details.map { backup, detail in
             (backup.id, shown[backup.name + "\n" + detail]?.count == 1 ? detail : detail + " · " + backup.sha.prefix(8))
-        })
+        }, uniquingKeysWith: { first, _ in first })
     }
 
     private static func parseRef(_ ref: String, sha: String, repo: String) -> (String, CalaBackup.Kind)? {
