@@ -23,10 +23,17 @@ const instrument=()=>{
   const p=await browser.newPage({locale:'en-US',viewport:{width:1440,height:900}});
   const errors=[];p.on('pageerror',e=>errors.push(e.message));p.on('console',m=>{if(m.type()==='error')errors.push(m.text())});
   const next=p.locator('#tour-buttons:not([data-playing]) #tour-next');
+  // The guide card slides in for 200 ms. A click during the slide makes Playwright retry with forced scrolls, which
+  // the phone's smooth scrolling carries on after the click, taking the demo off screen. Click once the card rests.
+  const pressNext=async()=>{
+    await next.waitFor();
+    await p.waitForFunction(()=>document.querySelector('#tour-buttons').getAnimations().every(a=>a.playState==='finished'));
+    await press(next);
+  };
   const runTour=async()=>{
     await p.evaluate(instrument);
     await press(p.locator('#tour-start'));
-    for(let step=1;step<4;step++){await next.waitFor();await press(next);}
+    for(let step=1;step<4;step++)await pressNext();
     await next.waitFor();
     await p.waitForFunction(()=>window.__panels.at(-1)==='system');
     return p.evaluate(()=>{window.__stopPanels();const f=displays.hero.flyout.getBoundingClientRect(),c=document.querySelector('.hero-action-cell').getBoundingClientRect();
@@ -41,7 +48,7 @@ const instrument=()=>{
     assert.equal(r.panels,w<768?'calendar>more>system':'calendar>system',w+' '+r.panels);
     assert.equal(r.open,'system');assert.ok(r.clear,w+' System over the action cell');
     // Finish closes System and uncovers the snapped Documents window.
-    await press(next);
+    await pressNext();
     const after=await p.evaluate(()=>{
       const s=displays.hero,n=s.windowNodes.get('files'),q=n.getBoundingClientRect(),hit=document.elementFromPoint(q.x+q.width/2,q.y+q.height/2);
       const start=document.querySelector('#tour-start'),r=start.getBoundingClientRect();
