@@ -576,8 +576,9 @@ struct WorktreeProcessUsage {
 
     /// Docker needs the bound UNIX listener, not a process holding a vnode.
     /// Another login account's processes cannot be read. With any of those, the listener found here must also be
-    /// the process that answers on the socket.
-    static func listenerExecutable(_ socket: String, pids: [pid_t]? = processIDs(),
+    /// the process that answers on the socket. Only a listener that `matches` accepts is asked.
+    static func listenerExecutable(_ socket: String, matches: (String) -> Bool = { _ in true },
+                                   pids: [pid_t]? = processIDs(),
                                    listDescriptors: (pid_t, inout [proc_fdinfo]) -> Int? = descriptors,
                                    user: (pid_t) -> uid_t? = uid) -> String? {
         guard let pids else { return nil }
@@ -618,7 +619,8 @@ struct WorktreeProcessUsage {
                 listener = (pid, String(cString: path))
             }
         }
-        guard let listener, !otherLogin || answeringProcess(socket) == listener.pid else { return nil }
+        guard let listener, matches(listener.executable),
+              !otherLogin || answeringProcess(socket) == listener.pid else { return nil }
         return listener.executable
     }
 

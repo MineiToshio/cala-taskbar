@@ -5,7 +5,7 @@ final class DockerCleanupSourceTests: XCTestCase {
     // Stand in for a socket inode at a backend path. All Docker commands use the fake runner.
     private let source = DockerCleanupSource(resolveSocket: { WorktreeCleanupCore.realPath($0) },
                                              defaultSocketExists: { false },
-                                             socketListener: { _ in "/Applications/Docker.app/Contents/MacOS/com.docker.backend" })
+                                             socketListener: { _, _ in "/Applications/Docker.app/Contents/MacOS/com.docker.backend" })
     private let inspect = ["context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"]
     private let info = ["info", "--format", "{{json .Name}} {{json .OperatingSystem}}"]
     private let df = ["system", "df", "--format", "{{json .}}"]
@@ -70,7 +70,7 @@ final class DockerCleanupSourceTests: XCTestCase {
             let fixture = try docker()
             var ctx = fixture.context(), local = source
             var listener = "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
-            local.socketListener = { _ in listener }
+            local.socketListener = { _, _ in listener }
             let other = "sha256:" + String(repeating: "e", count: 64)
             fixture.runner.outputs[images] = .success(unused + "\n" + unused + "\n" + other + "\n")
             let row = try XCTUnwrap(local.discover(ctx).first { $0.id == "docker:images" })
@@ -262,7 +262,7 @@ final class DockerCleanupSourceTests: XCTestCase {
         let fixture = try dockerWithTags()
         var ctx = fixture.context(), local = source
         var listener = "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
-        local.socketListener = { _ in listener }
+        local.socketListener = { _, _ in listener }
         fixture.runner.outputs[["image", "rm", "--no-prune", unused]] = .failure()
         let row = try XCTUnwrap(local.discover(ctx).first { $0.id == "docker:images" })
         ctx.deletionProgress = { _ in listener = "/usr/bin/ssh" }
@@ -323,9 +323,9 @@ final class DockerCleanupSourceTests: XCTestCase {
         let approved = try XCTUnwrap(source.discover(fixture.context()).first { $0.id == "docker:containers" })
         XCTAssertTrue(approved.isSelectable)
         var forwarded = source
-        forwarded.socketListener = { _ in "/usr/bin/ssh" }
+        forwarded.socketListener = { _, _ in "/usr/bin/ssh" }
         XCTAssertFalse(forwarded.perform(approved, fixture.context()).done)
-        forwarded.socketListener = { _ in nil }
+        forwarded.socketListener = { _, _ in nil }
         XCTAssertTrue(forwarded.discover(fixture.context()).isEmpty)
         XCTAssertFalse(forwarded.perform(approved, fixture.context()).done)
         let previous = fixture.runner.outputs[info]
@@ -431,7 +431,7 @@ final class DockerCleanupSourceTests: XCTestCase {
             fixture.runner.outputs[inspect] = .failure()
             fixture.runner.outputs[info] = .success(guest)
             var local = source
-            local.socketListener = { _ in listener }
+            local.socketListener = { _, _ in listener }
             let rows = local.discover(fixture.context())
             XCTAssertEqual(rows.count, 4)
             XCTAssertTrue(rows.allSatisfy { $0.identities[socket.path] != nil })

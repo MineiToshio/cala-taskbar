@@ -223,8 +223,8 @@ final class DeletionRecheckTests: XCTestCase {
     }
 
     /// Looks for the listener as if `other` were a process of `user` that Cala cannot read.
-    private func listener(_ socket: String, other: pid_t, user: uid_t?) -> String? {
-        WorktreeProcessUsage.listenerExecutable(socket, pids: [other, getpid()], listDescriptors: { pid, fds in
+    private func listener(_ socket: String, other: pid_t, user: uid_t?, matches: (String) -> Bool = { _ in true }) -> String? {
+        WorktreeProcessUsage.listenerExecutable(socket, matches: matches, pids: [other, getpid()], listDescriptors: { pid, fds in
             guard pid == other else { return WorktreeProcessUsage.descriptors(pid, &fds) }
             errno = EPERM
             return nil
@@ -239,6 +239,18 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertEqual(listener(docker.path, other: other, user: 1), WorktreeProcessUsage.executablePath(getpid()))
         XCTAssertNil(listener(docker.path, other: other, user: geteuid()))
         XCTAssertNil(listener(docker.path, other: other, user: nil))
+    }
+
+    func testUnrecognizedDockerListenerIsNotContacted() throws {
+        let docker = try dockerSocket(), other = try child("/bin/sleep", ["60"])
+        XCTAssertEqual(fcntl(docker.fd, F_SETFL, O_NONBLOCK), 0)
+        XCTAssertNil(listener(docker.path, other: other, user: geteuid() + 100, matches: { _ in false }))
+        XCTAssertEqual(accept(docker.fd, nil, nil), -1)
+        // A recognized one is.
+        XCTAssertNil(listener(docker.path, other: other, user: geteuid() + 100))
+        let client = accept(docker.fd, nil, nil)
+        XCTAssertGreaterThanOrEqual(client, 0)
+        close(client)
     }
 
     func testDockerListenerAnsweredByAnotherAccountIsRefused() throws {

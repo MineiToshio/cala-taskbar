@@ -9,7 +9,7 @@ struct DockerCleanupSource: CleanupSource {
 
     var defaultSocketExists: () -> Bool = { WorktreeCleanupCore.pathExists("/var/run/docker.sock") }
 
-    var socketListener: (String) -> String? = { WorktreeProcessUsage.listenerExecutable($0) }
+    var socketListener: (String, (String) -> Bool) -> String? = { WorktreeProcessUsage.listenerExecutable($0, matches: $1) }
 
     func rediscover(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] { discover(ctx) }
 
@@ -325,7 +325,7 @@ struct DockerCleanupSource: CleanupSource {
             return [".docker/run/docker.sock", "Library/Containers/com.docker.docker/Data/docker.raw.sock"].contains(relative)
                 && executable == "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
         }
-        guard let executable = socketListener(socket) else { return false }
+        guard let executable = socketListener(socket, matches) else { return false }
         return matches(executable)
     }
 
