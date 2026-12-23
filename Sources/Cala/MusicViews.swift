@@ -153,7 +153,7 @@ struct MusicPane: View {
         let needsSignIn = snapshot.canShowEmbedded && snapshot.embeddedSession != .signedIn
         return VStack(spacing: 8) {
             Text(snapshot.enabled.isEmpty && !snapshot.canShowEmbedded
-                 ? tx("Enable a source in Music settings.", "Activa una fuente en los ajustes de Música.")
+                 ? tx("Enable a source in Music settings.", "Activa una fuente en la configuración de Música.")
                  : tx("No music playing", "Sin música en reproducción"))
                 .font(.system(size: 12, weight: .medium))
             if canPlay {

@@ -28,7 +28,7 @@ struct WeatherSettingsPane: View {
         }
         if store.config.place(trayWeather) == .hidden {
             return tx("Move Weather to the bar or More in Tray settings to enable it.",
-                      "Mueve Clima a la barra o a Más en los ajustes de Bandeja para activarlo.")
+                      "Mueve Clima a la barra o a Más en la configuración de Bandeja para activarlo.")
         }
         return nil
     }

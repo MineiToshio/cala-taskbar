@@ -649,7 +649,7 @@
   "native.weatherCloudy": "Nublado",
   "native.weatherClear": "Despejado",
   "native.weatherRain": "Lluvia",
-  "native.weatherSettings": "Ajustes de Clima…",
+  "native.weatherSettings": "Configuración de Clima…",
   "native.weatherPartlyCloudy": "Parcialmente nublado",
   "native.weatherCondition": "Condición",
   "native.weatherFeelsLike": "Sensación térmica {temperature}",

@@ -54,7 +54,7 @@ struct MusicSettingsPane: View {
             if store.config.place(trayMusic) == .hidden {
                 RowDivider()
                 Text(tx("Move Music to the bar or More in Tray settings to enable it.",
-                        "Mueve Música a la barra o a Más en los ajustes de Bandeja para activarla."))
+                        "Mueve Música a la barra o a Más en la configuración de Bandeja para activarla."))
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }

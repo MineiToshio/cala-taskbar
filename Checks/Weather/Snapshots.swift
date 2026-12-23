@@ -85,7 +85,7 @@ enum WeatherSnapshots {
                     Text(WeatherService.LocationIssue.denied.message(fallback: place)).font(.caption).flyoutSecondary()
                     Row(icon: "location", title: tx("Open Location Services…", "Abrir Localización…")) {}
                 }
-                Row(icon: "gearshape", title: tx("Weather settings…", "Ajustes de Clima…")) {}
+                Row(icon: "gearshape", title: tx("Weather settings…", "Configuración de Clima…")) {}
             }
         }
         .buttonStyle(.automaticPointer).padding(18).frame(width: 316).flyoutControls().themedPopup().fixedSize()

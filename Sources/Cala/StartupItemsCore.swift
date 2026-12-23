@@ -927,7 +927,7 @@ enum StartupText {
 
     static func whatCalaChecksBody(lang: String? = appLanguage) -> String {
         localized("Cala reads startup instructions in three folders. While this window is visible, it checks which programs your session started and looks for others by file location. Some programs can't be identified or measured. System Settings lists more login and background items, including items inside apps.",
-                  "Cala lee instrucciones de inicio en tres carpetas. Mientras esta ventana está visible, comprueba qué programas arrancó tu sesión y busca los demás por la ubicación de sus archivos. Algunos no se pueden identificar o medir. En Ajustes hay más ítems de inicio y en segundo plano, incluidos los que van dentro de las apps.", lang)
+                  "Cala lee instrucciones de inicio en tres carpetas. Mientras esta ventana está visible, comprueba qué programas arrancó tu sesión y busca los demás por la ubicación de sus archivos. Algunos no se pueden identificar o medir. En Ajustes del Sistema hay más ítems de inicio y en segundo plano, incluidos los que van dentro de las apps.", lang)
     }
 
     static func liveStatus(_ state: StartupLiveState, lang: String? = appLanguage) -> String {
@@ -1084,7 +1084,7 @@ enum StartupText {
     }
 
     static func emptyBody(lang: String? = appLanguage) -> String {
-        localized("System Settings may list other login items.", "En Ajustes puede haber otros ítems de inicio.", lang)
+        localized("System Settings may list other login items.", "En Ajustes del Sistema puede haber otros ítems de inicio.", lang)
     }
 
     static func allFailedTitle(lang: String? = appLanguage) -> String {

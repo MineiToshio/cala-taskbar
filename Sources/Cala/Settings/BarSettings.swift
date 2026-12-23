@@ -168,7 +168,7 @@ struct OtherMenuBarIcons: View {
             Text(tx("Each app decides its own icon: turn it off in that app's settings, or from System Settings → Menu Bar, where macOS lets you choose which are allowed.", "Cada app decide su icono: apágalo en los ajustes de esa app, o desde Ajustes del Sistema → Barra de menús, donde macOS deja elegir cuáles se permiten."))
                 .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button(tx("Open Settings → Menu Bar", "Abrir Ajustes → Barra de menús")) {
+                Button(tx("Open Settings → Menu Bar", "Abrir Ajustes del Sistema → Barra de menús")) {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension")!)
                 }
                 Button(tx("Search again", "Volver a buscar")) { reload() }

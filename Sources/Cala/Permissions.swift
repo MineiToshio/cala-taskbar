@@ -306,7 +306,7 @@ struct PermissionCard: View {
             Label(tx("Allowed", "Permitido"), systemImage: "checkmark.circle.fill")
                 .font(.system(size: 12, weight: .medium)).foregroundStyle(.green)
         case .denied, .waiting:
-            Button(tx("Open Settings", "Abrir Ajustes")) { center.openSettings(kind) }.controlSize(.small)
+            Button(tx("Open Settings", "Abrir Ajustes del Sistema")) { center.openSettings(kind) }.controlSize(.small)
         case .notAsked:
             Button(tx("Allow…", "Permitir…")) { center.request(kind) }.controlSize(.small).buttonStyle(.borderedProminent)
         }
@@ -324,7 +324,7 @@ struct PermissionHint: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label(text, systemImage: "lock.fill").font(.system(size: 11.5)).flyoutSecondary()
                     .fixedSize(horizontal: false, vertical: true)
-                Button(center.state(kind) == .notAsked ? tx("Allow…", "Permitir…") : tx("Open Settings", "Abrir Ajustes")) {
+                Button(center.state(kind) == .notAsked ? tx("Allow…", "Permitir…") : tx("Open Settings", "Abrir Ajustes del Sistema")) {
                     center.request(kind)
                 }.font(.system(size: 11)).controlSize(.small)
             }

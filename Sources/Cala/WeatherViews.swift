@@ -29,7 +29,7 @@ extension WeatherService.LocationIssue {
         }
         let hint = inSettings
             ? tx("Switch to Choose a city to pick one.", "Cambia a Elegir una ciudad para seleccionar una.")
-            : tx("Choose a city in Weather settings.", "Elige una ciudad en los ajustes de Clima.")
+            : tx("Choose a city in Weather settings.", "Elige una ciudad en la configuración de Clima.")
         return reason + " " + hint
     }
 }
@@ -165,7 +165,7 @@ struct WeatherPane: View {
                 Text(tx("Getting your approximate location…", "Obteniendo tu ubicación aproximada…"))
                     .font(.caption).flyoutSecondary()
             }
-            Row(icon: "gearshape", title: tx("Weather settings…", "Ajustes de Clima…")) {
+            Row(icon: "gearshape", title: tx("Weather settings…", "Configuración de Clima…")) {
                 (NSApp.delegate as? AppDelegate)?.tray.flyout?.hide()
                 SettingsWindowController.shared.show(detail: .weather)
             }

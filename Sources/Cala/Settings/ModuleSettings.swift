@@ -43,7 +43,7 @@ struct ModulesCard: View {
                         Spacer(minLength: 4)
                         ModuleToggle(pane: pane, module: module, store: store)
                         Button(tx("Open", "Abrir")) { open(pane) }
-                            .accessibilityLabel(tx("Open settings for \(pane.title)", "Abrir ajustes de \(pane.title)"))
+                            .accessibilityLabel(tx("Open settings for \(pane.title)", "Abrir configuración de \(pane.title)"))
                     }
                     .padding(.horizontal, 16).padding(.vertical, 12)
                 }

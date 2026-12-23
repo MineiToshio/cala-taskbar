@@ -1897,7 +1897,7 @@ private extension ProjectsPane {
                 .font(.system(size: 11)).foregroundStyle(color(.attention))
                 .fixedSize(horizontal: false, vertical: true)
             if settings {
-                action(tx("Open Vercel settings", "Abrir ajustes de Vercel"), "gearshape", perform: openVercelSettings)
+                action(tx("Open Vercel settings", "Abrir configuración de Vercel"), "gearshape", perform: openVercelSettings)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
