@@ -575,14 +575,26 @@ struct WorktreeProcessUsage {
     }
 
     /// Docker needs the bound UNIX listener, not a process holding a vnode.
-    static func listenerExecutable(_ socket: String) -> String? {
-        guard let pids = processIDs() else { return nil }
+    /// Another login account's processes cannot be read. With any of those, the listener found here must also be
+    /// the process that answers on the socket.
+    static func listenerExecutable(_ socket: String, pids: [pid_t]? = processIDs(),
+                                   listDescriptors: (pid_t, inout [proc_fdinfo]) -> Int? = descriptors,
+                                   user: (pid_t) -> uid_t? = uid) -> String? {
+        guard let pids else { return nil }
         var fds = [proc_fdinfo](repeating: .init(), count: 64)
-        var listener: String?
+        var listener: (pid: pid_t, executable: String)?
+        var otherLogin = false
+        func canSkip(_ pid: pid_t) -> Bool {
+            let owner = user(pid)
+            if uninspectableSystemUID(owner) { return true }
+            guard let owner, owner != geteuid() else { return false }
+            otherLogin = true
+            return true
+        }
         for pid in pids {
-            guard let count = descriptors(pid, &fds) else {
+            guard let count = listDescriptors(pid, &fds) else {
                 if errno == ESRCH || !stillRunning(pid) { continue }
-                guard uninspectableSystemUID(uid(pid)) else { return nil }
+                guard canSkip(pid) else { return nil }
                 continue
             }
             for fd in fds.prefix(count) where fd.proc_fdtype == PROX_FDTYPE_SOCKET {
@@ -590,7 +602,7 @@ struct WorktreeProcessUsage {
                 let size = Int32(MemoryLayout.size(ofValue: info))
                 guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size else {
                     if errno == EBADF || errno == ESRCH || !stillRunning(pid) { continue }
-                    guard uninspectableSystemUID(uid(pid)) else { return nil }
+                    guard canSkip(pid) else { return nil }
                     continue
                 }
                 guard info.psi.soi_family == AF_UNIX, Int32(info.psi.soi_options) & SO_ACCEPTCONN != 0 else { continue }
@@ -598,15 +610,47 @@ struct WorktreeProcessUsage {
                     String(bytes: $0.prefix { $0 != 0 }, encoding: .utf8)
                 }
                 guard bound == socket else { continue }
-                var user = proc_bsdinfo()
-                let length = Int32(MemoryLayout.size(ofValue: user))
+                var process = proc_bsdinfo()
+                let length = Int32(MemoryLayout.size(ofValue: process))
                 var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-                guard listener == nil, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &user, length) == length,
-                      user.pbi_uid == getuid(), proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
-                listener = String(cString: path)
+                guard listener == nil, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &process, length) == length,
+                      process.pbi_uid == getuid(), proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+                listener = (pid, String(cString: path))
             }
         }
-        return listener
+        guard let listener, !otherLogin || answeringProcess(socket) == listener.pid else { return nil }
+        return listener.executable
+    }
+
+    /// The process that answers a Docker ping on this socket, if this user started listening on it.
+    /// Until the reply arrives, the kernel may still name the process that created the socket.
+    private static func answeringProcess(_ socket: String) -> pid_t? {
+        var address = sockaddr_un()
+        let path = Array(socket.utf8)
+        guard path.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path) }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var on: Int32 = 1, limit = timeval(tv_sec: 2, tv_usec: 0)
+        let limitSize = socklen_t(MemoryLayout<timeval>.size)
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, limitSize) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, limitSize) == 0,
+              withUnsafePointer(to: &address, {
+                  $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+              }) == 0 else { return nil }
+        var owner = uid_t.max, group = gid_t.max
+        guard getpeereid(fd, &owner, &group) == 0, owner == getuid() else { return nil }
+        let ping = Array("GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n".utf8)
+        var reply: UInt8 = 0
+        guard send(fd, ping, ping.count, 0) == ping.count, recv(fd, &reply, 1, 0) == 1 else { return nil }
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 else { return nil }
+        return pid
     }
 
     static func isWatcher(_ name: String, arguments: [String]) -> Bool {

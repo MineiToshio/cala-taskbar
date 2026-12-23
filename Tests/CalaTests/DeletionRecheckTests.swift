@@ -187,6 +187,78 @@ final class DeletionRecheckTests: XCTestCase {
         XCTAssertTrue(wtExists(wt))
     }
 
+    /// A socket this process listens on. `serve` answers one request on it.
+    private func dockerSocket() throws -> (path: String, fd: Int32, serve: () -> Void) {
+        let path = NSTemporaryDirectory() + "cala-\(UUID().uuidString.prefix(8)).sock"
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(fd, 5), 0)
+        addTeardownBlock { close(fd); unlink(path) }
+        return (path, fd, {
+            Thread.detachNewThread {
+                let client = accept(fd, nil, nil)
+                var request = [UInt8](repeating: 0, count: 256)
+                guard client >= 0, recv(client, &request, request.count, 0) > 0 else { return }
+                send(client, "HTTP/1.1 200 OK\r\n\r\n", 19, 0)
+                Thread.sleep(forTimeInterval: 1)
+                close(client)
+            }
+        })
+    }
+
+    private func child(_ executable: String, _ arguments: [String], input: Int32? = nil) throws -> pid_t {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if let input { process.standardInput = FileHandle(fileDescriptor: input, closeOnDealloc: false) }
+        try process.run()
+        addTeardownBlock { process.terminate(); process.waitUntilExit() }
+        return process.processIdentifier
+    }
+
+    /// Looks for the listener as if `other` were a process of `user` that Cala cannot read.
+    private func listener(_ socket: String, other: pid_t, user: uid_t?) -> String? {
+        WorktreeProcessUsage.listenerExecutable(socket, pids: [other, getpid()], listDescriptors: { pid, fds in
+            guard pid == other else { return WorktreeProcessUsage.descriptors(pid, &fds) }
+            errno = EPERM
+            return nil
+        }, user: { $0 == other ? user : getuid() })
+    }
+
+    func testDockerListenerWithAnotherAccountLoggedIn() throws {
+        let docker = try dockerSocket(), other = try child("/bin/sleep", ["60"])
+        docker.serve()
+        XCTAssertEqual(listener(docker.path, other: other, user: geteuid() + 100), WorktreeProcessUsage.executablePath(getpid()))
+        // Without another account there is nothing else to prove, so the socket is left alone.
+        XCTAssertEqual(listener(docker.path, other: other, user: 1), WorktreeProcessUsage.executablePath(getpid()))
+        XCTAssertNil(listener(docker.path, other: other, user: geteuid()))
+        XCTAssertNil(listener(docker.path, other: other, user: nil))
+    }
+
+    func testDockerListenerAnsweredByAnotherAccountIsRefused() throws {
+        let answer = #"accept(C, STDIN); sysread(C, $r, 256); syswrite(C, "HTTP/1.1 200 OK\r\n\r\n"); sleep 60"#
+        // The other account serves the socket this process also holds.
+        let shared = try dockerSocket()
+        XCTAssertNil(listener(shared.path, other: try child("/usr/bin/perl", ["-e", answer], input: shared.fd), user: geteuid() + 100))
+        // The path now leads to a different socket. This process still listens on the old one.
+        let replaced = try dockerSocket()
+        unlink(replaced.path)
+        let script = "use Socket; socket(STDIN, PF_UNIX, SOCK_STREAM, 0); bind(STDIN, sockaddr_un($ARGV[0])); listen(STDIN, 5); " + answer
+        let other = try child("/usr/bin/perl", ["-e", script, replaced.path])
+        for _ in 0..<100 where !fm.fileExists(atPath: replaced.path) { usleep(20_000) }
+        usleep(100_000)
+        XCTAssertNil(listener(replaced.path, other: other, user: geteuid() + 100))
+        // Nobody answers.
+        let silent = try dockerSocket()
+        XCTAssertNil(listener(silent.path, other: try child("/bin/sleep", ["60"]), user: geteuid() + 100))
+    }
+
     func testForeignWorktreeRootIsHiddenAndCounted() throws {
         let (sb, wt) = try fixture()
         let f = try CleanupShardFixture()
