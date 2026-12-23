@@ -382,6 +382,11 @@ enum WindowService {
         return CGRect(dictionaryRepresentation: b)
     }
 
+    static func owner(of id: CGWindowID) -> pid_t? {
+        let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first
+        return (info?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+    }
+
     /// True when at least a third of the window (and its title bar strip) sits on some screen.
     static func isVisible(_ r: CGRect, on screens: [(frame: CGRect, visible: CGRect)]) -> Bool {
         let area = r.width * r.height
@@ -730,20 +735,11 @@ final class MinimizeWatcher {
             guard let self, self.run === run, AXIsProcessTrusted() else { return }
             let p = NSEvent.mouseLocation
             guard let h = NSScreen.screens.first?.frame.height else { return }
+            let number = NSWindow.windowNumber(at: p, belowWindowWithWindowNumber: 0)
+            guard let clicked = CGWindowID(exactly: number), clicked != 0 else { return }
             self.clickQueue.async { [weak self] in
-                guard !run.isCancelled else { return }
-                var el: AXUIElement?
-                let system = AXUIElementCreateSystemWide()
-                AXUIElementSetMessagingTimeout(system, 0.25)
-                guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(h - p.y), &el) == .success, let el else { return }
-                AXUIElementSetMessagingTimeout(el, 0.25)
-                guard (WindowService.attr(el, kAXSubroleAttribute) as? String) == "AXMinimizeButton",
-                      let win = WindowService.attr(el, kAXWindowAttribute) else { return }
-                let window = win as! AXUIElement
-                AXUIElementSetMessagingTimeout(window, 0.25)
-                var id: CGWindowID = 0
-                guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { return }
-                let windowID = id
+                guard !run.isCancelled,
+                      let windowID = Self.minimizeButtonWindow(at: CGPoint(x: p.x, y: h - p.y), in: clicked) else { return }
                 DispatchQueue.main.async {
                     guard let self, self.run === run else { return }
                     self.capture(windowID)
@@ -751,6 +747,25 @@ final class MinimizeWatcher {
             }
         }
         sync()
+    }
+
+    /// The window whose minimize button is at `point` (top-left origin) inside the window `clicked`. Runs off the main
+    /// thread, so it asks the owner app and never Cala: macOS serves Accessibility calls to Cala's own windows on the
+    /// calling thread, and SwiftUI updating there can keep its lock and freeze the main thread for good.
+    static func minimizeButtonWindow(at point: CGPoint, in clicked: CGWindowID) -> CGWindowID? {
+        guard let pid = WindowService.owner(of: clicked), pid != getpid() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        var el: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &el) == .success, let el else { return nil }
+        AXUIElementSetMessagingTimeout(el, 0.25)
+        guard (WindowService.attr(el, kAXSubroleAttribute) as? String) == "AXMinimizeButton",
+              let win = WindowService.attr(el, kAXWindowAttribute) else { return nil }
+        let window = win as! AXUIElement
+        AXUIElementSetMessagingTimeout(window, 0.25)
+        var id: CGWindowID = 0
+        guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { return nil }
+        return id
     }
 
     func stop() {
