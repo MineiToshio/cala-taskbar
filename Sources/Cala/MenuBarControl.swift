@@ -242,15 +242,17 @@ enum MenuBarDiagnostics {
         }, "local.cala.openFeedback" as CFString, nil, .deliverImmediately)
     }
 
+    /// macOS serves Accessibility calls to Cala's own icon on the calling thread, and AppKit needs the main one.
+    static func read(_ e: AXUIElement, _ attr: String) -> CFTypeRef? {
+        var pid: pid_t = 0
+        guard !Thread.isMainThread, AXUIElementGetPid(e, &pid) == .success, pid == getpid() else { return axAttr(e, attr) }
+        return DispatchQueue.main.sync { axAttr(e, attr) }
+    }
     private static func string(_ e: AXUIElement, _ attr: String) -> String {
-        var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(e, attr as CFString, &v) == .success, let s = v as? String else { return "" }
-        return s
+        read(e, attr) as? String ?? ""
     }
     private static func point(_ e: AXUIElement, _ attr: String) -> CGPoint? {
-        var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(e, attr as CFString, &v) == .success,
-              let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        guard let v = read(e, attr), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var p = CGPoint.zero
         return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
     }
@@ -296,9 +298,7 @@ enum MenuBarDiagnostics {
     }
 
     private static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return [] }
-        return value as? [AXUIElement] ?? []
+        read(element, attribute) as? [AXUIElement] ?? []
     }
 
     private static func logRoute(_ route: String) {
@@ -312,9 +312,7 @@ enum MenuBarDiagnostics {
         var legacy: [Item] = []
         for app in apps where includeControlCenter || app.bundleIdentifier != "com.apple.controlcenter" {
             let el = AXUIElementCreateApplication(app.processIdentifier)
-            var bar: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, "AXExtrasMenuBar" as CFString, &bar) == .success,
-                  let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { continue }
+            guard let bar = read(el, "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else { continue }
             let bundle = app.bundleIdentifier ?? "?"
             for (index, element) in elements(bar as! AXUIElement, kAXChildrenAttribute).enumerated() {
                 legacy.append(Item(owner: app, element: element, id: "\(bundle)#\(index)"))
