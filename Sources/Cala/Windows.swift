@@ -30,6 +30,24 @@ struct WinRef: Identifiable {
     let pid: pid_t
 }
 
+struct PendingMinimize {
+    private var tokens: [CGWindowID: UUID] = [:]
+
+    mutating func begin(_ id: CGWindowID) -> UUID {
+        let token = UUID()
+        tokens[id] = token
+        return token
+    }
+
+    mutating func clear(_ id: CGWindowID) { tokens[id] = nil }
+
+    mutating func take(_ token: UUID, for id: CGWindowID) -> Bool {
+        guard tokens[id] == token else { return false }
+        clear(id)
+        return true
+    }
+}
+
 private let logQueue = DispatchQueue(label: "Cala.log")
 
 func log(_ s: String) {
@@ -85,6 +103,8 @@ func axAttr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
 }
 
 enum WindowService {
+    private static let closeQueue = DispatchQueue(label: "local.cala.windows.close", qos: .userInitiated)
+    @MainActor private static var pendingMinimize = PendingMinimize()
     fileprivate enum PreviewExclusion: String {
         case transparent = "alpha-zero"
         case degenerate = "degenerate-surface"
@@ -234,6 +254,14 @@ enum WindowService {
     }
 
     static func windows(for pid: pid_t, run: ModuleCancellation? = nil, preview: PreviewQuery? = nil) -> [WinRef] {
+        collectWindows(for: pid, run: run, preview: preview, firstOnly: false)
+    }
+
+    static func hasWindow(for pid: pid_t, run: ModuleCancellation) -> Bool {
+        !collectWindows(for: pid, run: run, preview: nil, firstOnly: true).isEmpty
+    }
+
+    private static func collectWindows(for pid: pid_t, run: ModuleCancellation?, preview: PreviewQuery?, firstOnly: Bool) -> [WinRef] {
         guard run?.isCancelled != true else { return [] }
         let entries = preview.map { _ in windowServerList(for: pid) }
         let app = AXUIElementCreateApplication(pid)
@@ -249,15 +277,25 @@ enum WindowService {
         let own = pid == ProcessInfo.processInfo.processIdentifier ? Set(TaskbarModel.ownWindows().map { CGWindowID($0.windowNumber) }) : nil
         var ax: [WinRef] = []
         var excluded = Set<CGWindowID>()
+        var budget = WindowReadBudget()
+        func read(_ w: AXUIElement, _ name: String) -> CFTypeRef? {
+            guard !budget.exhausted else { return nil }
+            let result = attribute(w, name)
+            budget.record(timedOut: result.error == .cannotComplete)
+            return result.value
+        }
         for w in arr {
             guard run?.isCancelled != true else { return [] }
+            if budget.exhausted { break }
             var id: CGWindowID = 0
-            guard _AXUIElementGetWindow(w, &id) == .success, id != 0 else { continue }
+            let result = _AXUIElementGetWindow(w, &id)
+            budget.record(timedOut: result == .cannotComplete)
+            guard result == .success, id != 0 else { continue }
             if let own, !own.contains(id) {
                 preview?.exclude(id, reason: .calaPanel, info: infoByID[id], ax: w)
                 continue
             }
-            let sub = attr(w, kAXSubroleAttribute) as? String
+            let sub = read(w, kAXSubroleAttribute) as? String
             if sub == "AXUnknown" || sub == "AXSystemDialog" {
                 if let preview {
                     excluded.insert(id)
@@ -265,14 +303,16 @@ enum WindowService {
                 }
                 continue
             }
-            let min = attr(w, kAXMinimizedAttribute) as? Bool
+            let min = read(w, kAXMinimizedAttribute) as? Bool
+            if budget.exhausted { break }
             // Mask 7 includes all Spaces, so windows on another Space still count.
             if min == false, !hidden,
                CFArrayGetCount(CGSCopySpacesForWindows(windowServerConnectionID(), 7, [NSNumber(value: id)] as CFArray)) == 0 {
                 preview?.exclude(id, reason: .noSpace, info: infoByID[id], ax: w, minimized: min)
                 continue
             }
-            let title = attr(w, kAXTitleAttribute) as? String ?? ""
+            if firstOnly { return [WinRef(id: id, title: "", minimized: min ?? false, ax: w, pid: pid)] }
+            let title = read(w, kAXTitleAttribute) as? String ?? ""
             ax.append(WinRef(id: id, title: title, minimized: min ?? false, ax: w, pid: pid))
         }
         guard !ax.isEmpty else {
@@ -313,6 +353,7 @@ enum WindowService {
     }
 
     static func raise(_ w: WinRef) {
+        clearPendingMinimize(w.id)
         guard let ax = w.ax else {
             if let app = NSRunningApplication(processIdentifier: w.pid) {
                 bringFront(app)
@@ -407,44 +448,80 @@ enum WindowService {
         return current
     }
 
+    /// macOS serves Accessibility calls to Cala's own windows on the calling thread, and AppKit needs the main one.
+    static func closeQueue(for pid: pid_t) -> DispatchQueue {
+        pid == ProcessInfo.processInfo.processIdentifier ? .main : closeQueue
+    }
+
     static func close(_ w: WinRef, run: ModuleCancellation) {
+        closeQueue(for: w.pid).async { closeOnQueue(w, run: run) }
+    }
+
+    static func closeAll(pid: pid_t, run: ModuleCancellation) {
+        closeQueue(for: pid).async {
+            windows(for: pid, run: run).forEach { closeOnQueue($0, run: run) }
+        }
+    }
+
+    private static func closeOnQueue(_ w: WinRef, run: ModuleCancellation) {
         guard !run.isCancelled else { return }
+        let queue = closeQueue(for: w.pid)
         var err: AXError = .cannotComplete
         if let ax = w.ax, let btn = attr(ax, kAXCloseButtonAttribute), !run.isCancelled {
             err = AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString)
         }
         log("close id=\(w.id) pid=\(w.pid) ax=\(w.ax != nil) press=\(err.rawValue)")
         // Some apps ignore the close button press: only send Cmd+W to the same, focused window.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        queue.asyncAfter(deadline: .now() + 0.5) {
             guard !run.isCancelled, let target = closeTarget(w, run: run) else { return }
-            raise(target)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                guard !run.isCancelled, closeTarget(w, run: run) != nil,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
-                      let focused = focusedWindow(pid: w.pid) else { return }
-                var id: CGWindowID = 0
-                guard _AXUIElementGetWindow(focused, &id) == .success, id == w.id else { return }
-                log("close fallback Cmd+W id=\(w.id)")
-                let src = CGEventSource(stateID: .hidSystemState)
-                for down in [true, false] {
-                    let e = CGEvent(keyboardEventSource: src, virtualKey: 13, keyDown: down)
-                    e?.flags = .maskCommand
-                    e?.postToPid(w.pid)
+            DispatchQueue.main.async {
+                guard !run.isCancelled else { return }
+                raise(target)
+                queue.asyncAfter(deadline: .now() + 0.15) {
+                    guard !run.isCancelled, closeTarget(w, run: run) != nil,
+                          let focused = focusedWindow(pid: w.pid) else { return }
+                    var id: CGWindowID = 0
+                    guard _AXUIElementGetWindow(focused, &id) == .success, id == w.id else { return }
+                    DispatchQueue.main.async {
+                        guard !run.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid else { return }
+                        log("close fallback Cmd+W id=\(w.id)")
+                        let src = CGEventSource(stateID: .hidSystemState)
+                        for down in [true, false] {
+                            let e = CGEvent(keyboardEventSource: src, virtualKey: 13, keyDown: down)
+                            e?.flags = .maskCommand
+                            e?.postToPid(w.pid)
+                        }
+                    }
                 }
             }
         }
     }
 
+    private static func clearPendingMinimize(_ id: CGWindowID) {
+        if Thread.isMainThread { MainActor.assumeIsolated { pendingMinimize.clear(id) } }
+        else { DispatchQueue.main.sync { pendingMinimize.clear(id) } }
+    }
+
+    static func restoreMinimized(_ w: WinRef) {
+        clearPendingMinimize(w.id)
+        if let ax = w.ax { AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+    }
+
     /// Takes a thumbnail first (macOS stops drawing video layers once minimizing starts), then minimizes.
     static func minimize(_ w: WinRef, run: ModuleCancellation) {
         guard !run.isCancelled, let ax = w.ax else { return }
-        Task { @MainActor in
+        let request: @MainActor () -> Void = {
             guard !run.isCancelled else { return }
-            let windows = await ThumbCache.shared.scWindows(ids: [w.id])
-            await ThumbCache.shared.capture(windows, shouldCapture: { _ in !run.isCancelled })
-            guard !run.isCancelled else { return }
-            AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            let token = pendingMinimize.begin(w.id)
+            Task { @MainActor in
+                let windows = await ThumbCache.shared.scWindows(ids: [w.id])
+                await ThumbCache.shared.capture(windows, shouldCapture: { _ in run.isCancelled ? .skip : .capture })
+                guard pendingMinimize.take(token, for: w.id), !run.isCancelled else { return }
+                AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            }
         }
+        if Thread.isMainThread { MainActor.assumeIsolated { request() } }
+        else { DispatchQueue.main.async { request() } }
     }
 
     static func snapshot(_ ids: [CGWindowID]) async {
@@ -488,45 +565,72 @@ final class ThumbCache {
         var stamps: [CGWindowID: Date] = [:]
         var access: [CGWindowID: UInt64] = [:]
         var clock: UInt64 = 0
+        var lastScan = -Double.infinity
+        var scanning = false
 
         func touch(_ id: CGWindowID) {
             clock &+= 1
             access[id] = clock
         }
 
-        func prune() {
-            if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
-                let live = Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
-                for id in Array(images.keys) where !live.contains(id) { remove(id) }
-            }
+        func enforceCapacity() {
             while images.count > 100, let oldest = access.min(by: { $0.value < $1.value })?.key { remove(oldest) }
         }
 
-        private func remove(_ id: CGWindowID) {
+        func remove(_ id: CGWindowID) {
             images[id] = nil; stamps[id] = nil; access[id] = nil
         }
     }
 
-    @MainActor private static let state = State()
+    @MainActor private lazy var state = State()
+    private let liveIDs: () -> Set<CGWindowID>?
+
+    init(liveIDs: @escaping () -> Set<CGWindowID>? = {
+        let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]]
+        return list.map { Set($0.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }) }
+    }) {
+        self.liveIDs = liveIDs
+    }
 
     // Keep synchronous snapshot reads source-compatible for AppKit callers, including AX callbacks.
     private func onMain<T>(_ body: @MainActor (State) -> T) -> T {
-        if Thread.isMainThread { return MainActor.assumeIsolated { body(Self.state) } }
-        return DispatchQueue.main.sync { MainActor.assumeIsolated { body(Self.state) } }
+        if Thread.isMainThread { return MainActor.assumeIsolated { body(state) } }
+        return DispatchQueue.main.sync { MainActor.assumeIsolated { body(state) } }
     }
 
-    var images: [CGWindowID: NSImage] { onMain { $0.prune(); return $0.images } }
-    var stamps: [CGWindowID: Date] { onMain { $0.prune(); return $0.stamps } }
+    var stamps: [CGWindowID: Date] { onMain { $0.stamps } }
+
+    func store(_ image: NSImage, id: CGWindowID) {
+        onMain { state in
+            state.images[id] = image
+            state.stamps[id] = Date()
+            state.touch(id)
+            state.enforceCapacity()
+        }
+    }
+
+    @MainActor func prune(now: TimeInterval = ProcessInfo.processInfo.systemUptime) async {
+        guard !state.scanning, !state.images.isEmpty, now - state.lastScan >= 3 else { return }
+        state.lastScan = now
+        state.scanning = true
+        let snapshot = state.access
+        let live = await Task.detached(priority: .utility) { [liveIDs] in liveIDs() }.value
+        state.scanning = false
+        if let live {
+            for (id, access) in snapshot where !live.contains(id) && state.access[id] == access {
+                state.remove(id)
+            }
+        }
+    }
 
     func capture(ids: [CGWindowID]) async -> [CGWindowID: NSImage] {
         let windows = await scWindows(ids: ids)
         await capture(windows)
-        return images
+        return cached(ids: ids)
     }
 
     func cached(_ id: CGWindowID) -> NSImage? {
         onMain { state in
-            state.prune()
             guard let image = state.images[id] else { return nil }
             state.touch(id)
             return image
@@ -552,31 +656,43 @@ final class ThumbCache {
         return content.windows.filter { ids.contains($0.windowID) && $0.frame.width > 1 }
     }
 
-    /// Captures already-resolved windows; the main-thread predicate is rechecked before publishing each image.
+    enum CaptureDecision { case capture, skip, retryLater }
+
+    /// A timeout ends the batch so the caller can wait before trying again.
+    @discardableResult
     func capture(_ windows: [SCWindow], width: CGFloat = 720,
-                 shouldCapture: @escaping @MainActor (CGWindowID) -> Bool = { _ in true }) async {
-        for w in windows {
-            guard !Task.isCancelled else { break }
-            guard w.frame.width > 1, await MainActor.run(body: { shouldCapture(w.windowID) }) else { continue }
+                 shouldCapture: @escaping @MainActor (CGWindowID) async -> CaptureDecision = { _ in .capture }) async -> Bool {
+        let byID = Dictionary(windows.filter { $0.frame.width > 1 }.map { ($0.windowID, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        return await capture(ids: windows.map(\.windowID), shouldCapture: shouldCapture) { id in
+            guard let window = byID[id] else { return nil }
             let cfg = SCStreamConfiguration()
-            let scale = width / w.frame.width
-            cfg.width = max(1, Int(w.frame.width * scale))
-            cfg.height = max(1, Int(w.frame.height * scale))
+            let scale = width / window.frame.width
+            cfg.width = max(1, Int(width))
+            cfg.height = max(1, Int(window.frame.height * scale))
             cfg.showsCursor = false
-            if let img = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: cfg) {
-                guard !Task.isCancelled else { break }
-                await MainActor.run {
-                    guard !Task.isCancelled, shouldCapture(w.windowID) else { return }
-                    let state = Self.state
-                    state.images[w.windowID] = NSImage(cgImage: img, size: .zero)
-                    state.stamps[w.windowID] = Date()
-                    state.touch(w.windowID)
-                    state.prune()
-                }
-            }
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
+            return NSImage(cgImage: image, size: .zero)
         }
-        onMain { $0.prune() }
     }
+
+    @MainActor func capture(ids: [CGWindowID],
+                            shouldCapture: @MainActor (CGWindowID) async -> CaptureDecision,
+                            image: (CGWindowID) async -> NSImage?) async -> Bool {
+        for id in ids {
+            guard !Task.isCancelled else { return false }
+            let before = await shouldCapture(id)
+            if before == .retryLater { return true }
+            guard before == .capture, !Task.isCancelled, let thumbnail = await image(id), !Task.isCancelled else { continue }
+            let after = await shouldCapture(id)
+            if after == .retryLater { return true }
+            if after == .capture, !Task.isCancelled { store(thumbnail, id: id) }
+        }
+        if !Task.isCancelled { await prune() }
+        return false
+    }
+
 }
 
 
@@ -585,6 +701,7 @@ final class ThumbCache {
 final class MinimizeWatcher {
     static let shared = MinimizeWatcher()
     private let registrationQueue = DispatchQueue(label: "local.cala.thumbnails.ax", qos: .utility)
+    private let clickQueue = DispatchQueue(label: "local.cala.thumbnails.click", qos: .userInitiated)
     private var observers: [pid_t: AXObserver] = [:]
     private var registering: [pid_t: UUID] = [:]
     private var unsupported = Set<pid_t>()
@@ -613,18 +730,25 @@ final class MinimizeWatcher {
             guard let self, self.run === run, AXIsProcessTrusted() else { return }
             let p = NSEvent.mouseLocation
             guard let h = NSScreen.screens.first?.frame.height else { return }
-            var el: AXUIElement?
-            let system = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(system, 0.25)
-            guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(h - p.y), &el) == .success, let el else { return }
-            AXUIElementSetMessagingTimeout(el, 0.25)
-            guard (WindowService.attr(el, kAXSubroleAttribute) as? String) == "AXMinimizeButton",
-                  let win = WindowService.attr(el, kAXWindowAttribute) else { return }
-            let window = win as! AXUIElement
-            AXUIElementSetMessagingTimeout(window, 0.25)
-            var id: CGWindowID = 0
-            guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { return }
-            self.capture(id)
+            self.clickQueue.async { [weak self] in
+                guard !run.isCancelled else { return }
+                var el: AXUIElement?
+                let system = AXUIElementCreateSystemWide()
+                AXUIElementSetMessagingTimeout(system, 0.25)
+                guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(h - p.y), &el) == .success, let el else { return }
+                AXUIElementSetMessagingTimeout(el, 0.25)
+                guard (WindowService.attr(el, kAXSubroleAttribute) as? String) == "AXMinimizeButton",
+                      let win = WindowService.attr(el, kAXWindowAttribute) else { return }
+                let window = win as! AXUIElement
+                AXUIElementSetMessagingTimeout(window, 0.25)
+                var id: CGWindowID = 0
+                guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { return }
+                let windowID = id
+                DispatchQueue.main.async {
+                    guard let self, self.run === run else { return }
+                    self.capture(windowID)
+                }
+            }
         }
         sync()
     }

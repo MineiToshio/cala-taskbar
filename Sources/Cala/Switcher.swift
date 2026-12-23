@@ -17,6 +17,16 @@ final class SwitcherModel: ObservableObject {
     var icons: [pid_t: NSImage] = [:]
     var onPick: ((Int) -> Void)?
 
+    func deliver(_ list: [WinRef], backwards: Bool) {
+        all = list
+        if query.isEmpty {
+            windows = list
+            selected = list.count > 1 ? (backwards ? list.count - 1 : 1) : 0
+        } else {
+            refilter()
+        }
+    }
+
     func refilter(keeping id: CGWindowID? = nil) {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         windows = q.isEmpty ? all : all.filter {
@@ -70,7 +80,7 @@ enum SwitcherLayout {
     static func layout(count n: Int, screen: CGSize) -> (cols: Int, width: CGFloat) {
         let count = max(n, 1)
         let availW = screen.width * 0.92 - 28, availH = screen.height * 0.85 - 28 - footer
-        var best: (cols: Int, width: CGFloat) = (1, 120)
+        var best: (cols: Int, width: CGFloat) = (1, 0)
         for cols in 1...min(count, 6) {
             let rows = (count + cols - 1) / cols
             let byW = (availW - CGFloat(cols - 1) * gap) / CGFloat(cols) - 16
@@ -78,7 +88,7 @@ enum SwitcherLayout {
             let w = min(maxCardWidth, byW, byH / aspect)
             if w > best.width || (w == best.width && cols > best.cols) { best = (cols, w) }
         }
-        return best
+        return best.width > 0 ? best : (1, 120)
     }
 }
 
@@ -365,14 +375,11 @@ final class WindowSwitcher: CalaModule, ObservableObject {
                 self.collecting = false
                 guard !list.isEmpty else { self.cancel(); return }
                 log("switcher: open with \(list.count) windows")
-                self.sm.query = ""; self.sm.searching = false
-                self.sm.all = list
-                self.sm.windows = list
-                self.sm.selected = list.count > 1 ? (backwards ? list.count - 1 : 1) : 0
-                self.move(self.pendingMove)
-                self.sm.images = list.reduce(into: [:]) { if let i = ThumbCache.shared.cached($1.id) { $0[$1.id] = i } }
                 self.sm.appNames = Dictionary(list.map { $0.pid }.reduce(into: Set<pid_t>()) { $0.insert($1) }.compactMap { pid in
                     NSRunningApplication(processIdentifier: pid)?.localizedName.map { (pid, $0) } }, uniquingKeysWith: { a, _ in a })
+                self.sm.deliver(list, backwards: backwards)
+                self.move(self.pendingMove)
+                self.sm.images = ThumbCache.shared.cached(ids: list.map(\.id))
                 self.sm.icons = Dictionary(list.map { $0.pid }.reduce(into: Set<pid_t>()) { $0.insert($1) }.compactMap { pid in
                     NSRunningApplication(processIdentifier: pid)?.icon.map { (pid, $0) } }, uniquingKeysWith: { a, _ in a })
                 if self.pendingCommit { self.commit(); return }
@@ -401,6 +408,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         finishSelection()
         active = false
         panel?.orderOut(nil)
+        sm.images = [:]
         log("switcher: pick #\(sm.selected)")
         if sm.windows.indices.contains(sm.selected) { WindowService.raise(sm.windows[sm.selected]) }
     }
@@ -439,7 +447,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         let w = sm.windows[sm.selected]
         switch a {
         case .close:
-            DispatchQueue.global(qos: .userInitiated).async { WindowService.close(w, run: run) }
+            WindowService.close(w, run: run)
             remove { $0.id == w.id }
         case .quit:
             if let app = NSRunningApplication(processIdentifier: w.pid) {
@@ -451,7 +459,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
             guard let ax = w.ax else { return }
             let flipped = WinRef(id: w.id, title: w.title, minimized: !w.minimized, ax: ax, pid: w.pid)
             if w.minimized {
-                AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                WindowService.restoreMinimized(w)
             } else {
                 WindowService.minimize(w, run: run)
             }
@@ -473,7 +481,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private func resizeSoon() {
         let token = generation
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.active, self.generation == token else { return }
+            guard let self, self.active, !self.collecting, self.generation == token else { return }
             self.show()
         }
     }
@@ -497,6 +505,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         captureTask?.cancel()
         captureTask = nil
         panel?.orderOut(nil)
+        sm.images = [:]
     }
 
     private func show() {

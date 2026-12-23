@@ -58,7 +58,7 @@ final class AppMenus {
     private var observers: [NSObjectProtocol] = []
     private var timer: Timer?
     private var ids: () -> [String] = { [] }
-    private var running = false
+    private var runID: UUID?
 
     private func provider(_ bundleID: String) -> AppMenuProvider? {
         providers.first { $0.bundleIDs.contains(bundleID) }
@@ -67,8 +67,14 @@ final class AppMenus {
     // MARK: Lifecycle
 
     func start(ids: @escaping () -> [String]) {
-        guard !running else { return }
-        running = true
+        let pids = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.map(\.processIdentifier))
+        let started = lock.withLock {
+            guard runID == nil else { return false }
+            runID = UUID()
+            live = live.filter { pids.contains($0.key) }
+            return true
+        }
+        guard started else { return }
         self.ids = ids
         let nc = NSWorkspace.shared.notificationCenter
         observers.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
@@ -96,8 +102,7 @@ final class AppMenus {
     }
 
     func stop() {
-        guard running else { return }
-        running = false
+        lock.withLock { runID = nil }
         observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         observers.removeAll()
         timer?.invalidate()
@@ -108,7 +113,7 @@ final class AppMenus {
 
     /// Re-reads each provider's files whose modification date changed, on the background queue.
     private func refreshFiles(opened bundleID: String? = nil) {
-        guard running else { return }
+        guard lock.withLock({ runID != nil }) else { return }
         let wanted = (bundleID.map { [$0] } ?? ids()).filter { provider($0) != nil }
         guard !wanted.isEmpty else { return }
         queue.async { [weak self] in
@@ -128,20 +133,22 @@ final class AppMenus {
 
     /// Reads the running app's File menu ("New…" items and "Open Recent") through Accessibility.
     func prefetch(_ app: NSRunningApplication, delay: TimeInterval) {
-        guard running, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+        guard let run = lock.withLock({ runID }), app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               app.activationPolicy == .regular, AXIsProcessTrusted() else { return }
         let pid = app.processIdentifier
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, !app.isTerminated else { return }
+            guard let self, self.lock.withLock({ self.runID == run }), !app.isTerminated else { return }
             let data = FileMenuReader.read(pid: pid)
-            self.lock.withLock { self.live[pid] = data }
+            self.lock.withLock {
+                if self.runID == run, !app.isTerminated { self.live[pid] = data }
+            }
         }
     }
 
     /// Cached items for an icon; never touches the disk or another process.
     func data(for item: AppItem) -> AppMenuData {
         lock.withLock {
-            let file = files[item.id]?.data ?? AppMenuData()
+            let file = files[item.key]?.data ?? AppMenuData()
             let running = item.pid.flatMap { live[$0] } ?? AppMenuData()
             var out = AppMenuData()
             // A provider's own recents are more complete than the app's "Open Recent" menu.
@@ -177,7 +184,7 @@ final class AppMenus {
         }
         // Read again after the menu, so the next one shows what changed meanwhile.
         DispatchQueue.main.async { [weak self] in
-            self?.refreshFiles(opened: item.id)
+            self?.refreshFiles(opened: item.key)
             if let pid = item.pid, let app = NSRunningApplication(processIdentifier: pid) { self?.prefetch(app, delay: 0.5) }
         }
     }

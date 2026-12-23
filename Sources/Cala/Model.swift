@@ -4,6 +4,7 @@ import IOKit.ps
 
 struct AppItem: Identifiable, Equatable {
     let id: String
+    let key: String
     let name: String
     let icon: NSImage
     let url: URL?
@@ -21,9 +22,11 @@ final class TaskbarModel: ObservableObject {
     @Published var deskHover = false
     @Published var updateHover = false
     private var dockBadges = DockBadgeState()
+    private var badgeApplications: [NSRunningApplication] = []
     @Published var usage: [UsageState] = []
     @Published var trayHover: String?
     @Published private(set) var trayVisible = false
+    @Published var onConsole = false
     /// Running apps that currently have no windows (shown with a dot instead of the bar).
     @Published var windowless: Set<pid_t> = []
     /// Icon being dragged, the screen it is on and its ghost's center x (bar coordinates).
@@ -63,6 +66,11 @@ final class TaskbarModel: ObservableObject {
     private var powerRunID: UUID?
     /// Tray items on screen (bar or More), set by `TrayModule`. `refreshTray` reads only what these show.
     var shownTray = Set<String>()
+    var visibleTrayControls = Set<String>()
+    private static let wifiQueue = DispatchQueue(label: "local.cala.tray.wifi", qos: .utility)
+    private var wifiInFlight = false
+    /// Bumped by each direct reading, so a background one that started earlier cannot overwrite it.
+    private var wifiRevision = 0
 
     init(store: ConfigStore, run: ModuleCancellation) {
         self.store = store
@@ -75,7 +83,7 @@ final class TaskbarModel: ObservableObject {
             guard let self else { return }
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                 var badges = self.dockBadges
-                badges.appLaunched(id: self.key(app), apps: self.runningBadgeApps())
+                badges.appLaunched(id: self.key(app), apps: self.runningBadgeApps(self.runningBarApplications()))
                 self.setDockBadges(badges)
             }
             self.rebuild()
@@ -83,7 +91,7 @@ final class TaskbarModel: ObservableObject {
         nc.publisher(for: NSWorkspace.didTerminateApplicationNotification).receive(on: DispatchQueue.main).sink { [weak self] note in
             guard let self else { return }
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                let apps = self.runningBadgeApps()
+                let apps = self.runningBadgeApps(self.runningBarApplications())
                 var badges = self.dockBadges
                 badges.appTerminated(id: self.key(app), pid: app.processIdentifier, apps: apps)
                 self.setDockBadges(badges)
@@ -128,6 +136,7 @@ final class TaskbarModel: ObservableObject {
         stopUsageFeed()
         stopPowerWatch()
         shownTray = []
+        visibleTrayControls = []
         photoLoading = false
         photoTried = .distantPast
     }
@@ -201,6 +210,7 @@ final class TaskbarModel: ObservableObject {
         if frontPID != pid { frontPID = pid }
         let me = ProcessInfo.processInfo.processIdentifier
         let running = runningBarApplications()
+        badgeApplications = running
         var byKey: [String: NSRunningApplication] = [:]
         for a in running { byKey[key(a)] = a }
 
@@ -208,36 +218,43 @@ final class TaskbarModel: ObservableObject {
         var used = Set<String>()
         for bid in store.config.pinned {
             if let r = byKey[bid] {
-                out.append(item(r, pinned: true)); used.insert(bid)
+                out.append(item(r, id: bid, pinned: true)); used.insert(bid)
             } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
                 let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
-                out.append(AppItem(id: bid, name: name, icon: NSWorkspace.shared.icon(forFile: url.path),
+                out.append(AppItem(id: bid, key: bid, name: name, icon: NSWorkspace.shared.icon(forFile: url.path),
                                    url: url, pid: nil, pinned: true))
             }
         }
         let rest = running.filter { !used.contains(key($0)) }
             .sorted { ($0.launchDate ?? .distantPast) < ($1.launchDate ?? .distantPast) }
-        for a in rest { out.append(item(a, pinned: false)) }
+        let ownKey = Bundle.main.bundleIdentifier ?? "local.cala"
+        let reserved = Set(running.map(key)).union(store.config.pinned).union([ownKey])
+        var seen = Set(out.map(\.id))
+        for a in rest {
+            let id = AppSlot.id(key: key(a), pid: a.processIdentifier, seen: &seen, reserved: reserved)
+            out.append(item(a, id: id, pinned: false))
+        }
         // While one of Cala's own windows is open, show Cala on the bar so it is never forgotten behind other windows.
         let ownCount = Self.ownWindows().count
         if ownCount != lastOwnCount { lastOwnCount = ownCount; log("bar: Cala windows open = \(ownCount)") }
         if ownCount > 0 {
-            out.append(AppItem(id: Bundle.main.bundleIdentifier ?? "local.cala", name: "Cala", icon: NSApp.applicationIconImage,
+            let id = AppSlot.id(key: ownKey, pid: me, seen: &seen, reserved: reserved)
+            out.append(AppItem(id: id, key: ownKey, name: "Cala", icon: NSApp.applicationIconImage,
                                url: Bundle.main.bundleURL, pid: me, pinned: false))
         }
         let order = store.config.order
         if !order.isEmpty {
             let idx = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
             out = out.enumerated().sorted {
-                let a = idx[$0.element.id] ?? Int.max, b = idx[$1.element.id] ?? Int.max
+                let a = idx[$0.element.key] ?? Int.max, b = idx[$1.element.key] ?? Int.max
                 return a != b ? a < b : $0.offset < $1.offset
             }.map(\.element)
         }
         if out != items { items = out }
     }
 
-    private func item(_ a: NSRunningApplication, pinned: Bool) -> AppItem {
-        AppItem(id: key(a), name: a.localizedName ?? "App",
+    private func item(_ a: NSRunningApplication, id: String, pinned: Bool) -> AppItem {
+        AppItem(id: id, key: key(a), name: a.localizedName ?? "App",
                 icon: a.icon ?? NSImage(named: NSImage.applicationIconName) ?? NSImage(),
                 url: a.bundleURL, pid: a.processIdentifier, pinned: pinned)
     }
@@ -260,7 +277,8 @@ final class TaskbarModel: ObservableObject {
     }
 
     /// Reads the live state of the shown tray items only: a hidden item costs nothing.
-    func refreshTray() {
+    /// The periodic poll reads Wi-Fi in the background; opening a panel or using its switch needs the answer at once.
+    func refreshTray(polling: Bool = false) {
         guard let run = trayRunID else { return }
         let shown = shownTray
         if shown.contains(trayBatt) {
@@ -269,20 +287,20 @@ final class TaskbarModel: ObservableObject {
         }
         if TrayServicePlan.readsDiskInfo(shown) { refreshDisk() }
         if shown.contains(trayWifi) {
-            let wifi = SystemTray.wifiOn() ?? true
-            if wifiOn != wifi { wifiOn = wifi }
-            let connected = SystemTray.wifiConnected()
-            if wifiConnected != connected { wifiConnected = connected }
-            let signal = SystemTray.signal(SystemTray.rssi())
-            if wifiSignal != signal { wifiSignal = signal }
+            if polling {
+                pollWifi()
+            } else {
+                wifiRevision += 1
+                setWifi(Self.readWifi())
+            }
         }
-        if shown.contains(trayVol) {
+        if visibleTrayControls.contains(trayVol) {
             let vol = SystemTray.volume() ?? volume
             if volume != vol { volume = vol }
             let mute = SystemTray.muted()
             if muted != mute { muted = mute }
         }
-        if shown.contains(trayBT) {
+        if visibleTrayControls.contains(trayBT) {
             let bluetooth = Bluetooth.on
             if btOn != bluetooth { btOn = bluetooth }
         }
@@ -309,29 +327,55 @@ final class TaskbarModel: ObservableObject {
         }
     }
 
-    private func runningBadgeApps() -> [DockBadgeState.App] {
-        var running = runningBarApplications().map {
+    private static func readWifi() -> (on: Bool, connected: Bool, signal: Double) {
+        (SystemTray.wifiOn() ?? true, SystemTray.wifiConnected(), SystemTray.signal(SystemTray.rssi()))
+    }
+
+    private func setWifi(_ wifi: (on: Bool, connected: Bool, signal: Double)) {
+        if wifiOn != wifi.on { wifiOn = wifi.on }
+        if wifiConnected != wifi.connected { wifiConnected = wifi.connected }
+        if wifiSignal != wifi.signal { wifiSignal = wifi.signal }
+    }
+
+    /// Keeps reading while the bar is hidden, so its first frame already shows the current state.
+    private func pollWifi() {
+        guard let run = trayRunID, !wifiInFlight else { return }
+        wifiInFlight = true
+        let revision = wifiRevision
+        Self.wifiQueue.async { [weak self] in
+            let wifi = Self.readWifi()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.wifiInFlight = false
+                guard self.trayRunID == run, self.wifiRevision == revision, self.shownTray.contains(trayWifi) else { return }
+                self.setWifi(wifi)
+            }
+        }
+    }
+
+    private func runningBadgeApps(_ apps: [NSRunningApplication]) -> [DockBadgeState.App] {
+        var running = apps.filter { !$0.isTerminated }.map {
             DockBadgeState.App(id: key($0), pid: $0.processIdentifier, name: $0.localizedName,
                                path: $0.bundleURL?.standardizedFileURL.path)
         }
         // The bar also shows Cala itself while one of its windows is open.
         let me = ProcessInfo.processInfo.processIdentifier
         if let own = items.first(where: { $0.pid == me }) {
-            running.append(.init(id: own.id, pid: me, name: own.name, path: own.url?.standardizedFileURL.path))
+            running.append(.init(id: own.key, pid: me, name: own.name, path: own.url?.standardizedFileURL.path))
         }
         return running
     }
 
     func beginBadgePoll() {
-        dockBadges.beginPoll(apps: runningBadgeApps())
+        dockBadges.beginPoll(apps: runningBadgeApps(badgeApplications))
     }
 
     func updateBadges(_ tiles: [DockBadgeState.Tile]) {
         let pinned = items.filter { $0.pid == nil }.map {
-            DockBadgeState.App(id: $0.id, pid: nil, name: $0.name, path: $0.url?.standardizedFileURL.path)
+            DockBadgeState.App(id: $0.key, pid: nil, name: $0.name, path: $0.url?.standardizedFileURL.path)
         }
         var badges = dockBadges
-        badges.finishPoll(tiles: tiles, apps: runningBadgeApps() + pinned)
+        badges.finishPoll(tiles: tiles, apps: runningBadgeApps(badgeApplications) + pinned)
         setDockBadges(badges)
     }
 
@@ -342,7 +386,7 @@ final class TaskbarModel: ObservableObject {
 
     func badge(for item: AppItem) -> String? {
         guard item.pid != nil else { return nil }
-        return dockBadges.label(for: item.id)
+        return dockBadges.label(for: item.key)
     }
 
     /// Returns true when the click opens something (launch or reopen) rather than raising/minimizing a window.
@@ -360,17 +404,19 @@ final class TaskbarModel: ObservableObject {
 
     /// Moves an icon to the position of another one (drag reorder).
     func move(_ id: String, to target: String) {
-        var ids = items.map(\.id)
-        guard id != target, let from = ids.firstIndex(of: id), let to = ids.firstIndex(of: target) else { return }
-        ids.insert(ids.remove(at: from), at: to)
+        var keys = AppSlot.order(items.map(\.key))
+        guard let sourceKey = items.first(where: { $0.id == id })?.key,
+              let targetKey = items.first(where: { $0.id == target })?.key, sourceKey != targetKey,
+              let from = keys.firstIndex(of: sourceKey), let to = keys.firstIndex(of: targetKey) else { return }
+        keys.insert(keys.remove(at: from), at: to)
         var c = store.config
-        c.order = ids
+        c.order = keys
         store.config = c
     }
 
     func togglePin(_ item: AppItem) {
         var c = store.config
-        if let i = c.pinned.firstIndex(of: item.id) { c.pinned.remove(at: i) } else { c.pinned.append(item.id) }
+        if let i = c.pinned.firstIndex(of: item.key) { c.pinned.remove(at: i) } else { c.pinned.append(item.key) }
         store.config = c
     }
 }
