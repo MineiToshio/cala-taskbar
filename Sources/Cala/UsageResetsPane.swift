@@ -21,7 +21,7 @@ struct UsageResetsPane: View {
                 if providers.contains(where: { $0.enabled && !$0.didDetectSession }) {
                     progress(tx("Checking accounts…", "Comprobando cuentas…"))
                 } else {
-                    status(tx("Connect Codex or Claude in Settings to view resets.", "Conecta Codex o Claude en Ajustes para ver los restablecimientos."))
+                    status(tx("Connect Codex or Claude in Settings to view resets.", "Conecta Codex o Claude en Configuración para ver los restablecimientos."))
                 }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading).flyoutSection()

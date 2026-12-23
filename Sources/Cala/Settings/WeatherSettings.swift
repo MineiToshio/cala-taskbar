@@ -18,13 +18,13 @@ struct WeatherSettingsPane: View {
         let modules = snapshot?.modules ?? store.config.modules
         if !modules.bar && !modules.tray {
             return tx("Turn on the Taskbar and Tray in Settings to use Weather.",
-                      "Activa la Barra de tareas y la Bandeja en Ajustes para usar Clima.")
+                      "Activa la Barra de tareas y la Bandeja en Configuración para usar Clima.")
         }
         if !modules.bar {
-            return tx("Turn on the Taskbar in Settings to use Weather.", "Activa la Barra de tareas en Ajustes para usar Clima.")
+            return tx("Turn on the Taskbar in Settings to use Weather.", "Activa la Barra de tareas en Configuración para usar Clima.")
         }
         if !modules.tray {
-            return tx("Turn on the Tray in Settings to use Weather.", "Activa la Bandeja en Ajustes para usar Clima.")
+            return tx("Turn on the Tray in Settings to use Weather.", "Activa la Bandeja en Configuración para usar Clima.")
         }
         if store.config.place(trayWeather) == .hidden {
             return tx("Move Weather to the bar or More in Tray settings to enable it.",
