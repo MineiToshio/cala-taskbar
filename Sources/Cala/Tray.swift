@@ -268,6 +268,17 @@ enum Keyboard {
     }
     static func current() -> Src? { TISCopyCurrentKeyboardInputSource().map { make($0.takeRetainedValue()) } }
     static func select(_ s: Src) { TISSelectInputSource(s.ref) }
+
+    /// A copy of the key map in use. Input methods type through a layout; one without a key map falls back to the
+    /// last layout that types Latin letters. Main thread only, like everything here.
+    static func keyMap() -> Data? {
+        for copy in [TISCopyCurrentKeyboardLayoutInputSource, TISCopyCurrentASCIICapableKeyboardLayoutInputSource] {
+            if let source = copy()?.takeRetainedValue(), let map = prop(source, kTISPropertyUnicodeKeyLayoutData) as? Data,
+               !map.isEmpty { return map.withUnsafeBytes { Data($0) } }
+        }
+        return nil
+    }
+    static let changed = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
 }
 
 enum LoggedInSessions {

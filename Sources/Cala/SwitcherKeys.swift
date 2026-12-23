@@ -1,6 +1,32 @@
-import AppKit
+import CoreGraphics
+import CoreServices
+import Foundation
+
+/// The key map of a keyboard layout, copied on the main thread. AppKit and Text Input Sources trap when they translate a
+/// key on any other thread, so the tap thread only reads this copy.
+struct SwitcherKeyMap {
+    private let data: Data
+
+    init(_ data: Data) { self.data = data }
+
+    /// What the key types with Shift as the only modifier. Dead keys type nothing.
+    func characters(for event: CGEvent) -> String? {
+        let key = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let keyboard = UInt32(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeyboardType))
+        let modifiers: UInt32 = event.flags.contains(.maskShift) ? 2 : 0 // Carbon's shiftKey >> 8
+        var dead: UInt32 = 0, length = 0
+        var characters = [UniChar](repeating: 0, count: 8)
+        let status = data.withUnsafeBytes { bytes in
+            UCKeyTranslate(bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress, key, UInt16(kUCKeyActionDown), modifiers,
+                           keyboard, 0, &dead, characters.count, &length, &characters)
+        }
+        guard status == noErr, length > 0 else { return nil }
+        return String(utf16CodeUnits: characters, count: length)
+    }
+}
 
 /// Keyboard decisions are made on the tap thread. UI and window work consume the resulting commands on main.
+/// Nothing here may call AppKit or Text Input Sources.
 struct SwitcherKeys {
     enum Command {
         case open(UUID, backwards: Bool)
@@ -11,6 +37,7 @@ struct SwitcherKeys {
 
     var replaceCmdTab = false
     var frontPID: pid_t?
+    var keyMap: SwitcherKeyMap?
     var selection: UUID?
     private var trigger: CGEventFlags = .maskAlternate
     private var released = false
@@ -43,7 +70,7 @@ struct SwitcherKeys {
         if let selection, !released {
             guard flags.contains(trigger) else { return (false, nil) }
             let navigation = [48, 53, 36, 123, 124, 125, 126].contains(key)
-            let typed: String? = navigation || key == 51 ? nil : Self.typedCharacter(from: event)
+            let typed: String? = navigation || key == 51 ? nil : typedCharacter(from: event)
             guard navigation || key == 51 || typed != nil else { return (false, nil) }
             if key == 36 { released = true }
             swallowed.insert(key)
@@ -67,8 +94,8 @@ struct SwitcherKeys {
         return (false, nil)
     }
 
-    private static func typedCharacter(from event: CGEvent) -> String? {
-        guard let text = NSEvent(cgEvent: event)?.charactersIgnoringModifiers?.lowercased(),
+    private func typedCharacter(from event: CGEvent) -> String? {
+        guard let text = keyMap?.characters(for: event)?.lowercased(),
               text.count == 1, let character = text.first,
               character.isLetter || character.isNumber || character == " " || character == "/" else { return nil }
         return text

@@ -1,4 +1,6 @@
 import AppKit
+import Carbon
+import os
 
 var failures = 0
 func check(_ ok: Bool, _ name: String) {
@@ -236,6 +238,58 @@ keys.reset()
 check(keys.handle(.keyDown, keyEvent(48, .maskAlternate)).0, "Option-Tab still opens the switcher")
 keys.reset()
 check(!keys.handle(.keyUp, keyEvent(48, [], down: false)).0, "reset clears a missed key-up")
+
+// The tap thread must not translate keys with AppKit: Text Input Sources traps there once the app has used a text field.
+let appKitOffMain = OSAllocatedUnfairLock(initialState: 0)
+let translators: [(AnyClass, String)] = [(NSEvent.self, "charactersIgnoringModifiers"), (object_getClass(NSEvent.self)!, "eventWithCGEvent:")]
+for (type, name): (AnyClass, String) in translators {
+    let method = class_getInstanceMethod(type, NSSelectorFromString(name))!
+    typealias Original = @convention(c) (AnyObject, Selector, AnyObject?) -> AnyObject?
+    let original = unsafeBitCast(method_getImplementation(method), to: Original.self)
+    let block: @convention(block) (AnyObject, AnyObject?) -> AnyObject? = { target, argument in
+        if !Thread.isMainThread { appKitOffMain.withLock { $0 += 1 } }
+        return original(target, NSSelectorFromString(name), name.hasSuffix(":") ? argument : nil)
+    }
+    method_setImplementation(method, imp_implementationWithBlock(block))
+}
+
+/// Installed layouts are only read here; the selected one never changes.
+func keyMap(_ name: String) -> SwitcherKeyMap? {
+    let filter = [kTISPropertyInputSourceID: "com.apple.keylayout." + name] as CFDictionary
+    guard let source = (TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource])?.first,
+          let map = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    return SwitcherKeyMap(Unmanaged<CFData>.fromOpaque(map).takeUnretainedValue() as Data)
+}
+
+/// Types a key in the open switcher from another thread, as the tap does. Returns whether it was swallowed and its text.
+func typeOffMain(_ key: CGKeyCode, _ flags: CGEventFlags, _ map: SwitcherKeyMap?) -> (swallowed: Bool, typed: String?) {
+    var result: (Bool, String?) = (false, nil)
+    let done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        var keys = SwitcherKeys()
+        keys.keyMap = map
+        _ = keys.handle(.keyDown, keyEvent(48, .maskAlternate))
+        let (swallowed, command) = keys.handle(.keyDown, keyEvent(key, flags.union(.maskAlternate)))
+        if case .navigate(_, _, _, let typed) = command { result = (swallowed, typed) } else { result = (swallowed, nil) }
+        done.signal()
+    }
+    done.wait()
+    return result
+}
+for (name, key, flags, expected) in [
+    ("US", 0, [], "a"), ("US", 0, .maskShift, "a"), ("US", 18, [], "1"), ("US", 18, .maskShift, nil), ("US", 49, [], " "),
+    ("US", 44, [], "/"), ("US", 27, [], nil), ("US", 122, [], nil), ("French", 12, [], "a"), ("French", 18, [], nil),
+    ("French", 18, .maskShift, "1"), ("German", 16, [], "z"), ("German", 26, .maskShift, "/"), ("LatinAmerican", 41, [], "ñ"),
+    ("LatinAmerican", 33, [], nil), ("USInternational-PC", 39, [], nil),
+] as [(String, CGKeyCode, CGEventFlags, String?)] {
+    guard let map = keyMap(name) else { check(false, "\(name) layout is installed"); continue }
+    let result = typeOffMain(key, flags, map)
+    check(result.typed == expected && result.swallowed == (expected != nil),
+          "\(name) key \(key)\(flags.isEmpty ? "" : " with Shift") \(expected.map { "types \"\($0)\"" } ?? "reaches the app")")
+}
+check(typeOffMain(0, [], nil) == (false, nil), "a key reaches the app while no layout is known")
+check(typeOffMain(125, [], nil).swallowed, "arrows need no layout")
+check(appKitOffMain.withLock { $0 } == 0, "typing in the switcher uses no AppKit event off the main thread")
 
 check(PanelPolicy.keepsPreviewVisible(overAppIcon: true, overPreview: false), "app icon keeps preview alive")
 check(PanelPolicy.keepsPreviewVisible(overAppIcon: false, overPreview: true), "preview keeps itself alive")

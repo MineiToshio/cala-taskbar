@@ -9,6 +9,11 @@ for file in "${rules[@]}" Sources/Cala/PanelPolicy.swift; do
         exit 1
     fi
 done
+# The switcher's tap thread runs this file, and AppKit and Carbon's input sources only work on the main thread.
+if /usr/bin/grep -nE '^[[:space:]]*(@preconcurrency[[:space:]]+)?import (AppKit|Cocoa|Carbon|SwiftUI)|NSEvent|TIS[A-Z]|TSM[A-Z]' Sources/Cala/SwitcherKeys.swift; then
+    print -u2 "FAIL Sources/Cala/SwitcherKeys.swift must not use AppKit or Text Input Sources"
+    exit 1
+fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

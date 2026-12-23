@@ -36,4 +36,11 @@ final class SwitcherModelTests: XCTestCase {
         XCTAssertEqual(model.windows.map(\.id), [2])
         XCTAssertEqual(model.selected, 0)
     }
+
+    func testKeyMapInUseTypesTheSpaceBar() throws {
+        let map = SwitcherKeyMap(try XCTUnwrap(Keyboard.keyMap()))
+        let space = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 49, keyDown: true))
+        space.flags = .maskAlternate
+        XCTAssertEqual(map.characters(for: space), " ")
+    }
 }

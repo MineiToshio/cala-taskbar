@@ -141,6 +141,7 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private var retryTimer: Timer?
     private var sessionObserver: UUID?
     private var frontObserver: NSObjectProtocol?
+    private var layoutObserver: NSObjectProtocol?
     private var configObserver: AnyCancellable?
     private var run: ModuleCancellation?
     private var panel: NSPanel?
@@ -203,6 +204,10 @@ final class WindowSwitcher: CalaModule, ObservableObject {
             Self.updateFrontPID(keys)
         }
         Self.updateFrontPID(keys)
+        layoutObserver = DistributedNotificationCenter.default().addObserver(forName: Keyboard.changed, object: nil, queue: .main) { _ in
+            Self.updateKeyMap(keys)
+        }
+        Self.updateKeyMap(keys)
         ensureTap()
         retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.ensureTap() }
     }
@@ -213,6 +218,12 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         keys.withLock { $0.frontPID = externalPID }
     }
 
+    /// The tap thread translates typed keys with this copy. Without a new key map, the last one stays.
+    private static func updateKeyMap(_ keys: OSAllocatedUnfairLock<SwitcherKeys>) {
+        guard let keyMap = Keyboard.keyMap().map(SwitcherKeyMap.init) else { return }
+        keys.withLock { $0.keyMap = keyMap }
+    }
+
     private func suspendInput() {
         run?.cancel()
         run = nil
@@ -221,6 +232,8 @@ final class WindowSwitcher: CalaModule, ObservableObject {
         configObserver = nil
         if let frontObserver { NSWorkspace.shared.notificationCenter.removeObserver(frontObserver) }
         frontObserver = nil
+        if let layoutObserver { DistributedNotificationCenter.default().removeObserver(layoutObserver) }
+        layoutObserver = nil
         removeTap()
         keys = nil
     }
@@ -292,7 +305,8 @@ final class WindowSwitcher: CalaModule, ObservableObject {
     private func perform(_ command: SwitcherKeys.Command) {
         switch command {
         case .open(let token, let backwards):
-            guard keys?.withLock({ $0.selection }) == token else { return }
+            guard let keys, keys.withLock({ $0.selection }) == token else { return }
+            Self.updateKeyMap(keys) // Before the first typed key, in case the change was not announced.
             generation = token
             active = true
             collecting = true
