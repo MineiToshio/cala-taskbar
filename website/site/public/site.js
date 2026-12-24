@@ -762,6 +762,8 @@ class Callout {
   }
   place(anchor,row,side,preferBelow = false,topInset) {
     const field = this.field(), host = this.host.getBoundingClientRect(), a = anchor.getBoundingClientRect();
+    // A host that scrolls (Tray settings) offsets its children from the start of its content, not from its visible box.
+    const originX = host.left - this.host.scrollLeft, originY = host.top - this.host.scrollTop;
     const w = this.node.offsetWidth, h = this.node.offsetHeight, {gap,inset} = calloutTiming;
     this.node.toggleAttribute('data-side',Boolean(side));
     if (side) {
@@ -770,8 +772,8 @@ class Callout {
       const left = Math.max(field.left + inset,box.left - gap - w);
       const top = Math.max(field.top + inset,Math.min(field.bottom - inset - h,cy - h / 2));
       this.node.removeAttribute('data-below');
-      this.node.style.left = left - host.left + 'px';
-      this.node.style.top = top - host.top + 'px';
+      this.node.style.left = left - originX + 'px';
+      this.node.style.top = top - originY + 'px';
       this.node.style.setProperty('--tail-y',Math.max(14,Math.min(h - 14,cy - top)) + 'px');
       return;
     }
@@ -786,8 +788,8 @@ class Callout {
     left = Math.max(across.left + inset,Math.min(across.right - inset - w,left));
     top = topInset === undefined ? Math.max(field.top + inset,Math.min(field.bottom - inset - h,top)) : field.top + topInset;
     this.node.toggleAttribute('data-below',below);
-    this.node.style.left = left - host.left + 'px';
-    this.node.style.top = top - host.top + 'px';
+    this.node.style.left = left - originX + 'px';
+    this.node.style.top = top - originY + 'px';
     // The tail points at the cause even when the panel is clamped to the screen.
     this.node.style.setProperty('--tail',Math.max(12,Math.min(w - 12,cx - left)) + 'px');
   }
@@ -1063,7 +1065,10 @@ class Display {
   }
   joinVisible() {
     // Phones show no Join capsule; the meeting is later today and Calendar still lists it (brief-v12 §2, D3).
-    if (this.name === 'hero' && this.small) return false;
+    // Up to 767 px the hero bar has no room for the whole title beside its tray items.
+    if (this.name === 'hero' && (this.small || phoneLayout.matches)) return false;
+    // Nor does the phone widget sheet beside another widget: the capsule would push the clock out.
+    if (this.name === 'widgets' && phoneLayout.matches && this.catalogActive !== 'calendar') return false;
     const {start,end,url} = this.events[0];
     const clock = Date.now();
     return this.placement()?.trayOn !== false && Boolean(url) && +start - clock <= 300_000 && clock < +end && +start !== this.hiddenMeeting;
@@ -2689,7 +2694,12 @@ document.addEventListener('pointerdown',closeThemePopoverOutside);
 document.addEventListener('click',closeThemePopoverOutside);
 document.addEventListener('keydown',event => { if (event.key === 'Escape' && !themePopover.hidden) { event.preventDefault(); closeThemePopover(themePopover.contains(document.activeElement)); } });
 const resetDialog = document.querySelector('#setup-reset-dialog');
-document.querySelector('#setup-reset').addEventListener('click',() => resetDialog.showModal());
+// Safari doesn't focus a clicked button. Focus it first, so closing the dialog returns there
+// instead of <main>, whose focus ring would then frame the whole page.
+document.querySelector('#setup-reset').addEventListener('click',event => {
+  event.currentTarget.focus({preventScroll:true});
+  resetDialog.showModal();
+});
 resetDialog.addEventListener('close',() => {
   if (resetDialog.returnValue !== 'reset') return;
   setupValue('icon',setupDefaults.icon); setupValue('width',setupDefaults.width); setupValue('delay',setupDefaults.delay);
@@ -3961,7 +3971,10 @@ function openTrayPlacement(){
   displays.placement.resize();displays.placement.renderBar();
   document.querySelector('#tray-sheet-title').focus({preventScroll:true});
 }
-document.querySelector('#tray-sheet-open').addEventListener('click',openTrayPlacement);
+document.querySelector('#tray-sheet-open').addEventListener('click',event=>{
+  event.currentTarget.focus({preventScroll:true}); // Safari: same as the Reset button.
+  openTrayPlacement();
+});
 document.querySelector('#tray-sheet-close').addEventListener('click',()=>traySheet.close());
 traySheet.addEventListener('click',event=>{ if(event.target===traySheet)traySheet.close(); });
 traySheet.addEventListener('close',()=>{

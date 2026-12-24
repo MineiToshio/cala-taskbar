@@ -72,6 +72,8 @@
   a { color: var(--accent); text-underline-offset: .24em; }
   a:hover { text-decoration-thickness: 2px; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  /* <main> takes focus from the skip link or from a click on its text; a ring around the whole page says nothing. */
+  #main:focus { outline: none; }
   [hidden] { display: none !important; }
   .wrap { width: min(var(--wrap), calc(100% - 2 * var(--gutter))); margin-inline: auto; }
   .icon { display: inline-block; flex: none; width: 1.15em; height: 1.15em; vertical-align: -.15em; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
@@ -884,13 +886,9 @@
   .task-editor-controls { justify-content:start; flex-wrap:wrap; }
   .task-editor-controls textarea { width:100%; }
   @media (max-width:767px) {
-    .replica .join-pill small { display:block; overflow:hidden; text-overflow:ellipsis; max-width:125px; }
+    .replica .join-pill small { display:block; }
     .switch-footer { white-space:normal; text-wrap:balance; }
   }
-  @media (max-width:767px) {
-    .replica .join-pill small { max-width:86px; }
-  }
-
   .site-header { height:65px; }
   .site-header .header-inner { height:64px; min-height:0; padding-block:0; display:flex; }
   .hero-stage { --h1-size:clamp(52px,min(5.4vw,9.5vh),96px); position:relative; }
@@ -1178,9 +1176,11 @@
     .display[data-scene=placement] { height:348px; }
   }
 
-  @media (max-width:520px) {
-    .replica.hero-display .native-bar .join-pill { margin-inline:3px; padding-inline:6px; gap:4px; }
-    .replica.hero-display .native-bar .join-pill small { max-width:54px; }
+  /* 320 px phones: a tighter capsule keeps the whole meeting title between Start and the clock. */
+  @media (max-width:359px) {
+    .replica .native-bar:has(.join-pill) { padding-left:2px; }
+    .replica .native-bar:has(.join-pill) .bar-spacer { min-width:0; }
+    .replica .native-bar .join-pill { margin-inline:0; padding-inline:6px; gap:4px; }
   }
 
   .tray-settings { background:#1e1e1e; }

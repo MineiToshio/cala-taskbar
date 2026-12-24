@@ -83,7 +83,9 @@ changed = {
     'en': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
            'copyLink': 'Copy link', 'copyError': 'Copy this link to open it on your Mac.'},
     'es': {'native.app.chrome': 'Lumen', 'native.app.slack': 'Parley',
-           'copyLink': 'Copiar enlace', 'copyError': 'Copia este enlace para abrirlo en tu Mac.'},
+           'copyLink': 'Copiar enlace', 'copyError': 'Copia este enlace para abrirlo en tu Mac.',
+           # The app's own label for the button that opens a widget's configuration.
+           'v11.settingsTitle': 'Configurar {name}'},
 }
 inventory = (design / 'INVENTORY-v8.md').read_text()
 claim_prefixes = ('v10.', 'v11.', 'v12.')

@@ -216,6 +216,7 @@ run(async () => {
       },
       'Escape in Widgets': () => checkModal('#widget-grid [data-widget=calendar]', '#widget-sheet'),
       'Escape in Reset': () => checkModal('#setup-reset', '#setup-reset-dialog'),
+      'Escape in Tray settings': () => checkModal('#tray-sheet-open', '#tray-sheet'),
       'click on a window under the outgoing card': async () => {
         await openStep(2, 'no-preference');
         await page.waitForFunction(() => document.querySelector('#tour-buttons').getAnimations().every(a => a.playState === 'finished'));

@@ -25,11 +25,16 @@ run(async()=>{const b=await launch(engine);try{
   assert.equal(await prompt(),false,'prompt hidden over the preview');
   await p.mouse.move(5,5);await p.waitForTimeout(500);
   assert.equal(await prompt(),true,'prompt back after the preview');
-  // Preview delay 600 → hidden at 500 ms, shown at 650.
+  // Preview delay 600 → hidden at 500 ms, shown at 650. The hover starts both samples on page timers:
+  // a round trip from the test can land after 600 ms and then says nothing about the delay.
   await slide('setup-delay',600);
-  await safari.hover();const at=Date.now();
-  await p.waitForTimeout(500-(Date.now()-at));assert.equal(await p.evaluate(()=>displays.themes.previewPanel.hidden),true,'preview before 600 ms');
-  await p.waitForTimeout(Math.max(0,650-(Date.now()-at)));assert.equal(await p.evaluate(()=>displays.themes.previewPanel.hidden),false,'preview at 650 ms');
+  await safari.evaluate(icon=>{window.previewHidden=[];icon.addEventListener('pointerover',()=>{
+    for(const ms of [500,650])setTimeout(()=>window.previewHidden.push(displays.themes.previewPanel.hidden),ms);
+  },{once:true});});
+  await safari.hover();
+  await p.waitForFunction(()=>window.previewHidden.length===2);
+  const [at500,at650]=await p.evaluate(()=>window.previewHidden);
+  assert.equal(at500,true,'preview before 600 ms');assert.equal(at650,false,'preview at 650 ms');
   await p.mouse.move(5,5);await p.waitForTimeout(500);
   // Transparency 40 % → background alpha .6, icons opaque.
   // The System theme paints a translucent material, so the bar's alpha is compared with its own value at 0 %.
