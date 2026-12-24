@@ -1063,7 +1063,8 @@ class Display {
   }
   joinVisible() {
     // Phones show no Join capsule; the meeting is later today and Calendar still lists it (brief-v12 §2, D3).
-    if (this.name === 'hero' && this.small) return false;
+    // Up to 767 px the hero bar has no room for the whole title beside its tray items.
+    if (this.name === 'hero' && (this.small || phoneLayout.matches)) return false;
     const {start,end,url} = this.events[0];
     const clock = Date.now();
     return this.placement()?.trayOn !== false && Boolean(url) && +start - clock <= 300_000 && clock < +end && +start !== this.hiddenMeeting;

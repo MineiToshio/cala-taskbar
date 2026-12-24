@@ -629,7 +629,7 @@
   "legal.privacyDescription": "Cómo Cala y su sitio web tratan tus datos.",
   "legal.termsDescription": "Términos de uso de Cala y de su sitio web.",
   "weatherQ": "¿Cómo activo el widget de Clima?",
-  "weatherA": "Ve a Configuración → Bandeja → Ocultos, haz clic derecho en Clima y elige Mover a la barra. Desde Cala 1.5.18, Clima usa por defecto la ubicación aproximada de tu Mac. En los ajustes de Clima puedes elegir una ciudad o cambiar entre Celsius y Fahrenheit.",
+  "weatherA": "Ve a Configuración → Bandeja → Ocultos, haz clic derecho en Clima y elige Mover a la barra. Desde Cala 1.5.18, Clima usa por defecto la ubicación aproximada de tu Mac. En la configuración de Clima puedes elegir una ciudad o cambiar entre Celsius y Fahrenheit.",
   "weatherDemoLink": "Probar el widget de Clima",
   "v9.widget.music.name": "Música",
   "v9.widget.music.benefit": "Escucha YouTube Music desde la barra de tareas. Busca canciones, explora tus Me gusta, listas y mixes, organiza la cola y reproduce, pausa, salta de canción, cambia el punto de reproducción o ajusta el volumen.",

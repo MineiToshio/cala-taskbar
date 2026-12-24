@@ -84,7 +84,20 @@ run(async()=>{const b=await launch(engine);try{
   });
   await start.click();
   const next=p.locator('#tour-buttons:not([data-playing]) #tour-next');
-  for(let step=1;step<4;step++)await next.click();
+  // Click Next where it is, once it has settled. locator.click() scrolls the page when it retries a moving button; the
+  // tour then repaints its hidden pointer on the moved stage, which the sampler reads as a jump.
+  const clickNext=async()=>{
+    const at=await p.waitForFunction(()=>{
+      const el=document.querySelector('#tour-buttons:not([data-playing]) #tour-next');
+      if(!el){window.nextBox='';return null;}
+      const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,box=[x,y,r.width,r.height].join();
+      const settled=window.nextBox===box;window.nextBox=box;
+      return settled&&el.contains(document.elementFromPoint(x,y))?{x,y}:null;
+    });
+    const {x,y}=await at.jsonValue();
+    await p.mouse.click(x,y);
+  };
+  for(let step=1;step<4;step++)await clickNext();
   await next.waitFor();
   const {frames,started,steps}=await p.evaluate(()=>({frames:window.__frames.splice(0),started:window.tourStartedAt,steps:window.activeTourSteps}));
   const firstPress=frames.find(f=>f.rows.some(r=>r.id==='hero'&&r.pressed)).now-started;
@@ -97,7 +110,7 @@ run(async()=>{const b=await launch(engine);try{
   const tour=analyse(frames,'hero','tour');
   report('recorrido',tour);
   assert.ok(tour.glideGap>=800-20,'tour: overlay before glide '+tour.glideGap);assert.ok(tour.holds.some(h=>h>=1000-20),'tour: target hold '+tour.holds);
-  await next.click();
+  await clickNext();
   // Each Show demo.
   for(const name of ['taskbar','switcher','zones']){
     await p.evaluate(n=>document.querySelector(`[data-demo=${n}]`).scrollIntoView({block:'center'}),name);await p.waitForTimeout(400);
