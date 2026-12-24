@@ -684,7 +684,11 @@ func testStream(on endpoint: DockerEndpoint, response: String, beforeRead: @esca
 
 func runTransportChecks() throws {
     let fm = FileManager.default
-    let root = fm.temporaryDirectory.appendingPathComponent("cala-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
+    // Endpoints pin canonical addresses, and the temporary directory sits behind the /var symlink.
+    guard let temporary = realpath(fm.temporaryDirectory.path, nil) else { throw DockerSocketError.posix(errno) }
+    defer { free(temporary) }
+    let root = URL(fileURLWithPath: String(cString: temporary), isDirectory: true)
+        .appendingPathComponent("cala-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
 
