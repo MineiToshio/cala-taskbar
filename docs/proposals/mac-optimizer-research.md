@@ -1,6 +1,6 @@
 # Entender y «optimizar» la Mac desde Cala: research y propuesta
 
-**Fecha:** 19 de diciembre de 2026 · **Mac de referencia:** macOS 27.2.1 (Golden Gate, build 26B131, Darwin 27.2.0), Apple silicon, 16 GB de RAM · **Cala:** 1.5.57, revisión declarada `ce7b7f4`.
+**Fecha:** 19 de diciembre de 2026 · **Mac de referencia:** macOS 27.2.1 (Golden Gate, build 26B131, Darwin 27.2.0), Apple silicon · **Cala:** 1.5.57, revisión declarada `ce7b7f4`.
 **Estado:** propuesta para decidir, versión 2. Corrige la versión 1 según una verificación adversarial independiente (41 hallazgos, §8 apéndice E). No cambia código. Las decisiones del owner están en §6.6.
 
 **Convenciones.**
@@ -19,7 +19,7 @@
 **Primer incremento: explicar qué arranca solo.** Cala ya mide procesos y no tiene ningún inventario de arranque ([`Lifecycle.swift:4`](../../Sources/Cala/Lifecycle.swift#L4)). Además, es lo primero que busca alguien que viene de Windows (Task Manager → Inicio, Services.msc). En esta Mac, la carga pesada observada fue de apps y desarrollo, no de agentes de inicio ([apéndice B](#apéndice-b-lecturas-de-esta-mac)). Por eso el valor está en **entender y vigilar**, no en una promesa de velocidad. La ventaja a validar es reunir en una ventana la configuración, la explicación y, cuando se pueda, el consumo observado.
 
 **MVP en dos fases.** Lo pone en marcha una fila nueva del panel System. No necesita root, FDA, Automatización, entitlements nuevos ni escribir fuera de `Application Support/Cala`.
-- **Inventario de configuraciones**, solo de las 3 carpetas de terceros. Separa las definiciones válidas, los **marcadores vacíos** (en esta Mac, 5 de Google) y los archivos ilegibles. Avisa de que la lista no cubre todo lo que macOS abre al iniciar sesión.
+- **Inventario de configuraciones**, solo de las 3 carpetas de terceros. Separa las definiciones válidas, los **marcadores vacíos** y los archivos ilegibles. Avisa de que la lista no cubre todo lo que macOS abre al iniciar sesión.
 - **Cuándo pide arrancar**, traducido según las reglas de `launchd.plist`: «Al cargarse», «Se reinicia si se cierra con error», «Intervalo solicitado: 1 h». Si hay ambigüedad, «No se puede saber».
 - **Quién firmó el ejecutable**, con la firma **validada**, separado de «App asociada (probable)» y de «En tu cuenta, autor desconocido». Si el programa es un intérprete (`/bin/bash`, `python`…) se avisa de que la firma de Apple no dice quién escribió el script.
 - **Estado del destino**: «Programa presente», «Destino no encontrado» (solo con la ausencia confirmada en una ruta local comprobable), «Sin acceso», «Volumen no disponible». Ningún estado autoriza a borrar.
@@ -109,17 +109,15 @@ Columna macOS: **Existe** (hay equivalente y tiene sentido mostrarlo o construir
 
 Detalle y origen de cada dato: [apéndice B](#apéndice-b-lecturas-de-esta-mac). Los agentes personales del owner no se nombran.
 
-- **`launchctl list`:** 553 filas de trabajos cargados más la cabecera. Unas 15 filas no contienen `com.apple`. **No se verificó el firmante de cada trabajo**, y el prefijo no basta: una de esas filas es `com.openssh.ssh-agent`, que viene con macOS. Esta lista muestra trabajos **cargados**, no lo que arrancó ni lo que consume.
-- **Plists en las 3 carpetas de terceros: 21 archivos**, pero solo **16 definen un trabajo**:
-  - **Google: 7 archivos.** 2 son definiciones de GoogleUpdater con un intervalo de 3600 s y sin `RunAtLoad`. Los otros **5** (`keystone.agent` y `keystone.xpcservice` en ambas carpetas de agentes, y `keystone.daemon`) son **diccionarios vacíos** de 181 bytes, sin `Label` ni programa. El código del actualizador de Chromium los crea para impedir que se reinstale el actualizador antiguo ([Chromium, keystone.mm](https://chromium.googlesource.com/chromium/src/%2B/4a8573cb240df29b0e4d9820303538fb28e31d84/chrome/updater/mac/setup/keystone.mm#142)). Son **marcadores**, no arranques.
-  - **Logitech: 5**, dos de ellos con `KeepAlive` condicional (se reinician si se cierran con error).
-  - **Docker: 2** daemons.
-  - **Brother: 2** agentes.
-  - **ChatGPT Atlas: 1** actualizador.
-  - **Cala: 1**, el helper opcional `local.cala.login-focus` ([`LoginFocusHelper.swift:23`](../../Sources/Cala/LoginFocusHelper.swift#L23)).
-  - **3 agentes creados por el owner.** Uno usa `/bin/bash` como programa: el ejecutable está firmado por Apple, pero el script no.
+- **`launchctl list`:** varios cientos de trabajos cargados, casi todos con el prefijo `com.apple`. **No se verificó el firmante de cada trabajo**, y el prefijo no basta: entre los demás está `com.openssh.ssh-agent`, que viene con macOS. Esta lista muestra trabajos **cargados**, no lo que arrancó ni lo que consume.
+- **Plists en las 3 carpetas de terceros:** no todos los archivos definen un trabajo.
+  - **Actualizadores de apps:** algunas definiciones piden un intervalo de 3600 s y no tienen `RunAtLoad`.
+  - **Marcadores:** otros archivos son **diccionarios vacíos**, sin `Label` ni programa. El código del actualizador de Chromium crea archivos así para impedir que se reinstale el actualizador antiguo ([Chromium, keystone.mm](https://chromium.googlesource.com/chromium/src/%2B/4a8573cb240df29b0e4d9820303538fb28e31d84/chrome/updater/mac/setup/keystone.mm#142)). Son **marcadores**, no arranques.
+  - **Software de periféricos y de desarrollo:** agentes y daemons, algunos con `KeepAlive` condicional (se reinician si se cierran con error).
+  - **Cala:** el helper opcional `local.cala.login-focus` ([`LoginFocusHelper.swift:23`](../../Sources/Cala/LoginFocusHelper.swift#L23)).
+  - **Agentes creados a mano:** si uno usa `/bin/bash` como programa, el ejecutable está firmado por Apple, pero el script no.
   - Lección para el diseño: **contar archivos engaña**. Hay que distinguir archivos, definiciones válidas y procesos.
-- **Memoria:** 16 GB de RAM. En la lectura prioritaria, swap de **4644 MB usados de 6144 MB**, cifrado. Otras horas dieron cifras distintas (el swap crece y encoge). `memory_pressure` informó un 31 % de memoria libre, que no equivale al color de presión. En una ventana de carga atípica (2,35 días con muchos agentes en paralelo) se estimó que el swap supuso ≈30 % de las escrituras al SSD: ≈205,8 GB de 676 GB ([Oakley, método](https://eclecticlight.co/2022/12/02/tracking-swap-space-is-it-wearing-out-your-ssd/)). La carga observada procedía de apps y desarrollo, no de agentes de inicio.
+- **Memoria:** swap de varios GB en uso, cifrado. Otras horas dieron cifras distintas (el swap crece y encoge). El porcentaje de memoria libre que informa `memory_pressure` no equivale al color de presión. En una ventana de carga atípica (varios días con muchos agentes en paralelo) se estimó que el swap supuso ≈30 % de las escrituras al SSD ([Oakley, método](https://eclecticlight.co/2022/12/02/tracking-swap-space-is-it-wearing-out-your-ssd/)). La carga observada procedía de apps y desarrollo, no de agentes de inicio.
 - **Spotlight:** `mdutil -s /` → «Indexing enabled.».
 - **Energía:** `hibernatemode 3`. Bajo consumo se vio activado en una lectura y desactivado en otra: es un ajuste que cambia.
 - **Instantáneas locales de Time Machine:** ninguna en esa consulta, lo que no excluye otras instantáneas APFS.
@@ -292,13 +290,13 @@ Por qué:
 
 | # | Pieza | Qué ve el usuario | Acción | Reversión | Permisos | Inspiración | Archivo de Cala |
 |---|---|---|---|---|---|---|---|
-| M1 | **Inventario de las 3 carpetas** | Lista agrupada por **ejecutable firmado por…** y, aparte, la **app asociada (probable)**. Tres secciones: «Configuraciones» (definiciones válidas), «Marcadores sin configuración» (p. ej. los 5 de Google: sin coste, sin horario y sin sugerencia de borrado) y «No se pudo leer». Cabecera fija: *«Esta lista muestra configuraciones encontradas en tres carpetas. Pueden estar desactivadas o no haber arrancado. Para ver todo lo que se abre al iniciar sesión, consulta Ajustes.»* Fecha del escaneo | Ninguna | Nada que deshacer | Ninguno nuevo | Autoruns (pestañas), KnockKnock (categorías) | **Nuevos** `StartupItemsCore.swift` (reglas puras de Foundation: clasificar y resolver el ejecutable) y `StartupItemsService.swift` (escaneo). Sigue la separación `SystemRules`/`SystemPane`/`SystemAdvice` ([docs/architecture.md, System panel](../architecture.md)). Check `scripts/check-startup.sh`, como [`scripts/check-rules.sh`](../../scripts/check-rules.sh) |
+| M1 | **Inventario de las 3 carpetas** | Lista agrupada por **ejecutable firmado por…** y, aparte, la **app asociada (probable)**. Tres secciones: «Configuraciones» (definiciones válidas), «Marcadores sin configuración» (p. ej. los de un actualizador: sin coste, sin horario y sin sugerencia de borrado) y «No se pudo leer». Cabecera fija: *«Esta lista muestra configuraciones encontradas en tres carpetas. Pueden estar desactivadas o no haber arrancado. Para ver todo lo que se abre al iniciar sesión, consulta Ajustes.»* Fecha del escaneo | Ninguna | Nada que deshacer | Ninguno nuevo | Autoruns (pestañas), KnockKnock (categorías) | **Nuevos** `StartupItemsCore.swift` (reglas puras de Foundation: clasificar y resolver el ejecutable) y `StartupItemsService.swift` (escaneo). Sigue la separación `SystemRules`/`SystemPane`/`SystemAdvice` ([docs/architecture.md, System panel](../architecture.md)). Check `scripts/check-startup.sh`, como [`scripts/check-rules.sh`](../../scripts/check-rules.sh) |
 | M2 | **Cuándo pide arrancar** | Según las claves: «Al cargarse (normalmente al iniciar sesión)», «Siempre activo», «Se reinicia si se cierra con error», «Intervalo solicitado: 1 h (se salta si el Mac duerme)», «A las 3:00 (si dormía, una vez al despertar)», «Cuando otra app lo pide». Con claves raras: «No se puede saber cuándo arranca» | — | — | — | Lingon | `StartupItemsCore.swift`, según `launchd.plist(5)`; textos con `tx(en, es)` ([`CalendarText.swift:17`](../../Sources/Cala/CalendarText.swift#L17)) |
-| M3 | **Firma validada y procedencia** | «Ejecutable firmado por Google LLC (firma válida)», «Firma no válida», «Firma ad hoc», «Sin firma». Si el programa es un intérprete (`/bin/bash`, `/usr/bin/python3`, `node`…): «Ejecuta un script; la firma de Apple del intérprete no dice quién lo escribió». En `~/Library/LaunchAgents` sin firma de desarrollador: «En tu cuenta, autor desconocido». **Ningún filtro oculta nada en fase 1**: las 3 carpetas no contienen trabajos del sistema | — | — | — | Autoruns (Publisher), con la cautela de TN3127 | `StartupItemsService.swift`: `SecStaticCodeCreateWithPath` + `SecStaticCodeCheckValidity` + `SecCodeCopySigningInformation` |
+| M3 | **Firma validada y procedencia** | «Ejecutable firmado por Ejemplo Software Inc. (firma válida)», «Firma no válida», «Firma ad hoc», «Sin firma». Si el programa es un intérprete (`/bin/bash`, `/usr/bin/python3`, `node`…): «Ejecuta un script; la firma de Apple del intérprete no dice quién lo escribió». En `~/Library/LaunchAgents` sin firma de desarrollador: «En tu cuenta, autor desconocido». **Ningún filtro oculta nada en fase 1**: las 3 carpetas no contienen trabajos del sistema | — | — | — | Autoruns (Publisher), con la cautela de TN3127 | `StartupItemsService.swift`: `SecStaticCodeCreateWithPath` + `SecStaticCodeCheckValidity` + `SecCodeCopySigningInformation` |
 | M4 | **Estado del destino** | «Programa presente» · «Destino no encontrado» (solo con `ENOENT` en una ruta local de un volumen montado y padre accesible) · «Sin acceso» · «Volumen no disponible» · «No se pudo determinar el programa». No se busca en la Papelera ni en ubicaciones protegidas | Mostrar en Finder (el plist) | — | — | Oakley (agentes que vuelven tras desinstalar), con la cautela de Pearcleaner #203 | `StartupItemsCore.swift` |
 | M5 | **Llevarte al sitio correcto** | «Mostrar en Finder» (`NSWorkspace`, sin Automatización) · «Abrir Ajustes» (Ítems de inicio y extensiones) · «¿Qué es esto?». **No hay «Abrir app»** en el MVP: abrir una app ejecuta código. Cala nunca ejecuta el programa ni los argumentos del plist | Solo navegación | — | Ninguno | Optimizer Duck (ficha), Apple (Ajustes como lugar de control) | `LoginItem.openSystemSettings()` ([`Lifecycle.swift:101`](../../Sources/Cala/Lifecycle.swift#L101)); `activateFileViewerSelecting` ([`BarModule.swift:884`](../../Sources/Cala/BarModule.swift#L884)) |
 | M6 | **Guía para quien viene de Windows** | Tabla de §2.1 y tarjetas «En Mac esto no hace falta». Textos de ayuda en Detalles de Memoria | Enlaces a Monitor de Actividad, Consola y Ajustes | — | — | Red team, principio 13 | Pestaña de la ventana; textos en `SystemDetails` ([`SystemDetails.swift:65`](../../Sources/Cala/SystemDetails.swift#L65)) |
-| M7 | **Fila en System** | «Al iniciar y en segundo plano · 16 configuraciones · revisado el 19 dic.». Antes del primer escaneo: «Sin revisar». **No anuncia novedades** en fase 1 | Abrir la ventana («Revisar…») | — | — | Fila Mantenimiento | Slot y reserva en `SystemPanelLayout` ([`SystemRules.swift:130`](../../Sources/Cala/SystemRules.swift#L130)), vista junto a `maintenanceSlot` ([`SystemMonitor.swift:1087`](../../Sources/Cala/SystemMonitor.swift#L1087)) |
+| M7 | **Fila en System** | «Al iniciar y en segundo plano · 12 configuraciones · revisado hoy». Antes del primer escaneo: «Sin revisar». **No anuncia novedades** en fase 1 | Abrir la ventana («Revisar…») | — | — | Fila Mantenimiento | Slot y reserva en `SystemPanelLayout` ([`SystemRules.swift:130`](../../Sources/Cala/SystemRules.swift#L130)), vista junto a `maintenanceSlot` ([`SystemMonitor.swift:1087`](../../Sources/Cala/SystemMonitor.swift#L1087)) |
 
 **Cumple:** sin root, FDA, Automatización, entitlements nuevos ni helper; **solo APIs públicas**; no escribe en el sistema. Guardar «último escaneo» (recuentos y fecha) es lo único que escribe, en `Application Support/Cala`.
 
@@ -315,7 +313,7 @@ Por qué:
 | D1 | **Auxiliares empaquetados en apps** | Sección «Incluidos en apps»: plists dentro de `/Applications/*.app/Contents/Library/*`, marcados «Puede no estar registrado» | Nada que deshacer | Ninguno | KnockKnock | Coste de escaneo: en segundo plano y con caché, como la caché de 600 s de Cleanup ([`CleanupSource.swift:264`](../../Sources/Cala/CleanupSource.swift#L264)) |
 | D2 | **Cambios desde la revisión anterior** | «Nuevo» y «Ya no está», comparando **solo escaneos completos**. Opcionalmente, FSEvents sobre las 3 carpetas mientras Cala funciona. «Visto» se guarda aparte del historial | Marcar de nuevo como no visto | Ninguno. Guarda solo etiqueta, dominio, hash del plist y fecha, **sin argumentos**, modo 0600 y borrable | Autoruns (comparar exportaciones), BlockBlock (sin tiempo real) | Patrón de [`CleanupHistory.swift:3`](../../Sources/Cala/CleanupHistory.swift#L3). No sustituye al aviso de BTM ni bloquea nada |
 | D3 | **Pausar o reactivar agentes de la cuenta** | Solo agentes de `~/Library/LaunchAgents`, en `gui/<uid>`. Confirmación con qué es, qué dejará de funcionar y el consumo observado (sin prometer ahorro) | Registro por paso: dominio, propietario, identidad del plist, estado previo de carga y habilitación, y resultado de `bootout`/`disable`. Antes de deshacer se comprueba el estado; ante un fallo parcial, un cambio externo o incertidumbre, **se detiene y explica** | Ninguno | Optimizer Duck («Changed externally»), TinkerTool | **Owner (pregunta 2).** Probar antes la interacción con BTM **[no verificado]** |
-| D4 | **Marcadores y huérfanos a la Papelera** | Solo en `~/Library/LaunchAgents` y solo con «Destino no encontrado» | Recuperable **solo mientras siga en la Papelera**. Nunca en `/Library` | Ninguno | Pearcleaner (`FileManagerUndo`), AppCleaner | Owner (pregunta 2). Los marcadores de Google **no** se ofrecen: existen a propósito |
+| D4 | **Marcadores y huérfanos a la Papelera** | Solo en `~/Library/LaunchAgents` y solo con «Destino no encontrado» | Recuperable **solo mientras siga en la Papelera**. Nunca en `/Library` | Ninguno | Pearcleaner (`FileManagerUndo`), AppCleaner | Owner (pregunta 2). Los marcadores vacíos de actualizadores **no** se ofrecen: existen a propósito |
 | D5 | **Qué impide el reposo** | En Energía: «Zoom mantiene la pantalla encendida» frente a «impide el reposo» | Nada que deshacer | Ninguno | Monitor de Actividad («Impide el reposo») | `IOPMCopyAssertionsByProcess` (pública). Cobertura por validar; «Sin datos» si falla |
 | D6 | **Salud de batería** | Ciclos y capacidad máxima frente a la de diseño; enlace a Batería para el límite de carga | Nada que deshacer | Ninguno | Stats | Claves no documentadas (pregunta 6). Detectar el límite configurado **[no verificado]** |
 | D7 | **Swap y escrituras** | En Detalles de Memoria: bytes de swap y tasa en la misma ventana que la presión sostenida. **Sin alerta automática de desgaste ni umbral único** | Nada que deshacer | Ninguno | Oakley | Claves de IORegistry frágiles |
@@ -498,7 +496,6 @@ En Mac esto no hace falta
 8. **Nombre y tono.** **Recomiendo evitar «Optimizar» y «Limpiar»**: usar «Al iniciar y en segundo plano» y «Qué arranca en tu Mac».
 9. **Agentes propios del owner.** Aparecerán como «En tu cuenta, autor desconocido» o «Ejecuta un script». **Recomiendo un tono neutro y no sugerir quitarlos.**
 10. **¿Avisos de novedades (D2)?** **Recomiendo solo la etiqueta en la ventana**, sin notificación: macOS ya avisa con «Ítem en segundo plano añadido».
-11. **Privacidad del propio documento.** §2.4 y el apéndice B describen apps y periféricos de esta Mac. **Recomiendo**, antes de publicarlo fuera del equipo (el repo de Cala publica releases en GitHub), sustituir los nombres por recuentos agregados.
 
 **Riesgos técnicos:**
 - **Cobertura parcial.** No hay una API pública para el inventario BTM. La ventana lo dice y enlaza Ajustes.
@@ -526,10 +523,10 @@ En Mac esto no hace falta
 - **Archivos nuevos:** `StartupItemsCore.swift`, `StartupItemsService.swift`, `StartupItemsViews.swift` y `scripts/check-startup.sh`.
 - **Archivos tocados:** `SystemRules.swift` (reserva en `SystemPanelLayout`), `SystemMonitor.swift` (slot de la fila), `SystemDetails.swift` (textos de ayuda), y `docs/features.md` y `docs/architecture.md` (también para corregir el «520 pt»).
 - **Criterio de hecho, en esta Mac:**
-  - 21 archivos clasificados en 16 configuraciones y 5 marcadores de Google, sin coste ni sugerencias para los marcadores.
-  - Los 2 GoogleUpdater con «Intervalo solicitado: 1 h».
-  - Los agentes de Logitech con `KeepAlive` condicional como «Se reinicia si se cierra con error».
-  - El agente propio con `/bin/bash` marcado como script.
+  - Todos los archivos clasificados en configuraciones o marcadores, sin coste ni sugerencias para los marcadores.
+  - Los actualizadores periódicos con «Intervalo solicitado: 1 h».
+  - Los agentes con `KeepAlive` condicional como «Se reinicia si se cierra con error».
+  - Un agente con `/bin/bash` marcado como script.
   - Ningún elemento oculto.
   - Ningún diálogo de permisos en 27.2.1.
   - La fila cabe en el panel en pantalla corta y a la altura máxima.
@@ -543,7 +540,7 @@ En Mac esto no hace falta
 
 - **Fecha:** 19-12-2026. Síntesis de seis informes (Optimizer Duck, herramientas Windows, herramientas Mac con lectura de código, guía de macOS y factibilidad, red team, inventario de Cala), de las correcciones del orquestador y de una verificación adversarial independiente con 41 hallazgos, 20 comprobaciones locales y 66 comprobaciones web.
 - **Lecturas propias del repo** (`ce7b7f4`, solo lectura): `Lifecycle.swift`, `Flyout.swift`, `SystemMonitor.swift`, `SystemRules.swift`, `SystemDetails.swift`, `RestartAdvisor.swift`, `Cleanup.swift`, `CleanupSource.swift`, `BarModule.swift`, `docs/architecture.md`, `docs/cleanup-deletion-review.md` y `git log` (commit `5584501`, «Release 1.5.50»).
-- **Lecturas de esta Mac** (solo lectura): `plutil -p` y `plutil -lint` de los 21 plists, `launchctl list`, `pmset -g`, `mdutil -s /`, `sysctl vm.swapusage`, `usr/include/libproc.h` y `IOKit/pwr_mgt/IOPMLib.h` del SDK.
+- **Lecturas de esta Mac** (solo lectura): `plutil -p` y `plutil -lint` de los plists, `launchctl list`, `pmset -g`, `mdutil -s /`, `sysctl vm.swapusage`, `usr/include/libproc.h` y `IOKit/pwr_mgt/IOPMLib.h` del SDK.
 - **Web:** dos consultas propias (la página de `SecStaticCodeCreateWithPath` y los hilos de DTS sobre `SMAppService` con firma ad hoc). Los datos nuevos de la versión 2 (CleanMyMac 5.7.7, OnyX 5.1.4, 27.3, precio del programa de desarrolladores, Chromium keystone.mm, IOPMLib) proceden de la verificación adversarial, con su enlace.
 - **No se instaló ni ejecutó** ninguna herramienta de terceros.
 
@@ -552,12 +549,12 @@ En Mac esto no hace falta
 | Dato | Valor usado | Origen | Nota |
 |---|---|---|---|
 | macOS | 27.2.1, build 26B131, Darwin 27.2.0 | `sw_vers` y `uname -r` (insumo out-internals) | — |
-| `launchctl list` | 553 filas más la cabecera; unas 15 filas sin `com.apple` | Lectura prioritaria del orquestador | Firmante no verificado. Una relectura posterior dio otra cifra (varía con los procesos abiertos). `com.openssh.ssh-agent` viene con macOS |
-| Contadores de `launchctl print` | `gui`: 465 servicios, 121 activos; `system`: 457 y 131 | Insumo out-internals | Son otra vista: no se suman a las filas anteriores |
-| Plists en las 3 carpetas | 21 archivos: 16 definiciones y 5 marcadores vacíos (181 B) de Google | `ls`, `plutil -p` y `plutil -lint` propios; insumo out-redteam | Google: 2 GoogleUpdater (`StartInterval` 3600, sin `RunAtLoad`) más 5 marcadores. Logitech 5 (2 con `KeepAlive` condicional). Docker 2, Brother 2, ChatGPT Atlas 1, Cala 1, owner 3 (1 con `/bin/bash`) |
-| Swap y RAM | 4644 MB usados de 6144 MB, cifrado; 16 GB | Lectura prioritaria del orquestador | Otras lecturas (insumo red team; relectura propia) dieron otras cifras: variación, no contradicción |
-| `memory_pressure` | 31 % de memoria libre | Insumo out-internals | No equivale al color de presión |
-| Swap frente a escrituras | ≈205,8 GB de ≈676 GB en 2,35 días (≈30 %) | Insumo out-redteam | Carga atípica; contadores lógicos |
+| `launchctl list` | Varios cientos de filas, casi todas `com.apple` | Lectura prioritaria del orquestador | Firmante no verificado. Una relectura posterior dio otra cifra (varía con los procesos abiertos). `com.openssh.ssh-agent` viene con macOS |
+| Contadores de `launchctl print` | Varios cientos de servicios en `gui` y en `system`, solo una parte activos | Insumo out-internals | Son otra vista: no se suman a las filas anteriores |
+| Plists en las 3 carpetas | Definiciones válidas y marcadores vacíos | `ls`, `plutil -p` y `plutil -lint` propios; insumo out-redteam | Actualizadores con `StartInterval` 3600 sin `RunAtLoad`, agentes con `KeepAlive` condicional, daemons, el helper de Cala y agentes creados a mano (con `/bin/bash`) |
+| Swap y RAM | Varios GB de swap en uso, cifrado | Lectura prioritaria del orquestador | Otras lecturas (insumo red team; relectura propia) dieron otras cifras: variación, no contradicción |
+| `memory_pressure` | Porcentaje de memoria libre | Insumo out-internals | No equivale al color de presión |
+| Swap frente a escrituras | ≈30 % de las escrituras, en varios días | Insumo out-redteam | Carga atípica; contadores lógicos |
 | Spotlight | «Indexing enabled.» | Orquestador y relectura propia | El «disabled» de out-internals era un artefacto del sandbox |
 | Bajo consumo y `hibernatemode` | Bajo consumo cambiante (1 y 0); `hibernatemode` 3 | Insumo red team y relectura propia | — |
 | Instantáneas | `tmutil listlocalsnapshots /` sin entradas | Insumo out-internals | No excluye otras instantáneas APFS |
@@ -609,4 +606,4 @@ En Mac esto no hace falta
 
 - **Aplicados:** H01–H19 y H21–H41, en todo o en lo esencial.
 - **H20 rechazado en parte:** `docs/cleanup-deletion-review.md` y `scripts/check-rules.sh` **existen** en el repo real (el verificador trabajó sobre una copia parcial), y `git log` contiene `5584501 Release 1.5.50`. Se mantiene la atribución al owner con esas fuentes. `install.sh` y `scripts/notarize.sh` se citan a través de `docs/architecture.md`.
-- **H41 aplicado en parte:** los ejemplos de la UI pasan a ser ficticios y D2 deja de guardar argumentos. §2.4 conserva vendedores y recuentos porque el encargo pide ejemplos reales de esta Mac; los agentes personales siguen sin nombrarse. Publicarlo fuera del equipo queda como decisión del owner (pregunta 11).
+- **H41 aplicado:** los ejemplos de la UI pasan a ser ficticios, D2 deja de guardar argumentos y §2.4 y el apéndice B describen la Mac de referencia en términos genéricos.

@@ -20,7 +20,7 @@ struct CalendarPermissionView: View {
                     : tx("Allow calendar access", "Permitir acceso al calendario")
                 permissionButton(title, action: allow)
             } else if agenda.permission != .requesting && agenda.permission != .granted {
-                permissionButton(tx("Open Privacy Settings", "Abrir ajustes de privacidad"), action: CalendarNavigation.privacy)
+                permissionButton(tx("Open Privacy Settings", "Abrir Ajustes del Sistema"), action: CalendarNavigation.privacy)
             }
         }
     }

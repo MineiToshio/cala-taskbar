@@ -25,7 +25,8 @@ try MainActor.assumeIsolated {
 SWIFT
 sed 's#FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)\[0\]#URL(fileURLWithPath: ProcessInfo.processInfo.environment["CALA_WEATHER_CHECK_SUPPORT"]!, isDirectory: true)#' \
     Sources/Cala/AppPaths.swift > "$work/AppPaths.swift"
-files=(${(f)"$(rg --files Sources/Cala -g '*.swift' | rg -v '^Sources/Cala/(main|AppPaths)\.swift$')"})
+files=(${(f)"$(find Sources/Cala -type f -name '*.swift' ! -name '.*' \
+    ! -path Sources/Cala/main.swift ! -path Sources/Cala/AppPaths.swift | LC_ALL=C sort)"})
 sdk=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
 flags=()
 if [[ "${CALA_WEATHER_CHECK_NESTED_SANDBOX:-1}" == 0 ]]; then

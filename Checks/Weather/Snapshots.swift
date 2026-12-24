@@ -152,7 +152,7 @@ enum WeatherSnapshots {
                 var backing: NSColor?
                 for y in yRange {
                     for x in xRange {
-                        guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        guard let pixel = sRGBPixel(bitmap, x: x, y: y) else { continue }
                         if near(pixel, red: 255, green: 179, blue: 64) { sun = pixel }
                         if near(pixel, red: 37, green: 39, blue: 45) { backing = pixel }
                         if sun != nil && backing != nil { break }
@@ -165,6 +165,13 @@ enum WeatherSnapshots {
             }
         }
         print("PASS Weather tray contrasts at both ends of Atardecer and Chicle")
+    }
+
+    // colorAt labels the raw components Generic RGB, but they belong to the bitmap's (the display's) color space.
+    private static func sRGBPixel(_ bitmap: NSBitmapImageRep, x: Int, y: Int) -> NSColor? {
+        guard let raw = bitmap.colorAt(x: x, y: y), bitmap.colorSpace.numberOfColorComponents == 3 else { return nil }
+        let components = [raw.redComponent, raw.greenComponent, raw.blueComponent, raw.alphaComponent]
+        return NSColor(colorSpace: bitmap.colorSpace, components: components, count: components.count).usingColorSpace(.sRGB)
     }
 
     private static func near(_ color: NSColor, red: CGFloat, green: CGFloat, blue: CGFloat) -> Bool {

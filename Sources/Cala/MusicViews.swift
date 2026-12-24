@@ -202,7 +202,7 @@ struct MusicPane: View {
             Text(message(issue)).font(.system(size: 11.5)).flyoutSecondary()
                 .fixedSize(horizontal: false, vertical: true)
             if issue.failure == .automationDenied {
-                Button(tx("Open Automation settings…", "Abrir ajustes de Automatización…")) {
+                Button(tx("Open Automation settings…", "Abrir Ajustes del Sistema…")) {
                     NSWorkspace.shared.open(PermissionKind.automation.settingsURL)
                 }
                 .buttonStyle(.plainPointer).font(.system(size: 11.5, weight: .medium))
