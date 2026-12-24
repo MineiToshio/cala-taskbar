@@ -30,6 +30,20 @@ run(async () => {
     const replica = page.locator('[data-scene=hero]');
     const awaitGuideDrag = () => page.waitForFunction(() => displays.hero.drag?.guided && !displays.hero.zoneOverlay.hidden);
     const focused = () => page.evaluate(() => document.activeElement.id);
+    // Click Next where it is, once it has settled. locator.click() scrolls the page when it retries a moving button,
+    // which no pointer click does.
+    const clickNext = async () => {
+      await page.evaluate(() => { window.nextBox = ''; });
+      const at = await page.waitForFunction(() => {
+        const el = document.querySelector('#tour-buttons:not([data-playing]) #tour-next');
+        if (!el) { window.nextBox = ''; return null; }
+        const r = el.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2, box = [x, y, r.width, r.height].join();
+        const settled = window.nextBox === box; window.nextBox = box;
+        return settled && el.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
+      });
+      const {x, y} = await at.jsonValue();
+      await page.mouse.click(x, y);
+    };
     const checkStep = async n => {
       await coach.waitFor();
       assert.equal(await button('count').textContent(), count(n));
@@ -135,7 +149,7 @@ run(async () => {
     assert.equal(await button('announcement').textContent(),announcement(4));
     await page.locator('#language').selectOption(lang);
     assert.deepEqual(await page.evaluate(() => window.replicaMessages), []);
-    await button('next').click();
+    await clickNext();
     await checkExit();
 
     // A real click hands control over while a guided drag is still in progress.
@@ -144,9 +158,9 @@ run(async () => {
     const geometry=await actionCell.boundingBox();
     await button('start').click();
     await checkStep(1);
-    await button('next').click();
+    await clickNext();
     await checkStep(2);
-    await button('next').click();
+    await clickNext();
     await awaitGuideDrag();
     const safari=replica.locator('.bar-app[data-app=browser]');
     assert.ok(await safari.evaluate(el=>{
@@ -195,7 +209,7 @@ run(async () => {
     for (let step = 1; step <= 4; step++) {
       await checkStep(step);
       assert.ok(await pointer.isHidden());
-      if (step < 4) await button('next').click();
+      if (step < 4) await clickNext();
     }
     const backMotion = await button('back').evaluate(el=>{
       el.click();
@@ -204,7 +218,7 @@ run(async () => {
     assert.equal(backMotion,0);
     await checkStep(3);
     assert.ok(await actionCell.evaluate(el=>el.scrollHeight<=el.clientHeight));
-    await button('next').click();
+    await clickNext();
     await checkStep(4);
     const panelControl=replica.locator('.flyout[data-panel=system] button').first();
     await panelControl.focus();

@@ -1666,6 +1666,9 @@
     .features-wrap .cala-callout[data-compact] .callout-text strong { white-space:normal; }
     .feature-zones .cala-callout[data-kind=prompt] .callout-tail { display:none; }
 
+    /* Tray settings: a note names its row, so it wraps to a second line instead of being cut. */
+    #tray-settings .cala-callout[data-compact] .callout-text strong { white-space:normal; }
+
     .setup-grid { grid-template-rows:auto minmax(0,1fr); align-items:stretch; gap:14px; height:clamp(350px,calc(100svh - 32px),720px); reading-flow:grid-rows; }
     .setup-stage { grid-row:1; }
     .setup-stage .display { height:clamp(205px,35svh,275px); }

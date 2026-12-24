@@ -329,7 +329,7 @@ run(async()=>{const b=await launch(engine);try{
   assert.deepEqual(phoneErrors,[]);
   // Tray settings callouts stay whole, beside their row and clear of its button, wherever the list is scrolled.
   const misplaced=[];
-  for(const [width,height] of [[390,844],[1440,900]]){
+  for(const [width,height] of [[320,568],[390,844],[1440,900]]){
     const tray=await b.newPage({locale:'en-US',viewport:{width,height},reducedMotion:'reduce'});const trayErrors=watch(tray);
     await gotoHome(tray,url);
     await tray.locator('#tray-sheet-open').click();
@@ -350,13 +350,15 @@ run(async()=>{const b=await launch(engine);try{
         const gap=box.bottom<=from.top?from.top-box.bottom:box.top-from.bottom;
         return {
           whole:box.top>=Math.max(0,clip.top)&&box.bottom<=Math.min(innerHeight,clip.bottom)&&box.left>=Math.max(0,clip.left)&&
-            box.right<=Math.min(innerWidth,clip.right)&&title.scrollWidth<=title.clientWidth&&onTop(node,box),
+            box.right<=Math.min(innerWidth,clip.right)&&onTop(node,box),
+          // No ellipsis and no cut-off second line.
+          uncut:title.scrollWidth<=title.clientWidth&&title.scrollHeight<=title.clientHeight+1,
           beside:gap>=0&&gap<=12&&point>=from.left&&point<=from.right,
           clear:onTop(button,from),
           at:[Math.round(box.top),Math.round(from.top)],
         };
       });
-      if(!state.whole||!state.beside||!state.clear)misplaced.push({width,id,position,scrolled,...state});
+      if(!state.whole||!state.uncut||!state.beside||!state.clear)misplaced.push({width,id,position,scrolled,...state});
     };
     // The list at its top, middle and end, with every button in view there…
     for(const [position,share] of [['top',0],['middle',.5],['end',1]]){
