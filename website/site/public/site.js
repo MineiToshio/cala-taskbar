@@ -3830,18 +3830,19 @@ function tileFace(id){
   if(id==='calendar')return `<span class="face-clock"><time data-tile-clock>${esc(time(new Date(Date.now())))}</time></span>`;
   return displays.widgets.faceBody(id);
 }
-function tileSummary(id){
-  if(id==='calendar')return `<small class="tile-summary">${esc(t('v12.content.meeting'))} · ${a('nowBar')} <span class="tile-join">${a('join')}</span></small>`;
-  if(id==='projects')return `<small class="tile-summary">${esc(fill(t('v12.needsReview'),{count:2}))}</small>`;
-  return '';
+// Every grid tile has the same three lines: symbol, reading and name. In the bar the clock and the keyboard are text alone, so here
+// their text becomes the reading under their symbol.
+function gridFace(id){
+  const reading={calendar:()=>`<time data-tile-clock>${esc(time(new Date(Date.now())))}</time>`,keyboard:()=>esc(displays.widgets.sample.keyboard)}[id];
+  return reading?`<span class="face-stack">${icon(widgetById[id][1])}<span class="face-reading">${reading()}</span></span>`:tileFace(id);
 }
 function createWidgetList(){
   const focusId=document.activeElement?.dataset?.widget;
   widgetGrid.innerHTML=widgetOrder.map(id=>{
     const tag=tags[id]?tags[id]():'';
-    return `<button type="button" class="widget-tile" data-widget="${id}" data-group="${groupOf(id)[0]}" ${['calendar','projects'].includes(id)?'data-featured':''}
-      ${tag?`aria-description="${esc(tag)}" title="${esc(tag)}"`:''}><span class="tile-face" aria-hidden="true">${tileFace(id)}</span>
-      <span class="tile-name">${widgetName(id)}${tag?` <em class="tile-tag" aria-hidden="true">ⓘ</em>`:''}</span>${tileSummary(id)}</button>`;}).join('');
+    return `<button type="button" class="widget-tile" data-widget="${id}" data-group="${groupOf(id)[0]}"
+      ${tag?`aria-description="${esc(tag)}" title="${esc(tag)}"`:''}><span class="tile-face" aria-hidden="true">${gridFace(id)}</span>
+      <span class="tile-name">${widgetName(id)}</span>${tag?'<span class="tile-tag" aria-hidden="true">ⓘ</span>':''}</button>`;}).join('');
   applyFilter(false);
   if(focusId)widgetGrid.querySelector(`[data-widget="${focusId}"]`)?.focus({preventScroll:true});
 }

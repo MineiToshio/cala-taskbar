@@ -35,9 +35,9 @@ run(async()=>{const b=await launch(engine);try{
   await p.evaluate(()=>{window.tileWrites=0;});
   await p.clock.runFor(6100);
   assert.equal(await p.evaluate(()=>window.tileWrites),0,'filtered sample stays still');
-  // Desktop stays compact; phones give the faces and labels two columns and expose every filter.
+  // Desktop stays compact; phones lay the squares out in four columns and expose every filter.
   const height=()=>p.evaluate(()=>{const g=document.querySelector('#widget-grid'),cols=getComputedStyle(g).gridTemplateColumns.split(' ').length,
-      cells=[...g.children].reduce((n,t)=>n+(t.hasAttribute('data-featured')?2:1),0),rows=new Set([...g.children].map(t=>Math.round(t.getBoundingClientRect().top))).size,f=document.querySelector('.widget-filter');
+      cells=g.children.length,rows=new Set([...g.children].map(t=>Math.round(t.getBoundingClientRect().top))).size,f=document.querySelector('.widget-filter');
     return {h:document.getElementById('widgets').offsetHeight,cols,rows,needed:Math.ceil(cells/cols),filterRows:new Set([...f.children].map(b=>Math.round(b.getBoundingClientRect().top))).size,
       overflowing:[...g.children,f,...f.children].filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.dataset.widget||el.dataset.filter||el.className),
       intro:document.querySelector('#widgets-intro').textContent,bg:getComputedStyle(document.querySelector('#widgets')).backgroundColor,body:getComputedStyle(document.body).backgroundColor};});
@@ -47,7 +47,7 @@ run(async()=>{const b=await launch(engine);try{
     const r=await height();
     if(w===1440)assert.ok(r.h<=640,`${w}: section ${r.h} > 640`);
     else {
-      assert.equal(r.cols,2,'mobile widget columns');
+      assert.equal(r.cols,4,'mobile widget columns');
       assert.deepEqual(r.overflowing,[],'mobile cards and filters fit');
     }
     assert.equal(r.rows,r.needed,`${w}: grid rows ${r.rows} for ${r.needed} rows of cells (holes)`);
@@ -58,13 +58,10 @@ run(async()=>{const b=await launch(engine);try{
     console.log(engine,w,'sección Widgets',Math.round(r.h),'px ·',r.cols,'columnas');
   }
   await p.setViewportSize({width:1440,height:900});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
-  // Grid: 20 tiles, featured ones span 2 columns, every tile shows a face and a name.
-  const grid=await p.evaluate(()=>{const tiles=[...document.querySelectorAll('#widget-grid .widget-tile')];const one=tiles.find(t=>!t.hasAttribute('data-featured')).getBoundingClientRect().width;
-    return {n:tiles.length,cols:getComputedStyle(document.querySelector('#widget-grid')).gridTemplateColumns.split(' ').length,
-      featured:tiles.filter(t=>t.hasAttribute('data-featured')).map(t=>[t.dataset.widget,Math.round(t.getBoundingClientRect().width/one)]),
-      complete:tiles.every(t=>t.querySelector('.tile-face').children.length&&t.querySelector('.tile-name').textContent.trim())};});
+  // Grid: 20 tiles, every one shows a face and a name.
+  const grid=await p.evaluate(()=>{const tiles=[...document.querySelectorAll('#widget-grid .widget-tile')];
+    return {n:tiles.length,cols:getComputedStyle(document.querySelector('#widget-grid')).gridTemplateColumns.split(' ').length,complete:tiles.every(t=>t.querySelector('.tile-face').children.length&&t.querySelector('.tile-name').textContent.trim())};});
   assert.equal(grid.n,20);assert.ok(grid.complete);
-  assert.deepEqual(grid.featured.map(([id,span])=>[id,span>=2]),[['calendar',true],['projects',true]]);
   // Filter: Development shows 4; All restores 20; arrows move the selection.
   const visible=()=>p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].filter(t=>!t.hidden).length);
   await p.locator('.widget-filter [data-filter=dev]').click();assert.equal(await visible(),4);
@@ -289,6 +286,68 @@ run(async()=>{const b=await launch(engine);try{
   await p.goto('about:blank');await gotoHome(p,url+'#feature-tray');await p.waitForTimeout(1500);
   assert.ok(await p.evaluate(()=>Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<80&&location.hash==='#widgets'),'alias');
   assert.deepEqual(await p.evaluate(()=>[trayPlacement.columns,trayPlacement.hidden]),[8,['weather','music']]);
+  // Every tile is the same square at any width and filter, with its symbol, reading and name whole, readable and level with its neighbours.
+  const squares=await b.newPage({locale:'en-US',viewport:{width:1440,height:900},reducedMotion:'reduce'});const squareErrors=watch(squares);
+  await squares.clock.setFixedTime(new Date(2026,8,30,12,58));
+  await gotoHome(squares,url);
+  assert.match(await squares.locator('#widget-grid [data-widget=calendar] .face-reading').textContent(),/^12:58/);
+  const measure=()=>squares.evaluate(()=>{
+    const grid=document.querySelector('#widget-grid'),edges=grid.getBoundingClientRect(),faults=[];
+    const tiles=[...grid.children].filter(tile=>!tile.hidden),boxes=tiles.map(tile=>tile.getBoundingClientRect());
+    const spread=values=>Math.max(...values)-Math.min(...values);
+    const levels={symbol:[],reading:[],name:[]};
+    tiles.forEach((tile,i)=>{
+      const id=tile.dataset.widget,box=boxes[i],rect=el=>el.getBoundingClientRect();
+      const symbols=[...tile.querySelectorAll('.tile-face svg')],readings=[...tile.querySelectorAll('.face-reading')],name=tile.querySelector('.tile-name'),note=tile.querySelector('.tile-tag');
+      if(Math.abs(box.width-box.height)>1)faults.push(`${id} is ${box.width} x ${box.height}`);
+      if(box.width<44)faults.push(id+' is under 44 px');
+      if(!symbols.length)faults.push(id+' has no symbol');
+      for(const el of [...readings,name,...note?[note]:[]]){
+        const range=document.createRange();range.selectNodeContents(el);
+        for(const line of range.getClientRects())
+          if(line.left<box.left+2||line.right>box.right-2||line.top<box.top||line.bottom>box.bottom)faults.push(`${id} "${el.textContent}" leaves the tile`);
+        for(let node=el;node!==tile.parentElement;node=node.parentElement){
+          const style=getComputedStyle(node);
+          if(style.textOverflow==='ellipsis'||style.webkitLineClamp!=='none')faults.push(`${id} "${el.textContent}" can be shortened`);
+        }
+        if(parseFloat(getComputedStyle(el).fontSize)<10.9)faults.push(`${id} "${el.textContent}" is too small`);
+      }
+      const lines=new Set([...(()=>{const range=document.createRange();range.selectNodeContents(name);return range.getClientRects();})()].map(line=>Math.round(line.top)));
+      if(lines.size>2)faults.push(id+' name takes '+lines.size+' lines');
+      for(const el of symbols)levels.symbol.push(rect(el).top-box.top);
+      for(const el of readings){
+        levels.reading.push(rect(el).bottom-box.top);
+        if(rect(el).bottom>rect(name).top+.5||symbols.some(symbol=>rect(symbol).bottom>rect(el).top+.5))faults.push(id+' reading overlaps');
+      }
+      levels.name.push(rect(name).top-box.top);
+      if(note&&symbols.some(symbol=>rect(symbol).right+4>rect(note).left))faults.push(id+' note touches the symbol');
+    });
+    for(const [part,values] of Object.entries(levels))if(spread(values)>1)faults.push(part+' line off by '+spread(values));
+    if(spread(boxes.flatMap(box=>[box.width,box.height]))>1)faults.push('tiles differ in size');
+    const columns=getComputedStyle(grid).gridTemplateColumns.split(' ').length;
+    tiles.forEach((tile,i)=>{if(Math.abs(boxes[i].left-boxes[i%columns].left)>1||Math.abs(boxes[i].top-boxes[i-i%columns].top)>1)faults.push(tile.dataset.widget+' is out of its row or column');});
+    if(Math.abs(boxes[0].left-edges.left)>1)faults.push('the first tile is not at the left edge');
+    if(document.documentElement.scrollWidth>innerWidth)faults.push('the page scrolls sideways');
+    return {count:tiles.length,columns,side:boxes[0].width,full:tiles.length%columns===0&&Math.abs(boxes.at(-1).right-edges.right)<=1,faults};
+  });
+  for(const width of [320,375,390,430,768,1024,1280,1440,1920]){
+    await squares.setViewportSize({width,height:900});
+    let side;
+    for(const [filter,count] of [['all',20],['day',5],['dev',4],['mac',5],['quick',6]]){
+      await squares.locator(`.widget-filter [data-filter=${filter}]`).click();
+      const m=await measure();
+      side??=m.side;
+      assert.deepEqual(m.faults,[],`${width} ${filter}`);
+      assert.equal(m.count,count,`${width} ${filter}: tiles`);
+      assert.ok(Math.abs(m.side-side)<=1,`${width} ${filter}: ${m.side} px instead of ${side}`);
+      if(filter==='all'){
+        assert.ok(m.full,`${width}: the last row is short`);
+        console.log(engine,width,m.columns+' × '+count/m.columns,'cuadros de',m.side.toFixed(1),'px');
+      }
+    }
+  }
+  assert.deepEqual(squareErrors,[]);
+  await squares.close();
   // Phone sheet: Start, the widget and the clock share the bar, so Join only appears with Calendar.
   // Worst case is a wide clock: "12:58 p. m." on /es/.
   const phone=await b.newPage({locale:'en-US',viewport:{width:320,height:800},reducedMotion:'reduce'});const phoneErrors=watch(phone);
