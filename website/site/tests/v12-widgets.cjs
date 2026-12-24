@@ -289,6 +289,44 @@ run(async()=>{const b=await launch(engine);try{
   await p.goto('about:blank');await gotoHome(p,url+'#feature-tray');await p.waitForTimeout(1500);
   assert.ok(await p.evaluate(()=>Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<80&&location.hash==='#widgets'),'alias');
   assert.deepEqual(await p.evaluate(()=>[trayPlacement.columns,trayPlacement.hidden]),[8,['weather','music']]);
+  // Phone sheet: Start, the widget and the clock share the bar, so Join only appears with Calendar.
+  // Worst case is a wide clock: "12:58 p. m." on /es/.
+  const phone=await b.newPage({locale:'en-US',viewport:{width:320,height:800},reducedMotion:'reduce'});const phoneErrors=watch(phone);
+  await phone.clock.setFixedTime(new Date(2026,8,30,12,58));
+  await gotoHome(phone,url);
+  const sheetBar=()=>phone.evaluate(meeting=>{
+    const scene=displays.widgets,bar=scene.nativeBar,box=el=>el.getBoundingClientRect(),edges=box(bar);
+    const inside=el=>{const r=box(el);return r.width>0&&r.left>=edges.left-.5&&r.right<=edges.right+.5;};
+    const clock=bar.querySelector('[data-face=calendar]'),title=bar.querySelector('.join-pill small');
+    const outside=Object.entries({clock,time:clock.querySelector('[data-clock]'),date:clock.querySelector('[data-short-date]'),edge:bar.querySelector('.desktop-edge')})
+      .filter(([,el])=>!inside(el)).map(([name,el])=>name+' +'+(box(el).right-edges.right).toFixed(1));
+    const whole=!title||title.textContent.includes(meeting)&&title.scrollWidth<=title.clientWidth&&inside(title)&&
+      box(title).left>=box(bar.querySelector('.bar-start')).right&&box(title).right<=box(clock).left+.5;
+    return {id:scene.catalogActive,time:clock.querySelector('[data-clock]').textContent,join:Boolean(title),whole,outside};
+  },copy['v12.content.meeting']);
+  const crowded=[];
+  for(const width of [320,360,375,390,412,430]){
+    await phone.setViewportSize({width,height:800});
+    await phone.locator(`#widget-grid [data-widget="${ids[0]}"]`).click();
+    const shown=new Set();
+    for(let i=0;i<ids.length;i++){
+      const state=await sheetBar();shown.add(state.id);
+      assert.match(state.time,/^12:58/);
+      if(state.outside.length||!state.whole||state.join!==(state.id==='calendar'))crowded.push({width,...state});
+      await phone.locator('#sheet-next').click();
+    }
+    assert.equal(shown.size,20,width+': every widget measured');
+    await phone.keyboard.press('Escape');await phone.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
+  }
+  assert.deepEqual(crowded,[],'phone sheet bar: clock, desktop edge and the whole meeting title fit');
+  // An open sheet follows the 767 px breakpoint both ways; wider screens keep Join beside every widget.
+  await phone.locator('#widget-grid [data-widget=weather]').click();
+  for(const [width,join] of [[767,false],[768,true],[767,false],[1440,true],[390,false]]){
+    await phone.setViewportSize({width,height:800});
+    await phone.waitForFunction(join=>Boolean(displays.widgets.nativeBar.querySelector('.join-pill'))===join,join,{timeout:2000})
+      .catch(()=>assert.fail(width+' px Weather sheet: Join should be '+(join?'shown':'hidden')));
+  }
+  assert.deepEqual(phoneErrors,[]);
   assert.deepEqual(errors,[]);
-  console.log(engine,'→ 20 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets');
+  console.log(engine,'→ 20 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets, barra de la hoja de 320 a 430 px');
 }finally{await b.close();}});

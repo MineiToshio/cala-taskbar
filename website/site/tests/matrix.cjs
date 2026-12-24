@@ -58,6 +58,8 @@ const [url,engine,shots]=process.argv.slice(2);
     assert.deepEqual(errors,[]);
     console.log(engine+' '+width+'×'+height+' '+locale+' '+colorScheme+' → 20 widgets, 0 errores, 0 desbordamientos');
   }
+  // Safari's Tab skips buttons by default; Option+Tab walks every control in WebKit.
+  const tabKey=engine==='webkit'?'Alt+Tab':'Tab';
   for(const [width,height,before,first,next,tomorrow] of [
     [375,812,'2026-12-04T17:59:00Z','2026-12-04T18:00:00Z','2026-12-04T19:00:00Z','Saturday'],
     [390,844,'2026-12-05T04:59:00Z','2026-12-05T05:00:00Z','2026-12-05T06:00:00Z','Sunday'],
@@ -71,9 +73,9 @@ const [url,engine,shots]=process.argv.slice(2);
     const hour=panel.locator('.weather-hours time').first();
     assert.equal(await hour.getAttribute('datetime'),new Date(first).toISOString());
     const settings=panel.locator('[data-value=weatherSettings]');
-    await panel.getByRole('button',{name:'Celsius (°C)'}).press('Tab');
+    await panel.getByRole('button',{name:'Celsius (°C)'}).press(tabKey);
     assert.equal(await panel.getByRole('button',{name:'Fahrenheit (°F)'}).evaluate(el=>document.activeElement===el),true);
-    await page.keyboard.press('Tab');
+    await page.keyboard.press(tabKey);
     assert.equal(await settings.evaluate(el=>document.activeElement===el),true);
     await settings.scrollIntoViewIfNeeded();
     const scroll=el=>[el.scrollTop,el.closest('.sheet-body').scrollTop];
