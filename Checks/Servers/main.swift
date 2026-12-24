@@ -14,7 +14,7 @@ func proc(_ pid: Int32, parent: Int32 = 1, _ name: String, path: String? = nil, 
 }
 
 let files: Set<String> = [
-    "/Users/Shared/Proyectos/funko/.git", "/Users/Shared/Proyectos/funko/package.json",
+    "/Users/Shared/Proyectos/farol/.git", "/Users/Shared/Proyectos/farol/package.json",
     "/Users/Shared/Proyectos/mono/.git", "/Users/Shared/Proyectos/mono/apps/web/package.json",
     "/Users/me/code/loose/package.json",
 ]
@@ -36,8 +36,8 @@ expect("short next dev", ServersLogic.shortCommand(name: "node", arguments: ["no
 expect("short vite", ServersLogic.shortCommand(name: "node", arguments: ["node", "/x/node_modules/vite/bin/vite.js", "--port", "5173"]), "vite")
 expect("short title", ServersLogic.shortCommand(name: "node", arguments: ["next-server (v15.1.0)"]), "next-server (v15.1.0)")
 expect("short postgres keeps the data folder",
-       ServersLogic.shortCommand(name: "postgres", arguments: ["/opt/x/bin/postgres", "-D", "/Users/me/.local/share/funko-pg", "-p", "4032"]),
-       "postgres funko-pg")
+       ServersLogic.shortCommand(name: "postgres", arguments: ["/opt/x/bin/postgres", "-D", "/Users/me/.local/share/farol-pg", "-p", "4032"]),
+       "postgres farol-pg")
 expect("short python -m", ServersLogic.shortCommand(name: "python3", arguments: ["python3", "-m", "http.server", "8000"]), "http.server")
 expect("short redis command keeps the executable",
        ServersLogic.shortCommand(name: "redis-server", arguments: ["redis-server", "--requirepass", "PLACEHOLDER"]), "redis-server")
@@ -49,7 +49,7 @@ expect("short command omits private options with either syntax",
 // MARK: Project
 expect("git root wins", ServersLogic.project(of: "/Users/Shared/Proyectos/mono/apps/web", home: home, exists: exists)?.name, "mono")
 expect("subpath inside the repo", ServersLogic.project(of: "/Users/Shared/Proyectos/mono/apps/web", home: home, exists: exists)?.subpath, "apps/web")
-expect("root has no subpath", ServersLogic.project(of: "/Users/Shared/Proyectos/funko", home: home, exists: exists)?.subpath, nil)
+expect("root has no subpath", ServersLogic.project(of: "/Users/Shared/Proyectos/farol", home: home, exists: exists)?.subpath, nil)
 expect("package folder without git", ServersLogic.project(of: "/Users/me/code/loose/src", home: home, exists: exists)?.name, "loose")
 expect("home is not a project", ServersLogic.project(of: "/Users/me", home: home, exists: { _ in true })?.name, nil)
 expect("root is not a project", ServersLogic.project(of: "/", home: home, exists: { _ in true })?.name, nil)
@@ -59,12 +59,12 @@ let table = [
     proc(10, "zsh", args: ["-zsh"]),
     proc(11, parent: 10, "node", args: ["npm run dev"]),
     proc(12, parent: 11, "bash", args: ["sh", "-c", "next dev"]),
-    proc(13, parent: 12, "node", args: ["node", "/x/.bin/next", "dev"], dir: "/Users/Shared/Proyectos/funko", ports: [3000], exposed: true),
-    proc(14, parent: 13, "node", args: ["next-server (v15.1.0)"], dir: "/Users/Shared/Proyectos/funko", ports: [53001]),
-    proc(20, "postgres", args: ["postgres", "-D", "/Users/me/.local/share/funko-pg"], dir: "/Users/me/.local/share/funko-pg", ports: [5432, 5432]),
+    proc(13, parent: 12, "node", args: ["node", "/x/.bin/next", "dev"], dir: "/Users/Shared/Proyectos/farol", ports: [3000], exposed: true),
+    proc(14, parent: 13, "node", args: ["next-server (v15.1.0)"], dir: "/Users/Shared/Proyectos/farol", ports: [53001]),
+    proc(20, "postgres", args: ["postgres", "-D", "/Users/me/.local/share/farol-pg"], dir: "/Users/me/.local/share/farol-pg", ports: [5432, 5432]),
     proc(30, "ControlCenter", path: "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", dir: "/", ports: [5000]),
     proc(31, "claude", path: "/Users/me/Library/Application Support/Claude/claude.app/Contents/MacOS/claude",
-         dir: "/Users/Shared/Proyectos/funko", ports: [50005]),
+         dir: "/Users/Shared/Proyectos/farol", ports: [50005]),
     proc(32, "node", args: ["node", "helper.js"], dir: "/", ports: [4000]),
     proc(33, "node", args: ["node", "server.js"], dir: "/Users/me/code/loose", ports: [8080]),
     proc(34, "figma_agent", path: "/Users/me/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent", dir: "/", ports: [44950]),
@@ -80,23 +80,23 @@ expect("main port is the lowest", next?.port, 3000)
 expect("folded kind", next?.kind.label, "Next.js")
 expect("folded memory", next?.memory, 200 << 20)
 expect("exposed", next?.exposed, true)
-expect("project", next?.project, "funko")
+expect("project", next?.project, "farol")
 expect("url", next?.url?.absoluteString, "http://localhost:3000")
 let pg = servers.first { $0.pid == 20 }
 expect("duplicate v4/v6 ports collapse", pg?.ports, [5432])
 expect("database has no browser url", pg?.url, nil)
 expect("database address", pg?.address, "postgresql://localhost:5432")
-expect("database keeps its data folder", pg?.directory, "/Users/me/.local/share/funko-pg")
-expect("database links to its project by folder name", pg?.project, "funko")
-expect("linked database opens the project folder", pg?.folder, "/Users/Shared/Proyectos/funko")
-expect("linked database title is the project", pg?.name, "funko")
+expect("database keeps its data folder", pg?.directory, "/Users/me/.local/share/farol-pg")
+expect("database links to its project by folder name", pg?.project, "farol")
+expect("linked database opens the project folder", pg?.folder, "/Users/Shared/Proyectos/farol")
+expect("linked database title is the project", pg?.name, "farol")
 expect("linked database line says what it is", pg?.context, "PostgreSQL")
 let unlinked = ServersLogic.servers(table, ownPID: 99, home: home, exists: exists).first { $0.pid == 20 }
 expect("without project roots it stays loose", unlinked?.project, nil)
 expect("loose database title is what it is", unlinked?.name, "PostgreSQL")
-expect("loose database line shows its folder", unlinked?.context, "funko-pg")
-expect("strip data suffixes", ServersLogic.linkedProject(dataFolder: "/d/funko_db", home: home,
-       roots: ["/Users/Shared/Proyectos"], exists: exists)?.name, "funko")
+expect("loose database line shows its folder", unlinked?.context, "farol-pg")
+expect("strip data suffixes", ServersLogic.linkedProject(dataFolder: "/d/farol_db", home: home,
+       roots: ["/Users/Shared/Proyectos"], exists: exists)?.name, "farol")
 expect("no project of that name", ServersLogic.linkedProject(dataFolder: "/d/shop-pg", home: home,
        roots: ["/Users/Shared/Proyectos"], exists: exists)?.name, nil)
 let mono = LocalServer(pid: 50, members: [50], memberStarts: [50: start], kind: .web("Next.js"), ports: [3000], exposed: false, project: "mono",

@@ -81,11 +81,11 @@ func runProcessChecks() throws {
 
 func runChecks() throws {
     try runProcessChecks()
-    let home = "/Users/Sergio"
+    let home = "/Users/Andrea"
     let defaultPath = DockerDiscovery.defaultPath
     let desktop = home + "/.docker/run/docker.sock"
     let colima = home + "/.colima/food/docker.sock"
-    let foreign = "/Users/Trabajo/.docker/run/docker.sock"
+    let foreign = "/Users/Ventura/.docker/run/docker.sock"
     let selected = bytes(#"{"currentContext":"desktop-linux","auths":{"https://index.docker.io/v1/":{}},"credsStore":"desktop"}"#)
     let contexts = [
         context("desktop-linux", "unix://" + desktop),
@@ -119,7 +119,7 @@ func runChecks() throws {
     let missing = resolve(nil, [defaultPath], [defaultPath: foreign])
     try expect("foreign symlink is rejected even if it is live", missing.active == nil && !missing.hasSocket && missing.engines.isEmpty)
     try expect("foreign user's name cannot share our prefix",
-               !DockerDiscovery.ownsSocket("/Users/SergioOther/socket", home: home))
+               !DockerDiscovery.ownsSocket("/Users/AndreaOther/socket", home: home))
     let alias = "/tmp/foreign-engine.sock"
     let foreignContext = bytes(#"{"currentContext":"shared-alias"}"#)
     let rejected = resolve(foreignContext, [alias], [alias: foreign], [context("shared-alias", "unix://" + alias)])
@@ -131,15 +131,15 @@ func runChecks() throws {
                                         resolved: [desktop: foreign], known: [("desktop-linux", desktop)], preferredApp: .desktop)
     try expect("foreign known socket path is not an app fallback", sharedEngine.active == nil && !sharedEngine.hasSocket)
     try expect("APFS data-volume alias into a foreign home is rejected",
-               !DockerDiscovery.ownsSocket("/System/Volumes/Data/Users/Trabajo/engine.sock", home: home))
+               !DockerDiscovery.ownsSocket("/System/Volumes/Data/Users/Ventura/engine.sock", home: home))
     try expect("own home via APFS data-volume alias is allowed",
-               DockerDiscovery.ownsSocket("/System/Volumes/Data/Users/Sergio/engine.sock", home: home))
+               DockerDiscovery.ownsSocket("/System/Volumes/Data/Users/Andrea/engine.sock", home: home))
     try expect("distinct homes can differ only by case on a case-sensitive disk",
-               !DockerDiscovery.ownsSocket("/Users/sergio/engine.sock", home: home))
+               !DockerDiscovery.ownsSocket("/Users/andrea/engine.sock", home: home))
     try expect("socket in a locally registered custom home is rejected",
-               !DockerDiscovery.ownsSocket("/Volumes/Work/Trabajo/engine.sock", home: home, otherHomes: ["/Volumes/Work/Trabajo"]))
+               !DockerDiscovery.ownsSocket("/Volumes/Work/Ventura/engine.sock", home: home, otherHomes: ["/Volumes/Work/Ventura"]))
     try expect("similarly named directory outside a custom home is allowed",
-               DockerDiscovery.ownsSocket("/Volumes/Work/Trabajo-VM/engine.sock", home: home, otherHomes: ["/Volumes/Work/Trabajo"]))
+               DockerDiscovery.ownsSocket("/Volumes/Work/Ventura-VM/engine.sock", home: home, otherHomes: ["/Volumes/Work/Ventura"]))
     try expect("shared non-home directory and system run directory are allowed",
                DockerDiscovery.ownsSocket("/Users/Shared/engine.sock", home: home) &&
                DockerDiscovery.ownsSocket("/private/var/run/engine.sock", home: home))
@@ -212,7 +212,7 @@ func runChecks() throws {
                DockerRuntime.detect(context: "default", path: defaultPath,
                                     resolvedPath: "/private/var/folders/x/T/podman/work-api.sock") == .podman("work"))
     try expect("Podman machine name from a named socket directory",
-               DockerRuntime.detect(context: "podman", path: "/Users/Sergio/.local/share/containers/podman/machine/work/podman.sock") ==
+               DockerRuntime.detect(context: "podman", path: "/Users/Andrea/.local/share/containers/podman/machine/work/podman.sock") ==
                .podman("work"))
     try expect("named context and socket agree",
                DockerRuntime.detect(context: "podman-machine-build", path: "/tmp/podman/podman-machine-build-api.sock") ==
