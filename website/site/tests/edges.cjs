@@ -58,7 +58,36 @@ const [url,engine]=process.argv.slice(2);
   await page.setViewportSize({width:1024,height:768});
   await hero.locator('[data-face=calendar]').waitFor();
   assert.ok(await hero.locator('.join-pill').isVisible());
+  // <main> draws no ring when a click on its text focuses it and a key follows; the skip link keeps its own.
+  const locale=new URL(url).pathname.split('/')[1],legal=locale==='es'?'/es/privacidad/':'/en/privacy/';
+  // Safari's Tab skips links and buttons by default; Option+Tab walks them in WebKit.
+  const tabKey=engine==='webkit'?'Alt+Tab':'Tab';
+  for(const [path,text] of [['/'+locale+'/','#setup-title'],[legal,'.legal-prose p']]){
+    const reader=await browser.newPage({locale:'en-US',viewport:{width:1440,height:900},reducedMotion:'reduce'});
+    reader.on('pageerror',e=>errors.push(e.message));
+    await reader.goto(new URL(path,url).href,{waitUntil:'load'});
+    const focused=()=>reader.evaluate(()=>{const el=document.activeElement,r=el.getBoundingClientRect(),style=getComputedStyle(el);
+      return {id:el.id,skip:el.classList.contains('skip'),inMain:el!==document.body&&Boolean(el.parentElement.closest('#main')),
+        ring:style.outlineStyle!=='none'&&parseFloat(style.outlineWidth)>=2,shown:r.width>40&&r.height>14&&r.top>=0&&r.bottom<=innerHeight};});
+    for(const key of ['a','ArrowDown']){
+      await reader.locator(text).first().click();
+      await reader.keyboard.press(key);
+      const main=await focused();
+      assert.deepEqual([main.id,main.ring],['main',false],path+': no ring around <main> after a click and '+key);
+    }
+    await reader.goto('about:blank');await reader.goto(new URL(path,url).href,{waitUntil:'load'});
+    await reader.keyboard.press(tabKey);
+    let state=await focused();
+    assert.deepEqual([state.skip,state.ring,state.shown],[true,true,true],path+': the skip link is shown with its ring');
+    await reader.keyboard.press('Enter');
+    await reader.waitForFunction(()=>document.activeElement.id==='main'&&location.hash==='#main'&&scrollY>0);
+    assert.equal((await focused()).ring,false,path+': no ring around <main> after skipping');
+    await reader.keyboard.press(tabKey);
+    state=await focused();
+    assert.deepEqual([state.inMain,state.ring,state.shown],[true,true,true],path+': the next key stop is inside <main>, with its ring');
+    await reader.close();
+  }
   assert.deepEqual(errors,[]);
-  console.log(engine+' → CTA real, puntero sobre semáforo no arrastra, pointercancel, 9 caras, menú bilingüe, ⌥Tab enfocado, dos ventanas y Join al estrechar');
+  console.log(engine+' → CTA real, puntero sobre semáforo no arrastra, pointercancel, 9 caras, menú bilingüe, ⌥Tab enfocado, dos ventanas y Join al estrechar; sin aro en <main> y enlace de salto visible');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1});

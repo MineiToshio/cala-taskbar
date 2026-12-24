@@ -327,6 +327,56 @@ run(async()=>{const b=await launch(engine);try{
       .catch(()=>assert.fail(width+' px Weather sheet: Join should be '+(join?'shown':'hidden')));
   }
   assert.deepEqual(phoneErrors,[]);
+  // Tray settings callouts stay whole, beside their row and clear of its button, wherever the list is scrolled.
+  const misplaced=[];
+  for(const [width,height] of [[390,844],[1440,900]]){
+    const tray=await b.newPage({locale:'en-US',viewport:{width,height},reducedMotion:'reduce'});const trayErrors=watch(tray);
+    await gotoHome(tray,url);
+    await tray.locator('#tray-sheet-open').click();
+    const list=tray.locator('#tray-settings'),callout=list.locator('.cala-callout[data-shown]');
+    const rows=await list.locator('[data-slot-detail]').evaluateAll(buttons=>buttons.map(button=>button.dataset.slotDetail));
+    assert.equal(rows.length,7);
+    const check=async(id,position)=>{
+      await tray.evaluate(()=>settingsCallout.dismiss());
+      const button=list.locator(`[data-slot-detail="${id}"]`);
+      const scrolled=await list.evaluate(el=>el.scrollTop);
+      await button.click();
+      await callout.evaluate(node=>Promise.all(node.getAnimations().map(animation=>animation.finished)));
+      const state=await button.evaluate(button=>{
+        const list=button.closest('#tray-settings'),node=list.querySelector('.cala-callout'),title=node.querySelector('strong');
+        const box=node.getBoundingClientRect(),from=button.getBoundingClientRect(),clip=list.getBoundingClientRect();
+        const tail=node.querySelector('.callout-tail').getBoundingClientRect(),point=tail.left+tail.width/2;
+        const onTop=(element,rect)=>element.contains(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2));
+        const gap=box.bottom<=from.top?from.top-box.bottom:box.top-from.bottom;
+        return {
+          whole:box.top>=Math.max(0,clip.top)&&box.bottom<=Math.min(innerHeight,clip.bottom)&&box.left>=Math.max(0,clip.left)&&
+            box.right<=Math.min(innerWidth,clip.right)&&title.scrollWidth<=title.clientWidth&&onTop(node,box),
+          beside:gap>=0&&gap<=12&&point>=from.left&&point<=from.right,
+          clear:onTop(button,from),
+          at:[Math.round(box.top),Math.round(from.top)],
+        };
+      });
+      if(!state.whole||!state.beside||!state.clear)misplaced.push({width,id,position,scrolled,...state});
+    };
+    // The list at its top, middle and end, with every button in view there…
+    for(const [position,share] of [['top',0],['middle',.5],['end',1]]){
+      await list.evaluate((el,share)=>{el.scrollTop=(el.scrollHeight-el.clientHeight)*share;},share);
+      const inView=await list.evaluate(el=>{const clip=el.getBoundingClientRect();return [...el.querySelectorAll('[data-slot-detail]')]
+        .filter(button=>{const r=button.getBoundingClientRect();return r.top>=clip.top&&r.bottom<=clip.bottom;}).map(button=>button.dataset.slotDetail);});
+      for(const id of inView)await check(id,'list '+position);
+    }
+    // …and every row brought to the first, middle and last line of the visible list.
+    for(const id of rows)for(const [position,share] of [['first',0],['centre',.5],['last',1]]){
+      await list.locator(`[data-slot-detail="${id}"]`).evaluate((button,share)=>{
+        const list=button.closest('#tray-settings'),clip=list.getBoundingClientRect(),r=button.getBoundingClientRect();
+        list.scrollTop+=r.top-clip.top-(clip.height-r.height)*share;
+      },share);
+      await check(id,'row '+position);
+    }
+    assert.deepEqual(trayErrors,[]);
+    await tray.close();
+  }
+  assert.deepEqual(misplaced,[],'Tray settings callouts');
   assert.deepEqual(errors,[]);
-  console.log(engine,'→ 20 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets, barra de la hoja de 320 a 430 px');
+  console.log(engine,'→ 20 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets, barra de la hoja de 320 a 430 px, avisos de Bandeja junto a su fila');
 }finally{await b.close();}});

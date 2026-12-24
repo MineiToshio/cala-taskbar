@@ -762,6 +762,8 @@ class Callout {
   }
   place(anchor,row,side,preferBelow = false,topInset) {
     const field = this.field(), host = this.host.getBoundingClientRect(), a = anchor.getBoundingClientRect();
+    // A host that scrolls (Tray settings) offsets its children from the start of its content, not from its visible box.
+    const originX = host.left - this.host.scrollLeft, originY = host.top - this.host.scrollTop;
     const w = this.node.offsetWidth, h = this.node.offsetHeight, {gap,inset} = calloutTiming;
     this.node.toggleAttribute('data-side',Boolean(side));
     if (side) {
@@ -770,8 +772,8 @@ class Callout {
       const left = Math.max(field.left + inset,box.left - gap - w);
       const top = Math.max(field.top + inset,Math.min(field.bottom - inset - h,cy - h / 2));
       this.node.removeAttribute('data-below');
-      this.node.style.left = left - host.left + 'px';
-      this.node.style.top = top - host.top + 'px';
+      this.node.style.left = left - originX + 'px';
+      this.node.style.top = top - originY + 'px';
       this.node.style.setProperty('--tail-y',Math.max(14,Math.min(h - 14,cy - top)) + 'px');
       return;
     }
@@ -786,8 +788,8 @@ class Callout {
     left = Math.max(across.left + inset,Math.min(across.right - inset - w,left));
     top = topInset === undefined ? Math.max(field.top + inset,Math.min(field.bottom - inset - h,top)) : field.top + topInset;
     this.node.toggleAttribute('data-below',below);
-    this.node.style.left = left - host.left + 'px';
-    this.node.style.top = top - host.top + 'px';
+    this.node.style.left = left - originX + 'px';
+    this.node.style.top = top - originY + 'px';
     // The tail points at the cause even when the panel is clamped to the screen.
     this.node.style.setProperty('--tail',Math.max(12,Math.min(w - 12,cx - left)) + 'px');
   }

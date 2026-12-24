@@ -72,6 +72,8 @@
   a { color: var(--accent); text-underline-offset: .24em; }
   a:hover { text-decoration-thickness: 2px; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  /* <main> takes focus from the skip link or from a click on its text; a ring around the whole page says nothing. */
+  #main:focus { outline: none; }
   [hidden] { display: none !important; }
   .wrap { width: min(var(--wrap), calc(100% - 2 * var(--gutter))); margin-inline: auto; }
   .icon { display: inline-block; flex: none; width: 1.15em; height: 1.15em; vertical-align: -.15em; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
