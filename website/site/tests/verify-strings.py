@@ -64,7 +64,7 @@ report_faq = {'reportsQ', 'reportsA'}
 tour_copy = {'tour.count', 'tour.finish', 'tour.finderTitle', 'tour.switchTitle', 'tour.zonesTitle', 'tour.widgetsTitle'}
 tour_controls = {'v10.back', 'demo.next', 'demo.pause', 'v10.endTour', 'v10.yourTurn', 'v10.startAgain', 'v10.allFeatures'}
 # Edits after approval: the stable Cala.dmg download and later app changes.
-app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose', 'lower.usageTech', 'projectsNetwork', 'native.reviewSpace'}
+app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose', 'lower.usageTech', 'projectsNetwork', 'native.reviewSpace', 'native.diskAvailable'}
 music_copy = {
     'v9.widget.music.name', 'v9.widget.music.benefit', 'v9.widget.music.needs',
     'native.musicService', 'native.musicSignIn',

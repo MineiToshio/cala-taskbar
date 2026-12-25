@@ -4,17 +4,17 @@ import Combine
 import Darwin
 
 
-/// Free space of the user's data volume. "Available" includes purgeable space (caches macOS frees on demand),
-/// the same number System Settings shows.
+/// Space on the user's data volume. `available` includes purgeable space (caches macOS frees on demand), the same
+/// number System Settings shows; the free figure, percentage and level count only what is free right now.
 struct DiskInfo: Equatable {
     var total: Int64
     var available: Int64
     var purgeable: Int64
 
-    var freeFraction: Double { total > 0 ? min(1, max(0, Double(available) / Double(total))) : 0 }
+    var freeFraction: Double { total > 0 ? min(1, max(0, Double(freeBytes) / Double(total))) : 0 }
     var freePercent: Int { Int((freeFraction * 100).rounded()) }
     var usedBytes: Int64 { max(0, total - available) }
-    /// Free space that is not purgeable.
+    /// Free right now: not counting purgeable space, so `usedBytes + purgeable + freeBytes` is `total`.
     var freeBytes: Int64 { max(0, available - purgeable) }
     var level: SystemLevel {
         let fraction = freeFraction
@@ -499,7 +499,7 @@ struct DiskPane: View {
                 let level = d.level
                 let color = level == .normal ? accent : StatusColor.color(StatusTone(level))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(tx("\(diskBytes(d.available)) available", "\(diskBytes(d.available)) disponibles")).font(.system(size: 20, weight: .semibold))
+                    Text(tx("\(diskBytes(d.freeBytes)) free", "\(diskBytes(d.freeBytes)) libres")).font(.system(size: 20, weight: .semibold))
                     Text(tx("of \(diskBytes(d.total)) · \(d.freePercent)% free", "de \(diskBytes(d.total)) · \(d.freePercent)% libre")).font(.system(size: 12)).flyoutSecondary()
                 }
                 DiskBar(info: d, color: color)
@@ -507,6 +507,11 @@ struct DiskPane: View {
                     legend(color, tx("Used", "Usado"), d.usedBytes)
                     if d.purgeable > 0 { legend(color.opacity(0.38), tx("Purgeable", "Liberable"), d.purgeable) }
                     legend(Color.primary.opacity(0.18), tx("Free", "Libre"), d.freeBytes)
+                }
+                if d.purgeable > 0 {
+                    Text(tx("macOS can clear the purgeable space when it needs it. It isn't free yet.",
+                            "macOS puede borrar lo liberable cuando lo necesite. Todavía no está libre."))
+                        .font(.system(size: 11)).flyoutSecondary().fixedSize(horizontal: false, vertical: true)
                 }
                 if level != .normal {
                     Label(tx("Space is running low. Start with the biggest items in the list.", "Queda poco espacio. Empieza por lo más grande de la lista."), systemImage: "exclamationmark.triangle.fill")

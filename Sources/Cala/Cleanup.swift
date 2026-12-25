@@ -3987,13 +3987,13 @@ struct CleanupView: View {
     }
 
     private func diskStatus(_ disk: DiskInfo, summary: CleanupSummary) -> some View {
-        let free = diskBytes(disk.available), total = diskBytes(disk.total)
-        let after = diskBytes(min(disk.total, disk.available + summary.freed))
+        let free = diskBytes(disk.freeBytes), total = diskBytes(disk.total)
+        let after = diskBytes(min(disk.total, disk.freeBytes + summary.freed))
         return HStack(spacing: 12) {
             Canvas { context, size in
-                let availableWidth = size.width * (1 - disk.freeFraction)
-                let now = min(availableWidth, size.width * CGFloat(Double(summary.freed) / Double(max(1, disk.total))))
-                let used = availableWidth - now
+                let occupiedWidth = size.width * (1 - disk.freeFraction)
+                let now = min(occupiedWidth, size.width * CGFloat(Double(summary.freed) / Double(max(1, disk.total))))
+                let used = occupiedWidth - now
                 context.fill(Path(CGRect(x: 0, y: 0, width: used, height: size.height)), with: .color(.secondary.opacity(0.65)))
                 context.fill(Path(CGRect(x: used, y: 0, width: now, height: size.height)), with: .color(.accentColor))
             }

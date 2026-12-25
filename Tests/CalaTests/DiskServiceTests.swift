@@ -74,3 +74,19 @@ final class DiskServiceTests: XCTestCase {
         }
     }
 }
+
+final class DiskInfoTests: XCTestCase {
+    func testPurgeableSpaceIsNotCountedAsFree() {
+        let disk = DiskInfo(total: 494_330_000_000, available: 90_540_000_000, purgeable: 24_910_000_000)
+        XCTAssertEqual(disk.freeBytes, 65_630_000_000)
+        XCTAssertEqual(disk.freePercent, 13)
+        XCTAssertEqual(disk.level, .attention)
+        XCTAssertEqual(disk.usedBytes + disk.purgeable + disk.freeBytes, disk.total)
+    }
+
+    func testPurgeableSpaceDoesNotHideACriticalLevel() {
+        let disk = DiskInfo(total: 100, available: 25, purgeable: 16)
+        XCTAssertEqual(disk.freePercent, 9)
+        XCTAssertEqual(disk.level, .critical)
+    }
+}

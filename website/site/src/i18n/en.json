@@ -138,7 +138,7 @@
   "native.deleteMail": "Delete",
   "native.details": "Details",
   "native.developerTools": "Xcode and simulators",
-  "native.diskAvailable": "{size} available",
+  "native.diskAvailable": "{size} free",
   "native.diskOthers": "System and others (not measured)",
   "native.diskProjects": "Projects",
   "native.diskTotal": "of {size} · {percent}% free",

@@ -175,7 +175,7 @@ function systemDetails() {
 function diskPanel() {
   const name = (id,name) => id ? name : a('diskOthers');
   return head('storage') +
-    `<div class="disk-top"><strong>${label('diskAvailable',{size:'148 GB'})}</strong><small>${label('diskTotal',{size:'512 GB',percent:29})}</small></div>
+    `<div class="disk-top"><strong>${label('diskAvailable',{size:'126 GB'})}</strong><small>${label('diskTotal',{size:'512 GB',percent:25})}</small></div>
     <div class="disk-bar" aria-hidden="true"><i></i><i></i><i></i></div>
     <div class="disk-legend subtle">${['used','purgeable','free'].map((key,index) =>
       `<span>${dot(['var(--theme-accent)','color-mix(in srgb,var(--theme-accent) 38%,transparent)','var(--native-line)'][index])} ${a(key)} ${['364 GB','22 GB','126 GB'][index]}</span>`).join('')}</div>` +
@@ -1016,7 +1016,7 @@ class Display {
     if (id === 'keyboard') return `<span class="face-language">${this.sample.keyboard}</span>`;
     if (id === 'claude-codex') return `<span class="face-providers">${reading('provider-spark','63%')}${reading('provider-prompt','31%')}</span>`;
     if (id === 'system') return reading('cpu','21%');
-    if (id === 'disk') return reading('disk','29%');
+    if (id === 'disk') return reading('disk','25%');
     if (id === 'battery') return reading('battery','72%');
     if (id === 'weather') return `<span class="face-stack"><span class="weather-face-icon">${weatherIcon(weatherCurrent.condition)}</span>
       <span class="face-reading">${weatherTemperature(weatherCurrent.temperature,this.sample.weatherUnit)}</span></span>`;
