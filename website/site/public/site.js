@@ -178,7 +178,7 @@ function diskPanel() {
     `<div class="disk-top"><strong>${label('diskAvailable',{size:'126 GB'})}</strong><small>${label('diskTotal',{size:'512 GB',percent:25})}</small></div>
     <div class="disk-bar" aria-hidden="true"><i></i><i></i><i></i></div>
     <div class="disk-legend subtle">${['used','purgeable','free'].map((key,index) =>
-      `<span>${dot(['var(--theme-accent)','color-mix(in srgb,var(--theme-accent) 38%,transparent)','var(--native-line)'][index])} ${a(key)} ${['364 GB','22 GB','126 GB'][index]}</span>`).join('')}</div>` +
+      `<span>${dot(['var(--theme-accent)','color-mix(in srgb,var(--theme-accent) 38%,transparent)','var(--native-line)'][index])} ${a(key)} ${['364 GB','22 GB','126 GB'][index]}</span>`).join('')}</div><p class="disk-note subtle">${a('purgeableNote')}</p>` +
     divider + `<strong class="native-group">${a('spaceGoes')}</strong>` +
     `<div class="disk-list">${[['app.fill',a('applications'),70],['hammer',a('developerTools'),46],['tray.full.fill',a('caches'),34],['folder-gear',a('diskProjects'),24],['folder-fill',a('appData'),17],[null,'',173]].map(([symbol,title,size]) =>
       `<div class="disk-row">${line(icon(symbol || 'gears'),`<span class="grow">${name(symbol,title)}</span>`,`<small class="subtle tabular">${size} GB</small>`)}${track(Math.min(100,size / 70 * 100),'color-mix(in srgb,var(--theme-accent) 75%,transparent)',3)}</div>`).join('')}</div>` +

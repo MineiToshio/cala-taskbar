@@ -720,6 +720,7 @@
   .disk-bar i:nth-child(2) { opacity:.38; }
   .disk-bar i:nth-child(3) { background:color-mix(in srgb,var(--ink) 14%,transparent); }
   .disk-legend { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:10.5px; align-items:center; }
+  .disk-note { margin:0; font-size:11px; }
   .disk-row { display:grid; align-content:center; height:34px; gap:3px; font-size:12.5px; }
   .disk-row .native-track { margin-left:24px; }
   .disk-row .icon { color:var(--secondary); }

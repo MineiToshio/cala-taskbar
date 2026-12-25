@@ -243,6 +243,7 @@
   "native.projectSettings": "Configuración de Proyectos",
   "native.projects": "Proyectos",
   "native.purgeable": "Liberable",
+  "native.purgeableNote": "macOS puede borrar lo liberable cuando lo necesite. Todavía no está libre.",
   "native.quotaTitle": "Uso de planes de IA",
   "native.readMail": "Marcar como leído",
   "native.recentHeader": "Recientes",

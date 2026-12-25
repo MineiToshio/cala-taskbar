@@ -243,6 +243,7 @@
   "native.projectSettings": "Projects settings",
   "native.projects": "Projects",
   "native.purgeable": "Purgeable",
+  "native.purgeableNote": "macOS can clear the purgeable space when it needs it. It isn't free yet.",
   "native.quotaTitle": "AI plan usage",
   "native.readMail": "Mark as read",
   "native.recentHeader": "Recent",

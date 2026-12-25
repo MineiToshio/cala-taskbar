@@ -294,7 +294,7 @@ Restart advice appears in a separate **Maintenance** row when a reason applies. 
 
 When the reasons need more space, they scroll within the page. **N more reasons ↓** indicates reasons below the visible area. The action buttons stay in view, with any Finder permission message fixed above them.
 
-Reasons include a pending macOS update that requires a restart, 14+ days of uptime (strong at 30), swap at or above the greater of 4 GiB and 25% of RAM with 3+ days of uptime, compressed memory at or above 35% with 3+ days of uptime, 10+ minutes of elevated memory pressure, and under 15% free disk space with 4+ GiB of allocated swap.
+Reasons include a pending macOS update that requires a restart, 14+ days of uptime (strong at 30), swap at or above the greater of 4 GiB and 25% of RAM with 3+ days of uptime, compressed memory at or above 35% with 3+ days of uptime, 10+ minutes of elevated memory pressure, and under 15% free disk space (only what is free right now, not purgeable) with 4+ GiB of allocated swap.
 
 ## Guidance in the system panel
 The panel shows one message at a time, as a card right under the **System** title and above the three meters (**Processor**, **Memory**, **Energy**). Nothing appears there when everything is normal. Higher severity wins. At the same severity, memory comes first, then heat, then CPU. A short CPU spike, a processor that has been busy for a while, or Low Power Mode can show a neutral note.
