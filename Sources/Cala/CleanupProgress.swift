@@ -243,13 +243,18 @@ struct CleanupDeletionBreakdown: Equatable {
         }
     }
 
-    /// Shares `total` units among the parts, the largest remainders first.
+    /// Shares `total` units among the parts, the largest remainders first. A part too small to reach half a unit
+    /// gets one only when no other part can take it, so a few kilobytes never show as a whole unit.
     private static func apportion(_ parts: [Int64], unit: Int64, total: Int64) -> [Int64] {
         var units = parts.map { $0 / unit }
         var missing = total - units.reduce(0, +)
-        let order = parts.indices.filter { parts[$0] > 0 }.sorted { parts[$0] % unit > parts[$1] % unit }
-        while missing > 0, !order.isEmpty {
-            for index in order where missing > 0 { units[index] += 1; missing -= 1 }
+        let present = parts.indices.filter { parts[$0] > 0 }.sorted { parts[$0] % unit > parts[$1] % unit }
+        let large = present.filter { parts[$0] >= unit - unit / 2 }
+        for index in large.isEmpty ? present : large where missing > 0 { units[index] += 1; missing -= 1 }
+        // More units than parts to take them: the largest one notices them least.
+        if missing > 0, let index = present.max(by: { parts[$0] < parts[$1] }) {
+            units[index] += missing
+            missing = 0
         }
         while missing < 0, let index = units.indices.max(by: { units[$0] < units[$1] }), units[index] > 0 {
             units[index] -= 1
@@ -499,6 +504,18 @@ final class CleanupDeletionRun: @unchecked Sendable {
 
         var pending: Int { items.count - count - (current == nil ? 0 : 1) }
 
+        /// The owner canceled and something was left without running, also inside one item.
+        var canceledEarly: Bool {
+            cancellationRequested && (pending + notExecuted > 0 || states.values.contains {
+                if case let .partial(partial) = $0 { return partial.notRun != nil }
+                return false
+            })
+        }
+
+        var resultTitle: String {
+            canceledEarly ? tx("Cleanup canceled", "Limpieza cancelada") : completion?.result.title ?? CleanupWindowText.done
+        }
+
         func state(for item: Item) -> State { states[item.id] ?? .pending }
 
         /// What deleting the rest of an item would give back.
@@ -534,7 +551,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 if unknownBytes.contains(item.id) {
                     return tx("Deleted · Docker didn’t say how much it freed", "Borrado · Docker no dijo cuánto liberó")
                 }
-                let freed = diskBytes(bytes)
+                // What the backup wrote is not free space.
+                let freed = diskBytes(max(0, bytes - (backupBytes[item.id] ?? 0)))
                 if item.recoversLater { return tx("Deleted · \(freed) freed inside Docker", "Borrado · \(freed) liberados dentro de Docker") }
                 var text = tx("Deleted · \(freed) freed", "Borrado · \(freed) liberados")
                 if let backup = backupBytes[item.id], backup > 0 {
@@ -549,7 +567,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             case let .partial(partial):
                 let detail = tx("Partly deleted: \(partial.detail)", "Borrado en parte: \(partial.detail)")
                 return reasons[item.id].map { detail + ". " + $0 } ?? detail
-            case let .notExecuted(reason): return tx("Not run: \(reason)", "No se ejecutó: \(reason)")
+            case let .notExecuted(reason): return tx("Not run: \(reason)", "Sin ejecutar: \(reason)")
             case let .kept(reason): return tx("Kept · \(size) (estimated) · \(reason)", "Conservado · \(size) (estimado) · \(reason)")
             case let .failed(reason): return tx("Failed · \(size) kept (estimated) · \(reason)", "Falló · \(size) conservados (estimado) · \(reason)")
             }
@@ -814,7 +832,9 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 logResult = "partial bytes=\(bytes)"
                 historyResult = "partial"
                 let detail = partial.detail
-                let missing = reason.flatMap { detail.contains($0) ? nil : $0 }
+                let missing = reason.flatMap {
+                    detail.contains($0) || Self.alreadySaid($0, by: partial, item: active.item) ? nil : $0
+                }
                 latest.reasons[active.item.id] = missing
                 historyReason = missing.map { detail + ". " + $0 } ?? detail
                 step = partial.notRun != nil && partial.keptFolders.isEmpty ? CleanupNextStep.scanAgain.text
@@ -869,6 +889,15 @@ final class CleanupDeletionRun: @unchecked Sendable {
         if let line { logger(line) }
     }
 
+    /// Each group of kept conversations already carries its reason ("2 conversations: with open files"). Codex has
+    /// nothing to add to that, and a reason that ends in a count is the same one in other words.
+    private static func alreadySaid(_ reason: String, by partial: CleanupPartialDeletion, item: Item) -> Bool {
+        let history = item.historyInfo
+        guard history.source == "agentHistory", !partial.keptFolders.isEmpty,
+              partial.keptFolders.allSatisfy({ $0.contains(": ") }) else { return false }
+        return history.id.hasPrefix("agentHistory:codex:") || reason.range(of: #": \d+$"#, options: .regularExpression) != nil
+    }
+
     func markPendingNotExecuted(reason: String) {
         lock.withLock {
             for item in latest.items where latest.state(for: item) == .pending {
@@ -891,7 +920,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
                     }
                 }
             }
-            let fallback = tx("Not run.", "No se ejecutó.")
+            let fallback = tx("Not run.", "Sin ejecutar.")
             for (item, reason) in unrun { history.skipItem(item.historyInfo, reason: reason ?? fallback) }
             history.end(measuredFreedBytes: completion.diskChange,
                         canceled: snapshot().cancellationRequested)
@@ -974,9 +1003,8 @@ struct CleanupDeletionView: View {
 
     private func content(_ progress: CleanupDeletionRun.Snapshot) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let completion = progress.completion {
-                Text(progress.cancellationRequested && progress.pending > 0
-                     ? tx("Cleanup canceled", "Limpieza cancelada") : completion.result.title)
+            if progress.completion != nil {
+                Text(progress.resultTitle)
                     .font(.title2.weight(.semibold))
                 Text(progress.counts)
                     .font(.callout.monospacedDigit())

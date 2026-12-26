@@ -158,8 +158,11 @@ struct WorktreeRow: Identifiable, Equatable {
                                "Se perderán los archivos ignorados (\(node.ignoredFiles))."))
         }
         if let count = node.pinnedInventory?.metadataCount ?? node.previewMetadataCount, count > 0 {
-            messages.append(tx("Git does not preserve extended attributes or hard links (\(count) files).",
-                               "Git no conserva los atributos extendidos ni los enlaces duros (\(count) archivos)."))
+            messages.append(count == 1
+                ? tx("Git does not preserve extended attributes or hard links (1 file).",
+                     "Git no conserva los atributos extendidos ni los enlaces duros (1 archivo).")
+                : tx("Git does not preserve extended attributes or hard links (\(count) files).",
+                     "Git no conserva los atributos extendidos ni los enlaces duros (\(count) archivos)."))
         }
         return messages.isEmpty ? nil : messages.joined(separator: " ")
     }
@@ -190,6 +193,19 @@ struct WorktreeRow: Identifiable, Equatable {
 
     /// The promise of a worktree nobody has measured on disk yet.
     var netDeleteBytes: Int64 { max(0, (deleteBytes ?? 0) - node.backupEstimate) }
+
+    /// The part of its size that is not counted because the backup can take it, when it is enough to explain.
+    var backupHeld: Int64 {
+        let held = (deleteBytes ?? 0) - netDeleteBytes
+        return held >= 1_000_000 || (held > 0 && netDeleteBytes == 0) ? held : 0
+    }
+
+    static func backupNote(_ held: Int64) -> String? {
+        guard held > 0 else { return nil }
+        let size = diskBytes(held)
+        return tx("Not counted: up to \(size) for the backup of unsaved work.",
+                  "No se cuenta: hasta \(size) para la copia del trabajo sin guardar.")
+    }
 
     var displayName: String { node.branch ?? (node.head.isEmpty ? name : String(node.head.prefix(7))) }
 
@@ -828,10 +844,11 @@ enum CleanupItem {
         }
     }
 
+    /// What deleting it gives back, which is what the title, the sections and the rows add up.
     var bytes: Int64? {
         switch self {
         case .offer(let row): return row.estimate?.bytes
-        case .worktree(let row): return row.deleteBytes
+        case .worktree(let row): return row.deleteBytes == nil ? nil : row.netDeleteBytes
         }
     }
 
@@ -973,10 +990,10 @@ struct CleanupNode: Identifiable {
         switch kind {
         case .worktreeProject:
             let count = node.children.count
-            node.childCount = tx("\(count) worktrees", "\(count) worktrees")
+            node.childCount = count == 1 ? tx("1 worktree", "1 worktree") : tx("\(count) worktrees", "\(count) worktrees")
         case .dependencyProject:
             let count = node.children.count
-            node.childCount = tx("\(count) folders", "\(count) carpetas")
+            node.childCount = count == 1 ? tx("1 folder", "1 carpeta") : tx("\(count) folders", "\(count) carpetas")
         default: break
         }
         if !groupedItems.isEmpty, !node.groupedItems.isEmpty {
@@ -1088,6 +1105,7 @@ struct CleanupConfirmation: Identifiable {
     let count: Int
     let worktreeCount: Int
     let itemsWithLosses: Int
+    let backupNotice: String?
     let approvedBrowserIDs: Set<String>
     private let quitNames: [(name: String, processes: Int)]
     let sharedNotice: String?
@@ -1098,6 +1116,7 @@ struct CleanupConfirmation: Identifiable {
          accountName: (uid_t) -> String? = CleanupSharedAccess.accountName) {
         self.total = total
         worktreeCount = worktrees.count
+        backupNotice = WorktreeRow.backupNote(worktrees.reduce(0) { $0 + $1.backupHeld })
         count = worktrees.count + Set(offers.map { CleanupItem.offer($0).selectionID }).count
         itemsWithLosses = worktrees.filter(\.hasUnbackedLoss).count
             + Set(offers.filter(\.hasUnbackedLoss).map { CleanupItem.offer($0).selectionID }).count
@@ -1823,6 +1842,12 @@ final class CleanupModel: ObservableObject {
         let label = CleanupSizeLabel(items: node.items.map(currentItem), isSelected: isSelected)
         cachedSizeLabels[node.id] = label
         return label
+    }
+
+    /// Why a worktree row counts less than the folder takes.
+    func backupNote(_ node: CleanupNode) -> String? {
+        guard let item = node.item, case .worktree(let row) = currentItem(item) else { return nil }
+        return WorktreeRow.backupNote(row.backupHeld)
     }
 
     private func groupItems(_ node: CleanupNode) -> [CleanupItem] {
@@ -3118,7 +3143,7 @@ final class CleanupModel: ObservableObject {
                 removalDetails[id] = .init(.caution, "circle.lefthalf.filled", tx("Partly deleted", "Borrado en parte"),
                                            advised(snapshot.reasons[id].map { partial.detail + ". " + $0 } ?? partial.detail))
             case let .notExecuted(reason):
-                removalDetails[id] = .init(.neutral, "minus.circle", tx("Not run", "No se ejecutó"), reason)
+                removalDetails[id] = .init(.neutral, "minus.circle", tx("Not run", "Sin ejecutar"), reason)
             case let .failed(reason):
                 removalDetails[id] = .init(.danger, "xmark.octagon", tx("Failed", "Falló"), advised(reason))
             case .deleted: removalDetails[id] = nil
@@ -3845,6 +3870,8 @@ private struct CleanupNodeView: View {
                     .padding(.bottom, 9)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            CleanupBackupNote(node: node, model: model, leading: 54 + titleInset,
+                              observation: model.sizeObservation(node.id))
         }
         if expanded && node.canExpand {
             VStack(spacing: 0) {
@@ -4085,6 +4112,27 @@ private struct CleanupSizeColumn: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(selected) \(label.totalRemainder)")
+    }
+}
+
+/// Follows the measurements, like the size of its row.
+private struct CleanupBackupNote: View {
+    let node: CleanupNode
+    let model: CleanupModel
+    let leading: CGFloat
+    @ObservedObject var observation: CleanupSizeObservation
+
+    var body: some View {
+        if let note = model.backupNote(node) {
+            Label(note, systemImage: "arrow.uturn.backward")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, leading)
+                .padding(.trailing, 16)
+                .padding(.bottom, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -4477,6 +4525,7 @@ struct CleanupConfirmationView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(confirmation.deletionNotice)
                 if let notice = confirmation.recoveryNotice { Text(notice) }
+                if let notice = confirmation.backupNotice { Text(notice) }
                 if let notice = confirmation.lossNotice { Text(notice) }
                 if let notice = confirmation.processQuitNotice { Text(notice) }
                 if let notice = confirmation.sharedNotice { Text(notice) }

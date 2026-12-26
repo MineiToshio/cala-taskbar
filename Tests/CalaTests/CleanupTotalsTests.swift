@@ -247,6 +247,101 @@ final class CleanupTotalsTests: XCTestCase {
         XCTAssertTrue(CleanupUse.inUse(by: [sync]).contains("iCloud"))
     }
 
+    // MARK: Worktrees count what they give back, not what they take
+
+    private func unsavedWorktree(size: Int64, unsaved: Int64) -> WorktreeRow {
+        var node = WorktreeNode(path: base + "/repo/.claude/worktrees/w", branch: "w", head: "27b521c", locked: false,
+                                detached: false, identity: WorktreeDirectoryID.read(base))
+        node.ownershipVerified = true
+        node.changes = [WorktreeFileChange(path: "draft.bin", status: "??", kind: .unique, matchedRef: nil, added: 0,
+                                           removed: 0, bytes: unsaved, fingerprint: "")]
+        return WorktreeRow(repoRoot: base + "/repo", mainBranch: "main", node: node, agentManaged: true, deleteBytes: size)
+    }
+
+    func testTitleSectionRowAndConfirmationLeaveOutWhatTheBackupKeeps() throws {
+        for (size, unsaved) in [(Int64(40_000_000), Int64(20_971_520)), (100_000_000, 20_971_520), (100_000_000, 64)] {
+            let row = unsavedWorktree(size: size, unsaved: unsaved)
+            let net = size - min(size, row.node.backupEstimate), held = size - net
+            let item = CleanupItem.worktree(row)
+            let leaf = CleanupNode(id: row.id, title: "w", item: item)
+            let section = CleanupNode(id: "worktrees", title: "Worktrees", kind: .section, children: [leaf]).cachingAggregates()
+            let model = CleanupModel()
+            XCTAssertEqual(model.inventoryBytes([section]), net, "title")
+            XCTAssertEqual(CleanupSizeLabel(items: section.items) { _ in true }?.total, diskBytes(net), "section")
+            XCTAssertEqual(CleanupSizeLabel(items: leaf.items) { _ in false }?.total, diskBytes(net), "row")
+            let confirmation = CleanupConfirmation(offers: [], worktrees: [row], total: .init(freed: net))
+            XCTAssertEqual(confirmation.title, tx("Free up \(diskBytes(net))?", "¿Liberar \(diskBytes(net))?"))
+            let note = WorktreeRow.backupNote(held < 1_000_000 ? 0 : held)
+            XCTAssertEqual(model.backupNote(leaf), note)
+            XCTAssertEqual(confirmation.backupNotice, note)
+            XCTAssertEqual(note?.contains(diskBytes(held)), held < 1_000_000 ? nil : true)
+        }
+    }
+
+    func testADeletedWorktreeDoesNotCallTheBackupFreeSpace() {
+        let item = CleanupDeletionRun.Item(id: "w", name: "w", path: nil, estimatedBytes: 40_000_000, backupEstimate: 40_000_000)
+        let run = CleanupDeletionRun(items: [item], selection: .init(freed: 0), logger: { _ in })
+        XCTAssertTrue(run.begin(item))
+        run.finish(deleted: true, bytes: 40_000_000, reason: nil, backup: 40_000_000)
+        let snapshot = run.snapshot(), none = diskBytes(0), backup = diskBytes(40_000_000)
+        XCTAssertEqual(snapshot.freed, 0)
+        XCTAssertEqual(snapshot.text(for: item),
+                       tx("Deleted · \(none) freed · \(backup) saved in the backup", "Borrado · \(none) liberados · \(backup) guardados en la copia"))
+    }
+
+    // MARK: Shares of the rounding
+
+    func testAFewKilobytesNeverShowAsAWholeUnit() throws {
+        let breakdown = CleanupDeletionBreakdown(selected: .init(bytes: 1_005_000_000), deleted: 1_009_980_000, backup: 5_000_000)
+        XCTAssertEqual(breakdown.difference, 20_000)
+        XCTAssertFalse(breakdown.lines.contains { $0.title == tx("Not recovered", "Sin recuperar") }, "\(breakdown.lines.map(\.size))")
+        let lines = breakdown.lines
+        XCTAssertEqual(try read(lines[0].size), try read(lines[1].size) + read(lines[2].size))
+    }
+
+    // MARK: Canceling inside one row
+
+    func testCancelingInsideTheOnlyRowSaysCanceled() {
+        for notRun in ["2", nil] {
+            let item = CleanupDeletionRun.Item(id: "a", name: "a", path: nil, estimatedBytes: 1_000)
+            let run = CleanupDeletionRun(items: [item], logger: { _ in })
+            XCTAssertTrue(run.begin(item))
+            run.requestCancel()
+            run.finish(deleted: notRun == nil, bytes: 500, reason: nil,
+                       partial: notRun.map { .init(deletedFolders: ["1"], keptFolders: [], notRun: $0) })
+            run.complete(.init(result: .init(freed: 500, browserIssues: [], skipped: 0), removedWorktrees: [], processedOfferIDs: []))
+            XCTAssertEqual(run.snapshot().resultTitle,
+                           notRun == nil ? CleanupWindowText.done : tx("Cleanup canceled", "Limpieza cancelada"))
+        }
+    }
+
+    func testAPartlyDeletedConversationRowSaysItsReasonOnce() {
+        func text(_ id: String, kept: String, reason: String) -> String {
+            let item = CleanupDeletionRun.Item(id: id, name: id, path: nil, estimatedBytes: 10_000, history: .init(
+                id: id, title: "Name", source: "agentHistory", estimatedBytes: 10_000))
+            let run = CleanupDeletionRun(items: [item], logger: { _ in })
+            XCTAssertTrue(run.begin(item))
+            run.finish(deleted: false, bytes: 4_000, reason: reason, partial: .init(deletedFolders: ["3"], keptFolders: [kept]))
+            return run.snapshot().text(for: item)
+        }
+        let open = "2 conversations: with open files", count = "Conversations kept because they are open: 2"
+        for id in ["agentHistory:codex:all", "agentHistory:claude:all"] {
+            XCTAssertFalse(text(id, kept: open, reason: count).contains(count), id)
+        }
+        let left = "Codex left some conversation files in place."
+        XCTAssertFalse(text("agentHistory:codex:all", kept: "1 file: Codex left them in place", reason: left).contains(left))
+        let system = "Permission denied."
+        XCTAssertTrue(text("agentHistory:claude:all", kept: "1 conversation: not deleted", reason: system).contains(system))
+    }
+
+    func testOneUnsavedFileAndOneCommitAreSingular() {
+        var row = unsavedWorktree(size: 1_000, unsaved: 1)
+        row.node.orphanCommits = 1
+        let details = row.cleanupFacts().compactMap(\.detail).joined(separator: " ")
+        XCTAssertTrue(details.contains(tx("Git saves 1 unsaved file.", "Git guarda 1 archivo sin guardar.")), details)
+        XCTAssertTrue(details.contains(tx("Git saves 1 commit ", "Git guarda 1 commit ")), details)
+    }
+
     // MARK: Canceling between the parts of one row
 
     func testCancelingBetweenFoldersOfACacheLeavesTheRestNotRun() throws {

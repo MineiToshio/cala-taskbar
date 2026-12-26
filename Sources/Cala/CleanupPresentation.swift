@@ -186,11 +186,11 @@ extension WorktreeRow {
         if let filter = node.filterReview {
             let count = filter.count
             let driver = filter.driver
-            let detail = filter.missingLFS
-                ? tx("Uses Git LFS and git-lfs isn’t installed. \(count) files couldn’t be compared.",
-                     "Usa Git LFS y git-lfs no está instalado. No se pudieron comparar \(count) archivos.")
-                : tx("Uses the Git filter \(driver). \(count) files couldn’t be compared.",
-                     "Usa el filtro de Git \(driver). No se pudieron comparar \(count) archivos.")
+            let uncompared = count == 1 ? tx("1 file couldn’t be compared.", "No se pudo comparar 1 archivo.")
+                : tx("\(count) files couldn’t be compared.", "No se pudieron comparar \(count) archivos.")
+            let detail = (filter.missingLFS
+                ? tx("Uses Git LFS and git-lfs isn’t installed. ", "Usa Git LFS y git-lfs no está instalado. ")
+                : tx("Uses the Git filter \(driver). ", "Usa el filtro de Git \(driver). ")) + uncompared
             facts.append(.unverified(detail, label: filter.missingLFS
                 ? tx("Not compared (LFS)", "Sin comparar (LFS)") : tx("Not compared", "Sin comparar")))
         }
@@ -198,15 +198,20 @@ extension WorktreeRow {
         if !unsaved.isEmpty && verdict != .disposable {
             let count = unsaved.count, copy = node.backupEstimate
             facts.append(.saved(tx("Unsaved changes", "Sin guardar"),
-                                tx("Git saves \(count) unsaved files. Get them back with “Recover a worktree…”.",
-                                   "Git guarda \(count) archivos sin guardar. Los recuperas con «Recuperar un worktree…».")
+                                (count == 1
+                                    ? tx("Git saves 1 unsaved file. Get it back with “Recover a worktree…”.",
+                                         "Git guarda 1 archivo sin guardar. Lo recuperas con «Recuperar un worktree…».")
+                                    : tx("Git saves \(count) unsaved files. Get them back with “Recover a worktree…”.",
+                                         "Git guarda \(count) archivos sin guardar. Los recuperas con «Recuperar un worktree…»."))
                                 + (copy < 1_000_000 ? "" : tx(" The copy can take up to \(diskBytes(copy)), so less space is freed.",
                                                               " La copia puede ocupar hasta \(diskBytes(copy)), así que se libera menos espacio."))))
         }
         if node.orphanCommits > 0 {
             let count = node.orphanCommits
             facts.append(.saved(tx("Own commits", "Commits propios"),
-                                tx("Git saves \(count) commits that exist only here.", "Git guarda \(count) commits que solo están aquí.")))
+                                count == 1
+                                    ? tx("Git saves 1 commit that exists only here.", "Git guarda 1 commit que solo está aquí.")
+                                    : tx("Git saves \(count) commits that exist only here.", "Git guarda \(count) commits que solo están aquí.")))
         }
         if node.outsideBase || verdict == .clean {
             facts.append(.saved(tx("Not merged", "Sin integrar"),
@@ -253,8 +258,11 @@ extension WorktreeRow {
         }
         if let count = node.pinnedInventory?.metadataCount ?? node.previewMetadataCount, count > 0 {
             facts.append(.init(.neutral, "info.circle", "",
-                               tx("The copy doesn’t keep extended attributes or hard links (\(count) files).",
-                                  "La copia no conserva atributos extendidos ni enlaces duros (\(count) archivos)."), kind: .loss))
+                               count == 1
+                                   ? tx("The copy doesn’t keep extended attributes or hard links (1 file).",
+                                        "La copia no conserva atributos extendidos ni enlaces duros (1 archivo).")
+                                   : tx("The copy doesn’t keep extended attributes or hard links (\(count) files).",
+                                        "La copia no conserva atributos extendidos ni enlaces duros (\(count) archivos)."), kind: .loss))
         }
         if let statusBlock { facts.insert(WorktreeObstacle.status(statusBlock).status, at: 0) }
         if let obstacle = deletionObstacle?.status {
