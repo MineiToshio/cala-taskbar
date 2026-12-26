@@ -165,13 +165,14 @@ enum CacheSourceSupport {
 
     static func checkUsage(_ rows: [CleanupRow], _ ctx: CleanupContext) -> [CleanupRow] {
         guard !ctx.deferChecks else { return rows }
+        let retry = CleanupFS.UsageRetry()
         return rows.map { offer in
             guard offer.isSelectable else { return offer }
             var row = offer
             var firstProblem: String?
             let available = row.measureRoots.filter { root in
                 let problem: String
-                if let busy = ctx.busyPaths(for: root) {
+                if let busy = retry({ ctx.busyPaths(for: root) }) {
                     guard busy.contains(where: { contains($0, in: root) }) else { return true }
                     problem = calendarText("The folder is in use.", "La carpeta está en uso.")
                 } else {
@@ -196,55 +197,98 @@ enum CacheSourceSupport {
         return ctx.isCancelled() ? nil : .init(bytes: bytes, kind: .exact)
     }
 
-    /// Compare only deletable entries. A browser's profile markers are checked separately.
-    static func matchesOfferedInventory(_ current: CleanupRow, _ offered: CleanupRow) -> Bool {
-        let roots = current.measureRoots.filter { offered.measureRoots.contains($0) }
-        guard !roots.isEmpty, roots.allSatisfy({ offered.identities[$0] != nil && current.identities[$0] == offered.identities[$0] }) else {
-            return false
-        }
-        let prefixes = roots.map { $0 + "/" }
-        return current.identities.allSatisfy { path, identity in
-            !prefixes.contains(where: { path.hasPrefix($0) }) || offered.identities[path] == identity
-        }
-    }
-
     static func changedInventory(_ row: CleanupRow) -> CleanupRunResult {
         .init(rowID: row.id, done: false,
               problems: [tx("\(row.title): the cache changed since the scan and was kept.",
                             "\(row.title): la caché cambió desde el análisis, no se borró.")], deletionWasBlocked: true)
     }
 
+    /// Nothing left to delete there: the folder is gone or empty. A replacement with contents is not empty.
+    static func isMissingOrEmpty(_ root: String) -> Bool {
+        var info = stat()
+        guard lstat(root, &info) == 0 else { return errno == ENOENT }
+        guard info.st_mode & S_IFMT == S_IFDIR else { return false }
+        return (try? FileManager.default.contentsOfDirectory(atPath: root))?.isEmpty == true
+    }
+
+    /// Deletes what the row approved and is still the same. Entries that are new or changed are kept, one by one.
+    /// A root that was replaced, is no longer offered or is in use is kept whole, without stopping the others.
     static func perform(_ row: CleanupRow, fresh rows: [CleanupRow], ctx: CleanupContext,
-                        stopBeforeRemoval: () -> String? = { nil },
+                        stopBeforeRemoval: @escaping () -> String? = { nil },
                         verifyRoot: (String) -> Bool = { _ in true }) -> CleanupRunResult {
         let fresh = rows.first { $0.id == row.id && $0.source == row.source }
         guard row.isSelectable, let fresh, fresh.isSelectable, !ctx.isCancelled(),
-              case let .emptyContents(offered, _) = row.operation,
+              case let .emptyContents(offered, _) = row.operation, !offered.isEmpty,
               case let .emptyContents(eligible, keep) = fresh.operation else {
-            let problem = fresh?.blockedReason ?? calendarText("The cache is no longer available.", "La caché ya no está disponible.")
-            return .init(rowID: row.id, done: false, problems: [problem])
+            let problem = fresh?.blockedReason ?? tx("The cache is no longer available.", "La caché ya no está disponible.")
+            return .init(rowID: row.id, done: false, problems: [problem], deletionWasBlocked: true)
         }
-        let available = Set(eligible)
-        let roots = offered.filter { root in
-            available.contains(root) && row.identities[root] != nil && row.identities[root] == fresh.identities[root]
-        }
-        let changed = calendarText("The cache changed.", "La caché cambió.")
-        guard !roots.isEmpty else { return .init(rowID: row.id, done: false, problems: [changed]) }
-        var context = ctx
-        context.approvedEntries = row.identities
-        let verifyVersions = row.source == .toolCaches || row.source == .browsers
-        let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context,
-                                                      verifyVersions: verifyVersions, stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
-        var problems = removal.problems
-        if roots.count < offered.count { problems.append(changed) }
-        let retained = Set(offered).subtracting(removal.completed)
         func names(_ paths: Set<String>) -> [String] {
-            let prefix = offered.reduce(roots[0]) { $0.commonPrefix(with: $1) }
+            let prefix = offered.reduce(offered[0]) { $0.commonPrefix(with: $1) }
             let parent = String(prefix.prefix(upTo: prefix.lastIndex(of: "/") ?? prefix.startIndex))
             return paths.map { WorktreeCleanupCore.relative($0, to: parent) ?? $0 }.sorted()
         }
-        let partial = !removal.unlinked.isEmpty && !retained.isEmpty
-            ? CleanupPartialDeletion(deletedFolders: names(removal.unlinked), keptFolders: names(retained)) : nil
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes, partialDeletion: partial)
+        let available = Set(eligible)
+        var roots: [String] = [], gone = Set<String>(), problems: [String] = []
+        for root in offered {
+            if row.identities[root] != nil, row.identities[root] == fresh.identities[root], available.contains(root) {
+                roots.append(root)
+            } else if isMissingOrEmpty(root) {
+                gone.insert(root)
+            } else {
+                let name = names([root])[0]
+                problems.append(row.identities[root] == CleanupFS.Identity.read(root)
+                    ? tx("\(name): in use or could not be checked, so it was kept. Close the app that uses it and try again.",
+                         "\(name): está en uso o no se pudo comprobar, y se conservó. Cierra la app que la usa y vuelve a intentarlo.")
+                    : tx("\(name): the folder was replaced after the scan, so it was kept. Scan again to delete it.",
+                         "\(name): la carpeta se reemplazó después del análisis y se conservó. Vuelve a analizar para borrarla."))
+            }
+        }
+        var context = ctx
+        context.approvedEntries = row.identities
+        let verifyVersions = row.source == .toolCaches || row.source == .browsers
+        let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context, verifyVersions: verifyVersions,
+                                                      keepingChanges: true, stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
+        problems += removal.problems
+        let added = removal.leftovers.values.reduce(0) { $0 + $1.added.count }
+        let changed = removal.leftovers.values.reduce(0) { $0 + $1.changed.count }
+        if changed > 0 {
+            problems.append(changed == 1
+                ? tx("\(row.title): 1 item changed after the scan, so it was kept. Scan again to delete it.",
+                     "\(row.title): 1 elemento cambió después del análisis y se conservó. Vuelve a analizar para borrarlo.")
+                : tx("\(row.title): \(changed) items changed after the scan, so they were kept. Scan again to delete them.",
+                     "\(row.title): \(changed) elementos cambiaron después del análisis y se conservaron. Vuelve a analizar para borrarlos."))
+        }
+        var warnings: [String] = []
+        if added > 0 {
+            warnings.append(added == 1
+                ? tx("\(row.title): 1 item created after the scan was kept.",
+                     "\(row.title): se conservó 1 elemento creado después del análisis.")
+                : tx("\(row.title): \(added) items created after the scan were kept.",
+                     "\(row.title): se conservaron \(added) elementos creados después del análisis."))
+        }
+        // A quick scan accepts files by name. Their contents are verified only now.
+        let refused = keep.filter { path in row.identities[path] != nil && roots.contains { path.hasPrefix($0 + "/") } }.count
+        if refused > 0 {
+            warnings.append(refused == 1
+                ? tx("\(row.title): 1 file that is not a cache file was kept.",
+                     "\(row.title): se conservó 1 archivo que no es de caché.")
+                : tx("\(row.title): \(refused) files that are not cache files were kept.",
+                     "\(row.title): se conservaron \(refused) archivos que no son de caché."))
+        }
+        let retained = Set(offered).subtracting(removal.completed).subtracting(gone)
+        var partial: CleanupPartialDeletion?
+        if !removal.unlinked.isEmpty, !retained.isEmpty {
+            // One folder that is deleted except for a few files would otherwise name itself on both sides.
+            let halves = retained.intersection(removal.unlinked), left = changed + removal.leftovers.values.reduce(0) { $0 + $1.failures.count }
+            var kept = names(retained.subtracting(halves))
+            if !halves.isEmpty {
+                kept.append(left == 0 ? tx("the rest", "el resto")
+                    : left == 1 ? tx("1 item", "1 elemento") : tx("\(left) items", "\(left) elementos"))
+            }
+            partial = .init(deletedFolders: names(removal.unlinked), keptFolders: kept)
+        }
+        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes,
+                     deletionWasBlocked: !problems.isEmpty && removal.unlinked.isEmpty, partialDeletion: partial, warnings: warnings)
     }
 }

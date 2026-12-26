@@ -258,8 +258,9 @@ final class ProjectSpaceSourceTests: XCTestCase {
         model.performRemoval(finished: { finished.fulfill() })
         wait(for: [finished], timeout: 5)
         XCTAssertEqual(model.deletionProgress.value?.kept, 1)
-        XCTAssertTrue(model.result?.notes.contains(tx("checkout: changed since the scan and was kept.",
-                                                      "checkout: cambió desde el análisis, no se borró.")) == true)
+        XCTAssertTrue(model.result?.notes.contains(tx(
+            "node_modules: it has new or changed files since the scan, so it was kept. Scan again to delete it.",
+            "node_modules: tiene archivos nuevos o cambiados desde el análisis y se conservó. Vuelve a analizar para borrarla.")) == true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/pkg/local.patch"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/pkg/index.js"))
     }
@@ -466,6 +467,41 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertGreaterThan(snapshot.freed, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside + "/pyvenv.cfg"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: checkout.repoRoot + "/node_modules"))
+    }
+
+    func testOneChangedFolderDoesNotKeepItsSiblings() throws {
+        let checkout = try project("many")
+        try fixture.write(Data("node_modules/\n.next/\n.turbo/\n".utf8), at: "many/.gitignore")
+        for i in 0..<300 { try fixture.write(Data([1]), at: "many/node_modules/pkg\(i)/index.js") }
+        try fixture.write(Data([1]), at: "many/.next/build")
+        let source = ProjectSpaceSource()
+        var ctx = fixture.context(projects: [checkout])
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.paths.count == 2 }, "\(source.discover(ctx).map(\.paths))")
+        try fixture.write(Data([2]), at: "many/.next/late")
+        var progress: [Int] = []
+        ctx.deletionProgress = { if case let .filesDeleted(count, _) = $0 { progress.append(count) } }
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertFalse(wtExists(checkout.repoRoot + "/node_modules"))
+        XCTAssertTrue(wtExists(checkout.repoRoot + "/.next/build"))
+        XCTAssertTrue(wtExists(checkout.repoRoot + "/.next/late"))
+        XCTAssertEqual(result.partialDeletion, .init(deletedFolders: ["node_modules"], keptFolders: [".next"]))
+        XCTAssertEqual(result.problems.count, 1)
+        XCTAssertTrue(try XCTUnwrap(result.problems.first).hasPrefix(".next: "))
+        XCTAssertGreaterThan(progress.count, 2)
+        XCTAssertEqual(progress, progress.sorted())
+    }
+
+    func testProjectUsedSinceTheScanSaysSo() throws {
+        var checkout = try project("used")
+        let source = ProjectSpaceSource()
+        let row = try XCTUnwrap(source.discover(fixture.context(projects: [checkout])).first)
+        checkout.lastOpened = Date().addingTimeInterval(3600)
+        let result = source.perform(row, fixture.context(projects: [checkout]))
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(result.deletionWasBlocked)
+        XCTAssertEqual(result.problems, [tx("used: the project was used after the scan, so it was kept. Scan again to delete it.",
+                                            "used: el proyecto se usó después del análisis y se conservó. Vuelve a analizar para borrarlo.")])
     }
 
     func testUnverifiedEnvironmentDoesNotPreselectOrSuppressVerifiedSibling() throws {

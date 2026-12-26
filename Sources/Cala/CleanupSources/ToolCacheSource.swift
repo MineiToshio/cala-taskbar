@@ -147,9 +147,11 @@ struct ToolCacheSource: CleanupSource {
                     deletionWasBlocked: true)
             }
             var bytes: Int64 = 0
+            let progress = CleanupFS.FileProgress(total: approvedInventory.fileCount, bytes: row.estimate?.bytes, report: ctx.deletionProgress)
             let problem = CleanupFS.deletePinnedFolder(folder, approved: approved, ctx: ctx, validate: {
                 CleanupFS.isAcceptableRoot(folder.path, home: ctx.home) && !CacheSourceSupport.isConfigurationPath(folder.path, ctx)
-            }, recordDeletedBytes: { bytes += $0 })
+            }, recordDeletedBytes: { bytes += $0; progress.recovered($0) }, willDelete: progress.start, didUnlink: { if !$0 { progress.removed() } })
+            progress.finish()
             return .init(rowID: row.id, done: problem == nil, problems: [problem].compactMap { $0.map { "npm · " + $0 } }, freedBytes: bytes)
         }
         guard current.isSelectable, current.safety == row.safety,
@@ -157,10 +159,9 @@ struct ToolCacheSource: CleanupSource {
             return .init(rowID: row.id, done: false, problems: [current.blockedReason ?? tx("The cache changed. Scan again.", "La caché cambió. Vuelve a buscarla.")])
         }
 
-        // Keep the scanned entries as the unlink authority.
-        guard !commands.isEmpty, CacheSourceSupport.matchesOfferedInventory(current, row) else {
-            return CacheSourceSupport.changedInventory(row)
-        }
+        // Keep the scanned entries as the unlink authority. The layout and the root were verified again above, so
+        // whatever is new or changed inside is kept by itself.
+        guard !commands.isEmpty else { return CacheSourceSupport.changedInventory(row) }
         var approved = row, checked = current
         approved.operation = .emptyContents(roots: row.paths, keep: [])
         checked.operation = approved.operation

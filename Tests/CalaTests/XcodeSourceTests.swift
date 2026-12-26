@@ -40,13 +40,31 @@ final class XcodeSourceTests: XCTestCase {
             let late = last.appendingPathComponent("late")
             try Data([1]).write(to: late)
             let result = source.perform(row, ctx)
-            XCTAssertFalse(result.done)
+            // Everything approved is gone. The late file was never part of it, and the result mentions it.
+            XCTAssertTrue(result.done, result.problems.joined())
+            XCTAssertEqual(result.warnings.count, 1)
             XCTAssertEqual(result.freedBytes, bytes)
-            XCTAssertEqual(result.partialDeletion, size == nil ? nil :
-                .init(deletedFolders: ["First/Build"], keptFolders: ["Second/Build"]))
+            XCTAssertNil(result.partialDeletion)
             XCTAssertEqual(try Data(contentsOf: late), Data([1]))
             if size != nil { XCTAssertFalse(wtExists(fixture.home.path + "/" + base + "First/Build/output")) }
         }
+    }
+
+    func testReplacedOrMissingFolderHasItsOwnReasonAndDoesNotStopTheRest() throws {
+        let fixture = try DeveloperCleanupFixture(), ctx = fixture.context()
+        let base = xcode + "/DerivedData/"
+        let paths = try ["First", "Gone", "Second"].map { try fixture.directory(base + $0 + "/Build").path }
+        for path in paths { try Data(repeating: 1, count: 8192).write(to: URL(fileURLWithPath: path + "/output")) }
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        try FileManager.default.removeItem(atPath: paths[1])
+        try FileManager.default.moveItem(atPath: paths[2], toPath: paths[2] + "-old")
+        try Data([1]).write(to: try fixture.directory(base + "Second/Build").appendingPathComponent("new"))
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertFalse(wtExists(paths[0] + "/output"))
+        XCTAssertTrue(wtExists(paths[2] + "-old/output"))
+        XCTAssertEqual(result.problems.count, 1, "\(result.problems)")
+        XCTAssertTrue(result.problems.first?.contains("Second/Build") == true, "\(result.problems)")
     }
 
     func testArchivesAndDeviceSupportAreOmitted() throws {
@@ -139,9 +157,12 @@ final class DeveloperCleanupFakeRunner: ToolRunning {
 
     var calls: [ToolCommand] = []
     var outputs: [[String]: Reply] = [:]
+    /// Changes what later queries answer, the way a real command would.
+    var after: [[String]: (DeveloperCleanupFakeRunner) -> Void] = [:]
 
     func run(_ c: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput {
         calls.append(c)
+        defer { after[c.arguments]?(self) }
         switch outputs[c.arguments] ?? .failure() {
         case let .success(stdout):
             return .init(status: 0, stdout: stdout, stderr: "", timedOut: false, launchFailed: false)

@@ -31,10 +31,11 @@ struct DockerCleanupSource: CleanupSource {
             result.problems = [Self.unbounded]
             return result
         }
+        var before = ""
         guard row.source == id, row.isSelectable,
               let docker = ctx.tools.executable("docker"), docker.hasPrefix("/"),
               var session = CleanupDeveloperToolSession(ctx),
-              let current = discover(docker, session, home: ctx.home).first(where: { $0.id == row.id }),
+              let current = discover(docker, session, home: ctx.home, onUsage: { before = $0 }).first(where: { $0.id == row.id }),
               current.isSelectable, current.identities == row.identities,
               case let .commands(approved) = row.operation, !approved.isEmpty,
               case let .commands(commands) = current.operation, let command = commands.first,
@@ -54,6 +55,7 @@ struct DockerCleanupSource: CleanupSource {
         let batches = Self.batches(eligible.filter { $0.imageID == nil }) + eligible.filter { $0.imageID != nil }.map { [$0] }
         var removed = 0
         var problem: String?
+        let progress = CleanupFS.FileProgress(total: approved.count, bytes: row.estimate?.bytes, report: ctx.deletionProgress)
         for batch in batches where problem == nil || batch[0].imageID != nil {
             if batch[0].imageID != nil, sameDaemon() {
                 // Docker drops one of several tags even when a container uses the image, so check it all again first.
@@ -75,7 +77,7 @@ struct DockerCleanupSource: CleanupSource {
             var action = batch[0]
             // Only combine targets from this row's identical, non-forced rm commands.
             action.arguments += batch.dropFirst().compactMap { $0.arguments.last }
-            ctx.deletionProgress?(.phase(.deleting))
+            progress.start()
             let output = session.run(action)
             guard session.succeeded(output) else {
                 problem = session.problem(output, tool: "Docker")
@@ -83,6 +85,28 @@ struct DockerCleanupSource: CleanupSource {
                 continue
             }
             removed += batch.count
+            for _ in batch { progress.removed() }
+        }
+        // Ask Docker again how much this kind of item takes. That is what was really freed inside its disk, which
+        // can be less than its estimate: images share layers, and some items may have been kept.
+        var freed: Int64?
+        if removed > 0 || problem != nil, sameDaemon() {
+            let output = session.run(.init(executable: docker, arguments: Self.dfArguments, timeout: 20,
+                                           extraEnvironment: command.extraEnvironment))
+            let type = row.id == "docker:images" ? "Images" : "Containers"
+            if session.succeeded(output), let old = Self.parseDF(before, \.size)[type], let new = Self.parseDF(output.stdout, \.size)[type] {
+                freed = min(max(0, old - new), row.estimate?.bytes ?? .max)
+            }
+        }
+        let credited = freed ?? 0
+        progress.recovered(credited)
+        progress.finish()
+        var warnings: [String] = []
+        func explain() {
+            warnings.append(freed.map { bytes in
+                tx("Docker: \(diskBytes(bytes)) freed inside its virtual disk. macOS can take a while to get that space back, or not get it all.",
+                   "Docker: se liberaron \(diskBytes(bytes)) dentro de su disco virtual. macOS puede tardar en recuperar ese espacio, o no recuperarlo todo.")
+            } ?? tx("Docker: could not measure how much space was freed.", "Docker: no se pudo medir cuánto espacio se liberó."))
         }
         // A single rm can succeed for only some of its targets.
         var reconciled = false
@@ -93,15 +117,15 @@ struct DockerCleanupSource: CleanupSource {
             removed = count
             reconciled = true
         }
-        // Reclaimed space inside the VM does not measure space freed on the Mac.
-        if removed == approved.count { return .init(rowID: row.id, done: true, freedBytes: 0) }
+        if removed > 0 { explain() }
+        if removed == approved.count { return .init(rowID: row.id, done: true, freedBytes: credited, warnings: warnings) }
         if let problem { result.problems = [problem] }
         guard removed > 0 else { return result }
         let skipped = approved.count - removed
         let kept = reconciled ? String(skipped) : problem ?? String(skipped)
         return .init(rowID: row.id, done: false, problems: problem.map { [$0] } ?? [],
-                     freedBytes: 0, skippedItems: skipped,
-                     partialDeletion: .init(deletedFolders: [String(removed)], keptFolders: [kept]))
+                     freedBytes: credited, skippedItems: skipped,
+                     partialDeletion: .init(deletedFolders: [String(removed)], keptFolders: [kept]), warnings: warnings)
     }
 
     private func removedCount(_ approved: [ToolCommand], _ session: CleanupDeveloperToolSession) -> Int? {
@@ -126,7 +150,8 @@ struct DockerCleanupSource: CleanupSource {
            "Docker no puede limitar esta operación a los elementos revisados. No se borró nada.")
     }
 
-    private func discover(_ docker: String, _ session: CleanupDeveloperToolSession, home: String) -> [CleanupRow] {
+    private func discover(_ docker: String, _ session: CleanupDeveloperToolSession, home: String,
+                          onUsage: (String) -> Void = { _ in }) -> [CleanupRow] {
         let context = session.run(.init(executable: docker, arguments: [
             "context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"
         ], timeout: 5))
@@ -136,7 +161,7 @@ struct DockerCleanupSource: CleanupSource {
             guard let host = try? JSONDecoder().decode(String.self, from: Data(context.stdout.utf8)),
                   override.isEmpty || override == host || (!selected.isEmpty && selected != "default") else { return [] }
             if let endpoint = localHost(host, home: home) {
-                return discover(docker, session, home: home, verifiedHost: endpoint)
+                return discover(docker, session, home: home, verifiedHost: endpoint, onUsage: onUsage)
             }
             // Never substitute another daemon for a remote or unrecognized context.
             return []
@@ -144,21 +169,21 @@ struct DockerCleanupSource: CleanupSource {
         guard !context.timedOut, !context.launchFailed, override.isEmpty, selected.isEmpty else { return [] }
         if defaultSocketExists() {
             guard let endpoint = localHost("unix:///var/run/docker.sock", home: home) else { return [] }
-            return discover(docker, session, home: home, verifiedHost: endpoint)
+            return discover(docker, session, home: home, verifiedHost: endpoint, onUsage: onUsage)
         }
         var paths = ["/.docker/run/docker.sock", "/.orbstack/run/docker.sock",
                      "/Library/Containers/com.docker.docker/Data/docker.raw.sock"]
         paths += CacheSourceSupport.children(home + "/.colima").filter { !$0.hasPrefix(".") }.map { "/.colima/" + $0 + "/docker.sock" }
         for path in paths {
             guard let endpoint = localHost("unix://" + home + path, home: home) else { continue }
-            let rows = discover(docker, session, home: home, verifiedHost: endpoint)
+            let rows = discover(docker, session, home: home, verifiedHost: endpoint, onUsage: onUsage)
             if !rows.isEmpty { return rows }
         }
         return []
     }
 
     private func discover(_ docker: String, _ session: CleanupDeveloperToolSession, home: String,
-                          verifiedHost: String) -> [CleanupRow] {
+                          verifiedHost: String, onUsage: (String) -> Void) -> [CleanupRow] {
         // Pin the inspected socket for daemon requests, even if the configured context changes.
         var local = session
         local.environment.removeValue(forKey: "DOCKER_CONTEXT")
@@ -182,11 +207,10 @@ struct DockerCleanupSource: CleanupSource {
             engine = "Docker Desktop"
             guard guest == #""docker-desktop" "docker desktop""# else { return [] }
         }
-        let usage = local.run(.init(executable: docker, arguments: [
-            "system", "df", "--format", "{{json .}}"
-        ], timeout: 20, extraEnvironment: endpoint))
+        let usage = local.run(.init(executable: docker, arguments: Self.dfArguments, timeout: 20, extraEnvironment: endpoint))
         guard local.succeeded(usage) else { return [] }
 
+        onUsage(usage.stdout)
         let usageByType = Self.parseDF(usage.stdout)
         guard !usageByType.isEmpty else { return [] }
         let query = Self.query(docker, local, endpoint)
@@ -361,27 +385,26 @@ struct DockerCleanupSource: CleanupSource {
         return "unix://" + physical
     }
 
-    static func parseDF(_ output: String) -> [String: Int64] {
-        struct Entry: Decodable {
-            let type: String
-            let reclaimable: String?
+    private static let dfArguments = ["system", "df", "--format", "{{json .}}"]
 
-            enum CodingKeys: String, CodingKey {
-                case type = "Type", reclaimable = "Reclaimable"
-            }
+    struct DFEntry: Decodable {
+        let type: String
+        let size: String?
+        let reclaimable: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "Type", size = "Size", reclaimable = "Reclaimable"
         }
+    }
 
+    static func parseDF(_ output: String, _ field: KeyPath<DFEntry, String?> = \.reclaimable) -> [String: Int64] {
         let decoder = JSONDecoder()
         var totals: [String: Int64] = [:]
         for line in output.split(whereSeparator: \.isNewline) {
-            guard let entry = try? decoder.decode(Entry.self, from: Data(line.utf8)) else { return [:] }
-            let value: String?
-            switch entry.type {
-            case "Containers", "Images", "Build Cache", "Local Volumes": value = entry.reclaimable
-            default: continue
-            }
+            guard let entry = try? decoder.decode(DFEntry.self, from: Data(line.utf8)) else { return [:] }
+            guard ["Containers", "Images", "Build Cache", "Local Volumes"].contains(entry.type) else { continue }
             guard totals[entry.type] == nil else { return [:] }
-            totals[entry.type] = value.flatMap(parseSize)
+            totals[entry.type] = entry[keyPath: field].flatMap(parseSize)
         }
         return totals
     }

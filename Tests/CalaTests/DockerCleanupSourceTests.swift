@@ -157,7 +157,8 @@ final class DockerCleanupSourceTests: XCTestCase {
         // Both tags of `web` moved to a new image. Docker lists the old one only with --all.
         setImages(fixture, [(used, ["base:1"]), (unused, ["old:1"]), (stoppedImage, webTags), (api, apiTags)])
         var removing = 0
-        ctx.deletionProgress = { _ in
+        ctx.deletionProgress = {
+            guard case .phase = $0 else { return }
             removing += 1
             guard removing == 2 else { return }
             self.setImages(fixture, [(self.used, ["base:1"]), (self.stoppedImage, self.webTags)])
@@ -205,7 +206,8 @@ final class DockerCleanupSourceTests: XCTestCase {
             let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
             // Runs right before each removal: the third one is `api`.
             var removals = 0
-            ctx.deletionProgress = { _ in
+            ctx.deletionProgress = {
+                guard case .phase = $0 else { return }
                 removals += 1
                 guard removals == 2 else { return }
                 self.setImages(fixture, [(self.used, ["base:1"]), (self.api, self.apiTags)])
@@ -225,7 +227,8 @@ final class DockerCleanupSourceTests: XCTestCase {
             var ctx = fixture.context(), stop = false, removing = 0
             ctx.isCancelled = { stop }
             let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
-            ctx.deletionProgress = { _ in
+            ctx.deletionProgress = {
+                guard case .phase = $0 else { return }
                 removing += 1
                 guard removing == 2 else { return }
                 if cancelled { stop = true } else { fixture.runner.outputs[self.containers] = .failure() }
@@ -246,7 +249,8 @@ final class DockerCleanupSourceTests: XCTestCase {
         fixture.runner.outputs[["image", "rm", "--no-prune"] + apiTags] = .failure()
         let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
         var removals = 0
-        ctx.deletionProgress = { _ in
+        ctx.deletionProgress = {
+            guard case .phase = $0 else { return }
             removals += 1
             // `api` lost a tag before Docker refused the rest: the image is still there, so it counts as kept.
             if removals == 3 { self.setImages(fixture, [(self.used, ["base:1"]), (self.unused, ["old:1"]), (self.api, ["api:2"])]) }
@@ -287,6 +291,24 @@ final class DockerCleanupSourceTests: XCTestCase {
         XCTAssertEqual(result.skippedItems, 1)
         XCTAssertEqual(result.partialDeletion?.deletedFolders, ["128"])
         XCTAssertEqual(result.partialDeletion?.keptFolders, [try XCTUnwrap(result.problems.first)])
+    }
+
+    func testCreditsWhatDockerSaysItFreed() throws {
+        let fixture = try docker()
+        func line(_ size: String, _ reclaimable: String) -> String {
+            #"{"Type":"Images","Size":"\#(size)","Reclaimable":"\#(reclaimable)"}"# + "\n"
+        }
+        fixture.runner.outputs[df] = .success(line("5GB", "2GB (40%)"))
+        let ctx = fixture.context()
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+        XCTAssertEqual(row.estimate?.bytes, 2_000_000_000)
+        fixture.runner.after[["image", "rm", "--no-prune", unused]] = { runner in
+            runner.outputs[self.df] = .success(line("3.5GB", "500MB (14%)"))
+        }
+        let result = source.perform(row, ctx)
+        XCTAssertTrue(result.done)
+        XCTAssertEqual(result.freedBytes, 1_500_000_000)
+        XCTAssertFalse(result.warnings.isEmpty)
     }
 
     func testForwardedUnixSocketDoesNotContactDaemon() throws {

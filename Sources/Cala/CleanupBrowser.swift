@@ -63,7 +63,7 @@ final class CleanupFocusReturnWatcher {
     /// Call when a deletion starts. Replaces any guard left from an earlier deletion.
     static func beginOperation() {
         current?.stop()
-        let watcher = CleanupFocusReturnWatcher(calaWasActive: NSApp.isActive)
+        let watcher = CleanupFocusReturnWatcher(calaWasActive: NSApp?.isActive ?? false)
         current = watcher
         watcher.start()
     }
@@ -136,52 +136,115 @@ extension CleanupRow {
 
 /// One consent snapshot and at most one quit/reopen cycle per browser across profiles.
 /// Used on the cleanup worker, after the engine validates the discovery generation.
+///
+/// A browser with a lot open can need more than half a minute to quit, and one that asks about unsaved work waits
+/// for the owner. It is never forced: a browser that has not finished is kept, and can be tried again.
+/// 1. `beginQuitting` before the first row, so browsers close while other rows are deleted.
+/// 2. `prepare` for each browser row, best after the others. It waits for the rest of the time limit.
+/// 3. `waitForLateQuits` after the last row. The rows it names answered `.timedOut` and can be prepared again.
+/// 4. `reopen` at the very end.
 final class CleanupBrowserSession: BrowserCleanupHandling {
+    private enum State {
+        /// The request was accepted. The browser may still be running.
+        case quitting([URL], deadline: TimeInterval)
+        case closed([URL])
+        /// Final for this run: it was not approved, it refused to quit, or somebody opened it again.
+        case blocked(BrowserCleanupIssue.Reason, [URL])
+
+        var urls: [URL] {
+            switch self {
+            case .quitting(let urls, _), .closed(let urls), .blocked(_, let urls): return urls
+            }
+        }
+    }
+
     private let controller: BrowserAppController
     private let approved: Set<String>
     private let timeout: TimeInterval
-    private var requested: [String: [URL]] = [:]
-    private var blocked: [String: BrowserCleanupIssue.Reason] = [:]
+    private var states: [String: State] = [:]
+    /// Called about once per second on the cleanup worker, with the browser that is still closing.
+    var onWaiting: ((_ name: String, _ elapsed: TimeInterval) -> Void)?
+    /// Ends the wait early, for example when the owner cancels. The browser row is then kept as `.timedOut`.
+    var stopWaiting: () -> Bool = { false }
 
-    init(approved: Set<String>, controller: BrowserAppController, timeout: TimeInterval = 10) {
+    init(approved: Set<String>, controller: BrowserAppController, timeout: TimeInterval = 120) {
         self.approved = approved
         self.controller = controller
         self.timeout = timeout
     }
 
+    /// Asks every approved browser in `rows` that is open to quit, and returns without waiting.
+    func beginQuitting(_ rows: [CleanupRow], _ ctx: CleanupContext) {
+        for row in rows where row.source == .browsers { _ = start(row, ctx) }
+    }
+
     func prepare(_ row: CleanupRow, _ ctx: CleanupContext) -> BrowserPreparation {
         guard let key = row.requiresClosedApps.first else { return .alreadyIdle }
-        if let reason = blocked[key] { return .blocked(reason) }
-        if let urls = requested[key] {
+        switch start(row, ctx) {
+        case nil: return .alreadyIdle
+        case .blocked(let reason, _): return .blocked(reason)
+        case .closed(let urls):
             if isRunning(row, ctx) { return .blocked(.opened) }
             noteClosed(urls)
             return .closed
+        case .quitting(let urls, let deadline):
+            guard wait(for: row, key, urls, until: deadline, ctx) else { return .blocked(.timedOut) }
+            noteClosed(urls)
+            return .closed
         }
-        let apps = ctx.refreshRunningApps()
-        guard row.appBlockReason(apps) != nil else { return .alreadyIdle }
-        let ids = row.openBrowserIDs(apps)
-        guard !ids.isEmpty, ids.isSubset(of: approved) else {
-            blocked[key] = .opened
-            return .blocked(.opened)
-        }
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        let urls = controller.requestQuit(bundleIDs: ids)
-        guard !urls.isEmpty else {
-            blocked[key] = .quitFailed
-            return .blocked(.quitFailed)
-        }
-        requested[key] = urls
-        repeat {
-            if row.appBlockReason(ctx.refreshRunningApps()) == nil && !controller.hasProcesses(in: urls) {
-                noteClosed(urls)   // Only now is the exit confirmed; before this it was just a quit request.
-                return .closed
+    }
+
+    /// Gives the browsers of `rows` that did not quit in time one more bounded wait, all of them together.
+    /// Returns the rows whose browser has now quit: prepare and perform those again. The rest stay `.timedOut`.
+    func waitForLateQuits(_ rows: [CleanupRow], _ ctx: CleanupContext, atMost limit: TimeInterval = 60) -> [CleanupRow] {
+        let deadline = ProcessInfo.processInfo.systemUptime + limit
+        return rows.filter { row in
+            guard let key = row.requiresClosedApps.first, let state = states[key] else { return false }
+            switch state {
+            case .closed: return true
+            case .blocked: return false
+            case .quitting(let urls, _): return wait(for: row, key, urls, until: deadline, ctx)
             }
-            if ProcessInfo.processInfo.systemUptime >= deadline {
-                blocked[key] = .timedOut
-                return .blocked(.timedOut)
+        }
+    }
+
+    /// Nil when the browser is not open and was not closed by Cala.
+    private func start(_ row: CleanupRow, _ ctx: CleanupContext) -> State? {
+        guard let key = row.requiresClosedApps.first else { return nil }
+        if let state = states[key] { return state }
+        let apps = ctx.refreshRunningApps()
+        guard row.appBlockReason(apps) != nil else { return nil }
+        let ids = row.openBrowserIDs(apps)
+        let state: State
+        if ids.isEmpty || !ids.isSubset(of: approved) {
+            state = .blocked(.opened, [])
+        } else {
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            let urls = controller.requestQuit(bundleIDs: ids)
+            state = urls.isEmpty ? .blocked(.quitFailed, []) : .quitting(urls, deadline: deadline)
+        }
+        states[key] = state
+        return state
+    }
+
+    /// Helpers can outlive the application, so its processes must be gone too. Always looks at least once.
+    private func wait(for row: CleanupRow, _ key: String, _ urls: [URL], until deadline: TimeInterval, _ ctx: CleanupContext) -> Bool {
+        let began = ProcessInfo.processInfo.systemUptime
+        var told = -TimeInterval.infinity
+        while true {
+            if row.appBlockReason(ctx.refreshRunningApps()) == nil, !controller.hasProcesses(in: urls) {
+                states[key] = .closed(urls)   // Only now is the exit confirmed; before this it was just a quit request.
+                return true
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now >= deadline || stopWaiting() || ctx.isCancelled() { return false }
+            if now - told >= 1 {
+                told = now
+                onWaiting?(row.title, now - began)
+                ctx.deletionProgress?(.phase(.checking))
             }
             Thread.sleep(forTimeInterval: 0.1)
-        } while true
+        }
     }
 
     private func noteClosed(_ urls: [URL]) {
@@ -190,19 +253,22 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
 
     func isRunning(_ row: CleanupRow, _ ctx: CleanupContext) -> Bool {
         guard let key = row.requiresClosedApps.first else { return row.appBlockReason(ctx.refreshRunningApps()) != nil }
-        if blocked[key] != nil { return true }
-        let running = row.appBlockReason(ctx.refreshRunningApps()) != nil
-            || (requested[key].map { controller.hasProcesses(in: $0) } ?? false)
-        if running { blocked[key] = .opened }
+        let state = states[key]
+        switch state {
+        case .blocked, .quitting: return true
+        case .closed, nil: break
+        }
+        let urls = state?.urls ?? []
+        let running = row.appBlockReason(ctx.refreshRunningApps()) != nil || (!urls.isEmpty && controller.hasProcesses(in: urls))
+        if running { states[key] = .blocked(.opened, urls) }
         return running
     }
 
     func reopen() {
-        for url in Set(requested.values.flatMap({ $0 })) where !controller.hasProcesses(in: [url]) {
+        for url in Set(states.values.flatMap(\.urls)) where !controller.hasProcesses(in: [url]) {
             controller.reopen(url)
             CleanupHistory.activeRun?.noteReopenedApp(url.deletingPathExtension().lastPathComponent)
         }
-        requested.removeAll()
-        blocked.removeAll()
+        states.removeAll()
     }
 }

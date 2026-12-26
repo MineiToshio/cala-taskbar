@@ -108,17 +108,40 @@ struct ProjectSpaceSource: CleanupSource {
         return estimate(row.dependencyFolders)
     }
 
-    /// The measured offer owns the approval. A fresh inventory may narrow it.
-    func recheckInventory(_ row: CleanupRow, _ ctx: CleanupContext, onForeignOwner: ((uid_t) -> Void)? = nil) -> CleanupRow? {
+    /// The measured offer owns the approval. A fresh inventory may narrow it. Each folder answers for itself:
+    /// `onKept` gives the reason of every one left out, or nil if it no longer exists.
+    func recheckInventory(_ row: CleanupRow, _ ctx: CleanupContext,
+                          onKept: ((_ path: String, _ reason: String?) -> Void)? = nil) -> CleanupRow? {
         var folders: [WorktreeRegenerableDir] = []
-        for offered in row.dependencyFolders {
-            guard !ctx.isCancelled(), let approved = offered.pinnedInventory else { return nil }
-            if WorktreeDirectoryID.read(offered.path) != offered.identity { continue }
-            guard let checked = pin(offered, in: row, ctx, onForeignOwner: onForeignOwner), let current = checked.pinnedInventory,
-                  approved.covers(current) else { return nil }
+        for offered in row.dependencyFolders where !ctx.isCancelled() {
+            var info = stat()
+            if lstat(offered.path, &info) != 0, errno == ENOENT {
+                onKept?(offered.path, nil)
+                continue
+            }
+            guard WorktreeDirectoryID.read(offered.path) == offered.identity else {
+                onKept?(offered.path, tx("the folder was replaced after the scan, so it was kept. Scan again to delete it.",
+                                         "la carpeta se reemplazó después del análisis y se conservó. Vuelve a analizar para borrarla."))
+                continue
+            }
+            var foreign = false, repository = false
+            guard let approved = offered.pinnedInventory,
+                  let checked = pin(offered, in: row, ctx, onForeignOwner: { _ in foreign = true }, onRepository: { repository = true }),
+                  let current = checked.pinnedInventory else {
+                onKept?(offered.path, foreign ? CleanupFS.foreignFilesMessage
+                    : repository ? tx("it contains a Git repository, so it was kept.", "contiene un repositorio de Git y se conservó.")
+                    : tx("Cala could not check all its files, so it was kept. Scan again.",
+                         "Cala no pudo revisar todos sus archivos y la conservó. Vuelve a analizar."))
+                continue
+            }
+            guard approved.covers(current) else {
+                onKept?(offered.path, tx("it has new or changed files since the scan, so it was kept. Scan again to delete it.",
+                                         "tiene archivos nuevos o cambiados desde el análisis y se conservó. Vuelve a analizar para borrarla."))
+                continue
+            }
             folders.append(checked)
         }
-        guard !folders.isEmpty else { return nil }
+        guard !folders.isEmpty, !ctx.isCancelled() else { return nil }
         var checked = row
         apply(folders, to: &checked)
         checked.estimate = estimate(folders)
@@ -126,13 +149,15 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     private func pin(_ offered: WorktreeRegenerableDir, in row: CleanupRow, _ ctx: CleanupContext,
-                     onForeignOwner: ((uid_t) -> Void)? = nil) -> WorktreeRegenerableDir? {
+                     onForeignOwner: ((uid_t) -> Void)? = nil, onRepository: (() -> Void)? = nil) -> WorktreeRegenerableDir? {
         guard !ctx.isCancelled(), let root = row.revealPath,
               let relative = WorktreeCleanupCore.relative(offered.path, to: root),
               CacheSourceSupport.isRealDirectory(root), WorktreeCleanupCore.realDirectoryChain(wt: root, rel: relative),
               WorktreeDirectoryID.read(offered.path) == offered.identity,
-              let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner, onForeignOwner: onForeignOwner),
-              !inventory.holdsBareRepository, WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
+              let inventory = WorktreeCleanupCore.pinnedInventory(offered.path, isCancelled: ctx.isCancelled, entryOwner: ctx.entryOwner, onForeignOwner: onForeignOwner)
+        else { return nil }
+        guard !inventory.holdsBareRepository else { onRepository?(); return nil }
+        guard WorktreeDirectoryID.read(offered.path) == offered.identity else { return nil }
         var pinned = offered
         pinned.pinnedInventory = inventory
         return pinned
@@ -160,76 +185,103 @@ struct ProjectSpaceSource: CleanupSource {
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
-        let unavailable = CleanupRunResult(rowID: row.id, done: false,
-                                           problems: [tx("The project folder is no longer available.", "La carpeta del proyecto ya no está disponible.")])
-        guard !ctx.isCancelled(), row.source == .projects, row.isSelectable,
+        func refused(_ reason: String) -> CleanupRunResult {
+            .init(rowID: row.id, done: false, problems: [reason], freedBytes: 0, deletionWasBlocked: true)
+        }
+        let cancelled = tx("The operation was canceled.", "Se canceló la operación.")
+        guard !ctx.isCancelled() else { return refused(cancelled) }
+        guard row.source == .projects, row.isSelectable,
               case let .removeItems(planned) = row.operation, !planned.isEmpty,
               planned == row.dependencyFolders.map(\.path),
               let root = row.revealPath, let first = row.dependencyFolders.first,
               row.id == Self.rowID(root, verified: first.verifiedLock),
-              row.dependencyFolders.allSatisfy({ $0.verifiedLock == first.verifiedLock }),
-              ctx.sameVolumeAsHome(root), let project = ctx.refreshProjects().first(where: { $0.repoRoot == root }) else { return unavailable }
+              row.dependencyFolders.allSatisfy({ $0.verifiedLock == first.verifiedLock }) else {
+            return refused(tx("\(row.title): this selection is not valid. Scan again.",
+                              "\(row.title): esta selección no es válida. Vuelve a analizar."))
+        }
         let paths = CleanupDiscoveryPaths(home: ctx.home)
-        guard paths.directory(root)?.path == root else { return unavailable }
-        var foreignOwner: uid_t?
-        guard let current = recheckInventory(row, ctx, onForeignOwner: { foreignOwner = $0 }) else {
-            if foreignOwner != nil {
-                return .init(rowID: row.id, done: false, problems: [CleanupFS.foreignFilesMessage], deletionWasBlocked: true)
-            }
-            let changed = tx("\(row.title): changed since the scan and was kept.",
-                             "\(row.title): cambió desde el análisis, no se borró.")
-            return .init(rowID: row.id, done: false, problems: [changed], freedBytes: 0, deletionWasBlocked: true)
+        guard paths.directory(root)?.path == root else {
+            return refused(tx("\(row.title): the project folder is no longer available.",
+                              "\(row.title): la carpeta del proyecto ya no está disponible."))
         }
-        if !row.sharedAccess.users.isEmpty && current.paths != planned {
-            return .init(rowID: row.id, done: false, problems: [CleanupRow.sharedUseWarning], deletionWasBlocked: true)
+        guard ctx.sameVolumeAsHome(root) else {
+            return refused(tx("\(row.title): the project is on another volume, so it was kept.",
+                              "\(row.title): el proyecto está en otro volumen y se conservó."))
         }
+        guard let project = ctx.refreshProjects().first(where: { $0.repoRoot == root }) else {
+            return refused(tx("\(row.title): Cala no longer finds this project, so it was kept. Scan again.",
+                              "\(row.title): Cala ya no encuentra este proyecto y lo conservó. Vuelve a analizar."))
+        }
+        func name(_ path: String) -> String { WorktreeCleanupCore.relative(path, to: root) ?? path }
         // The scan's newest activity may belong to another group in this
         // project. Only more recent activity on the selected roots is a veto.
-        if first.verifiedLock, let scanned = row.lastUsed {
-            guard let latest = lastDependencyActivity(current.paths, since: project.lastOpened ?? .distantPast),
-                  latest <= scanned else { return unavailable }
+        if first.verifiedLock, let scanned = row.lastUsed, let opened = project.lastOpened, opened > scanned {
+            return refused(tx("\(row.title): the project was used after the scan, so it was kept. Scan again to delete it.",
+                              "\(row.title): el proyecto se usó después del análisis y se conservó. Vuelve a analizar para borrarlo."))
         }
-        guard !ctx.isCancelled() else { return unavailable }
+        var problems: [String] = []
+        var completed: Set<String> = []
+        let current = recheckInventory(row, ctx) { path, reason in
+            if let reason { problems.append(name(path) + ": " + reason) } else { completed.insert(path) }
+        }
+        guard !ctx.isCancelled() else { return refused(cancelled) }
+        guard let current else {
+            return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: 0,
+                         skippedItems: problems.count, deletionWasBlocked: !problems.isEmpty)
+        }
+        if !row.sharedAccess.users.isEmpty && current.paths != planned { return refused(CleanupRow.sharedUseWarning) }
 
         let claimed = protectedPaths(ctx)
-        var problems: [String] = []
+        let blocked = problems.count
         var freedBytes: Int64 = 0
         var deleted: [String] = []
-        var completed: Set<String> = []
+        let retry = CleanupFS.UsageRetry()
+        let progress = CleanupFS.FileProgress(total: current.dependencyFolders.reduce(0) { $0 + ($1.pinnedInventory?.fileCount ?? 0) },
+                                              bytes: row.estimate?.bytes, report: ctx.deletionProgress)
         for offered in current.dependencyFolders {
             let path = offered.path
-            guard let approved = row.identities[path],
-                  CleanupFS.Identity.read(path) == approved,
-                  eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx),
-                  !ctx.isCancelled() else {
-                problems.append(path + ": " + tx("The folder is in use or could not be verified.", "La carpeta está en uso o no se pudo verificar."))
+            func keep(_ reason: String) { problems.append(name(path) + ": " + reason) }
+            guard !ctx.isCancelled() else { keep(cancelled); continue }
+            if offered.verifiedLock, let scanned = row.lastUsed {
+                guard let latest = lastDependencyActivity([path], since: .distantPast), latest <= scanned else {
+                    keep(CleanupFS.changedSinceScan)
+                    continue
+                }
+            }
+            guard let approved = row.identities[path], CleanupFS.Identity.read(path) == approved else {
+                keep(CleanupFS.changedSinceScan)
                 continue
             }
-            var didUnlink = false
+            guard eligible(path, in: root, paths: paths, claimed: claimed, ctx: ctx) else {
+                keep(tx("this folder now belongs to other work or a protected location, so it was kept.",
+                        "esta carpeta ahora pertenece a otro trabajo o a una ubicación protegida y se conservó."))
+                continue
+            }
+            var didUnlink = false, protected = true
             let problem = CleanupFS.deletePinnedFolder(offered, approved: approved, ctx: ctx, beforeDelete: beforeDelete, validate: {
-                guard let permission = offered.projectPermission else { return false }
-                return WorktreeCleanupCore.isIgnored(wt: root, path: path)
+                guard let permission = offered.projectPermission else { protected = false; return false }
+                protected = WorktreeCleanupCore.isIgnored(wt: root, path: path)
                     && WorktreeCleanupCore.projectPermission(wt: root, path: path) == permission
-                    && WorktreeDirectoryID.read(path) == offered.identity
-            }, recordDeletedBytes: { freedBytes += $0 }, didUnlink: { didUnlink = true })
+                return protected && WorktreeDirectoryID.read(path) == offered.identity
+            }, recordDeletedBytes: { freedBytes += $0; progress.recovered($0) }, retry: retry, willDelete: progress.start, didUnlink: { isDirectory in
+                didUnlink = true
+                if !isDirectory { progress.removed() }
+            })
             if didUnlink { deleted.append(path) }
-            if let problem { problems.append(path + ": " + problem) }
-            else { completed.insert(path) }
+            if let problem {
+                keep(protected ? problem
+                    : tx("the project’s Git rules or lockfile changed after the scan, so it was kept. Scan again.",
+                         "las reglas de Git o el archivo de bloqueo del proyecto cambiaron después del análisis, y se conservó. Vuelve a analizar."))
+            } else { completed.insert(path) }
         }
-        let kept = Set(planned).subtracting(current.paths)
-        problems += kept.sorted().map { path in
-            let name = WorktreeCleanupCore.relative(path, to: root) ?? path
-            return tx("\(name): changed since the scan and was kept.", "\(name): cambió desde el análisis, no se borró.")
-        }
-        func names(_ paths: [String]) -> [String] {
-            paths.map { WorktreeCleanupCore.relative($0, to: root) ?? $0 }.sorted()
-        }
+        progress.finish()
+        func names(_ paths: [String]) -> [String] { paths.map(name).sorted() }
         let retained = Set(planned).subtracting(completed)
         let partial = !deleted.isEmpty && !retained.isEmpty
             ? CleanupPartialDeletion(deletedFolders: names(deleted), keptFolders: names(Array(retained))) : nil
         return .init(rowID: row.id, done: problems.isEmpty, problems: problems,
-                     freedBytes: freedBytes, skippedItems: problems.count, deletionWasBlocked: !kept.isEmpty,
-                     partialDeletion: partial)
+                     freedBytes: freedBytes, skippedItems: problems.count,
+                     deletionWasBlocked: blocked > 0 || (!problems.isEmpty && deleted.isEmpty), partialDeletion: partial)
     }
 
     private func lastActivity(_ project: DiscoveredProject, preview: Bool) -> Date? {
