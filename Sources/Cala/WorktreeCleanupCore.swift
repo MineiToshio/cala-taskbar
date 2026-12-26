@@ -174,7 +174,9 @@ struct WorktreeIgnoredLossSummary: Equatable {
     private static let patchExtensions = Set(["patch", "diff"].map { Data($0.utf8) })
 
     init(_ paths: Set<Data>, regenerableFolders: Set<String> = []) {
-        let generated = Set(regenerableFolders.map { Data($0.utf8) })
+        let folderNames = Set(regenerableFolders.map { Data($0.utf8) })
+        let plain = folderNames.allSatisfy(WorktreeFileNames.isPlain)
+        let generated = plain ? folderNames : Set(folderNames.map(WorktreeFileNames.composed))
         var counts: [Data: (total: Int, generated: Int)] = [:]
         var rebuilt = Set<Data>()
         var explicit: [Data] = []
@@ -184,7 +186,7 @@ struct WorktreeIgnoredLossSummary: Equatable {
             let leaf = path.suffix(from: path.index(after: path.lastIndex(of: 47) ?? slash))
             // Environment files, patches and loose source drafts may be someone's work.
             // Name them explicitly even when a surrounding ignored folder usually rebuilds.
-            let parent = Self.generatedParent(of: path, known: generated)
+            let parent = Self.generatedParent(of: path, known: generated, plain: plain)
             let fileExtension = leaf.lastIndex(of: 46).map { leaf.suffix(from: leaf.index(after: $0)) }
             let parentName = parent?.split(separator: 47).last
             let looseSource = parent.map { $0.count + leaf.count + 1 == path.count } == true
@@ -207,11 +209,11 @@ struct WorktreeIgnoredLossSummary: Equatable {
         explicitPaths = explicit.sorted { $0.lexicographicallyPrecedes($1) }
         rebuildFolders = rebuilt.map { String(decoding: $0, as: UTF8.self) }.sorted()
     }
-    private static func generatedParent(of path: Data, known: Set<Data>) -> Data? {
+    private static func generatedParent(of path: Data, known: Set<Data>, plain: Bool) -> Data? {
         guard !known.isEmpty else { return nil }
         for separator in path.indices where path[separator] == 47 {
             let prefix = path.prefix(upTo: separator)
-            guard known.contains(prefix) else { continue }
+            guard known.contains(plain ? prefix : WorktreeFileNames.composed(prefix)) else { continue }
             if prefix.split(separator: 47).last == Data(".turbo".utf8) {
                 let child = path.suffix(from: separator + 1)
                 guard let relative = String(data: child, encoding: .utf8),
@@ -220,6 +222,42 @@ struct WorktreeIgnoredLossSummary: Equatable {
             return prefix
         }
         return nil
+    }
+}
+
+/// Matches the names Git lists with the ones on disk. Finder and most apps store "ñ" as "n" plus a combining tilde. With
+/// core.precomposeunicode, Git lists that file with a single "ñ", and macOS opens the same file by either name.
+/// An exact match always wins. What is saved, compared and deleted stays bound to the file's identity, not to this.
+struct WorktreeFileNames {
+    private let exact: Set<Data>
+    private let byComposed: [Data: Data]
+    /// Two of the names differ only in how their accents are stored.
+    let ambiguous: Bool
+
+    init(_ names: Set<Data>) {
+        exact = names
+        var composed: [Data: Data] = [:], ambiguous = false
+        for name in names where !Self.isPlain(name) {
+            if composed.updateValue(name, forKey: Self.composed(name)) != nil { ambiguous = true }
+        }
+        byComposed = composed
+        self.ambiguous = ambiguous
+    }
+
+    /// The listed name of the same file, or nil.
+    func match(_ name: Data) -> Data? {
+        if exact.contains(name) { return name }
+        return byComposed.isEmpty || Self.isPlain(name) ? nil : byComposed[Self.composed(name)]
+    }
+
+    func contains(_ name: Data) -> Bool { match(name) != nil }
+    func containsAll(_ names: Set<Data>) -> Bool { names.allSatisfy(contains) }
+    /// Names without a match stay as they are, so a later comparison fails on them.
+    func matching(_ names: Set<Data>) -> Set<Data> { Set(names.map { match($0) ?? $0 }) }
+
+    static func isPlain(_ name: Data) -> Bool { name.allSatisfy { $0 < 128 } }
+    static func composed(_ name: Data) -> Data {
+        isPlain(name) ? name : Data(String(decoding: name, as: UTF8.self).precomposedStringWithCanonicalMapping.utf8)
     }
 }
 
@@ -1472,9 +1510,10 @@ enum WorktreeCleanupCore {
         var i = 0
         while i < tokens.count {
             let t = tokens[i]; i += 1
-            guard t.count >= 4 else { continue }
-            let xy = String(t.prefix(2))
-            let path = String(t.dropFirst(3))
+            guard t.utf8.count >= 4 else { continue }
+            // By bytes: a name can start with a combining accent, which Swift joins to the space before it.
+            let xy = String(decoding: t.utf8.prefix(2), as: UTF8.self)
+            let path = String(decoding: t.utf8.dropFirst(3), as: UTF8.self)
             if xy.first == "R" || xy.first == "C" || xy.last == "R" || xy.last == "C" { i += 1 }
             result.append((xy, path))
         }
@@ -1603,7 +1642,7 @@ enum WorktreeCleanupCore {
         defer { close(root) }
         var result: [String: String] = [:]
         for path in paths {
-            let parts = path.split(separator: "/").map(String.init)
+            let parts = pathComponents(path)
             guard let name = parts.last else { continue }
             let parent = descend(dup(root), parts.dropLast())
             guard parent >= 0 else { continue }
@@ -1829,6 +1868,9 @@ enum WorktreeCleanupCore {
         var links = Set<ino_t>()
         var ignored = Set<Data>()
         var ignoredPrefix: String?
+        var composed = Set<Data>()
+        let listed = WorktreeFileNames(files.listed), ignoredNames = WorktreeFileNames(files.ignored)
+        let ignoredFolders = WorktreeFileNames(files.directories)
         var complete = true
         var metadataCount = 0
         let pathLength = path.utf8.count
@@ -1843,24 +1885,28 @@ enum WorktreeCleanupCore {
             }
             if absolute == path { return kind == FTS_D }
             let name = String(decoding: absolute.utf8.dropFirst(pathLength + 1), as: UTF8.self)
-            let leaf = name.split(separator: "/").last ?? ""
-            guard !CleanupFS.isRecoveryName(String(leaf)),
+            let leaf = String(decoding: name.utf8.split(separator: 47).last ?? "".utf8[...], as: UTF8.self)
+            guard !CleanupFS.isRecoveryName(leaf),
                   leaf.lowercased() != ".git" || (name == ".git" && kind == FTS_F) else {
                 complete = false
                 return false
             }
-            if ignoredPrefix.map({ !name.hasPrefix($0) }) == true { ignoredPrefix = nil }
+            if ignoredPrefix.map({ !name.utf8.starts(with: $0.utf8) }) == true { ignoredPrefix = nil }
             let key = Data(name.utf8)
             if kind == FTS_D {
-                if ignoredPrefix == nil && files.directories.contains(key) { ignoredPrefix = name + "/" }
+                if ignoredPrefix == nil && ignoredFolders.contains(key) { ignoredPrefix = name + "/" }
                 return true
             }
             guard kind == FTS_F || kind == FTS_SL || kind == FTS_SLNONE else {
                 complete = false
                 return false
             }
-            if ignoredPrefix != nil || files.ignored.contains(key) { ignored.insert(key) }
-            else if name != ".git", !files.listed.contains(key) {
+            if !WorktreeFileNames.isPlain(key), !composed.insert(WorktreeFileNames.composed(key)).inserted {
+                complete = false
+                return false
+            }
+            if ignoredPrefix != nil || ignoredNames.contains(key) { ignored.insert(key) }
+            else if name != ".git", !listed.contains(key) {
                 complete = false
                 return false
             }
@@ -1888,11 +1934,12 @@ enum WorktreeCleanupCore {
             bytes = 0
             links.removeAll()
             ignored.removeAll()
+            composed.removeAll()
             ignoredPrefix = nil
             metadataCount = 0
             walk(path, shouldContinue: { complete && !isCancelled() }, inspect)
         }
-        guard complete, !isCancelled(), files.ignored.isSubset(of: ignored),
+        guard complete, !isCancelled(), WorktreeFileNames(ignored).containsAll(files.ignored),
               !holdsBareRepository(ignored), WorktreeDirectoryID.read(path) == id else { return nil }
         var remaining = CleanupLimits.snapshotMaxBytes
         var omitted = Set<String>()
@@ -1966,13 +2013,14 @@ enum WorktreeCleanupCore {
               let admin = node.adminPath, let metadata = registrationInventory(admin, head: node.head, isCancelled: isCancelled, entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
               let inventory = pinnedInventory(node.path, linkedWorktree: true, isCancelled: isCancelled,
                                               entryOwner: entryOwner, onForeignOwner: { foreignOwner = $0 }),
-              let ignored = ignoredLosses(node.path), !holdsBareRepository(ignored) else { return }
+              let ignoredNames = ignoredLosses(node.path), !holdsBareRepository(ignoredNames) else { return }
         // An ignore rule proves exclusion from Git, never that the contents can be recreated.
-        // Reconcile byte-for-byte so that normalization or a collapsed Git entry cannot hide a file.
+        // Reconcile file by file so that a collapsed Git entry cannot hide one. Only the way accents are stored may differ.
+        let ignored = WorktreeFileNames(inventory.files).matching(ignoredNames)
         let listed = WorktreeGit.readData(["ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd: node.path)
         guard listed.status == 0, readWarning(listed.err) == nil,
-              inventory.files.subtracting(ignored).subtracting([Data(".git".utf8)])
-                .isSubset(of: Set(listed.out.split(separator: 0).map { Data($0) })) else { return }
+              WorktreeFileNames(Set(listed.out.split(separator: 0).map { Data($0) }))
+                .containsAll(inventory.files.subtracting(ignored).subtracting([Data(".git".utf8)])) else { return }
         node.omittedFiles = []
         if node.mayExceedSnapshotLimits || node.verificationProblem != nil || node.filterReview != nil {
             guard let raw = try? rawTree(node) else { return }
@@ -2017,12 +2065,14 @@ enum WorktreeCleanupCore {
     /// The only non-file exception is the verified Git registration pointer.
     private static func covered(_ inventory: PinnedInventory, by raw: RawTree, ignored: Set<Data>) -> Bool {
         let physical = inventory.files.subtracting([Data(".git".utf8)])
-        let omitted = Set(raw.omitted.keys.map { Data($0.utf8) })
+        let names = WorktreeFileNames(physical)
+        let omitted = names.matching(Set(raw.omitted.keys.map { Data($0.utf8) }))
         var stored = Set<Data>()
         for record in raw.records.split(separator: 0) {
             guard let tab = record.firstIndex(of: 9),
                   stored.insert(Data(record[record.index(after: tab)...])).inserted else { return false }
         }
+        stored = names.matching(stored)
         let losses = ignored.union(omitted)
         return losses.isSubset(of: physical) && stored.isDisjoint(with: losses)
             && physical.subtracting(losses).isSubset(of: stored)
@@ -2308,7 +2358,8 @@ enum WorktreeCleanupCore {
                     warnings?(tx("Check the temporary folder kept at ", "Revisa la carpeta temporal conservada en ") + staging.directory.path)
                 }
             }
-            let saved = try saveWork(node, objectEnv: staging.environment, temporaryDirectory: temporaryDirectory)
+            var saved = try saveWork(node, objectEnv: staging.environment, temporaryDirectory: temporaryDirectory)
+            try saved.raw.useNames(WorktreeFileNames(approved.files))
             // Ignore rules and the snapshot budget may have changed since the
             // confirmation. Compare the paths already in memory before publishing.
             guard admin == (saved.index as NSString).deletingLastPathComponent,
@@ -2824,6 +2875,19 @@ enum WorktreeCleanupCore {
         var omitted: [String: String] = [:]
         var budgetUsed: Int64 = 0
 
+        /// Keys the versions by the names on disk. The records keep the names Git uses.
+        mutating func useNames(_ names: WorktreeFileNames) throws {
+            func renamed(_ values: [Data: String]) throws -> [Data: String] {
+                try Dictionary(values.map { (names.match($0.key) ?? $0.key, $0.value) }) { a, b in
+                    // Two names in Git, one file on this disk.
+                    guard a == b else { throw snapshotChanged }
+                    return a
+                }
+            }
+            versions = try renamed(versions)
+            hardLinkVersions = try renamed(hardLinkVersions)
+        }
+
         mutating func reserve(_ path: String, _ st: stat, size: Int64) -> Bool {
             let cost = CleanupLimits.snapshotCost(size)
             guard size <= CleanupLimits.snapshotMaxFile, cost <= CleanupLimits.snapshotMaxBytes - budgetUsed else {
@@ -2835,7 +2899,7 @@ enum WorktreeCleanupCore {
         }
     }
     private struct SavedWork {
-        let raw: RawTree
+        var raw: RawTree
         let index: String
         let indexState: String
         let ref: String
@@ -2910,7 +2974,7 @@ enum WorktreeCleanupCore {
             }
         }
         func visit(_ path: String, indexID: String? = nil, sparseMode: String? = nil) throws {
-            let components = path.split(separator: "/").map(String.init)
+            let components = pathComponents(path)
             guard let name = components.last, !components.contains("..") else { throw snapshotChanged }
             let parent = descend(dup(root), components.dropLast())
             defer { if parent >= 0 { close(parent) } }
@@ -3210,6 +3274,8 @@ enum WorktreeCleanupCore {
         var entries: [Data: PinnedInventory.Entry] = [:]
         var allocated: Int64 = 0
         var losses = Set<Data>(), aggregateCount = 0
+        let listed = WorktreeFileNames(preview?.listed ?? []), ignoredNames = WorktreeFileNames(preview?.ignored ?? [])
+        let ignoredFolders = WorktreeFileNames(preview?.directories ?? [])
         var countedHardLinks = Set<ino_t>()
         func visit(_ parent: Int32, _ prefix: String, _ expected: stat, aggregate: Data? = nil) -> Bool {
             if let aggregate {
@@ -3255,12 +3321,12 @@ enum WorktreeCleanupCore {
             let key = Data(rel.utf8)
             var entry = PinnedInventory.Entry(version: entryVersion(st), inode: st.st_ino, type: st.st_mode & S_IFMT)
             var group = aggregate
-            if let preview {
+            if preview != nil {
                 if st.st_mode & S_IFMT == S_IFDIR {
-                    if preview.directories.contains(key) { group = key; aggregateCount += 1 }
-                } else if group != nil || preview.ignored.contains(key) {
+                    if ignoredFolders.contains(key) { group = key; aggregateCount += 1 }
+                } else if group != nil || ignoredNames.contains(key) {
                     guard losses.insert(key).inserted else { return false }
-                } else if rel != ".git" && !preview.listed.contains(key) {
+                } else if rel != ".git" && !listed.contains(key) {
                     return false
                 }
             }
@@ -3308,9 +3374,12 @@ enum WorktreeCleanupCore {
               WorktreeDirectoryID.read(dir) == id else { return nil }
         let m = root.st_mtimespec
         let version = "\(id.device):\(id.inode):\(id.birthSeconds):\(id.birthNanoseconds):\(root.st_mode):\(root.st_size):\(m.tv_sec).\(m.tv_nsec)"
-        guard preview?.ignored.isSubset(of: losses) != false else { return nil }
-        return PinnedInventory(root: version, identity: id, entries: entries, allocatedBytes: allocated,
-                               previewLosses: losses, aggregateCount: aggregateCount)
+        guard preview.map({ WorktreeFileNames(losses).containsAll($0.ignored) }) != false else { return nil }
+        let inventory = PinnedInventory(root: version, identity: id, entries: entries, allocatedBytes: allocated,
+                                        previewLosses: losses, aggregateCount: aggregateCount)
+        // Git's list could not tell such files apart.
+        guard !linkedWorktree || !WorktreeFileNames(inventory.files).ambiguous else { return nil }
+        return inventory
     }
 
     private static func entryVersion(_ st: stat) -> String {
@@ -4305,8 +4374,14 @@ enum WorktreeCleanupCore {
         return String(cString: r)
     }
 
+    /// Splits by bytes. A name that starts with a combining accent would hide the "/" before it from `split`.
+    private static func pathComponents(_ path: String) -> [String] {
+        path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+    }
+
     static func relative(_ path: String, to base: String) -> String? {
         let b = base.hasSuffix("/") ? base : base + "/"
+        if path.utf8.starts(with: b.utf8) { return String(decoding: path.utf8.dropFirst(b.utf8.count), as: UTF8.self) }
         return path.hasPrefix(b) ? String(path.dropFirst(b.count)) : nil
     }
 
@@ -4371,7 +4446,8 @@ enum WorktreeCleanupCore {
 
     private static func refSafe(_ s: String) -> String {
         let bad = CharacterSet(charactersIn: " ~^:?*[\\@{}").union(.controlCharacters)
-        var out = String(s.unicodeScalars.map { bad.contains($0) ? "-" : Character($0) })
+        // Git lists its references with composed accents, and the published ones are compared by bytes.
+        var out = String(s.precomposedStringWithCanonicalMapping.unicodeScalars.map { bad.contains($0) ? "-" : Character($0) })
         while out.hasPrefix(".") { out.removeFirst() }
         while out.contains("..") { out = out.replacingOccurrences(of: "..", with: ".") }
         if out.hasSuffix(".lock") { out += "-" }
