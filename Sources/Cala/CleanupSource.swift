@@ -324,6 +324,8 @@ enum CleanupDeletionUpdate {
     case bytesDeleted(Int64, total: Int64)
     /// A complete sentence about what the row is waiting for. The next update clears it.
     case waiting(String)
+    /// A complete sentence about how the row is being deleted. It stays until the row ends.
+    case note(String)
 }
 
 struct CleanupContext {

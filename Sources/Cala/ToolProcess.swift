@@ -256,10 +256,13 @@ struct ToolLocator: ToolLocating {
 enum ToolProcess: ToolRunning {
     case live
 
+    static var workingDirectories: String {
+        FileManager.default.temporaryDirectory.appendingPathComponent("cala-tools-\(getuid())", isDirectory: true).path
+    }
+
     /// Makes an empty private cwd. The caller removes the returned directory after the command.
     static func makeWorkingDirectory() -> String? {
-        let parent = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cala-tools-\(getuid())", isDirectory: true).path
+        let parent = workingDirectories
         guard mkdir(parent, 0o700) == 0 || errno == EEXIST else { return nil }
         var info = stat()
         guard lstat(parent, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,

@@ -149,7 +149,7 @@ final class PermanentDeletionTests: XCTestCase {
             switch update {
             case let .phase(phase): phases.append(phase)
             case let .filesDeleted(deleted, total): counts.append(.init(deleted: deleted, total: total))
-            case .bytesDeleted, .waiting: break
+            case .bytesDeleted, .waiting, .note: break
             }
         }, recordDeletedBytes: { deletedBytes += $0 })
         XCTAssertNil(issue)

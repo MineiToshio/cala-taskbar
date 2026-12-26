@@ -277,6 +277,26 @@ struct AgentHistorySource: CleanupSource {
         var reduced = server.flatMap { store.reducedCodex($0, reducedOpener(ctx)) }
         defer { reduced?.close() }
         var restarts = 0
+        // The index that the open servers use.
+        var openIndex: String?
+        /// Replaces the servers. Whatever comes next is checked after this, because starting one takes time.
+        func reopenServer() {
+            server?.close()
+            server = serverOpener(ctx).flatMap(store.codexServer)
+            // Codex may have been updated meanwhile.
+            if server?.version != reduced?.version {
+                reduced?.close()
+                reduced = nil
+            }
+            openIndex = nil
+            explainSpeed()
+        }
+        func explainSpeed() {
+            guard let server, !CodexReducedHome.knows(server) else { return }
+            ctx.deletionProgress?(.note(tx("This version of Codex deletes conversations more slowly.",
+                                           "Esta versión de Codex borra las conversaciones más despacio.")))
+        }
+        explainSpeed()
         var group: (range: Range<Int>, items: [String: HistoryItem])?
         // Bounds how long a run can wait for an index that keeps failing.
         var patience: TimeInterval = 30
@@ -328,9 +348,26 @@ struct AgentHistorySource: CleanupSource {
             processes.look()
             return Self.use(paths, ctx, processes)
         }
+        /// The checks made right before a deletion, again, for what is left of it: Codex can wait half a minute for a
+        /// lock before it refuses. Nil when nothing changed.
+        func changeSinceChecked(_ id: String, _ item: HistoryItem, _ paths: [String]) -> CodexDeletion? {
+            let rest = item.members.filter { paths.contains($0.path) && !HistoryStore.isGone($0.path) }
+            switch patiently({ store.codexFamily(id, of: item, partlyDeleted: rest.count < paths.count) }) {
+            case .failure: return .lost
+            case .success(nil): return .changed
+            case .success: break
+            }
+            // Only its records are left.
+            guard !rest.isEmpty else { return nil }
+            switch use(rest.map(\.path)) {
+            case .open: return .inUse
+            case .unknown: return .unverified
+            case .closed: return store.codexStillIdle(item, only: rest) ? nil : .changed
+            }
+        }
         /// Codex's own deletion of one thread and the descendants it knows about. `folder` is set when Codex
         /// needs to see nothing else.
-        func removeThread(_ id: String, _ command: ToolCommand, _ folder: String?, _ paths: [String]) -> CodexDeletion {
+        func removeThread(_ id: String, of item: HistoryItem, _ command: ToolCommand, _ folder: String?, _ paths: [String]) -> CodexDeletion {
             if let folder, let small = reduced {
                 let result = CleanupTiming.measure("Codex reduced deletion") { small.delete(id, in: folder, isCancelled: ctx.isCancelled) }
                 if result == .deleted || result == .inUse { return result }
@@ -340,18 +377,20 @@ struct AgentHistorySource: CleanupSource {
                     // Files still there: check the conversation again first. Files gone: let Codex finish its records.
                     if paths.contains(where: { !HistoryStore.isGone($0) }) { return .lost }
                 }
-                // Whatever it could not do is for Codex with everything in sight to decide.
+                // Whatever it could not do is for Codex with everything in sight to decide, if nothing changed meanwhile.
+                if let change = changeSinceChecked(id, item, paths) { return change }
             }
             if let running = server {
                 let result = CleanupTiming.measure("Codex server deletion") { running.delete(id, isCancelled: ctx.isCancelled) }
                 switch result {
-                case .deleted, .inUse, .refused: return result
                 case .unsupported, .lost:
                     running.close()
+                    server = nil
                     // It can only have failed for a reason of its own. Try once more, then use the command.
                     restarts += 1
-                    server = result == .lost && restarts < 2 && !request.isCancelled() && !request.stopRequested() ? serverOpener(ctx).flatMap(store.codexServer) : nil
+                    if result == .lost, restarts < 2, !request.isCancelled(), !request.stopRequested() { reopenServer() }
                     return result
+                default: return result
                 }
             }
             var command = command
@@ -379,7 +418,7 @@ struct AgentHistorySource: CleanupSource {
                 guard !ctx.isCancelled() else { continue }
                 finishing = true
                 defer { finishing = false; index += 1 }
-                guard let fresh = checked else {
+                guard checked != nil else {
                     skipped += 1
                     note(item, "kept", reason: changedOrInUse)
                     continue
@@ -401,9 +440,9 @@ struct AgentHistorySource: CleanupSource {
                 }
                 var removed: Int64 = 0
                 let issues = CleanupFS.removeItems(paths, context: actionContext, approvedProcesses: [],
-                    verifySession: { closedProcesses in
-                        // Closing an approved process can flush data. Recheck the complete conversation in that case.
-                        guard let current = closedProcesses ? store.recheckClaudeFiles(item) : fresh else { return false }
+                    verifySession: { _ in
+                        // The look at the processes takes time, and an agent can write or start meanwhile.
+                        guard let current = store.recheckClaudeFiles(item) else { return false }
                         return store.claudeSessionStillMatches(current, approved: item, filter: filter)
                     },
                     recordDeletedBytes: { removed += $0 })
@@ -469,6 +508,16 @@ struct AgentHistorySource: CleanupSource {
                     continue
                 case .success: break
                 }
+                // An updated Codex started a new index. The open servers would delete only from the old one.
+                if let known = openIndex, known != store.indexPath, server != nil || reduced != nil {
+                    reduced?.close()
+                    reduced = nil
+                    if server != nil { reopenServer() }
+                    openIndex = nil
+                    group = nil
+                    continue
+                }
+                openIndex = store.indexPath
                 // Codex (the app, its app-server or CLI workers) may stay open. A transcript of the family that any
                 // process holds open, or whose use cannot be checked, keeps the family.
                 let state = use(fresh.row.paths)
@@ -515,7 +564,7 @@ struct AgentHistorySource: CleanupSource {
                 defer { finishing = false }
                 ctx.deletionProgress?(.phase(.deleting))
                 let paths = fresh.members.map(\.path)
-                var outcome = removeThread(id, command, folder, paths)
+                var outcome = removeThread(id, of: fresh, command, folder, paths)
                 func remaining() -> [(id: String, path: String)] { fresh.members.filter { !HistoryStore.isGone($0.path) } }
                 var left = remaining()
                 // The server stopped, or cannot do this, and nothing was deleted: check again and use what is left.
@@ -535,7 +584,7 @@ struct AgentHistorySource: CleanupSource {
                         guard state == .closed else { continue }
                         let folder = reduced?.folder(for: fresh)
                         guard store.codexStillIdle(fresh, only: own) else { continue }
-                        let next = removeThread(member.id, command, folder, own.map(\.path))
+                        let next = removeThread(member.id, of: fresh, command, folder, own.map(\.path))
                         openMembers = openMembers || next == .inUse
                         if outcome.succeeded { outcome = next }
                     }
@@ -565,6 +614,12 @@ struct AgentHistorySource: CleanupSource {
                 } else if outcome == .inUse {
                     inUse += 1
                     note(item, "kept", reason: isOpen, threads: fresh.threadIDs)
+                } else if outcome == .changed {
+                    skipped += 1
+                    note(item, "kept", reason: changedOrInUse, threads: fresh.threadIDs)
+                } else if outcome == .unverified {
+                    unverified += 1
+                    note(item, "kept", reason: usageUnknown, threads: fresh.threadIDs)
                 } else {
                     failed += 1
                     let problem = outcome.succeeded ? codexLeftFiles : codexFailed
@@ -1057,11 +1112,12 @@ private final class HistoryStore {
     }
 
     /// The threads that Codex's index has now under `root`, when they are the approved ones and nothing about them
-    /// changed. The root of the item needs all of them; a subagent that outlived it, some.
-    func codexFamily(_ root: String, of item: HistoryItem) -> Result<Set<String>?, CodexUnreadable> {
+    /// changed. The root of the item needs all of them; a subagent that outlived it, some. With `partlyDeleted`,
+    /// Codex already deleted others, or all.
+    func codexFamily(_ root: String, of item: HistoryItem, partlyDeleted: Bool = false) -> Result<Set<String>?, CodexUnreadable> {
         guard let threads = threadStates([root], onlyRoots: root == item.members.first?.id)?[root, default: []] else { return .failure(.index) }
         let approved = Dictionary(item.indexed.map { ($0.id, $0) }) { first, _ in first }
-        guard !threads.isEmpty, root != item.members.first?.id || threads.count == approved.count,
+        guard partlyDeleted || (!threads.isEmpty && (root != item.members.first?.id || threads.count == approved.count)),
               threads.allSatisfy({ thread in
                   approved[thread.id].map {
                       $0.updated_at == thread.updated_at && $0.archived == thread.archived && $0.rollout_path == thread.rollout_path
@@ -1101,7 +1157,10 @@ private final class HistoryStore {
     /// Nil unless `server` is a Codex whose deletion is known in detail. Any other one does all the work itself.
     func reducedCodex(_ server: CodexThreadDeleting, _ open: AgentHistorySource.OpenCodexServer?) -> CodexReducedHome? {
         guard let codex, let open, let tool = verifiedCodex(), let version = server.version,
-              CodexReducedHome.knownVersions.contains(version) else { return nil }
+              CodexReducedHome.knows(server) else { return nil }
+        CodexReducedHome.removeStale()
+        // Until Codex has read every transcript into its index, only the complete one may open it.
+        guard indexIsComplete() else { return nil }
         return CodexReducedHome(codex: codex, version: version, tool: tool, environment: toolEnvironment, open: open, ctx: ctx)
     }
 
@@ -1521,14 +1580,21 @@ private final class HistoryStore {
         return nil
     }
 
-    /// Read the index once per discovery, with the live WAL visible. Execution
-    /// restricts the same query to the approved roots and their descendants.
-    /// Never writes to Codex's files. Nil means the index could not be read, not that it is empty.
-    func threadStates(_ ids: [String]? = nil, onlyRoots: Bool = true) -> [String: [CodexCleanupThread]]? {
+    private func indexIsComplete() -> Bool {
+        withIndex { _, query, _ in query("SELECT status FROM backfill_state", false) } == "complete\n"
+    }
+
+    /// The index read last. A later version of Codex can start another one.
+    private(set) var indexPath: String?
+
+    /// Opens Codex's index with the live WAL visible. Never writes to Codex's files.
+    /// `current` tells, after the queries, whether they all read the same index.
+    private func withIndex<T>(_ read: (_ db: String, _ query: (_ sql: String, _ json: Bool) -> String?, _ current: () -> Bool) -> T?) -> T? {
         guard let codex, let files = names(codex) else { return nil }
         let stores = files.filter { $0.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil }
         guard let latest = stores.max(by: { $0.compare($1, options: .numeric) == .orderedAscending }) else { return nil }
         let db = codex + "/" + latest
+        indexPath = db
         for path in [db, db + "-wal", db + "-shm", db + "-journal"] {
             var info = stat()
             if lstat(path, &info) == 0 {
@@ -1564,7 +1630,7 @@ private final class HistoryStore {
             isLive || version("") == main && version("-wal") == wal && version("-shm") == nil
         }
         guard stillCurrent() else { return nil }
-        func query(_ sql: String, json: Bool = false) -> String? {
+        func query(_ sql: String, _ json: Bool) -> String? {
             let options = ["-init", "/dev/null", "-readonly", "-cmd", ".timeout 2000"] + (json ? ["-json"] : [])
             let limit = json ? 16 * 1024 * 1024 : 256 * 1024
             return CleanupTiming.measure("conversation index") {
@@ -1578,82 +1644,90 @@ private final class HistoryStore {
                 return output.stdout
             }
         }
-        if indexColumns[db] == nil {
-            guard let columns = query("SELECT name FROM pragma_table_info('threads')") else { return nil }
-            indexColumns[db] = Set(columns.split(separator: "\n").map(String.init))
-        }
-        if !storesWithEdges.contains(db) {
-            guard let tables = query("SELECT name FROM sqlite_master WHERE name='thread_spawn_edges'") else { return nil }
-            if !tables.isEmpty { storesWithEdges.insert(db) }
-        }
-        guard let columns = indexColumns[db], columns.isSuperset(of: ["id", "updated_at", "rollout_path"]) else { return nil }
-        var edges: [String] = []
-        if storesWithEdges.contains(db) {
-            edges.append("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
-        }
-        if columns.contains("source") {
-            // Older stores record the parent in the subagent's source metadata.
-            edges.append("""
-                SELECT json_extract(source, '$.subagent.thread_spawn.parent_thread_id'), id
-                FROM threads WHERE CASE WHEN json_valid(source)
-                    THEN json_type(source, '$.subagent.thread_spawn.parent_thread_id')='text' ELSE 0 END
-                """)
-        }
-        if columns.contains("attached_thread_parent_id") {
-            edges.append("SELECT attached_thread_parent_id, id FROM threads WHERE attached_thread_parent_id IS NOT NULL")
-        }
-        if edges.isEmpty { edges = ["SELECT NULL, NULL WHERE 0"] }
-        let archive = columns.contains("archived") ? "t.archived" : "0"
-        // The latest of every activity time the index records for the thread.
-        let activity = "max(" + (["t.updated_at"]
-            + (columns.contains("updated_at_ms") ? ["coalesce(t.updated_at_ms / 1000.0, 0)"] : [])
-            + (columns.contains("recency_at") ? ["coalesce(t.recency_at, 0)"] : [])
-            + (columns.contains("recency_at_ms") ? ["coalesce(t.recency_at_ms / 1000.0, 0)"] : [])
-            + ["0"]).joined(separator: ", ") + ")"
-        let limit = ids.map { "AND id IN (" + $0.map { "'" + $0 + "'" }.joined(separator: ",") + ")" } ?? ""
-        let cwd = columns.contains("cwd") ? "t.cwd" : "NULL"
-        let sql = """
-            WITH RECURSIVE edges(parent, child) AS (\(edges.joined(separator: " UNION "))),
-            parents(child, ids, known) AS (
-                SELECT child, group_concat(parent), max(parent IN (SELECT id FROM threads)) FROM edges
-                    WHERE parent IS NOT NULL GROUP BY child
-            ),
-            family(root, member) AS (
-                -- A subagent whose parent is gone is a conversation of its own. Nothing else would ever delete it.
-                SELECT id, id FROM threads WHERE \(onlyRoots ? "id NOT IN (SELECT child FROM parents WHERE known)" : "1")
-                    \(limit)
-                UNION
-                SELECT family.root, edges.child FROM family JOIN edges ON edges.parent=family.member
-            ),
-            normalized(id, path) AS (
-                SELECT id, CASE WHEN substr(rollout_path, -10) = '.jsonl.zst'
-                    THEN substr(rollout_path, 1, length(rollout_path)-4) ELSE rollout_path END FROM threads
-            ),
-            paths(path, copies) AS (SELECT path, count(*) FROM normalized GROUP BY path)
-            SELECT family.root AS root_id, family.member AS id, \(activity) AS updated_at,
-                \(archive) AS archived, t.rollout_path, \(cwd) AS cwd,
-                coalesce(paths.copies, 0) AS path_count,
-                CASE WHEN family.member=family.root THEN parents.ids END AS missing_parents
-            FROM family LEFT JOIN threads t ON t.id=family.member LEFT JOIN normalized n ON n.id=t.id LEFT JOIN paths ON paths.path=n.path
-                LEFT JOIN parents ON parents.child=family.member
-            """
-        guard let output = query(sql, json: true), stillCurrent() else { return nil }
-        if output.isEmpty { return [:] }
-        let decoder = JSONDecoder()
-        // A missing child/index field excludes its family, not unrelated results from this batch.
-        guard let rows = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [[String: Any]] else { return nil }
-        var threads: [String: [CodexCleanupThread]] = [:]
-        var invalid = Set<String>()
-        for row in rows {
-            guard let root = row["root_id"] as? String else { return nil }
-            guard let data = try? JSONSerialization.data(withJSONObject: row),
-                  let entry = try? decoder.decode(CodexCleanupThread.self, from: data) else {
-                invalid.insert(root)
-                continue
+        return read(db, query, stillCurrent)
+    }
+
+    /// Read the index once per discovery. Execution restricts the same query to the approved roots and their
+    /// descendants. Nil means the index could not be read, not that it is empty.
+    func threadStates(_ ids: [String]? = nil, onlyRoots: Bool = true) -> [String: [CodexCleanupThread]]? {
+        withIndex { db, query, isCurrent in
+            if indexColumns[db] == nil {
+                guard let columns = query("SELECT name FROM pragma_table_info('threads')", false) else { return nil }
+                indexColumns[db] = Set(columns.split(separator: "\n").map(String.init))
             }
-            threads[root, default: []].append(entry)
+            if !storesWithEdges.contains(db) {
+                guard let tables = query("SELECT name FROM sqlite_master WHERE name='thread_spawn_edges'", false) else { return nil }
+                if !tables.isEmpty { storesWithEdges.insert(db) }
+            }
+            guard let columns = indexColumns[db], columns.isSuperset(of: ["id", "updated_at", "rollout_path"]) else { return nil }
+            var edges: [String] = []
+            if storesWithEdges.contains(db) {
+                edges.append("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
+            }
+            if columns.contains("source") {
+                // Older stores record the parent in the subagent's source metadata.
+                edges.append("""
+                    SELECT json_extract(source, '$.subagent.thread_spawn.parent_thread_id'), id
+                    FROM threads WHERE CASE WHEN json_valid(source)
+                        THEN json_type(source, '$.subagent.thread_spawn.parent_thread_id')='text' ELSE 0 END
+                    """)
+            }
+            if columns.contains("attached_thread_parent_id") {
+                edges.append("SELECT attached_thread_parent_id, id FROM threads WHERE attached_thread_parent_id IS NOT NULL")
+            }
+            if edges.isEmpty { edges = ["SELECT NULL, NULL WHERE 0"] }
+            let archive = columns.contains("archived") ? "t.archived" : "0"
+            // The latest of every activity time the index records for the thread.
+            let activity = "max(" + (["t.updated_at"]
+                + (columns.contains("updated_at_ms") ? ["coalesce(t.updated_at_ms / 1000.0, 0)"] : [])
+                + (columns.contains("recency_at") ? ["coalesce(t.recency_at, 0)"] : [])
+                + (columns.contains("recency_at_ms") ? ["coalesce(t.recency_at_ms / 1000.0, 0)"] : [])
+                + ["0"]).joined(separator: ", ") + ")"
+            let limit = ids.map { "AND id IN (" + $0.map { "'" + $0 + "'" }.joined(separator: ",") + ")" } ?? ""
+            let cwd = columns.contains("cwd") ? "t.cwd" : "NULL"
+            let sql = """
+                WITH RECURSIVE edges(parent, child) AS (\(edges.joined(separator: " UNION "))),
+                parents(child, ids, known) AS (
+                    SELECT child, group_concat(parent), max(parent IN (SELECT id FROM threads)) FROM edges
+                        WHERE parent IS NOT NULL GROUP BY child
+                ),
+                family(root, member) AS (
+                    -- A subagent whose parent is gone is a conversation of its own. Nothing else would ever delete it.
+                    SELECT id, id FROM threads WHERE \(onlyRoots ? "id NOT IN (SELECT child FROM parents WHERE known)" : "1")
+                        \(limit)
+                    UNION
+                    SELECT family.root, edges.child FROM family JOIN edges ON edges.parent=family.member
+                ),
+                normalized(id, path) AS (
+                    SELECT id, CASE WHEN substr(rollout_path, -10) = '.jsonl.zst'
+                        THEN substr(rollout_path, 1, length(rollout_path)-4) ELSE rollout_path END FROM threads
+                ),
+                paths(path, copies) AS (SELECT path, count(*) FROM normalized GROUP BY path)
+                SELECT family.root AS root_id, family.member AS id, \(activity) AS updated_at,
+                    \(archive) AS archived, t.rollout_path, \(cwd) AS cwd,
+                    coalesce(paths.copies, 0) AS path_count,
+                    CASE WHEN family.member=family.root THEN parents.ids END AS missing_parents
+                FROM family LEFT JOIN threads t ON t.id=family.member LEFT JOIN normalized n ON n.id=t.id LEFT JOIN paths ON paths.path=n.path
+                    LEFT JOIN parents ON parents.child=family.member
+                """
+            guard let output = query(sql, true), isCurrent() else { return nil }
+            if output.isEmpty { return [:] }
+            let decoder = JSONDecoder()
+            // A missing child/index field excludes its family, not unrelated results from this batch.
+            guard let rows = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [[String: Any]] else { return nil }
+            var threads: [String: [CodexCleanupThread]] = [:]
+            var invalid = Set<String>()
+            for row in rows {
+                guard let root = row["root_id"] as? String else { return nil }
+                guard let data = try? JSONSerialization.data(withJSONObject: row),
+                      let entry = try? decoder.decode(CodexCleanupThread.self, from: data) else {
+                    invalid.insert(root)
+                    continue
+                }
+                threads[root, default: []].append(entry)
+            }
+            return threads.filter { !invalid.contains($0.key) }
         }
-        return threads.filter { !invalid.contains($0.key) }
     }
 
     private func codexItem(_ id: String, threads: [CodexCleanupThread]?, files: [String: [String]], tool: String,
@@ -1720,6 +1794,8 @@ enum CodexDeletion: Equatable {
     case unsupported
     /// The server ended or stopped answering, so the outcome is unknown.
     case lost
+    /// Cala did not ask: it changed, or its use could not be checked, after another Codex could not delete it.
+    case changed, unverified
 
     /// From the exit of `codex delete`. Nil output means it was canceled before starting.
     init(_ output: ToolOutput?) {
@@ -1736,7 +1812,7 @@ enum CodexDeletion: Equatable {
         switch self {
         case .deleted: return .init(status: 0, stdout: "", stderr: "", timedOut: false, launchFailed: false)
         case let .refused(output): return output
-        case .inUse, .unsupported: return .init(status: 1, stdout: "", stderr: "", timedOut: false, launchFailed: false)
+        case .inUse, .unsupported, .changed, .unverified: return .init(status: 1, stdout: "", stderr: "", timedOut: false, launchFailed: false)
         case .lost: return .init(status: -1, stdout: "", stderr: "", timedOut: true, launchFailed: false)
         }
     }
@@ -1764,19 +1840,26 @@ extension CodexThreadDeleting {
 fileprivate final class CodexReducedHome {
     /// Add a version only after comparing its deletion code and its results on a copy (docs/cleanup-deletion-review.md).
     static let knownVersions: Set<String> = ["0.180.0"]
+    static func knows(_ server: CodexThreadDeleting) -> Bool { server.version.map(knownVersions.contains) == true }
 
+    let version: String?
     private let codex: String
     private let home: String
+    /// Held while the home is in use. macOS frees it if Cala ends in any way.
+    private let lock: Int32
     private let server: CodexThreadDeleting
     private let references: CodexReferences
     private var referencesAreComplete = false
     private var namedThreads: (version: CleanupPreviewCache.Version?, text: String)?
     private(set) var isLost = false
+    private var isClosed = false
 
     init?(codex: String, version: String, tool: String, environment: [String: String],
           open: AgentHistorySource.OpenCodexServer, ctx: CleanupContext) {
         guard Self.supports(codex), let folder = ToolProcess.makeWorkingDirectory() else { return nil }
         let home = WorktreeCleanupCore.realPath(folder)
+        // Before the first link, which is what identifies a home that can be removed.
+        guard let lock = Self.lock(home) else { rmdir(home); return nil }
         var links = [(codex + "/thread-writer-locks", home + "/thread-writer-locks")]
         var info = stat()
         if lstat(codex + "/config.toml", &info) == 0 { links.append((codex + "/config.toml", home + "/config.toml")) }
@@ -1785,13 +1868,44 @@ fileprivate final class CodexReducedHome {
         environment["CODEX_SQLITE_HOME"] = environment["CODEX_SQLITE_HOME"] ?? codex
         guard links.allSatisfy({ symlink($0.0, $0.1) == 0 }), let server = open(tool, environment, home, ctx.isCancelled) else {
             try? FileManager.default.removeItem(atPath: home)
+            Darwin.close(lock)
             return nil
         }
+        self.version = version
         self.codex = codex
         self.home = home
+        self.lock = lock
         self.server = server
         references = CodexReferences(codex)
         if server.version != version { close(); return nil }
+    }
+
+    /// Nil when it is not a folder of ours, or another Cala is using it. The folder itself is opened, never a link.
+    private static func lock(_ home: String) -> Int32? {
+        let fd = open(home, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var opened = stat(), named = stat()
+        guard fstat(fd, &opened) == 0, opened.st_uid == getuid(), flock(fd, LOCK_EX | LOCK_NB) == 0,
+              // Another Cala may have removed it between both.
+              lstat(home, &named) == 0, named.st_ino == opened.st_ino, named.st_dev == opened.st_dev else {
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    /// Homes of a Cala that ended without removing its own. Other commands use the same place, so a home is known by
+    /// its link to the writer locks, and one in use by its lock.
+    static func removeStale() {
+        let parent = WorktreeCleanupCore.realPath(ToolProcess.workingDirectories)
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [] where name.hasPrefix("run-") {
+            let home = parent + "/" + name
+            var info = stat()
+            guard lstat(home + "/thread-writer-locks", &info) == 0, info.st_mode & S_IFMT == S_IFLNK, let lock = lock(home) else { continue }
+            defer { Darwin.close(lock) }
+            // Removing a link never touches what it points to.
+            try? FileManager.default.removeItem(atPath: home)
+        }
     }
 
     /// Settings and data that Codex looks for next to `sessions`, and that this home does not have.
@@ -1849,8 +1963,11 @@ fileprivate final class CodexReducedHome {
 
     func close() {
         server.close()
+        guard !isClosed else { return }
+        isClosed = true
         // Only links and the files Codex creates in any new home. Removing a link never touches what it points to.
         try? FileManager.default.removeItem(atPath: home)
+        Darwin.close(lock)
     }
 }
 
@@ -2064,12 +2181,14 @@ final class CodexAppServer: CodexThreadDeleting {
         CodexAppServer(executable, environment, codexHome: codexHome, isCancelled: isCancelled)
     }
 
-    /// Without Codex's background jobs over the transcripts, which are for the complete folder.
+    /// Without Codex's background jobs over the transcripts, which are for the complete folder, nor its catalog of
+    /// plugins, which every new home would download again.
     static func openReduced(_ executable: String, _ environment: [String: String], _ codexHome: String,
                             _ isCancelled: () -> Bool) -> CodexThreadDeleting? {
         CodexAppServer(executable, environment, codexHome: codexHome,
                        options: ["-c", "features.local_thread_store_compression=false",
-                                 "-c", "features.background_paginated_rollout_migration=false"], isCancelled: isCancelled)
+                                 "-c", "features.background_paginated_rollout_migration=false",
+                                 "-c", "features.plugins=false"], isCancelled: isCancelled)
     }
 
     init?(_ executable: String, _ environment: [String: String], codexHome: String, options: [String] = [],

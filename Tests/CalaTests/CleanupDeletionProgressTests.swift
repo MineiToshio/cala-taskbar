@@ -112,11 +112,15 @@ final class CleanupDeletionProgressTests: XCTestCase {
         XCTAssertEqual(run.snapshot().waitingMessage, "Waiting for Codex.")
         run.report(.filesDeleted(1, total: 4))
         XCTAssertNil(run.snapshot().waitingMessage)
+        run.report(.note("This one is slower."))
+        run.report(.filesDeleted(2, total: 4))
+        XCTAssertEqual(run.snapshot().note, "This one is slower.", "It stays while the row lasts")
         let partial = CleanupPartialDeletion(deletedFolders: ["A"], keptFolders: ["B"], notRun: "C")
         XCTAssertEqual(partial.detail, tx("A (kept: B) · not run: C", "A (conservado: B) · sin ejecutar: C"))
         XCTAssertEqual(CleanupPartialDeletion(deletedFolders: ["A"], keptFolders: [], notRun: "C").detail,
                        tx("A · not run: C", "A · sin ejecutar: C"))
         run.finish(deleted: false, bytes: 4_000, reason: nil, partial: partial)
+        XCTAssertNil(run.snapshot().note)
         let breakdown = run.snapshot().breakdown
         XCTAssertEqual([breakdown.deleted, breakdown.retained.bytes, breakdown.pending.bytes, breakdown.difference], [4_000, 0, 6_000, 0])
     }

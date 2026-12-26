@@ -468,6 +468,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
         var waiting: (name: String, seconds: Int)?
         /// What the current item is waiting for, in the source's own words.
         var waitingMessage: String?
+        /// What the owner should know about the current item while it lasts, also in the source's words.
+        var note: String?
         var deleted = 0
         var partial = 0
         var notExecuted = 0
@@ -758,6 +760,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             latest.current = nil
             latest.waiting = nil
             latest.waitingMessage = nil
+            latest.note = nil
             latest.currentFraction = 0
             latest.currentBytes = 0
             latest.currentTotal = 0
@@ -787,6 +790,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             latest.waitingMessage = nil
             switch update {
             case let .waiting(message): latest.waitingMessage = message
+            case let .note(message): latest.note = message
             case let .phase(phase):
                 guard let current = active, current.phase != phase else { return }
                 active?.phases.append((phase, clock() - current.started))
@@ -871,6 +875,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             latest.current = nil
             latest.waiting = nil
             latest.waitingMessage = nil
+            latest.note = nil
             latest.currentFraction = 0
             latest.currentBytes = 0
             latest.currentTotal = 0
@@ -1025,6 +1030,9 @@ struct CleanupDeletionView: View {
                     } else if let files, files.total > 0 {
                         Text(progress.deletionText(files))
                             .font(.caption.monospacedDigit())
+                    }
+                    if let note = progress.note {
+                        Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 ProgressView(value: progress.fraction) {
