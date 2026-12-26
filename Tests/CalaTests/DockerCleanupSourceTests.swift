@@ -293,6 +293,22 @@ final class DockerCleanupSourceTests: XCTestCase {
         XCTAssertEqual(result.partialDeletion?.keptFolders, [try XCTUnwrap(result.problems.first)])
     }
 
+    func testCancelingBetweenImagesLeavesTheRestNotRun() throws {
+        let fixture = try dockerWithTags()
+        var ctx = fixture.context()
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.id == "docker:images" })
+        fixture.runner.after[["image", "rm", "--no-prune", unused]] = { _ in
+            self.setImages(fixture, [(self.used, ["base:1"]), (self.web, self.webTags), (self.api, self.apiTags)])
+        }
+        ctx.stopRequested = { !self.removals(fixture).isEmpty }
+        let result = source.perform(row, ctx)
+        XCTAssertEqual(removals(fixture), [[unused]])
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.problems, [])
+        XCTAssertEqual(result.skippedItems, 0)
+        XCTAssertEqual(result.partialDeletion, .init(deletedFolders: ["1"], keptFolders: [], notRun: "2"))
+    }
+
     func testCreditsWhatDockerSaysItFreed() throws {
         let fixture = try docker()
         func line(_ size: String, _ reclaimable: String) -> String {

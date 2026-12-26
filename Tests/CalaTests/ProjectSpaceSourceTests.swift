@@ -492,6 +492,25 @@ final class ProjectSpaceSourceTests: XCTestCase {
         XCTAssertEqual(progress, progress.sorted())
     }
 
+    func testCancelingBetweenFoldersLeavesTheRestNotRun() throws {
+        let checkout = try project("canceled")
+        try fixture.write(Data("node_modules/\n.next/\n".utf8), at: "canceled/.gitignore")
+        try fixture.write(Data([1]), at: "canceled/node_modules/pkg/index.js")
+        try fixture.write(Data([1]), at: "canceled/.next/build")
+        let source = ProjectSpaceSource()
+        var ctx = fixture.context(projects: [checkout])
+        let row = try XCTUnwrap(source.discover(ctx).first { $0.paths.count == 2 })
+        let paths = row.paths
+        ctx.stopRequested = { !wtExists(paths[0]) }
+        let result = source.perform(row, ctx)
+        XCTAssertEqual(paths.map(wtExists), [false, true])
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.problems, [])
+        XCTAssertEqual(result.skippedItems, 0)
+        XCTAssertEqual(result.partialDeletion, .init(deletedFolders: [(paths[0] as NSString).lastPathComponent], keptFolders: [],
+                                                     notRun: (paths[1] as NSString).lastPathComponent))
+    }
+
     func testProjectUsedSinceTheScanSaysSo() throws {
         var checkout = try project("used")
         let source = ProjectSpaceSource()

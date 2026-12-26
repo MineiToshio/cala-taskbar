@@ -276,7 +276,8 @@ enum CacheSourceSupport {
                 : tx("\(row.title): \(refused) files that are not cache files were kept.",
                      "\(row.title): se conservaron \(refused) archivos que no son de caché."))
         }
-        let retained = Set(offered).subtracting(removal.completed).subtracting(gone)
+        let notRun = Set(removal.notRun)
+        let retained = Set(offered).subtracting(removal.completed).subtracting(gone).subtracting(notRun)
         var partial: CleanupPartialDeletion?
         if !removal.unlinked.isEmpty, !retained.isEmpty {
             // One folder that is deleted except for a few files would otherwise name itself on both sides.
@@ -288,7 +289,11 @@ enum CacheSourceSupport {
             }
             partial = .init(deletedFolders: names(removal.unlinked), keptFolders: kept)
         }
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: removal.bytes,
+        if !notRun.isEmpty {
+            partial = .init(deletedFolders: names(removal.unlinked), keptFolders: partial?.keptFolders ?? names(retained),
+                            notRun: names(notRun).joined(separator: ", "))
+        }
+        return .init(rowID: row.id, done: problems.isEmpty && notRun.isEmpty, problems: problems, freedBytes: removal.bytes,
                      deletionWasBlocked: !problems.isEmpty && removal.unlinked.isEmpty, partialDeletion: partial, warnings: warnings)
     }
 }

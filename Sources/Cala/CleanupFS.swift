@@ -447,15 +447,16 @@ enum CleanupFS {
     }
 
     typealias EmptyResult = (problems: [String], bytes: Int64, unlinked: Set<String>, completed: Set<String>,
-                             leftovers: [String: Leftovers])
+                             leftovers: [String: Leftovers], notRun: [String])
 
     /// With `keepingChanges`, an entry that is new or changed since the scan is kept and the rest are still deleted.
     /// `stopBeforeRemoval` is then asked again, once per second, while a root is being emptied.
+    /// Each root is a unit: one that has started is finished, and the ones after a cancellation end in `notRun`.
     static func emptyContentsMeasured(roots: [String], keep: [String], context: CleanupContext,
                                       verifyVersions: Bool = false, keepingChanges: Bool = false,
                                       stopBeforeRemoval: @escaping () -> String? = { nil },
                                       verifyRoot: (String) -> Bool = { _ in true }) -> EmptyResult {
-        var result: EmptyResult = ([], 0, [], [], [:])
+        var result: EmptyResult = ([], 0, [], [], [:], [])
         let problems = empty(roots: roots, keep: keep, context: context, verifyVersions: verifyVersions,
                              keepingChanges: keepingChanges, stopBeforeRemoval: stopBeforeRemoval,
                              verifyRoot: verifyRoot, result: &result)
@@ -493,8 +494,12 @@ enum CleanupFS {
         let links = LinkChanges()
         let approvedTotal = approvedTotals(roots: roots, excluding: keep.filter { $0.hasPrefix("/") }, context)
         let progress = FileProgress(total: approvedTotal.files, bytes: approvedTotal.bytes, report: context.deletionProgress)
-        for root in roots {
+        for (index, root) in roots.enumerated() {
             if context.isCancelled() { return problems + [cancelled] }
+            if index > 0, context.stopRequested() {
+                result.notRun = Array(roots[index...])
+                return problems
+            }
             guard let path = allowedPath(root, home: context.home), context.sameVolumeAsHome(path) else {
                 problems.append(problem(root, tx("The folder cannot be emptied safely.", "La carpeta no se puede vaciar de forma segura.")))
                 continue

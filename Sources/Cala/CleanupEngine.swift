@@ -791,6 +791,23 @@ final class CleanupEngine {
     }
 }
 
+/// What the scan learned about one folder.
+struct CleanupMeasuredFolder {
+    /// What deleting it alone gives back.
+    var bytes: Int64
+    /// Some of its blocks also belong to files outside, and take `elsewhere`.
+    var shared: Bool
+    var elsewhere: Int64 = 0
+}
+
+/// Space that the backup of a selected worktree can take, never more than the worktree gives back.
+struct CleanupBackupCost {
+    let roots: [String]
+    let bytes: Int64
+    /// The size of the worktree when it has not been measured here.
+    let size: Int64?
+}
+
 /// Debounces changes and measures selected paths together, preserving each offer's exclusions.
 final class CleanupSelectionEstimator {
     private typealias Root = DiskEstimate.Root
@@ -814,16 +831,23 @@ final class CleanupSelectionEstimator {
         }
     }
 
-    /// What deleting each measured folder alone gives back, and whether it shares blocks with files outside.
-    var measuredFolders: [String: (bytes: Int64, shared: Bool)] {
+    var measuredFolders: [String: CleanupMeasuredFolder] {
         let known = lock.withLock { surveys }
-        var result: [String: (bytes: Int64, shared: Bool)] = [:]
+        var result: [String: CleanupMeasuredFolder] = [:]
         for (root, survey) in known where root.excluding.isEmpty && survey.complete {
-            result[root.path] = (survey.reclaimable, survey.isShared)
+            let bytes = survey.reclaimable
+            result[root.path] = .init(bytes: bytes, shared: bytes != survey.allocated, elsewhere: survey.allocated - bytes)
             // Foundation drops "/private" from these, and the rows keep the real path.
             if ["/var/", "/tmp/", "/etc/"].contains(where: root.path.hasPrefix) { result["/private" + root.path] = result[root.path] }
         }
         return result
+    }
+
+    private func cost(of backup: CleanupBackupCost) -> Int64 {
+        let roots = backup.roots.flatMap { Self.canonical([Root(path: $0, excluding: [])]) }
+        let known = lock.withLock { roots.compactMap { surveys[$0] } }
+        let size = known.isEmpty || known.count < roots.count ? backup.size : known.reduce(0) { $0 + $1.reclaimable }
+        return min(backup.bytes, size ?? backup.bytes)
     }
 
     private func survey(_ roots: [Root], request: Int) -> Int64 {
@@ -875,7 +899,7 @@ final class CleanupSelectionEstimator {
     }
 
     /// Additional roots (for example worktrees) are fully selected.
-    func request(exactRows: [CleanupRow], additionalRoots: [String] = [], additive: Int64,
+    func request(exactRows: [CleanupRow], additionalRoots: [String] = [], additive: Int64, backups: [CleanupBackupCost] = [],
                  done: @escaping (Int64) -> Void) {
         lock.lock()
         defer { lock.unlock() }
@@ -901,7 +925,8 @@ final class CleanupSelectionEstimator {
             if self.generation == request { self.memo[roots] = exact }
             self.lock.unlock()
 
-            let (total, overflow) = max(0, exact).addingReportingOverflow(max(0, additive))
+            let backup = backups.reduce(Int64(0)) { $0 + self.cost(of: $1) }
+            let (total, overflow) = max(0, exact - backup).addingReportingOverflow(max(0, additive))
             DispatchQueue.main.async { [weak self] in
                 guard self?.isCurrent(request) == true else { return }
                 done(overflow ? Int64.max : total)

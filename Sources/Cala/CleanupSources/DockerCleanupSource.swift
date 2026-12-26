@@ -53,10 +53,15 @@ struct DockerCleanupSource: CleanupSource {
         let query = Self.query(docker, session, command.extraEnvironment)
         // Each image with several tags runs alone. Docker refuses some of the others, and that must not hold these back.
         let batches = Self.batches(eligible.filter { $0.imageID == nil }) + eligible.filter { $0.imageID != nil }.map { [$0] }
-        var removed = 0
+        var removed = 0, notRun = 0
         var problem: String?
         let progress = CleanupFS.FileProgress(total: approved.count, bytes: row.estimate?.bytes, report: ctx.deletionProgress)
-        for batch in batches where problem == nil || batch[0].imageID != nil {
+        for (index, batch) in batches.enumerated() where problem == nil || batch[0].imageID != nil {
+            // Docker finishes the command it is running. The next ones wait for the owner.
+            if index > 0, ctx.stopRequested() {
+                notRun = batches[index...].reduce(0) { $0 + $1.count }
+                break
+            }
             if batch[0].imageID != nil, sameDaemon() {
                 // Docker drops one of several tags even when a container uses the image, so check it all again first.
                 guard let containers = Self.containers(query),
@@ -98,8 +103,7 @@ struct DockerCleanupSource: CleanupSource {
                 freed = min(max(0, old - new), row.estimate?.bytes ?? .max)
             }
         }
-        let credited = freed ?? 0
-        progress.recovered(credited)
+        progress.recovered(freed ?? 0)
         progress.finish()
         var warnings: [String] = []
         func explain() {
@@ -118,14 +122,16 @@ struct DockerCleanupSource: CleanupSource {
             reconciled = true
         }
         if removed > 0 { explain() }
-        if removed == approved.count { return .init(rowID: row.id, done: true, freedBytes: credited, warnings: warnings) }
+        if removed == approved.count { return .init(rowID: row.id, done: true, freedBytes: freed, warnings: warnings) }
         if let problem { result.problems = [problem] }
         guard removed > 0 else { return result }
-        let skipped = approved.count - removed
+        notRun = min(notRun, approved.count - removed)
+        let skipped = approved.count - removed - notRun
         let kept = reconciled ? String(skipped) : problem ?? String(skipped)
         return .init(rowID: row.id, done: false, problems: problem.map { [$0] } ?? [],
-                     freedBytes: credited, skippedItems: skipped,
-                     partialDeletion: .init(deletedFolders: [String(removed)], keptFolders: [kept]), warnings: warnings)
+                     freedBytes: freed, skippedItems: skipped,
+                     partialDeletion: .init(deletedFolders: [String(removed)], keptFolders: skipped == 0 ? [] : [kept],
+                                            notRun: notRun == 0 ? nil : String(notRun)), warnings: warnings)
     }
 
     private func removedCount(_ approved: [ToolCommand], _ session: CleanupDeveloperToolSession) -> Int? {

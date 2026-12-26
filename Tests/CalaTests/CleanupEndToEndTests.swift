@@ -16,6 +16,8 @@ final class CleanupEndToEndTests: XCTestCase {
         tools = Tools()
         browser = SlowBrowser()
         tools.npmCache = home + "/npm"
+        // It keeps the folder it is created with, which must outlive this test.
+        _ = CleanupHistory.shared
         AppPaths.setLogDirectory(URL(fileURLWithPath: home + "/logs"))
     }
 
@@ -99,10 +101,14 @@ final class CleanupEndToEndTests: XCTestCase {
         XCTAssertEqual(breakdown.selected.bytes, confirmation.total.freed + confirmation.total.estimatedFreed)
         XCTAssertEqual(breakdown.deleted, before - allocated(roots))
         XCTAssertEqual(breakdown.deleted, snapshot.deletedBytes.values.reduce(0, +))
-        XCTAssertEqual(model.result?.freed, breakdown.deleted)
+        // The registration of each deleted worktree is saved, which takes a few blocks nobody promised.
+        XCTAssertGreaterThan(breakdown.backup, 0)
+        XCTAssertLessThan(breakdown.backup, 200_000)
+        XCTAssertEqual(model.result?.freed, breakdown.deleted - breakdown.backup)
         XCTAssertEqual(breakdown.retained.bytes, snapshot.items.first { $0.id == changed }.flatMap(snapshot.remainingEstimate))
         XCTAssertEqual(breakdown.selected.bytes, breakdown.deleted + breakdown.retained.bytes, "\(breakdown)")
-        XCTAssertEqual([breakdown.difference, breakdown.pending.bytes, breakdown.later], [0, 0, 0])
+        XCTAssertEqual(breakdown.shortfalls, [.backup: breakdown.backup])
+        XCTAssertEqual([breakdown.difference, breakdown.pending.bytes, breakdown.later], [breakdown.backup, 0, 0])
     }
 
     func testCancelingWhileABrowserQuitsLeavesItUntouchedAndNotRun() throws {
@@ -124,6 +130,55 @@ final class CleanupEndToEndTests: XCTestCase {
         let breakdown = try XCTUnwrap(model.result?.breakdown)
         XCTAssertGreaterThan(breakdown.pending.bytes, 0)
         XCTAssertEqual(breakdown.selected.bytes, breakdown.deleted + breakdown.pending.bytes)
+    }
+
+    /// Saving an incompressible draft writes it twice: as Git objects and in the private bundle.
+    func testTheBackupIsNeitherPromisedNorCountedAsFreed() throws {
+        let copy = home + "/copies/draft"
+        try sb.addWorktree(copy, branch: "draft")
+        try file("copies/draft/draft.bin", 40_000_000)
+        let model = try scannedModel()
+        model.worktrees = [WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, copy), deleteBytes: 40_000_000)]
+        model.setAction(copy, .delete)
+        waitForSizes(model)
+        let promised = try XCTUnwrap(model.requestRemoval()).total.freed
+        let before = allocated([home])
+        run(model)
+        let change = before - allocated([home]), freed = try XCTUnwrap(model.result?.freed)
+        XCTAssertFalse(wtExists(copy))
+        XCTAssertLessThan(change, 0, "The disk has less room than before")
+        XCTAssertEqual(freed, 0, "disk change \(change)")
+        XCTAssertLessThan(promised, 1_000_000)
+        let lines = try XCTUnwrap(model.result?.breakdown?.lines)
+        XCTAssertTrue(lines.contains { $0.title == tx("Saved in the backup", "Guardado en la copia") && $0.note != nil }, "\(lines)")
+    }
+
+    func testTheBarOfALinkedWorktreeNeverGoesBack() throws {
+        for big in ["b", "z", "dist", "lib"] {
+            let copy = home + "/copies/s-" + big
+            try sb.addWorktree(copy, branch: "s" + big)
+            try fm.createDirectory(atPath: copy + "/node_modules/a", withIntermediateDirectories: true)
+            for i in 0..<1500 {
+                let store = home + "/store-\(big)\(i)"
+                try Data("x".utf8).write(to: URL(fileURLWithPath: store))
+                XCTAssertEqual(link(store, copy + "/node_modules/a/\(i).js"), 0)
+            }
+            for i in 0..<10 { try file("copies/s-\(big)/\(big)/\(i).bin", 5_000_000) }
+            var row = WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, copy), deleteBytes: 50_000_000)
+            row.individuallyApproved = true
+            let item = CleanupDeletionRun.Item(id: row.id, name: "w", path: nil, estimatedBytes: 50_000_000)
+            let run = CleanupDeletionRun(items: [item], logger: { _ in })
+            XCTAssertTrue(run.begin(item))
+            var trail = [0.0]
+            let lock = NSLock()
+            let outcome = WorktreeRemoval.runLive(WorktreePlan.make([row], actions: [row.id: .delete]), captureUsage: { WTSandbox.idleUsage },
+                allowTermination: false, recoveryLog: URL(fileURLWithPath: home + "/support/trash.json"), progress: { update in
+                    lock.withLock { run.report(update); trail.append(run.snapshot().fraction) }
+                })
+            XCTAssertEqual(outcome.removed, [row.id], "\(outcome.reasons)")
+            XCTAssertGreaterThan(trail.count, 10)
+            XCTAssertEqual(zip(trail, trail.dropFirst()).map { $0 - $1 }.max() ?? 1, 0, accuracy: 0.000_001, big)
+        }
     }
 
     // MARK: Fixtures

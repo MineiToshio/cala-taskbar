@@ -229,7 +229,7 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2)
     }
 
-    func testXcodeInPlaceRewriteNeedsNoNewApproval() throws {
+    func testXcodeInPlaceRewriteIsKeptEvenWithItsDateRestored() throws {
         let f = try CleanupShardFixture()
         defer { try? f.remove() }
         let ctx = f.context(), path = "Library/Developer/Xcode/DerivedData/Example/Build/draft"
@@ -242,8 +242,8 @@ final class PermanentDeletionTests: XCTestCase {
         XCTAssertEqual(pwrite(fd, "other", 5, 0), 5)
         XCTAssertEqual(futimens(fd, [info.st_atimespec, info.st_mtimespec]), 0)
         close(fd)
-        XCTAssertTrue(source.perform(row, ctx).done)
-        XCTAssertFalse(wtExists(f.home + "/" + path))
+        XCTAssertFalse(source.perform(row, ctx).done)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: f.home + "/" + path)), Data("other".utf8))
     }
 
     func testFailedInventoryRetriedAndReported() throws {

@@ -189,6 +189,11 @@ struct CleanupBundle: Equatable {
         _ = try git("unbundle")
     }
 
+    /// Disk space of the copy and its record.
+    var allocatedBytes: Int64 {
+        [".bundle", ".json"].reduce(0) { $0 + WorktreeCleanupCore.allocatedBlocks(directory.path + "/" + key + $1) }
+    }
+
     static func save(repo: String, refs: [String: String], support: URL, excluding roots: [String],
                      verificationEnvironment: [String: String], verifying: (() -> Void)? = nil) throws -> Self {
         let url = support.appendingPathComponent(folder, isDirectory: true)

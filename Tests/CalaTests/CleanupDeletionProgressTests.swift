@@ -126,7 +126,8 @@ final class CleanupDeletionProgressTests: XCTestCase {
         docker.recoversLater = true
         let cache = CleanupDeletionRun.Item(id: "cache", name: "cache", path: nil, estimatedBytes: 1_000)
         // Docker measured less than its images claimed, because they share layers.
-        for (measured, later, difference) in [(Int64(3_000), Int64(3_000), Int64(2_000)), (0, 5_000, 0)] {
+        // Nothing freed is a result. Only a nil means Docker could not tell, and then the scan's figure is shown as an estimate.
+        for (measured, later, estimated, difference) in [(Int64?.some(3_000), Int64(3_000), Int64(0), Int64(2_000)), (0, 0, 0, 5_000), (nil, 0, 5_000, 0)] {
             let run = CleanupDeletionRun(items: [docker, cache], logger: { _ in })
             XCTAssertTrue(run.begin(docker))
             run.finish(deleted: true, bytes: measured, reason: nil)
@@ -134,7 +135,9 @@ final class CleanupDeletionProgressTests: XCTestCase {
             run.finish(deleted: true, bytes: 1_000, reason: nil)
             let snapshot = run.snapshot()
             XCTAssertEqual(snapshot.freed, 1_000)
-            XCTAssertEqual([snapshot.breakdown.deleted, snapshot.breakdown.later, snapshot.breakdown.difference], [1_000, later, difference])
+            XCTAssertEqual([snapshot.breakdown.deleted, snapshot.breakdown.later, snapshot.breakdown.laterEstimated, snapshot.breakdown.difference],
+                           [1_000, later, estimated, difference])
+            XCTAssertEqual(snapshot.breakdown.shortfalls, difference > 0 ? [.docker: difference] : [:])
         }
     }
 

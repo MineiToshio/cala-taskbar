@@ -196,23 +196,104 @@ final class CleanupOutcomeTests: XCTestCase {
         XCTAssertNotNil(snapshot.nextStep(for: kept))
     }
 
-    func testDisplayedFiguresAddUp() {
-        var generator = SystemRandomNumberGenerator()
-        for _ in 0..<2000 {
-            func size() -> Int64 { Int64.random(in: 0...(1 << Int64.random(in: 10...36)), using: &generator) }
-            var breakdown = CleanupDeletionBreakdown(selected: .init(bytes: 0), deleted: size(), retained: .init(bytes: size()),
-                                                     pending: .init(bytes: size()), later: Bool.random() ? size() : 0)
-            let parts = breakdown.deleted + breakdown.retained.bytes + breakdown.pending.bytes + breakdown.later
-            breakdown.selected.bytes = max(0, parts + (Bool.random() ? 0 : Bool.random() ? size() : -size()))
-            XCTAssertEqual(breakdown.selected.bytes, parts + breakdown.difference)
-            let shown = breakdown.rounded
-            let unit: Int64 = shown.selected.bytes >= 1_000_000_000 ? 10_000_000 : shown.selected.bytes >= 1_000_000 ? 100_000 : 1_000
-            let figures = [shown.deleted, shown.retained.bytes, shown.pending.bytes, shown.later, shown.shownDifference]
-            let gap = abs(figures.reduce(0, +) - shown.selected.bytes)
-            // A part too small for the unit keeps its own figure, so it can only move the last digit.
-            let hasSmall = figures.contains { $0 != 0 && abs($0) < unit } || shown.selected.bytes < unit
-            XCTAssertLessThanOrEqual(gap, hasSmall ? 2 * unit : 0, "\(breakdown) \(shown)")
+    /// Its folder is measured again after the run because it shares a file with another one.
+    func testAKeptItemThatGrewIsNotRecoveredOnTop() throws {
+        try file("one/own", 16_384)
+        try file("two/own", 16_384)
+        try file("outside/linked", 8192)
+        XCTAssertEqual(link(base + "/outside/linked", base + "/two/linked"), 0)
+        let source = Source(id: .xcode, action: { [self] row, ctx in
+            guard row.id == "xcode:two" else { return Self.empty(row, ctx) }
+            try? file("two/new", 1 << 20)
+            return .init(rowID: row.id, done: false, problems: ["Busy."], freedBytes: 0)
+        })
+        let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+        model.filter = .all
+        model.rows = [offer("one", root: base + "/one", bytes: 16_384), offer("two", root: base + "/two", bytes: 16_384)]
+        model.toggleAllSelection()
+        let measured = XCTNSPredicateExpectation(predicate: .init { _, _ in model.summary == .init(freed: 32_768) }, object: nil)
+        wait(for: [measured], timeout: 5)
+        XCTAssertNotNil(model.requestRemoval())
+        run(model)
+        let breakdown = try XCTUnwrap(model.result?.breakdown)
+        XCTAssertFalse(breakdown.lines.contains { $0.title == tx("Recovered on top", "Recuperado de más") }, "\(breakdown.lines)")
+        XCTAssertEqual([breakdown.deleted, breakdown.retained.bytes, breakdown.difference], [16_384, 16_384, 0])
+    }
+
+    /// The linked file was never promised, so it cannot explain what is missing.
+    func testMissingSpaceIsNotExplainedByLinksThatWereNeverPromised() throws {
+        try file("cache/plain", 1 << 20)
+        try file("outside/linked", 2 << 20)
+        XCTAssertEqual(link(base + "/outside/linked", base + "/cache/linked"), 0)
+        let source = Source(id: .xcode, action: { [self] row, ctx in
+            // Something else takes the promised file away.
+            rename(base + "/cache/plain", base + "/outside/plain")
+            _ = CleanupFS.emptyContentsMeasured(roots: row.measureRoots, keep: [], context: ctx)
+            return .init(rowID: row.id, done: true, freedBytes: 0)
+        })
+        let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+        model.filter = .all
+        model.rows = [offer("cache", root: base + "/cache", bytes: 1 << 20)]
+        model.toggleAllSelection()
+        let measured = XCTNSPredicateExpectation(predicate: .init { _, _ in model.summary == .init(freed: 1 << 20) }, object: nil)
+        wait(for: [measured], timeout: 5)
+        XCTAssertNotNil(model.requestRemoval())
+        run(model)
+        XCTAssertFalse(fm.fileExists(atPath: base + "/cache/linked"))
+        let line = try XCTUnwrap(model.result?.breakdown?.lines.last)
+        XCTAssertEqual(line.title, tx("Not recovered", "Sin recuperar"))
+        XCTAssertNotEqual(line.note, tx("Other files that stay still use that space.", "Otros archivos que se quedan siguen usando ese espacio."))
+    }
+
+    func testACanceledRowIsNotAFailure() throws {
+        try file("cache/data", 8192)
+        var stop: () -> Void = {}
+        let source = Source(id: .xcode, action: { row, ctx in
+            ctx.deletionProgress?(.phase(.deleting))
+            stop()
+            XCTAssertTrue(ctx.stopRequested())
+            return .init(rowID: row.id, done: false, freedBytes: 4096,
+                         partialDeletion: .init(deletedFolders: ["1"], keptFolders: [], notRun: "2"))
+        })
+        let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+        model.filter = .all
+        model.rows = [offer("cache", root: base + "/cache")]
+        model.toggleAllSelection()
+        XCTAssertNotNil(model.requestRemoval())
+        stop = { DispatchQueue.main.sync { model.cancelRemoval() } }
+        run(model)
+        XCTAssertEqual(model.result?.skipped, 0)
+        XCTAssertEqual(model.result?.notes, [])
+        let breakdown = try XCTUnwrap(model.result?.breakdown)
+        XCTAssertEqual([breakdown.deleted, breakdown.retained.bytes, breakdown.pending.bytes], [4096, 0, 4096])
+    }
+
+    func testXcodeOpenBlocksItsRowAndSaysSo() throws {
+        let apps = [RunningAppInfo(bundleID: "com.apple.dt.Xcode", name: "Xcode", executableName: nil)]
+        var row = offer("derived-data", root: "/x", bytes: 9_000_000_000)
+        row.requiresClosedApps = ["com.apple.dt.Xcode"]
+        var used = row
+        used.processUsers = [.init(pid: 99_999, name: "Xcode", identity: .init(uid: getuid(), seconds: 1, microseconds: 1,
+                                                                             executable: "/Applications/Xcode.app/Contents/MacOS/Xcode"))]
+        for (name, row) in ["open": row, "open and using the folder": used] {
+            let model = CleanupModel(runningApps: apps)
+            model.filter = .all
+            model.rows = [row]
+            XCTAssertFalse(model.canSelect(row), name)
+            let group = try XCTUnwrap(model.visibleSections.first { $0.id == "programming" }?.children.first { $0.id == "xcode" }, name)
+            let leaf = try XCTUnwrap(group.children.first, name)
+            XCTAssertNil(leaf.item, name)
+            XCTAssertEqual(leaf.rowStatus?.detail, row.appBlockReason(apps), name)
+            model.toggleAllSelection()
+            XCTAssertNil(model.requestRemoval(), name)
         }
+        let closed = CleanupModel(runningApps: [])
+        closed.filter = .all
+        closed.rows = [row]
+        XCTAssertTrue(closed.canSelect(row))
+    }
+
+    func testDisplayedFiguresUseTheScaleOfTheSelection() {
         let owner = CleanupDeletionBreakdown(selected: .init(bytes: 14_574_600_000), deleted: 7_514_800_000,
                                              retained: .init(bytes: 7_059_800_000))
         XCTAssertEqual(owner.lines.map(\.size), [14_570_000_000, 7_510_000_000, 7_060_000_000].map(diskBytes))

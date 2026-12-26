@@ -238,8 +238,10 @@ struct ProjectSpaceSource: CleanupSource {
         let retry = CleanupFS.UsageRetry()
         let progress = CleanupFS.FileProgress(total: current.dependencyFolders.reduce(0) { $0 + ($1.pinnedInventory?.fileCount ?? 0) },
                                               bytes: row.estimate?.bytes, report: ctx.deletionProgress)
-        for offered in current.dependencyFolders {
+        var notRun: [String] = []
+        for (index, offered) in current.dependencyFolders.enumerated() {
             let path = offered.path
+            if index > 0, ctx.stopRequested() { notRun.append(path); continue }
             func keep(_ reason: String) { problems.append(name(path) + ": " + reason) }
             guard !ctx.isCancelled() else { keep(cancelled); continue }
             if offered.verifiedLock, let scanned = row.lastUsed {
@@ -276,10 +278,11 @@ struct ProjectSpaceSource: CleanupSource {
         }
         progress.finish()
         func names(_ paths: [String]) -> [String] { paths.map(name).sorted() }
-        let retained = Set(planned).subtracting(completed)
-        let partial = !deleted.isEmpty && !retained.isEmpty
-            ? CleanupPartialDeletion(deletedFolders: names(deleted), keptFolders: names(Array(retained))) : nil
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems,
+        let retained = Set(planned).subtracting(completed).subtracting(notRun)
+        let partial = !notRun.isEmpty || (!deleted.isEmpty && !retained.isEmpty)
+            ? CleanupPartialDeletion(deletedFolders: names(deleted), keptFolders: names(Array(retained)),
+                                     notRun: notRun.isEmpty ? nil : names(notRun).joined(separator: ", ")) : nil
+        return .init(rowID: row.id, done: problems.isEmpty && notRun.isEmpty, problems: problems,
                      freedBytes: freedBytes, skippedItems: problems.count,
                      deletionWasBlocked: blocked > 0 || (!problems.isEmpty && deleted.isEmpty), partialDeletion: partial)
     }

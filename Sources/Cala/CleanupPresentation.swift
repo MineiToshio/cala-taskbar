@@ -190,10 +190,12 @@ extension WorktreeRow {
         }
         let unsaved = node.changes.filter { $0.status != "!!" }
         if !unsaved.isEmpty && verdict != .disposable {
-            let count = unsaved.count
+            let count = unsaved.count, copy = node.backupEstimate
             facts.append(.saved(tx("Unsaved changes", "Sin guardar"),
                                 tx("Git saves \(count) unsaved files. Get them back with “Recover a worktree…”.",
-                                   "Git guarda \(count) archivos sin guardar. Los recuperas con «Recuperar un worktree…».")))
+                                   "Git guarda \(count) archivos sin guardar. Los recuperas con «Recuperar un worktree…».")
+                                + (copy < 1_000_000 ? "" : tx(" The copy can take up to \(diskBytes(copy)), so less space is freed.",
+                                                              " La copia puede ocupar hasta \(diskBytes(copy)), así que se libera menos espacio."))))
         }
         if node.orphanCommits > 0 {
             let count = node.orphanCommits
@@ -326,6 +328,9 @@ extension CleanupRow {
     }
 
     var cleanupFacts: [CleanupStatus] {
+        if let openAppReason {
+            return [.init(.neutral, "minus.circle", tx("App open", "App abierta"), openAppReason, kind: .process)]
+        }
         var facts: [CleanupStatus] = []
         let uncertainUse = processUsers.contains(where: \.isUncertain)
         if !uncertainUse, let owner = activeUser {

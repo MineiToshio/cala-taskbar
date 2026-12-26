@@ -210,6 +210,8 @@ struct CleanupRow: Identifiable, Equatable {
     /// A cached estimate may be displayed until the current scan finishes measuring.
     var isMeasuring = false
     var awaitingClaims = false
+    /// Set only on the copies the window shows: an open app that Cala will not close makes deletion refuse the row.
+    var openAppReason: String? = nil
     var operation: CleanupOperation
     var revealPath: String? = nil
 
@@ -540,25 +542,59 @@ enum CleanupTiming {
 /// What the owner can do about something that was kept.
 enum CleanupNextStep: Equatable {
     case scanAgain, tryAgain, closeApps, quit(String), otherAccount
+    case codex, claude, docker, xcode, cache, project, worktree
 
     var text: String {
         switch self {
         case .scanAgain:
             return tx("Scan again and select it if you still want to delete it.", "Vuelve a analizar y márcalo si aún quieres borrarlo.")
         case .tryAgain:
-            return tx("Scan again and retry. If it fails again, delete it in Finder.",
-                      "Vuelve a analizar e inténtalo otra vez. Si falla de nuevo, bórralo en el Finder.")
+            return tx("Scan again and retry.", "Vuelve a analizar e inténtalo otra vez.")
         case .closeApps:
             return tx("Close what is using it and scan again.", "Cierra lo que lo está usando y vuelve a analizar.")
         case .quit(let name):
             return tx("Quit \(name) yourself and scan again.", "Cierra \(name) y vuelve a analizar.")
         case .otherAccount:
             return tx("Delete it from the account that owns those files.", "Bórralo desde la cuenta dueña de esos archivos.")
+        case .codex:
+            return tx("Quit Codex, scan again and retry. Don’t delete its files by hand: Codex keeps an index of them.",
+                      "Cierra Codex, vuelve a analizar e inténtalo otra vez. No borres sus archivos a mano: Codex lleva un índice de ellos.")
+        case .claude:
+            return tx("Close Claude Code, scan again and retry.", "Cierra Claude Code, vuelve a analizar e inténtalo otra vez.")
+        case .docker:
+            return tx("Check in Docker what still uses the rest, then scan again. Don’t delete Docker’s files by hand.",
+                      "Mira en Docker qué sigue usando el resto y vuelve a analizar. No borres los archivos de Docker a mano.")
+        case .xcode:
+            return tx("Quit Xcode, scan again and retry.", "Cierra Xcode, vuelve a analizar e inténtalo otra vez.")
+        case .cache:
+            return tx("Stop any install or build in progress, scan again and retry.",
+                      "Detén las instalaciones o compilaciones en curso, vuelve a analizar e inténtalo otra vez.")
+        case .project:
+            return tx("Close the editors and servers that use the project, scan again and retry.",
+                      "Cierra los editores y servidores que usen el proyecto, vuelve a analizar e inténtalo otra vez.")
+        case .worktree:
+            return tx("Scan again and retry. Don’t delete the folder by hand: Git would keep a broken record of it. Any work Cala saved is in “Recover a worktree…”.",
+                      "Vuelve a analizar e inténtalo otra vez. No borres la carpeta a mano: Git guardaría un registro roto. Lo que Cala haya guardado está en «Recuperar un worktree…».")
         }
     }
 
     static func after(_ reason: String) -> Self {
         reason.contains(CleanupFS.foreignFilesMessage) ? .otherAccount : .scanAgain
+    }
+
+    /// For something that began to be deleted and could not be finished.
+    static func after(_ reason: String?, failedIn item: CleanupHistory.ItemInfo) -> Self {
+        if let reason, reason.contains(CleanupFS.foreignFilesMessage) { return .otherAccount }
+        if item.kind == "worktree" { return .worktree }
+        switch item.source.flatMap(CleanupSourceID.init(rawValue:)) {
+        case .agentHistory: return item.id.hasPrefix("agentHistory:codex:") ? .codex : .claude
+        case .docker: return .docker
+        case .xcode: return .xcode
+        case .toolCaches: return .cache
+        case .projects: return .project
+        case .browsers: return .quit(item.title)
+        default: return .tryAgain
+        }
     }
 }
 

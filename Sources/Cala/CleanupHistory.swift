@@ -174,6 +174,10 @@ final class CleanupHistory: @unchecked Sendable {
         private var counts: [String: Int] = [:]
         private var conversationCounts: [String: Int] = [:]
         private var freed: Int64 = 0
+        private var backup: Int64 = 0
+        /// Set once Docker deleted something. Its space stays inside its virtual disk, so it is never part of `freed`.
+        private var dockerFreed: Int64?
+        private var dockerUnknown = false
         private var reopened: [String] = []
         private var ended = false
         private var freeBefore: Int64?
@@ -240,14 +244,23 @@ final class CleanupHistory: @unchecked Sendable {
             lock.withLock { if !reopened.contains(name) { reopened.append(name) } }
         }
 
+        /// Where the space an item gave back is.
+        enum Space { case disk, docker, dockerUnknown }
+
         /// Writes the `item` record for the item in progress. `result`: deleted, partial, kept or failed.
-        func finishItem(result: String, freedBytes: Int64, reason: String?, phases: [String: TimeInterval]? = nil) {
+        /// `freedBytes` in the record is net of `backupBytes`, so it is negative when the backup took more.
+        func finishItem(result: String, freedBytes measured: Int64, reason: String?, phases: [String: TimeInterval]? = nil,
+                        backupBytes: Int64 = 0, space: Space = .disk, nextStep: String? = nil) {
+            let freedBytes = space == .disk ? max(0, measured) - backupBytes : 0
             let resolved: Pending? = lock.withLock {
                 guard let current = pending else { return nil }
                 pending = nil
                 logged.insert(current.info.id)
                 counts[result, default: 0] += 1
-                freed = CleanupHistory.add(freed, max(0, freedBytes))
+                freed = CleanupHistory.add(freed, freedBytes)
+                backup = CleanupHistory.add(backup, backupBytes)
+                if space != .disk { dockerFreed = CleanupHistory.add(dockerFreed ?? 0, max(0, measured)) }
+                if space == .dockerUnknown { dockerUnknown = true }
                 var resolved = current
                 resolved.conversations = current.conversations.map { conversation in
                     var conversation = conversation
@@ -267,8 +280,11 @@ final class CleanupHistory: @unchecked Sendable {
                     "type": "item", "run": self.id, "ts": now,
                     "id": current.info.id, "title": current.info.title, "source": current.info.source,
                     "kind": current.info.kind, "paths": current.info.paths,
-                    "estimatedBytes": current.info.estimatedBytes, "freedBytes": max(0, freedBytes),
-                    "result": result, "reason": reason,
+                    "estimatedBytes": current.info.estimatedBytes, "freedBytes": freedBytes,
+                    "backupBytes": backupBytes > 0 ? backupBytes : nil,
+                    "dockerFreedBytes": space == .docker ? max(0, measured) : nil,
+                    "dockerFreedUnknown": space == .dockerUnknown ? true : nil,
+                    "result": result, "reason": reason, "nextStep": nextStep,
                     "elapsedSeconds": max(0, now.timeIntervalSince(current.started)), "phaseSeconds": phases,
                     "closedProcesses": current.processes.isEmpty ? nil
                         : current.processes.sorted { $0.key < $1.key }.prefix(100).map { ["pid": Int($0.key), "name": $0.value] as [String: Any] },
@@ -307,11 +323,11 @@ final class CleanupHistory: @unchecked Sendable {
 
         /// Writes the `end` record once and stops collecting details.
         func end(measuredFreedBytes: Int64?, canceled: Bool) {
-            let summary: (counts: [String: Int], conversations: [String: Int], freed: Int64, reopened: [String],
-                          before: Int64?, after: Int64?)? = lock.withLock {
+            let summary: (counts: [String: Int], conversations: [String: Int], freed: Int64, backup: Int64,
+                          docker: Int64?, dockerUnknown: Bool, reopened: [String], before: Int64?, after: Int64?)? = lock.withLock {
                 guard !ended else { return nil }
                 ended = true
-                return (counts, conversationCounts, freed, reopened, freeBefore, freeAfter)
+                return (counts, conversationCounts, freed, backup, dockerFreed, dockerUnknown, reopened, freeBefore, freeAfter)
             }
             CleanupHistory.activeLock.withLock { if CleanupHistory.activeStorage === self { CleanupHistory.activeStorage = nil } }
             guard let summary else { return }
@@ -323,7 +339,9 @@ final class CleanupHistory: @unchecked Sendable {
                     "elapsedSeconds": max(0, now.timeIntervalSince(self.start)),
                     "items": total, "results": summary.counts,
                     "conversationResults": summary.conversations.isEmpty ? nil : summary.conversations,
-                    "freedBytes": summary.freed, "measuredFreedBytes": measuredFreedBytes,
+                    "freedBytes": summary.freed, "backupBytes": summary.backup > 0 ? summary.backup : nil,
+                    "dockerFreedBytes": summary.docker, "dockerFreedUnknown": summary.dockerUnknown ? true : nil,
+                    "measuredFreedBytes": measuredFreedBytes,
                     "freeBytesBefore": summary.before, "freeBytesAfter": summary.after,
                     "appsReopened": summary.reopened.isEmpty ? nil : summary.reopened,
                     "canceled": canceled,

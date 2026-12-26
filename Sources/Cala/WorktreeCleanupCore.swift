@@ -152,6 +152,14 @@ struct WorktreeNode: Equatable {
         return false
     }
 
+    /// The most that saving the uncommitted files can take: one Git object and one entry in the private bundle each,
+    /// as if nothing compressed. The size of a collapsed folder is not known here.
+    var backupEstimate: Int64 {
+        let saved = changes.filter { !$0.status.contains("D") && $0.status != "!!" && !omittedFiles.contains($0.path) }
+        let bytes = saved.reduce(Int64(0)) { $0 + (CleanupLimits.snapshotCost($1.bytes) + 4095) / 4096 * 4096 }
+        return 2 * min(bytes, CleanupLimits.snapshotMaxBytes)
+    }
+
     var name: String { (path as NSString).lastPathComponent }
 }
 
@@ -2291,7 +2299,7 @@ enum WorktreeCleanupCore {
                        deletionRoots: [String] = [], bundleSupport: URL? = nil, temporaryDirectory: URL = FileManager.default.temporaryDirectory,
                        warnings: ((String) -> Void)? = nil, integrityFailure: ((String) -> Void)? = nil,
                        progress: ((CleanupDeletionUpdate) -> Void)? = nil,
-                       recordDeletedBytes: ((Int64) -> Void)? = nil,
+                       recordDeletedBytes: ((Int64) -> Void)? = nil, recordBackupBytes: ((Int64) -> Void)? = nil,
                        entryOwner: @escaping (String, uid_t) -> uid_t = { _, uid in uid }) -> String? {
         var node = scanned
         let name = node.name, p = node.path
@@ -2370,7 +2378,7 @@ enum WorktreeCleanupCore {
             beforeSnapshotVerification?(p)
             try validate(saved, node: node)
             guard WorktreeDirectoryID.read(staging.directory.path) == staging.identity else { throw snapshotChanged }
-            let refs = try publish(saved, registration: registration, repo: repoRoot, staging: staging)
+            let refs = try publish(saved, registration: registration, repo: repoRoot, staging: staging, installed: recordBackupBytes)
             temporary = staging.inventory()
             guard let temporary else { throw registrationFailure }
             try afterPublish?(saved.ref)
@@ -2392,6 +2400,7 @@ enum WorktreeCleanupCore {
                 bundle = try CleanupBundle.save(repo: repoRoot, refs: refs,
                     support: bundleSupport ?? CleanupBundle.applicationSupport(repoRoot),
                     excluding: deletionRoots + [p, admin, ctx.commonDir], verificationEnvironment: verification.environment)
+                recordBackupBytes?(bundle.allocatedBytes)
             }
             guard stillMatches() else { throw snapshotChanged }
             var removed = 0, lost = 0, deletedFiles = 0
@@ -2473,6 +2482,11 @@ enum WorktreeCleanupCore {
             }
         } catch { return name + ": " + error.localizedDescription }
         return nil
+    }
+
+    static func allocatedBlocks(_ path: String) -> Int64 {
+        var info = stat()
+        return lstat(path, &info) == 0 ? Int64(info.st_blocks) * 512 : 0
     }
 
     static func sameMovedEntry(_ a: stat, _ b: stat) -> Bool {
@@ -2739,15 +2753,19 @@ enum WorktreeCleanupCore {
 
         /// Only Git installs objects in the real database. Stream the pack from disk
         /// so an incompressible 200 MB snapshot never has to fit in the process pipes.
-        func install(repo: String) throws {
+        /// `installed` receives the blocks that the new objects take in the repository.
+        func install(repo: String, installed: ((Int64) -> Void)? = nil) throws {
             let fm = FileManager.default
-            var ids = Data()
+            let objects = environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] ?? ""
+            var ids = Data(), new: [String] = []
             for prefix in try fm.contentsOfDirectory(atPath: directory.path) {
                 guard prefix.count == 2, prefix.allSatisfy(\.isHexDigit) else { throw registrationFailure }
                 for file in try fm.contentsOfDirectory(atPath: directory.appendingPathComponent(prefix).path) {
                     let id = prefix + file
                     guard [40, 64].contains(id.count), id.allSatisfy(\.isHexDigit) else { throw registrationFailure }
                     ids.append(contentsOf: (id + "\n").utf8)
+                    let path = objects + "/" + prefix + "/" + file
+                    if installed != nil, !pathExists(path) { new.append(path) }
                 }
             }
             guard !ids.isEmpty else { return }
@@ -2756,6 +2774,7 @@ enum WorktreeCleanupCore {
                                        cwd: repo, timeout: 300, input: ids, extraEnv: environment)
             let hash = pack.out.trimmingCharacters(in: .newlines)
             guard pack.status == 0, [40, 64].contains(hash.count), hash.allSatisfy(\.isHexDigit) else { throw registrationFailure }
+            defer { if let installed { installed(new.reduce(0) { $0 + allocatedBlocks($1) }) } }
             let imported = WorktreeGit.runData(durableGit + ["unpack-objects", "-q"], cwd: repo, timeout: 300,
                                                 inputFile: base + "-" + hash + ".pack")
             guard imported.status == 0, imported.err.isEmpty else { throw registrationFailure }
@@ -2766,7 +2785,8 @@ enum WorktreeCleanupCore {
     /// Existing refs may be reused only if their targets match exactly.
     @discardableResult
     private static func publish(_ saved: SavedWork?, registration: RegistrationBackup, repo: String,
-                                staging: SnapshotStaging? = nil, verifying: (() -> Void)? = nil) throws -> [String: String] {
+                                staging: SnapshotStaging? = nil, installed: ((Int64) -> Void)? = nil,
+                                verifying: (() -> Void)? = nil) throws -> [String: String] {
         var refs = registration.refs
         if let saved { refs[saved.ref] = saved.commit }
         for (name, bytes) in registration.transient {
@@ -2807,7 +2827,7 @@ enum WorktreeCleanupCore {
         let common = WorktreeGit.readText(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd: repo)
         guard common.status == 0, common.out.hasPrefix("/"), common.out.hasSuffix("\n") else { throw WorktreeDeletionObstacle.storage }
         try verifyRefStorage(String(common.out.dropLast()))
-        try staging?.install(repo: repo)
+        try staging?.install(repo: repo, installed: installed)
         let write = WorktreeGit.run(durableGit + ["update-ref", "--no-deref", "--stdin", "-z"], cwd: repo, input: Data(commands.utf8))
         guard write.status == 0, write.err.isEmpty else { throw registrationFailure }
         verifying?()
