@@ -150,7 +150,7 @@ final class CleanupFSRemovalTests: XCTestCase {
         var files: [Int] = [], bytes: [Int64] = [], totals = Set<Int64>()
         ctx.deletionProgress = {
             switch $0 {
-            case .phase: break
+            case .phase, .waiting: break
             case let .filesDeleted(count, _): files.append(count)
             case let .bytesDeleted(count, total): bytes.append(count); totals.insert(total)
             }

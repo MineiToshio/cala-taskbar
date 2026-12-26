@@ -364,6 +364,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
         var currentTotal: Int64 = 0
         /// An app that is still quitting, and for how many seconds Cala has waited.
         var waiting: (name: String, seconds: Int)?
+        /// What the current item is waiting for, in the source's own words.
+        var waitingMessage: String?
         var deleted = 0
         var partial = 0
         var notExecuted = 0
@@ -432,6 +434,9 @@ final class CleanupDeletionRun: @unchecked Sendable {
             var totals = CleanupDeletionBreakdown(selected: selectedEstimate, deleted: freed)
             for item in items {
                 switch state(for: item) {
+                case let .partial(partial) where partial.notRun != nil:
+                    totals.pending.add(remainingEstimate(for: item))
+                    if item.recoversLater { totals.later = CleanupDeletionBreakdown.Estimate.sum(totals.later, deletedBytes[item.id] ?? 0) }
                 case .kept, .failed, .partial, .notExecuted:
                     totals.retained.add(remainingEstimate(for: item))
                     if item.recoversLater { totals.later = CleanupDeletionBreakdown.Estimate.sum(totals.later, deletedBytes[item.id] ?? 0) }
@@ -526,6 +531,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             latest.states[item.id] = nil
             latest.current = nil
             latest.waiting = nil
+            latest.waitingMessage = nil
             latest.currentBytes = 0
             latest.currentTotal = 0
             revision += 1
@@ -543,7 +549,9 @@ final class CleanupDeletionRun: @unchecked Sendable {
     func report(_ update: CleanupDeletionUpdate) {
         lock.withLock {
             guard let item = active?.item else { return }
+            latest.waitingMessage = nil
             switch update {
+            case let .waiting(message): latest.waitingMessage = message
             case let .phase(phase):
                 guard let current = active, current.phase != phase else { return }
                 active?.phases.append((phase, clock() - current.started))
@@ -606,6 +614,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             if !deleted { latest.nextSteps[active.item.id] = nextStep }
             latest.current = nil
             latest.waiting = nil
+            latest.waitingMessage = nil
             latest.currentBytes = 0
             latest.currentTotal = 0
             self.active = nil
@@ -750,6 +759,8 @@ struct CleanupDeletionView: View {
                         Text(tx("Waiting for \(waiting.name) to quit · \(waiting.seconds) s",
                                 "Esperando a que se cierre \(waiting.name) · \(waiting.seconds) s"))
                             .font(.caption.monospacedDigit())
+                    } else if let message = progress.waitingMessage {
+                        Text(message).font(.caption)
                     } else if let files, files.total > 0 {
                         Text(tx("\(files.deleted) of \(files.total) files deleted",
                                 "\(files.deleted) de \(files.total) archivos borrados"))

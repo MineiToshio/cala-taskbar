@@ -2988,6 +2988,7 @@ final class CleanupModel: ObservableObject {
                 context.allowProcessTermination = removal.allowTermination
                 // Stops the checks and the waits. An item that is already being deleted is finished.
                 context.isCancelled = run.shouldStopPreparing
+                context.stopRequested = isCancelled
                 let session = makeBrowserSession(removal.approvedBrowserIDs)
                 session.stopWaiting = isCancelled
                 session.onWaiting = run.reportWaiting

@@ -104,6 +104,23 @@ final class CleanupDeletionProgressTests: XCTestCase {
         XCTAssertEqual(waiting.snapshot().state(for: first), .pending)
     }
 
+    func testWhatStoppedByCancelingIsNotRunAndWaitingIsClearedByTheNextUpdate() {
+        let item = CleanupDeletionRun.Item(id: "codex", name: "Codex", path: nil, estimatedBytes: 10_000)
+        let run = CleanupDeletionRun(items: [item], logger: { _ in })
+        XCTAssertTrue(run.begin(item))
+        run.report(.waiting("Waiting for Codex."))
+        XCTAssertEqual(run.snapshot().waitingMessage, "Waiting for Codex.")
+        run.report(.filesDeleted(1, total: 4))
+        XCTAssertNil(run.snapshot().waitingMessage)
+        let partial = CleanupPartialDeletion(deletedFolders: ["A"], keptFolders: ["B"], notRun: "C")
+        XCTAssertEqual(partial.detail, tx("A (kept: B) · not run: C", "A (conservado: B) · sin ejecutar: C"))
+        XCTAssertEqual(CleanupPartialDeletion(deletedFolders: ["A"], keptFolders: [], notRun: "C").detail,
+                       tx("A · not run: C", "A · sin ejecutar: C"))
+        run.finish(deleted: false, bytes: 4_000, reason: nil, partial: partial)
+        let breakdown = run.snapshot().breakdown
+        XCTAssertEqual([breakdown.deleted, breakdown.retained.bytes, breakdown.pending.bytes, breakdown.difference], [4_000, 0, 6_000, 0])
+    }
+
     func testDockerSpaceIsShownApartFromWhatTheMacRecovered() {
         var docker = CleanupDeletionRun.Item(id: "docker", name: "Docker", path: nil, estimatedBytes: 5_000)
         docker.recoversLater = true

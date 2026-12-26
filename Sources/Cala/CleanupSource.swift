@@ -320,6 +320,8 @@ enum CleanupDeletionUpdate {
     case filesDeleted(Int, total: Int)
     /// Bytes deleted so far in the current item. A total of 0 means unknown: the item's estimate is used.
     case bytesDeleted(Int64, total: Int64)
+    /// A complete sentence about what the row is waiting for. The next update clears it.
+    case waiting(String)
 }
 
 struct CleanupContext {
@@ -376,6 +378,9 @@ struct CleanupContext {
     var deferProjectInventory = false
     var now: Date
     var isCancelled: () -> Bool
+    /// True from the moment the owner cancels, also while a row is losing files, when `isCancelled` stays false.
+    /// A source that deletes several units checks it between them, and always finishes the one in progress.
+    var stopRequested: () -> Bool = { false }
     var approvedEntries: [String: CleanupFS.Identity]?
     var deletionProgress: ((CleanupDeletionUpdate) -> Void)?
     let sameVolumeAsHome: (String) -> Bool
@@ -412,11 +417,17 @@ struct CleanupContext {
 struct CleanupPartialDeletion: Equatable {
     let deletedFolders: [String]
     let keptFolders: [String]
+    /// What was left because the owner canceled. It counts as not run, never as kept.
+    var notRun: String? = nil
 
     var detail: String {
-        let deleted = deletedFolders.joined(separator: ", ")
-        let kept = keptFolders.joined(separator: ", ")
-        return tx("\(deleted) (kept: \(kept))", "\(deleted) (conservado: \(kept))")
+        var text = deletedFolders.joined(separator: ", ")
+        if !keptFolders.isEmpty || notRun == nil {
+            let kept = keptFolders.joined(separator: ", ")
+            text += tx(" (kept: \(kept))", " (conservado: \(kept))")
+        }
+        if let notRun { text += tx(" · not run: \(notRun)", " · sin ejecutar: \(notRun)") }
+        return text
     }
 }
 
